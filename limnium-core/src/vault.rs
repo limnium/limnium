@@ -534,3 +534,182 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+
+/// Kind of a tree node, shared by IPC consumers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NodeKind {
+    Dir,
+    File,
+    /// Consolidated "smaller objects" group (GUI display only).
+    Group,
+}
+
+/// One node of a snapshot's file tree, nested for GUI/IPC consumers.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FileNode {
+    pub label: String,
+    pub size: u64,
+    pub kind: NodeKind,
+    /// 1.0 when the node's contents were carried forward from the
+    /// previous snapshot of the same source, 0.0 when new.
+    pub carried_ratio: f64,
+    pub children: Vec<FileNode>,
+}
+
+/// Every recorded revision of one path, oldest first.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct FileVersion {
+    /// Snapshot sequence number.
+    pub seq: u64,
+    /// Snapshot creation time (unix ms).
+    pub at_ms: u64,
+    pub size: u64,
+    /// Size change from the previous revision.
+    pub delta_bytes: i64,
+}
+
+impl Vault {
+    /// The nested file tree of a snapshot, with each node marked
+    /// carried-forward when its `(size, mtime)` matches the same path
+    /// in the previous snapshot of the same source.
+    pub fn snapshot_tree(&self, seq: u64) -> Result<FileNode> {
+        let entry = self
+            .catalog
+            .snapshots
+            .iter()
+            .find(|e| e.seq == seq)
+            .ok_or(VaultError::SnapshotNotFound(seq))?;
+        let manifest = self.manifest_bytes(seq)?;
+        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let paths = query::path_map(&blob, root_inode)?;
+
+        // Previous snapshot of the same source, for carried markers.
+        let source_key = &entry.source;
+        let prev_paths: Option<std::collections::BTreeMap<PathBuf, query::PathEntry>> = self
+            .catalog
+            .snapshots
+            .iter()
+            .rev()
+            .find(|e| e.seq < seq && e.source == *source_key)
+            .map(|e| {
+                self.manifest_bytes(e.seq)
+                    .ok()
+                    .and_then(|bytes| parse_manifest(&bytes).ok())
+                    .and_then(|(blob, root)| query::path_map(&blob, root).ok())
+            })
+            .unwrap_or_default();
+
+        // Build the nested tree from the flat path map (sorted, so
+        // parents precede children).
+        let mut tree_root = FileNode {
+            label: entry
+                .source
+                .rsplit('/')
+                .next()
+                .unwrap_or("root")
+                .to_string(),
+            size: 0,
+            kind: NodeKind::Dir,
+            carried_ratio: 0.0,
+            children: Vec::new(),
+        };
+        for (path, entry) in &paths {
+            if path.as_os_str().is_empty() {
+                continue; // the manifest's root itself
+            }
+            let size = if query::is_directory(entry.mode) {
+                0
+            } else {
+                entry.size
+            };
+            let carried = prev_paths
+                .as_ref()
+                .and_then(|prev| prev.get(path))
+                .is_some_and(|prev_entry| {
+                    prev_entry.size == entry.size && prev_entry.mtime_ns == entry.mtime_ns
+                });
+            let node = FileNode {
+                label: path.file_name().map_or_else(
+                    || path.to_string_lossy().to_string(),
+                    |n| n.to_string_lossy().to_string(),
+                ),
+                size,
+                kind: if query::is_directory(entry.mode) {
+                    NodeKind::Dir
+                } else {
+                    NodeKind::File
+                },
+                carried_ratio: if carried { 1.0 } else { 0.0 },
+                children: Vec::new(),
+            };
+            insert_node(&mut tree_root, path, node);
+        }
+        // Sum directory sizes bottom-up.
+        sum_sizes(&mut tree_root);
+        Ok(tree_root)
+    }
+
+    /// Every revision of `path` across all snapshots, oldest first.
+    pub fn file_versions(&self, path: &str) -> Result<Vec<FileVersion>> {
+        let target = Path::new(path);
+        let mut versions: Vec<FileVersion> = Vec::new();
+        for entry in &self.catalog.snapshots {
+            let manifest = self.manifest_bytes(entry.seq)?;
+            let (blob, root_inode) = parse_manifest(&manifest)?;
+            let paths = query::path_map(&blob, root_inode)?;
+            let Some(item) = paths.get(target) else {
+                continue;
+            };
+            let delta = match versions.last() {
+                Some(last) => item.size as i64 - last.size as i64,
+                None => 0,
+            };
+            versions.push(FileVersion {
+                seq: entry.seq,
+                at_ms: entry.created_ms,
+                size: item.size,
+                delta_bytes: delta,
+            });
+        }
+        Ok(versions)
+    }
+}
+
+/// Insert `node` at `path` under `root`, creating directory nodes as
+/// needed. `path` is relative to the snapshot root.
+fn insert_node(root: &mut FileNode, path: &Path, node: FileNode) {
+    let mut components: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    if components.is_empty() {
+        return;
+    }
+    components.pop();
+    let mut cursor = root;
+    for component in components {
+        let index = cursor
+            .children
+            .iter()
+            .position(|c| c.label == component && c.kind == NodeKind::Dir)
+            .unwrap_or_else(|| {
+                cursor.children.push(FileNode {
+                    label: component,
+                    size: 0,
+                    kind: NodeKind::Dir,
+                    carried_ratio: 0.0,
+                    children: Vec::new(),
+                });
+                cursor.children.len() - 1
+            });
+        cursor = &mut cursor.children[index];
+    }
+    cursor.children.push(node);
+}
+
+fn sum_sizes(node: &mut FileNode) {
+    for child in &mut node.children {
+        sum_sizes(child);
+        node.size += child.size;
+    }
+}

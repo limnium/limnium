@@ -14,5 +14,6 @@ pub mod vault;
 pub use error::{Result, VaultError};
 pub use journal::ChangeJournal;
 pub use vault::{
-    now_ms, parse_manifest, PruneReport, SnapshotEntry, SnapshotOptions, Vault, VaultStatusReport,
+    now_ms, parse_manifest, FileNode, FileVersion, NodeKind, PruneReport, SnapshotEntry,
+    SnapshotOptions, Vault, VaultStatusReport,
 };

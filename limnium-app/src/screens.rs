@@ -41,10 +41,17 @@ enum ModePane {
     Explorer,
 }
 
+impl Default for LimniumApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LimniumApp {
     pub fn new() -> Self {
+        let (client, _offline) = crate::client::pick();
         Self {
-            client: Box::new(crate::model::MockClient),
+            client,
             screen: Screen::Overview,
             tl_file_mode: false,
             tl_selected: None,
@@ -311,7 +318,11 @@ impl LimniumApp {
                 div()
                     .text_size(px(11.))
                     .text_color(FG_MUTED)
-                    .child("Mock data — daemon IPC pending (#25)"),
+                    .child(if self.client.offline() {
+                        "Sample data — daemon offline".to_string()
+                    } else {
+                        "Live — via limniumd IPC".to_string()
+                    }),
             )
     }
 
@@ -477,11 +488,11 @@ impl LimniumApp {
 
     fn timeline_chart_snapshots(&mut self) -> Div {
         let snapshots = self.client.snapshots();
-        let times: Vec<u64> = snapshots.iter().map(|s| s.started_at_ms).collect();
+        let times: Vec<u64> = snapshots.iter().map(|s| s.created_ms).collect();
         let xs = timeline_layout(&times, 900.0, 24.0);
         let max_new = snapshots
             .iter()
-            .map(|s| s.new_bytes)
+            .map(|s| s.new_drops)
             .max()
             .unwrap_or(1)
             .max(1);
@@ -495,7 +506,7 @@ impl LimniumApp {
             .border_color(BORDER);
         for (i, x) in xs.iter().enumerate() {
             let snap = &snapshots[i];
-            let t = ((snap.new_bytes as f64) / (max_new as f64).max(1.0)).powf(0.4);
+            let t = ((snap.new_drops as f64) / (max_new as f64).max(1.0)).powf(0.4);
             let d = 8.0 + t * 16.0;
             let y = 12.0 + t * 30.0;
             let selected = self.tl_selected == Some(i);
@@ -566,12 +577,12 @@ impl LimniumApp {
         let lines = match selected {
             Some(s) => vec![
                 format!(
-                    "+{} new · {} files changed · {} s",
-                    fmt_bytes(s.new_bytes),
-                    s.changed_files,
-                    s.duration_secs
+                    "+{} new drops · {} files · {} s",
+                    s.new_drops,
+                    s.regular_files,
+                    s.duration_ms / 1_000
                 ),
-                format!("snapshot {}", s.id),
+                format!("snapshot {}", s.seq),
             ],
             None => vec!["select a snapshot dot — dot size shows new bytes".to_string()],
         };
@@ -837,7 +848,7 @@ impl LimniumApp {
 
     fn render_restore(&mut self, cx: &mut Context<Self>) -> Div {
         let snapshots = self.client.snapshots();
-        let snap_id = snapshots.get(self.restore_snapshot_ix).map_or(0, |s| s.id);
+        let snap_id = snapshots.get(self.restore_snapshot_ix).map_or(0, |s| s.seq);
         let listing = self.client.restore_listing(snap_id);
 
         let selected_bytes: u64 = self.selected_bytes(&listing, |r| r.size);

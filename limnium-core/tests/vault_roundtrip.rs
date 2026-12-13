@@ -284,3 +284,90 @@ fn journal_records_and_drains() {
     let reopened = ChangeJournal::open(&path).expect("reopen");
     assert_eq!(reopened.pending(), 1);
 }
+
+#[test]
+fn snapshot_tree_and_file_versions() {
+    let work = workdir("tree");
+    let vault_dir = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(src.join("docs")).expect("tree");
+
+    let a_v1 = pattern(100_000, 7);
+    let a_v2 = pattern(150_000, 8);
+    std::fs::write(src.join("docs/a.txt"), &a_v1).expect("a");
+    std::fs::write(src.join("docs/c.txt"), b"unchanged").expect("c");
+
+    let mut vault = Vault::open(&vault_dir).expect("open");
+    let opts = SnapshotOptions {
+        avg_chunk_size: Some(32_000),
+        ..SnapshotOptions::default()
+    };
+    vault.snapshot(&src, "v1", &opts).expect("snap 1");
+    std::fs::write(src.join("docs/a.txt"), &a_v2).expect("a v2");
+    std::fs::write(src.join("b.txt"), b"new at root").expect("b");
+    vault.snapshot(&src, "v2", &opts).expect("snap 2");
+
+    let tree = vault.snapshot_tree(2).expect("tree");
+    // Root: one dir + one new file.
+    assert_eq!(tree.children.len(), 2, "docs dir + b.txt");
+    let docs = tree
+        .children
+        .iter()
+        .find(|c| c.label == "docs")
+        .expect("docs node");
+    assert_eq!(docs.kind, limnium_core::NodeKind::Dir);
+    assert_eq!(docs.children.len(), 2);
+    let a = docs
+        .children
+        .iter()
+        .find(|c| c.label == "a.txt")
+        .expect("a.txt");
+    assert_eq!(a.size, 150_000);
+    assert!(a.carried_ratio < 0.5, "a.txt changed, so it is not carried");
+    let c = docs
+        .children
+        .iter()
+        .find(|c| c.label == "c.txt")
+        .expect("c.txt");
+    assert!(c.carried_ratio > 0.5, "c.txt unchanged: carried forward");
+    let b = tree
+        .children
+        .iter()
+        .find(|c| c.label == "b.txt")
+        .expect("b");
+    assert_eq!(b.kind, limnium_core::NodeKind::File);
+    // Directory sizes are summed bottom-up.
+    assert_eq!(docs.size, a_v2.len() as u64 + 9);
+    assert_eq!(tree.size, docs.size + b.size);
+
+    // Every revision of one path, oldest first, with size deltas.
+    let versions = vault.file_versions("docs/a.txt").expect("versions");
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].seq, 1);
+    assert_eq!(versions[0].size, 100_000);
+    assert_eq!(versions[0].delta_bytes, 0);
+    assert_eq!(versions[1].seq, 2);
+    assert_eq!(versions[1].size, 150_000);
+    assert_eq!(versions[1].delta_bytes, 50_000);
+    assert!(
+        vault
+            .file_versions("nope.txt")
+            .expect("versions")
+            .is_empty(),
+        "unknown paths have no revisions"
+    );
+
+    // Snapshot 1's tree still reflects v1.
+    let tree1 = vault.snapshot_tree(1).expect("tree 1");
+    let a1 = tree1
+        .children
+        .iter()
+        .find(|c| c.label == "docs")
+        .expect("docs")
+        .children
+        .iter()
+        .find(|c| c.label == "a.txt")
+        .expect("a.txt");
+    assert_eq!(a1.size, 100_000);
+    assert!(a1.carried_ratio < 0.5, "first snapshot has no carried base");
+}

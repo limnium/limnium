@@ -5,15 +5,9 @@
 //! seam (see docs/design/app-ux.md §8) — the daemon IPC client (#25)
 //! will replace the mock without screen redesign.
 
-mod geometry;
-mod model;
-mod screens;
-mod theme;
-mod widgets;
-
 use gpui::{prelude::*, px, size, App, Application, Bounds, WindowBounds, WindowOptions};
 
-use screens::LimniumApp;
+use limnium_app::screens::LimniumApp;
 
 fn main() {
     Application::new().run(|cx: &mut App| {

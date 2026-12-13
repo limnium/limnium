@@ -42,27 +42,11 @@ impl Screen {
     ];
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NodeKind {
-    Dir,
-    File,
-    /// Consolidated "smaller objects" group.
-    Group,
-}
+use std::path::Path;
+
+pub use limnium_core::{FileNode as TreeNode, FileVersion as VersionPoint, NodeKind};
 
 pub type Bytes = u64;
-
-/// Node payload for snapshot trees. Sizes are logical bytes.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TreeNode {
-    pub label: String,
-    pub size: Bytes,
-    pub kind: NodeKind,
-    /// Portion of this node carried forward by reference from the
-    /// previous snapshot (the incremental engine's zero-read story).
-    pub carried_ratio: f64,
-    pub children: Vec<TreeNode>,
-}
 
 pub fn dir(label: &str, size_mb: u64, carried: bool, children: Vec<TreeNode>) -> TreeNode {
     TreeNode {
@@ -84,15 +68,7 @@ pub fn file(label: &str, size: Bytes, carried: bool) -> TreeNode {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct SnapshotInfo {
-    pub id: u64,
-    /// Unix ms, for timeline scaling.
-    pub started_at_ms: u64,
-    pub new_bytes: Bytes,
-    pub changed_files: u64,
-    pub duration_secs: u64,
-}
+pub use limnium_core::SnapshotEntry as SnapshotInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
@@ -128,12 +104,6 @@ impl VaultStatus {
 }
 
 /// One revision of a file for the timeline's per-file mode.
-#[derive(Debug, Clone)]
-pub struct VersionPoint {
-    pub at_ms: u64,
-    pub size: Bytes,
-    pub delta_bytes: i64,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provenance {
@@ -250,6 +220,16 @@ pub trait VaultClient {
     fn review_clusters(&self) -> Vec<ReviewCluster>;
     fn costs(&self) -> Costs;
     fn restore_listing(&self, snapshot_id: u64) -> RestoreListing;
+    /// Trigger a restore through the daemon; `None` when this client
+    /// cannot restore (mock-only backends).
+    fn restore(&self, seq: u64, path: Option<&str>, to: &Path, overwrite: bool) -> Option<String> {
+        let _ = (seq, path, to, overwrite);
+        None
+    }
+    /// True when this client serves sample data (daemon unreachable).
+    fn offline(&self) -> bool {
+        false
+    }
 }
 
 /// Deterministic fixtures; every number is stable across runs so UI
@@ -278,26 +258,32 @@ impl VaultClient for MockClient {
         let base: u64 = 1_765_500_000_000; // fixed epoch ms for determinism
         let hour = 3_600_000u64;
         [
-            (0, 3_100_000_000u64, 812u64, 41u64),
-            (3, 210_000_000, 96, 9),
-            (7, 4_800_000_000, 1_402, 88),
-            (11, 95_000_000, 22, 4),
-            (15, 640_000_000, 210, 12),
-            (20, 12_400_000_000, 3_901, 190),
-            (26, 180_000_000, 41, 6),
-            (31, 2_900_000_000, 733, 25),
-            (38, 420_000_000, 88, 8),
-            (44, 51_000_000_000, 11_203, 640),
-            (52, 130_000_000, 30, 5),
-            (58, 880_000_000, 244, 14),
+            (0u64, 12u64, 812u64, 41u64),
+            (3, 96, 9, 9),
+            (7, 1_402, 88, 88),
+            (11, 22, 4, 4),
+            (15, 210, 12, 12),
+            (20, 3_901, 190, 190),
+            (26, 41, 6, 6),
+            (31, 733, 25, 25),
+            (38, 88, 8, 8),
+            (44, 11_203, 640, 640),
+            (52, 30, 5, 5),
+            (58, 244, 14, 14),
         ]
         .iter()
-        .map(|(h, new, files, dur)| SnapshotInfo {
-            id: base / 1000 + h * 3600,
-            started_at_ms: base - h * hour,
-            new_bytes: *new,
-            changed_files: *files,
-            duration_secs: *dur,
+        .map(|(h, drops, files, dur)| SnapshotInfo {
+            seq: 1 + *h,
+            root: format!("mock{h:04}"),
+            created_ms: base - h * hour,
+            tag: "sample".to_string(),
+            source: "~/Documents".to_string(),
+            manifest: format!("{:08}-mock{h:04}.lim", 1 + h),
+            new_slabs: drops / 8,
+            new_drops: *drops,
+            logical_bytes: 5_200_000_000_000 - h * 300_000_000,
+            regular_files: *files,
+            duration_ms: *dur * 1_000,
         })
         .collect()
     }
@@ -319,6 +305,7 @@ impl VaultClient for MockClient {
         .iter()
         .enumerate()
         .map(|(i, (size, delta))| VersionPoint {
+            seq: 1 + i as u64,
             at_ms: base - (8 - i as u64) * hour * 6,
             size: *size,
             delta_bytes: *delta,
