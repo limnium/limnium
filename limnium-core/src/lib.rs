@@ -5,6 +5,7 @@
 //! the CLI and the daemon (`limniumd`) expose the same functions; the
 //! GUI consumes the daemon's IPC, never this crate directly.
 
+pub mod consolidate;
 pub mod error;
 mod journal;
 mod lock;
@@ -12,6 +13,7 @@ pub mod restore;
 pub mod retention;
 pub mod vault;
 
+pub use consolidate::{analyze, AnalyzeReport, ExactGroup, FileMember, NearCluster};
 pub use error::{Result, VaultError};
 pub use journal::ChangeJournal;
 pub use retention::{keep_set, RetentionPolicy};
