@@ -506,3 +506,56 @@ fn consolidate_analyze_finds_exact_and_near_duplicates() {
     assert!(report.near_clusters[0].max_jaccard >= 0.25);
     assert!(report.near_clusters[0].shared_drops >= 1);
 }
+
+#[test]
+fn restore_listing_reports_versions_and_last_change() {
+    let work = workdir("listing");
+    let vault_dir = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(src.join("docs")).expect("tree");
+
+    let mut vault = Vault::open(&vault_dir).expect("open");
+    let stable = pattern(64_000, 5);
+    std::fs::write(src.join("docs/stable.txt"), &stable).expect("write");
+    std::fs::write(src.join("changing.txt"), b"v1").expect("write");
+    vault
+        .snapshot(&src, "s1", &SnapshotOptions::default())
+        .expect("snap 1");
+
+    std::fs::write(src.join("changing.txt"), b"version two now").expect("write");
+    vault
+        .snapshot(&src, "s2", &SnapshotOptions::default())
+        .expect("snap 2");
+
+    let listing = vault.restore_listing(2).expect("listing");
+    assert_eq!(listing.seq, 2);
+    let stable_row = listing
+        .rows
+        .iter()
+        .find(|r| r.path == "docs/stable.txt")
+        .expect("stable row");
+    assert_eq!(stable_row.versions, 2);
+    assert_eq!(stable_row.kind, limnium_core::NodeKind::File);
+    // Unchanged since snapshot 1: last change is snapshot 1's time.
+    let snap1_ms = vault.snapshots()[0].created_ms;
+    assert_eq!(stable_row.last_change_ms, snap1_ms);
+
+    let changed_row = listing
+        .rows
+        .iter()
+        .find(|r| r.path == "changing.txt")
+        .expect("changed row");
+    assert_eq!(changed_row.versions, 2);
+    assert_eq!(changed_row.size, 15);
+    assert_eq!(changed_row.last_change_ms, vault.snapshots()[1].created_ms);
+
+    let listing1 = vault.restore_listing(1).expect("listing 1");
+    let changed1 = listing1
+        .rows
+        .iter()
+        .find(|r| r.path == "changing.txt")
+        .expect("v1 row");
+    assert_eq!(changed1.size, 2);
+
+    assert!(vault.restore_listing(99).is_err(), "unknown seq fails");
+}

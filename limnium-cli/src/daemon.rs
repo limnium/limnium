@@ -265,6 +265,13 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
                 Err(e) => Reply::err(e.to_string()),
             }
         }
+        Request::RestoreListing { seq } => match state.vault.restore_listing(*seq) {
+            Ok(listing) => match serde_json::to_value(&listing) {
+                Ok(value) => Reply::ok(value),
+                Err(e) => Reply::err(e.to_string()),
+            },
+            Err(e) => Reply::err(e.to_string()),
+        },
         Request::Shutdown => {
             state.shutdown = true;
             Reply::ok(serde_json::json!({"shutdown": true}))

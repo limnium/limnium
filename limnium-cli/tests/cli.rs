@@ -339,6 +339,22 @@ fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
     assert_eq!(analyze["snapshots_scanned"], 2);
     assert_eq!(analyze["files_scanned"], 2);
     assert_eq!(analyze["near_clusters"].as_array().map_or(0, Vec::len), 0);
+
+    let listing = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::RestoreListing { seq: latest },
+    )
+    .expect("listing");
+    assert!(listing.ok, "restore listing over IPC: {listing:?}");
+    let listing = listing.result.expect("listing result");
+    assert_eq!(listing["seq"], latest);
+    let rows = listing["rows"].as_array().expect("rows");
+    assert!(
+        rows.iter().any(|r| r["path"] == "data.bin"),
+        "listing must contain data.bin: {listing}"
+    );
+    let data_row = rows.iter().find(|r| r["path"] == "data.bin").expect("row");
+    assert!(data_row["versions"].as_u64().unwrap_or(0) >= 2);
 }
 
 /// SIGKILL the daemon mid-snapshot, repeatedly; the vault must stay

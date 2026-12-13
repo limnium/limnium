@@ -207,6 +207,27 @@ impl VaultClient for DaemonClient {
     }
 
     fn restore_listing(&self, snapshot_id: u64) -> RestoreListing {
+        #[cfg(unix)]
+        if let Some(value) = self.call(&Request::RestoreListing { seq: snapshot_id }) {
+            if let Ok(report) = serde_json::from_value::<limnium_core::RestoreListingReport>(value)
+            {
+                return RestoreListing {
+                    snapshot_id: report.seq,
+                    rows: report
+                        .rows
+                        .iter()
+                        .map(|row| crate::model::RestoreRow {
+                            name: row.path.clone(),
+                            kind: row.kind,
+                            size: row.size,
+                            versions: row.versions,
+                            last_change: relative_ago(row.last_change_ms),
+                            cold_bytes: 0, // tier transitions (#18/#2) land later
+                        })
+                        .collect(),
+                };
+            }
+        }
         self.mock.restore_listing(snapshot_id)
     }
 
@@ -265,4 +286,17 @@ pub fn pick() -> (Box<dyn VaultClient>, bool) {
         return (Box::new(client), false);
     }
     (Box::new(MockClient), true)
+}
+
+/// Human "time ago" for listing rows; deterministic, no locale.
+#[cfg(unix)]
+fn relative_ago(unix_ms: u64) -> String {
+    let secs = limnium_core::now_ms().saturating_sub(unix_ms) / 1_000;
+    match secs {
+        0 => "just now".to_string(),
+        s if s < 60 => format!("{s} s ago"),
+        m if m < 3_600 => format!("{} m ago", m / 60),
+        h if h < 86_400 => format!("{} h ago", h / 3_600),
+        d => format!("{} d ago", d / 86_400),
+    }
 }

@@ -144,6 +144,26 @@ pub struct Vault {
     _lock: LockGuard,
 }
 
+/// One row of a snapshot's flat listing (GUI restore browser).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ListingRow {
+    pub path: String,
+    pub kind: NodeKind,
+    pub size: u64,
+    /// Snapshots containing this path.
+    pub versions: u64,
+    /// When this content last changed (oldest snapshot of the current
+    /// size run), unix ms.
+    pub last_change_ms: u64,
+}
+
+/// A snapshot's flat listing for the GUI restore browser.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RestoreListingReport {
+    pub seq: u64,
+    pub rows: Vec<ListingRow>,
+}
+
 impl Vault {
     /// Create (or open) the vault at `dir`, taking the single-writer
     /// lock.
@@ -761,6 +781,61 @@ impl Vault {
             });
         }
         Ok(versions)
+    }
+
+    /// Flat listing of a snapshot for the GUI restore browser: every
+    /// path with its size, how many snapshots contain it, and when its
+    /// content last changed. One pass over the catalog's manifests —
+    /// zero slab reads.
+    pub fn restore_listing(&self, seq: u64) -> Result<RestoreListingReport> {
+        if !self.catalog.snapshots.iter().any(|e| e.seq == seq) {
+            return Err(VaultError::SnapshotNotFound(seq));
+        }
+        // Newest → oldest: the first sight of a path is its newest
+        // state; each older snapshot whose size differs marks the
+        // change point for everything newer.
+        let mut seen: std::collections::BTreeMap<String, (u64, Option<u64>, u64)> =
+            std::collections::BTreeMap::new();
+        for entry in self.catalog.snapshots.iter().rev() {
+            let manifest = self.manifest_bytes(entry.seq)?;
+            let (blob, root_inode) = parse_manifest(&manifest)?;
+            for (path, item) in query::path_map(&blob, root_inode)? {
+                let key = path.to_string_lossy().replace('\\', "/");
+                let slot = seen.entry(key).or_insert((0, None, entry.created_ms));
+                slot.0 += 1;
+                // Same size as the newer snapshot: the current content
+                // already existed here — the change point moves older.
+                // Different size: the change happened after this
+                // snapshot; keep the newer time.
+                if slot.1.is_some_and(|newer| newer == item.size) {
+                    slot.2 = entry.created_ms;
+                }
+                slot.1 = Some(item.size);
+            }
+        }
+        let manifest = self.manifest_bytes(seq)?;
+        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let rows = query::path_map(&blob, root_inode)?
+            .into_iter()
+            .filter(|(path, _)| !path.as_os_str().is_empty())
+            .map(|(path, item)| {
+                let key = path.to_string_lossy().replace('\\', "/");
+                let (versions, _, last_change_ms) = seen.get(&key).copied().unwrap_or((1, None, 0));
+                let kind = if item.mode & 0o170_000 == 0o040_000 {
+                    NodeKind::Dir
+                } else {
+                    NodeKind::File
+                };
+                ListingRow {
+                    path: key,
+                    kind,
+                    size: item.size,
+                    versions,
+                    last_change_ms,
+                }
+            })
+            .collect();
+        Ok(RestoreListingReport { seq, rows })
     }
 }
 
