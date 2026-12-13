@@ -1,0 +1,64 @@
+# cargo-deny configuration
+#
+# Hard-fails CI if any disallowed license appears anywhere in the
+# dependency tree. Mirrors the limnifs engine's GPL boundary:
+# MIT/Apache-2.0/BSD/ISC are fine; GPL/AGPL/LGPL/CC-BY-SA are not.
+
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "CC0-1.0",
+    # Owner-approved for the gpui tree (limnium-app). Zlib and
+    # MPL-2.0 on 2026-12-12; NCSA on 2026-12-13 with the gpui 0.2.2
+    # pin. All permissive or file-level weak copyleft, usable in an
+    # Apache-2.0 product — the boundary's purpose (no GPL anywhere)
+    # is intact. Prune these if the app ever drops gpui.
+    "Zlib",       # foldhash
+    "MPL-2.0",    # dwrote, cbindgen (gpui 0.3.x build-dep)
+    "NCSA",       # LLVM-style permissive, via gpui 0.2.2
+]
+confidence-threshold = 0.93
+exceptions = []
+
+[[licenses.clarify]]
+name = "ring"
+version = "*"
+expression = "MIT AND ISC AND OpenSSL"
+license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[advisories]
+# Every entry below is an `unmaintained` notice (none is a
+# vulnerability) and every one enters exclusively through gpui 0.2.2's
+# subtree. Owner-approved 2026-12-13 with the gpui 0.2.2 pin. This
+# list must be re-derived (not extended) whenever gpui is re-pinned.
+ignore = [
+    { id = "RUSTSEC-2025-0052", reason = "async-std via gpui_http_client (zed-async-tar)" },
+    { id = "RUSTSEC-2024-0384", reason = "instant via futures-lite (gpui_util)" },
+    { id = "RUSTSEC-2024-0436", reason = "paste via metal and rav1e (gpui, image)" },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils via async-std" },
+    { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 via gpui's Linux a11y stack" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile via gpui_http_client" },
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz via gpui text shaping" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant via gpui's Linux a11y stack" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names via gpui's Linux a11y stack" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via gpui's Linux a11y stack" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser via gpui font stack (fontdb)" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

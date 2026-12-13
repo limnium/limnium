@@ -1,0 +1,51 @@
+name: App CI
+
+# macOS-first (the app is a GPUI desktop client; Windows GUI follows
+# the CLI/daemon). Runs only when app-relevant paths change so the
+# heavy gpui build never gates CLI-only work (cli.yml).
+on:
+  push:
+    branches: [main]
+    paths:
+      - "limnium-app/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/app.yml"
+  pull_request:
+    paths:
+      - "limnium-app/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/app.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS build
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: app-macos
+      - name: cargo clippy
+        run: cargo clippy -p limnium-app --all-targets -- -D warnings
+      - name: cargo build
+        run: cargo build -p limnium-app

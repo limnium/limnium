@@ -1,0 +1,15 @@
+[package]
+name = "limnium-app"
+description = "Limnium desktop app (GPUI) — a replaceable client of limniumd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+gpui.workspace = true
+
+[lints]
+workspace = true
