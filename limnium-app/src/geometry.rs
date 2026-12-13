@@ -354,7 +354,7 @@ mod tests {
         assert!((xs[2] - 876.0).abs() < 1e-9);
         assert!(xs[0] < xs[1] && xs[1] < xs[2]);
         assert_eq!(timeline_layout(&[7], 900.0, 24.0), vec![450.0]);
-        assert!(timeline_layout(&[], 900.0, 24.0).is_empty());
+        assert_eq!(timeline_layout(&[], 900.0, 24.0).len(), 0);
     }
 
     #[test]
