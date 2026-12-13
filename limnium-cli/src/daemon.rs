@@ -256,6 +256,15 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
                 Err(e) => Reply::err(e.to_string()),
             }
         }
+        Request::Analyze { seqs, min_jaccard } => {
+            match limnium_core::analyze(&state.vault, seqs, *min_jaccard) {
+                Ok(report) => match serde_json::to_value(&report) {
+                    Ok(value) => Reply::ok(value),
+                    Err(e) => Reply::err(e.to_string()),
+                },
+                Err(e) => Reply::err(e.to_string()),
+            }
+        }
         Request::Shutdown => {
             state.shutdown = true;
             Reply::ok(serde_json::json!({"shutdown": true}))

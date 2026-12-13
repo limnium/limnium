@@ -3,11 +3,13 @@
 
 use std::path::{Path, PathBuf};
 
+use limnium_cli::fmtutil::fmt_time;
 use limnium_cli::ipc::{self, Request};
-use limnium_core::{FileNode, FileVersion, SnapshotEntry};
+use limnium_core::{AnalyzeReport, FileNode, FileVersion, SnapshotEntry};
 
 use crate::model::{
-    Costs, MockClient, RestoreListing, ReviewCluster, ReviewSummary, VaultClient, VaultStatus,
+    Costs, Evidence, MockClient, Policy, Provenance, RestoreListing, ReviewCluster, ReviewSummary,
+    Variant, VaultClient, VaultStatus,
 };
 
 /// Client backed by a running `limniumd`. Screen data that the daemon
@@ -40,6 +42,17 @@ impl DaemonClient {
             .ok()
             .filter(|r| r.ok)
             .and_then(|r| r.result)
+    }
+
+    /// Live consolidation analysis (#28); `None` when the daemon is
+    /// unreachable.
+    #[cfg(unix)]
+    fn analyze(&self) -> Option<AnalyzeReport> {
+        let value = self.call(&Request::Analyze {
+            seqs: Vec::new(),
+            min_jaccard: 0.25,
+        })?;
+        serde_json::from_value(value).ok()
     }
 }
 
@@ -115,10 +128,77 @@ impl VaultClient for DaemonClient {
     }
 
     fn review_summary(&self) -> ReviewSummary {
+        #[cfg(unix)]
+        if let Some(report) = self.analyze() {
+            let similar_bytes = report
+                .near_clusters
+                .iter()
+                .map(|c| {
+                    let total: u64 = c.members.iter().map(|m| m.size).sum();
+                    let largest = c.members.iter().map(|m| m.size).max().unwrap_or(0);
+                    total.saturating_sub(largest)
+                })
+                .sum();
+            return ReviewSummary {
+                exact_groups: report.exact_groups.len() as u64,
+                exact_bytes: report.reclaimable_exact_bytes,
+                similar_clusters: report.near_clusters.len() as u64,
+                similar_bytes,
+                unique_bytes: self.status().logical_bytes,
+                // Path reconstruction (#28 --reconstruct) lands later;
+                // zero is the honest value until then.
+                recovered_files_with_path: 0,
+            };
+        }
         self.mock.review_summary()
     }
 
     fn review_clusters(&self) -> Vec<ReviewCluster> {
+        #[cfg(unix)]
+        if let Some(report) = self.analyze() {
+            return report
+                .near_clusters
+                .iter()
+                .enumerate()
+                .map(|(i, cluster)| {
+                    let mut variants: Vec<Variant> = cluster
+                        .members
+                        .iter()
+                        .map(|m| Variant {
+                            source: m.tag.clone(),
+                            path: m.path.clone(),
+                            size: m.size,
+                            modified: fmt_time(m.mtime_ns / 1_000_000),
+                            provenance: if m.tag.contains("recover") {
+                                Provenance::Untrusted
+                            } else {
+                                Provenance::Known
+                            },
+                        })
+                        .collect();
+                    variants.sort_by_key(|a| std::cmp::Reverse(a.size));
+                    let same_size = variants.iter().all(|v| v.size == variants[0].size);
+                    ReviewCluster {
+                        id: (i + 1) as u64,
+                        variants,
+                        shared_chunk_ratio: cluster.max_jaccard,
+                        suggested: if same_size {
+                            Policy::NewestWins
+                        } else {
+                            Policy::LargestWins
+                        },
+                        evidence: vec![Evidence {
+                            kind: "chunks".to_string(),
+                            detail: format!(
+                                "{} shared chunks · similarity {:.0}%",
+                                cluster.shared_drops,
+                                cluster.max_jaccard * 100.0,
+                            ),
+                        }],
+                    }
+                })
+                .collect();
+        }
         self.mock.review_clusters()
     }
 
