@@ -139,9 +139,16 @@ fn restore_metadata(out_path: &Path, entry: &PathEntry) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let secs = (entry.mtime_ns / 1_000_000_000) as i64;
-        let nanos = (entry.mtime_ns % 1_000_000_000) as u32;
-        filetime::set_file_mtime(out_path, filetime::FileTime::from_unix_time(secs, nanos)).ok();
+        use std::time::{Duration, SystemTime};
+        let modified = SystemTime::UNIX_EPOCH
+            + Duration::new(
+                entry.mtime_ns / 1_000_000_000,
+                (entry.mtime_ns % 1_000_000_000) as u32,
+            );
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(out_path) {
+            file.set_times(fs::FileTimes::new().set_modified(modified))
+                .ok();
+        }
         if let Ok(meta) = fs::metadata(out_path) {
             let mut perms = meta.permissions();
             perms.set_mode(entry.mode & 0o7_777);

@@ -3274,7 +3274,6 @@ dependencies = [
 name = "limnium-core"
 version = "0.1.0"
 dependencies = [
- "filetime",
  "fs2",
  "limnifs-core",
  "limnifs-format",
