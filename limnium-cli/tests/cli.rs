@@ -261,6 +261,8 @@ fn daemon_serves_ipc_and_schedules() {
         "the requested backup must land"
     );
 
+    assert_gui_ipc_screens(&work, &vault, &src, initial + 1);
+
     // Shutdown closes cleanly and removes the socket.
     let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
     while socket.exists() {
@@ -282,11 +284,8 @@ fn daemon_serves_ipc_and_schedules() {
 /// The GUI's screens over IPC: tree, file versions, byte-exact restore.
 #[cfg(unix)]
 fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
-    let tree = limnium_cli::ipc::call(
-        vault,
-        &limnium_cli::ipc::Request::Tree { seq: latest },
-    )
-    .expect("tree");
+    let tree = limnium_cli::ipc::call(vault, &limnium_cli::ipc::Request::Tree { seq: latest })
+        .expect("tree");
     assert!(tree.ok);
     let tree = tree.result.expect("tree result");
     assert!(
