@@ -1,8 +1,10 @@
 //! Local IPC between clients (`limnium`, the GUI) and `limniumd`:
 //! JSON lines over a Unix domain socket beside the vault (#25).
 
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
