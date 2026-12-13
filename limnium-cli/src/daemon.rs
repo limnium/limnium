@@ -333,6 +333,7 @@ fn start_watchers(
     watchers
 }
 
+#[cfg(unix)]
 fn telemetry(event: &str, value: serde_json::Value) {
     let line = serde_json::json!({"event": event, "ts_ms": limnium_core::now_ms()});
     let merged = match (line, value) {
@@ -350,6 +351,7 @@ fn telemetry(event: &str, value: serde_json::Value) {
     let _ = out.flush();
 }
 
+#[cfg(unix)]
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
