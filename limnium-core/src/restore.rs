@@ -138,27 +138,26 @@ fn write_sliced(
 /// mtime and permission bits — the degree of metadata fidelity a
 /// userspace restore allows (#23).
 fn restore_metadata(out_path: &Path, entry: &PathEntry) {
+    // mtime: std::fs::FileTimes on every platform (#23).
+    let modified = std::time::SystemTime::UNIX_EPOCH
+        + std::time::Duration::new(
+            entry.mtime_ns / 1_000_000_000,
+            (entry.mtime_ns % 1_000_000_000) as u32,
+        );
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(out_path) {
+        file.set_times(fs::FileTimes::new().set_modified(modified))
+            .ok();
+    }
+    // Permission bits: unix-only today.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{Duration, SystemTime};
-        let modified = SystemTime::UNIX_EPOCH
-            + Duration::new(
-                entry.mtime_ns / 1_000_000_000,
-                (entry.mtime_ns % 1_000_000_000) as u32,
-            );
-        if let Ok(file) = fs::OpenOptions::new().write(true).open(out_path) {
-            file.set_times(fs::FileTimes::new().set_modified(modified))
-                .ok();
-        }
         if let Ok(meta) = fs::metadata(out_path) {
             let mut perms = meta.permissions();
             perms.set_mode(entry.mode & 0o7_777);
             fs::set_permissions(out_path, perms).ok();
         }
     }
-    #[cfg(not(unix))]
-    let _ = (out_path, entry);
 }
 
 /// `path` relative to `prefix`, or `None` when outside the subtree.

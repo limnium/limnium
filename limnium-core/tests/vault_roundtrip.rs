@@ -107,10 +107,11 @@ fn incremental_roundtrip_restore_verify_and_lock() {
         std::fs::read(r1.join("sub/small.txt")).expect("r1 small"),
         small
     );
-    assert_eq!(
-        mtime_secs(&r1.join("sub/small.txt")),
-        small_mtime,
-        "mtime must be restored"
+    // NTFS rounds mtimes; assert within filesystem granularity.
+    let restored_mtime = mtime_secs(&r1.join("sub/small.txt"));
+    assert!(
+        (restored_mtime - small_mtime).abs() <= 2,
+        "mtime must be restored (±2 s): {restored_mtime} vs {small_mtime}"
     );
 
     // Restore snapshot 3.
