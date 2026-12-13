@@ -101,7 +101,7 @@ struct Catalog {
 /// Per-snapshot knobs. Carry-forward is the incremental engine's
 /// stat-prefilter (#16): unchanged files are referenced without being
 /// read.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct SnapshotOptions {
     pub carry_forward: bool,
     pub capture_extended_metadata: bool,
@@ -110,6 +110,9 @@ pub struct SnapshotOptions {
     /// snapshot speed; VM images and frequently-edited large files
     /// want 64–128 KiB.
     pub avg_chunk_size: Option<u32>,
+    /// Engine compression profile (`max-speed`, `balanced`,
+    /// `max-ratio-fast`, `max-ratio`, `competitive`; `None` = engine default).
+    pub profile: Option<String>,
 }
 
 impl Default for SnapshotOptions {
@@ -118,6 +121,7 @@ impl Default for SnapshotOptions {
             carry_forward: true,
             capture_extended_metadata: true,
             avg_chunk_size: None,
+            profile: None,
         }
     }
 }
@@ -216,7 +220,11 @@ impl Vault {
             .map(|e| self.manifest_bytes(e.seq))
             .transpose()?;
 
-        let mut config = WriteConfig::default_v0_1();
+        let mut config = match opts.profile.as_deref() {
+            Some(name) => WriteConfig::from_profile(name)
+                .ok_or_else(|| VaultError::Corrupt(format!("unknown profile: {name}")))?,
+            None => WriteConfig::default_v0_1(),
+        };
         config.carry_forward = opts.carry_forward;
         config.capture_extended_metadata = opts.capture_extended_metadata;
         if let Some(avg) = opts.avg_chunk_size {

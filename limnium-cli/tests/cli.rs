@@ -582,3 +582,37 @@ fn consolidate_analyze_cli_reports_exact_and_near_dups() {
     assert_eq!(report["exact_groups"].as_array().map_or(0, Vec::len), 1);
     assert_eq!(report["near_clusters"].as_array().map_or(0, Vec::len), 1);
 }
+
+#[test]
+fn backup_accepts_engine_profile_and_rejects_unknown() {
+    let work = workdir("profile");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("notes.txt"), "hello ratio ladder\n".repeat(400)).expect("write");
+
+    run_bin(&["init"], &vault, None);
+    run_bin(
+        &[
+            "backup",
+            src.to_str().expect("utf8"),
+            "--profile",
+            "max-ratio-fast",
+        ],
+        &vault,
+        None,
+    );
+
+    let bad = Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args([
+            "backup",
+            src.to_str().expect("utf8"),
+            "--profile",
+            "not-a-profile",
+        ])
+        .env("LIMNIUM_VAULT", &vault)
+        .output()
+        .expect("spawn");
+    assert!(!bad.status.success(), "unknown profile must fail cleanly");
+}
