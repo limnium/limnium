@@ -1,37 +1,33 @@
 //! `limnium-app` — the GPUI desktop client. A replaceable client of
 //! `limniumd`, never a second implementation of vault logic.
+//!
+//! Current state: the UI shell with mock data behind the `VaultClient`
+//! seam (see docs/design/app-ux.md §8) — the daemon IPC client (#25)
+//! will replace the mock without screen redesign.
 
-use gpui::{
-    div, prelude::*, px, rgb, size, App, Application, Bounds, Context, Window, WindowBounds,
-    WindowOptions,
-};
+mod geometry;
+mod model;
+mod screens;
+mod theme;
+mod widgets;
 
-struct LimniumWindow;
+use gpui::{prelude::*, px, size, App, Application, Bounds, WindowBounds, WindowOptions};
 
-impl Render for LimniumWindow {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .justify_center()
-            .items_center()
-            .bg(rgb(0x10_14_18))
-            .text_xl()
-            .text_color(rgb(0xdf_e6_ee))
-            .child("Limnium — the place of the lake")
-    }
-}
+use screens::LimniumApp;
 
 fn main() {
     Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(640.), px(400.)), cx);
+        let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("Limnium".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| LimniumWindow),
+            |_, cx| cx.new(|_| LimniumApp::new()),
         )
         .unwrap();
         cx.activate(true);
