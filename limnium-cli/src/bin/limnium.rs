@@ -35,6 +35,16 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(Clone, Copy, Subcommand)]
+enum DaemonAction {
+    /// Install and start the service (launchd on macOS, systemd on Linux).
+    Install,
+    /// Stop and remove the service.
+    Uninstall,
+    /// Report whether the service is installed and loaded.
+    Status,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Create the vault if it does not exist.
@@ -83,6 +93,11 @@ enum Cmd {
         sample: Option<usize>,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+    },
+    /// Install, remove, or inspect the daemon's system service.
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
     },
     /// Configure the daemon's schedule (`<vault>/daemon.json`).
     Schedule {
@@ -159,6 +174,7 @@ fn main() -> ExitCode {
             }))
         }),
         Cmd::Schedule { source, rpo, list } => schedule(&vault_dir, source, rpo, list),
+        Cmd::Daemon { action } => daemon_service(&vault_dir, action),
     };
 
     match result {
@@ -264,6 +280,30 @@ fn schedule(
         "sources": cfg.sources.len(),
         "rpo_secs": cfg.rpo_secs,
     }))
+}
+
+fn daemon_service(vault_dir: &Path, action: DaemonAction) -> CmdResult {
+    let service = limnium_cli::service::Service::detect();
+    let message = match action {
+        DaemonAction::Install => {
+            let exe = std::env::current_exe()?;
+            service.install(&exe, vault_dir)?
+        }
+        DaemonAction::Uninstall => service.uninstall()?,
+        DaemonAction::Status => {
+            let (installed, state) = service.status();
+            format!(
+                "service {}: {}",
+                if installed {
+                    "installed"
+                } else {
+                    "not installed"
+                },
+                state
+            )
+        }
+    };
+    Ok(serde_json::json!({"message": message}))
 }
 
 fn default_vault_dir() -> PathBuf {
@@ -376,6 +416,9 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
                 failed,
             );
         }
+        "daemon" => {
+            println!("{}", value["message"].as_str().unwrap_or("?"));
+        }
         "schedule" => {
             let Some(sources) = value["sources"].as_array() else {
                 return;
@@ -407,5 +450,6 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Prune { .. } => "prune",
         Cmd::Verify { .. } => "verify",
         Cmd::Schedule { .. } => "schedule",
+        Cmd::Daemon { .. } => "daemon",
     }
 }
