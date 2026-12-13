@@ -457,3 +457,71 @@ fn assert_every_snapshot_restores(work: &Path, vault: &Path, src: &Path) {
         );
     }
 }
+
+#[test]
+fn retention_policy_dry_run_and_apply() {
+    let work = workdir("retention");
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+
+    run_bin(&["init"], &vault, None);
+    for round in 1..=4_u8 {
+        std::fs::write(src.join("f.bin"), vec![round; 32 * 1024]).expect("write");
+        run_bin(
+            &["backup", src.to_str().expect("utf8"), "--chunk-kb", "64"],
+            &vault,
+            None,
+        );
+    }
+
+    // Dry-run with keep-latest 1 + hold 2: preview reports #1,#3 to delete
+    // and leaves the vault untouched.
+    let out = run_bin(
+        &[
+            "prune",
+            "--dry-run",
+            "--keep-latest",
+            "1",
+            "--hold",
+            "2",
+            "--json",
+        ],
+        &vault,
+        None,
+    );
+    let preview: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("preview json");
+    let del: Vec<u64> = preview["delete"]
+        .as_array()
+        .expect("delete")
+        .iter()
+        .filter_map(|e| e["seq"].as_u64())
+        .collect();
+    assert_eq!(del, vec![1, 3]);
+
+    // Persist policy via `limnium retention` and apply via `limnium prune`.
+    run_bin(
+        &["retention", "--keep-latest", "1", "--hold", "2"],
+        &vault,
+        None,
+    );
+    let out = run_bin(&["prune", "--json"], &vault, None);
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("prune json");
+    assert_eq!(report["pruned_snapshots"], 2);
+
+    let out = run_bin(&["snapshots", "--json"], &vault, None);
+    let snaps: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("snaps json");
+    let kept: Vec<u64> = snaps
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(|e| e["seq"].as_u64())
+        .collect();
+    assert_eq!(kept, vec![2, 4]);
+}

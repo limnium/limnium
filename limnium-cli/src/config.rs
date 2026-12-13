@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use limnium_core::error::{Result, VaultError};
+use limnium_core::RetentionPolicy;
 
 const CONFIG_FILE: &str = "daemon.json";
 
@@ -28,6 +29,9 @@ pub struct DaemonConfig {
     pub sources: Vec<Source>,
     #[serde(default = "default_rpo")]
     pub rpo_secs: u64,
+    /// Retention applied automatically after each snapshot (#18).
+    #[serde(default)]
+    pub retention: Option<RetentionPolicy>,
 }
 
 fn default_rpo() -> u64 {
@@ -39,6 +43,7 @@ impl Default for DaemonConfig {
         Self {
             sources: Vec::new(),
             rpo_secs: default_rpo(),
+            retention: None,
         }
     }
 }
