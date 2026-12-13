@@ -37,6 +37,12 @@ pub enum Request {
         to: String,
         overwrite: bool,
     },
+    /// Exact-duplicate and near-duplicate clustering across snapshots
+    /// (GUI Review screen; pure vault read).
+    Analyze {
+        seqs: Vec<u64>,
+        min_jaccard: f64,
+    },
     Shutdown,
 }
 

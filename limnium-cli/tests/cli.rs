@@ -325,6 +325,20 @@ fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
         std::fs::read(src.join("data.bin")).expect("source bytes"),
         "IPC restore must be byte-exact"
     );
+
+    let analyze = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::Analyze {
+            seqs: Vec::new(),
+            min_jaccard: 0.25,
+        },
+    )
+    .expect("analyze");
+    assert!(analyze.ok, "analyze over IPC: {analyze:?}");
+    let analyze = analyze.result.expect("analyze result");
+    assert_eq!(analyze["snapshots_scanned"], 2);
+    assert_eq!(analyze["files_scanned"], 2);
+    assert_eq!(analyze["near_clusters"].as_array().map_or(0, Vec::len), 0);
 }
 
 /// SIGKILL the daemon mid-snapshot, repeatedly; the vault must stay

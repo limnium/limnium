@@ -9,13 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use limnifs_core::inode::ContentHandle;
 use limnifs_core::query::{drop_overlap, file_drops, path_map};
 use limnifs_format::DropId;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::vault::{parse_manifest, Vault};
 
 /// One file occurrence inside a snapshot.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileMember {
     pub seq: u64,
     pub tag: String,
@@ -26,7 +26,7 @@ pub struct FileMember {
 }
 
 /// Files with identical content across one or more snapshots.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExactGroup {
     pub size: u64,
     pub members: Vec<FileMember>,
@@ -34,7 +34,7 @@ pub struct ExactGroup {
 
 /// Files that share content-defined chunks (`min_jaccard <= jaccard < 1.0`)
 /// without being byte-identical.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NearCluster {
     pub min_jaccard: f64,
     pub max_jaccard: f64,
@@ -43,7 +43,7 @@ pub struct NearCluster {
 }
 
 /// Result of `analyze`: exact duplicates + near-duplicate clusters.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AnalyzeReport {
     pub snapshots_scanned: usize,
     pub files_scanned: usize,
