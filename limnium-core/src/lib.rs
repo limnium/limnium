@@ -18,6 +18,6 @@ pub use error::{Result, VaultError};
 pub use journal::ChangeJournal;
 pub use retention::{keep_set, RetentionPolicy};
 pub use vault::{
-    now_ms, parse_manifest, FileNode, FileVersion, NodeKind, PrunePreview, PruneReport,
-    SnapshotEntry, SnapshotOptions, Vault, VaultStatusReport,
+    now_ms, parse_manifest, FileNode, FileVersion, ListingRow, NodeKind, PrunePreview, PruneReport,
+    RestoreListingReport, SnapshotEntry, SnapshotOptions, Vault, VaultStatusReport,
 };

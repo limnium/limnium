@@ -43,6 +43,10 @@ pub enum Request {
         seqs: Vec<u64>,
         min_jaccard: f64,
     },
+    /// Flat listing of a snapshot for the GUI restore browser.
+    RestoreListing {
+        seq: u64,
+    },
     Shutdown,
 }
 
