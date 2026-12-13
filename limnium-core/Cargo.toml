@@ -1,0 +1,18 @@
+[package]
+name = "limnium-core"
+description = "Limnium vault logic — consolidate, serve, agent, prune, retention"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+# Dev-only until the vault modules (#16/#17) use the engine in lib
+# code; the smoke test exercises it now, and cargo-deny scans
+# dev-dependencies, so the license boundary already holds.
+[dev-dependencies]
+limnifs-core.workspace = true
+
+[lints]
+workspace = true

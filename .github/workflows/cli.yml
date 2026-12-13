@@ -1,0 +1,115 @@
+name: CLI CI
+
+# Path-filtered: limnium-app changes never slow CLI CI — the app has
+# its own workflow (app.yml). Workspace-level files (Cargo.toml,
+# Cargo.lock) are not ignored, so dependency-graph changes still gate
+# here, including the license scan below.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "limnium-app/**"
+  pull_request:
+    paths-ignore:
+      - "limnium-app/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cli-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+  deny:
+    name: License scan (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Scans the whole workspace graph (limnium-app's gpui tree
+      # included) so the GPL boundary holds everywhere. Options live
+      # in deny.toml ([graph] all-features), keeping this invocation
+      # portable across cargo-deny versions.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  clippy:
+    name: Clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy-${{ matrix.os }}
+      - name: cargo clippy
+        run: cargo clippy --workspace --exclude limnium-app --all-targets -- -D warnings
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.os }}
+      - name: cargo test
+        run: cargo test --workspace --exclude limnium-app
+
+  msrv:
+    # The declared 1.85 floor (matches the engine) enforced on every
+    # PR, on every platform — OS-specific cfg branches must not
+    # quietly require a newer compiler.
+    name: MSRV 1.85 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.85
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-${{ matrix.os }}
+      - name: cargo check
+        run: cargo check --workspace --exclude limnium-app --all-targets

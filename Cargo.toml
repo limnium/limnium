@@ -1,0 +1,44 @@
+[workspace]
+members = ["limnium-core", "limnium-cli", "limnium-app"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/limnium/limnium"
+homepage = "https://limnium.com"
+
+[workspace.lints.rust]
+# Mirrors the limnifs engine: `deny` (not `forbid`) so an audited,
+# platform-specific unsafe operation can carry a targeted allow with
+# a SAFETY comment.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_lossless = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+return_self_not_must_use = "allow"
+
+[workspace.dependencies]
+limnium-core = { path = "limnium-core", version = "0.1.0" }
+# The engine comes from crates.io — never a path dependency, never
+# modified in this repo; engine issues go to limnifs/limnifs.
+limnifs-core = "0.3"
+# Pinned deliberately (CLAUDE.md: upgrade deliberately, not casually).
+# 0.2.2 is the newest release that compiles on stable. 0.3.0
+# (2026-12-09) calls the new {str,String}::trim_prefix
+# (rust-lang/rust#142312), absent from stable <= 1.100.1 and beta
+# 1.101, so it builds on nightly only. Owner decision 2026-12-13:
+# stay on 0.2.2; re-pin to 0.3.x once a stable toolchain compiles it
+# (that tree needs Zlib + MPL-2.0 allowed — already approved).
+gpui = "0.2.2"

@@ -1,0 +1,23 @@
+[package]
+name = "limnium-cli"
+description = "Limnium CLI — `limnium` client and `limniumd` daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "limnium"
+path = "src/bin/limnium.rs"
+
+[[bin]]
+name = "limniumd"
+path = "src/bin/limniumd.rs"
+
+[dependencies]
+limnium-core.workspace = true
+
+[lints]
+workspace = true
