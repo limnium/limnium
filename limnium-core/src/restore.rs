@@ -82,9 +82,11 @@ pub(crate) fn materialize(
                 }
                 #[cfg(not(unix))]
                 {
-                    report
-                        .skipped
-                        .push(format!("{} (symlink)", path.to_string_lossy()));
+                    report.skipped.push(format!(
+                        "{} (symlink to {})",
+                        path.to_string_lossy(),
+                        target
+                    ));
                 }
                 report.symlinks += 1;
             }
