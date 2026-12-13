@@ -334,8 +334,12 @@ fn daemon_sigkill_mid_snapshot_leaves_usable_vault() {
             serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
                 .expect("snapshot json");
         let count = value.as_array().map_or(0, Vec::len);
+        // On fast runners the kill can land after the snapshot has
+        // already committed; the invariant is the upper bound — at
+        // most one daemon snapshot plus one recovery backup per round
+        // — never the exact count.
         assert!(
-            count <= 1 + round as usize + 1,
+            count <= 1 + (round as usize + 1) * 2,
             "round {round}: unexpected snapshot count {count}"
         );
         run_bin(
