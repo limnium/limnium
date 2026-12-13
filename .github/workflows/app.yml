@@ -47,5 +47,8 @@ jobs:
           key: app-macos
       - name: cargo clippy
         run: cargo clippy -p limnium-app --all-targets -- -D warnings
+      - name: cargo test
+        # Pure geometry/view-model tests only — no window required.
+        run: cargo test -p limnium-app
       - name: cargo build
         run: cargo build -p limnium-app

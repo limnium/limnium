@@ -1,0 +1,415 @@
+# Limnium app UX specification
+
+The local desktop app (#26), designed against the reverse-engineered
+references in [ux-references.md](ux-references.md). Binding laws that
+shape every decision here: **IPC-first** (the GUI is a thin client of
+`limniumd`; every screen drivable from the CLI; no vault logic in the
+GUI), **Trust law** (auto-resolve exact duplicates only; similars need
+review; never delete without a decision report), **cost honesty**
+(every paid-provider action shows its projected cost first),
+**determinism**.
+
+> Stack note: #26's migrated text says "Tauri 2". The repository brief
+> (CLAUDE.md) specifies **GPUI**, macOS-first, pinned version. GPUI
+> wins; #26 carries the correction. Everything in this spec is
+> stack-neutral except §8 (implementation).
+
+---
+
+## 1. Principles
+
+| # | Principle | Source |
+|---|---|---|
+| P1 | **One primary action per screen.** Everything else is secondary or in a context menu. | Gemini's single green button |
+| P2 | **Show the number that matters, big.** For Limnium it is the reduction figure: "5.2 TB logical → 1.8 TB stored (2.9×)". | Gemini's "40.73 GB automatically selected" |
+| P3 | **Nothing world-changing without a staged review.** Stage → decision report → apply → undo. The undo is always a vault restore. | DaisyDisk's Collector; #28 |
+| P4 | **Explain every special class in place**, never with a modal. | DaisyDisk's purgeable/hidden explainers |
+| P5 | **Exact and similar are visually different tiers, always.** Different sections, different colors, different default actions. | Gemini; Trust law |
+| P6 | **Progress is a first-class citizen** — live phase, files/s, bytes in/out, ETA; identical stream in CLI, GUI, and menu bar (#25 telemetry). | Gemini scan progress |
+| P7 | **Consolidate the tiny, expand on demand.** A million-file vault renders O(visible). | DaisyDisk "smaller objects" |
+| P8 | **The lake metaphor stays quiet.** Calm dark water, slow ripples in empty states; no skeuomorphism, no gamification. | #27 etymology |
+
+## 2. Information architecture
+
+Sidebar navigation (source list on the left, content right — the
+macOS split-view pattern):
+
+```
+┌────────────┬──────────────────────────────────────────┐
+│  Limnium   │                                          │
+│            │              content pane                │
+│ ◉ Overview │   (screen for the selected nav item)     │
+│ ○ Timeline │                                          │
+│ ○ Explore  │                                          │
+│ ○ Restore  │                                          │
+│ ○ Review ●3│   ← badge = items needing review         │
+│ ○ Costs    │                                          │
+│ ⚙ Settings │                                          │
+│            │                                          │
+│ lake: Mac  │   ← vault/source selector (popover)      │
+│ ● protected│   ← RPO status dot (green/amber/red)     │
+└────────────┴──────────────────────────────────────────┘
+```
+
+Plus a **menu bar extra** (macOS): status icon (protected / at-risk /
+paused / in-progress pie), next-snapshot countdown, last snapshot age,
+quick actions (Back Up Now, Pause 1 h, Open Limnium). This is the
+daemon's Duplicates-Monitor analogue (#16 watch, #25 telemetry).
+
+Navigation is two-way consistent: every screen is reachable by keyboard
+(`⌘1…⌘7`), and the sidebar remembers the last visited vault.
+
+## 3. Screens
+
+### 3.1 Overview (Dashboard)
+
+The screen you never have to open — glanceable protection status.
+
+```
+┌──────────────────────────────────────────────────────────┐
+│  Macintosh lake                     ● Protected · 4m ago │
+│                                                          │
+│  5.2 TB logical → 1.8 TB stored        2.9× reduction    │
+│  ────────────────────────────                            │
+│  Next snapshot in 1 m   ● on schedule (RPO 5 m)          │
+│                                                          │
+│  Last snapshot   today 14:02   +3.1 GB new · 41 s        │
+│  Vault health    scrub 100% · audit 6 h ago · 3-2-1 ✓    │
+│                                                          │
+│  [ Back Up Now ]      Pause 1 h ⌄                        │
+└──────────────────────────────────────────────────────────┘
+```
+
+- Hero: the reduction figure (P2). Sub-line: per-snapshot last run
+  (delta bytes, duration).
+- RPO status as a **colored dot + plain sentence** (green "on
+  schedule", amber "delayed 22 m — running on battery", red "last
+  snapshot 2 d ago"). Tap = jump to the cause. Colors never alone
+  (P8/a11y): the sentence carries the state.
+- Health row: scrub coverage, audit freshness (#22), redundancy
+  compliance (#21) — each with its own mini-status and explainers on
+  hover (P4).
+- Primary action: **Back Up Now** (runs the daemon's snapshot
+  immediately; disabled with reason if the daemon is offline). Pause is
+  a secondary menu (1 h / until tomorrow / indefinitely, battery-aware
+  note).
+- Live progress replaces the hero while a snapshot runs (P6): phase
+  (prefilter → journal → chunking → commit), files/s, bytes in/out,
+  ETA — the same RateLimitedReporter stream the CLI prints (#25).
+
+CLI parity: `limnium status`, `limnium backup`, `limnium daemon --pause`.
+
+### 3.2 Timeline
+
+The Time-Machine star-field, done as data (#26).
+
+```
+┌──────────────────────────────────────────────────────────┐
+│  [ All files | This file: ~/ thesis.ch ]      ⌕ search   │
+│                                                          │
+│   2024 ───────── 2025 ───────── 2026 ────────── now      │
+│      · ∘ ·   ·     ···∘· ·   ·  ··●·●●●∘·  ● = snapshot  │
+│                                                          │
+│  ── selected: snap 2026-12-13 14:02 ──────────────────   │
+│  +3.1 GB new · 812 files changed · 2.9× cumulative       │
+│  [ Restore this snapshot ]  [ Browse → ]                 │
+└──────────────────────────────────────────────────────────┘
+```
+
+- All-files mode: one dot per snapshot on a time axis; dot size ∝ new
+  bytes; hover = tooltip (time, delta, duration); click = select.
+- This-file mode (enter a path or pick from Restore): one dot per
+  version of that file, **y-position ∝ size delta from previous
+  version**, hover = per-version line (size, mtime, changed-chunk %),
+  click = preview that version. This is "show me every version of my
+  thesis" — the answer Time Machine buries.
+- Range brushes: drag to select a window (e.g. "show December");
+  keyboard arrows step snapshot-by-snapshot.
+
+CLI parity: `limnium snapshots [--path P]`.
+
+### 3.3 Storage explorer
+
+Two modes, one screen, a segmented control:
+
+**Logical** (DaisyDisk mode) — "what is in this snapshot":
+
+```
+┌────────────┬─────────────────────────────────────────────┐
+│            │        ⌒ sunburst ⌒                         │
+│  (hover    │     ring 1 = /Users                         │
+│   sidebar) │     ring 2 = /Users/me …                    │
+│            │                                             │
+│  Documents │  center hole = up one level                 │
+│   412 GB   │                                             │
+│  ▸ smaller │  legend: ■ folder ■ file ▨ carried fwd      │
+│    objects │           ░ consolidated ■ deleted-in-src   │
+└────────────┴─────────────────────────────────────────────┘
+```
+
+- Rings = depth, arc width = logical bytes, sorted by size, grey =
+  files / color = folders (DaisyDisk rule), thin segments merge into
+  **smaller objects** (P7).
+- **Limnium's change dimension** (no disk analyzer has this): a toggle
+  colors arcs by *new in this snapshot* (saturated) vs *carried forward
+  by reference* (desaturated/hatched). The 20 GB-VM-1 MB-change story,
+  visible.
+- Special arcs get in-place explainers (P4): *deduplicated — shared
+  with 12 other paths (saves 38 GB)*, *cold tier — restore has a cost
+  & delay*, *encrypted*, *sparse*, *deleted in source (kept until
+  retention)*.
+- Hover → sidebar list with size, file count, last change; click →
+  drill; center → up; spacebar → preview (metadata + thumbnail when
+  available); `⌘⌫`-analogue **absent** — the explorer never deletes;
+  it routes to Review/Restore. (Trust law: exploration is read-only.)
+
+**Physical** — "why is my vault 2 TB when my disk is 5 TB":
+
+- Top: the breakdown bar — *unique data / deduplicated savings /
+  versioning overhead / parity + EC overhead / metadata & index*, each
+  segment hover-explained (P4).
+- Treemap by path / age / tier / provider (switchable), with an access
+  heatmap overlay and per-slab verification status chips (fresh /
+  verified / stale / suspect → scrub).
+- Slab table: content id, class, tier, provider, refcount, size,
+  last verify — the "what lives where" matrix (#2).
+
+CLI parity: `limnium vault usage`, `limnium vault slabs`, `vault cost`.
+
+### 3.4 Restore browser
+
+Browse any snapshot like Finder (#26 screen 4).
+
+```
+┌──────────────────────────────────────────────────────────┐
+│ snapshot: 2026-12-13 14:02 ⌄   [list|columns]  ⌕ search  │
+│──────────────────────────────────────────────────────────│
+│ ▸ Documents        412 GB   12,904 files   2 m ago       │
+│ ▸ Photos           188 GB    9,201 files   1 h ago       │
+│   thesis.ch          4.2 MB    v37 · 2 h ago   ⌘ click→  │
+│──────────────────────────────────────────────────────────│
+│ 3 items selected · 1.2 GB        [ Restore… ]            │
+└──────────────────────────────────────────────────────────┘
+```
+
+- Snapshot picker defaults to latest; search matches **name and
+  content hash** (find that recovered `f012345.pdf`).
+- Multi-select file/folder/tree; **Sync-delta** mode restores
+  differences only (#19).
+- **Restore… opens the cost-and-confirm sheet** (Cost honesty law):
+  what will be fetched, from which tiers; if any bytes are on a
+  retrieval class tier: projected cost + delay ("1.2 GB from Glacier
+  Deep Archive — ~$0.04, 3–5 h; 40 MB hot — free, instant"), with
+  options (restore all / skip cold / thaw only). No restore executes
+  before this sheet.
+- Progress (P6): per-slab fetch + BLAKE3 verify counts; failures
+  surface with the slab id and a repair suggestion (#6 EC).
+
+CLI parity: `limnium restore [--from SNAP] [--path P] [--sync-delta]`
+(+ `--dry-run` = the same cost sheet, printed).
+
+### 3.5 Review queue (consolidate workbench)
+
+The Gemini funnel applied to #28. Reached from the nav item or from a
+consolidate run.
+
+**Stage 1 — Entry.** One card: the sources in the lake with provenance
+tags (`macA`, `macB-recovered` flagged untrusted, `icloud-now`,
+`tm-macA` as path oracle) and one primary action per phase: *Import* →
+*Analyze* → *Review* → *Merge* → *Apply*. Each phase maps to a CLI
+flag; the GUI never does vault work itself.
+
+**Stage 2 — Summary** (after analyze):
+
+```
+┌──────────────────────────────────────────────────────────┐
+│              ⌣ ring: exact | similar | unique ⌣          │
+│                                                          │
+│  18.4 GB auto-resolved        412 exact duplicate groups │
+│   6.1 GB needs review          38 similar clusters       │
+│  912 GB unique                 0 conflicts               │
+│                                                          │
+│  What will happen:                                       │
+│   · 412 groups collapse to one identity each (free)      │
+│   · 38 clusters get a suggested winner (review)          │
+│   · 1,204 recovered files regain paths from TM oracle    │
+│  [ Review clusters ]   [ Auto-resolve exact only ]       │
+└──────────────────────────────────────────────────────────┘
+```
+
+Hero number = auto-resolved bytes; "what will happen" = Gemini's
+"what will be removed", inverted — Limnium's default action **removes
+nothing** (P3).
+
+**Stage 3 — Workbench** (three columns, Gemini layout):
+
+- Left: **Exact (auto-resolved)** — collapsed, read-only, count +
+  bytes — and **Similar (needs review)** — the working set. Per-source
+  filters (tags), per-type grouping.
+- Middle: cluster cards. Each shows the variants (path per source,
+  size, mtime, provenance badge **known / inferred / untrusted**) with
+  **evidence chips** (Gemini's difference icons → ours): `chunks 87%
+  shared`, `Δ 2.1 MB`, `date 2022-11-04 vs 2023-01-07 (embedded)`,
+  `path via TM oracle`. Policy suggestion per cluster with the reason
+  inline: *newest-wins (by embedded PDF date)* — one click applies;
+  alternatives are a menu (largest-wins / keep-all / decide later).
+  **The last original of any source is un-resolvable** (Trust-law
+  guard, Gemini's guard inverted: nothing leaves the vault anyway; the
+  guard protects the *merged tree* from losing a variant).
+- Right: preview — content view when the codec allows, else metadata
+  + hex-integrity panel; the synthetic timeline (P4/P5 honesty):
+  known dates solid, inferred dates dashed, source tags colored.
+- Bottom bar: `N clusters decided · M remaining` and the commit
+  action.
+
+**Stage 4 — Decision report → Apply.** The full report (every cluster,
+winner, losers, path reconstructions) — rendered, saveable, diffable;
+CLI prints the same artifact. Apply = pre-apply snapshot of the live
+folders, then sync staging → live. Completion screen: what changed +
+**Undo (restore pre-apply snapshot)** and **Review applied** (Gemini's
+Put Back).
+
+CLI parity: `limnium consolidate init|import|--analyze|--reconstruct|
+--merge --policy …`, `limnium sync` — the GUI drives exactly these.
+
+### 3.6 Costs & audit
+
+- Spend to date + projected month, **per provider**, with the raw
+  line items (storage classes × bytes × price) expandable — no magic
+  numbers (#20/#24 model).
+- Scrub & audit coverage rings (#6/#22): % bytes verified, last audit,
+  PoR spot-check history with per-challenge results.
+- Every number has a "why" popover (P4).
+
+CLI parity: `limnium vault cost`, `limnium audit history`.
+
+### 3.7 Settings
+
+Grouped, Disk-Utility-class, no hidden pref panes:
+
+1. **Schedule** — RPO as plain language (every 5 m / 15 m / hourly /
+   daily + custom), battery/thermal behavior (pause on battery ≤ 20%,
+   resume on power — surfaced, not buried), "snapshot on wake".
+2. **Sources & exclusions** — add/remove paths, per-source tags,
+   exclusion patterns with test-as-you-type ("these 143 files would
+   be excluded").
+3. **Retention** — plain-language tiers ("keep hourly 7 d, daily 30 d,
+   weekly 1 y, monthly forever") **with the projected vault-size
+   effect computed live**; prune preview → the same staged
+   report→apply flow as everything else (P3).
+4. **Providers** — buckets/credentials per provider with the inline
+   pricing estimator (#24): pick region + class, see $/TB·mo and the
+   projected monthly cost for *this* vault before enabling.
+5. **Encryption** — recipients (HPKE keys), rotation flow with
+   re-encrypt progress, recovery-kit export.
+6. **Redundancy** — topology (#21): mirror / stripe+parity across
+   providers, with the cost delta shown next to each option.
+7. **Daemon** — connection status, install/uninstall as a system
+   service, logs, IPC socket path, version.
+
+CLI parity: every setting is a `limnium` flag/config key; the pane
+prints the equivalent command on change ("this sets
+`--rpo 15m` in `~/.limnium/config.toml`") — teach the CLI from the
+GUI.
+
+## 4. Global states
+
+| State | Treatment |
+|---|---|
+| First run | One screen, one CTA: choose what to protect → "Protect this Mac" (Gemini entry). Vault creation shows the reduction estimate before the first snapshot. |
+| Daemon offline | Banner + inline "Start daemon" (or install); every screen renders its last-known data with a stale watermark. |
+| Scanning/snapshot in progress | The Overview hero becomes the progress panel; menu-bar icon shows a pie; other screens stay usable. |
+| Empty states | The lake ripple illustration + one sentence + the next action. Never a blank pane. |
+| Errors | Inline at the point of action, with the retry and the underlying cause (DaisyDisk's error taxonomy: permission / network / read-only / missing). |
+| Cold-tier touched | Cost sheet, always (Cost honesty). |
+
+## 5. Visual language
+
+**Style**: Minimalism / Swiss — clean, functional, grid-based, high
+contrast (design-system match for "professional utility"). The lake
+appears only in accent color and empty states.
+
+### Color tokens (dark primary / light parity)
+
+| Token | Dark | Light | Use |
+|---|---|---|---|
+| `bg` | `#0F172A` | `#F8FAFC` | window background |
+| `card` | `#1B2336` | `#FFFFFF` | cards, sheets |
+| `muted` | `#272F42` | `#E2E8F0` | wells, hover |
+| `fg` | `#F8FAFC` | `#0F172A` | primary text |
+| `fg-muted` | `#94A3B8` | `#475569` | secondary text |
+| `border` | `#475569` | `#CBD5E1` | hairlines |
+| `accent` (lake) | `#22D3EE` | `#0891B2` | selection, links, focus ring, interactive |
+| `ok` | `#22C55E` | `#16A34A` | protected / verified / success |
+| `warn` | `#F59E0B` | `#D97706` | delayed / stale |
+| `danger` | `#EF4444` | `#DC2626` | at-risk / error — **never** a primary button |
+| `similar` | `#F59E0B` | `#D97706` | the "needs review" tier (P5) |
+| `exact` | `#22C55E` | `#16A34A` | the auto-resolved tier |
+
+Sunburst category palette (color-blind-checked, ordered): aqua `#2DD4BF`,
+blue `#60A5FA`, violet `#A78BFA`, magenta `#F472B6`, amber `#FBBF24`,
+lime `#A3E635`, orange `#FB923C`; files `#94A3B8`; consolidated
+`50%` alpha; carried-forward = category color at `45%` alpha with a
+diagonal hatch in the legend. Never encode state by hue alone — the
+sidebar and legend always carry the label (a11y).
+
+### Typography & spacing
+
+- **System UI font** (SF Pro on macOS) at default weight contrast
+  (regular/medium/semibold). Native, zero assets, correct at every
+  size; Inter is the visual-reference equivalent on Linux/Windows.
+- Scale: 11 (caption) / 13 (body, sidebar) / 15 (section) / 22 (screen
+  title) / 34–40 (hero numbers, tabular lining figures so digits don't
+  jitter).
+- Spacing on a 4-pt grid: 4 / 8 / 12 / 16 / 24 / 32; sidebar width 200;
+  content max-width none (fills); hairline borders 1px.
+- Radii: 6 (controls) / 10 (cards) / 12 (sheets).
+
+### Motion
+
+Subtle only (150–250 ms, ease-out): sunburst drill zoom, sidebar
+selection, sheet presentation, progress pie sweep. No parallax, no
+bounces. Honor the system reduced-motion setting: state changes become
+cross-fades ≤ 100 ms.
+
+## 6. Accessibility
+
+- Full keyboard: `⌘1…7` navigation, arrow/enter through the sunburst
+  (the sidebar list is the accessible twin of the map — exactly
+  DaisyDisk's structure), space = preview, `esc` = back.
+- VoiceOver: the sunburst exposes the sidebar list as its AX tree;
+  every status dot announces its sentence ("Protected, last snapshot 4
+  minutes ago").
+- Contrast ≥ 4.5:1 for text in both modes (tokens above checked);
+  status colors never alone (sentence + icon).
+- Hit targets ≥ 28 pt (macOS menubar extra items 22 pt min per HIG,
+  else 28).
+- Reduced motion honored; nothing flashes; no auto-playing animation.
+
+## 7. CLI parity table (feature-parity law)
+
+| GUI surface | CLI |
+|---|---|
+| Overview / status, RPO dot | `limnium status` |
+| Back Up Now / Pause | `limnium backup`, `limnium daemon --pause` |
+| Timeline (all/file) | `limnium snapshots [--path P]` |
+| Explorer logical/physical | `limnium vault usage`, `limnium vault slabs` |
+| Restore + cost sheet | `limnium restore` (+ `--dry-run` prints the same sheet) |
+| Consolidate stages | `limnium consolidate init/import/--analyze/--reconstruct/--merge` |
+| Apply / undo | `limnium sync`, restore of the pre-apply snapshot |
+| Costs & audit | `limnium vault cost`, `limnium audit history` |
+| Settings panes | config keys + flags (each pane prints its command) |
+
+## 8. Implementation phases (GPUI)
+
+1. **Shell + mock client (this PR)** — sidebar navigation, all screens
+   as layouts with deterministic mock data behind a `VaultClient`
+   trait (`MockClient` today; the daemon IPC client replaces it — same
+   trait, no GUI changes). Sunburst widget (pure geometry, unit-
+   tested) + timeline chart + review-queue interactions.
+2. **IPC client** — JSON-RPC over the daemon socket; live telemetry
+   replaces mocks (#25). No screen redesign expected — the trait was
+   designed from the daemon's telemetry model.
+3. **Real data depth** — explorer physical mode, cost model wiring
+   (#20/#24), consolidate pipeline views (#28).
+4. **Windows/Linux** — follows the CLI/daemon parity gates.
