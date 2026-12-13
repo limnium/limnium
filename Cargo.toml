@@ -31,9 +31,21 @@ return_self_not_must_use = "allow"
 
 [workspace.dependencies]
 limnium-core = { path = "limnium-core", version = "0.1.0" }
-# The engine comes from crates.io — never a path dependency, never
-# modified in this repo; engine issues go to limnifs/limnifs.
-limnifs-core = "0.3"
+# The engine comes from crates.io — never modified in this repo;
+# engine issues go to limnifs/limnifs. 0.3.63 is the first release
+# carrying the vault/query/verify modules (#16, #17).
+limnifs-core = "0.3.63"
+limnifs-write = "0.3.63"
+limnifs-format = "0.3.63"
+clap = { version = "4.5", features = ["derive", "string", "env"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2"
+filetime = "0.2"
+fs2 = "0.4"
+# OS event journal (opt-in `watch` feature): FSEvents / inotify /
+# ReadDirectoryChangesW behind one cross-platform crate.
+notify = "8"
 # Pinned deliberately (CLAUDE.md: upgrade deliberately, not casually).
 # 0.2.2 is the newest release that compiles on stable. 0.3.0
 # (2026-12-09) calls the new {str,String}::trim_prefix

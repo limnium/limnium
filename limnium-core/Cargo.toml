@@ -8,11 +8,15 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
-# Dev-only until the vault modules (#16/#17) use the engine in lib
-# code; the smoke test exercises it now, and cargo-deny scans
-# dev-dependencies, so the license boundary already holds.
-[dev-dependencies]
+[dependencies]
 limnifs-core.workspace = true
+limnifs-write.workspace = true
+limnifs-format.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+filetime.workspace = true
+fs2.workspace = true
 
 [lints]
 workspace = true
