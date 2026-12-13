@@ -9,15 +9,22 @@
 //! never a torn snapshot.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use crate::config::{DaemonConfig, Source};
-use crate::ipc;
 #[cfg(unix)]
-use crate::ipc::{Reply, Request};
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use crate::config::{DaemonConfig, Source};
+#[cfg(unix)]
+use crate::ipc::{self, Reply, Request};
+#[cfg(unix)]
 use limnium_core::{ChangeJournal, SnapshotOptions, Vault};
 
 /// Daemon runtime options.
@@ -51,6 +58,7 @@ pub fn run(opts: &Options) -> i32 {
     }
 }
 
+#[cfg(unix)]
 struct Shared {
     vault: Vault,
     config: DaemonConfig,
