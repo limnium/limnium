@@ -525,3 +525,60 @@ fn retention_policy_dry_run_and_apply() {
         .collect();
     assert_eq!(kept, vec![2, 4]);
 }
+
+#[test]
+fn consolidate_analyze_cli_reports_exact_and_near_dups() {
+    let work = workdir("consolidate-cli");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let a = work.join("a");
+    let b = work.join("b");
+    std::fs::create_dir_all(&a).expect("a");
+    std::fs::create_dir_all(&b).expect("b");
+
+    let exact = payload(300_000, 3);
+    std::fs::write(a.join("orig.bin"), &exact).expect("write");
+    std::fs::write(b.join("recovered.bin"), &exact).expect("write");
+
+    let base = payload(300_000, 9);
+    let mut edited = base.clone();
+    let tail = edited.len() - 4_096;
+    edited[tail..].fill(0xFE);
+    std::fs::write(a.join("doc.bin"), &base).expect("write");
+    std::fs::write(b.join("doc_copy.bin"), &edited).expect("write");
+
+    run_bin(&["init"], &vault, None);
+    run_bin(
+        &[
+            "backup",
+            a.to_str().expect("utf8"),
+            "--tag",
+            "macA",
+            "--chunk-kb",
+            "64",
+        ],
+        &vault,
+        None,
+    );
+    run_bin(
+        &[
+            "backup",
+            b.to_str().expect("utf8"),
+            "--tag",
+            "macB",
+            "--chunk-kb",
+            "64",
+        ],
+        &vault,
+        None,
+    );
+
+    let out = run_bin(&["consolidate", "analyze", "--json"], &vault, None);
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("analyze json");
+    assert_eq!(report["snapshots_scanned"], 2);
+    assert_eq!(report["files_scanned"], 4);
+    assert_eq!(report["exact_groups"].as_array().map_or(0, Vec::len), 1);
+    assert_eq!(report["near_clusters"].as_array().map_or(0, Vec::len), 1);
+}

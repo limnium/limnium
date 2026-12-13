@@ -448,3 +448,61 @@ fn retention_preview_and_policy_prune() {
     assert_eq!(noop.pruned_snapshots, 0);
     assert_eq!(vault.snapshots().len(), 2);
 }
+
+#[test]
+fn consolidate_analyze_finds_exact_and_near_duplicates() {
+    let work = workdir("consolidate");
+    let vault_dir = work.join("vault");
+    let mac_a = work.join("macA");
+    let mac_b = work.join("macB-recovered");
+    std::fs::create_dir_all(mac_a.join("Documents/Tax")).expect("macA");
+    std::fs::create_dir_all(&mac_b).expect("macB");
+
+    // 400 KiB file: exact copy on macB with recovery filename.
+    let exact_bytes = pattern(400_000, 11);
+    std::fs::write(mac_a.join("Documents/Tax/2022.pdf"), &exact_bytes).expect("write A");
+    std::fs::write(mac_b.join("f012345.pdf"), &exact_bytes).expect("write B");
+
+    // 400 KiB file: near-duplicate on macB (only tail edited).
+    let base_doc = pattern(400_000, 29);
+    let mut variant_doc = base_doc.clone();
+    let tail = variant_doc.len() - 4_096;
+    variant_doc[tail..].fill(0xAB);
+    std::fs::write(mac_a.join("Documents/report.bin"), &base_doc).expect("write A2");
+    std::fs::write(mac_b.join("f099999.bin"), &variant_doc).expect("write B2");
+
+    // Unique file on macA.
+    std::fs::write(mac_a.join("Documents/unique.bin"), pattern(200_000, 77)).expect("unique");
+
+    let mut vault = Vault::open(&vault_dir).expect("open");
+    let opts = SnapshotOptions {
+        avg_chunk_size: Some(64 * 1024),
+        ..SnapshotOptions::default()
+    };
+    vault.snapshot(&mac_a, "macA", &opts).expect("snap A");
+    vault
+        .snapshot(&mac_b, "macB-recovered", &opts)
+        .expect("snap B");
+
+    let report = limnium_core::analyze(&vault, &[], 0.25).expect("analyze");
+    assert_eq!(report.snapshots_scanned, 2);
+    assert_eq!(report.files_scanned, 5);
+    assert_eq!(report.exact_groups.len(), 1, "one exact-dup group");
+    let exact_paths: Vec<&str> = report.exact_groups[0]
+        .members
+        .iter()
+        .map(|m| m.path.as_str())
+        .collect();
+    assert_eq!(exact_paths, vec!["Documents/Tax/2022.pdf", "f012345.pdf"]);
+    assert_eq!(report.reclaimable_exact_bytes, 400_000);
+
+    assert_eq!(report.near_clusters.len(), 1, "one near-dup cluster");
+    let near_paths: Vec<&str> = report.near_clusters[0]
+        .members
+        .iter()
+        .map(|m| m.path.as_str())
+        .collect();
+    assert_eq!(near_paths, vec!["Documents/report.bin", "f099999.bin"]);
+    assert!(report.near_clusters[0].max_jaccard >= 0.25);
+    assert!(report.near_clusters[0].shared_drops >= 1);
+}

@@ -35,6 +35,19 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(Clone, Subcommand)]
+enum ConsolidateAction {
+    /// Find exact duplicates and near-duplicate clusters across snapshots (pure read).
+    Analyze {
+        /// Restrict to these snapshot sequence numbers (default: all).
+        #[arg(long = "seq")]
+        seqs: Vec<u64>,
+        /// Minimum Jaccard drop-overlap threshold for near-duplicate clusters.
+        #[arg(long, default_value_t = 0.25)]
+        min_jaccard: f64,
+    },
+}
+
 #[derive(Clone, Copy, Subcommand)]
 enum DaemonAction {
     /// Install and start the service (launchd on macOS, systemd on Linux).
@@ -107,6 +120,11 @@ enum Cmd {
         sample: Option<usize>,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+    },
+    /// Multi-source consolidation & near-duplicate forensics (#28).
+    Consolidate {
+        #[command(subcommand)]
+        action: ConsolidateAction,
     },
     /// Install, remove, or inspect the daemon's system service.
     Daemon {
@@ -232,6 +250,15 @@ fn main() -> ExitCode {
                 "plaintext_bytes": bytes,
             }))
         }),
+        Cmd::Consolidate { action } => match action {
+            ConsolidateAction::Analyze { seqs, min_jaccard } => {
+                with_vault(&vault_dir, |vault| -> CmdResult {
+                    let report = limnium_core::analyze(vault, &seqs, min_jaccard)?;
+                    serde_json::to_value(report)
+                        .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+                })
+            }
+        },
         Cmd::Schedule { source, rpo, list } => schedule(&vault_dir, source, rpo, list),
         Cmd::Daemon { action } => daemon_service(&vault_dir, action),
     };
@@ -539,6 +566,18 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
                 failed,
             );
         }
+        "consolidate" => {
+            let exact = value["exact_groups"].as_array().map_or(0, Vec::len);
+            let near = value["near_clusters"].as_array().map_or(0, Vec::len);
+            println!(
+                "analyzed {} snapshot(s), {} files · {} exact-dup group(s) ({} reclaimable) · {} near-dup cluster(s)",
+                value["snapshots_scanned"],
+                value["files_scanned"],
+                exact,
+                fmt_bytes(value["reclaimable_exact_bytes"].as_u64().unwrap_or(0)),
+                near,
+            );
+        }
         "daemon" => {
             println!("{}", value["message"].as_str().unwrap_or("?"));
         }
@@ -573,6 +612,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Prune { .. } => "prune",
         Cmd::Retention { .. } => "retention",
         Cmd::Verify { .. } => "verify",
+        Cmd::Consolidate { .. } => "consolidate",
         Cmd::Schedule { .. } => "schedule",
         Cmd::Daemon { .. } => "daemon",
     }
