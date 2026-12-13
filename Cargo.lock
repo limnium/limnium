@@ -3257,6 +3257,9 @@ name = "limnium-app"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "limnium-cli",
+ "limnium-core",
+ "serde_json",
 ]
 
 [[package]]

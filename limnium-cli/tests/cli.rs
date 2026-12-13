@@ -279,6 +279,55 @@ fn daemon_serves_ipc_and_schedules() {
     assert!(text.lines().count() >= 3, "two snapshots listed: {text}");
 }
 
+/// The GUI's screens over IPC: tree, file versions, byte-exact restore.
+#[cfg(unix)]
+fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
+    let tree = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::Tree { seq: latest },
+    )
+    .expect("tree");
+    assert!(tree.ok);
+    let tree = tree.result.expect("tree result");
+    assert!(
+        tree["children"].as_array().is_some_and(|c| !c.is_empty()),
+        "tree must have children: {tree}"
+    );
+
+    let versions = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::FileVersions {
+            path: "data.bin".to_string(),
+        },
+    )
+    .expect("versions");
+    assert!(versions.ok);
+    let versions = versions.result.expect("versions result");
+    assert!(
+        versions.as_array().is_some_and(|a| a.len() >= 2),
+        "data.bin has been snapshotted at least twice: {versions}"
+    );
+
+    let restore_dir = work.join("ipc-restored");
+    std::fs::create_dir_all(&restore_dir).expect("dest");
+    let restore = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::Restore {
+            seq: latest,
+            path: None,
+            to: restore_dir.to_string_lossy().to_string(),
+            overwrite: true,
+        },
+    )
+    .expect("restore");
+    assert!(restore.ok, "restore over IPC: {restore:?}");
+    assert_eq!(
+        std::fs::read(restore_dir.join("data.bin")).expect("restored bytes"),
+        std::fs::read(src.join("data.bin")).expect("source bytes"),
+        "IPC restore must be byte-exact"
+    );
+}
+
 /// SIGKILL the daemon mid-snapshot, repeatedly; the vault must stay
 /// perfectly usable every time (crash-safe by construction, #25).
 #[cfg(unix)]

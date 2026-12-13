@@ -31,6 +31,7 @@ return_self_not_must_use = "allow"
 
 [workspace.dependencies]
 limnium-core = { path = "limnium-core", version = "0.1.0" }
+limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 # The engine comes from crates.io — never modified in this repo;
 # engine issues go to limnifs/limnifs. 0.3.63 is the first release
 # carrying the vault/query/verify modules (#16, #17).

@@ -22,6 +22,21 @@ pub enum Request {
     Status,
     Backup,
     Snapshots,
+    /// The nested file tree of a snapshot (GUI explorer).
+    Tree {
+        seq: u64,
+    },
+    /// Every recorded revision of one path across snapshots.
+    FileVersions {
+        path: String,
+    },
+    /// Restore a snapshot (or `--path` subtree) into `to`.
+    Restore {
+        seq: u64,
+        path: Option<String>,
+        to: String,
+        overwrite: bool,
+    },
     Shutdown,
 }
 

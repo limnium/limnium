@@ -199,10 +199,21 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
     match request {
         Request::Ping => Reply::ok(serde_json::json!({"pong": true})),
         Request::Status => match state.vault.status() {
-            Ok(status) => match serde_json::to_value(&status) {
-                Ok(value) => Reply::ok(value),
-                Err(e) => Reply::err(e.to_string()),
-            },
+            Ok(status) => {
+                match serde_json::to_value(&status) {
+                    Ok(mut value) => {
+                        // Schedule context for GUI clients.
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.insert(
+                                "rpo_secs".to_string(),
+                                serde_json::json!(state.config.rpo_secs),
+                            );
+                        }
+                        Reply::ok(value)
+                    }
+                    Err(e) => Reply::err(e.to_string()),
+                }
+            }
             Err(e) => Reply::err(e.to_string()),
         },
         Request::Backup => {
@@ -213,6 +224,38 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             Ok(value) => Reply::ok(value),
             Err(e) => Reply::err(e.to_string()),
         },
+        Request::Tree { seq } => match state.vault.snapshot_tree(*seq) {
+            Ok(tree) => match serde_json::to_value(&tree) {
+                Ok(value) => Reply::ok(value),
+                Err(e) => Reply::err(e.to_string()),
+            },
+            Err(e) => Reply::err(e.to_string()),
+        },
+        Request::FileVersions { path } => match state.vault.file_versions(path) {
+            Ok(versions) => match serde_json::to_value(&versions) {
+                Ok(value) => Reply::ok(value),
+                Err(e) => Reply::err(e.to_string()),
+            },
+            Err(e) => Reply::err(e.to_string()),
+        },
+        Request::Restore {
+            seq,
+            path,
+            to,
+            overwrite,
+        } => {
+            let dest = std::path::PathBuf::from(&to);
+            match state
+                .vault
+                .restore(*seq, path.as_deref(), &dest, *overwrite)
+            {
+                Ok(report) => match serde_json::to_value(&report) {
+                    Ok(value) => Reply::ok(value),
+                    Err(e) => Reply::err(e.to_string()),
+                },
+                Err(e) => Reply::err(e.to_string()),
+            }
+        }
         Request::Shutdown => {
             state.shutdown = true;
             Reply::ok(serde_json::json!({"shutdown": true}))
