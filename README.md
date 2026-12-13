@@ -63,9 +63,11 @@ a large file costs a few chunks, not the file.
 
 ```sh
 limnium schedule --source ~/Documents --rpo 5m  # what to protect, how often
-limniumd                                        # resident: holds the vault lock,
-                                                # snapshots on the RPO, serves IPC
+limnium daemon install                          # launchd (macOS) / systemd (Linux):
+                                                # starts at login, kept alive
+limnium daemon status                           # installed? loaded?
 limnium status --daemon                         # CLI as a client of the daemon
+limnium daemon uninstall                        # stop and remove
 limniumd --once                                 # cron/launchd mode: one pass, exit
 ```
 
@@ -78,7 +80,8 @@ pre-filter.
 
 - **Crash-safe by construction.** Slabs and their WAL registration are
   durable before a snapshot's manifest commits; a crash leaves at most
-  an orphaned slab (reclaimed by prune), never a torn snapshot.
+  an orphaned slab (reclaimed by prune), never a torn snapshot. Pinned
+  by a test that SIGKILLs the daemon mid-snapshot three times running.
 - **Single writer.** The vault takes an advisory lock; `limniumd` and
   offline CLI commands never write concurrently.
 - **Verified restores.** Every drop is BLAKE3-checked on decode.

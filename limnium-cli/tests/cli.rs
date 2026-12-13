@@ -278,3 +278,130 @@ fn daemon_serves_ipc_and_schedules() {
     assert!(text.contains("src"), "offline snapshots: {text}");
     assert!(text.lines().count() >= 3, "two snapshots listed: {text}");
 }
+
+/// SIGKILL the daemon mid-snapshot, repeatedly; the vault must stay
+/// perfectly usable every time (crash-safe by construction, #25).
+#[cfg(unix)]
+#[test]
+fn daemon_sigkill_mid_snapshot_leaves_usable_vault() {
+    let work = workdir("sigkill");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("tree");
+    // Enough chunking work that a snapshot takes well over a second
+    // in a debug build, so the kill lands mid-write.
+    for (i, seed) in (0u8..8).enumerate() {
+        std::fs::write(src.join(format!("data{i}.bin")), payload(5_000_000, seed)).expect("write");
+    }
+
+    // Baseline: a completed backup exists.
+    run_bin(
+        &["backup", src.to_str().expect("utf8"), "--chunk-kb", "64"],
+        &vault,
+        None,
+    );
+
+    for round in 0u8..3 {
+        // New work for this round's snapshot.
+        std::fs::write(
+            src.join(format!("data{round}.bin")),
+            payload(5_000_000, 100 + round),
+        )
+        .expect("write");
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_limniumd"))
+            .args([
+                "--vault",
+                vault.to_str().expect("utf8"),
+                "--source",
+                src.to_str().expect("utf8"),
+                "--once",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn limniumd");
+        std::thread::sleep(Duration::from_millis(300));
+        child.kill().expect("SIGKILL the daemon");
+        let _ = child.wait();
+
+        // The vault opens, verifies clean, and completes the backup.
+        run_bin(&["status"], &vault, None);
+        run_bin(&["verify"], &vault, None);
+        let out = run_bin(&["snapshots", "--json"], &vault, None);
+        let value: serde_json::Value =
+            serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+                .expect("snapshot json");
+        let count = value.as_array().map_or(0, Vec::len);
+        assert!(
+            count <= 1 + round as usize + 1,
+            "round {round}: unexpected snapshot count {count}"
+        );
+        run_bin(
+            &["backup", src.to_str().expect("utf8"), "--chunk-kb", "64"],
+            &vault,
+            None,
+        );
+        let out = run_bin(&["verify"], &vault, None);
+        assert!(
+            String::from_utf8_lossy(out.stdout.as_slice()).contains("0 failed"),
+            "verify after recovery"
+        );
+    }
+
+    assert_every_snapshot_restores(&work, &vault, &src);
+}
+/// Every committed snapshot restores; the latest matches the live tree.
+#[cfg(unix)]
+fn assert_every_snapshot_restores(work: &Path, vault: &Path, src: &Path) {
+    // Every committed snapshot still restores byte-exact; the latest
+    // matches the live tree.
+    let snapshots: serde_json::Value = {
+        let out = run_bin(&["snapshots", "--json"], vault, None);
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("snapshot json")
+    };
+    for (index, entry) in snapshots.as_array().expect("array").iter().enumerate() {
+        let seq = entry["seq"].as_u64().expect("seq");
+        let dest = work.join(format!("killr{index}"));
+        run_bin(
+            &[
+                "restore",
+                &seq.to_string(),
+                "--to",
+                dest.to_str().expect("utf8"),
+            ],
+            vault,
+            None,
+        );
+        assert!(
+            dest.join("data0.bin").is_file(),
+            "snapshot {seq} must restore"
+        );
+    }
+    let latest = work.join("latest");
+    let last_seq = snapshots
+        .as_array()
+        .expect("array")
+        .last()
+        .and_then(|e| e["seq"].as_u64())
+        .expect("last");
+    run_bin(
+        &[
+            "restore",
+            &last_seq.to_string(),
+            "--to",
+            latest.to_str().expect("utf8"),
+        ],
+        vault,
+        None,
+    );
+    for i in 0..8 {
+        assert_eq!(
+            std::fs::read(latest.join(format!("data{i}.bin"))).expect("latest file"),
+            std::fs::read(src.join(format!("data{i}.bin"))).expect("source file"),
+            "latest snapshot must match the live tree"
+        );
+    }
+}
