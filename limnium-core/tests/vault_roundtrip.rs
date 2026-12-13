@@ -221,7 +221,7 @@ fn prune_keeps_latest_and_reclaims_slabs() {
     ));
 
     let (verified, failed, _) = vault.verify(None, None).expect("verify after prune");
-    assert!(failed.is_empty());
+    assert_eq!(failed, Vec::<String>::new());
     assert!(verified >= 1);
 
     // Prune below the keep count is a no-op.
@@ -243,7 +243,8 @@ fn verify_detects_bitrot() {
         .snapshot(&src, "clean", &SnapshotOptions::default())
         .expect("snap");
     let (verified, failed, _) = vault.verify(None, None).expect("clean verify");
-    assert!(verified >= 1 && failed.is_empty());
+    assert!(verified >= 1);
+    assert_eq!(failed, Vec::<String>::new());
 
     // Flip a byte in the middle of a slab payload.
     let slabs = slab_files(&vault_dir);
