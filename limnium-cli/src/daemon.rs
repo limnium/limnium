@@ -292,13 +292,22 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, sources: &[Source], once: bool) ->
                         .snapshot(&source.path, &source.tag, &SnapshotOptions::default())
                         .map(|entry| {
                             let seen = state.journal.drain().map_or(0, |p| p.len());
-                            (entry, seen)
+                            // Retention (#18): prune under the configured
+                            // policy right after a successful snapshot.
+                            let pruned = state.config.retention.clone().and_then(|policy| {
+                                state
+                                    .vault
+                                    .prune_with_policy(&policy)
+                                    .ok()
+                                    .map(|report| report.pruned_snapshots)
+                            });
+                            (entry, seen, pruned)
                         })
                         .map_err(|e| e.to_string()),
                     Err(_) => Err("daemon state poisoned".to_string()),
                 };
                 match outcome {
-                    Ok((entry, seen)) => {
+                    Ok((entry, seen, pruned)) => {
                         telemetry(
                             "snapshot",
                             serde_json::json!({
@@ -309,6 +318,7 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, sources: &[Source], once: bool) ->
                                 "logical_bytes": entry.logical_bytes,
                                 "duration_ms": entry.duration_ms,
                                 "journal_paths_seen": seen,
+                                "pruned_snapshots": pruned,
                             }),
                         );
                         if once {

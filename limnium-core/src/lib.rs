@@ -9,11 +9,13 @@ pub mod error;
 mod journal;
 mod lock;
 pub mod restore;
+pub mod retention;
 pub mod vault;
 
 pub use error::{Result, VaultError};
 pub use journal::ChangeJournal;
+pub use retention::{keep_set, RetentionPolicy};
 pub use vault::{
-    now_ms, parse_manifest, FileNode, FileVersion, NodeKind, PruneReport, SnapshotEntry,
-    SnapshotOptions, Vault, VaultStatusReport,
+    now_ms, parse_manifest, FileNode, FileVersion, NodeKind, PrunePreview, PruneReport,
+    SnapshotEntry, SnapshotOptions, Vault, VaultStatusReport,
 };

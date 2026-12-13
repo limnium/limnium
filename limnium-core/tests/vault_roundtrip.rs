@@ -371,3 +371,80 @@ fn snapshot_tree_and_file_versions() {
     assert_eq!(a1.size, 100_000);
     assert!(a1.carried_ratio < 0.5, "first snapshot has no carried base");
 }
+
+#[test]
+fn retention_preview_and_policy_prune() {
+    use limnium_core::RetentionPolicy;
+    let work = workdir("retention");
+    let vault_dir = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("tree");
+
+    let mut vault = Vault::open(&vault_dir).expect("open");
+    let contents: Vec<Vec<u8>> = (0u8..4).map(|i| pattern(120_000, i)).collect();
+    for (i, data) in contents.iter().enumerate() {
+        std::fs::write(src.join("data.bin"), data).expect("write");
+        vault
+            .snapshot(&src, &format!("s{}", i + 1), &SnapshotOptions::default())
+            .expect("snap");
+    }
+    assert_eq!(vault.snapshots().len(), 4);
+
+    // Policy: keep the latest, hold seq 2 legally; 1 and 3 expire.
+    let policy = RetentionPolicy {
+        keep_latest: Some(1),
+        hold: vec![2],
+        ..RetentionPolicy::default()
+    };
+    let preview = vault.prune_preview(&policy).expect("preview");
+    let delete: Vec<u64> = preview.delete.iter().map(|e| e.seq).collect();
+    assert_eq!(delete, vec![1, 3], "preview names the exact deletion set");
+    let keep: Vec<u64> = preview.keep.iter().map(|e| e.seq).collect();
+    assert_eq!(keep, vec![2, 4]);
+    assert!(
+        preview.reclaimed_bytes > 0,
+        "preview estimates reclaimed bytes"
+    );
+
+    // Preview touched nothing.
+    assert_eq!(vault.snapshots().len(), 4, "preview must not prune");
+    let r = work.join("r");
+    vault
+        .restore(1, None, &r, false)
+        .expect("snapshot 1 still restorable");
+
+    // Apply: exactly the previewed set goes.
+    let report = vault.prune_with_policy(&policy).expect("prune");
+    assert_eq!(report.pruned_snapshots, 2);
+    let remaining: Vec<u64> = vault.snapshots().iter().map(|e| e.seq).collect();
+    assert_eq!(remaining, vec![2, 4]);
+
+    // The held snapshot and the latest both restore byte-exact.
+    let rh = work.join("rh");
+    vault.restore(2, None, &rh, false).expect("held restores");
+    assert_eq!(
+        std::fs::read(rh.join("data.bin")).expect("held bytes"),
+        contents[1]
+    );
+    let rl = work.join("rl");
+    vault.restore(4, None, &rl, false).expect("latest restores");
+    assert_eq!(
+        std::fs::read(rl.join("data.bin")).expect("latest bytes"),
+        contents[3]
+    );
+    assert!(
+        vault.restore(1, None, &r, false).is_err(),
+        "expired snapshot is gone"
+    );
+    assert!(
+        vault.restore(3, None, &r, false).is_err(),
+        "expired snapshot is gone"
+    );
+
+    // An empty policy is a no-op, never a wipe.
+    let noop = vault
+        .prune_with_policy(&RetentionPolicy::default())
+        .expect("noop prune");
+    assert_eq!(noop.pruned_snapshots, 0);
+    assert_eq!(vault.snapshots().len(), 2);
+}

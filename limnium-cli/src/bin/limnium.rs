@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use limnium_cli::config::{self, DaemonConfig, Source};
 use limnium_cli::fmtutil::fmt_bytes;
 use limnium_cli::ipc::{self, Request};
-use limnium_core::{SnapshotOptions, Vault};
+use limnium_core::{RetentionPolicy, SnapshotOptions, Vault};
 
 #[derive(Parser)]
 #[command(
@@ -79,10 +79,24 @@ enum Cmd {
         #[arg(long)]
         overwrite: bool,
     },
-    /// Prune old snapshots, keeping the newest N.
+    /// Prune old snapshots under a GFS retention policy (or `--keep-latest`).
     Prune {
-        #[arg(long, default_value_t = 7)]
-        keep_latest: usize,
+        #[command(flatten)]
+        policy: PolicyArgs,
+        /// Show what would be deleted without touching the vault.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// View or set the daemon's automatic retention policy (`<vault>/daemon.json`).
+    Retention {
+        #[command(flatten)]
+        policy: PolicyArgs,
+        /// Show the current retention policy.
+        #[arg(long)]
+        show: bool,
+        /// Clear the configured retention policy.
+        #[arg(long)]
+        clear: bool,
     },
     /// BLAKE3-verify snapshot drops (all, or a deterministic sample).
     Verify {
@@ -113,6 +127,45 @@ enum Cmd {
     },
 }
 
+#[derive(clap::Args, Clone, Debug, Default)]
+struct PolicyArgs {
+    /// Keep the newest snapshot in each of the last N hourly buckets.
+    #[arg(long)]
+    hourly: Option<u32>,
+    /// Keep the newest snapshot in each of the last N daily buckets.
+    #[arg(long)]
+    daily: Option<u32>,
+    /// Keep the newest snapshot in each of the last N weekly buckets.
+    #[arg(long)]
+    weekly: Option<u32>,
+    /// Keep the newest snapshot in each of the last N monthly buckets.
+    #[arg(long)]
+    monthly: Option<u32>,
+    /// Keep the newest snapshot in each of the last N yearly buckets.
+    #[arg(long)]
+    yearly: Option<u32>,
+    /// Always keep the newest N snapshots.
+    #[arg(long)]
+    keep_latest: Option<u32>,
+    /// Snapshot sequence numbers exempt from pruning (legal hold; repeatable).
+    #[arg(long = "hold")]
+    hold: Vec<u64>,
+}
+
+impl PolicyArgs {
+    fn into_policy(self) -> RetentionPolicy {
+        RetentionPolicy {
+            hourly: self.hourly,
+            daily: self.daily,
+            weekly: self.weekly,
+            monthly: self.monthly,
+            yearly: self.yearly,
+            keep_latest: self.keep_latest,
+            hold: self.hold,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let vault_dir = cli.vault.clone().unwrap_or_else(default_vault_dir);
@@ -120,7 +173,12 @@ fn main() -> ExitCode {
     let cmd_kind = cmd_kind(&cli.cmd);
 
     // Daemon-first commands: when the daemon is running, drive it.
-    if cli.daemon && !matches!(cli.cmd, Cmd::Init | Cmd::Schedule { .. }) {
+    if cli.daemon
+        && !matches!(
+            cli.cmd,
+            Cmd::Init | Cmd::Schedule { .. } | Cmd::Retention { .. }
+        )
+    {
         return run_via_daemon(&vault_dir, &cli.cmd);
     }
 
@@ -159,11 +217,12 @@ fn main() -> ExitCode {
             serde_json::to_value(&report)
                 .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
         }),
-        Cmd::Prune { keep_latest } => with_vault(&vault_dir, |vault| -> CmdResult {
-            let report = vault.prune_keep_latest(keep_latest)?;
-            serde_json::to_value(report)
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
-        }),
+        Cmd::Prune { policy, dry_run } => prune_cmd(&vault_dir, policy.into_policy(), dry_run),
+        Cmd::Retention {
+            policy,
+            show,
+            clear,
+        } => retention_cmd(&vault_dir, policy.into_policy(), show, clear),
         Cmd::Verify { seq, sample, seed } => with_vault(&vault_dir, |vault| -> CmdResult {
             let (verified, failed, bytes) = vault.verify(seq, sample.map(|c| (seed, c)))?;
             Ok(serde_json::json!({
@@ -280,6 +339,43 @@ fn schedule(
         "sources": cfg.sources.len(),
         "rpo_secs": cfg.rpo_secs,
     }))
+}
+
+fn prune_cmd(vault_dir: &Path, mut policy: RetentionPolicy, dry_run: bool) -> CmdResult {
+    if policy.is_empty() {
+        policy = config::DaemonConfig::load(vault_dir)?
+            .retention
+            .unwrap_or(RetentionPolicy {
+                keep_latest: Some(7),
+                ..RetentionPolicy::default()
+            });
+    }
+    with_vault(vault_dir, |vault| -> CmdResult {
+        if dry_run {
+            let preview = vault.prune_preview(&policy)?;
+            serde_json::to_value(preview)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        } else {
+            let report = vault.prune_with_policy(&policy)?;
+            serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }
+    })
+}
+
+fn retention_cmd(vault_dir: &Path, policy: RetentionPolicy, show: bool, clear: bool) -> CmdResult {
+    let mut cfg = config::DaemonConfig::load(vault_dir)?;
+    if clear {
+        cfg.retention = None;
+        cfg.save(vault_dir)?;
+    } else if !policy.is_empty() {
+        cfg.retention = Some(policy);
+        cfg.save(vault_dir)?;
+    } else if !show {
+        // Default with no flags: show the current policy.
+    }
+    serde_json::to_value(&cfg.retention)
+        .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
 }
 
 fn daemon_service(vault_dir: &Path, action: DaemonAction) -> CmdResult {
@@ -399,13 +495,40 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
             );
         }
         "prune" => {
-            println!(
-                "pruned {} snapshots · reclaimed {} · {} drops, {} slabs removed",
-                value["pruned_snapshots"],
-                fmt_bytes(value["reclaimed_bytes"].as_u64().unwrap_or(0)),
-                value["dead_drops"],
-                value["dead_slabs"],
-            );
+            if let Some(delete) = value["delete"].as_array() {
+                let keep = value["keep"].as_array().map_or(0, Vec::len);
+                println!(
+                    "dry-run: would prune {} snapshot(s), keep {} · would reclaim {} ({} drops, {} slabs)",
+                    delete.len(),
+                    keep,
+                    fmt_bytes(value["reclaimed_bytes"].as_u64().unwrap_or(0)),
+                    value["dead_drops"],
+                    value["dead_slabs"],
+                );
+                for entry in delete {
+                    println!(
+                        "  - #{} ({}, tag {})",
+                        entry["seq"],
+                        limnium_cli::fmtutil::fmt_time(entry["created_ms"].as_u64().unwrap_or(0)),
+                        entry["tag"].as_str().unwrap_or("?"),
+                    );
+                }
+            } else {
+                println!(
+                    "pruned {} snapshots · reclaimed {} · {} drops, {} slabs removed",
+                    value["pruned_snapshots"],
+                    fmt_bytes(value["reclaimed_bytes"].as_u64().unwrap_or(0)),
+                    value["dead_drops"],
+                    value["dead_slabs"],
+                );
+            }
+        }
+        "retention" => {
+            if value.is_null() {
+                println!("retention: none configured");
+            } else {
+                println!("retention: {value}");
+            }
         }
         "verify" => {
             let failed = value["failed"].as_array().map_or(0, Vec::len);
@@ -448,6 +571,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Status => "status",
         Cmd::Restore { .. } => "restore",
         Cmd::Prune { .. } => "prune",
+        Cmd::Retention { .. } => "retention",
         Cmd::Verify { .. } => "verify",
         Cmd::Schedule { .. } => "schedule",
         Cmd::Daemon { .. } => "daemon",

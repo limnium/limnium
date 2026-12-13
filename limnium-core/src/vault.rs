@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, VaultError};
 use crate::lock::LockGuard;
 use crate::restore::{materialize, RestoreReport};
+use crate::retention::{keep_set, RetentionPolicy};
 
 const LOCK_FILE: &str = "vault.lock";
 const CATALOG_FILE: &str = "catalog.json";
@@ -348,13 +349,85 @@ impl Vault {
     /// Prune to the newest `keep` snapshots: decrements refcounts over
     /// parsed manifests only (zero slab reads), removes dead drops and
     /// slabs from the index, deletes dead slab files and manifests.
+    /// Prune to the newest `keep` snapshots (retention-free prune).
     pub fn prune_keep_latest(&mut self, keep: usize) -> Result<PruneReport> {
-        let total = self.catalog.snapshots.len();
-        if total <= keep {
+        let keep_set: std::collections::BTreeSet<u64> = self
+            .catalog
+            .snapshots
+            .iter()
+            .rev()
+            .take(keep)
+            .map(|e| e.seq)
+            .collect();
+        self.prune_keep(&keep_set)
+    }
+
+    /// Prune under a GFS retention policy (#18). An empty policy is a
+    /// no-op — a misconfigured prune must never wipe a vault.
+    pub fn prune_with_policy(&mut self, policy: &RetentionPolicy) -> Result<PruneReport> {
+        if policy.is_empty() {
             return Ok(PruneReport::default());
         }
-        let cut = total - keep;
-        let dead: Vec<SnapshotEntry> = self.catalog.snapshots[..cut].to_vec();
+        let keep = keep_set(&self.catalog.snapshots, policy, now_ms());
+        self.prune_keep(&keep)
+    }
+
+    /// The exact deletion set a policy would produce — nothing is
+    /// touched. Refcounts walk parsed manifests only (zero slab reads).
+    pub fn prune_preview(&self, policy: &RetentionPolicy) -> Result<PrunePreview> {
+        let keep = keep_set(&self.catalog.snapshots, policy, now_ms());
+        let mut rev = VaultReverseIndex::default();
+        let mut keep_roots: Vec<[u8; 32]> = Vec::new();
+        for entry in &self.catalog.snapshots {
+            let manifest = self.manifest_bytes(entry.seq)?;
+            let (blob, root_inode) = parse_manifest(&manifest)?;
+            let root = entry.root_bytes()?;
+            if keep.contains(&entry.seq) {
+                keep_roots.push(root);
+            }
+            rev.add_snapshot(root, &blob, root_inode)?;
+        }
+        let plan = rev.prune_plan(&self.store.index, &keep_roots);
+        let mut reclaimed = 0u64;
+        for slab in &plan.dead_slabs {
+            if let Some(record) = self.store.index.slab_record(slab) {
+                for locator in &record.locators {
+                    let name = locator.rsplit(['/', ':']).next().unwrap_or(locator);
+                    let path = self.dir.join(name);
+                    if path.exists() {
+                        reclaimed += fs::metadata(&path).map_or(0, |m| m.len());
+                    }
+                }
+            }
+        }
+        let (kept, deleted): (Vec<SnapshotEntry>, Vec<SnapshotEntry>) = self
+            .catalog
+            .snapshots
+            .iter()
+            .cloned()
+            .partition(|e| keep.contains(&e.seq));
+        Ok(PrunePreview {
+            keep: kept,
+            delete: deleted,
+            dead_drops: plan.dead_drops.len() as u64,
+            dead_slabs: plan.dead_slabs.len() as u64,
+            reclaimed_bytes: reclaimed,
+        })
+    }
+
+    /// Prune everything outside `keep` (internal; the public entry
+    /// points compute the keep set from a count or a policy).
+    fn prune_keep(&mut self, keep: &std::collections::BTreeSet<u64>) -> Result<PruneReport> {
+        let dead: Vec<SnapshotEntry> = self
+            .catalog
+            .snapshots
+            .iter()
+            .filter(|e| !keep.contains(&e.seq))
+            .cloned()
+            .collect();
+        if dead.is_empty() {
+            return Ok(PruneReport::default());
+        }
 
         let mut rev = VaultReverseIndex::default();
         let mut keep_roots: Vec<[u8; 32]> = Vec::new();
@@ -362,7 +435,7 @@ impl Vault {
             let manifest = self.manifest_bytes(entry.seq)?;
             let (blob, root_inode) = parse_manifest(&manifest)?;
             let root = entry.root_bytes()?;
-            if entry.seq > dead[dead.len() - 1].seq {
+            if keep.contains(&entry.seq) {
                 keep_roots.push(root);
             }
             rev.add_snapshot(root, &blob, root_inode)?;
@@ -394,9 +467,7 @@ impl Vault {
                 pruned_manifests += 1;
             }
         }
-        self.catalog
-            .snapshots
-            .retain(|e| e.seq > dead[dead.len() - 1].seq);
+        self.catalog.snapshots.retain(|e| keep.contains(&e.seq));
         self.write_catalog()?;
         self.store.checkpoint()?;
         Ok(PruneReport {
@@ -442,6 +513,16 @@ impl Vault {
         atomic_write(&self.dir.join(CATALOG_FILE), text.as_bytes())?;
         Ok(())
     }
+}
+
+/// What a retention policy would delete — computed, not executed.
+#[derive(Clone, Debug, Serialize)]
+pub struct PrunePreview {
+    pub keep: Vec<SnapshotEntry>,
+    pub delete: Vec<SnapshotEntry>,
+    pub dead_drops: u64,
+    pub dead_slabs: u64,
+    pub reclaimed_bytes: u64,
 }
 
 /// Prune outcome.
