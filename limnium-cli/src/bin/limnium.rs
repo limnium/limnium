@@ -73,6 +73,9 @@ enum Cmd {
         /// `FastCDC` average chunk size in KiB (default: engine, 256 KiB).
         #[arg(long)]
         chunk_kb: Option<u32>,
+        /// Compression profile (`max-speed`, `balanced`, `max-ratio-fast`, `max-ratio`).
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// List snapshots.
     Snapshots,
@@ -206,9 +209,11 @@ fn main() -> ExitCode {
             source,
             tag,
             chunk_kb,
+            profile,
         } => {
             let opts = SnapshotOptions {
                 avg_chunk_size: chunk_kb.map(|kb| kb * 1_024),
+                profile,
                 ..SnapshotOptions::default()
             };
             with_vault(&vault_dir, |vault| -> CmdResult {
