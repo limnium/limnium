@@ -1,0 +1,40 @@
+name: Soak (10k snapshots)
+
+# #17's product-scale validation: the flat snapshot model must keep
+# status, verify sampling, restore, analyze, and prune fast with ten
+# thousand snapshots in one vault. Nightly + on demand.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *"
+
+jobs:
+  soak-10k:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: cargo build --release -p limnium-cli
+
+      - name: Soak
+        env:
+          SOAK_BUDGET_LIST: "60"
+          SOAK_BUDGET_STATUS: "60"
+          SOAK_BUDGET_VERIFY: "60"
+          SOAK_BUDGET_RESTORE: "120"
+          SOAK_BUDGET_ANALYZE: "300"
+          SOAK_BUDGET_PRUNE: "60"
+        run: python3 .github/soak.py
+
+      - name: Upload soak summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-summary
+          path: ${{ runner.temp }}/soak-summary.md
+          if-no-files-found: warn
