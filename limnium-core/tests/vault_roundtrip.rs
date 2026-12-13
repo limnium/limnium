@@ -1,0 +1,284 @@
+//! End-to-end vault behavior: incremental snapshots with carry-forward,
+//! restore fidelity, prune, verify, and the single-writer lock.
+
+use std::path::{Path, PathBuf};
+
+use limnium_core::{SnapshotOptions, Vault, VaultError};
+
+fn workdir(name: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("limnium-test-{}-{name}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("workdir");
+    dir
+}
+
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    // Incompressible-enough varying bytes so the content chunks.
+    (0..len)
+        .map(|i| ((i * 31 + seed as usize * 7 + 3) % 251) as u8)
+        .collect()
+}
+
+fn mtime_secs(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn slab_files(vault_dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(vault_dir)
+        .expect("read vault dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("bin") || ext.eq_ignore_ascii_case("slab")
+                })
+        })
+        .collect()
+}
+
+#[test]
+fn incremental_roundtrip_restore_verify_and_lock() {
+    let work = workdir("roundtrip");
+    let vault_dir = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(src.join("sub")).expect("tree");
+
+    let big = pattern(300_000, 1);
+    let small = b"small file\n";
+    std::fs::write(src.join("big.bin"), &big).expect("big");
+    std::fs::write(src.join("sub/small.txt"), small).expect("small");
+    let small_mtime = mtime_secs(&src.join("sub/small.txt"));
+
+    let mut vault = Vault::open(&vault_dir).expect("open vault");
+    // Fine chunks so a 2 KB edit is a 2 KB cost (the TM-killer story).
+    let opts = SnapshotOptions {
+        avg_chunk_size: Some(64_000),
+        ..SnapshotOptions::default()
+    };
+
+    // First snapshot: everything is new.
+    let s1 = vault.snapshot(&src, "first", &opts).expect("snap 1");
+    assert_eq!(s1.seq, 1);
+    assert_eq!(s1.regular_files, 2);
+    assert_eq!(s1.logical_bytes, (big.len() + small.len()) as u64);
+    assert!(s1.new_drops >= 1, "chunked file must produce drops");
+
+    // Unchanged tree: carry-forward references everything — zero new
+    // drops, zero new slabs (the #16 acceptance in miniature).
+    let s2 = vault.snapshot(&src, "unchanged", &opts).expect("snap 2");
+    assert_eq!(s2.new_drops, 0, "unchanged tree must add no drops");
+    assert_eq!(s2.new_slabs, 0, "unchanged tree must add no slabs");
+
+    // Change one file slightly near its END (boundary ripple only
+    // runs forward), add one file: only changed chunks are new.
+    let bytes_before_change = vault.status().expect("status").slab_bytes;
+    let mut big2 = big.clone();
+    let edit_at = big2.len() - 2048;
+    big2[edit_at..].copy_from_slice(&[0xAB; 2048]);
+    std::fs::write(src.join("big.bin"), &big2).expect("big2");
+    std::fs::write(src.join("added.txt"), b"added later").expect("added");
+    let s3 = vault.snapshot(&src, "changed", &opts).expect("snap 3");
+    assert_eq!(s3.regular_files, 3);
+    assert!(
+        s3.new_drops <= 3,
+        "a 2 KB change must cost a few chunks, got {} new drops",
+        s3.new_drops
+    );
+    let bytes_after_change = vault.status().expect("status").slab_bytes;
+    let growth = bytes_after_change - bytes_before_change;
+    assert!(
+        growth < big.len() as u64,
+        "incremental must not rewrite the file: {growth} new slab bytes for a 2 KB change"
+    );
+
+    // Restore snapshot 1 — byte-identical to the original tree.
+    let r1 = work.join("r1");
+    let report = vault.restore(1, None, &r1, false).expect("restore 1");
+    assert_eq!(report.files, 2);
+    assert_eq!(std::fs::read(r1.join("big.bin")).expect("r1 big"), big);
+    assert_eq!(
+        std::fs::read(r1.join("sub/small.txt")).expect("r1 small"),
+        small
+    );
+    assert_eq!(
+        mtime_secs(&r1.join("sub/small.txt")),
+        small_mtime,
+        "mtime must be restored"
+    );
+
+    // Restore snapshot 3.
+    let r3 = work.join("r3");
+    vault.restore(3, None, &r3, false).expect("restore 3");
+    assert_eq!(std::fs::read(r3.join("big.bin")).expect("r3 big"), big2);
+    assert_eq!(
+        std::fs::read(r3.join("added.txt")).expect("r3 added"),
+        b"added later"
+    );
+
+    // Subtree restore.
+    let rsub = work.join("rsub");
+    vault
+        .restore(3, Some("sub"), &rsub, false)
+        .expect("restore sub");
+    assert_eq!(
+        std::fs::read(rsub.join("small.txt")).expect("sub small"),
+        small
+    );
+    assert!(
+        vault.restore(3, Some("missing"), &rsub, false).is_err(),
+        "unknown subtree must fail"
+    );
+
+    // Overwrite semantics.
+    let report = vault.restore(1, None, &r3, false).expect("restore again");
+    assert_eq!(
+        report.skipped.len(),
+        2,
+        "existing files are skipped without overwrite"
+    );
+
+    // Verify all drops of the latest snapshot.
+    let (verified, failed, bytes) = vault.verify(None, None).expect("verify");
+    assert!(failed.is_empty(), "fresh vault must verify clean");
+    assert!(verified >= 1);
+    assert!(bytes > 0);
+
+    // Sampled verify is deterministic.
+    let (a, _, _) = vault.verify(Some(3), Some((7, 1))).expect("sample a");
+    let (b, _, _) = vault.verify(Some(3), Some((7, 1))).expect("sample b");
+    assert_eq!(a, b);
+
+    let status = vault.status().expect("status");
+    assert_eq!(status.snapshots, 3);
+    assert!(status.slab_bytes > 0);
+
+    // Catalog persists across reopen; the lock is exclusive.
+    drop(vault);
+    let vault = Vault::open(&vault_dir).expect("reopen");
+    assert_eq!(vault.snapshots().len(), 3);
+    assert!(matches!(Vault::open(&vault_dir), Err(VaultError::Locked)));
+}
+
+#[test]
+fn prune_keeps_latest_and_reclaims_slabs() {
+    let work = workdir("prune");
+    let vault_dir = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("tree");
+
+    let a = pattern(150_000, 2);
+    let b = pattern(150_000, 3);
+    let c = pattern(150_000, 4);
+
+    let mut vault = Vault::open(&vault_dir).expect("open");
+
+    std::fs::write(src.join("data.bin"), &a).expect("a");
+    vault
+        .snapshot(&src, "a", &SnapshotOptions::default())
+        .expect("snap a");
+    std::fs::write(src.join("data.bin"), &b).expect("b");
+    vault
+        .snapshot(&src, "b", &SnapshotOptions::default())
+        .expect("snap b");
+    std::fs::write(src.join("data.bin"), &c).expect("c");
+    vault
+        .snapshot(&src, "c", &SnapshotOptions::default())
+        .expect("snap c");
+
+    let before = slab_files(&vault_dir).len();
+    assert!(before >= 2, "three distinct files must span slabs");
+
+    let report = vault.prune_keep_latest(1).expect("prune");
+    assert_eq!(report.pruned_snapshots, 2);
+    assert_eq!(report.pruned_manifests, 2);
+    assert!(
+        report.dead_drops >= 2,
+        "drops only in dead snapshots must die"
+    );
+    assert!(report.reclaimed_bytes > 0);
+
+    assert_eq!(vault.snapshots().len(), 1);
+    assert_eq!(vault.latest().map(|e| e.tag.as_str()), Some("c"));
+    let after = slab_files(&vault_dir).len();
+    assert!(after < before, "prune must delete dead slab files");
+
+    // The kept snapshot still restores byte-exact.
+    let r = work.join("r");
+    vault.restore(3, None, &r, false).expect("restore kept");
+    assert_eq!(std::fs::read(r.join("data.bin")).expect("kept"), c);
+
+    // Dead snapshots are gone.
+    assert!(matches!(
+        vault.restore(1, None, &r, false),
+        Err(VaultError::SnapshotNotFound(1))
+    ));
+
+    let (verified, failed, _) = vault.verify(None, None).expect("verify after prune");
+    assert!(failed.is_empty());
+    assert!(verified >= 1);
+
+    // Prune below the keep count is a no-op.
+    let again = vault.prune_keep_latest(5).expect("noop prune");
+    assert_eq!(again.pruned_snapshots, 0);
+    assert_eq!(vault.snapshots().len(), 1);
+}
+
+#[test]
+fn verify_detects_bitrot() {
+    let work = workdir("bitrot");
+    let vault_dir = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("tree");
+    std::fs::write(src.join("data.bin"), pattern(200_000, 5)).expect("data");
+
+    let mut vault = Vault::open(&vault_dir).expect("open");
+    vault
+        .snapshot(&src, "clean", &SnapshotOptions::default())
+        .expect("snap");
+    let (verified, failed, _) = vault.verify(None, None).expect("clean verify");
+    assert!(verified >= 1 && failed.is_empty());
+
+    // Flip a byte in the middle of a slab payload.
+    let slabs = slab_files(&vault_dir);
+    assert!(!slabs.is_empty(), "expected at least one slab file");
+    let target = &slabs[0];
+    let mut bytes = std::fs::read(target).expect("read slab");
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    std::fs::write(target, &bytes).expect("corrupt");
+
+    let outcome = vault.verify(None, None);
+    match outcome {
+        Ok((_, failed, _)) => assert!(!failed.is_empty(), "bitrot must be detected"),
+        Err(e) => assert!(e.to_string().contains("corrupt") || e.to_string().contains("absent")),
+    }
+}
+
+#[test]
+fn journal_records_and_drains() {
+    use limnium_core::ChangeJournal;
+    let work = workdir("journal");
+    let path = work.join("journal.log");
+    let mut journal = ChangeJournal::open(&path).expect("open");
+    assert_eq!(journal.pending(), 0);
+    journal
+        .record(&[PathBuf::from("/a/b"), PathBuf::from("/c")])
+        .expect("record");
+    assert_eq!(journal.pending(), 2);
+    let drained = journal.drain().expect("drain");
+    assert_eq!(drained, vec![PathBuf::from("/a/b"), PathBuf::from("/c")]);
+    assert_eq!(journal.pending(), 0);
+
+    // A restart sees leftovers.
+    journal.record(&[PathBuf::from("/d")]).expect("record");
+    drop(journal);
+    let reopened = ChangeJournal::open(&path).expect("reopen");
+    assert_eq!(reopened.pending(), 1);
+}

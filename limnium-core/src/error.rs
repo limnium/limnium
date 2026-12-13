@@ -1,0 +1,30 @@
+//! Vault errors.
+
+use thiserror::Error;
+
+pub type Result<T> = std::result::Result<T, VaultError>;
+
+#[derive(Debug, Error)]
+pub enum VaultError {
+    /// Another process holds the vault's advisory lock.
+    #[error("vault is locked by another process — is limniumd running?")]
+    Locked,
+    #[error("snapshot {0} not found")]
+    SnapshotNotFound(u64),
+    #[error("path not found in snapshot: {0}")]
+    PathNotFound(String),
+    #[error("not a Limnium vault (run `limnium init` first): {0}")]
+    NotAVault(String),
+    #[error("snapshot carry-forward base is unreadable: seq {0}")]
+    BaseUnreadable(u64),
+    #[error("vault data is corrupt: {0}")]
+    Corrupt(String),
+    #[error("{0}")]
+    Core(#[from] limnifs_core::error::CoreError),
+    #[error("{0}")]
+    Write(#[from] limnifs_write::WriteError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}

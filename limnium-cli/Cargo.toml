@@ -8,16 +8,17 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
-[[bin]]
-name = "limnium"
-path = "src/bin/limnium.rs"
-
-[[bin]]
-name = "limniumd"
-path = "src/bin/limniumd.rs"
+[features]
+default = []
+# OS event journal for the daemon: FSEvents / inotify / USN via `notify`.
+watch = ["dep:notify"]
 
 [dependencies]
 limnium-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+notify = { workspace = true, optional = true }
 
 [lints]
 workspace = true

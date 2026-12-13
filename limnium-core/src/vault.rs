@@ -1,0 +1,536 @@
+//! The vault: one content-addressed slab namespace plus a catalog of
+//! thin snapshot manifests — the flat snapshot model (#17).
+//!
+//! Layout under the vault directory:
+//!
+//! ```text
+//! vault.idx / vault.wal   engine-owned index + crash-safe WAL
+//! <slab files>            engine-written content slabs
+//! snapshots/NNNNNN-<root>.lim   thin snapshot manifests
+//! catalog.json            the snapshot catalog (atomic rewrites)
+//! vault.lock              single-writer advisory lock (#25)
+//! journal.log             change journal (#16)
+//! ```
+//!
+//! Crash safety: slabs and their WAL registration are durable before
+//! `commit_vault_snapshot` returns; the manifest file and catalog are
+//! written atomically after that. A crash in between leaves at most an
+//! orphaned slab (reclaimable by prune) or an unreferenced manifest —
+//! never a torn snapshot.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use limnifs_core::cursor::ManifestCursor;
+use limnifs_core::metadata::MetadataBlob;
+use limnifs_core::query;
+use limnifs_core::vault::{VaultReverseIndex, VaultSlabSource, VaultStore};
+use limnifs_core::{parse_metadata_blob, verify};
+use limnifs_format::DropId;
+use limnifs_write::{commit_vault_snapshot, WriteConfig};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, VaultError};
+use crate::lock::LockGuard;
+use crate::restore::{materialize, RestoreReport};
+
+const LOCK_FILE: &str = "vault.lock";
+const CATALOG_FILE: &str = "catalog.json";
+const SNAPSHOTS_DIR: &str = "snapshots";
+const JOURNAL_FILE: &str = "journal.log";
+const CATALOG_VERSION: u32 = 1;
+
+/// One snapshot in the vault catalog.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SnapshotEntry {
+    pub seq: u64,
+    /// Manifest root, hex — the snapshot's content identity and the
+    /// id the reverse index and prune plan key on.
+    pub root: String,
+    pub created_ms: u64,
+    pub tag: String,
+    /// Canonical source path this snapshot was taken from.
+    pub source: String,
+    /// Manifest file name under `snapshots/`.
+    pub manifest: String,
+    pub new_slabs: u64,
+    pub new_drops: u64,
+    pub logical_bytes: u64,
+    pub regular_files: u64,
+    pub duration_ms: u64,
+}
+
+impl SnapshotEntry {
+    /// The manifest root as raw bytes (the snapshot's identity for
+    /// the reverse index and prune plan).
+    pub fn root_bytes(&self) -> Result<[u8; 32]> {
+        let bytes = decode_hex(&self.root)?;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes);
+        Ok(out)
+    }
+}
+
+fn decode_hex(text: &str) -> Result<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if bytes.len() % 2 != 0 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return Err(VaultError::Corrupt("malformed root hex".to_string()));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        let hex_pair = std::str::from_utf8(pair)
+            .map_err(|_| VaultError::Corrupt("malformed root hex".to_string()))?;
+        out.push(
+            u8::from_str_radix(hex_pair, 16)
+                .map_err(|_| VaultError::Corrupt("malformed root hex".to_string()))?,
+        );
+    }
+    Ok(out)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Catalog {
+    version: u32,
+    snapshots: Vec<SnapshotEntry>,
+}
+
+/// Per-snapshot knobs. Carry-forward is the incremental engine's
+/// stat-prefilter (#16): unchanged files are referenced without being
+/// read.
+#[derive(Clone, Copy, Debug)]
+pub struct SnapshotOptions {
+    pub carry_forward: bool,
+    pub capture_extended_metadata: bool,
+    /// `FastCDC` average chunk target in bytes (`None` = engine
+    /// default, 256 KiB). Larger chunks trade dedup granularity for
+    /// snapshot speed; VM images and frequently-edited large files
+    /// want 64–128 KiB.
+    pub avg_chunk_size: Option<u32>,
+}
+
+impl Default for SnapshotOptions {
+    fn default() -> Self {
+        Self {
+            carry_forward: true,
+            capture_extended_metadata: true,
+            avg_chunk_size: None,
+        }
+    }
+}
+
+/// Top-level vault status for `limnium status` and the daemon IPC.
+#[derive(Clone, Debug, Serialize)]
+pub struct VaultStatusReport {
+    pub dir: String,
+    pub snapshots: usize,
+    pub slabs: usize,
+    /// Bytes held by slab files on disk.
+    pub slab_bytes: u64,
+    pub latest: Option<SnapshotEntry>,
+}
+
+pub struct Vault {
+    dir: PathBuf,
+    store: VaultStore,
+    catalog: Catalog,
+    _lock: LockGuard,
+}
+
+impl Vault {
+    /// Create (or open) the vault at `dir`, taking the single-writer
+    /// lock.
+    pub fn open(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        fs::create_dir_all(dir.join(SNAPSHOTS_DIR))?;
+        let lock = LockGuard::acquire(&dir.join(LOCK_FILE))?;
+        let is_vault = dir.join("vault.idx").exists() || dir.join(CATALOG_FILE).exists();
+        let store = VaultStore::open(dir)?;
+        let catalog_path = dir.join(CATALOG_FILE);
+        let catalog = if catalog_path.exists() {
+            let text = fs::read_to_string(&catalog_path)?;
+            serde_json::from_str(&text)?
+        } else {
+            Catalog {
+                version: CATALOG_VERSION,
+                snapshots: Vec::new(),
+            }
+        };
+        let vault = Self {
+            dir: dir.to_path_buf(),
+            store,
+            catalog,
+            _lock: lock,
+        };
+        if !is_vault {
+            vault.write_catalog()?;
+        }
+        Ok(vault)
+    }
+
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Journal path for the daemon's change recorder.
+    #[must_use]
+    pub fn journal_path(&self) -> PathBuf {
+        self.dir.join(JOURNAL_FILE)
+    }
+
+    /// The snapshot catalog, oldest first.
+    #[must_use]
+    pub fn snapshots(&self) -> &[SnapshotEntry] {
+        &self.catalog.snapshots
+    }
+
+    #[must_use]
+    pub fn latest(&self) -> Option<&SnapshotEntry> {
+        self.catalog.snapshots.last()
+    }
+
+    /// Take a snapshot of `source` into the vault.
+    ///
+    /// Carry-forward compares against the newest snapshot of the same
+    /// source (a `(size, mtime, ctime)` match references the base
+    /// without reading a byte); all content still deduplicates against
+    /// the whole vault.
+    pub fn snapshot(
+        &mut self,
+        source: &Path,
+        tag: &str,
+        opts: &SnapshotOptions,
+    ) -> Result<SnapshotEntry> {
+        let started = now_ms();
+        let source_key = canonical_key(source);
+        let prev_bytes: Option<Vec<u8>> = self
+            .catalog
+            .snapshots
+            .iter()
+            .rev()
+            .find(|e| e.source == source_key)
+            .map(|e| self.manifest_bytes(e.seq))
+            .transpose()?;
+
+        let mut config = WriteConfig::default_v0_1();
+        config.carry_forward = opts.carry_forward;
+        config.capture_extended_metadata = opts.capture_extended_metadata;
+        if let Some(avg) = opts.avg_chunk_size {
+            config.chunking.avg_chunk_size = avg;
+            config.chunking.min_chunk_size = avg / 4;
+            config.chunking.max_chunk_size = avg.saturating_mul(4);
+        }
+        let out = commit_vault_snapshot(&mut self.store, source, prev_bytes.as_deref(), &config)?;
+        let root_hex = hex(out.merkle_root.as_bytes());
+
+        let seq = self.catalog.snapshots.last().map_or(1, |e| e.seq + 1);
+        let manifest_name = format!("{seq:08}-{root_hex}.lim");
+        atomic_write(
+            &self.dir.join(SNAPSHOTS_DIR).join(&manifest_name),
+            &out.thin_manifest,
+        )?;
+
+        let (blob, root_inode) = parse_manifest(&out.thin_manifest)?;
+        let summary = query::size_summary(&blob, root_inode)?;
+
+        let entry = SnapshotEntry {
+            seq,
+            root: root_hex,
+            created_ms: started,
+            tag: tag.to_string(),
+            source: source_key,
+            manifest: manifest_name,
+            new_slabs: out.new_slabs as u64,
+            new_drops: out.new_drops as u64,
+            logical_bytes: summary.logical_bytes,
+            regular_files: summary.regular_files,
+            duration_ms: now_ms().saturating_sub(started),
+        };
+        self.catalog.snapshots.push(entry.clone());
+        self.write_catalog()?;
+        self.store.checkpoint()?;
+        Ok(entry)
+    }
+
+    /// Thin manifest bytes for a snapshot.
+    pub fn manifest_bytes(&self, seq: u64) -> Result<Vec<u8>> {
+        let entry = self.entry(seq)?;
+        Ok(fs::read(
+            self.dir.join(SNAPSHOTS_DIR).join(&entry.manifest),
+        )?)
+    }
+
+    fn entry(&self, seq: u64) -> Result<&SnapshotEntry> {
+        self.catalog
+            .snapshots
+            .iter()
+            .find(|e| e.seq == seq)
+            .ok_or(VaultError::SnapshotNotFound(seq))
+    }
+
+    /// Vault status: counts plus the bytes slab files hold on disk.
+    pub fn status(&self) -> Result<VaultStatusReport> {
+        let mut slab_bytes = 0u64;
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_vault_metadata(&name) {
+                continue;
+            }
+            slab_bytes += entry.metadata()?.len();
+        }
+        Ok(VaultStatusReport {
+            dir: self.dir.to_string_lossy().to_string(),
+            snapshots: self.catalog.snapshots.len(),
+            slabs: self.store.index.slab_count(),
+            slab_bytes,
+            latest: self.latest().cloned(),
+        })
+    }
+
+    /// Verify a snapshot's drops (all, or a deterministic sample).
+    /// Returns `(verified, failed drop ids, plaintext bytes hashed)`.
+    pub fn verify(
+        &mut self,
+        seq: Option<u64>,
+        sample: Option<(u64, usize)>,
+    ) -> Result<(usize, Vec<String>, u64)> {
+        let seq = seq.or_else(|| self.latest().map(|e| e.seq)).unwrap_or(0);
+        let manifest = self.manifest_bytes(seq)?;
+        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let mut ids: Vec<DropId> = crate::restore::drop_universe(&blob, root_inode)?;
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok((0, Vec::new(), 0));
+        }
+        self.with_slab_source(|source| {
+            let report = match sample {
+                Some((seed, count)) => verify::verify_sampled(source, &ids, seed, count),
+                None => verify::verify_drops(source, &ids),
+            };
+            let failed = report.failed.iter().map(|d| d.to_text()).collect();
+            Ok((report.verified, failed, report.plaintext_bytes))
+        })
+    }
+
+    /// Restore a snapshot (or its subtree under `subpath`) into `dest`.
+    pub fn restore(
+        &mut self,
+        seq: u64,
+        subpath: Option<&str>,
+        dest: &Path,
+        overwrite: bool,
+    ) -> Result<RestoreReport> {
+        let manifest = self.manifest_bytes(seq)?;
+        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let paths = query::path_map(&blob, root_inode)?;
+        let prefix = match subpath {
+            Some(sub) => {
+                let sub_path = Path::new(sub);
+                if !paths.contains_key(sub_path) {
+                    return Err(VaultError::PathNotFound(sub.to_string()));
+                }
+                sub_path.to_path_buf()
+            }
+            None => PathBuf::new(),
+        };
+        self.with_slab_source(|source| {
+            materialize(&blob, &paths, &prefix, source, dest, overwrite, |_, _| {})
+        })
+    }
+
+    /// Prune to the newest `keep` snapshots: decrements refcounts over
+    /// parsed manifests only (zero slab reads), removes dead drops and
+    /// slabs from the index, deletes dead slab files and manifests.
+    pub fn prune_keep_latest(&mut self, keep: usize) -> Result<PruneReport> {
+        let total = self.catalog.snapshots.len();
+        if total <= keep {
+            return Ok(PruneReport::default());
+        }
+        let cut = total - keep;
+        let dead: Vec<SnapshotEntry> = self.catalog.snapshots[..cut].to_vec();
+
+        let mut rev = VaultReverseIndex::default();
+        let mut keep_roots: Vec<[u8; 32]> = Vec::new();
+        for entry in &self.catalog.snapshots {
+            let manifest = self.manifest_bytes(entry.seq)?;
+            let (blob, root_inode) = parse_manifest(&manifest)?;
+            let root = entry.root_bytes()?;
+            if entry.seq > dead[dead.len() - 1].seq {
+                keep_roots.push(root);
+            }
+            rev.add_snapshot(root, &blob, root_inode)?;
+        }
+
+        let plan = rev.prune_plan(&self.store.index, &keep_roots);
+        let mut reclaimed = 0u64;
+        let mut dead_files: Vec<PathBuf> = Vec::new();
+        for slab in &plan.dead_slabs {
+            if let Some(record) = self.store.index.slab_record(slab) {
+                for locator in &record.locators {
+                    let name = locator.rsplit(['/', ':']).next().unwrap_or(locator);
+                    let path = self.dir.join(name);
+                    if path.exists() {
+                        reclaimed += fs::metadata(&path).map_or(0, |m| m.len());
+                        dead_files.push(path);
+                    }
+                }
+            }
+        }
+
+        self.store.apply_prune(&plan.dead_drops, &plan.dead_slabs)?;
+        for path in dead_files {
+            let _ = fs::remove_file(&path);
+        }
+        let mut pruned_manifests = 0u64;
+        for entry in &dead {
+            if fs::remove_file(self.dir.join(SNAPSHOTS_DIR).join(&entry.manifest)).is_ok() {
+                pruned_manifests += 1;
+            }
+        }
+        self.catalog
+            .snapshots
+            .retain(|e| e.seq > dead[dead.len() - 1].seq);
+        self.write_catalog()?;
+        self.store.checkpoint()?;
+        Ok(PruneReport {
+            pruned_snapshots: dead.len() as u64,
+            pruned_manifests,
+            dead_drops: plan.dead_drops.len() as u64,
+            dead_slabs: plan.dead_slabs.len() as u64,
+            reclaimed_bytes: reclaimed,
+        })
+    }
+
+    /// Flush the engine index to disk (`vault.idx`).
+    pub fn checkpoint(&mut self) -> Result<()> {
+        Ok(self.store.checkpoint()?)
+    }
+
+    /// Run `f` with an O(1) slab source over the vault, then restore
+    /// the index into the store (the engine's own take/unwrap dance —
+    /// never leaves the store empty, even on error paths propagate).
+    fn with_slab_source<T>(&mut self, f: impl FnOnce(&VaultSlabSource) -> Result<T>) -> Result<T> {
+        let owned = std::mem::take(&mut self.store.index);
+        let shared = Arc::new(owned);
+        // The source (and every Arc clone it holds) must be dropped
+        // before the index is unwrapped back into the store — the
+        // engine's own take/drop/unwrap pattern.
+        let result = {
+            let source = VaultSlabSource::new(Arc::clone(&shared), &self.dir);
+            f(&source)
+        };
+        match Arc::try_unwrap(shared) {
+            Ok(index) => self.store.index = index,
+            Err(_) => {
+                return Err(VaultError::Corrupt(
+                    "internal: slab source clones leaked the vault index".to_string(),
+                ));
+            }
+        }
+        result
+    }
+
+    fn write_catalog(&self) -> Result<()> {
+        let text = serde_json::to_string_pretty(&self.catalog)?;
+        atomic_write(&self.dir.join(CATALOG_FILE), text.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// Prune outcome.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct PruneReport {
+    pub pruned_snapshots: u64,
+    pub pruned_manifests: u64,
+    pub dead_drops: u64,
+    pub dead_slabs: u64,
+    pub reclaimed_bytes: u64,
+}
+
+/// Parse a thin (or standalone) manifest into its metadata blob and
+/// root inode number.
+pub fn parse_manifest(bytes: &[u8]) -> Result<(MetadataBlob, u64)> {
+    let mut cursor = ManifestCursor::new(bytes);
+    limnifs_core::parse_manifest_header(&mut cursor)?;
+    limnifs_core::parse_feature_flags_section(&mut cursor)?;
+    let meta_ref = limnifs_core::parse_metadata_reference(&mut cursor)?;
+    let Some(raw) = meta_ref.inline_metadata else {
+        return Err(VaultError::Corrupt(
+            "manifest carries external metadata; vault manifests must inline it".to_string(),
+        ));
+    };
+    let raw = Vec::from(&*raw);
+    let blob = parse_metadata_blob(&mut ManifestCursor::new(&raw))?;
+    let root = blob
+        .root_inode_number()
+        .ok_or_else(|| VaultError::Corrupt("manifest metadata has no root inode".to_string()))?;
+    Ok((blob, root))
+}
+
+/// Unix milliseconds.
+#[must_use]
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn canonical_key(path: &Path) -> String {
+    fs::canonicalize(path).map_or_else(
+        |_| path.to_string_lossy().to_string(),
+        |p| p.to_string_lossy().to_string(),
+    )
+}
+
+/// Engine-owned and Limnium-owned files that are not content slabs.
+fn is_vault_metadata(name: &str) -> bool {
+    if matches!(
+        name,
+        "vault.idx" | "vault.wal" | "vault.lock" | "vault.sock"
+    ) {
+        return true;
+    }
+    let ext = Path::new(name)
+        .extension()
+        .map_or(String::new(), |e| e.to_string_lossy().to_lowercase());
+    matches!(ext.as_str(), "json" | "lim" | "log" | "sock" | "tmp")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Atomic file replace: write a sibling temp file, fsync, rename.
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}

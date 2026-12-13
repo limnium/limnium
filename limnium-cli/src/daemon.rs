@@ -1,0 +1,350 @@
+//! The resident daemon (#25): owns the vault's single-writer lock,
+//! runs the RPO schedule, records the OS event journal (`watch`
+//! feature), and serves the CLI + GUI over local JSON-line IPC on a
+//! Unix socket.
+//!
+//! Crash safety: a snapshot is atomic by construction (slabs + WAL
+//! are durable before the manifest commits), so SIGKILL mid-run
+//! leaves at most an orphaned slab or an unreferenced manifest —
+//! never a torn snapshot.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::config::{DaemonConfig, Source};
+use crate::ipc;
+#[cfg(unix)]
+use crate::ipc::{Reply, Request};
+use limnium_core::{ChangeJournal, SnapshotOptions, Vault};
+
+/// Daemon runtime options.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub vault: PathBuf,
+    pub rpo_override: Option<u64>,
+    pub sources: Vec<PathBuf>,
+    pub watch: bool,
+    pub once: bool,
+}
+
+/// Run the daemon until `Shutdown` arrives (or one pass with
+/// `--once`). Returns a process exit code.
+pub fn run(opts: &Options) -> i32 {
+    #[cfg(unix)]
+    {
+        match try_run(opts) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("limniumd: {e}");
+                1
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = opts;
+        eprintln!("limniumd: the daemon's local IPC is Unix-socket only today; use `limnium --once` for scheduled runs");
+        1
+    }
+}
+
+struct Shared {
+    vault: Vault,
+    config: DaemonConfig,
+    journal: ChangeJournal,
+    backup_requested: bool,
+    shutdown: bool,
+}
+
+#[cfg(unix)]
+fn try_run(opts: &Options) -> Result<i32, String> {
+    let vault = Vault::open(&opts.vault)
+        .map_err(|e| format!("vault: {e} (is another limniumd or limnium command running?)"))?;
+    let mut config = DaemonConfig::load(&opts.vault).map_err(|e| format!("daemon config: {e}"))?;
+    if let Some(rpo) = opts.rpo_override {
+        config.set_rpo(rpo);
+    }
+    for source in &opts.sources {
+        push_source(&mut config, source);
+    }
+    if !opts.once {
+        config
+            .save(&opts.vault)
+            .map_err(|e| format!("daemon config: {e}"))?;
+    }
+    if config.sources.is_empty() {
+        return Err(
+            "no sources configured — run `limnium schedule --source <dir>` or pass --source"
+                .to_string(),
+        );
+    }
+    let journal =
+        ChangeJournal::open(&vault.journal_path()).map_err(|e| format!("journal: {e}"))?;
+
+    let socket = ipc::socket_path(&opts.vault);
+    let _ = std::fs::remove_file(&socket);
+    let listener = std::os::unix::net::UnixListener::bind(&socket)
+        .map_err(|e| format!("bind {}: {e}", socket.display()))?;
+
+    let shared = Arc::new(Mutex::new(Shared {
+        vault,
+        config: config.clone(),
+        journal,
+        backup_requested: opts.once,
+        shutdown: false,
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let ipc_shared = Arc::clone(&shared);
+    let ipc_stop = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if ipc_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(stream) = stream else { continue };
+            let shared = Arc::clone(&ipc_shared);
+            std::thread::spawn(move || handle_connection(stream, &shared));
+        }
+    });
+
+    #[cfg(feature = "watch")]
+    let _watchers = if opts.watch {
+        Some(start_watchers(&shared, &config.sources))
+    } else {
+        None
+    };
+    #[cfg(not(feature = "watch"))]
+    if opts.watch {
+        return Err("this build has no `watch` feature; rebuild with --features watch".to_string());
+    }
+
+    telemetry(
+        "daemon-start",
+        serde_json::json!({
+            "vault": opts.vault.to_string_lossy(),
+            "sources": config.sources.len(),
+            "rpo_secs": config.rpo_secs,
+            "watch": opts.watch,
+            "once": opts.once,
+        }),
+    );
+
+    let code = schedule_loop(&shared, &config.sources, opts.once);
+    let _ = std::fs::remove_file(&socket);
+    Ok(code)
+}
+
+#[cfg(unix)]
+fn push_source(config: &mut DaemonConfig, path: &Path) {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if config.sources.iter().any(|s| s.path == canonical) {
+        return;
+    }
+    let tag = canonical
+        .file_name()
+        .map_or_else(|| "auto".to_string(), |n| n.to_string_lossy().to_string());
+    config.sources.push(Source {
+        path: canonical,
+        tag,
+    });
+}
+
+#[cfg(unix)]
+fn handle_connection(stream: std::os::unix::net::UnixStream, shared: &Arc<Mutex<Shared>>) {
+    use std::io::BufRead;
+    let Ok(stream_clone) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = std::io::BufReader::new(stream_clone).lines();
+    let mut writer = stream;
+    while let Some(Ok(line)) = reader.next() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Request>(&line) {
+            Ok(request) => handle_request(&request, shared),
+            Err(e) => Reply::err(format!("bad request: {e}")),
+        };
+        let mut out = serde_json::to_string(&reply).unwrap_or_default();
+        out.push('\n');
+        if writer.write_all(out.as_bytes()).is_err() {
+            break;
+        }
+        let shutdown = shared.lock().map_or(true, |s| s.shutdown);
+        if shutdown {
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
+    let Ok(mut state) = shared.lock() else {
+        return Reply::err("daemon state poisoned");
+    };
+    match request {
+        Request::Ping => Reply::ok(serde_json::json!({"pong": true})),
+        Request::Status => match state.vault.status() {
+            Ok(status) => match serde_json::to_value(&status) {
+                Ok(value) => Reply::ok(value),
+                Err(e) => Reply::err(e.to_string()),
+            },
+            Err(e) => Reply::err(e.to_string()),
+        },
+        Request::Backup => {
+            state.backup_requested = true;
+            Reply::ok(serde_json::json!({"scheduled": true}))
+        }
+        Request::Snapshots => match serde_json::to_value(state.vault.snapshots()) {
+            Ok(value) => Reply::ok(value),
+            Err(e) => Reply::err(e.to_string()),
+        },
+        Request::Shutdown => {
+            state.shutdown = true;
+            Reply::ok(serde_json::json!({"shutdown": true}))
+        }
+    }
+}
+
+/// The RPO loop: snapshot every source when due or on request.
+#[cfg(unix)]
+fn schedule_loop(shared: &Arc<Mutex<Shared>>, sources: &[Source], once: bool) -> i32 {
+    let mut next_due = now_ms();
+    loop {
+        let (due, shutdown) = match shared.lock() {
+            Ok(mut state) => {
+                if state.shutdown {
+                    (false, true)
+                } else {
+                    let due = state.backup_requested || now_ms() >= next_due;
+                    state.backup_requested = false;
+                    (due, false)
+                }
+            }
+            Err(_) => return 1,
+        };
+        if shutdown {
+            telemetry("daemon-stop", serde_json::json!({}));
+            return 0;
+        }
+        if due {
+            for source in sources {
+                let outcome = match shared.lock() {
+                    Ok(mut state) => state
+                        .vault
+                        .snapshot(&source.path, &source.tag, &SnapshotOptions::default())
+                        .map(|entry| {
+                            let seen = state.journal.drain().map_or(0, |p| p.len());
+                            (entry, seen)
+                        })
+                        .map_err(|e| e.to_string()),
+                    Err(_) => Err("daemon state poisoned".to_string()),
+                };
+                match outcome {
+                    Ok((entry, seen)) => {
+                        telemetry(
+                            "snapshot",
+                            serde_json::json!({
+                                "seq": entry.seq,
+                                "tag": entry.tag,
+                                "new_drops": entry.new_drops,
+                                "new_slabs": entry.new_slabs,
+                                "logical_bytes": entry.logical_bytes,
+                                "duration_ms": entry.duration_ms,
+                                "journal_paths_seen": seen,
+                            }),
+                        );
+                        if once {
+                            return 0;
+                        }
+                    }
+                    Err(message) => telemetry(
+                        "error",
+                        serde_json::json!({
+                            "message": format!("snapshot of {} failed: {message}", source.path.display()),
+                        }),
+                    ),
+                }
+            }
+            let rpo = shared.lock().map_or(300, |s| s.config.rpo_secs);
+            next_due = now_ms() + rpo * 1_000;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[cfg(all(unix, feature = "watch"))]
+fn start_watchers(
+    shared: &Arc<Mutex<Shared>>,
+    sources: &[Source],
+) -> Vec<notify::RecommendedWatcher> {
+    use notify::Watcher;
+    let (tx, rx) = std::sync::mpsc::channel::<notify::Event>();
+    let mut watchers = Vec::new();
+    for source in sources {
+        let tx = tx.clone();
+        match notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
+            if let Ok(event) = res {
+                let _ = tx.send(event);
+            }
+        }) {
+            Ok(mut watcher) => {
+                if let Err(e) = watcher.watch(&source.path, notify::RecursiveMode::Recursive) {
+                    telemetry(
+                        "error",
+                        serde_json::json!({
+                            "message": format!("watcher for {} failed: {e}", source.path.display()),
+                        }),
+                    );
+                    continue;
+                }
+                watchers.push(watcher);
+            }
+            Err(e) => telemetry(
+                "error",
+                serde_json::json!({"message": format!("watcher init failed: {e}")}),
+            ),
+        }
+    }
+    let journal_shared = Arc::clone(shared);
+    std::thread::spawn(move || {
+        while let Ok(event) = rx.recv() {
+            let paths = event.paths;
+            if paths.is_empty() {
+                continue;
+            }
+            if let Ok(mut state) = journal_shared.lock() {
+                let _ = state.journal.record(&paths);
+            }
+        }
+    });
+    watchers
+}
+
+fn telemetry(event: &str, value: serde_json::Value) {
+    let line = serde_json::json!({"event": event, "ts_ms": limnium_core::now_ms()});
+    let merged = match (line, value) {
+        (serde_json::Value::Object(mut a), serde_json::Value::Object(b)) => {
+            for (k, v) in b {
+                a.insert(k, v);
+            }
+            serde_json::Value::Object(a)
+        }
+        (other, _) => other,
+    };
+    // A closed or broken stdout must never take the daemon down.
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{merged}");
+    let _ = out.flush();
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

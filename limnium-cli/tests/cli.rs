@@ -1,0 +1,279 @@
+//! End-to-end CLI and daemon behavior — the whole product journey:
+//! init → backup → incremental backup → snapshots → restore → verify
+//! → prune, and a live `limniumd` driven over its IPC socket.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+fn workdir(name: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "limnium-cli-test-{}-{name}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("workdir");
+    dir
+}
+
+struct BinGuard(PathBuf);
+
+impl Drop for BinGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_bin(args: &[&str], vault: &Path, cwd: Option<&Path>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_limnium"));
+    cmd.args(args).env("LIMNIUM_VAULT", vault);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let out = cmd.output().expect("spawn limnium");
+    assert!(
+        out.status.success(),
+        "`limnium {}` failed ({}): {}",
+        args.join(" "),
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn payload(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| ((i * 31 + seed as usize * 7 + 3) % 251) as u8)
+        .collect()
+}
+
+#[test]
+fn cli_full_journey() {
+    let work = workdir("journey");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("tree");
+
+    let big = payload(400_000, 1);
+    std::fs::write(src.join("photo.bin"), &big).expect("write");
+
+    // init (idempotent — open creates the layout).
+    run_bin(&["init"], &vault, None);
+
+    // First backup.
+    run_bin(
+        &[
+            "backup",
+            src.to_str().expect("utf8"),
+            "--tag",
+            "day1",
+            "--chunk-kb",
+            "64",
+        ],
+        &vault,
+        None,
+    );
+
+    // Unchanged second backup — the incremental engine at work.
+    run_bin(
+        &[
+            "backup",
+            src.to_str().expect("utf8"),
+            "--tag",
+            "day2",
+            "--chunk-kb",
+            "64",
+        ],
+        &vault,
+        None,
+    );
+
+    // Change + add, third backup.
+    let mut big2 = big.clone();
+    let edit_at = big2.len() - 4_096;
+    big2[edit_at..].copy_from_slice(&[0xCD; 4_096]);
+    std::fs::write(src.join("photo.bin"), &big2).expect("write");
+    std::fs::write(src.join("notes.md"), b"hello notes").expect("write");
+    run_bin(
+        &[
+            "backup",
+            src.to_str().expect("utf8"),
+            "--tag",
+            "day3",
+            "--chunk-kb",
+            "64",
+        ],
+        &vault,
+        None,
+    );
+
+    // snapshots lists all three.
+    let out = run_bin(&["snapshots"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(text.contains("day1"), "snapshots must list day1: {text}");
+    assert!(text.contains("day3"), "snapshots must list day3: {text}");
+
+    // status prints the reduction figure.
+    let out = run_bin(&["status"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(text.contains("×"), "status must show a reduction: {text}");
+
+    restore_verify_prune(&work, &vault, &big, &big2);
+}
+
+fn restore_verify_prune(work: &Path, vault: &Path, big: &[u8], big2: &[u8]) {
+    // restore snapshot 1 and compare byte-for-byte.
+    let restore_dir = work.join("restored");
+    std::fs::create_dir_all(&restore_dir).expect("dest");
+    run_bin(
+        &["restore", "1", "--to", restore_dir.to_str().expect("utf8")],
+        vault,
+        None,
+    );
+    assert_eq!(
+        std::fs::read(restore_dir.join("photo.bin")).expect("restored"),
+        big
+    );
+
+    // restore snapshot 3.
+    let restore3 = work.join("restored3");
+    std::fs::create_dir_all(&restore3).expect("dest");
+    run_bin(
+        &["restore", "3", "--to", restore3.to_str().expect("utf8")],
+        vault,
+        None,
+    );
+    assert_eq!(
+        std::fs::read(restore3.join("photo.bin")).expect("restored3"),
+        big2
+    );
+    assert_eq!(
+        std::fs::read(restore3.join("notes.md")).expect("restored3 notes"),
+        b"hello notes"
+    );
+
+    // verify is clean.
+    let out = run_bin(&["verify"], vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(text.contains("0 failed"), "verify must be clean: {text}");
+
+    // prune keeps 1, reclaiming the older snapshots' data.
+    let out = run_bin(&["prune", "--keep-latest", "1"], vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(text.contains("pruned 2"), "prune report: {text}");
+
+    // after prune, restoring a dead snapshot fails loudly.
+    let mut dead = Command::new(env!("CARGO_BIN_EXE_limnium"));
+    dead.args(["restore", "1", "--to"])
+        .arg(work.join("dead"))
+        .env("LIMNIUM_VAULT", vault);
+    let out = dead.output().expect("spawn");
+    assert!(
+        !out.status.success(),
+        "restoring a pruned snapshot must fail"
+    );
+
+    // JSON output mode.
+    let mut json_cmd = Command::new(env!("CARGO_BIN_EXE_limnium"));
+    json_cmd
+        .args(["status", "--json"])
+        .env("LIMNIUM_VAULT", vault);
+    let out = json_cmd.output().expect("spawn");
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    let value: serde_json::Value = serde_json::from_str(text.trim()).expect("json status");
+    assert_eq!(value["snapshots"], 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_serves_ipc_and_schedules() {
+    let work = workdir("daemon");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("tree");
+    std::fs::write(src.join("data.bin"), payload(120_000, 6)).expect("write");
+
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_limniumd"));
+    let mut child = daemon
+        .args([
+            "--vault",
+            vault.to_str().expect("utf8"),
+            "--source",
+            src.to_str().expect("utf8"),
+            "--rpo",
+            "3600",
+        ])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn limniumd");
+
+    // Wait for the socket, then drive the daemon over IPC.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let socket = limnium_cli::ipc::socket_path(&vault);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "daemon never opened its socket");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let ping = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Ping).expect("ping");
+    assert!(ping.ok);
+
+    let status =
+        limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Status).expect("status");
+    assert!(status.ok);
+    // The daemon snapshots each source immediately on start.
+    let initial = status
+        .result
+        .as_ref()
+        .and_then(|v| v["snapshots"].as_u64())
+        .expect("snapshot count");
+    assert!(initial >= 1, "daemon must snapshot on start, saw {initial}");
+
+    // Request another backup, wait for it to land.
+    let backup =
+        limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Backup).expect("backup request");
+    assert!(backup.ok);
+    let count = |reply: &limnium_cli::ipc::Reply| -> u64 {
+        reply
+            .result
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len) as u64
+    };
+    while Instant::now() < deadline {
+        let snapshots = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Snapshots)
+            .expect("snapshots");
+        if count(&snapshots) > initial {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let snapshots = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Snapshots)
+        .expect("snapshots final");
+    assert_eq!(
+        count(&snapshots),
+        initial + 1,
+        "the requested backup must land"
+    );
+
+    // Shutdown closes cleanly and removes the socket.
+    let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
+    while socket.exists() {
+        assert!(Instant::now() < deadline, "daemon never removed its socket");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let _ = child.wait();
+    // The vault the daemon built is directly usable offline.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_limnium"));
+    cmd.args(["snapshots"]).env("LIMNIUM_VAULT", vault);
+    let out = cmd.output().expect("spawn");
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    // The daemon tags snapshots after the source directory name.
+    assert!(text.contains("src"), "offline snapshots: {text}");
+    assert!(text.lines().count() >= 3, "two snapshots listed: {text}");
+}

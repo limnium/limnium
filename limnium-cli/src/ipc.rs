@@ -1,0 +1,92 @@
+//! Local IPC between clients (`limnium`, the GUI) and `limniumd`:
+//! JSON lines over a Unix domain socket beside the vault (#25).
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Socket file name inside the vault directory.
+pub const SOCKET_FILE: &str = "limniumd.sock";
+
+/// One client request. Versioned by shape: unknown commands fail
+/// loudly as `unknown command`, never silently.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "kebab-case")]
+pub enum Request {
+    Ping,
+    Status,
+    Backup,
+    Snapshots,
+    Shutdown,
+}
+
+/// One daemon reply.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Reply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Reply {
+    pub fn ok(value: Value) -> Self {
+        Self {
+            ok: true,
+            result: Some(value),
+            error: None,
+        }
+    }
+
+    pub fn err(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            result: None,
+            error: Some(message.into()),
+        }
+    }
+}
+
+#[must_use]
+pub fn socket_path(vault_dir: &Path) -> PathBuf {
+    vault_dir.join(SOCKET_FILE)
+}
+
+/// Client side: send one request, read one reply.
+#[cfg(unix)]
+pub fn call(vault_dir: &Path, request: &Request) -> std::io::Result<Reply> {
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(socket_path(vault_dir))?;
+    stream.set_read_timeout(Some(Duration::from_secs(600)))?;
+    let mut line = serde_json::to_string(request)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut response = String::new();
+    reader.read_line(&mut response)?;
+    if response.trim().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "daemon closed the connection without a reply",
+        ));
+    }
+    serde_json::from_str(&response)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
+#[cfg(not(unix))]
+pub fn call(vault_dir: &Path, _request: &Request) -> std::io::Result<Reply> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "daemon IPC is not available on this platform (socket would be {})",
+            socket_path(vault_dir).display()
+        ),
+    ))
+}

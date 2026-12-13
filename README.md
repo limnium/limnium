@@ -30,6 +30,55 @@ endpoints for remote targets.
 
 ## Status
 
-Pre-implementation. The full design lives in the issue tree, starting
-at the umbrella (#1). The engine it builds on is shipping: v0.3.x on
-crates.io, gates green since 0.3.x.
+**First usable version — local backups work end to end.** `limnium`
+takes incremental, content-deduplicated snapshots into a local vault,
+restores any file or subtree from any snapshot, verifies integrity,
+and prunes by refcount; `limniumd` schedules it and serves the CLI and
+GUI over local IPC. Builds on engine v0.3.63 (crates.io), which carries
+the flat vault model, the `query`/`verify` modules, and stat-tuple
+carry-forward. Next in the issue tree (#1): tiered storage (#2), the
+sparse container (#4), prune retention policies (#18), cross-cloud
+(#20–#22), and consolidate (#28).
+
+## Quickstart
+
+```sh
+cargo build --release
+export PATH="$PWD/target/release:$PATH"
+
+limnium init                                   # ~/.limnium/vault (or --vault DIR)
+limnium backup ~/Documents --tag first         # incremental from here on
+limnium snapshots                              # list
+limnium status                                 # "5.2 TB logical → 1.8 TB stored (2.9×)"
+limnium restore 1 --to /tmp/restored            # whole snapshot, or --path sub/tree
+limnium verify                                 # BLAKE3-verify every drop
+limnium prune --keep-latest 30                 # refcount prune, dead slabs reclaimed
+```
+
+Unchanged files cost nothing: the second snapshot of an untouched tree
+reads zero bytes of file content and writes zero slabs. A 2 KB edit to
+a large file costs a few chunks, not the file.
+
+### The daemon
+
+```sh
+limnium schedule --source ~/Documents --rpo 5m  # what to protect, how often
+limniumd                                        # resident: holds the vault lock,
+                                                # snapshots on the RPO, serves IPC
+limnium status --daemon                         # CLI as a client of the daemon
+limniumd --once                                 # cron/launchd mode: one pass, exit
+```
+
+`limniumd --watch` (build with `--features watch`) records the OS event
+journal (FSEvents / inotify / USN) between snapshots. A lost journal
+only costs speed — every snapshot stays correct through the stat
+pre-filter.
+
+### Guarantees
+
+- **Crash-safe by construction.** Slabs and their WAL registration are
+  durable before a snapshot's manifest commits; a crash leaves at most
+  an orphaned slab (reclaimed by prune), never a torn snapshot.
+- **Single writer.** The vault takes an advisory lock; `limniumd` and
+  offline CLI commands never write concurrently.
+- **Verified restores.** Every drop is BLAKE3-checked on decode.

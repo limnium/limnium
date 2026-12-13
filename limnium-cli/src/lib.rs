@@ -1,0 +1,8 @@
+//! Shared pieces of the `limnium` CLI and the `limniumd` daemon:
+//! the local IPC protocol, the daemon itself, daemon configuration,
+//! and output helpers.
+
+pub mod config;
+pub mod daemon;
+pub mod fmtutil;
+pub mod ipc;
