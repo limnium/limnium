@@ -8,6 +8,7 @@
 //! leaves at most an orphaned slab or an unreferenced manifest —
 //! never a torn snapshot.
 
+#[cfg(unix)]
 use std::io::Write;
 #[cfg(unix)]
 use std::path::Path;
@@ -18,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::time::Duration;
+#[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
