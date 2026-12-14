@@ -111,6 +111,13 @@ impl LimniumApp {
                 "Paused · backups will resume on your schedule".to_string(),
             );
         }
+        if status.backup_in_progress {
+            return (
+                "Backing up",
+                ACCENT,
+                "Backing up now · snapshot running".to_string(),
+            );
+        }
         match status.health() {
             Health::Good => (
                 "Protected",
