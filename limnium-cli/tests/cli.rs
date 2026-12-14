@@ -284,6 +284,16 @@ fn daemon_serves_ipc_and_schedules() {
 /// The GUI's screens over IPC: tree, file versions, byte-exact restore.
 #[cfg(unix)]
 fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
+    assert_gui_tree(vault, latest);
+    assert_gui_versions(vault);
+    assert_gui_restore(work, vault, src, latest);
+    assert_gui_consolidate(vault, latest);
+    assert_gui_merge(work, vault);
+    assert_gui_verify(vault);
+}
+
+#[cfg(unix)]
+fn assert_gui_tree(vault: &Path, latest: u64) {
     let tree = limnium_cli::ipc::call(vault, &limnium_cli::ipc::Request::Tree { seq: latest })
         .expect("tree");
     assert!(tree.ok);
@@ -292,7 +302,10 @@ fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
         tree["children"].as_array().is_some_and(|c| !c.is_empty()),
         "tree must have children: {tree}"
     );
+}
 
+#[cfg(unix)]
+fn assert_gui_versions(vault: &Path) {
     let versions = limnium_cli::ipc::call(
         vault,
         &limnium_cli::ipc::Request::FileVersions {
@@ -306,7 +319,10 @@ fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
         versions.as_array().is_some_and(|a| a.len() >= 2),
         "data.bin has been snapshotted at least twice: {versions}"
     );
+}
 
+#[cfg(unix)]
+fn assert_gui_restore(work: &Path, vault: &Path, src: &Path, latest: u64) {
     let restore_dir = work.join("ipc-restored");
     std::fs::create_dir_all(&restore_dir).expect("dest");
     let restore = limnium_cli::ipc::call(
@@ -325,7 +341,10 @@ fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
         std::fs::read(src.join("data.bin")).expect("source bytes"),
         "IPC restore must be byte-exact"
     );
+}
 
+#[cfg(unix)]
+fn assert_gui_consolidate(vault: &Path, latest: u64) {
     let analyze = limnium_cli::ipc::call(
         vault,
         &limnium_cli::ipc::Request::Analyze {
@@ -339,6 +358,28 @@ fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
     assert_eq!(analyze["snapshots_scanned"], 2);
     assert_eq!(analyze["files_scanned"], 2);
     assert_eq!(analyze["near_clusters"].as_array().map_or(0, Vec::len), 0);
+
+    let reconstruct = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::Reconstruct {
+            recovered: latest,
+            oracles: vec![latest - 1],
+            min_jaccard: 0.25,
+        },
+    )
+    .expect("reconstruct");
+    assert!(reconstruct.ok, "reconstruct over IPC: {reconstruct:?}");
+    let reconstruct = reconstruct.result.expect("reconstruct result");
+    assert_eq!(reconstruct["recovered_seq"], latest);
+    assert_eq!(
+        reconstruct["matched_exact"].as_u64().unwrap_or(0),
+        1,
+        "data.bin matches across snapshots"
+    );
+    assert_eq!(
+        reconstruct["entries"][0]["provenance"], "known",
+        "provenance serializes kebab-case"
+    );
 
     let listing = limnium_cli::ipc::call(
         vault,
@@ -355,7 +396,10 @@ fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
     );
     let data_row = rows.iter().find(|r| r["path"] == "data.bin").expect("row");
     assert!(data_row["versions"].as_u64().unwrap_or(0) >= 2);
+}
 
+#[cfg(unix)]
+fn assert_gui_merge(work: &Path, vault: &Path) {
     let merge_dir = work.join("ipc-merged");
     let merged = limnium_cli::ipc::call(
         vault,
@@ -370,7 +414,10 @@ fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
     assert_eq!(merged["materialized_files"], 1);
     assert!(merge_dir.join(".limnium-merge-report.json").is_file());
     assert!(merge_dir.join("data.bin").is_file());
+}
 
+#[cfg(unix)]
+fn assert_gui_verify(vault: &Path) {
     let verify = limnium_cli::ipc::call(
         vault,
         &limnium_cli::ipc::Request::Verify {

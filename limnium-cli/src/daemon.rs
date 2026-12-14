@@ -269,6 +269,11 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
                 Err(e) => Reply::err(e.to_string()),
             }
         }
+        Request::Reconstruct {
+            recovered,
+            oracles,
+            min_jaccard,
+        } => handle_reconstruct(&state.vault, *recovered, oracles, *min_jaccard),
         Request::RestoreListing { seq } => match state.vault.restore_listing(*seq) {
             Ok(listing) => match serde_json::to_value(&listing) {
                 Ok(value) => Reply::ok(value),
@@ -304,6 +309,17 @@ fn handle_verify(vault: &mut Vault, sample: Option<usize>, seed: u64) -> Reply {
                 Err(e) => Reply::err(e.to_string()),
             }
         }
+        Err(e) => Reply::err(e.to_string()),
+    }
+}
+
+#[cfg(unix)]
+fn handle_reconstruct(vault: &Vault, recovered: u64, oracles: &[u64], min_jaccard: f64) -> Reply {
+    match limnium_core::reconstruct(vault, recovered, oracles, min_jaccard) {
+        Ok(plan) => match serde_json::to_value(&plan) {
+            Ok(value) => Reply::ok(value),
+            Err(e) => Reply::err(e.to_string()),
+        },
         Err(e) => Reply::err(e.to_string()),
     }
 }

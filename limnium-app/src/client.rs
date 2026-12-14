@@ -54,6 +54,44 @@ impl DaemonClient {
         })?;
         serde_json::from_value(value).ok()
     }
+
+    /// Recovered-file count for the Review summary: when a snapshot is
+    /// tagged `*recover*`, reconstruct it against the rest and count
+    /// files that regained a trusted path (`Known` + `Inferred`).
+    #[cfg(unix)]
+    fn recovered_files_with_path(&self) -> u64 {
+        let snapshots = self.snapshots();
+        let Some(recovered) = snapshots
+            .iter()
+            .rev()
+            .find(|s| s.tag.contains("recover"))
+            .map(|s| s.seq)
+        else {
+            return 0;
+        };
+        let oracles: Vec<u64> = snapshots
+            .iter()
+            .filter(|s| s.seq != recovered)
+            .map(|s| s.seq)
+            .collect();
+        if oracles.is_empty() {
+            return 0;
+        }
+        let Some(value) = self.call(&Request::Reconstruct {
+            recovered,
+            oracles,
+            min_jaccard: 0.25,
+        }) else {
+            return 0;
+        };
+        let Ok(plan) = serde_json::from_value::<limnium_core::ReconstructPlan>(value) else {
+            return 0;
+        };
+        plan.entries
+            .iter()
+            .filter(|e| e.provenance != limnium_core::Provenance::Untrusted)
+            .count() as u64
+    }
 }
 
 impl VaultClient for DaemonClient {
@@ -158,9 +196,7 @@ impl VaultClient for DaemonClient {
                 similar_clusters: report.near_clusters.len() as u64,
                 similar_bytes,
                 unique_bytes: self.status().logical_bytes,
-                // Path reconstruction (#28 --reconstruct) lands later;
-                // zero is the honest value until then.
-                recovered_files_with_path: 0,
+                recovered_files_with_path: self.recovered_files_with_path(),
             };
         }
         self.mock.review_summary()
