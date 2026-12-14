@@ -262,6 +262,47 @@ impl VaultClient for DaemonClient {
         }
     }
 
+    fn apply_merge(&self, policy: Policy, to: &Path) -> Option<String> {
+        #[cfg(unix)]
+        {
+            let policy = match policy {
+                Policy::NewestWins => "newest-wins",
+                Policy::LargestWins => "largest-wins",
+                Policy::KeepAll => "keep-all",
+                Policy::DecideLater => {
+                    return Some("decide-later clusters are skipped".to_string())
+                }
+            };
+            let reply = ipc::call(
+                &self.vault,
+                &Request::ConsolidateMerge {
+                    policy: policy.to_string(),
+                    to: to.to_string_lossy().to_string(),
+                },
+            )
+            .ok()?;
+            if reply.ok {
+                let value = reply.result?;
+                let files = value["materialized_files"].as_u64().unwrap_or(0);
+                let decisions = value["decisions"].as_array().map_or(0, Vec::len);
+                Some(format!(
+                    "merged {files} files into {} · {decisions} decision(s) · report written",
+                    to.display()
+                ))
+            } else {
+                Some(format!(
+                    "merge failed: {}",
+                    reply.error.unwrap_or_else(|| "unknown".to_string())
+                ))
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (policy, to);
+            None
+        }
+    }
+
     fn offline(&self) -> bool {
         false
     }

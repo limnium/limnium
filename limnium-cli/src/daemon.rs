@@ -272,10 +272,35 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             },
             Err(e) => Reply::err(e.to_string()),
         },
+        Request::ConsolidateMerge { policy, to } => {
+            handle_consolidate_merge(&mut state.vault, policy, to)
+        }
         Request::Shutdown => {
             state.shutdown = true;
             Reply::ok(serde_json::json!({"shutdown": true}))
         }
+    }
+}
+
+#[cfg(unix)]
+fn handle_consolidate_merge(vault: &mut Vault, policy: &str, to: &str) -> Reply {
+    let parsed = match policy {
+        "newest-wins" => limnium_core::MergePolicy::NewestWins,
+        "largest-wins" => limnium_core::MergePolicy::LargestWins,
+        "keep-all" => limnium_core::MergePolicy::KeepAll,
+        other => {
+            return Reply::err(format!(
+                "unknown merge policy `{other}` (newest-wins | largest-wins | keep-all)"
+            ));
+        }
+    };
+    let dest = std::path::PathBuf::from(to);
+    match limnium_core::merge(vault, &[], parsed, &dest, 0.25) {
+        Ok(report) => match serde_json::to_value(&report) {
+            Ok(value) => Reply::ok(value),
+            Err(e) => Reply::err(e.to_string()),
+        },
+        Err(e) => Reply::err(e.to_string()),
     }
 }
 

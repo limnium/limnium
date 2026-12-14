@@ -1159,14 +1159,29 @@ impl LimniumApp {
                         ACCENT,
                         BG,
                         |this, _, _, cx| {
-                            this.toast = Some(
-                                "Decision report drafted (mock — every choice stays reversible)"
-                                    .into(),
-                            );
+                            let policy = this
+                                .decisions
+                                .values()
+                                .copied()
+                                .find(|p| *p != Policy::DecideLater)
+                                .unwrap_or(Policy::NewestWins);
+                            let staging = this.merge_staging_dir();
+                            this.toast = match this.client.apply_merge(policy, &staging) {
+                                Some(message) => Some(message.into()),
+                                None => Some(
+                                    "Decision report drafted (offline — connect the daemon to apply)"
+                                        .into(),
+                                ),
+                            };
                             cx.notify();
                         },
                     )),
             )
+    }
+
+    fn merge_staging_dir(&self) -> std::path::PathBuf {
+        let _ = self;
+        std::env::temp_dir().join(format!("limnium-merged-{}", limnium_core::now_ms()))
     }
 
     fn review_summary_cards(summary: &ReviewSummary) -> Div {
