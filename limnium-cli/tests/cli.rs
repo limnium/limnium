@@ -355,6 +355,21 @@ fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
     );
     let data_row = rows.iter().find(|r| r["path"] == "data.bin").expect("row");
     assert!(data_row["versions"].as_u64().unwrap_or(0) >= 2);
+
+    let merge_dir = work.join("ipc-merged");
+    let merged = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::ConsolidateMerge {
+            policy: "newest-wins".to_string(),
+            to: merge_dir.to_string_lossy().to_string(),
+        },
+    )
+    .expect("consolidate merge");
+    assert!(merged.ok, "merge over IPC: {merged:?}");
+    let merged = merged.result.expect("merge result");
+    assert_eq!(merged["materialized_files"], 1);
+    assert!(merge_dir.join(".limnium-merge-report.json").is_file());
+    assert!(merge_dir.join("data.bin").is_file());
 }
 
 /// SIGKILL the daemon mid-snapshot, repeatedly; the vault must stay

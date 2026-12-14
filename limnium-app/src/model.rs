@@ -226,6 +226,12 @@ pub trait VaultClient {
         let _ = (seq, path, to, overwrite);
         None
     }
+    /// Apply Review decisions: merge into `to` under `policy` with a
+    /// decision report; `None` when this client cannot apply.
+    fn apply_merge(&self, policy: Policy, to: &Path) -> Option<String> {
+        let _ = (policy, to);
+        None
+    }
     /// True when this client serves sample data (daemon unreachable).
     fn offline(&self) -> bool {
         false

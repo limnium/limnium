@@ -47,6 +47,12 @@ pub enum Request {
     RestoreListing {
         seq: u64,
     },
+    /// Merge snapshots into a staging tree under `policy`, writing the
+    /// decision report beside it. Losers stay in the vault.
+    ConsolidateMerge {
+        policy: String,
+        to: String,
+    },
     Shutdown,
 }
 
