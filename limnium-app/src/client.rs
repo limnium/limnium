@@ -66,6 +66,21 @@ impl VaultClient for DaemonClient {
             let rpo_secs = value["rpo_secs"].as_u64().unwrap_or(300);
             let now_ms = limnium_core::now_ms();
             let elapsed = now_ms.saturating_sub(created_ms) / 1_000;
+            let health = &value["health"];
+            let (scrub_coverage, audit_hours_ago, redundancy_ok) = if health.is_object() {
+                let verified = health["verified"].as_u64().unwrap_or(0);
+                let failed = health["failed"].as_u64().unwrap_or(0);
+                let last_ms = health["last_verify_ms"].as_u64().unwrap_or(0);
+                let hours = now_ms.saturating_sub(last_ms) / 3_600_000;
+                let cov = if verified + failed > 0 {
+                    verified as f64 / (verified + failed) as f64
+                } else {
+                    1.0
+                };
+                (cov, hours, failed == 0)
+            } else {
+                (0.0, 0, true)
+            };
             return VaultStatus {
                 name: std::path::Path::new(&dir)
                     .file_name()
@@ -76,11 +91,9 @@ impl VaultClient for DaemonClient {
                 next_snapshot_secs: rpo_secs.saturating_sub(elapsed),
                 logical_bytes: latest["logical_bytes"].as_u64().unwrap_or(0),
                 stored_bytes: value["slab_bytes"].as_u64().unwrap_or(0),
-                // Health tracking (scrub/audit/redundancy) lands with
-                // #6/#22; until then the GUI shows assumed-good values.
-                scrub_coverage: 1.0,
-                audit_hours_ago: 0,
-                redundancy_ok: true,
+                scrub_coverage,
+                audit_hours_ago,
+                redundancy_ok,
             };
         }
         self.mock.status()
