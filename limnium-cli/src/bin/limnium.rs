@@ -46,6 +46,32 @@ enum ConsolidateAction {
         #[arg(long, default_value_t = 0.25)]
         min_jaccard: f64,
     },
+    /// Recover original paths for a recovered snapshot from oracle snapshots.
+    Reconstruct {
+        /// The recovered snapshot (untrusted names/mtimes).
+        recovered: u64,
+        /// Oracle snapshots in priority order (e.g. Time Machine first).
+        #[arg(long = "oracle")]
+        oracles: Vec<u64>,
+        /// Minimum Jaccard drop-overlap for near-duplicate matches.
+        #[arg(long, default_value_t = 0.25)]
+        min_jaccard: f64,
+    },
+    /// Merge snapshots into a clean staging tree with a decision report.
+    Merge {
+        /// Restrict to these snapshot sequence numbers (default: all).
+        #[arg(long = "seq")]
+        seqs: Vec<u64>,
+        /// Conflict policy for near-duplicate clusters.
+        #[arg(long, default_value = "newest-wins")]
+        policy: String,
+        /// Destination staging directory.
+        #[arg(long)]
+        to: PathBuf,
+        /// Minimum Jaccard drop-overlap for near-duplicate clusters.
+        #[arg(long, default_value_t = 0.25)]
+        min_jaccard: f64,
+    },
 }
 
 #[derive(Clone, Copy, Subcommand)]
@@ -255,15 +281,7 @@ fn main() -> ExitCode {
                 "plaintext_bytes": bytes,
             }))
         }),
-        Cmd::Consolidate { action } => match action {
-            ConsolidateAction::Analyze { seqs, min_jaccard } => {
-                with_vault(&vault_dir, |vault| -> CmdResult {
-                    let report = limnium_core::analyze(vault, &seqs, min_jaccard)?;
-                    serde_json::to_value(report)
-                        .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
-                })
-            }
-        },
+        Cmd::Consolidate { action } => consolidate_cmd(&vault_dir, action),
         Cmd::Schedule { source, rpo, list } => schedule(&vault_dir, source, rpo, list),
         Cmd::Daemon { action } => daemon_service(&vault_dir, action),
     };
@@ -408,6 +426,79 @@ fn retention_cmd(vault_dir: &Path, policy: RetentionPolicy, show: bool, clear: b
     }
     serde_json::to_value(&cfg.retention)
         .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+}
+
+fn consolidate_cmd(vault_dir: &Path, action: ConsolidateAction) -> CmdResult {
+    match action {
+        ConsolidateAction::Analyze { seqs, min_jaccard } => {
+            with_vault(vault_dir, |vault| -> CmdResult {
+                let report = limnium_core::analyze(vault, &seqs, min_jaccard)?;
+                serde_json::to_value(report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            })
+        }
+        ConsolidateAction::Reconstruct {
+            recovered,
+            oracles,
+            min_jaccard,
+        } => with_vault(vault_dir, |vault| -> CmdResult {
+            let plan = limnium_core::reconstruct(vault, recovered, &oracles, min_jaccard)?;
+            serde_json::to_value(plan).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
+        ConsolidateAction::Merge {
+            seqs,
+            policy,
+            to,
+            min_jaccard,
+        } => {
+            let policy = match policy.as_str() {
+                "newest-wins" => limnium_core::MergePolicy::NewestWins,
+                "largest-wins" => limnium_core::MergePolicy::LargestWins,
+                "keep-all" => limnium_core::MergePolicy::KeepAll,
+                other => {
+                    return Err(limnium_core::VaultError::Corrupt(format!(
+                        "unknown merge policy `{other}` (newest-wins | largest-wins | keep-all)"
+                    )));
+                }
+            };
+            with_vault(vault_dir, |vault| -> CmdResult {
+                let report = limnium_core::merge(vault, &seqs, policy, &to, min_jaccard)?;
+                serde_json::to_value(report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            })
+        }
+    }
+}
+
+fn print_consolidate(value: &serde_json::Value) {
+    if value["matched_exact"].is_number() {
+        println!(
+            "reconstructed snapshot #{}: {} exact (known), {} near (inferred), {} unmatched (untrusted)",
+            value["recovered_seq"],
+            value["matched_exact"],
+            value["matched_near"],
+            value["unmatched"],
+        );
+    } else if value["materialized_files"].is_number() {
+        let decisions = value["decisions"].as_array().map_or(0, Vec::len);
+        println!(
+            "merged {} file(s) into {} · {} cluster decision(s) recorded",
+            value["materialized_files"],
+            value["dest"].as_str().unwrap_or("?"),
+            decisions,
+        );
+    } else {
+        let exact = value["exact_groups"].as_array().map_or(0, Vec::len);
+        let near = value["near_clusters"].as_array().map_or(0, Vec::len);
+        println!(
+            "analyzed {} snapshot(s), {} files · {} exact-dup group(s) ({} reclaimable) · {} near-dup cluster(s)",
+            value["snapshots_scanned"],
+            value["files_scanned"],
+            exact,
+            fmt_bytes(value["reclaimable_exact_bytes"].as_u64().unwrap_or(0)),
+            near,
+        );
+    }
 }
 
 fn daemon_service(vault_dir: &Path, action: DaemonAction) -> CmdResult {
@@ -571,18 +662,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
                 failed,
             );
         }
-        "consolidate" => {
-            let exact = value["exact_groups"].as_array().map_or(0, Vec::len);
-            let near = value["near_clusters"].as_array().map_or(0, Vec::len);
-            println!(
-                "analyzed {} snapshot(s), {} files · {} exact-dup group(s) ({} reclaimable) · {} near-dup cluster(s)",
-                value["snapshots_scanned"],
-                value["files_scanned"],
-                exact,
-                fmt_bytes(value["reclaimable_exact_bytes"].as_u64().unwrap_or(0)),
-                near,
-            );
-        }
+        "consolidate" => print_consolidate(value),
         "daemon" => {
             println!("{}", value["message"].as_str().unwrap_or("?"));
         }
