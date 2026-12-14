@@ -33,12 +33,17 @@ endpoints for remote targets.
 **First usable version — local backups work end to end.** `limnium`
 takes incremental, content-deduplicated snapshots into a local vault,
 restores any file or subtree from any snapshot, verifies integrity,
-and prunes by refcount; `limniumd` schedules it and serves the CLI and
-GUI over local IPC. Builds on engine v0.3.63 (crates.io), which carries
-the flat vault model, the `query`/`verify` modules, and stat-tuple
-carry-forward. Next in the issue tree (#1): tiered storage (#2), the
-sparse container (#4), prune retention policies (#18), cross-cloud
-(#20–#22), and consolidate (#28).
+prunes by refcount *and* by GFS retention policy (hourly/daily/weekly/
+monthly/yearly buckets, legal holds, `--dry-run` previews), and runs
+the two-Mac recovery workflow (`consolidate analyze` / `reconstruct` /
+`merge` with a full decision report). `limniumd` schedules snapshots,
+applies the configured retention policy after each one, and serves the
+CLI and GUI over local IPC — the GUI's timeline, explorer, restore
+browser, and duplicate-review screens are live over IPC. Builds on
+engine v0.3.64 (crates.io); a nightly 10k-snapshot soak workflow pins
+the product-scale contract. Next in the issue tree (#1): tiered storage
+(#2), the sparse container (#4), cross-cloud (#20–#22), and PoR-lite
+frame audits (#22).
 
 ## Quickstart
 
@@ -48,16 +53,35 @@ export PATH="$PWD/target/release:$PATH"
 
 limnium init                                   # ~/.limnium/vault (or --vault DIR)
 limnium backup ~/Documents --tag first         # incremental from here on
+limnium backup ~/Documents --profile max-ratio-fast   # compression ladder (#10)
 limnium snapshots                              # list
 limnium status                                 # "5.2 TB logical → 1.8 TB stored (2.9×)"
 limnium restore 1 --to /tmp/restored            # whole snapshot, or --path sub/tree
 limnium verify                                 # BLAKE3-verify every drop
 limnium prune --keep-latest 30                 # refcount prune, dead slabs reclaimed
+limnium prune --dry-run --daily 14 --weekly 8 --monthly 24 --hold 7   # GFS preview
+limnium retention --hourly 24 --daily 30 --weekly 12 --monthly 24 --yearly 7
+                                               # persist: the daemon auto-prunes after
+                                               # every snapshot it takes
 ```
 
 Unchanged files cost nothing: the second snapshot of an untouched tree
 reads zero bytes of file content and writes zero slabs. A 2 KB edit to
 a large file costs a few chunks, not the file.
+
+### Consolidation (#28) — the two-Mac recovery workflow
+
+```sh
+limnium init lake
+limnium backup ~/macA --tag macA
+limnium backup /recovered --tag macB-recovered
+limnium consolidate analyze                    # exact-dup groups + near-dup clusters
+limnium consolidate reconstruct 2 --oracle 1   # recovered files regain original paths
+                                               # (known / inferred / untrusted)
+limnium consolidate merge --policy largest-wins --to ~/staging
+                                               # clean tree + .limnium-merge-report.json;
+                                               # losers stay in the vault
+```
 
 ### The daemon
 
