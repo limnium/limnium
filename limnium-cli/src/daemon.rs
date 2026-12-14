@@ -67,6 +67,16 @@ struct Shared {
     journal: ChangeJournal,
     backup_requested: bool,
     shutdown: bool,
+    /// Source currently being snapshotted, for live Status (#25).
+    in_progress: Option<InFlight>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, serde::Serialize)]
+struct InFlight {
+    source: String,
+    tag: String,
+    started_ms: u64,
 }
 
 #[cfg(unix)]
@@ -105,6 +115,7 @@ fn try_run(opts: &Options) -> Result<i32, String> {
         journal,
         backup_requested: opts.once,
         shutdown: false,
+        in_progress: None,
     }));
     let stop = Arc::new(AtomicBool::new(false));
 
@@ -211,6 +222,10 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
                             obj.insert(
                                 "health".to_string(),
                                 serde_json::json!(crate::health::load(state.vault.dir())),
+                            );
+                            obj.insert(
+                                "in_progress".to_string(),
+                                serde_json::json!(state.in_progress),
                             );
                         }
                         Reply::ok(value)
@@ -346,6 +361,72 @@ fn handle_consolidate_merge(vault: &mut Vault, policy: &str, to: &str) -> Reply 
     }
 }
 
+/// Snapshot one source, marking it in-flight in `Shared` so live
+/// Status shows the run. Returns whether the snapshot succeeded.
+#[cfg(unix)]
+fn run_source_snapshot(shared: &Arc<Mutex<Shared>>, source: &Source) -> bool {
+    if let Ok(mut state) = shared.lock() {
+        state.in_progress = Some(InFlight {
+            source: source.path.display().to_string(),
+            tag: source.tag.clone(),
+            started_ms: now_ms(),
+        });
+    }
+    let outcome = match shared.lock() {
+        Ok(mut state) => {
+            let result = state
+                .vault
+                .snapshot(&source.path, &source.tag, &SnapshotOptions::default())
+                .map(|entry| {
+                    let seen = state.journal.drain().map_or(0, |p| p.len());
+                    // Retention (#18): prune under the configured
+                    // policy right after a successful snapshot.
+                    let pruned = state.config.retention.clone().and_then(|policy| {
+                        state
+                            .vault
+                            .prune_with_policy(&policy)
+                            .ok()
+                            .map(|report| report.pruned_snapshots)
+                    });
+                    state.in_progress = None;
+                    (entry, seen, pruned)
+                });
+            if result.is_err() {
+                state.in_progress = None;
+            }
+            result.map_err(|e| e.to_string())
+        }
+        Err(_) => Err("daemon state poisoned".to_string()),
+    };
+    match outcome {
+        Ok((entry, seen, pruned)) => {
+            telemetry(
+                "snapshot",
+                serde_json::json!({
+                    "seq": entry.seq,
+                    "tag": entry.tag,
+                    "new_drops": entry.new_drops,
+                    "new_slabs": entry.new_slabs,
+                    "logical_bytes": entry.logical_bytes,
+                    "duration_ms": entry.duration_ms,
+                    "journal_paths_seen": seen,
+                    "pruned_snapshots": pruned,
+                }),
+            );
+            true
+        }
+        Err(message) => {
+            telemetry(
+                "error",
+                serde_json::json!({
+                    "message": format!("snapshot of {} failed: {message}", source.path.display()),
+                }),
+            );
+            false
+        }
+    }
+}
+
 /// The RPO loop: snapshot every source when due or on request.
 #[cfg(unix)]
 fn schedule_loop(shared: &Arc<Mutex<Shared>>, sources: &[Source], once: bool) -> i32 {
@@ -372,51 +453,8 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, sources: &[Source], once: bool) ->
         }
         if due {
             for source in sources {
-                let outcome = match shared.lock() {
-                    Ok(mut state) => state
-                        .vault
-                        .snapshot(&source.path, &source.tag, &SnapshotOptions::default())
-                        .map(|entry| {
-                            let seen = state.journal.drain().map_or(0, |p| p.len());
-                            // Retention (#18): prune under the configured
-                            // policy right after a successful snapshot.
-                            let pruned = state.config.retention.clone().and_then(|policy| {
-                                state
-                                    .vault
-                                    .prune_with_policy(&policy)
-                                    .ok()
-                                    .map(|report| report.pruned_snapshots)
-                            });
-                            (entry, seen, pruned)
-                        })
-                        .map_err(|e| e.to_string()),
-                    Err(_) => Err("daemon state poisoned".to_string()),
-                };
-                match outcome {
-                    Ok((entry, seen, pruned)) => {
-                        telemetry(
-                            "snapshot",
-                            serde_json::json!({
-                                "seq": entry.seq,
-                                "tag": entry.tag,
-                                "new_drops": entry.new_drops,
-                                "new_slabs": entry.new_slabs,
-                                "logical_bytes": entry.logical_bytes,
-                                "duration_ms": entry.duration_ms,
-                                "journal_paths_seen": seen,
-                                "pruned_snapshots": pruned,
-                            }),
-                        );
-                        if once {
-                            return 0;
-                        }
-                    }
-                    Err(message) => telemetry(
-                        "error",
-                        serde_json::json!({
-                            "message": format!("snapshot of {} failed: {message}", source.path.display()),
-                        }),
-                    ),
+                if run_source_snapshot(shared, source) && once {
+                    return 0;
                 }
             }
             cycle += 1;
