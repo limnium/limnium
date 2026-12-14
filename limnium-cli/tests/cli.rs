@@ -370,6 +370,25 @@ fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
     assert_eq!(merged["materialized_files"], 1);
     assert!(merge_dir.join(".limnium-merge-report.json").is_file());
     assert!(merge_dir.join("data.bin").is_file());
+
+    let verify = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::Verify {
+            sample: Some(16),
+            seed: 42,
+        },
+    )
+    .expect("verify over IPC");
+    assert!(verify.ok, "verify over IPC: {verify:?}");
+    let verify = verify.result.expect("verify result");
+    assert_eq!(verify["failed"], 0);
+    assert!(verify["verified"].as_u64().unwrap_or(0) >= 1);
+
+    let status = limnium_cli::ipc::call(vault, &limnium_cli::ipc::Request::Status)
+        .expect("status after verify");
+    let health = &status.result.expect("status")["health"];
+    assert_eq!(health["failed"], 0);
+    assert!(health["last_verify_ms"].as_u64().unwrap_or(0) > 0);
 }
 
 /// SIGKILL the daemon mid-snapshot, repeatedly; the vault must stay

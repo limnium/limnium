@@ -53,6 +53,12 @@ pub enum Request {
         policy: String,
         to: String,
     },
+    /// Run a BLAKE3 drop verification (all drops or a deterministic sample)
+    /// and persist the result in `<vault>/health.json` (#6, #26).
+    Verify {
+        sample: Option<usize>,
+        seed: u64,
+    },
     Shutdown,
 }
 
