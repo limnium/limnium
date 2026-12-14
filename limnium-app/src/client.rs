@@ -119,6 +119,7 @@ impl VaultClient for DaemonClient {
             } else {
                 (0.0, 0, true)
             };
+            let backup_in_progress = value["in_progress"].is_object();
             return VaultStatus {
                 name: std::path::Path::new(&dir)
                     .file_name()
@@ -132,6 +133,7 @@ impl VaultClient for DaemonClient {
                 scrub_coverage,
                 audit_hours_ago,
                 redundancy_ok,
+                backup_in_progress,
             };
         }
         self.mock.status()

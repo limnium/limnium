@@ -89,6 +89,8 @@ pub struct VaultStatus {
     pub scrub_coverage: f64,
     pub audit_hours_ago: u64,
     pub redundancy_ok: bool,
+    /// A snapshot is running right now (daemon `in_progress`, #25).
+    pub backup_in_progress: bool,
 }
 
 impl VaultStatus {
@@ -256,6 +258,7 @@ impl VaultClient for MockClient {
             scrub_coverage: 1.0,
             audit_hours_ago: 6,
             redundancy_ok: true,
+            backup_in_progress: false,
         }
     }
 
