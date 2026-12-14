@@ -391,6 +391,86 @@ fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
     assert!(health["last_verify_ms"].as_u64().unwrap_or(0) > 0);
 }
 
+/// The CLI as a daemon client: `--daemon` must drive the running daemon,
+/// never fall through to a silent Ping.
+#[cfg(unix)]
+#[test]
+fn cli_daemon_mode_maps_commands_to_ipc() {
+    // Short name: the Unix socket path must stay under SUN_LEN on macOS.
+    let work = workdir("dcli");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("data.bin"), payload(64_000, 4)).expect("write");
+
+    run_bin(&["init"], &vault, None);
+    run_bin(
+        &["backup", src.to_str().expect("utf8"), "--json"],
+        &vault,
+        None,
+    );
+
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_limniumd"));
+    let mut child = daemon
+        .args([
+            "--vault",
+            vault.to_str().expect("utf8"),
+            "--source",
+            src.to_str().expect("utf8"),
+            "--rpo",
+            "3600",
+        ])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn limniumd");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let socket = limnium_cli::ipc::socket_path(&vault);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "daemon never opened its socket");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // --daemon verify must hit the daemon's Verify endpoint.
+    let out = run_bin(
+        &["--daemon", "verify", "--sample", "8", "--json"],
+        &vault,
+        None,
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("daemon verify json");
+    assert!(value["verified"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(value["failed"], 0);
+
+    // --daemon consolidate analyze must hit the daemon's Analyze endpoint.
+    let out = run_bin(
+        &["--daemon", "consolidate", "analyze", "--json"],
+        &vault,
+        None,
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("daemon analyze json");
+    assert_eq!(value["snapshots_scanned"], 2);
+
+    // An unsupported command with --daemon fails loudly, never Pings.
+    let bad = Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args(["--daemon", "prune", "--keep-latest", "1"])
+        .env("LIMNIUM_VAULT", &vault)
+        .output()
+        .expect("spawn");
+    assert!(!bad.status.success(), "--daemon prune must fail loudly");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("no daemon endpoint"),
+        "error must explain the fallback: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
+    let _ = child.wait();
+}
+
 /// SIGKILL the daemon mid-snapshot, repeatedly; the vault must stay
 /// perfectly usable every time (crash-safe by construction, #25).
 #[cfg(unix)]

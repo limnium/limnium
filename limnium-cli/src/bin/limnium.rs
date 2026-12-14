@@ -226,7 +226,7 @@ fn main() -> ExitCode {
             Cmd::Init | Cmd::Schedule { .. } | Cmd::Retention { .. }
         )
     {
-        return run_via_daemon(&vault_dir, &cli.cmd);
+        return run_via_daemon(&vault_dir, &cli.cmd, json, cmd_kind);
     }
 
     let result = match cli.cmd {
@@ -319,19 +319,72 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_via_daemon(vault_dir: &Path, cmd: &Cmd) -> std::process::ExitCode {
+fn run_via_daemon(
+    vault_dir: &Path,
+    cmd: &Cmd,
+    json: bool,
+    cmd_kind: &'static str,
+) -> std::process::ExitCode {
     let request = match cmd {
         Cmd::Status => Request::Status,
         Cmd::Backup { .. } => Request::Backup,
         Cmd::Snapshots => Request::Snapshots,
-        _ => Request::Ping,
+        Cmd::Verify {
+            seq: None,
+            sample,
+            seed,
+        } => Request::Verify {
+            sample: *sample,
+            seed: *seed,
+        },
+        Cmd::Restore {
+            seq,
+            path,
+            to,
+            overwrite,
+        } => Request::Restore {
+            seq: *seq,
+            path: path.clone(),
+            to: to.to_string_lossy().to_string(),
+            overwrite: *overwrite,
+        },
+        Cmd::Consolidate {
+            action: ConsolidateAction::Analyze { seqs, min_jaccard },
+        } => Request::Analyze {
+            seqs: seqs.clone(),
+            min_jaccard: *min_jaccard,
+        },
+        Cmd::Consolidate {
+            action: ConsolidateAction::Merge {
+                seqs, policy, to, ..
+            },
+        } => {
+            if !seqs.is_empty() {
+                eprintln!("error: daemon merge covers every snapshot; --seq is not supported with --daemon");
+                return std::process::ExitCode::FAILURE;
+            }
+            Request::ConsolidateMerge {
+                policy: policy.clone(),
+                to: to.to_string_lossy().to_string(),
+            }
+        }
+        _ => {
+            eprintln!(
+                "error: this command has no daemon endpoint — run it without --daemon (stop limniumd first if the vault is locked)"
+            );
+            return std::process::ExitCode::FAILURE;
+        }
     };
     match ipc::call(vault_dir, &request) {
         Ok(reply) if reply.ok => {
-            println!(
-                "{}",
-                reply.result.unwrap_or(serde_json::json!({"ok": true}))
-            );
+            let value = reply
+                .result
+                .unwrap_or_else(|| serde_json::json!({"ok": true}));
+            if json {
+                println!("{value}");
+            } else {
+                print_human(cmd_kind, &value);
+            }
             std::process::ExitCode::SUCCESS
         }
         Ok(reply) => {
@@ -339,7 +392,9 @@ fn run_via_daemon(vault_dir: &Path, cmd: &Cmd) -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
         Err(e) => {
-            eprintln!("error: daemon not reachable ({e}); retrying without --daemon");
+            eprintln!(
+                "error: daemon not reachable ({e}); run without --daemon for direct vault access"
+            );
             std::process::ExitCode::FAILURE
         }
     }
@@ -664,7 +719,10 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
             }
         }
         "verify" => {
-            let failed = value["failed"].as_array().map_or(0, Vec::len);
+            let failed = value["failed"].as_array().map_or_else(
+                || usize::try_from(value["failed"].as_u64().unwrap_or(0)).unwrap_or(0),
+                Vec::len,
+            );
             println!(
                 "verified {} drops ({}) · {} failed",
                 value["verified"],
