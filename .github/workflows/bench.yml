@@ -1,0 +1,36 @@
+name: Vault benchmark
+
+# #15's vault-level dimensions: backup/restore/prune/verify timings and
+# write amplification on a fixed synthetic corpus, with comparison rows
+# for restic/borg/kopia when installed on the runner. On demand; also a
+# usable local harness (`python3 bench/vault-bench.py`).
+on:
+  workflow_dispatch:
+
+jobs:
+  vault-bench:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: cargo build --release -p limnium-cli
+
+      - name: Install competitors (best-effort)
+        run: |
+          brew install --quiet borgbackup kopia restic || true
+
+      - name: Bench
+        run: python3 bench/vault-bench.py
+
+      - name: Upload bench table
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vault-bench
+          path: ${{ runner.temp }}/*.md
+          if-no-files-found: ignore
