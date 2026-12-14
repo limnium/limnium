@@ -13,7 +13,10 @@ pub mod restore;
 pub mod retention;
 pub mod vault;
 
-pub use consolidate::{analyze, AnalyzeReport, ExactGroup, FileMember, NearCluster};
+pub use consolidate::{
+    analyze, merge, reconstruct, AnalyzeReport, ClusterDecision, ExactGroup, FileMember,
+    MergePolicy, MergeReport, NearCluster, Provenance, ReconstructEntry, ReconstructPlan,
+};
 pub use error::{Result, VaultError};
 pub use journal::ChangeJournal;
 pub use retention::{keep_set, RetentionPolicy};

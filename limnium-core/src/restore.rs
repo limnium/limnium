@@ -50,7 +50,11 @@ pub(crate) fn materialize(
             report.directories += 1;
             continue;
         }
-        let out_path = dest.join(rel);
+        let out_path = if rel.as_os_str().is_empty() {
+            dest.join(path.file_name().unwrap_or(path.as_os_str()))
+        } else {
+            dest.join(rel)
+        };
         if !overwrite && out_path.exists() {
             report.skipped.push(path.to_string_lossy().to_string());
             continue;

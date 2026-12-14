@@ -559,3 +559,83 @@ fn restore_listing_reports_versions_and_last_change() {
 
     assert!(vault.restore_listing(99).is_err(), "unknown seq fails");
 }
+
+#[test]
+fn consolidate_reconstruct_and_merge_roundtrip() {
+    use limnium_core::{merge, reconstruct, MergePolicy, Provenance};
+
+    let work = workdir("reconstruct-merge");
+    let vault_dir = work.join("vault");
+    let oracle = work.join("macA");
+    let recovered = work.join("macB-recovered");
+    std::fs::create_dir_all(oracle.join("Documents/Tax")).expect("oracle");
+    std::fs::create_dir_all(&recovered).expect("recovered");
+
+    let exact = pattern(350_000, 17);
+    std::fs::write(oracle.join("Documents/Tax/2022.pdf"), &exact).expect("write");
+    std::fs::write(recovered.join("f012345.pdf"), &exact).expect("write");
+
+    let base = pattern(350_000, 23);
+    let mut larger = base.clone();
+    larger.extend_from_slice(&[0xEE; 16_384]);
+    std::fs::write(oracle.join("Documents/report.bin"), &base).expect("write");
+    std::fs::write(recovered.join("f099999.bin"), &larger).expect("write");
+
+    std::fs::write(recovered.join("f000001.bin"), pattern(100_000, 99)).expect("unmatched");
+
+    let mut vault = Vault::open(&vault_dir).expect("open");
+    let opts = SnapshotOptions {
+        avg_chunk_size: Some(64 * 1024),
+        ..SnapshotOptions::default()
+    };
+    vault.snapshot(&oracle, "macA", &opts).expect("snap oracle");
+    vault
+        .snapshot(&recovered, "macB-recovered", &opts)
+        .expect("snap recovered");
+
+    let plan = reconstruct(&vault, 2, &[1], 0.25).expect("reconstruct");
+    assert_eq!(plan.matched_exact, 1);
+    assert_eq!(plan.matched_near, 1);
+    assert_eq!(plan.unmatched, 1);
+    let exact_entry = plan
+        .entries
+        .iter()
+        .find(|e| e.recovered_path == "f012345.pdf")
+        .expect("exact");
+    assert_eq!(exact_entry.target_path, "Documents/Tax/2022.pdf");
+    assert_eq!(exact_entry.provenance, Provenance::Known);
+    let near_entry = plan
+        .entries
+        .iter()
+        .find(|e| e.recovered_path == "f099999.bin")
+        .expect("near");
+    assert_eq!(near_entry.target_path, "Documents/report.bin");
+    assert_eq!(near_entry.provenance, Provenance::Inferred);
+    let unmatched_entry = plan
+        .entries
+        .iter()
+        .find(|e| e.recovered_path == "f000001.bin")
+        .expect("unmatched");
+    assert_eq!(unmatched_entry.provenance, Provenance::Untrusted);
+
+    // Merge with LargestWins: exact collapses, near picks larger variant,
+    // unique file is kept, and decision report is written.
+    let staged = work.join("merged");
+    let report = merge(&mut vault, &[], MergePolicy::LargestWins, &staged, 0.25).expect("merge");
+    assert_eq!(report.materialized_files, 3);
+    assert_eq!(report.decisions.len(), 2);
+    assert!(staged.join(".limnium-merge-report.json").is_file());
+    assert_eq!(
+        std::fs::read(staged.join("f099999.bin")).expect("larger winner"),
+        larger
+    );
+    // Loser stays in the vault and still restores byte-exact.
+    let loser_dest = work.join("loser");
+    vault
+        .restore(1, Some("Documents/report.bin"), &loser_dest, false)
+        .expect("loser restores");
+    assert_eq!(
+        std::fs::read(loser_dest.join("report.bin")).expect("loser bytes"),
+        base
+    );
+}
