@@ -36,10 +36,13 @@ limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 # engine issues go to limnifs/limnifs. 0.3.63 carries the vault/query/
 # verify modules (#16, #17); 0.3.64 adds codec 0x25 csv-xform (#13),
 # LMSK v2 per-frame commitments + verify_sampled_frames (#22),
-# sigstore keyless bundles, and the validated dictionary ladder (#10).
-limnifs-core = "0.3.64"
-limnifs-write = "0.3.64"
-limnifs-format = "0.3.64"
+# sigstore keyless bundles, and the validated dictionary ladder (#10);
+# 0.3.65 segments csv-xform for large files in every profile, routes
+# RICEPP in all profiles, and decode-backs omnizip-zstd Better/Best
+# frames (omnizip/omnizip-rs#778 guard).
+limnifs-core = "0.3.65"
+limnifs-write = "0.3.65"
+limnifs-format = "0.3.65"
 clap = { version = "4.5", features = ["derive", "string", "env"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
