@@ -274,6 +274,16 @@ fn main() -> ExitCode {
         } => retention_cmd(&vault_dir, policy.into_policy(), show, clear),
         Cmd::Verify { seq, sample, seed } => with_vault(&vault_dir, |vault| -> CmdResult {
             let (verified, failed, bytes) = vault.verify(seq, sample.map(|c| (seed, c)))?;
+            limnium_cli::health::save(
+                vault.dir(),
+                &limnium_cli::health::HealthRecord {
+                    last_verify_ms: limnium_core::now_ms(),
+                    verified,
+                    failed: failed.len(),
+                    sampled: sample.is_some(),
+                    plaintext_bytes: bytes,
+                },
+            );
             Ok(serde_json::json!({
                 "snapshot": seq,
                 "verified": verified,

@@ -210,7 +210,7 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
                             );
                             obj.insert(
                                 "health".to_string(),
-                                serde_json::json!(load_health(&state.vault)),
+                                serde_json::json!(crate::health::load(state.vault.dir())),
                             );
                         }
                         Reply::ok(value)
@@ -288,49 +288,17 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
 }
 
 #[cfg(unix)]
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-struct HealthRecord {
-    last_verify_ms: u64,
-    verified: usize,
-    failed: usize,
-    sampled: bool,
-    plaintext_bytes: u64,
-}
-
-#[cfg(unix)]
-fn health_path(vault: &Vault) -> PathBuf {
-    vault.dir().join("health.json")
-}
-
-#[cfg(unix)]
-fn load_health(vault: &Vault) -> Option<HealthRecord> {
-    let text = std::fs::read_to_string(health_path(vault)).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
-#[cfg(unix)]
-fn save_health(vault: &Vault, record: &HealthRecord) {
-    let path = health_path(vault);
-    let tmp = path.with_extension("tmp");
-    if let Ok(json) = serde_json::to_string_pretty(record) {
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
-    }
-}
-
-#[cfg(unix)]
 fn handle_verify(vault: &mut Vault, sample: Option<usize>, seed: u64) -> Reply {
     match vault.verify(None, sample.map(|count| (seed, count))) {
         Ok((verified, failed, bytes)) => {
-            let record = HealthRecord {
+            let record = crate::health::HealthRecord {
                 last_verify_ms: limnium_core::now_ms(),
                 verified,
                 failed: failed.len(),
                 sampled: sample.is_some(),
                 plaintext_bytes: bytes,
             };
-            save_health(vault, &record);
+            crate::health::save(vault.dir(), &record);
             match serde_json::to_value(&record) {
                 Ok(value) => Reply::ok(value),
                 Err(e) => Reply::err(e.to_string()),
@@ -365,7 +333,10 @@ fn handle_consolidate_merge(vault: &mut Vault, policy: &str, to: &str) -> Reply 
 /// The RPO loop: snapshot every source when due or on request.
 #[cfg(unix)]
 fn schedule_loop(shared: &Arc<Mutex<Shared>>, sources: &[Source], once: bool) -> i32 {
+    const AUDIT_EVERY_CYCLES: u64 = 12;
+    const AUDIT_SAMPLE_DROPS: usize = 64;
     let mut next_due = now_ms();
+    let mut cycle: u64 = 0;
     loop {
         let (due, shutdown) = match shared.lock() {
             Ok(mut state) => {
@@ -430,6 +401,31 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, sources: &[Source], once: bool) ->
                             "message": format!("snapshot of {} failed: {message}", source.path.display()),
                         }),
                     ),
+                }
+            }
+            cycle += 1;
+            if cycle % AUDIT_EVERY_CYCLES == 0 {
+                if let Ok(mut state) = shared.lock() {
+                    if let Ok((verified, failed, bytes)) =
+                        state.vault.verify(None, Some((cycle, AUDIT_SAMPLE_DROPS)))
+                    {
+                        let record = crate::health::HealthRecord {
+                            last_verify_ms: limnium_core::now_ms(),
+                            verified,
+                            failed: failed.len(),
+                            sampled: true,
+                            plaintext_bytes: bytes,
+                        };
+                        crate::health::save(state.vault.dir(), &record);
+                        telemetry(
+                            "verify",
+                            serde_json::json!({
+                                "verified": record.verified,
+                                "failed": record.failed,
+                                "plaintext_bytes": record.plaintext_bytes,
+                            }),
+                        );
+                    }
                 }
             }
             let rpo = shared.lock().map_or(300, |s| s.config.rpo_secs);

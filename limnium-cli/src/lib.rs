@@ -5,5 +5,6 @@
 pub mod config;
 pub mod daemon;
 pub mod fmtutil;
+pub mod health;
 pub mod ipc;
 pub mod service;
