@@ -318,6 +318,11 @@ fn handle_status(state: &mut Shared) -> Reply {
                         serde_json::json!(crate::health::load(state.vault.dir())),
                     );
                     obj.insert(
+                        "coverage".to_string(),
+                        serde_json::json!(crate::health::load_coverage(state.vault.dir())
+                            .map_or(serde_json::Value::Null, |l| serde_json::json!(l.coverage))),
+                    );
+                    obj.insert(
                         "in_progress".to_string(),
                         serde_json::json!(state.in_progress),
                     );
@@ -336,16 +341,27 @@ fn handle_status(state: &mut Shared) -> Reply {
 #[cfg(unix)]
 fn handle_verify(vault: &mut Vault, sample: Option<usize>, seed: u64) -> Reply {
     match vault.verify(None, sample.map(|count| (seed, count))) {
-        Ok((verified, failed, bytes)) => {
+        Ok(outcome) => {
+            let universe = vault
+                .drop_prefix_universe(Some(outcome.snapshot))
+                .unwrap_or_default();
+            let coverage = crate::health::record_verify(vault.dir(), &outcome, &universe);
             let record = crate::health::HealthRecord {
                 last_verify_ms: limnium_core::now_ms(),
-                verified,
-                failed: failed.len(),
+                verified: outcome.verified,
+                failed: outcome.failed.len(),
                 sampled: sample.is_some(),
-                plaintext_bytes: bytes,
+                plaintext_bytes: outcome.plaintext_bytes,
             };
             crate::health::save(vault.dir(), &record);
-            match serde_json::to_value(&record) {
+            match serde_json::to_value(serde_json::json!({
+                "last_verify_ms": record.last_verify_ms,
+                "verified": record.verified,
+                "failed": record.failed,
+                "sampled": record.sampled,
+                "plaintext_bytes": record.plaintext_bytes,
+                "coverage": coverage.coverage,
+            })) {
                 Ok(value) => Reply::ok(value),
                 Err(e) => Reply::err(e.to_string()),
             }
@@ -483,15 +499,18 @@ fn hold_reason(shared: &Arc<Mutex<Shared>>, first_cycle: &mut bool) -> Option<&'
 fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
     const AUDIT_SAMPLE_DROPS: usize = 64;
     if let Ok(mut state) = shared.lock() {
-        if let Ok((verified, failed, bytes)) =
-            state.vault.verify(None, Some((cycle, AUDIT_SAMPLE_DROPS)))
-        {
+        if let Ok(outcome) = state.vault.verify(None, Some((cycle, AUDIT_SAMPLE_DROPS))) {
+            let universe = state
+                .vault
+                .drop_prefix_universe(Some(outcome.snapshot))
+                .unwrap_or_default();
+            let coverage = crate::health::record_verify(state.vault.dir(), &outcome, &universe);
             let record = crate::health::HealthRecord {
                 last_verify_ms: limnium_core::now_ms(),
-                verified,
-                failed: failed.len(),
+                verified: outcome.verified,
+                failed: outcome.failed.len(),
                 sampled: true,
-                plaintext_bytes: bytes,
+                plaintext_bytes: outcome.plaintext_bytes,
             };
             crate::health::save(state.vault.dir(), &record);
             telemetry(
@@ -500,6 +519,7 @@ fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
                     "verified": record.verified,
                     "failed": record.failed,
                     "plaintext_bytes": record.plaintext_bytes,
+                    "coverage": coverage.coverage,
                 }),
             );
         }

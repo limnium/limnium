@@ -433,9 +433,14 @@ fn assert_gui_verify(vault: &Path) {
 
     let status = limnium_cli::ipc::call(vault, &limnium_cli::ipc::Request::Status)
         .expect("status after verify");
-    let health = &status.result.expect("status")["health"];
-    assert_eq!(health["failed"], 0);
-    assert!(health["last_verify_ms"].as_u64().unwrap_or(0) > 0);
+    let status = status.result.expect("status");
+    assert_eq!(status["health"]["failed"], 0);
+    assert!(status["health"]["last_verify_ms"].as_u64().unwrap_or(0) > 0);
+    let coverage = status["coverage"].as_f64();
+    assert!(
+        coverage.is_some_and(|c| (0.0..=1.0).contains(&c)),
+        "Status must carry accumulated coverage: {coverage:?}"
+    );
 }
 
 /// The CLI as a daemon client: `--daemon` must drive the running daemon,

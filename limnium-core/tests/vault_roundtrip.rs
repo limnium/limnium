@@ -146,15 +146,18 @@ fn incremental_roundtrip_restore_verify_and_lock() {
     );
 
     // Verify all drops of the latest snapshot.
-    let (verified, failed, bytes) = vault.verify(None, None).expect("verify");
-    assert!(failed.is_empty(), "fresh vault must verify clean");
-    assert!(verified >= 1);
-    assert!(bytes > 0);
+    let outcome = vault.verify(None, None).expect("verify");
+    assert!(outcome.failed.is_empty(), "fresh vault must verify clean");
+    assert!(outcome.verified >= 1);
+    assert!(outcome.plaintext_bytes > 0);
+    assert_eq!(outcome.drops.len(), outcome.universe);
 
-    // Sampled verify is deterministic.
-    let (a, _, _) = vault.verify(Some(3), Some((7, 1))).expect("sample a");
-    let (b, _, _) = vault.verify(Some(3), Some((7, 1))).expect("sample b");
-    assert_eq!(a, b);
+    // Sampled verify is deterministic and returns exactly the sample.
+    let a = vault.verify(Some(3), Some((7, 1))).expect("sample a");
+    let b = vault.verify(Some(3), Some((7, 1))).expect("sample b");
+    assert_eq!(a.verified, b.verified);
+    assert_eq!(a.drops, b.drops);
+    assert_eq!(a.drops.len(), 1);
 
     let status = vault.status().expect("status");
     assert_eq!(status.snapshots, 3);
@@ -221,7 +224,8 @@ fn prune_keeps_latest_and_reclaims_slabs() {
         Err(VaultError::SnapshotNotFound(1))
     ));
 
-    let (verified, failed, _) = vault.verify(None, None).expect("verify after prune");
+    let outcome = vault.verify(None, None).expect("verify after prune");
+    let (verified, failed) = (outcome.verified, outcome.failed);
     assert_eq!(failed, Vec::<String>::new());
     assert!(verified >= 1);
 
@@ -243,7 +247,8 @@ fn verify_detects_bitrot() {
     vault
         .snapshot(&src, "clean", &SnapshotOptions::default())
         .expect("snap");
-    let (verified, failed, _) = vault.verify(None, None).expect("clean verify");
+    let outcome = vault.verify(None, None).expect("clean verify");
+    let (verified, failed) = (outcome.verified, outcome.failed);
     assert!(verified >= 1);
     assert_eq!(failed, Vec::<String>::new());
 
@@ -258,7 +263,7 @@ fn verify_detects_bitrot() {
 
     let outcome = vault.verify(None, None);
     match outcome {
-        Ok((_, failed, _)) => assert!(!failed.is_empty(), "bitrot must be detected"),
+        Ok(o) => assert!(!o.failed.is_empty(), "bitrot must be detected"),
         Err(e) => assert!(e.to_string().contains("corrupt") || e.to_string().contains("absent")),
     }
 }
