@@ -69,6 +69,12 @@ struct Shared {
     shutdown: bool,
     /// Source currently being snapshotted, for live Status (#25).
     in_progress: Option<InFlight>,
+    /// Why the schedule is holding, for live Status (#56): `battery`
+    /// or `thermal`. Null while snapshots may proceed.
+    paused: Option<&'static str>,
+    /// Latest power/thermal reading (#56). Seeded by `try_run` before
+    /// the socket appears; refreshed by the schedule when due.
+    power: crate::power::PowerState,
 }
 
 #[cfg(unix)]
@@ -104,6 +110,15 @@ fn try_run(opts: &Options) -> Result<i32, String> {
     let journal =
         ChangeJournal::open(&vault.journal_path()).map_err(|e| format!("journal: {e}"))?;
 
+    // Probe power before the socket appears (#56): the schedule's
+    // first pass reuses this reading, so clients that connect the
+    // instant the socket opens see the startup snapshot, not a poll.
+    let power = if config.power_policy == "ac-only" {
+        crate::power::power_state()
+    } else {
+        crate::power::PowerState::default()
+    };
+
     let socket = ipc::socket_path(&opts.vault);
     let _ = std::fs::remove_file(&socket);
     let listener = std::os::unix::net::UnixListener::bind(&socket)
@@ -116,6 +131,8 @@ fn try_run(opts: &Options) -> Result<i32, String> {
         backup_requested: opts.once,
         shutdown: false,
         in_progress: None,
+        paused: None,
+        power,
     }));
     let stop = Arc::new(AtomicBool::new(false));
 
@@ -209,32 +226,7 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
     };
     match request {
         Request::Ping => Reply::ok(serde_json::json!({"pong": true})),
-        Request::Status => match state.vault.status() {
-            Ok(status) => {
-                match serde_json::to_value(&status) {
-                    Ok(mut value) => {
-                        // Schedule context for GUI clients.
-                        if let Some(obj) = value.as_object_mut() {
-                            obj.insert(
-                                "rpo_secs".to_string(),
-                                serde_json::json!(state.config.rpo_secs),
-                            );
-                            obj.insert(
-                                "health".to_string(),
-                                serde_json::json!(crate::health::load(state.vault.dir())),
-                            );
-                            obj.insert(
-                                "in_progress".to_string(),
-                                serde_json::json!(state.in_progress),
-                            );
-                        }
-                        Reply::ok(value)
-                    }
-                    Err(e) => Reply::err(e.to_string()),
-                }
-            }
-            Err(e) => Reply::err(e.to_string()),
-        },
+        Request::Status => handle_status(&mut state),
         Request::Backup => {
             state.backup_requested = true;
             Reply::ok(serde_json::json!({"scheduled": true}))
@@ -304,6 +296,40 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             state.shutdown = true;
             Reply::ok(serde_json::json!({"shutdown": true}))
         }
+    }
+}
+
+/// The vault status plus schedule context for GUI clients (#25, #56):
+/// `rpo_secs`, `health`, `in_progress`, and `paused` when the power
+/// policy is holding the schedule.
+#[cfg(unix)]
+fn handle_status(state: &mut Shared) -> Reply {
+    match state.vault.status() {
+        Ok(status) => match serde_json::to_value(&status) {
+            Ok(mut value) => {
+                // Schedule context for GUI clients.
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "rpo_secs".to_string(),
+                        serde_json::json!(state.config.rpo_secs),
+                    );
+                    obj.insert(
+                        "health".to_string(),
+                        serde_json::json!(crate::health::load(state.vault.dir())),
+                    );
+                    obj.insert(
+                        "in_progress".to_string(),
+                        serde_json::json!(state.in_progress),
+                    );
+                    if let Some(reason) = state.paused {
+                        obj.insert("paused".to_string(), serde_json::json!({"reason": reason}));
+                    }
+                }
+                Reply::ok(value)
+            }
+            Err(e) => Reply::err(e.to_string()),
+        },
+        Err(e) => Reply::err(e.to_string()),
     }
 }
 
@@ -427,22 +453,84 @@ fn run_source_snapshot(shared: &Arc<Mutex<Shared>>, source: &Source) -> bool {
     }
 }
 
+/// Why the schedule should hold this cycle under the configured
+/// power policy (#56): `battery` or `thermal`. `None` = run now.
+/// The first cycle reuses the probe `try_run` took before the socket
+/// appeared; later cycles poll fresh, off the state lock.
+#[cfg(unix)]
+fn hold_reason(shared: &Arc<Mutex<Shared>>, first_cycle: &mut bool) -> Option<&'static str> {
+    if !*first_cycle {
+        let fresh = crate::power::power_state();
+        if let Ok(mut state) = shared.lock() {
+            state.power = fresh;
+        }
+    }
+    *first_cycle = false;
+    let (policy, power) = match shared.lock() {
+        Ok(state) => (state.config.power_policy.clone(), state.power),
+        Err(_) => return None,
+    };
+    if policy == "ac-only" {
+        power.pause_reason()
+    } else {
+        None
+    }
+}
+
+/// Sample-verify the vault between RPO cycles and record the health
+/// fact the audit produced.
+#[cfg(unix)]
+fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
+    const AUDIT_SAMPLE_DROPS: usize = 64;
+    if let Ok(mut state) = shared.lock() {
+        if let Ok((verified, failed, bytes)) =
+            state.vault.verify(None, Some((cycle, AUDIT_SAMPLE_DROPS)))
+        {
+            let record = crate::health::HealthRecord {
+                last_verify_ms: limnium_core::now_ms(),
+                verified,
+                failed: failed.len(),
+                sampled: true,
+                plaintext_bytes: bytes,
+            };
+            crate::health::save(state.vault.dir(), &record);
+            telemetry(
+                "verify",
+                serde_json::json!({
+                    "verified": record.verified,
+                    "failed": record.failed,
+                    "plaintext_bytes": record.plaintext_bytes,
+                }),
+            );
+        }
+    }
+}
+
 /// The RPO loop: snapshot every source when due or on request.
+/// Scheduled passes hold while the power policy says the host can't
+/// take them (#56); explicit requests always run.
 #[cfg(unix)]
 fn schedule_loop(shared: &Arc<Mutex<Shared>>, sources: &[Source], once: bool) -> i32 {
     const AUDIT_EVERY_CYCLES: u64 = 12;
-    const AUDIT_SAMPLE_DROPS: usize = 64;
+    /// How long a held schedule waits before re-polling power.
+    const HOLD_RECHECK_MS: u64 = 5_000;
     let mut next_due = now_ms();
     let mut cycle: u64 = 0;
+    // Current hold's reason, so `paused` telemetry fires once per
+    // hold episode instead of every cycle.
+    let mut paused: Option<&'static str> = None;
+    // Until the first due cycle runs, power comes from `try_run`.
+    let mut first_cycle = true;
     loop {
-        let (due, shutdown) = match shared.lock() {
+        let (due, manual, shutdown) = match shared.lock() {
             Ok(mut state) => {
                 if state.shutdown {
-                    (false, true)
+                    (false, false, true)
                 } else {
-                    let due = state.backup_requested || now_ms() >= next_due;
+                    let manual = state.backup_requested;
+                    let due = manual || now_ms() >= next_due;
                     state.backup_requested = false;
-                    (due, false)
+                    (due, manual, false)
                 }
             }
             Err(_) => return 1,
@@ -452,38 +540,43 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, sources: &[Source], once: bool) ->
             return 0;
         }
         if due {
-            for source in sources {
-                if run_source_snapshot(shared, source) && once {
-                    return 0;
+            // Manual passes (`Backup` request, `--once`) always run:
+            // an explicit user action beats the schedule pause. Only
+            // the RPO schedule defers on battery / thermal.
+            let hold = if manual {
+                None
+            } else {
+                hold_reason(shared, &mut first_cycle)
+            };
+            if let Some(reason) = hold {
+                if paused != Some(reason) {
+                    telemetry("paused", serde_json::json!({"reason": reason}));
                 }
-            }
-            cycle += 1;
-            if cycle % AUDIT_EVERY_CYCLES == 0 {
+                paused = Some(reason);
                 if let Ok(mut state) = shared.lock() {
-                    if let Ok((verified, failed, bytes)) =
-                        state.vault.verify(None, Some((cycle, AUDIT_SAMPLE_DROPS)))
-                    {
-                        let record = crate::health::HealthRecord {
-                            last_verify_ms: limnium_core::now_ms(),
-                            verified,
-                            failed: failed.len(),
-                            sampled: true,
-                            plaintext_bytes: bytes,
-                        };
-                        crate::health::save(state.vault.dir(), &record);
-                        telemetry(
-                            "verify",
-                            serde_json::json!({
-                                "verified": record.verified,
-                                "failed": record.failed,
-                                "plaintext_bytes": record.plaintext_bytes,
-                            }),
-                        );
+                    state.paused = Some(reason);
+                }
+                // Keep the cycle due, re-checking power every few
+                // seconds; `in_progress` stays null and per-source
+                // accounting does not advance while held.
+                next_due = now_ms() + HOLD_RECHECK_MS;
+            } else {
+                paused = None;
+                if let Ok(mut state) = shared.lock() {
+                    state.paused = None;
+                }
+                for source in sources {
+                    if run_source_snapshot(shared, source) && once {
+                        return 0;
                     }
                 }
+                cycle += 1;
+                if cycle % AUDIT_EVERY_CYCLES == 0 {
+                    run_periodic_audit(shared, cycle);
+                }
+                let rpo = shared.lock().map_or(300, |s| s.config.rpo_secs);
+                next_due = now_ms() + rpo * 1_000;
             }
-            let rpo = shared.lock().map_or(300, |s| s.config.rpo_secs);
-            next_due = now_ms() + rpo * 1_000;
         }
         std::thread::sleep(Duration::from_millis(500));
     }
