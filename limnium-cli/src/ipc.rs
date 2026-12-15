@@ -1,7 +1,9 @@
 //! Local IPC between clients (`limnium`, the GUI) and `limniumd`:
-//! JSON lines over a Unix domain socket beside the vault (#25).
+//! JSON lines over a Unix domain socket (macOS/Linux) or a named
+//! pipe (Windows) beside the vault (#25, #55). The `Request`/`Reply`
+//! wire format is identical on every platform.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -10,7 +12,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Socket file name inside the vault directory.
+/// Socket file name inside the vault directory (Unix).
 pub const SOCKET_FILE: &str = "limniumd.sock";
 
 /// One client request. Versioned by shape: unknown commands fail
@@ -102,31 +104,83 @@ pub fn socket_path(vault_dir: &Path) -> PathBuf {
     vault_dir.join(SOCKET_FILE)
 }
 
-/// Client side: send one request, read one reply.
-#[cfg(unix)]
-pub fn call(vault_dir: &Path, request: &Request) -> std::io::Result<Reply> {
-    use std::os::unix::net::UnixStream;
-    let mut stream = UnixStream::connect(socket_path(vault_dir))?;
-    stream.set_read_timeout(Some(Duration::from_secs(600)))?;
+/// FNV-1a 64-bit — the vault identity in the Windows pipe name. Not
+/// cryptographic by design: it only has to be deterministic and short,
+/// so no crypto dependency is pulled in (#55). Its vectors are tested
+/// on every platform (determinism law), hence the targeted allow on
+/// the Unix builds that never derive a pipe name.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[must_use]
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Named pipe for `vault_dir`: `\\.\pipe\limnium-<hash>` where `<hash>`
+/// is FNV-1a 64 of the canonicalized lowercased vault path. Daemon and
+/// clients derive the same name independently — no pipe file exists on
+/// disk, and different vaults never collide (#55).
+#[cfg(windows)]
+#[must_use]
+pub fn pipe_name(vault_dir: &Path) -> String {
+    let canonical = std::fs::canonicalize(vault_dir).unwrap_or_else(|_| vault_dir.to_path_buf());
+    let lowered = canonical.to_string_lossy().to_lowercase();
+    format!(r"\\.\pipe\limnium-{:016x}", fnv1a64(lowered.as_bytes()))
+}
+
+/// Serialize one request as a JSON line (newline-terminated).
+fn request_line(request: &Request) -> std::io::Result<String> {
     let mut line = serde_json::to_string(request)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     line.push('\n');
-    stream.write_all(line.as_bytes())?;
-    stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let mut response = String::new();
-    reader.read_line(&mut response)?;
+    Ok(line)
+}
+
+/// Parse one reply line; an empty reply means the daemon hung up.
+fn parse_reply(response: &str) -> std::io::Result<Reply> {
     if response.trim().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "daemon closed the connection without a reply",
         ));
     }
-    serde_json::from_str(&response)
+    serde_json::from_str(response)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
-#[cfg(not(unix))]
+/// Client side: send one request, read one reply (Unix socket).
+#[cfg(unix)]
+pub fn call(vault_dir: &Path, request: &Request) -> std::io::Result<Reply> {
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(socket_path(vault_dir))?;
+    stream.set_read_timeout(Some(Duration::from_secs(600)))?;
+    let line = request_line(request)?;
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut response = String::new();
+    reader.read_line(&mut response)?;
+    parse_reply(&response)
+}
+
+/// Client side: send one request, read one reply (named pipe, #55).
+#[cfg(windows)]
+pub fn call(vault_dir: &Path, request: &Request) -> std::io::Result<Reply> {
+    let mut stream = crate::pipe::connect(&pipe_name(vault_dir))?;
+    let line = request_line(request)?;
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut response = String::new();
+    reader.read_line(&mut response)?;
+    parse_reply(&response)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn call(vault_dir: &Path, _request: &Request) -> std::io::Result<Reply> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -135,4 +189,42 @@ pub fn call(vault_dir: &Path, _request: &Request) -> std::io::Result<Reply> {
             socket_path(vault_dir).display()
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fnv1a64_is_stable_and_spreads() {
+        // FNV-1a 64 reference vectors.
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pipe_name_is_deterministic_per_canonical_vault() {
+        let dir = std::env::temp_dir().join(format!("limnium-ipc-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let a = pipe_name(&dir);
+        let b = pipe_name(&dir);
+        assert_eq!(a, b, "same vault must always map to the same pipe");
+        assert!(a.starts_with(r"\\.\pipe\limnium-"));
+        // Case-insensitive filesystems: casing of the input must not
+        // change the name (canonicalization settles it first).
+        let Some(name) = dir.file_name() else {
+            return; // unnamed dir: nothing to vary casing on
+        };
+        let mixed = dir.with_file_name(name.to_string_lossy().to_uppercase());
+        let _ = std::fs::create_dir_all(&mixed);
+        assert_eq!(pipe_name(&mixed), a, "casing must not change the pipe name");
+        let other =
+            std::env::temp_dir().join(format!("limnium-ipc-name-other-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&other);
+        assert_ne!(pipe_name(&other), a, "different vaults must differ");
+        let _ = std::fs::remove_dir_all(&other);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

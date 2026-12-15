@@ -1,32 +1,25 @@
 //! The resident daemon (#25): owns the vault's single-writer lock,
 //! runs the RPO schedule, records the OS event journal (`watch`
-//! feature), and serves the CLI + GUI over local JSON-line IPC on a
-//! Unix socket.
+//! feature), and serves the CLI + GUI over local JSON-line IPC — a
+//! Unix socket on macOS/Linux, a named pipe on Windows (#55).
 //!
 //! Crash safety: a snapshot is atomic by construction (slabs + WAL
 //! are durable before the manifest commits), so SIGKILL mid-run
 //! leaves at most an orphaned slab or an unreferenced manifest —
 //! never a torn snapshot.
 
-#[cfg(unix)]
 use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
-#[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-#[cfg(unix)]
 use std::time::Duration;
-#[cfg(unix)]
-use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(unix)]
 use crate::config::{DaemonConfig, Source};
 #[cfg(unix)]
-use crate::ipc::{self, Reply, Request};
-#[cfg(unix)]
+use crate::ipc;
+use crate::ipc::{Reply, Request};
 use limnium_core::{ChangeJournal, SnapshotOptions, Vault};
 
 /// Daemon runtime options.
@@ -41,26 +34,24 @@ pub struct Options {
 
 /// Run the daemon until `Shutdown` arrives (or one pass with
 /// `--once`). Returns a process exit code.
+#[cfg(any(unix, windows))]
 pub fn run(opts: &Options) -> i32 {
-    #[cfg(unix)]
-    {
-        match try_run(opts) {
-            Ok(code) => code,
-            Err(e) => {
-                eprintln!("limniumd: {e}");
-                1
-            }
+    match try_run(opts) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("limniumd: {e}");
+            1
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = opts;
-        eprintln!("limniumd: the daemon's local IPC is Unix-socket only today; use `limnium --once` for scheduled runs");
-        1
     }
 }
 
-#[cfg(unix)]
+#[cfg(not(any(unix, windows)))]
+pub fn run(opts: &Options) -> i32 {
+    let _ = opts;
+    eprintln!("limniumd: the daemon's local IPC is unsupported on this platform; use `limnium --once` for scheduled runs");
+    1
+}
+
 struct Shared {
     vault: Vault,
     config: DaemonConfig,
@@ -77,7 +68,6 @@ struct Shared {
     power: crate::power::PowerState,
 }
 
-#[cfg(unix)]
 #[derive(Clone, Debug, serde::Serialize)]
 struct InFlight {
     source: String,
@@ -85,7 +75,6 @@ struct InFlight {
     started_ms: u64,
 }
 
-#[cfg(unix)]
 fn try_run(opts: &Options) -> Result<i32, String> {
     let vault = Vault::open(&opts.vault)
         .map_err(|e| format!("vault: {e} (is another limniumd or limnium command running?)"))?;
@@ -119,11 +108,6 @@ fn try_run(opts: &Options) -> Result<i32, String> {
         crate::power::PowerState::default()
     };
 
-    let socket = ipc::socket_path(&opts.vault);
-    let _ = std::fs::remove_file(&socket);
-    let listener = std::os::unix::net::UnixListener::bind(&socket)
-        .map_err(|e| format!("bind {}: {e}", socket.display()))?;
-
     let shared = Arc::new(Mutex::new(Shared {
         vault,
         config: config.clone(),
@@ -136,18 +120,42 @@ fn try_run(opts: &Options) -> Result<i32, String> {
     }));
     let stop = Arc::new(AtomicBool::new(false));
 
-    let ipc_shared = Arc::clone(&shared);
-    let ipc_stop = Arc::clone(&stop);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            if ipc_stop.load(Ordering::Relaxed) {
-                break;
+    // The listener: a Unix socket on macOS/Linux, a named pipe on
+    // Windows — the connection handling below is platform-neutral.
+    #[cfg(unix)]
+    let socket = {
+        let socket = ipc::socket_path(&opts.vault);
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket)
+            .map_err(|e| format!("bind {}: {e}", socket.display()))?;
+        let ipc_shared = Arc::clone(&shared);
+        let ipc_stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if ipc_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                let shared = Arc::clone(&ipc_shared);
+                std::thread::spawn(move || handle_connection(stream, &shared));
             }
-            let Ok(stream) = stream else { continue };
-            let shared = Arc::clone(&ipc_shared);
-            std::thread::spawn(move || handle_connection(stream, &shared));
-        }
-    });
+        });
+        socket
+    };
+    #[cfg(windows)]
+    {
+        let ipc_shared = Arc::clone(&shared);
+        let ipc_stop = Arc::clone(&stop);
+        let vault_dir = opts.vault.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = crate::pipe::serve(&vault_dir, &ipc_stop, move |stream| {
+                let shared = Arc::clone(&ipc_shared);
+                std::thread::spawn(move || handle_connection(stream, &shared));
+            }) {
+                eprintln!("limniumd: named-pipe server: {e}");
+            }
+        });
+    }
 
     #[cfg(feature = "watch")]
     let _watchers = if opts.watch {
@@ -172,11 +180,14 @@ fn try_run(opts: &Options) -> Result<i32, String> {
     );
 
     let code = schedule_loop(&shared, &config.sources, opts.once);
+    // A stopped daemon must not leave a stale socket behind: new
+    // clients would hang on it instead of failing fast. (Windows has
+    // no on-disk socket; the pipe dies with the process.)
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&socket);
     Ok(code)
 }
 
-#[cfg(unix)]
 fn push_source(config: &mut DaemonConfig, path: &Path) {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if config.sources.iter().any(|s| s.path == canonical) {
@@ -191,15 +202,21 @@ fn push_source(config: &mut DaemonConfig, path: &Path) {
     });
 }
 
-#[cfg(unix)]
-fn handle_connection(stream: std::os::unix::net::UnixStream, shared: &Arc<Mutex<Shared>>) {
+/// One IPC connection: JSON lines in, replies out. Generic over the
+/// transport stream (`UnixStream` / named-pipe `PipeStream`) — the
+/// protocol is identical (#55).
+fn handle_connection<S>(stream: S, shared: &Arc<Mutex<Shared>>)
+where
+    S: std::io::Read + std::io::Write,
+{
     use std::io::BufRead;
-    let Ok(stream_clone) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = std::io::BufReader::new(stream_clone).lines();
-    let mut writer = stream;
-    while let Some(Ok(line)) = reader.next() {
+    let mut reader = std::io::BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -209,7 +226,7 @@ fn handle_connection(stream: std::os::unix::net::UnixStream, shared: &Arc<Mutex<
         };
         let mut out = serde_json::to_string(&reply).unwrap_or_default();
         out.push('\n');
-        if writer.write_all(out.as_bytes()).is_err() {
+        if reader.get_mut().write_all(out.as_bytes()).is_err() {
             break;
         }
         let shutdown = shared.lock().map_or(true, |s| s.shutdown);
@@ -219,7 +236,6 @@ fn handle_connection(stream: std::os::unix::net::UnixStream, shared: &Arc<Mutex<
     }
 }
 
-#[cfg(unix)]
 fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
     let Ok(mut state) = shared.lock() else {
         return Reply::err("daemon state poisoned");
@@ -302,7 +318,6 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
 /// The vault status plus schedule context for GUI clients (#25, #56):
 /// `rpo_secs`, `health`, `in_progress`, and `paused` when the power
 /// policy is holding the schedule.
-#[cfg(unix)]
 fn handle_status(state: &mut Shared) -> Reply {
     match state.vault.status() {
         Ok(status) => match serde_json::to_value(&status) {
@@ -338,7 +353,6 @@ fn handle_status(state: &mut Shared) -> Reply {
     }
 }
 
-#[cfg(unix)]
 fn handle_verify(vault: &mut Vault, sample: Option<usize>, seed: u64) -> Reply {
     match vault.verify(None, sample.map(|count| (seed, count))) {
         Ok(outcome) => {
@@ -370,7 +384,6 @@ fn handle_verify(vault: &mut Vault, sample: Option<usize>, seed: u64) -> Reply {
     }
 }
 
-#[cfg(unix)]
 fn handle_reconstruct(vault: &Vault, recovered: u64, oracles: &[u64], min_jaccard: f64) -> Reply {
     match limnium_core::reconstruct(vault, recovered, oracles, min_jaccard) {
         Ok(plan) => match serde_json::to_value(&plan) {
@@ -381,7 +394,6 @@ fn handle_reconstruct(vault: &Vault, recovered: u64, oracles: &[u64], min_jaccar
     }
 }
 
-#[cfg(unix)]
 fn handle_consolidate_merge(vault: &mut Vault, policy: &str, to: &str) -> Reply {
     let parsed = match policy {
         "newest-wins" => limnium_core::MergePolicy::NewestWins,
@@ -405,7 +417,6 @@ fn handle_consolidate_merge(vault: &mut Vault, policy: &str, to: &str) -> Reply 
 
 /// Snapshot one source, marking it in-flight in `Shared` so live
 /// Status shows the run. Returns whether the snapshot succeeded.
-#[cfg(unix)]
 fn run_source_snapshot(shared: &Arc<Mutex<Shared>>, source: &Source) -> bool {
     if let Ok(mut state) = shared.lock() {
         state.in_progress = Some(InFlight {
@@ -472,8 +483,8 @@ fn run_source_snapshot(shared: &Arc<Mutex<Shared>>, source: &Source) -> bool {
 /// Why the schedule should hold this cycle under the configured
 /// power policy (#56): `battery` or `thermal`. `None` = run now.
 /// The first cycle reuses the probe `try_run` took before the socket
-/// appeared; later cycles poll fresh, off the state lock.
-#[cfg(unix)]
+/// appeared; later cycles poll fresh, off the state lock. (Platforms
+/// without a power probe report healthy, so nothing ever holds.)
 fn hold_reason(shared: &Arc<Mutex<Shared>>, first_cycle: &mut bool) -> Option<&'static str> {
     if !*first_cycle {
         let fresh = crate::power::power_state();
@@ -495,7 +506,6 @@ fn hold_reason(shared: &Arc<Mutex<Shared>>, first_cycle: &mut bool) -> Option<&'
 
 /// Sample-verify the vault between RPO cycles and record the health
 /// fact the audit produced.
-#[cfg(unix)]
 fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
     const AUDIT_SAMPLE_DROPS: usize = 64;
     if let Ok(mut state) = shared.lock() {
@@ -529,7 +539,6 @@ fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
 /// The RPO loop: snapshot every source when due or on request.
 /// Scheduled passes hold while the power policy says the host can't
 /// take them (#56); explicit requests always run.
-#[cfg(unix)]
 fn schedule_loop(shared: &Arc<Mutex<Shared>>, sources: &[Source], once: bool) -> i32 {
     const AUDIT_EVERY_CYCLES: u64 = 12;
     /// How long a held schedule waits before re-polling power.
@@ -602,7 +611,7 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, sources: &[Source], once: bool) ->
     }
 }
 
-#[cfg(all(unix, feature = "watch"))]
+#[cfg(all(any(unix, windows), feature = "watch"))]
 fn start_watchers(
     shared: &Arc<Mutex<Shared>>,
     sources: &[Source],
@@ -650,7 +659,6 @@ fn start_watchers(
     watchers
 }
 
-#[cfg(unix)]
 fn telemetry(event: &str, value: serde_json::Value) {
     let line = serde_json::json!({"event": event, "ts_ms": limnium_core::now_ms()});
     let merged = match (line, value) {
@@ -668,8 +676,8 @@ fn telemetry(event: &str, value: serde_json::Value) {
     let _ = out.flush();
 }
 
-#[cfg(unix)]
 fn now_ms() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

@@ -132,6 +132,20 @@ pub fn parse_rpo(text: &str) -> Result<u64> {
     Ok(total)
 }
 
+/// The default vault directory (`$HOME/.limnium/vault`), shared by
+/// `limnium` and `limniumd` so both derive the same IPC endpoint.
+/// Windows shells do not export `HOME`, so `%USERPROFILE%` is the
+/// fallback there (#55).
+#[must_use]
+pub fn default_vault_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(
+            || PathBuf::from("limnium.vault"),
+            |home| PathBuf::from(home).join(".limnium").join("vault"),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

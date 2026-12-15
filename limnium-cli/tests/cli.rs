@@ -4,7 +4,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 fn workdir(name: &str) -> PathBuf {
@@ -518,6 +517,88 @@ fn cli_daemon_mode_maps_commands_to_ipc() {
         "error must explain the fallback: {}",
         String::from_utf8_lossy(&bad.stderr)
     );
+
+    let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
+    let _ = child.wait();
+}
+
+/// Windows: the daemon serves its named pipe and the CLI's `--daemon`
+/// mode drives it (#55). Mirror of the Unix socket smoke tests — the
+/// windows-latest CI leg is the authority for this path.
+#[cfg(windows)]
+#[test]
+fn daemon_serves_named_pipe_and_cli_daemon_mode() {
+    let work = workdir("windcli");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("data.bin"), payload(64_000, 4)).expect("write");
+
+    run_bin(&["init"], &vault, None);
+    run_bin(
+        &["backup", src.to_str().expect("utf8"), "--json"],
+        &vault,
+        None,
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_limniumd"))
+        .args([
+            "--vault",
+            vault.to_str().expect("utf8"),
+            "--source",
+            src.to_str().expect("utf8"),
+            "--rpo",
+            "3600",
+        ])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn limniumd");
+
+    // Poll the pipe: there is no on-disk socket to wait for, so a
+    // Ping is the readiness probe (EXE-slow CI gets 30 s).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(reply) = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Ping) {
+            assert!(reply.ok, "ping must succeed: {reply:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon never opened its pipe");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // The daemon snapshots on start; wait for the snapshot to appear.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut latest = 0usize;
+    while latest < 1 {
+        assert!(Instant::now() < deadline, "daemon never snapshotted");
+        let snapshots = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Snapshots)
+            .expect("snapshots");
+        latest = snapshots
+            .result
+            .and_then(|v| v.as_array().map(std::vec::Vec::len))
+            .unwrap_or(0);
+        if latest < 1 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    // The client binary drives the daemon over the pipe.
+    let out = run_bin(&["--daemon", "status", "--json"], &vault, None);
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("daemon status json");
+    assert_eq!(value["rpo_secs"], 3600);
+
+    let out = run_bin(
+        &["--daemon", "verify", "--sample", "8", "--json"],
+        &vault,
+        None,
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("daemon verify json");
+    assert_eq!(value["failed"], 0);
 
     let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
     let _ = child.wait();
