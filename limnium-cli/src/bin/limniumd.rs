@@ -2,10 +2,10 @@
 //! `limnium_cli::daemon`: parses arguments, resolves the vault
 //! directory, runs until `Shutdown` (or `--once`).
 
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
+use limnium_cli::config;
 use limnium_cli::daemon::{self, Options};
 
 #[derive(Parser)]
@@ -17,7 +17,7 @@ use limnium_cli::daemon::{self, Options};
 struct Args {
     /// Vault directory (default: `~/.limnium/vault`, or `$LIMNIUM_VAULT`).
     #[arg(long, env = "LIMNIUM_VAULT")]
-    vault: Option<PathBuf>,
+    vault: Option<std::path::PathBuf>,
 
     /// RPO override, e.g. `5m`, `15m`, `1h` (default: daemon.json).
     #[arg(long)]
@@ -25,7 +25,7 @@ struct Args {
 
     /// Protected source (repeatable; merged into daemon.json).
     #[arg(long)]
-    source: Vec<PathBuf>,
+    source: Vec<std::path::PathBuf>,
 
     /// Record the OS event journal between snapshots (`watch` build).
     #[arg(long)]
@@ -34,21 +34,30 @@ struct Args {
     /// Snapshot every source once, then exit (cron/launchd mode).
     #[arg(long)]
     once: bool,
+
+    /// Launched by the Windows service control manager (the registered
+    /// binPath carries this flag, #55). The daemon loop is identical;
+    /// the flag marks SCM launch so the future SCM handshake (see
+    /// `service.rs`'s documented tradeoff) can key off it.
+    #[arg(long)]
+    service_run: bool,
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    let vault_dir = args.vault.clone().unwrap_or_else(default_vault_dir);
+    let vault_dir = args.vault.unwrap_or_else(config::default_vault_dir);
     let rpo = args
         .rpo
         .as_deref()
-        .map(|text| match limnium_cli::config::parse_rpo(text) {
+        .map(|text| match config::parse_rpo(text) {
             Ok(secs) => secs,
             Err(e) => {
                 eprintln!("limniumd: {e}");
                 std::process::exit(2);
             }
         });
+    // The service-run marker changes nothing today (see the arg doc).
+    let _ = args.service_run;
     let code = daemon::run(&Options {
         vault: vault_dir,
         rpo_override: rpo,
@@ -57,11 +66,4 @@ fn main() -> ExitCode {
         once: args.once,
     });
     ExitCode::from(code.clamp(0, 255) as u8)
-}
-
-fn default_vault_dir() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(
-        || PathBuf::from("limnium.vault"),
-        |home| Path::new(&home).join(".limnium").join("vault"),
-    )
 }

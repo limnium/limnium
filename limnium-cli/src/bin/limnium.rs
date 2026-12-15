@@ -76,7 +76,7 @@ enum ConsolidateAction {
 
 #[derive(Clone, Copy, Subcommand)]
 enum DaemonAction {
-    /// Install and start the service (launchd on macOS, systemd on Linux).
+    /// Install and start the service (launchd on macOS, systemd on Linux, SCM on Windows).
     Install,
     /// Stop and remove the service.
     Uninstall,
@@ -577,8 +577,23 @@ fn daemon_service(vault_dir: &Path, action: DaemonAction) -> CmdResult {
     let service = limnium_cli::service::Service::detect();
     let message = match action {
         DaemonAction::Install => {
-            let exe = std::env::current_exe()?;
-            service.install(&exe, vault_dir)?
+            // The service must run the daemon, not this client binary:
+            // take `limniumd` from the same directory the invoked
+            // `limnium` lives in. (An install pointing at the client
+            // would loop uselessly under launchd/systemd/SCM.)
+            let client_exe = std::env::current_exe()?;
+            let daemon_exe = client_exe
+                .parent()
+                .map(|dir| dir.join(format!("limniumd{}", std::env::consts::EXE_SUFFIX)))
+                .filter(|path| path.is_file())
+                .ok_or_else(|| {
+                    limnium_core::VaultError::Corrupt(format!(
+                        "limniumd{} not found next to {} — install the daemon binary first",
+                        std::env::consts::EXE_SUFFIX,
+                        client_exe.display()
+                    ))
+                })?;
+            service.install(&daemon_exe, vault_dir)?
         }
         DaemonAction::Uninstall => service.uninstall()?,
         DaemonAction::Status => {
@@ -598,10 +613,7 @@ fn daemon_service(vault_dir: &Path, action: DaemonAction) -> CmdResult {
 }
 
 fn default_vault_dir() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(
-        || PathBuf::from("limnium.vault"),
-        |home| Path::new(&home).join(".limnium").join("vault"),
-    )
+    config::default_vault_dir()
 }
 
 fn print_human(cmd: &str, value: &serde_json::Value) {
