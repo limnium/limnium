@@ -144,6 +144,31 @@ pub struct Vault {
     _lock: LockGuard,
 }
 
+/// Outcome of a BLAKE3 drop verification: run stats plus the
+/// 64-bit prefixes of the drops actually verified — the raw material
+/// for accumulated coverage (#54).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct VerifyOutcome {
+    pub snapshot: u64,
+    pub verified: usize,
+    pub failed: Vec<String>,
+    pub plaintext_bytes: u64,
+    /// Prefixes of distinct drops this run verified (sample or universe).
+    pub drops: Vec<u64>,
+    /// Size of the snapshot's full drop universe.
+    pub universe: usize,
+}
+
+/// First 8 drop-id bytes as a u64 — a compact ledger key with
+/// collision odds ~n²/2⁶⁵ (negligible at vault scale).
+#[must_use]
+pub fn drop_prefix(d: &DropId) -> u64 {
+    let bytes = d.as_bytes();
+    u64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
+
 /// One row of a snapshot's flat listing (GUI restore browser).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ListingRow {
@@ -324,28 +349,69 @@ impl Vault {
     }
 
     /// Verify a snapshot's drops (all, or a deterministic sample).
-    /// Returns `(verified, failed drop ids, plaintext bytes hashed)`.
+    /// Returns the verified count, failed drop ids, plaintext bytes
+    /// hashed, and the ids actually verified (the sample) — the raw
+    /// material for the accumulated coverage ledger (#54).
     pub fn verify(
         &mut self,
         seq: Option<u64>,
         sample: Option<(u64, usize)>,
-    ) -> Result<(usize, Vec<String>, u64)> {
+    ) -> Result<VerifyOutcome> {
         let seq = seq.or_else(|| self.latest().map(|e| e.seq)).unwrap_or(0);
         let manifest = self.manifest_bytes(seq)?;
         let (blob, root_inode) = parse_manifest(&manifest)?;
         let mut ids: Vec<DropId> = crate::restore::drop_universe(&blob, root_inode)?;
         ids.dedup();
         if ids.is_empty() {
-            return Ok((0, Vec::new(), 0));
+            return Ok(VerifyOutcome {
+                snapshot: seq,
+                verified: 0,
+                failed: Vec::new(),
+                plaintext_bytes: 0,
+                drops: Vec::new(),
+                universe: 0,
+            });
         }
+        let universe = ids.len();
         self.with_slab_source(|source| {
-            let report = match sample {
-                Some((seed, count)) => verify::verify_sampled(source, &ids, seed, count),
-                None => verify::verify_drops(source, &ids),
+            let (report, mut drops) = if let Some((seed, count)) = sample {
+                let plan = verify::sample_plan(seed, universe, count);
+                let sample_ids: Vec<DropId> = plan.iter().map(|&i| ids[i]).collect();
+                let report = verify::verify_drops(source, &sample_ids);
+                let prefixes: Vec<u64> = plan.into_iter().map(|i| drop_prefix(&ids[i])).collect();
+                (report, prefixes)
+            } else {
+                let report = verify::verify_drops(source, &ids);
+                let prefixes = ids.iter().map(drop_prefix).collect();
+                (report, prefixes)
             };
+            drops.sort_unstable();
+            drops.dedup();
             let failed = report.failed.iter().map(|d| d.to_text()).collect();
-            Ok((report.verified, failed, report.plaintext_bytes))
+            Ok(VerifyOutcome {
+                snapshot: seq,
+                verified: report.verified,
+                failed,
+                plaintext_bytes: report.plaintext_bytes,
+                drops,
+                universe,
+            })
         })
+    }
+
+    /// Prefixes (first 8 drop-id bytes) of the snapshot's full drop
+    /// universe — the denominator for accumulated coverage (#54).
+    pub fn drop_prefix_universe(
+        &mut self,
+        seq: Option<u64>,
+    ) -> Result<std::collections::BTreeSet<u64>> {
+        let seq = seq.or_else(|| self.latest().map(|e| e.seq)).unwrap_or(0);
+        let manifest = self.manifest_bytes(seq)?;
+        let (blob, root_inode) = parse_manifest(&manifest)?;
+        Ok(crate::restore::drop_universe(&blob, root_inode)?
+            .into_iter()
+            .map(|d| drop_prefix(&d))
+            .collect())
     }
 
     /// Restore a snapshot (or its subtree under `subpath`) into `dest`.

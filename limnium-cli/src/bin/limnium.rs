@@ -272,25 +272,7 @@ fn main() -> ExitCode {
             show,
             clear,
         } => retention_cmd(&vault_dir, policy.into_policy(), show, clear),
-        Cmd::Verify { seq, sample, seed } => with_vault(&vault_dir, |vault| -> CmdResult {
-            let (verified, failed, bytes) = vault.verify(seq, sample.map(|c| (seed, c)))?;
-            limnium_cli::health::save(
-                vault.dir(),
-                &limnium_cli::health::HealthRecord {
-                    last_verify_ms: limnium_core::now_ms(),
-                    verified,
-                    failed: failed.len(),
-                    sampled: sample.is_some(),
-                    plaintext_bytes: bytes,
-                },
-            );
-            Ok(serde_json::json!({
-                "snapshot": seq,
-                "verified": verified,
-                "failed": failed,
-                "plaintext_bytes": bytes,
-            }))
-        }),
+        Cmd::Verify { seq, sample, seed } => verify_cmd(&vault_dir, seq, sample, seed),
         Cmd::Consolidate { action } => consolidate_cmd(&vault_dir, action),
         Cmd::Schedule { source, rpo, list } => schedule(&vault_dir, source, rpo, list),
         Cmd::Daemon { action } => daemon_service(&vault_dir, action),
@@ -491,6 +473,31 @@ fn retention_cmd(vault_dir: &Path, policy: RetentionPolicy, show: bool, clear: b
     }
     serde_json::to_value(&cfg.retention)
         .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+}
+
+fn verify_cmd(vault_dir: &Path, seq: Option<u64>, sample: Option<usize>, seed: u64) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let outcome = vault.verify(seq, sample.map(|c| (seed, c)))?;
+        let universe = vault.drop_prefix_universe(Some(outcome.snapshot))?;
+        let coverage = limnium_cli::health::record_verify(vault.dir(), &outcome, &universe);
+        limnium_cli::health::save(
+            vault.dir(),
+            &limnium_cli::health::HealthRecord {
+                last_verify_ms: limnium_core::now_ms(),
+                verified: outcome.verified,
+                failed: outcome.failed.len(),
+                sampled: sample.is_some(),
+                plaintext_bytes: outcome.plaintext_bytes,
+            },
+        );
+        Ok(serde_json::json!({
+            "snapshot": seq,
+            "verified": outcome.verified,
+            "failed": outcome.failed,
+            "plaintext_bytes": outcome.plaintext_bytes,
+            "coverage": coverage.coverage,
+        }))
+    })
 }
 
 fn consolidate_cmd(vault_dir: &Path, action: ConsolidateAction) -> CmdResult {

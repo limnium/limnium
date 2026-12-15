@@ -105,19 +105,24 @@ impl VaultClient for DaemonClient {
             let now_ms = limnium_core::now_ms();
             let elapsed = now_ms.saturating_sub(created_ms) / 1_000;
             let health = &value["health"];
+            let ledger_coverage = value["coverage"].as_f64();
             let (scrub_coverage, audit_hours_ago, redundancy_ok) = if health.is_object() {
                 let verified = health["verified"].as_u64().unwrap_or(0);
                 let failed = health["failed"].as_u64().unwrap_or(0);
                 let last_ms = health["last_verify_ms"].as_u64().unwrap_or(0);
                 let hours = now_ms.saturating_sub(last_ms) / 3_600_000;
-                let cov = if verified + failed > 0 {
-                    verified as f64 / (verified + failed) as f64
-                } else {
-                    1.0
-                };
+                // Accumulated vault coverage (#54) when a ledger exists;
+                // otherwise the last run's success ratio.
+                let cov = ledger_coverage.unwrap_or_else(|| {
+                    if verified + failed > 0 {
+                        verified as f64 / (verified + failed) as f64
+                    } else {
+                        1.0
+                    }
+                });
                 (cov, hours, failed == 0)
             } else {
-                (0.0, 0, true)
+                (ledger_coverage.unwrap_or(0.0), 0, true)
             };
             let backup_in_progress = value["in_progress"].is_object();
             return VaultStatus {
