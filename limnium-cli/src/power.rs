@@ -87,8 +87,7 @@ fn on_battery() -> bool {
     };
     entries.flatten().any(|entry| {
         std::fs::read_to_string(entry.path().join("status"))
-            .map(|status| status.trim() == "Discharging")
-            .unwrap_or(false)
+            .is_ok_and(|status| status.trim() == "Discharging")
     })
 }
 
