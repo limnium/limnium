@@ -39,10 +39,13 @@ limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 # sigstore keyless bundles, and the validated dictionary ladder (#10);
 # 0.3.65 segments csv-xform for large files in every profile, routes
 # RICEPP in all profiles, and decode-backs omnizip-zstd Better/Best
-# frames (omnizip/omnizip-rs#778 guard).
-limnifs-core = "0.3.65"
-limnifs-write = "0.3.65"
-limnifs-format = "0.3.65"
+# frames (omnizip/omnizip-rs#778 guard); 0.3.66 adds num-xform codec
+# 0x27 for FITS numeric arrays (#13), the csv-xform decode fast path
+# (taxi extract 64 -> 395 MiB/s), and the archive-tier create budget
+# (max-ratio ~2x faster at +0.5/+0.7 pp).
+limnifs-core = "0.3.66"
+limnifs-write = "0.3.66"
+limnifs-format = "0.3.66"
 clap = { version = "4.5", features = ["derive", "string", "env"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
