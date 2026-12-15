@@ -32,10 +32,20 @@ pub struct DaemonConfig {
     /// Retention applied automatically after each snapshot (#18).
     #[serde(default)]
     pub retention: Option<RetentionPolicy>,
+    /// Power policy for the RPO schedule (#56): `"ac-only"` (the
+    /// default) defers scheduled snapshots while the host is on
+    /// battery or seriously thermally throttled; `"always"` snapshots
+    /// unconditionally. Unknown values act as `"always"`.
+    #[serde(default = "default_power_policy")]
+    pub power_policy: String,
 }
 
 fn default_rpo() -> u64 {
     300
+}
+
+fn default_power_policy() -> String {
+    "ac-only".to_string()
 }
 
 impl Default for DaemonConfig {
@@ -44,6 +54,7 @@ impl Default for DaemonConfig {
             sources: Vec::new(),
             rpo_secs: default_rpo(),
             retention: None,
+            power_policy: default_power_policy(),
         }
     }
 }
@@ -78,6 +89,12 @@ impl DaemonConfig {
         let prev = self.rpo_secs;
         self.rpo_secs = rpo_secs;
         prev
+    }
+
+    /// Set or replace the power policy (`"ac-only"` | `"always"`,
+    /// #56), returning the previous value.
+    pub fn set_power_policy(&mut self, policy: impl Into<String>) -> String {
+        std::mem::replace(&mut self.power_policy, policy.into())
     }
 }
 
@@ -148,5 +165,20 @@ mod tests {
         assert_eq!(back.rpo_secs, 900);
         assert_eq!(back.sources.len(), 1);
         assert_eq!(back.sources[0].tag, "laptop");
+    }
+
+    #[test]
+    fn power_policy_defaults_and_roundtrip() {
+        assert_eq!(DaemonConfig::default().power_policy, "ac-only");
+        // Pre-#56 configs without the field load with the default.
+        let legacy: DaemonConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.power_policy, "ac-only");
+        let mut cfg = DaemonConfig::default();
+        assert_eq!(cfg.set_power_policy("always"), "ac-only");
+        assert_eq!(cfg.power_policy, "always");
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"power_policy\":\"always\""));
+        let back: DaemonConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.power_policy, "always");
     }
 }
