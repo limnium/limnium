@@ -1604,15 +1604,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         }
         "tier" => print_tier(value),
         "warm-back" => print_warm_back(value),
-        "export" => {
-            println!(
-                "sparsebundle: {} band(s) · {} slab(s) · {} · wrote {}",
-                value["bands"],
-                value["slabs"],
-                fmt_bytes(value["total_bytes"].as_u64().unwrap_or(0)),
-                value["out"].as_str().unwrap_or("?"),
-            );
-        }
+        "export" => print_export(value),
         "cancel" => print_cancel(value),
         "verify" => print_verify(value),
         "consolidate" => print_consolidate(value),
@@ -1670,6 +1662,16 @@ fn print_cancel(value: &serde_json::Value) {
     } else {
         println!("nothing in flight — no snapshot to cancel");
     }
+}
+
+fn print_export(value: &serde_json::Value) {
+    println!(
+        "sparsebundle: {} band(s) · {} slab(s) · {} · wrote {}",
+        value["bands"],
+        value["slabs"],
+        fmt_bytes(value["total_bytes"].as_u64().unwrap_or(0)),
+        value["out"].as_str().unwrap_or("?"),
+    );
 }
 
 fn print_redundancy(value: &serde_json::Value) {
