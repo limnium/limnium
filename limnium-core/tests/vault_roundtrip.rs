@@ -674,7 +674,7 @@ fn parity_create_and_repair_recovers_bitrot() {
 
     // Corrupt a byte inside a slab file; verify detects it.
     let slabs = slab_files(&vault_dir);
-    assert!(!slabs.is_empty());
+    assert_ne!(slabs.len(), 0);
     let target = &slabs[0];
     let mut bytes = std::fs::read(target).expect("read slab");
     let mid = bytes.len() / 2;
