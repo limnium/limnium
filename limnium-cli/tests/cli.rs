@@ -1383,3 +1383,377 @@ fn daemon_reports_progress_and_cancels_snapshot() {
     let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
     let _ = child.wait();
 }
+
+fn json_output(out: &Output) -> serde_json::Value {
+    serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim()).expect("json")
+}
+
+#[test]
+fn redundancy_policy_audit_restore_plan_and_status() {
+    let work = workdir("redundancy");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("a.bin"), payload(300_000, 2)).expect("write");
+
+    run_bin(&["init"], &vault, None);
+    run_bin(
+        &["backup", src.to_str().expect("utf8"), "--tag", "s1"],
+        &vault,
+        None,
+    );
+
+    // 3-2-1 topology with object-lock immutability for snapshot manifests.
+    let out = run_bin(
+        &[
+            "redundancy",
+            "set",
+            "--topology",
+            "3-2-1",
+            "--providers",
+            "local:local:nvme:local,b2:b2-acct:object:object-lock,r2:r2-acct:object",
+            "--object-lock",
+            "compliance",
+            "--lock-days",
+            "30",
+            "--json",
+        ],
+        &vault,
+        None,
+    );
+    let value = json_output(&out);
+    assert_eq!(value["topology"]["kind"], "three-two-one");
+    assert_eq!(value["object_lock"]["mode"], "compliance");
+    assert_eq!(value["object_lock"]["retention_days"], 30);
+    assert!(
+        vault.join("redundancy.json").exists(),
+        "policy file written"
+    );
+    let slabs = value["audit"]["slabs"].as_u64().expect("slab count");
+    assert!(slabs >= 1);
+    assert_eq!(value["audit"]["compliant"], slabs);
+    assert_eq!(
+        value["placements"][0]["placements"]
+            .as_array()
+            .map_or(0, Vec::len),
+        3
+    );
+
+    // Audit lists zero non-compliant slabs for the planned layout.
+    let out = run_bin(&["redundancy", "audit", "--json"], &vault, None);
+    let audit = json_output(&out);
+    assert_eq!(audit["compliant"], slabs);
+    assert!(
+        audit["non_compliant"].as_array().is_some_and(Vec::is_empty),
+        "{audit:?}"
+    );
+
+    // Status carries the compliance summary (JSON + human).
+    let out = run_bin(&["status", "--json"], &vault, None);
+    let status = json_output(&out);
+    assert_eq!(status["redundancy"]["topology"], "three-two-one");
+    assert_eq!(status["redundancy"]["non_compliant"], 0);
+    assert_eq!(status["redundancy"]["object_lock"], "compliance");
+    let out = run_bin(&["status"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(
+        text.contains("redundancy three-two-one") && text.contains("object lock: compliance"),
+        "status summary: {text}"
+    );
+
+    // Killing one provider leaves every slab restorable.
+    let out = run_bin(
+        &["redundancy", "restore-plan", "--failed", "b2", "--json"],
+        &vault,
+        None,
+    );
+    let plan = json_output(&out);
+    assert_eq!(plan["restorable"], slabs);
+    assert!(plan["unrecoverable"].as_array().is_some_and(Vec::is_empty));
+}
+
+#[test]
+fn redundancy_stripe_parity_survives_provider_loss() {
+    let work = workdir("stripe-parity");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("a.bin"), payload(200_000, 4)).expect("write");
+    run_bin(&["init"], &vault, None);
+    run_bin(&["backup", src.to_str().expect("utf8")], &vault, None);
+
+    let out = run_bin(
+        &[
+            "redundancy",
+            "set",
+            "--topology",
+            "stripe-parity",
+            "--k",
+            "4",
+            "--m",
+            "2",
+            "--providers",
+            "a:domain-a:object,b:domain-b:object,c:domain-c:object",
+            "--json",
+        ],
+        &vault,
+        None,
+    );
+    let value = json_output(&out);
+    assert_eq!(value["topology"]["kind"], "stripe-parity");
+    assert_eq!(
+        value["audit"]["non_compliant"]
+            .as_array()
+            .map_or(0, Vec::len),
+        0
+    );
+    for failed in ["a", "b", "c"] {
+        let out = run_bin(
+            &["redundancy", "restore-plan", "--failed", failed, "--json"],
+            &vault,
+            None,
+        );
+        let plan = json_output(&out);
+        assert_eq!(plan["unrecoverable"].as_array().map_or(0, Vec::len), 0);
+        assert!(plan["restorable"].as_u64().unwrap_or(0) >= 1);
+        for slab in plan["slabs"].as_array().into_iter().flatten() {
+            assert_eq!(slab["action"], "reconstruct", "{plan:?}");
+        }
+    }
+}
+
+#[test]
+fn parity_regenerate_from_data_and_from_parity() {
+    let work = workdir("parity-regen");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("a.bin"), payload(400_000, 3)).expect("write");
+    run_bin(&["init"], &vault, None);
+    run_bin(&["backup", src.to_str().expect("utf8")], &vault, None);
+
+    let out = run_bin(
+        &["parity", "create", "--k", "2", "--m", "2", "--json"],
+        &vault,
+        None,
+    );
+    let created = json_output(&out);
+    assert!(created["created"].as_u64().unwrap_or(0) >= 1, "{created}");
+
+    let ecs: Vec<PathBuf> = std::fs::read_dir(&vault)
+        .expect("vault dir")
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "ec"))
+        .collect();
+    assert!(!ecs.is_empty(), "parity sidecars must exist");
+    let saved = std::fs::read(&ecs[0]).expect("sidecar bytes");
+
+    // parity-from-data: delete every sidecar, regenerate from the slabs.
+    for ec in &ecs {
+        std::fs::remove_file(ec).expect("remove sidecar");
+    }
+    let out = run_bin(
+        &[
+            "parity",
+            "regenerate",
+            "--from",
+            "data",
+            "--k",
+            "2",
+            "--m",
+            "2",
+            "--json",
+        ],
+        &vault,
+        None,
+    );
+    let report = json_output(&out);
+    assert_eq!(report["created"].as_u64().unwrap_or(0) as usize, ecs.len());
+    assert_eq!(std::fs::read(&ecs[0]).expect("regenerated"), saved);
+
+    // parity-from-parity: delete a whole slab file (k=2, m=2 → the
+    // sidecar's two parity shards reconstruct it without re-reading
+    // any data slab).
+    let slab_path = ecs[0].with_extension("");
+    let slab_bytes = std::fs::read(&slab_path).expect("slab");
+    std::fs::remove_file(&slab_path).expect("remove slab");
+    let out = run_bin(
+        &["parity", "regenerate", "--from", "parity", "--json"],
+        &vault,
+        None,
+    );
+    let report = json_output(&out);
+    assert!(
+        report["repaired"].as_u64().unwrap_or(0) >= 1,
+        "regenerate from parity: {report}"
+    );
+    assert!(
+        report["failed"].as_array().is_some_and(Vec::is_empty),
+        "{report}"
+    );
+    assert_eq!(std::fs::read(&slab_path).expect("rebuilt slab"), slab_bytes);
+
+    // Vault still verifies clean after regeneration.
+    let out = run_bin(&["verify", "--json"], &vault, None);
+    let verify = json_output(&out);
+    assert!(
+        verify["failed"].as_array().is_some_and(Vec::is_empty),
+        "{verify}"
+    );
+}
+
+fn por_fixture(work: &Path) -> (PathBuf, PathBuf) {
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    let line = b"line the quick brown limnium fox jumps over the lazy lake 0123456789\n";
+    let text: Vec<u8> = line.iter().copied().cycle().take(3_000_000).collect();
+    std::fs::write(src.join("big.txt"), &text).expect("write");
+    run_bin(&["init"], &vault, None);
+    run_bin(
+        &[
+            "backup",
+            src.to_str().expect("utf8"),
+            "--profile",
+            "max-speed",
+            "--chunk-kb",
+            "4096",
+        ],
+        &vault,
+        None,
+    );
+    let manifest = work.join("commitments.json");
+    run_bin(
+        &[
+            "audit",
+            "--export",
+            manifest.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+        None,
+    );
+    (vault, manifest)
+}
+
+fn assert_hash_only_manifest(manifest: &Path) -> serde_json::Value {
+    let manifest_text = std::fs::read_to_string(manifest).expect("manifest file");
+    let lower = manifest_text.to_lowercase();
+    for needle in ["\"key\"", "secret", "passphrase"] {
+        assert!(
+            !lower.contains(needle),
+            "hash-only manifest must not carry key material ({needle})"
+        );
+    }
+    let manifest_json: serde_json::Value =
+        serde_json::from_str(&manifest_text).expect("manifest json");
+    assert!(manifest_json["root"].as_str().is_some());
+    assert!(manifest_json["total_bytes"].as_u64().unwrap_or(0) > 0);
+    manifest_json
+}
+
+#[test]
+fn audit_cli_ranged_por_audit_and_manifest() {
+    let work = workdir("por-audit");
+    let _guard = BinGuard(work.clone());
+    let (vault, manifest) = por_fixture(&work);
+    let _manifest_json = assert_hash_only_manifest(&manifest);
+
+    // Vault-mode audit: 100% of slabs, 2 frames each, deterministic seed.
+    let out = run_bin(
+        &[
+            "audit",
+            "--percent",
+            "100",
+            "--frames-per-slab",
+            "2",
+            "--seed",
+            "5",
+            "--json",
+        ],
+        &vault,
+        None,
+    );
+    let report = json_output(&out);
+    assert!(
+        report["frames_sampled"].as_u64().unwrap_or(0) >= 2,
+        "{report}"
+    );
+    assert_eq!(report["frames_verified"], report["frames_sampled"]);
+    assert_eq!(report["merkle_verified"], report["frames_sampled"]);
+    assert!(report["root_ok"].as_bool().unwrap_or(false), "{report}");
+    assert!(report["failed"].as_array().is_some_and(Vec::is_empty));
+    assert!(report["bytes_fetched"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(report["gets"], report["frames_sampled"]);
+    assert!(
+        report["estimated_cost_usd"].as_f64().unwrap_or(1.0) < 0.50,
+        "{report}"
+    );
+    assert!(vault.join("audit-history.json").exists());
+    let history: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vault.join("audit-history.json")).expect("history"),
+    )
+    .expect("history json");
+    assert_eq!(history["runs"], 1);
+}
+
+#[test]
+fn audit_cli_third_party_auditor_and_markdown() {
+    let work = workdir("por-third-party");
+    let _guard = BinGuard(work.clone());
+    let (vault, manifest) = por_fixture(&work);
+    let _ = assert_hash_only_manifest(&manifest);
+
+    // Third-party auditor mode: manifest + raw slab directory only,
+    // no vault opened, explicit history file.
+    let third_party_history = work.join("auditor-history.json");
+    let out = run_bin(
+        &[
+            "audit",
+            "--manifest",
+            manifest.to_str().expect("utf8"),
+            "--root",
+            vault.to_str().expect("utf8"),
+            "--percent",
+            "100",
+            "--frames-per-slab",
+            "2",
+            "--seed",
+            "5",
+            "--history",
+            third_party_history.to_str().expect("utf8"),
+            "--json",
+        ],
+        &work,
+        None,
+    );
+    let third = json_output(&out);
+    assert!(third["failed"].as_array().is_some_and(Vec::is_empty));
+    assert_eq!(third["frames_verified"], third["frames_sampled"]);
+    assert!(third["frames_sampled"].as_u64().unwrap_or(0) >= 2);
+    assert!(third_party_history.exists());
+
+    // Markdown report.
+    let out = run_bin(
+        &[
+            "audit",
+            "--percent",
+            "100",
+            "--frames-per-slab",
+            "1",
+            "--markdown",
+        ],
+        &vault,
+        None,
+    );
+    let markdown = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(
+        markdown.contains("# Limnium PoR-lite audit report"),
+        "{markdown}"
+    );
+    assert!(markdown.contains("Root consistent: true"), "{markdown}");
+}
