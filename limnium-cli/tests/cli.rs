@@ -915,6 +915,273 @@ fn consolidate_analyze_cli_reports_exact_and_near_dups() {
 }
 
 #[test]
+fn init_writes_vault_toml_idempotently_and_export_writes_bundle() {
+    let work = workdir("sparse");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("data.bin"), payload(160_000, 5)).expect("write");
+
+    run_bin(&["init"], &vault, None);
+    let toml_path = vault.join("vault.toml");
+    let text = std::fs::read_to_string(&toml_path).expect("vault.toml written");
+    assert!(text.contains("band_target_bytes = 62914560"), "{text}");
+    assert!(text.contains("locator_class = \"local\""), "{text}");
+    assert!(text.contains("encryption_profile = \"none\""), "{text}");
+    assert!(text.contains("hot_days = 7"), "{text}");
+
+    run_bin(&["backup", src.to_str().expect("utf8")], &vault, None);
+    // Idempotent: re-running init keeps an existing vault.toml untouched.
+    run_bin(&["init"], &vault, None);
+    assert_eq!(
+        std::fs::read_to_string(&toml_path).expect("vault.toml"),
+        text,
+        "init must not rewrite an existing vault.toml"
+    );
+
+    // Existing vault without vault.toml: init writes the default and
+    // preserves committed snapshots.
+    std::fs::remove_file(&toml_path).expect("remove vault.toml");
+    run_bin(&["init"], &vault, None);
+    assert!(toml_path.is_file(), "init recreates a missing vault.toml");
+    let out = run_bin(&["snapshots", "--json"], &vault, None);
+    let snapshots: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("snapshots json");
+    assert_eq!(snapshots.as_array().map_or(0, Vec::len), 1);
+
+    // Export the vault as a sparsebundle-shaped bundle.
+    let bundle = work.join("lake.sparsebundle");
+    let out = run_bin(
+        &[
+            "export",
+            "sparsebundle",
+            "--out",
+            bundle.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+        None,
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("export json");
+    assert_eq!(report["slabs"].as_u64().unwrap_or(0), 1, "{report}");
+    assert!(report["bands"].as_u64().unwrap_or(0) >= 1, "{report}");
+    assert!(bundle.join("Info.plist").is_file());
+    assert!(bundle.join("bands.json").is_file());
+    assert!(bundle.join("token").is_file());
+    assert!(bundle.join("bands").is_dir());
+    // Exporting into a non-empty directory fails cleanly.
+    let mut again = Command::new(env!("CARGO_BIN_EXE_limnium"));
+    again
+        .args([
+            "export",
+            "sparsebundle",
+            "--out",
+            bundle.to_str().expect("utf8"),
+        ])
+        .env("LIMNIUM_VAULT", &vault);
+    let out = again.output().expect("spawn");
+    assert!(!out.status.success(), "non-empty export target must fail");
+}
+
+#[test]
+fn retention_per_path_rule_configured_and_applied_by_prune() {
+    let work = workdir("pathrule");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let db = work.join("databases");
+    let media = work.join("media");
+    std::fs::create_dir_all(&db).expect("db");
+    std::fs::create_dir_all(&media).expect("media");
+
+    run_bin(&["init"], &vault, None);
+    let turns: [(&Path, &[u8]); 5] = [
+        (&db, b"db one"),
+        (&media, b"media one"),
+        (&db, b"db two"),
+        (&media, b"media two"),
+        (&db, b"db three"),
+    ];
+    for (src, content) in turns {
+        std::fs::write(src.join("data.bin"), content).expect("write");
+        run_bin(&["backup", src.to_str().expect("utf8")], &vault, None);
+    }
+
+    // Global keep-latest 1, plus a per-path rule for `databases` keeping 2.
+    run_bin(&["retention", "--keep-latest", "1"], &vault, None);
+    let out = run_bin(
+        &[
+            "retention",
+            "--path",
+            "databases",
+            "--keep-latest",
+            "2",
+            "--json",
+        ],
+        &vault,
+        None,
+    );
+    let policy: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("retention json");
+    assert_eq!(
+        policy["keep_latest"], 1,
+        "global kept alongside rule: {policy}"
+    );
+    assert_eq!(policy["paths"][0]["path"], "databases", "{policy}");
+    assert_eq!(policy["paths"][0]["policy"]["keep_latest"], 2, "{policy}");
+
+    let out = run_bin(&["prune", "--dry-run", "--json"], &vault, None);
+    let preview: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("preview json");
+    let delete: Vec<u64> = preview["delete"]
+        .as_array()
+        .expect("delete")
+        .iter()
+        .filter_map(|e| e["seq"].as_u64())
+        .collect();
+    assert_eq!(delete, vec![1, 2], "old db + old media pruned: {preview}");
+
+    run_bin(&["prune", "--json"], &vault, None);
+    let out = run_bin(&["snapshots", "--json"], &vault, None);
+    let snaps: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("snaps json");
+    let kept: Vec<u64> = snaps
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(|e| e["seq"].as_u64())
+        .collect();
+    assert_eq!(kept, vec![3, 4, 5]);
+
+    // `--clear-paths` removes only the rules; the global policy stays.
+    let out = run_bin(&["retention", "--clear-paths", "--json"], &vault, None);
+    let policy: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("retention json");
+    assert_eq!(policy["keep_latest"], 1, "{policy}");
+    assert!(
+        policy["paths"].is_null() || policy["paths"].as_array().is_some_and(Vec::is_empty),
+        "paths cleared: {policy}"
+    );
+}
+
+#[test]
+fn tier_plan_apply_and_warm_back_cli_round_trip() {
+    let work = workdir("tiers");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("data.bin"), payload(200_000, 8)).expect("write");
+
+    run_bin(&["init"], &vault, None);
+    run_bin(&["backup", src.to_str().expect("utf8")], &vault, None);
+
+    // Make every slab age-eligible immediately so the schedule is
+    // deterministic regardless of wall-clock time.
+    std::fs::write(
+        vault.join("vault.toml"),
+        "[vault]\nband_target_bytes = 62914560\nlocator_class = \"local\"\n\
+         encryption_profile = \"none\"\n\n[tiers]\nhot_days = 0\nwarm_days = 0\n",
+    )
+    .expect("write vault.toml");
+
+    let out = run_bin(&["tier", "plan", "--json"], &vault, None);
+    let plan: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("tier plan json");
+    let transitions = plan["transitions"].as_array().expect("transitions");
+    assert!(
+        !transitions.is_empty(),
+        "fresh slabs are cold-eligible under zero-day horizons: {plan}"
+    );
+    assert!(transitions[0]["from"] == "hot" && transitions[0]["to"] == "cold");
+    assert_eq!(plan["horizons"].as_array().map(Vec::len), Some(3));
+    assert!(
+        plan["projected"]["after_monthly_usd"]
+            .as_f64()
+            .unwrap_or(1.0)
+            < plan["projected"]["before_monthly_usd"]
+                .as_f64()
+                .unwrap_or(0.0),
+        "projection shows cost drop: {plan}"
+    );
+
+    // Human output shows the schedule and cost projection.
+    let out = run_bin(&["tier", "plan"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(text.contains("tier schedule:"), "{text}");
+    assert!(text.contains("projected monthly storage:"), "{text}");
+
+    let out = run_bin(&["tier", "apply", "--json"], &vault, None);
+    let applied: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("tier apply json");
+    let moved = applied["applied"].as_u64().unwrap_or(0);
+    assert_eq!(moved, transitions.len() as u64, "{applied}");
+
+    // Status exposes the tier schedule and effective class totals.
+    let out = run_bin(&["status", "--json"], &vault, None);
+    let status: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("status json");
+    assert_eq!(
+        status["tiers"]["totals"]["cold_slabs"]
+            .as_u64()
+            .unwrap_or(0),
+        status["slabs"].as_u64().unwrap_or(0),
+        "{status}"
+    );
+    assert_eq!(status["tiers"]["totals"]["hot_slabs"].as_u64(), Some(0));
+    let out = run_bin(&["status"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(text.contains("tiers:"), "{text}");
+
+    // Warm-back restores the previous class and prints the estimate.
+    let out = run_bin(&["warm-back", "--all"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(text.contains("estimated retrieval cost $"), "{text}");
+    let out = run_bin(&["warm-back", "--all", "--json"], &vault, None);
+    let warm: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("warm-back json");
+    assert_eq!(warm["restored"].as_u64(), Some(0), "already warmed back");
+    let out = run_bin(&["status", "--json"], &vault, None);
+    let status: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("status json");
+    assert_eq!(
+        status["tiers"]["totals"]["hot_slabs"].as_u64(),
+        status["slabs"].as_u64(),
+        "warm-back restores hot: {status}"
+    );
+
+    // Reversible: the plan is available again after warm-back.
+    let out = run_bin(&["tier", "plan", "--json"], &vault, None);
+    let again: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("plan again json");
+    assert_eq!(
+        again["transitions"].as_array().map(Vec::len),
+        Some(transitions.len())
+    );
+
+    // Warm-back requires a selection.
+    let bad = Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args(["warm-back"])
+        .env("LIMNIUM_VAULT", &vault)
+        .output()
+        .expect("spawn");
+    assert!(!bad.status.success(), "warm-back without selection fails");
+}
+
+#[test]
 fn backup_accepts_engine_profile_and_rejects_unknown() {
     let work = workdir("profile");
     let _guard = BinGuard(work.clone());
