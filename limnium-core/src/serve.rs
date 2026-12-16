@@ -640,6 +640,7 @@ fn local_catalog_entry(name: &str, manifest: &[u8], created_ms: u64) -> Option<S
         logical_bytes,
         regular_files,
         duration_ms: 0,
+        signature: None,
     })
 }
 
