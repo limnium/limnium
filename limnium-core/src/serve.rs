@@ -968,7 +968,13 @@ fn is_safe_name(name: &str) -> bool {
 fn is_reserved_name(name: &str) -> bool {
     matches!(
         name,
-        "vault.idx" | "vault.wal" | "vault.lock" | "vault.sock" | "catalog.json" | "journal.log"
+        "vault.idx"
+            | "vault.wal"
+            | "vault.lock"
+            | "limnium.lock"
+            | "vault.sock"
+            | "catalog.json"
+            | "journal.log"
     ) || name == SERVE_CONFIG_FILE
         || name == STATS_FILE
         || name == INDEX_FILE
