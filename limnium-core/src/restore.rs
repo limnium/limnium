@@ -184,3 +184,24 @@ pub fn drop_universe(blob: &MetadataBlob, root_inode: u64) -> Result<Vec<limnifs
     }
     Ok(ids.into_iter().collect())
 }
+
+/// Deduplicated, sorted drop ids referenced by the files under
+/// `prefix` (all files when the prefix is empty).
+pub fn selected_drops(
+    blob: &MetadataBlob,
+    paths: &BTreeMap<PathBuf, PathEntry>,
+    prefix: &Path,
+) -> Result<Vec<limnifs_format::DropId>> {
+    let mut ids = std::collections::BTreeSet::new();
+    for (path, entry) in paths {
+        if rel_under(path, prefix).is_none() {
+            continue;
+        }
+        if let Some(inode) = blob.inode_by_number(entry.inode_number) {
+            for drop in query::file_drops(inode) {
+                ids.insert(drop);
+            }
+        }
+    }
+    Ok(ids.into_iter().collect())
+}

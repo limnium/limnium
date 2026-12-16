@@ -47,7 +47,9 @@ limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 # snapshot progress callback + cancellation (#57), and EROFS export;
 # 0.3.68 adds solid-window group drops for max-ratio (+2.5/+5.2 pp on
 # php/linux) and read-path decode caching fixes.
-limnifs-core = "0.3.68"
+# `http` enables the engine's range-streaming HttpLocator (#2 tiered
+# locator); it is pure std TCP, no new dependency.
+limnifs-core = { version = "0.3.68", features = ["http"] }
 limnifs-write = "0.3.68"
 limnifs-format = "0.3.68"
 clap = { version = "4.5", features = ["derive", "string", "env"] }

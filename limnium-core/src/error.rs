@@ -19,6 +19,19 @@ pub enum VaultError {
     BaseUnreadable(u64),
     #[error("vault data is corrupt: {0}")]
     Corrupt(String),
+    /// A slab lives on a retrieval tier above the configured ceiling
+    /// (`--max-retrieval-tier`): never silently pull a paid deep tier.
+    #[error(
+        "retrieval tier ceiling exceeded: {uri} requires {required} retrieval but the ceiling is {ceiling}"
+    )]
+    TierCeiling {
+        uri: String,
+        required: crate::tier::RetrievalTier,
+        ceiling: crate::tier::RetrievalTier,
+    },
+    /// A locator backend failed to fetch or store bytes.
+    #[error("locator error: {0}")]
+    Locator(String),
     #[error("{0}")]
     Core(#[from] limnifs_core::error::CoreError),
     #[error("{0}")]

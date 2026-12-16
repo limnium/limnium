@@ -10,7 +10,8 @@ use limnium_cli::config::{self, DaemonConfig, Source};
 use limnium_cli::fmtutil::fmt_bytes;
 use limnium_cli::ipc::{self, Request};
 use limnium_core::{
-    PathRule, RetentionPolicy, SnapshotOptions, Vault, VaultConfig, WarmBackSelect,
+    PathRule, RetentionPolicy, RetrievalTier, SnapshotOptions, TierConfig, Vault, VaultConfig,
+    WarmBackSelect,
 };
 
 #[derive(Parser)]
@@ -230,6 +231,10 @@ enum Cmd {
         /// Bearer token for the remote endpoint.
         #[arg(long)]
         token: Option<String>,
+        /// Refuse any slab requiring a retrieval tier above this
+        /// ceiling (`hot` | `warm` | `cold` | `deep`).
+        #[arg(long)]
+        max_retrieval_tier: Option<String>,
     },
     /// Serve a vault directory as an append-only repository endpoint (#30):
     /// ranged GET, chunked/content-length PUT, manifest CAS, bearer-auth
@@ -276,6 +281,17 @@ enum Cmd {
         /// Show what would be deleted without touching the vault.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Delete due tombstoned slabs (dry-run unless `--execute`).
+    Gc {
+        /// Actually delete due tombstones (default: preview only).
+        #[arg(long)]
+        execute: bool,
+    },
+    /// View or set tier placement config (`<vault>/tier.json`).
+    Placement {
+        #[command(flatten)]
+        args: PlacementArgs,
     },
     /// View or set the daemon's automatic retention policy (`<vault>/daemon.json`).
     Retention {
@@ -329,6 +345,10 @@ enum Cmd {
         /// Frame-level (sub-drop, LMSK v2) audit instead of drop hashes (#58).
         #[arg(long)]
         frames: bool,
+        /// Refuse any slab requiring a retrieval tier above this
+        /// ceiling (`hot` | `warm` | `cold` | `deep`).
+        #[arg(long)]
+        max_retrieval_tier: Option<String>,
     },
     /// Estimate monthly provider costs for a vault size (#24).
     Providers(ProvidersArgs),
@@ -356,33 +376,8 @@ enum Cmd {
     /// PoR-lite spot-check audit: ranged-GET frame challenges over
     /// per-frame BLAKE3 commitments (#22).
     Audit {
-        /// Percentage of the vault's slabs to sample (default 1%).
-        #[arg(long, default_value_t = 1.0)]
-        percent: f64,
-        /// Deterministic audit seed.
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        /// Frames sampled per selected slab.
-        #[arg(long = "frames-per-slab", default_value_t = 8)]
-        frames_per_slab: usize,
-        /// Exported hash-only commitment manifest (third-party auditor mode).
-        #[arg(long)]
-        manifest: Option<PathBuf>,
-        /// Raw slab directory (with `--manifest`; default: current directory).
-        #[arg(long)]
-        root: Option<PathBuf>,
-        /// Audit history file (default: `<vault>/audit-history.json`).
-        #[arg(long)]
-        history: Option<PathBuf>,
-        /// Export the vault's hash-only commitment manifest to this file and exit.
-        #[arg(long)]
-        export: Option<PathBuf>,
-        /// Print a Markdown audit report.
-        #[arg(long)]
-        markdown: bool,
-        /// Retrieval price per GB in USD for the cost estimate.
-        #[arg(long = "price-per-gb", default_value_t = 0.01)]
-        price_per_gb: f64,
+        #[command(flatten)]
+        args: AuditCmdArgs,
     },
     /// Install, remove, or inspect the daemon's system service.
     Daemon {
@@ -509,6 +504,8 @@ fn main() -> ExitCode {
                 | Cmd::Providers(_)
                 | Cmd::Serve { .. }
                 | Cmd::Agent { .. }
+                | Cmd::Gc { .. }
+                | Cmd::Placement { .. }
                 | Cmd::Restore { from: Some(_), .. }
         )
     {
@@ -548,6 +545,7 @@ struct RestoreCliArgs {
     overwrite: bool,
     from: Option<String>,
     token: Option<String>,
+    max_retrieval_tier: Option<String>,
 }
 
 struct AgentCliArgs {
@@ -558,10 +556,10 @@ struct AgentCliArgs {
     interval: Option<u64>,
 }
 
-fn restore_cmd(vault_dir: &Path, args: RestoreCliArgs) -> CmdResult {
-    if let Some(from) = args.from {
+fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult {
+    if let Some(from) = args.from.as_deref() {
         let report = limnium_core::restore_remote(
-            &from,
+            from,
             args.token.as_deref(),
             args.seq,
             args.manifest.as_deref(),
@@ -582,9 +580,26 @@ fn restore_cmd(vault_dir: &Path, args: RestoreCliArgs) -> CmdResult {
             "--manifest requires --from".to_string(),
         ));
     }
+    let ceiling = parse_ceiling(args.max_retrieval_tier.as_deref())?;
     with_vault(vault_dir, |vault| -> CmdResult {
+        if let Some(tier) = ceiling {
+            vault.set_max_retrieval_tier(Some(tier));
+        }
+        let plan = vault.restore_estimate(seq, args.path.as_deref())?;
+        if !json {
+            println!("{}", plan.estimate.render());
+        }
         let report = vault.restore(seq, args.path.as_deref(), &args.to, args.overwrite)?;
-        serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        let mut value = serde_json::to_value(&report)
+            .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "projected_cost".to_string(),
+                serde_json::to_value(&plan.estimate)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?,
+            );
+        }
+        Ok(value)
     })
 }
 
@@ -639,11 +654,13 @@ fn verify_dispatch(
     sample: Option<usize>,
     seed: u64,
     frames: bool,
+    max_retrieval_tier: Option<&str>,
 ) -> CmdResult {
+    let ceiling = parse_ceiling(max_retrieval_tier)?;
     if frames {
-        verify_frames_cmd(vault_dir, seq, sample, seed)
+        verify_frames_cmd(vault_dir, seq, sample, seed, ceiling)
     } else {
-        verify_cmd(vault_dir, seq, sample, seed)
+        verify_cmd(vault_dir, seq, sample, seed, ceiling)
     }
 }
 
@@ -702,9 +719,11 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
             overwrite,
             from,
             token,
+            max_retrieval_tier,
         } => restore_cmd(
             vault_dir,
-            RestoreCliArgs {
+            json,
+            &RestoreCliArgs {
                 seq,
                 manifest,
                 path,
@@ -712,6 +731,7 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
                 overwrite,
                 from,
                 token,
+                max_retrieval_tier,
             },
         ),
         Cmd::Serve { .. } => serve_handled_before_dispatch(),
@@ -733,6 +753,8 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
             },
         ),
         Cmd::Prune { policy, dry_run } => prune_cmd(vault_dir, policy.into_policy(), dry_run),
+        Cmd::Gc { execute } => gc_cmd(vault_dir, execute),
+        Cmd::Placement { args } => placement_cmd(vault_dir, &args),
         Cmd::Retention {
             policy,
             show,
@@ -748,37 +770,22 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
             sample,
             seed,
             frames,
-        } => verify_dispatch(vault_dir, seq, sample, seed, frames),
+            max_retrieval_tier,
+        } => verify_dispatch(
+            vault_dir,
+            seq,
+            sample,
+            seed,
+            frames,
+            max_retrieval_tier.as_deref(),
+        ),
         Cmd::Providers(args) => providers_cmd(&args),
         Cmd::Costs => costs_cmd(vault_dir),
         Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action),
         Cmd::Parity { action } => parity_cmd(vault_dir, action),
         Cmd::Repair => repair_cmd(vault_dir),
         Cmd::Redundancy { action } => redundancy_cmd(vault_dir, &action),
-        Cmd::Audit {
-            percent,
-            seed,
-            frames_per_slab,
-            manifest,
-            root,
-            history,
-            export,
-            markdown,
-            price_per_gb,
-        } => audit_cmd(
-            vault_dir,
-            &AuditCmdArgs {
-                percent,
-                seed,
-                frames_per_slab,
-                manifest,
-                root,
-                history,
-                export,
-                markdown,
-                price_per_gb,
-            },
-        ),
+        Cmd::Audit { args } => audit_cmd(vault_dir, &args),
         Cmd::Schedule { source, rpo, list } => schedule(vault_dir, source, rpo, list),
         Cmd::Daemon { action } => daemon_service(vault_dir, action),
     }
@@ -801,6 +808,7 @@ fn run_via_daemon(
             sample,
             seed,
             frames,
+            ..
         } => Request::Verify {
             sample: *sample,
             seed: *seed,
@@ -1108,21 +1116,116 @@ fn costs_cmd(vault_dir: &Path) -> CmdResult {
     })
 }
 
+fn parse_ceiling(text: Option<&str>) -> Result<Option<RetrievalTier>, limnium_core::VaultError> {
+    text.map(str::parse).transpose()
+}
+
+#[derive(clap::Args, Clone, Debug, Default)]
+struct PlacementArgs {
+    /// Keep only the last N newly written slabs hot (0 = all cold).
+    #[arg(long)]
+    hot_slabs: Option<usize>,
+    /// Storage class for non-hot slabs (`warm` | `cold`).
+    #[arg(long)]
+    cold_class: Option<String>,
+    /// Billable horizon in days for warm slabs (default 90).
+    #[arg(long)]
+    warm_days: Option<u32>,
+    /// Billable horizon in days for cold slabs (default 180).
+    #[arg(long)]
+    cold_days: Option<u32>,
+    /// Persist a retrieval-tier ceiling (`hot` | `warm` | `cold` | `deep`).
+    #[arg(long)]
+    max_retrieval_tier: Option<String>,
+    /// Show the current placement config.
+    #[arg(long)]
+    show: bool,
+}
+
+fn placement_cmd(vault_dir: &Path, args: &PlacementArgs) -> CmdResult {
+    let mut vault = Vault::open(vault_dir)?;
+    let mut config: TierConfig = vault.tier_config().clone();
+    let mut changed = false;
+    if let Some(hot) = args.hot_slabs {
+        config.hot_slabs = Some(hot);
+        changed = true;
+    }
+    if let Some(class) = args.cold_class.as_deref() {
+        config.cold_class = match class.trim().to_ascii_lowercase().as_str() {
+            "warm" => limnium_core::tier::STORAGE_CLASS_WARM,
+            "cold" => limnium_core::tier::STORAGE_CLASS_COLD,
+            other => {
+                return Err(limnium_core::VaultError::Corrupt(format!(
+                    "unknown cold class `{other}` (warm | cold)"
+                )));
+            }
+        };
+        changed = true;
+    }
+    if let Some(days) = args.warm_days {
+        config.horizons.warm_days = days;
+        changed = true;
+    }
+    if let Some(days) = args.cold_days {
+        config.horizons.cold_days = days;
+        changed = true;
+    }
+    if let Some(text) = args.max_retrieval_tier.as_deref() {
+        config.max_retrieval_tier = Some(text.parse()?);
+        changed = true;
+    }
+    if changed {
+        vault.set_tier_config(config)?;
+    }
+    let _ = args.show;
+    let value = serde_json::to_value(vault.tier_config())
+        .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+    vault.checkpoint()?;
+    Ok(value)
+}
+
+fn gc_cmd(vault_dir: &Path, execute: bool) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        if execute {
+            let report = vault.gc_execute()?;
+            serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        } else {
+            let preview = vault.gc_preview()?;
+            serde_json::to_value(preview)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }
+    })
+}
+
 fn verify_frames_cmd(
     vault_dir: &Path,
     seq: Option<u64>,
     sample: Option<usize>,
     seed: u64,
+    ceiling: Option<RetrievalTier>,
 ) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
+        if let Some(tier) = ceiling {
+            vault.set_max_retrieval_tier(Some(tier));
+        }
         let report = vault.verify_frames(seq, sample.map(|count| (seed, count)), 8)?;
         limnium_cli::health::record_frame_verify(vault.dir(), &report);
         serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
     })
 }
 
-fn verify_cmd(vault_dir: &Path, seq: Option<u64>, sample: Option<usize>, seed: u64) -> CmdResult {
+fn verify_cmd(
+    vault_dir: &Path,
+    seq: Option<u64>,
+    sample: Option<usize>,
+    seed: u64,
+    ceiling: Option<RetrievalTier>,
+) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
+        if let Some(tier) = ceiling {
+            vault.set_max_retrieval_tier(Some(tier));
+        }
         let outcome = vault.verify(seq, sample.map(|c| (seed, c)))?;
         let universe = vault.drop_prefix_universe(Some(outcome.snapshot))?;
         let coverage = limnium_cli::health::record_verify(vault.dir(), &outcome, &universe);
@@ -1294,15 +1397,34 @@ fn redundancy_cmd(vault_dir: &Path, action: &RedundancyAction) -> CmdResult {
     })
 }
 
+#[derive(clap::Args, Clone, Debug)]
 struct AuditCmdArgs {
+    /// Percentage of the vault's slabs to sample (default 1%).
+    #[arg(long, default_value_t = 1.0)]
     percent: f64,
+    /// Deterministic audit seed.
+    #[arg(long, default_value_t = 42)]
     seed: u64,
+    /// Frames sampled per selected slab.
+    #[arg(long = "frames-per-slab", default_value_t = 8)]
     frames_per_slab: usize,
+    /// Exported hash-only commitment manifest (third-party auditor mode).
+    #[arg(long)]
     manifest: Option<PathBuf>,
+    /// Raw slab directory (with `--manifest`; default: current directory).
+    #[arg(long)]
     root: Option<PathBuf>,
+    /// Audit history file (default: `<vault>/audit-history.json`).
+    #[arg(long)]
     history: Option<PathBuf>,
+    /// Export the vault's hash-only commitment manifest to this file and exit.
+    #[arg(long)]
     export: Option<PathBuf>,
+    /// Print a Markdown audit report.
+    #[arg(long)]
     markdown: bool,
+    /// Retrieval price per GB in USD for the cost estimate.
+    #[arg(long = "price-per-gb", default_value_t = 0.01)]
     price_per_gb: f64,
 }
 
@@ -1532,6 +1654,14 @@ fn print_status(value: &serde_json::Value) {
         value["slabs"],
         fmt_bytes(value["slab_bytes"].as_u64().unwrap_or(0)),
     );
+    let pending = value["pending_reclaim_bytes"].as_u64().unwrap_or(0);
+    if pending > 0 {
+        println!(
+            "pending reclaim: {} ({} tombstone(s))",
+            fmt_bytes(pending),
+            value["tombstones"],
+        );
+    }
     let latest = &value["latest"];
     print_status_tiers(value);
     if !latest.is_object() {
@@ -1763,6 +1893,61 @@ fn print_vault_costs(value: &serde_json::Value) {
     }
 }
 
+fn print_prune_report(value: &serde_json::Value) {
+    if let Some(delete) = value["delete"].as_array() {
+        let keep = value["keep"].as_array().map_or(0, Vec::len);
+        println!(
+            "dry-run: would prune {} snapshot(s), keep {} · would reclaim {} ({} drops, {} slabs)",
+            delete.len(),
+            keep,
+            fmt_bytes(value["reclaimed_bytes"].as_u64().unwrap_or(0)),
+            value["dead_drops"],
+            value["dead_slabs"],
+        );
+        for entry in delete {
+            println!(
+                "  - #{} ({}, tag {})",
+                entry["seq"],
+                limnium_cli::fmtutil::fmt_time(entry["created_ms"].as_u64().unwrap_or(0)),
+                entry["tag"].as_str().unwrap_or("?"),
+            );
+        }
+    } else {
+        println!(
+            "pruned {} snapshots · reclaimed {} · {} drops, {} slabs removed",
+            value["pruned_snapshots"],
+            fmt_bytes(value["reclaimed_bytes"].as_u64().unwrap_or(0)),
+            value["dead_drops"],
+            value["dead_slabs"],
+        );
+    }
+}
+
+fn print_gc_report(value: &serde_json::Value) {
+    if value["executed"].as_bool() == Some(true) {
+        let failed = value["failed"].as_array().map_or(0, Vec::len);
+        println!(
+            "gc: {} due · {} slab(s) reclaimed ({}) · {} tombstone(s) remain ({} pending) · {} failed",
+            value["due_slabs"],
+            value["reclaimed_slabs"],
+            fmt_bytes(value["reclaimed_bytes"].as_u64().unwrap_or(0)),
+            value["remaining_tombstones"],
+            fmt_bytes(value["pending_reclaim_bytes"].as_u64().unwrap_or(0)),
+            failed,
+        );
+    } else {
+        let due = value["due"].as_array().map_or(0, Vec::len);
+        let pending = value["pending"].as_array().map_or(0, Vec::len);
+        println!(
+            "gc dry-run: {} due slab(s) ({}) · {} pending ({}) — pass --execute to delete",
+            due,
+            fmt_bytes(value["due_bytes"].as_u64().unwrap_or(0)),
+            pending,
+            fmt_bytes(value["pending_reclaim_bytes"].as_u64().unwrap_or(0)),
+        );
+    }
+}
+
 fn print_report(cmd: &str, value: &serde_json::Value) {
     match cmd {
         "restore" => {
@@ -1774,35 +1959,9 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
                 skipped,
             );
         }
-        "prune" => {
-            if let Some(delete) = value["delete"].as_array() {
-                let keep = value["keep"].as_array().map_or(0, Vec::len);
-                println!(
-                    "dry-run: would prune {} snapshot(s), keep {} · would reclaim {} ({} drops, {} slabs)",
-                    delete.len(),
-                    keep,
-                    fmt_bytes(value["reclaimed_bytes"].as_u64().unwrap_or(0)),
-                    value["dead_drops"],
-                    value["dead_slabs"],
-                );
-                for entry in delete {
-                    println!(
-                        "  - #{} ({}, tag {})",
-                        entry["seq"],
-                        limnium_cli::fmtutil::fmt_time(entry["created_ms"].as_u64().unwrap_or(0)),
-                        entry["tag"].as_str().unwrap_or("?"),
-                    );
-                }
-            } else {
-                println!(
-                    "pruned {} snapshots · reclaimed {} · {} drops, {} slabs removed",
-                    value["pruned_snapshots"],
-                    fmt_bytes(value["reclaimed_bytes"].as_u64().unwrap_or(0)),
-                    value["dead_drops"],
-                    value["dead_slabs"],
-                );
-            }
-        }
+        "prune" => print_prune_report(value),
+        "gc" => print_gc_report(value),
+        "placement" => println!("placement config: {value}"),
         "retention" => {
             if value.is_null() {
                 println!("retention: none configured");
@@ -2049,6 +2208,8 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Serve { .. } => "serve",
         Cmd::Agent { .. } => "agent",
         Cmd::Prune { .. } => "prune",
+        Cmd::Gc { .. } => "gc",
+        Cmd::Placement { .. } => "placement",
         Cmd::Retention { .. } => "retention",
         Cmd::Verify { .. } => "verify",
         Cmd::Providers(_) => "providers",
