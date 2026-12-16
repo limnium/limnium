@@ -307,7 +307,17 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
         Request::ConsolidateMerge { policy, to } => {
             handle_consolidate_merge(&mut state.vault, policy, to)
         }
-        Request::Verify { sample, seed } => handle_verify(&mut state.vault, *sample, *seed),
+        Request::Verify {
+            sample,
+            seed,
+            frames,
+        } => {
+            if *frames {
+                handle_verify_frames(&state.vault, *sample, *seed)
+            } else {
+                handle_verify(&mut state.vault, *sample, *seed)
+            }
+        }
         Request::Shutdown => {
             state.shutdown = true;
             Reply::ok(serde_json::json!({"shutdown": true}))
@@ -380,6 +390,16 @@ fn handle_verify(vault: &mut Vault, sample: Option<usize>, seed: u64) -> Reply {
                 Err(e) => Reply::err(e.to_string()),
             }
         }
+        Err(e) => Reply::err(e.to_string()),
+    }
+}
+
+fn handle_verify_frames(vault: &Vault, sample: Option<usize>, seed: u64) -> Reply {
+    match vault.verify_frames(None, sample.map(|count| (seed, count)), 8) {
+        Ok(report) => match serde_json::to_value(&report) {
+            Ok(value) => Reply::ok(value),
+            Err(e) => Reply::err(e.to_string()),
+        },
         Err(e) => Reply::err(e.to_string()),
     }
 }

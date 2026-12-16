@@ -165,6 +165,9 @@ enum Cmd {
         sample: Option<usize>,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Frame-level (sub-drop, LMSK v2) audit instead of drop hashes (#58).
+        #[arg(long)]
+        frames: bool,
     },
     /// Multi-source consolidation & near-duplicate forensics (#28).
     Consolidate {
@@ -253,66 +256,7 @@ fn main() -> ExitCode {
         return run_via_daemon(&vault_dir, &cli.cmd, json, cmd_kind);
     }
 
-    let result = match cli.cmd {
-        Cmd::Init => init_vault(&vault_dir),
-        Cmd::Backup {
-            source,
-            tag,
-            chunk_kb,
-            profile,
-        } => {
-            let opts = SnapshotOptions {
-                avg_chunk_size: chunk_kb.map(|kb| kb * 1_024),
-                profile,
-                ..SnapshotOptions::default()
-            };
-            with_vault(&vault_dir, |vault| -> CmdResult {
-                vault
-                    .snapshot(&source, &tag, &opts)
-                    .map(|entry| serde_json::to_value(&entry).expect("entry serializes"))
-            })
-        }
-        Cmd::Snapshots => with_vault(&vault_dir, |vault| -> CmdResult {
-            serde_json::to_value(vault.snapshots())
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
-        }),
-        Cmd::Status => with_vault(&vault_dir, |vault| -> CmdResult {
-            serde_json::to_value(vault.status()?)
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
-        }),
-        Cmd::Restore {
-            seq,
-            path,
-            to,
-            overwrite,
-        } => with_vault(&vault_dir, |vault| -> CmdResult {
-            let report = vault.restore(seq, path.as_deref(), &to, overwrite)?;
-            serde_json::to_value(&report)
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
-        }),
-        Cmd::Prune { policy, dry_run } => prune_cmd(&vault_dir, policy.into_policy(), dry_run),
-        Cmd::Retention {
-            policy,
-            show,
-            clear,
-        } => retention_cmd(&vault_dir, policy.into_policy(), show, clear),
-        Cmd::Verify { seq, sample, seed } => verify_cmd(&vault_dir, seq, sample, seed),
-        Cmd::Consolidate { action } => consolidate_cmd(&vault_dir, action),
-        Cmd::Parity {
-            action: ParityAction::Create { k, m, force },
-        } => with_vault(&vault_dir, |vault| -> CmdResult {
-            let report = vault.parity_create(k, m, force)?;
-            serde_json::to_value(report)
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
-        }),
-        Cmd::Repair => with_vault(&vault_dir, |vault| -> CmdResult {
-            let report = vault.repair()?;
-            serde_json::to_value(report)
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
-        }),
-        Cmd::Schedule { source, rpo, list } => schedule(&vault_dir, source, rpo, list),
-        Cmd::Daemon { action } => daemon_service(&vault_dir, action),
-    };
+    let result = run_direct(&vault_dir, cli.cmd);
 
     match result {
         Ok(value) => {
@@ -337,6 +281,80 @@ fn main() -> ExitCode {
     }
 }
 
+fn run_direct(vault_dir: &Path, cmd: Cmd) -> CmdResult {
+    match cmd {
+        Cmd::Init => init_vault(vault_dir),
+        Cmd::Backup {
+            source,
+            tag,
+            chunk_kb,
+            profile,
+        } => {
+            let opts = SnapshotOptions {
+                avg_chunk_size: chunk_kb.map(|kb| kb * 1_024),
+                profile,
+                ..SnapshotOptions::default()
+            };
+            with_vault(vault_dir, |vault| -> CmdResult {
+                vault
+                    .snapshot(&source, &tag, &opts)
+                    .map(|entry| serde_json::to_value(&entry).expect("entry serializes"))
+            })
+        }
+        Cmd::Snapshots => with_vault(vault_dir, |vault| -> CmdResult {
+            serde_json::to_value(vault.snapshots())
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
+        Cmd::Status => with_vault(vault_dir, |vault| -> CmdResult {
+            serde_json::to_value(vault.status()?)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
+        Cmd::Restore {
+            seq,
+            path,
+            to,
+            overwrite,
+        } => with_vault(vault_dir, |vault| -> CmdResult {
+            let report = vault.restore(seq, path.as_deref(), &to, overwrite)?;
+            serde_json::to_value(&report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
+        Cmd::Prune { policy, dry_run } => prune_cmd(vault_dir, policy.into_policy(), dry_run),
+        Cmd::Retention {
+            policy,
+            show,
+            clear,
+        } => retention_cmd(vault_dir, policy.into_policy(), show, clear),
+        Cmd::Verify {
+            seq,
+            sample,
+            seed,
+            frames,
+        } => {
+            if frames {
+                verify_frames_cmd(vault_dir, seq, sample, seed)
+            } else {
+                verify_cmd(vault_dir, seq, sample, seed)
+            }
+        }
+        Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action),
+        Cmd::Parity {
+            action: ParityAction::Create { k, m, force },
+        } => with_vault(vault_dir, |vault| -> CmdResult {
+            let report = vault.parity_create(k, m, force)?;
+            serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
+        Cmd::Repair => with_vault(vault_dir, |vault| -> CmdResult {
+            let report = vault.repair()?;
+            serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
+        Cmd::Schedule { source, rpo, list } => schedule(vault_dir, source, rpo, list),
+        Cmd::Daemon { action } => daemon_service(vault_dir, action),
+    }
+}
+
 fn run_via_daemon(
     vault_dir: &Path,
     cmd: &Cmd,
@@ -351,9 +369,11 @@ fn run_via_daemon(
             seq: None,
             sample,
             seed,
+            frames,
         } => Request::Verify {
             sample: *sample,
             seed: *seed,
+            frames: *frames,
         },
         Cmd::Restore {
             seq,
@@ -509,6 +529,18 @@ fn retention_cmd(vault_dir: &Path, policy: RetentionPolicy, show: bool, clear: b
     }
     serde_json::to_value(&cfg.retention)
         .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+}
+
+fn verify_frames_cmd(
+    vault_dir: &Path,
+    seq: Option<u64>,
+    sample: Option<usize>,
+    seed: u64,
+) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let report = vault.verify_frames(seq, sample.map(|count| (seed, count)), 8)?;
+        serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    })
 }
 
 fn verify_cmd(vault_dir: &Path, seq: Option<u64>, sample: Option<usize>, seed: u64) -> CmdResult {
@@ -773,18 +805,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
                 println!("retention: {value}");
             }
         }
-        "verify" => {
-            let failed = value["failed"].as_array().map_or_else(
-                || usize::try_from(value["failed"].as_u64().unwrap_or(0)).unwrap_or(0),
-                Vec::len,
-            );
-            println!(
-                "verified {} drops ({}) · {} failed",
-                value["verified"],
-                fmt_bytes(value["plaintext_bytes"].as_u64().unwrap_or(0)),
-                failed,
-            );
-        }
+        "verify" => print_verify(value),
         "consolidate" => print_consolidate(value),
         "parity" => {
             println!(
@@ -825,6 +846,31 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         }
         _ => {}
     }
+}
+
+fn print_verify(value: &serde_json::Value) {
+    if value["frames_verified"].is_number() {
+        let failed = value["failed_frames"].as_array().map_or(0, Vec::len);
+        println!(
+            "frame-audited {} drop(s) · {} frame(s) verified ({}) · {} failed · {} not frame-auditable",
+            value["drops_audited"],
+            value["frames_verified"],
+            fmt_bytes(value["plaintext_bytes"].as_u64().unwrap_or(0)),
+            failed,
+            value["not_auditable"],
+        );
+        return;
+    }
+    let failed = value["failed"].as_array().map_or_else(
+        || usize::try_from(value["failed"].as_u64().unwrap_or(0)).unwrap_or(0),
+        Vec::len,
+    );
+    println!(
+        "verified {} drops ({}) · {} failed",
+        value["verified"],
+        fmt_bytes(value["plaintext_bytes"].as_u64().unwrap_or(0)),
+        failed,
+    );
 }
 
 fn cmd_kind(cmd: &Cmd) -> &'static str {

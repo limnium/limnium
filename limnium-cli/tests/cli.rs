@@ -160,6 +160,21 @@ fn restore_verify_prune(work: &Path, vault: &Path, big: &[u8], big2: &[u8]) {
     let text = String::from_utf8_lossy(out.stdout.as_slice());
     assert!(text.contains("0 failed"), "verify must be clean: {text}");
 
+    // Frame-level audit: explicit about non-seekable drops (never silent).
+    let out = run_bin(&["verify", "--frames", "--json"], vault, None);
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("frame verify json");
+    assert!(
+        value["failed_frames"].as_array().is_some_and(Vec::is_empty),
+        "frame verify failed: {value}"
+    );
+    assert!(
+        value["drops_audited"].as_u64().unwrap_or(0) + value["not_auditable"].as_u64().unwrap_or(0)
+            >= 1,
+        "frame audit must account for sampled drops: {value}"
+    );
+
     // prune keeps 1, reclaiming the older snapshots' data.
     let out = run_bin(&["prune", "--keep-latest", "1"], vault, None);
     let text = String::from_utf8_lossy(out.stdout.as_slice());
@@ -422,6 +437,7 @@ fn assert_gui_verify(vault: &Path) {
         &limnium_cli::ipc::Request::Verify {
             sample: Some(16),
             seed: 42,
+            frames: false,
         },
     )
     .expect("verify over IPC");
@@ -429,6 +445,25 @@ fn assert_gui_verify(vault: &Path) {
     let verify = verify.result.expect("verify result");
     assert_eq!(verify["failed"], 0);
     assert!(verify["verified"].as_u64().unwrap_or(0) >= 1);
+
+    let frames = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::Verify {
+            sample: Some(16),
+            seed: 42,
+            frames: true,
+        },
+    )
+    .expect("frame verify over IPC");
+    assert!(frames.ok, "frame verify over IPC: {frames:?}");
+    let frames = frames.result.expect("frame verify result");
+    assert_eq!(frames["failed_frames"].as_array().map(Vec::len), Some(0));
+    assert!(
+        frames["drops_audited"].as_u64().unwrap_or(0)
+            + frames["not_auditable"].as_u64().unwrap_or(0)
+            >= 1,
+        "frame audit must account for the sampled drop: {frames:?}"
+    );
 
     let status = limnium_cli::ipc::call(vault, &limnium_cli::ipc::Request::Status)
         .expect("status after verify");
@@ -493,6 +528,25 @@ fn cli_daemon_mode_maps_commands_to_ipc() {
             .expect("daemon verify json");
     assert!(value["verified"].as_u64().unwrap_or(0) >= 1);
     assert_eq!(value["failed"], 0);
+
+    // --daemon verify --frames routes to the frame-audit path.
+    let out = run_bin(
+        &["--daemon", "verify", "--frames", "--sample", "8", "--json"],
+        &vault,
+        None,
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("daemon frame verify json");
+    assert!(
+        value["failed_frames"].as_array().is_some_and(Vec::is_empty),
+        "daemon frame verify failed: {value}"
+    );
+    assert!(
+        value["drops_audited"].as_u64().unwrap_or(0) + value["not_auditable"].as_u64().unwrap_or(0)
+            >= 1,
+        "frame audit must account for sampled drops: {value}"
+    );
 
     // --daemon consolidate analyze must hit the daemon's Analyze endpoint.
     let out = run_bin(

@@ -64,9 +64,12 @@ pub enum Request {
     },
     /// Run a BLAKE3 drop verification (all drops or a deterministic sample)
     /// and persist the result in `<vault>/health.json` (#6, #26).
+    /// With `frames: true`, run the frame-level LMSK v2 audit instead (#58).
     Verify {
         sample: Option<usize>,
         seed: u64,
+        #[serde(default)]
+        frames: bool,
     },
     Shutdown,
 }
