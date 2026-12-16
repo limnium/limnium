@@ -9,6 +9,7 @@ pub mod consolidate;
 pub mod error;
 mod journal;
 mod lock;
+pub mod parity;
 pub mod restore;
 pub mod retention;
 pub mod vault;
@@ -19,6 +20,7 @@ pub use consolidate::{
 };
 pub use error::{Result, VaultError};
 pub use journal::ChangeJournal;
+pub use parity::{ParityCreateReport, RepairReport};
 pub use retention::{keep_set, RetentionPolicy};
 pub use vault::{
     drop_prefix, now_ms, parse_manifest, FileNode, FileVersion, ListingRow, NodeKind, PrunePreview,

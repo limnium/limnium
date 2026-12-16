@@ -644,3 +644,71 @@ fn consolidate_reconstruct_and_merge_roundtrip() {
         base
     );
 }
+
+#[test]
+fn parity_create_and_repair_recovers_bitrot() {
+    let work = workdir("parity");
+    let vault_dir = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("tree");
+    let original = pattern(400_000, 9);
+    std::fs::write(src.join("data.bin"), &original).expect("data");
+
+    let mut vault = Vault::open(&vault_dir).expect("open");
+    vault
+        .snapshot(&src, "s1", &SnapshotOptions::default())
+        .expect("snap");
+
+    // Create parity sidecars for every slab.
+    let created = vault.parity_create(4, 2, false).expect("parity create");
+    assert!(created.slabs >= 1);
+    assert_eq!(created.created, created.slabs);
+    assert_eq!(created.skipped, 0);
+
+    // Running again without --force skips everything.
+    let again = vault
+        .parity_create(4, 2, false)
+        .expect("parity create again");
+    assert_eq!(again.created, 0);
+    assert_eq!(again.skipped, again.slabs);
+
+    // Corrupt a byte inside a slab file; verify detects it.
+    let slabs = slab_files(&vault_dir);
+    assert!(!slabs.is_empty());
+    let target = &slabs[0];
+    let mut bytes = std::fs::read(target).expect("read slab");
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    std::fs::write(target, &bytes).expect("corrupt");
+    let bad = vault.verify(None, None);
+    assert!(
+        matches!(&bad, Ok(o) if !o.failed.is_empty())
+            || matches!(&bad, Err(e) if e.to_string().contains("corrupt") || e.to_string().contains("absent")),
+        "bitrot must be detected before repair: {bad:?}"
+    );
+
+    // Repair reconstructs the damaged shard(s) from the parity sidecar.
+    let report = vault.repair().expect("repair");
+    assert!(report.sidecars >= 1);
+    assert!(
+        report.repaired >= 1,
+        "at least one slab repaired: {report:?}"
+    );
+    assert!(report.shards_reconstructed >= 1);
+    assert!(report.failed.is_empty(), "no repair failures: {report:?}");
+
+    // Vault is clean again and restores byte-exact.
+    let clean = vault.verify(None, None).expect("verify after repair");
+    assert!(clean.failed.is_empty(), "repair must restore integrity");
+    let restored = work.join("restored");
+    vault.restore(1, None, &restored, true).expect("restore");
+    assert_eq!(
+        std::fs::read(restored.join("data.bin")).expect("restored bytes"),
+        original
+    );
+
+    // A second repair pass finds everything healthy.
+    let stable = vault.repair().expect("repair again");
+    assert_eq!(stable.repaired, 0);
+    assert_eq!(stable.healthy, stable.sidecars);
+}

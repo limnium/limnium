@@ -74,6 +74,22 @@ enum ConsolidateAction {
     },
 }
 
+#[derive(Clone, Subcommand)]
+enum ParityAction {
+    /// Create Reed-Solomon `.ec` parity sidecars for every slab.
+    Create {
+        /// Data shards per slab.
+        #[arg(long, default_value_t = 4)]
+        k: u8,
+        /// Parity shards per slab (recoverable shard losses).
+        #[arg(long, default_value_t = 2)]
+        m: u8,
+        /// Re-encode sidecars that already exist.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
 #[derive(Clone, Copy, Subcommand)]
 enum DaemonAction {
     /// Install and start the service (launchd on macOS, systemd on Linux, SCM on Windows).
@@ -155,6 +171,14 @@ enum Cmd {
         #[command(subcommand)]
         action: ConsolidateAction,
     },
+    /// Reed-Solomon slab parity: create `.ec` sidecars (#65).
+    Parity {
+        #[command(subcommand)]
+        action: ParityAction,
+    },
+    /// Verify slabs against their `.ec` parity sidecars and repair
+    /// corrupt or missing shards (#65).
+    Repair,
     /// Install, remove, or inspect the daemon's system service.
     Daemon {
         #[command(subcommand)]
@@ -274,6 +298,18 @@ fn main() -> ExitCode {
         } => retention_cmd(&vault_dir, policy.into_policy(), show, clear),
         Cmd::Verify { seq, sample, seed } => verify_cmd(&vault_dir, seq, sample, seed),
         Cmd::Consolidate { action } => consolidate_cmd(&vault_dir, action),
+        Cmd::Parity {
+            action: ParityAction::Create { k, m, force },
+        } => with_vault(&vault_dir, |vault| -> CmdResult {
+            let report = vault.parity_create(k, m, force)?;
+            serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
+        Cmd::Repair => with_vault(&vault_dir, |vault| -> CmdResult {
+            let report = vault.repair()?;
+            serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
         Cmd::Schedule { source, rpo, list } => schedule(&vault_dir, source, rpo, list),
         Cmd::Daemon { action } => daemon_service(&vault_dir, action),
     };
@@ -750,6 +786,23 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
             );
         }
         "consolidate" => print_consolidate(value),
+        "parity" => {
+            println!(
+                "parity: {} slab(s) protected (k={} m={}) · {} sidecar(s) written · {} up to date",
+                value["slabs"], value["k"], value["m"], value["created"], value["skipped"],
+            );
+        }
+        "repair" => {
+            let failed = value["failed"].as_array().map_or(0, Vec::len);
+            println!(
+                "repair: checked {} sidecar(s) · repaired {} slab(s) ({} shards reconstructed) · {} healthy · {} failed",
+                value["sidecars"],
+                value["repaired"],
+                value["shards_reconstructed"],
+                value["healthy"],
+                failed,
+            );
+        }
         "daemon" => {
             println!("{}", value["message"].as_str().unwrap_or("?"));
         }
@@ -785,6 +838,8 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Retention { .. } => "retention",
         Cmd::Verify { .. } => "verify",
         Cmd::Consolidate { .. } => "consolidate",
+        Cmd::Parity { .. } => "parity",
+        Cmd::Repair => "repair",
         Cmd::Schedule { .. } => "schedule",
         Cmd::Daemon { .. } => "daemon",
     }
