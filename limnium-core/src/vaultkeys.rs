@@ -1,14 +1,16 @@
 //! Vault key model: one 32-byte vault master key wrapped to N X25519
-//! recipients (`limnifs_core::key_wrap`), cheap rotation over the tiny
-//! envelope files only, and Ed25519 manifest signatures
-//! (`limnifs_core::signing`).
+//! recipients, cheap rotation over the tiny envelope files only, and
+//! Ed25519 manifest signatures (`limnifs_core::signing`).
 //!
-//! On-disk layout under `<vault>/keys/`:
+//! On-disk layout:
 //!
 //! ```text
-//! state.json            public metadata: AEAD/key-wrap names, generation, timestamps
-//! <recipient-hex>.json  one wrapped master-key envelope per recipient
-//! signers.json          pinned Ed25519 public keys trusted for manifest signatures
+//! vault.key             engine envelope file (`limnifs_core::vault_crypto`):
+//!                       LVKE header + one HPKE X25519 envelope per recipient
+//! keys/state.json       public metadata: AEAD/key-wrap names, generation, timestamps
+//! keys/signers.json     pinned Ed25519 public keys trusted for manifest signatures
+//! keys/<recipient>.json legacy per-recipient JSON envelopes (pre-engine layout;
+//!                       read for compatibility and migrated to `vault.key`)
 //! ```
 //!
 //! The plaintext vault master key is never written to disk: only
@@ -17,24 +19,22 @@
 //! `--signing-key` (or `$LIMNIUM_IDENTITY` / `$LIMNIUM_SIGNING_KEY`),
 //! never inside the vault.
 //!
-//! Rotation (`rewrap`, `key remove`) rewraps only these tiny JSON
-//! envelopes — never slab bytes. The master key is regenerated and the
-//! generation counter bumped; stale envelopes are rejected on unwrap.
-//!
-//! Engine status: the `limnifs-write` writer still emits `aead=0x00`
-//! slabs and accepts no key material (limnifs/limnifs#369), so slab
-//! sealing is not wired yet. This module delivers the product key
-//! model, envelopes, rotation, and manifest signing ahead of it.
+//! Rotation (`rewrap`, `key remove`) rewraps only the tiny `vault.key`
+//! envelopes — never slab bytes and never the master key itself (the
+//! same master key must keep opening previously sealed drops). The
+//! generation counter is bumped in `keys/state.json`; removed
+//! recipients lose their envelope and can no longer unwrap.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use limnifs_core::key_wrap::{unwrap_key, wrap_key, KeyPair, WrappedKey};
+use limnifs_core::aead::AEAD_XCHACHA20_POLY1305;
+use limnifs_core::key_wrap::{unwrap_key, KeyPair, WrappedKey};
 use limnifs_core::signing::{self, SignatureBundle, SigningKeyPair};
+use limnifs_core::vault_crypto::{self, VaultKey};
 use serde::{Deserialize, Serialize};
-use x25519_dalek::PublicKey;
 
 use crate::error::{Result, VaultError};
 
@@ -54,15 +54,103 @@ pub const WRAP_ALGORITHM: &str = "x25519-hkdf-sha256-xchacha20-poly1305";
 const STATE_FILE: &str = "state.json";
 const SIGNERS_FILE: &str = "signers.json";
 const RECIPIENT_ID_BYTES: usize = 8;
+const ENVELOPE_MAGIC: &[u8; 4] = b"LVKE";
+const ENVELOPE_VERSION: u8 = 1;
+const ENVELOPE_HEADER_LEN: usize = 4 + 1 + 1 + 4;
+const ENVELOPE_RECORD_FIXED: usize = 32 + 32 + 4;
+/// Serialized bytes one recipient adds to `vault.key` (public + ephemeral
+/// + length + 48-byte wrapped key).
+const ENVELOPE_RECORD_LEN: u64 = 116;
 
-fn corrupt(message: impl Into<String>) -> VaultError {
-    VaultError::Corrupt(format!("key: {}", message.into()))
+/// One recipient envelope parsed from the engine `vault.key` file.
+struct EngineEnvelope {
+    recipient: [u8; 32],
+    wrapped: WrappedKey,
+}
+
+/// Parse `<vault>/vault.key` bytes using the engine's documented LVKE
+/// layout (checksum verified with BLAKE3). Kept in the product only so
+/// recipient listing and `key unwrap` hex output do not need key
+/// material; unwrap/write/rewrap go through the engine helpers.
+fn parse_engine_vault_key(bytes: &[u8]) -> Result<(u8, Vec<EngineEnvelope>)> {
+    if bytes.len() < ENVELOPE_HEADER_LEN + 32 || &bytes[..4] != ENVELOPE_MAGIC {
+        return Err(corrupt("vault.key: bad magic or truncated header"));
+    }
+    if bytes[4] != ENVELOPE_VERSION {
+        return Err(corrupt(format!(
+            "vault.key: unsupported envelope version {}",
+            bytes[4]
+        )));
+    }
+    let body_len = bytes.len() - 32;
+    let actual = limnifs_core::hash_section(&bytes[..body_len]);
+    if actual.as_slice() != &bytes[body_len..] {
+        return Err(corrupt("vault.key: checksum mismatch"));
+    }
+    let aead_id = bytes[5];
+    let count = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
+    if count > (body_len - ENVELOPE_HEADER_LEN) / ENVELOPE_RECORD_FIXED {
+        return Err(corrupt("vault.key: recipient count exceeds file length"));
+    }
+    let mut pos = ENVELOPE_HEADER_LEN;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + ENVELOPE_RECORD_FIXED > body_len {
+            return Err(corrupt("vault.key: truncated envelope"));
+        }
+        let mut recipient = [0u8; 32];
+        recipient.copy_from_slice(&bytes[pos..pos + 32]);
+        pos += 32;
+        let mut ephemeral_public = [0u8; 32];
+        ephemeral_public.copy_from_slice(&bytes[pos..pos + 32]);
+        pos += 32;
+        let len = usize::try_from(u32::from_le_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+        ]))
+        .map_err(|_| corrupt("vault.key: wrapped key length exceeds usize"))?;
+        pos += 4;
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| corrupt("vault.key: wrapped key length overflow"))?;
+        if end > body_len {
+            return Err(corrupt("vault.key: truncated wrapped key"));
+        }
+        let ciphertext = bytes[pos..end].to_vec();
+        pos = end;
+        out.push(EngineEnvelope {
+            recipient,
+            wrapped: WrappedKey {
+                ephemeral_public,
+                ciphertext,
+            },
+        });
+    }
+    if pos != body_len {
+        return Err(corrupt("vault.key: trailing bytes after envelopes"));
+    }
+    Ok((aead_id, out))
+}
+
+fn generate_vault_key() -> Result<VaultKey> {
+    VaultKey::generate(|buf| {
+        getrandom::getrandom(buf).map_err(|e| limnifs_core::CoreError::Corrupt {
+            reason: format!("csprng: {e}"),
+        })
+    })
+    .map_err(VaultError::from)
 }
 
 fn random_32() -> Result<[u8; 32]> {
     let mut bytes = [0u8; 32];
     getrandom::getrandom(&mut bytes).map_err(|e| corrupt(format!("csprng: {e}")))?;
     Ok(bytes)
+}
+
+fn corrupt(message: impl Into<String>) -> VaultError {
+    VaultError::Corrupt(format!("key: {}", message.into()))
 }
 
 /// Hex-encode bytes (lowercase).
@@ -229,6 +317,11 @@ impl RecipientIdentity {
     #[must_use]
     pub fn public_key_hex(&self) -> String {
         hex_encode(&self.public_key())
+    }
+
+    /// Engine key pair for envelope unwrap / wrap helpers.
+    fn keypair(&self) -> KeyPair {
+        KeyPair::from_secret_bytes(self.secret)
     }
 
     /// Serializable identity document.
@@ -621,27 +714,6 @@ pub struct KeyListing {
     pub recipients: Vec<RecipientInfo>,
 }
 
-fn wrap_master(
-    recipient: &[u8; 32],
-    master_key: &[u8; 32],
-    now_ms: u64,
-    generation: u64,
-) -> Result<RecipientEnvelope> {
-    let public = PublicKey::from(*recipient);
-    let wrapped = wrap_key(&public, master_key)
-        .map_err(|e| corrupt(format!("key wrap for {}: {e}", hex_encode(recipient))))?;
-    Ok(RecipientEnvelope {
-        version: KEY_SCHEMA_VERSION,
-        recipient: hex_encode(recipient),
-        recipient_id: recipient_id(recipient),
-        created_ms: now_ms,
-        wrap_algorithm: WRAP_ALGORITHM.to_string(),
-        generation,
-        ephemeral_public: hex_encode(&wrapped.ephemeral_public),
-        ciphertext: hex_encode(&wrapped.ciphertext),
-    })
-}
-
 fn unwrap_envelope(envelope: &RecipientEnvelope, identity: &RecipientIdentity) -> Result<[u8; 32]> {
     let recipient = envelope.recipient_bytes()?;
     if recipient != identity.public_key() {
@@ -689,6 +761,13 @@ impl VaultKeyStore {
         self.keys_dir().join(STATE_FILE)
     }
 
+    /// Engine envelope file (`<vault>/vault.key`).
+    #[must_use]
+    pub fn vault_key_path(&self) -> PathBuf {
+        self.vault_dir.join(vault_crypto::VAULT_KEY_FILE)
+    }
+
+    /// Legacy per-recipient JSON envelope path (`keys/<hex>.json`).
     #[must_use]
     pub fn envelope_path(&self, recipient: &[u8; 32]) -> PathBuf {
         self.keys_dir()
@@ -703,6 +782,16 @@ impl VaultKeyStore {
     pub fn state(&self) -> Result<Option<KeyState>> {
         let path = self.state_path();
         if !path.exists() {
+            if self.vault_key_path().exists() {
+                return Ok(Some(KeyState {
+                    version: KEY_SCHEMA_VERSION,
+                    aead: AEAD_ALGORITHM.to_string(),
+                    key_wrap: WRAP_ALGORITHM.to_string(),
+                    generation: 1,
+                    created_ms: 0,
+                    updated_ms: 0,
+                }));
+            }
             return Ok(None);
         }
         let text = fs::read_to_string(&path)?;
@@ -778,17 +867,71 @@ impl VaultKeyStore {
         Ok(out)
     }
 
-    /// Total byte size of all files under `<vault>/keys/`.
+    fn engine_envelopes(&self) -> Result<(u8, Vec<EngineEnvelope>)> {
+        let bytes = fs::read(self.vault_key_path())?;
+        parse_engine_vault_key(&bytes)
+    }
+
+    fn engine_recipients(&self) -> Result<Vec<[u8; 32]>> {
+        let (_, envelopes) = self.engine_envelopes()?;
+        Ok(envelopes.into_iter().map(|e| e.recipient).collect())
+    }
+
+    /// Delete legacy per-recipient JSON envelopes after migrating the
+    /// vault to `vault.key`. Leaving stale legacy envelopes behind
+    /// would let a later-removed recipient keep unwrapping the master
+    /// key.
+    fn remove_legacy_envelopes(&self) -> Result<()> {
+        let dir = self.keys_dir();
+        if !dir.exists() {
+            return Ok(());
+        }
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == STATE_FILE || name == SIGNERS_FILE {
+                continue;
+            }
+            if Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                paths.push(entry.path());
+            }
+        }
+        for path in paths {
+            let _ = fs::remove_file(path);
+        }
+        Ok(())
+    }
+
+    /// Write the metadata state file and return its byte size.
+    fn write_state(&self, state: &KeyState) -> Result<u64> {
+        let state_bytes = serde_json::to_string_pretty(state)?;
+        atomic_write_private(&self.state_path(), state_bytes.as_bytes())?;
+        Ok(state_bytes.len() as u64)
+    }
+
+    /// Total byte size of `vault.key` plus all files under
+    /// `<vault>/keys/`.
     ///
     /// # Errors
     ///
     /// Returns an error if the directory cannot be read.
     pub fn envelope_bytes(&self) -> Result<u64> {
+        let mut total = 0u64;
+        let vault_key = self.vault_key_path();
+        if vault_key.exists() {
+            total += fs::metadata(vault_key)?.len();
+        }
         let dir = self.keys_dir();
         if !dir.exists() {
-            return Ok(0);
+            return Ok(total);
         }
-        let mut total = 0u64;
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             if entry.file_type()?.is_file() {
@@ -799,7 +942,8 @@ impl VaultKeyStore {
     }
 
     /// Initialize the vault key state: generate a fresh 32-byte master
-    /// key and wrap it to each recipient. Error if keys already exist.
+    /// key and wrap it to each recipient in `<vault>/vault.key`. Error
+    /// if keys already exist.
     ///
     /// # Errors
     ///
@@ -811,7 +955,7 @@ impl VaultKeyStore {
                 "at least one recipient is required to initialize vault keys",
             ));
         }
-        if self.state_path().exists() {
+        if self.vault_key_path().exists() || self.state_path().exists() {
             return Err(corrupt(
                 "vault already has encryption keys; use `limnium key add` or `limnium rewrap`",
             ));
@@ -821,7 +965,9 @@ impl VaultKeyStore {
         unique.dedup();
 
         create_private_dir(&self.keys_dir())?;
-        let master = random_32()?;
+        let key = generate_vault_key()?;
+        let envelope_len =
+            vault_crypto::write_vault_key_envelopes(&self.vault_dir, &key, &unique)? as u64;
         let state = KeyState {
             version: KEY_SCHEMA_VERSION,
             aead: AEAD_ALGORITHM.to_string(),
@@ -830,26 +976,13 @@ impl VaultKeyStore {
             created_ms: now_ms,
             updated_ms: now_ms,
         };
-        let state_bytes = serde_json::to_string_pretty(&state)?;
-        atomic_write_private(&self.state_path(), state_bytes.as_bytes())?;
-        let mut bytes_written = state_bytes.len() as u64;
-        for recipient in &unique {
-            let envelope = wrap_master(recipient, &master, now_ms, state.generation)?;
-            bytes_written += self.write_envelope(&envelope)?;
-        }
+        let state_len = self.write_state(&state)?;
         Ok(KeyInitReport {
             generation: state.generation,
             recipients: unique.iter().map(|key| hex_encode(key)).collect(),
-            bytes_written,
+            bytes_written: envelope_len + state_len,
             envelope_bytes: self.envelope_bytes()?,
         })
-    }
-
-    fn write_envelope(&self, envelope: &RecipientEnvelope) -> Result<u64> {
-        let recipient = envelope.recipient_bytes()?;
-        let text = serde_json::to_string_pretty(envelope)?;
-        atomic_write_private(&self.envelope_path(&recipient), text.as_bytes())?;
-        Ok(text.len() as u64)
     }
 
     /// Add a recipient. On an unencrypted vault this initializes key
@@ -868,7 +1001,7 @@ impl VaultKeyStore {
         identity: Option<&RecipientIdentity>,
         now_ms: u64,
     ) -> Result<KeyAddReport> {
-        let Some(state) = self.state()? else {
+        if !self.vault_key_path().exists() && !self.state_path().exists() {
             let init = self.init(&[*recipient], now_ms)?;
             return Ok(KeyAddReport {
                 recipient: hex_encode(recipient),
@@ -878,43 +1011,55 @@ impl VaultKeyStore {
                 bytes_written: init.bytes_written,
                 initialized: true,
             });
-        };
-        let active = self.active_envelopes(&state)?;
-        if active
-            .iter()
-            .any(|envelope| envelope.recipient_bytes().is_ok_and(|r| r == *recipient))
-        {
-            return Err(corrupt(format!(
-                "recipient {} is already wrapped in this vault",
-                hex_encode(recipient)
-            )));
         }
+        let state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has encryption keys but no key state"))?;
+        let legacy = !self.vault_key_path().exists();
         let identity = identity.ok_or_else(|| {
             corrupt(
                 "adding a recipient to an encrypted vault requires --identity (or $LIMNIUM_IDENTITY)",
             )
         })?;
-        let unwrapped = Self::unwrap_with_state(&state, &active, identity)?;
-        let envelope = wrap_master(recipient, &unwrapped.master_key, now_ms, state.generation)?;
-        let mut bytes_written = self.write_envelope(&envelope)?;
+        let (existing, key) = if legacy {
+            let active = self.active_envelopes(&state)?;
+            let unwrapped = Self::unwrap_with_state(&state, &active, identity)?;
+            let existing = active
+                .iter()
+                .map(RecipientEnvelope::recipient_bytes)
+                .collect::<Result<Vec<_>>>()?;
+            let key = VaultKey::from_master(unwrapped.master_key, AEAD_XCHACHA20_POLY1305)?;
+            (existing, key)
+        } else {
+            let existing = self.engine_recipients()?;
+            let key =
+                vault_crypto::load_vault_key_with_identity(&self.vault_dir, &identity.keypair())?;
+            (existing, key)
+        };
+        if existing.iter().any(|r| r == recipient) {
+            return Err(corrupt(format!(
+                "recipient {} is already wrapped in this vault",
+                hex_encode(recipient)
+            )));
+        }
+        let mut recipients = existing;
+        recipients.push(*recipient);
+        recipients.sort_unstable();
+        recipients.dedup();
+        let envelope_len =
+            vault_crypto::write_vault_key_envelopes(&self.vault_dir, &key, &recipients)? as u64;
+        if legacy {
+            self.remove_legacy_envelopes()?;
+        }
         let mut updated = state.clone();
         updated.updated_ms = now_ms;
-        let state_bytes = serde_json::to_string_pretty(&updated)?;
-        atomic_write_private(&self.state_path(), state_bytes.as_bytes())?;
-        bytes_written += state_bytes.len() as u64;
-        let mut recipients: Vec<String> = active
-            .iter()
-            .map(|envelope| envelope.recipient.clone())
-            .collect();
-        recipients.push(hex_encode(recipient));
-        recipients.sort();
-        recipients.dedup();
+        let state_len = self.write_state(&updated)?;
         Ok(KeyAddReport {
             recipient: hex_encode(recipient),
             recipient_id: recipient_id(recipient),
             generation: state.generation,
-            recipients,
-            bytes_written,
+            recipients: recipients.iter().map(|key| hex_encode(key)).collect(),
+            bytes_written: envelope_len + state_len,
             initialized: false,
         })
     }
@@ -926,11 +1071,73 @@ impl VaultKeyStore {
     /// Returns an error when the vault has no key state, the identity
     /// is not a current recipient, or the envelope fails to unwrap.
     pub fn unwrap(&self, identity: &RecipientIdentity) -> Result<UnwrappedKey> {
+        if self.vault_key_path().exists() {
+            let state = self.state()?;
+            let generation = state.as_ref().map_or(1, |s| s.generation);
+            let (aead_id, envelopes) = self.engine_envelopes()?;
+            let public = identity.public_key();
+            let envelope = envelopes
+                .iter()
+                .find(|e| e.recipient == public)
+                .ok_or_else(|| {
+                    corrupt(format!(
+                        "identity {} is not a recipient of this vault",
+                        identity.public_key_hex()
+                    ))
+                })?;
+            let plain = unwrap_key(&identity.secret_bytes(), &envelope.wrapped).map_err(|e| {
+                corrupt(format!(
+                    "unwrap failed for {}: {e}",
+                    identity.public_key_hex()
+                ))
+            })?;
+            if plain.len() != MASTER_KEY_LEN {
+                return Err(corrupt(format!(
+                    "unwrapped master key for {} must be {MASTER_KEY_LEN} bytes, got {}",
+                    identity.public_key_hex(),
+                    plain.len()
+                )));
+            }
+            let mut master_key = [0u8; MASTER_KEY_LEN];
+            master_key.copy_from_slice(&plain);
+            // Validate the AEAD id exactly like the engine helper.
+            let _ = VaultKey::from_master(master_key, aead_id)?;
+            return Ok(UnwrappedKey {
+                master_key,
+                recipient: identity.public_key_hex(),
+                generation,
+            });
+        }
         let state = self
             .state()?
             .ok_or_else(|| corrupt("vault has no encryption keys (unencrypted vault)"))?;
         let active = self.active_envelopes(&state)?;
         Self::unwrap_with_state(&state, &active, identity)
+    }
+
+    /// Load the engine [`VaultKey`] for an encrypted vault with
+    /// `identity`. Uses the engine `vault.key` helper when the engine
+    /// envelope file is present; legacy per-recipient JSON envelopes
+    /// are read and converted in memory for compatibility.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unencrypted vault or an identity that
+    /// matches no envelope.
+    pub fn load_vault_key(&self, identity: &RecipientIdentity) -> Result<VaultKey> {
+        if self.vault_key_path().exists() {
+            return vault_crypto::load_vault_key_with_identity(
+                &self.vault_dir,
+                &identity.keypair(),
+            )
+            .map_err(VaultError::from);
+        }
+        if self.state_path().exists() {
+            let unwrapped = self.unwrap(identity)?;
+            return VaultKey::from_master(unwrapped.master_key, AEAD_XCHACHA20_POLY1305)
+                .map_err(VaultError::from);
+        }
+        Err(corrupt("vault has no encryption keys (unencrypted vault)"))
     }
 
     fn unwrap_with_state(
@@ -956,9 +1163,11 @@ impl VaultKeyStore {
         })
     }
 
-    /// Cheap rotation: unwrap (authorize) with `identity`, generate a
-    /// fresh master key, and wrap it to every current recipient. Only
-    /// the tiny envelope files are rewritten — never slab bytes.
+    /// Cheap rotation: rewrap the vault key envelopes to the current
+    /// recipients using `identity` to unwrap the existing master key.
+    /// The master key itself is preserved (previously sealed drops stay
+    /// readable), only the tiny envelope file and metadata change —
+    /// never slab bytes.
     ///
     /// # Errors
     ///
@@ -970,23 +1179,44 @@ impl VaultKeyStore {
                 "vault has no encryption keys; run `limnium init --recipient` or `limnium key add`",
             )
         })?;
-        let active = self.active_envelopes(&state)?;
-        if active.is_empty() {
-            return Err(corrupt("vault key state has no recipient envelopes"));
-        }
-        // Authorization: identity must be a current recipient whose
-        // envelope unwraps correctly.
-        let _ = Self::unwrap_with_state(&state, &active, identity)?;
-        let recipient_keys: Vec<[u8; 32]> = active
-            .iter()
-            .map(RecipientEnvelope::recipient_bytes)
-            .collect::<Result<Vec<_>>>()?;
-        self.rotate(&state, &recipient_keys, now_ms, None)
+        let legacy = !self.vault_key_path().exists();
+        let (recipients, envelope_len) = if legacy {
+            let active = self.active_envelopes(&state)?;
+            if active.is_empty() {
+                return Err(corrupt("vault key state has no recipient envelopes"));
+            }
+            let unwrapped = Self::unwrap_with_state(&state, &active, identity)?;
+            let mut recipients = active
+                .iter()
+                .map(RecipientEnvelope::recipient_bytes)
+                .collect::<Result<Vec<_>>>()?;
+            recipients.sort_unstable();
+            recipients.dedup();
+            let key = VaultKey::from_master(unwrapped.master_key, AEAD_XCHACHA20_POLY1305)?;
+            let len =
+                vault_crypto::write_vault_key_envelopes(&self.vault_dir, &key, &recipients)? as u64;
+            self.remove_legacy_envelopes()?;
+            (recipients, len)
+        } else {
+            let mut recipients = self.engine_recipients()?;
+            if recipients.is_empty() {
+                return Err(corrupt("vault key state has no recipient envelopes"));
+            }
+            recipients.sort_unstable();
+            recipients.dedup();
+            let len = vault_crypto::rewrap_vault_key_envelopes(
+                &self.vault_dir,
+                &identity.keypair(),
+                &recipients,
+            )? as u64;
+            (recipients, len)
+        };
+        self.finish_rotation(&state, &recipients, now_ms, None, envelope_len)
     }
 
-    /// Remove a recipient and rotate the master key so the removed
-    /// recipient can no longer unwrap anything. Rewrites only the tiny
-    /// envelope files; refuses to remove the last recipient.
+    /// Remove a recipient and rewrap the remaining envelopes so the
+    /// removed recipient can no longer unwrap anything. Rewrites only
+    /// the tiny envelope files; refuses to remove the last recipient.
     ///
     /// # Errors
     ///
@@ -1002,47 +1232,59 @@ impl VaultKeyStore {
         let state = self
             .state()?
             .ok_or_else(|| corrupt("vault has no encryption keys"))?;
-        let active = self.active_envelopes(&state)?;
-        let _ = Self::unwrap_with_state(&state, &active, identity)?;
+        let legacy = !self.vault_key_path().exists();
         let target = hex_encode(recipient);
-        if !active
-            .iter()
-            .any(|envelope| envelope.recipient_bytes().is_ok_and(|r| r == *recipient))
-        {
+        let (active, legacy_master) = if legacy {
+            let active = self.active_envelopes(&state)?;
+            let unwrapped = Self::unwrap_with_state(&state, &active, identity)?;
+            let recipients = active
+                .iter()
+                .map(RecipientEnvelope::recipient_bytes)
+                .collect::<Result<Vec<_>>>()?;
+            (recipients, Some(unwrapped.master_key))
+        } else {
+            let _ =
+                vault_crypto::load_vault_key_with_identity(&self.vault_dir, &identity.keypair())?;
+            (self.engine_recipients()?, None)
+        };
+        if !active.iter().any(|key| key == recipient) {
             return Err(corrupt(format!(
                 "recipient {target} is not wrapped in this vault"
             )));
         }
-        let remaining: Vec<[u8; 32]> = active
-            .iter()
-            .filter_map(|envelope| envelope.recipient_bytes().ok())
-            .filter(|key| key != recipient)
-            .collect();
+        let mut remaining: Vec<[u8; 32]> =
+            active.into_iter().filter(|key| key != recipient).collect();
         if remaining.is_empty() {
             return Err(corrupt(
                 "refusing to remove the last recipient: the vault master key would be unrecoverable",
             ));
         }
-        let mut report = self.rotate(&state, &remaining, now_ms, Some(target.clone()))?;
-        let path = self.envelope_path(recipient);
-        if path.exists() {
-            fs::remove_file(&path)?;
-        }
-        report.envelope_bytes = self.envelope_bytes()?;
-        Ok(report)
+        remaining.sort_unstable();
+        remaining.dedup();
+        let envelope_len = if let Some(master) = legacy_master {
+            let key = VaultKey::from_master(master, AEAD_XCHACHA20_POLY1305)?;
+            let len =
+                vault_crypto::write_vault_key_envelopes(&self.vault_dir, &key, &remaining)? as u64;
+            self.remove_legacy_envelopes()?;
+            len
+        } else {
+            vault_crypto::rewrap_vault_key_envelopes(
+                &self.vault_dir,
+                &identity.keypair(),
+                &remaining,
+            )? as u64
+        };
+        self.finish_rotation(&state, &remaining, now_ms, Some(target), envelope_len)
     }
 
-    fn rotate(
+    fn finish_rotation(
         &self,
         state: &KeyState,
         recipients: &[[u8; 32]],
         now_ms: u64,
         removed: Option<String>,
+        envelope_len: u64,
     ) -> Result<KeyRotationReport> {
-        let mut unique: Vec<[u8; 32]> = recipients.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
-        let master = random_32()?;
         let generation = state.generation + 1;
         let new_state = KeyState {
             version: KEY_SCHEMA_VERSION,
@@ -1052,18 +1294,11 @@ impl VaultKeyStore {
             created_ms: state.created_ms,
             updated_ms: now_ms,
         };
-        let mut bytes_written = 0u64;
-        for recipient in &unique {
-            let envelope = wrap_master(recipient, &master, now_ms, generation)?;
-            bytes_written += self.write_envelope(&envelope)?;
-        }
-        let state_bytes = serde_json::to_string_pretty(&new_state)?;
-        atomic_write_private(&self.state_path(), state_bytes.as_bytes())?;
-        bytes_written += state_bytes.len() as u64;
+        let state_len = self.write_state(&new_state)?;
         Ok(KeyRotationReport {
             generation,
-            recipients: unique.iter().map(|key| hex_encode(key)).collect(),
-            bytes_written,
+            recipients: recipients.iter().map(|key| hex_encode(key)).collect(),
+            bytes_written: envelope_len + state_len,
             envelope_bytes: self.envelope_bytes()?,
             removed,
         })
@@ -1087,19 +1322,32 @@ impl VaultKeyStore {
                 recipients: Vec::new(),
             });
         };
-        let active = self.active_envelopes(&state)?;
-        let recipients = active
-            .iter()
-            .map(|envelope| RecipientInfo {
-                recipient: envelope.recipient.clone(),
-                recipient_id: envelope.recipient_id.clone(),
-                created_ms: envelope.created_ms,
-                wrap_algorithm: envelope.wrap_algorithm.clone(),
-                generation: envelope.generation,
-                envelope_bytes: serde_json::to_string_pretty(envelope)
-                    .map_or(0, |text| text.len() as u64),
-            })
-            .collect();
+        let recipients: Vec<RecipientInfo> = if self.vault_key_path().exists() {
+            self.engine_recipients()?
+                .into_iter()
+                .map(|recipient| RecipientInfo {
+                    recipient: hex_encode(&recipient),
+                    recipient_id: recipient_id(&recipient),
+                    created_ms: state.created_ms,
+                    wrap_algorithm: WRAP_ALGORITHM.to_string(),
+                    generation: state.generation,
+                    envelope_bytes: ENVELOPE_RECORD_LEN,
+                })
+                .collect()
+        } else {
+            self.active_envelopes(&state)?
+                .iter()
+                .map(|envelope| RecipientInfo {
+                    recipient: envelope.recipient.clone(),
+                    recipient_id: envelope.recipient_id.clone(),
+                    created_ms: envelope.created_ms,
+                    wrap_algorithm: envelope.wrap_algorithm.clone(),
+                    generation: envelope.generation,
+                    envelope_bytes: serde_json::to_string_pretty(envelope)
+                        .map_or(0, |text| text.len() as u64),
+                })
+                .collect()
+        };
         Ok(KeyListing {
             enabled: true,
             generation: Some(state.generation),

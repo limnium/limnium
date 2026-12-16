@@ -36,6 +36,11 @@ struct Args {
     #[arg(long)]
     once: bool,
 
+    /// X25519 recipient identity for an encrypted vault (overrides
+    /// `daemon.json`'s `identity_key`, or `$LIMNIUM_IDENTITY`).
+    #[arg(long, env = "LIMNIUM_IDENTITY")]
+    identity: Option<std::path::PathBuf>,
+
     /// Launched by the Windows service control manager (the registered
     /// binPath carries this flag, #55). The daemon loop is identical;
     /// the flag marks SCM launch so the future SCM handshake (see
@@ -72,6 +77,7 @@ fn main() -> ExitCode {
         watch: args.watch,
         once: args.once,
         multi_host: args.multi_host,
+        identity: args.identity,
     });
     ExitCode::from(code.clamp(0, 255) as u8)
 }

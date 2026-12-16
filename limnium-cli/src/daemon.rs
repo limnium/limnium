@@ -38,6 +38,9 @@ pub struct Options {
     /// CAS instead of holding the exclusive single-writer lock. The
     /// daemon still owns this host's schedule and local IPC.
     pub multi_host: bool,
+    /// Optional recipient identity override for encrypted vaults
+    /// (`vault.key` unlock); falls back to `daemon.json`'s `identity_key`.
+    pub identity: Option<PathBuf>,
 }
 
 /// Run the daemon until `Shutdown` arrives (or one pass with
@@ -113,8 +116,20 @@ fn load_signer(
     }
 }
 
+fn load_identity(
+    path: Option<&Path>,
+) -> Result<Option<limnium_core::vaultkeys::RecipientIdentity>, String> {
+    match path {
+        Some(path) => Ok(Some(
+            limnium_core::vaultkeys::RecipientIdentity::load(path)
+                .map_err(|e| format!("identity key {}: {e}", path.display()))?,
+        )),
+        None => Ok(None),
+    }
+}
+
 fn try_run(opts: &Options) -> Result<i32, String> {
-    let vault = if opts.multi_host {
+    let mut vault = if opts.multi_host {
         Vault::open_multi_host(&opts.vault)
     } else {
         Vault::open(&opts.vault)
@@ -123,6 +138,9 @@ fn try_run(opts: &Options) -> Result<i32, String> {
     let mut config = DaemonConfig::load(&opts.vault).map_err(|e| format!("daemon config: {e}"))?;
     if let Some(rpo) = opts.rpo_override {
         config.set_rpo(rpo);
+    }
+    if let Some(identity) = opts.identity.clone() {
+        config.set_identity_key(Some(identity));
     }
     for source in &opts.sources {
         push_source(&mut config, source);
@@ -137,6 +155,11 @@ fn try_run(opts: &Options) -> Result<i32, String> {
             "no sources configured — run `limnium schedule --source <dir>` or pass --source"
                 .to_string(),
         );
+    }
+    if let Some(identity) = load_identity(config.identity_key.as_deref())? {
+        vault
+            .unlock_with_identity(&identity)
+            .map_err(|e| format!("vault identity: {e}"))?;
     }
     let journal =
         ChangeJournal::open(&vault.journal_path()).map_err(|e| format!("journal: {e}"))?;

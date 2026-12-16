@@ -313,6 +313,10 @@ enum Cmd {
         /// exclusive single-writer lock.
         #[arg(long)]
         multi_host: bool,
+        /// X25519 recipient identity unlocking the vault master key
+        /// (required to snapshot into an encrypted vault).
+        #[arg(long, env = "LIMNIUM_IDENTITY")]
+        identity: Option<PathBuf>,
     },
     /// Vault encryption keys: recipients, envelopes, rotation.
     Key {
@@ -367,6 +371,9 @@ enum Cmd {
         /// report; strict refuses lossy restores.
         #[arg(long, value_enum)]
         fidelity: Option<FidelityArg>,
+        /// X25519 recipient identity unlocking an encrypted vault.
+        #[arg(long, env = "LIMNIUM_IDENTITY")]
+        identity: Option<PathBuf>,
     },
     /// List one level of a snapshot's tree (or a single file).
     Ls {
@@ -375,6 +382,9 @@ enum Cmd {
         /// Subdirectory or file path inside the snapshot.
         #[arg(long)]
         path: Option<String>,
+        /// X25519 recipient identity unlocking an encrypted vault.
+        #[arg(long, env = "LIMNIUM_IDENTITY")]
+        identity: Option<PathBuf>,
     },
     /// Write one file's bytes from a snapshot to stdout.
     Cat {
@@ -382,6 +392,9 @@ enum Cmd {
         seq: u64,
         /// File path inside the snapshot.
         path: String,
+        /// X25519 recipient identity unlocking an encrypted vault.
+        #[arg(long, env = "LIMNIUM_IDENTITY")]
+        identity: Option<PathBuf>,
     },
     /// Tree diff between two snapshots: added, removed, changed.
     Diff {
@@ -408,6 +421,9 @@ enum Cmd {
         /// paths only; untracked destination files are never touched).
         #[arg(long)]
         delete: bool,
+        /// X25519 recipient identity unlocking an encrypted vault.
+        #[arg(long, env = "LIMNIUM_IDENTITY")]
+        identity: Option<PathBuf>,
     },
     /// Serve a vault directory as an append-only repository endpoint (#30):
     /// ranged GET, chunked/content-length PUT, manifest CAS, bearer-auth
@@ -537,6 +553,9 @@ enum Cmd {
         /// Repair failing slabs from their `.ec` parity sidecars (#6).
         #[arg(long)]
         repair: bool,
+        /// X25519 recipient identity unlocking an encrypted vault.
+        #[arg(long, env = "LIMNIUM_IDENTITY")]
+        identity: Option<PathBuf>,
     },
     /// Estimate monthly provider costs for a vault size (#24).
     Providers(ProvidersArgs),
@@ -591,6 +610,10 @@ enum Cmd {
         /// Ed25519 signing identity (PKCS#8 PEM) for daemon snapshots.
         #[arg(long)]
         signing_key: Option<PathBuf>,
+        /// X25519 recipient identity unlocking an encrypted vault for
+        /// daemon snapshots and reads.
+        #[arg(long, env = "LIMNIUM_IDENTITY")]
+        identity: Option<PathBuf>,
         /// Show the current schedule.
         #[arg(long)]
         list: bool,
@@ -626,6 +649,7 @@ struct VerifyArgs {
     max_retrieval_gb: Option<f64>,
     dry_run: bool,
     repair: bool,
+    identity: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Clone, Debug, Default)]
@@ -697,8 +721,13 @@ fn main() -> ExitCode {
     let json = cli.json;
 
     // `cat` writes raw bytes to stdout: bypass the JSON/human printers.
-    if let Cmd::Cat { seq, path } = &cli.cmd {
-        return run_cat(&vault_dir, *seq, path, cli.daemon);
+    if let Cmd::Cat {
+        seq,
+        path,
+        identity,
+    } = &cli.cmd
+    {
+        return run_cat(&vault_dir, *seq, path, identity.as_deref(), cli.daemon);
     }
 
     let cmd_kind = cmd_kind(&cli.cmd);
@@ -785,6 +814,7 @@ struct RestoreCliArgs {
     token: Option<String>,
     max_retrieval_tier: Option<String>,
     fidelity: Option<FidelityArg>,
+    identity: Option<PathBuf>,
 }
 
 struct AgentCliArgs {
@@ -800,6 +830,11 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
         if args.fidelity.is_some() {
             return Err(limnium_core::VaultError::Corrupt(
                 "--fidelity is only supported for local restores".to_string(),
+            ));
+        }
+        if args.identity.is_some() {
+            return Err(limnium_core::VaultError::Corrupt(
+                "--identity is only supported for local restores".to_string(),
             ));
         }
         let report = limnium_core::restore_remote(
@@ -832,6 +867,7 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
             .map_or(FidelityMode::Off, FidelityArg::into_mode),
     };
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, args.identity.as_deref())?;
         if let Some(tier) = ceiling {
             vault.set_max_retrieval_tier(Some(tier));
         }
@@ -942,7 +978,14 @@ fn verify_dispatch(vault_dir: &Path, args: &VerifyArgs) -> CmdResult {
                 "--frames cannot be combined with --scrub".to_string(),
             ));
         }
-        return verify_frames_cmd(vault_dir, args.seq, args.sample, args.seed, ceiling);
+        return verify_frames_cmd(
+            vault_dir,
+            args.seq,
+            args.sample,
+            args.seed,
+            ceiling,
+            args.identity.as_deref(),
+        );
     }
     let use_scrub = args.scrub.is_some()
         || args.percent.is_some()
@@ -950,7 +993,14 @@ fn verify_dispatch(vault_dir: &Path, args: &VerifyArgs) -> CmdResult {
         || args.dry_run
         || args.repair;
     if !use_scrub {
-        return verify_cmd(vault_dir, args.seq, args.sample, args.seed, ceiling);
+        return verify_cmd(
+            vault_dir,
+            args.seq,
+            args.sample,
+            args.seed,
+            ceiling,
+            args.identity.as_deref(),
+        );
     }
     let (mode, sample_count, percent) = match args.scrub {
         Some(ScrubArg::Full) => {
@@ -997,7 +1047,7 @@ fn verify_dispatch(vault_dir: &Path, args: &VerifyArgs) -> CmdResult {
         dry_run: args.dry_run,
         repair: args.repair,
     };
-    scrub_cmd(vault_dir, &opts, ceiling)
+    scrub_cmd(vault_dir, &opts, ceiling, args.identity.as_deref())
 }
 
 fn verify_cmd_args(vault_dir: &Path, cmd: &Cmd) -> CmdResult {
@@ -1012,6 +1062,7 @@ fn verify_cmd_args(vault_dir: &Path, cmd: &Cmd) -> CmdResult {
         max_retrieval_gb,
         dry_run,
         repair,
+        identity,
     } = cmd
     else {
         return Err(limnium_core::VaultError::Corrupt(
@@ -1031,6 +1082,7 @@ fn verify_cmd_args(vault_dir: &Path, cmd: &Cmd) -> CmdResult {
             max_retrieval_gb: *max_retrieval_gb,
             dry_run: *dry_run,
             repair: *repair,
+            identity: identity.clone(),
         },
     )
 }
@@ -1059,6 +1111,7 @@ fn backup_cmd(
     profile: Option<String>,
     signing_key: Option<&Path>,
     multi_host: bool,
+    identity: Option<&Path>,
 ) -> CmdResult {
     let signing = signing_key.map(SigningIdentity::load).transpose()?;
     let opts = SnapshotOptions {
@@ -1068,6 +1121,7 @@ fn backup_cmd(
         ..SnapshotOptions::default()
     };
     with_vault_mode(vault_dir, multi_host, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
         vault
             .snapshot(source, tag, &opts)
             .map(|entry| serde_json::to_value(&entry).expect("entry serializes"))
@@ -1082,6 +1136,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd) -> CmdResult {
         profile,
         signing_key,
         multi_host,
+        identity,
     } = cmd
     else {
         return Err(limnium_core::VaultError::Corrupt(
@@ -1096,6 +1151,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd) -> CmdResult {
         profile,
         signing_key.as_deref(),
         multi_host,
+        identity.as_deref(),
     )
 }
 
@@ -1122,6 +1178,7 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
             token,
             max_retrieval_tier,
             fidelity,
+            identity,
         } => restore_cmd(
             vault_dir,
             json,
@@ -1135,6 +1192,7 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
                 token,
                 max_retrieval_tier,
                 fidelity,
+                identity,
             },
         ),
         Cmd::Ls { .. } | Cmd::Cat { .. } | Cmd::Diff { .. } | Cmd::Sync { .. } => {
@@ -1185,8 +1243,17 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
             remove_source,
             rpo,
             signing_key,
+            identity,
             list,
-        } => schedule(vault_dir, source, remove_source, rpo, signing_key, list),
+        } => schedule(
+            vault_dir,
+            source,
+            remove_source,
+            rpo,
+            signing_key,
+            identity,
+            list,
+        ),
         Cmd::Daemon { action } => daemon_service(vault_dir, action),
     }
 }
@@ -1230,12 +1297,14 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             remove_source,
             rpo,
             signing_key,
+            identity,
             ..
         } => schedule_daemon_request(
             source.as_deref(),
             remove_source.as_deref(),
             rpo.as_deref(),
             signing_key.as_deref(),
+            identity.as_deref(),
         )
         .map_err(|message| format!("error: {message}")),
         Cmd::Consolidate {
@@ -1308,7 +1377,13 @@ fn run_via_daemon(
 type CmdResult = Result<serde_json::Value, limnium_core::VaultError>;
 
 /// `limnium cat`: write a snapshot file's raw bytes to stdout.
-fn run_cat(vault_dir: &Path, seq: u64, path: &str, daemon: bool) -> ExitCode {
+fn run_cat(
+    vault_dir: &Path,
+    seq: u64,
+    path: &str,
+    identity: Option<&Path>,
+    daemon: bool,
+) -> ExitCode {
     let bytes = if daemon {
         match ipc::call(
             vault_dir,
@@ -1348,6 +1423,10 @@ fn run_cat(vault_dir: &Path, seq: u64, path: &str, daemon: bool) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        if let Err(e) = unlock_vault(&mut vault, identity) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
         let mut buffer = Vec::new();
         if let Err(e) = vault.cat(seq, path, &mut buffer) {
             eprintln!("error: {e}");
@@ -1370,14 +1449,31 @@ fn run_cat(vault_dir: &Path, seq: u64, path: &str, daemon: bool) -> ExitCode {
 /// Dispatch the point-in-time direct commands (`ls`, `cat`, `diff`, `sync`).
 fn pit_direct_cmd(vault_dir: &Path, cmd: &Cmd) -> Option<CmdResult> {
     match cmd {
-        Cmd::Ls { seq, path } => Some(ls_cmd(vault_dir, *seq, path.as_deref())),
+        Cmd::Ls {
+            seq,
+            path,
+            identity,
+        } => Some(ls_cmd(
+            vault_dir,
+            *seq,
+            path.as_deref(),
+            identity.as_deref(),
+        )),
         Cmd::Diff { from, to, path } => Some(diff_cmd(vault_dir, *from, *to, path.as_deref())),
         Cmd::Sync {
             from,
             to,
             dest,
             delete,
-        } => Some(sync_cmd(vault_dir, *from, *to, dest, *delete)),
+            identity,
+        } => Some(sync_cmd(
+            vault_dir,
+            *from,
+            *to,
+            dest,
+            *delete,
+            identity.as_deref(),
+        )),
         Cmd::Cat { .. } => Some(cat_not_dispatched()),
         _ => None,
     }
@@ -1389,8 +1485,9 @@ fn cat_not_dispatched() -> CmdResult {
     ))
 }
 
-fn ls_cmd(vault_dir: &Path, seq: u64, path: Option<&str>) -> CmdResult {
+fn ls_cmd(vault_dir: &Path, seq: u64, path: Option<&str>, identity: Option<&Path>) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
         let report = vault.ls(seq, path)?;
         serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
     })
@@ -1403,8 +1500,16 @@ fn diff_cmd(vault_dir: &Path, from: u64, to: u64, path: Option<&str>) -> CmdResu
     })
 }
 
-fn sync_cmd(vault_dir: &Path, from: u64, to: u64, dest: &Path, delete: bool) -> CmdResult {
+fn sync_cmd(
+    vault_dir: &Path,
+    from: u64,
+    to: u64,
+    dest: &Path,
+    delete: bool,
+    identity: Option<&Path>,
+) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
         let report = vault.sync(from, to, dest, delete)?;
         serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
     })
@@ -1442,7 +1547,7 @@ fn pit_daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 fidelity: fidelity.map(|f| f.into_mode().as_str().to_string()),
             })
         }
-        Cmd::Ls { seq, path } => Ok(Request::Ls {
+        Cmd::Ls { seq, path, .. } => Ok(Request::Ls {
             seq: *seq,
             path: path.clone(),
         }),
@@ -1456,6 +1561,7 @@ fn pit_daemon_request(cmd: &Cmd) -> Result<Request, String> {
             to,
             dest,
             delete,
+            ..
         } => Ok(Request::Sync {
             from: *from,
             to: *to,
@@ -1483,6 +1589,18 @@ fn with_vault_mode(
     let value = f(&mut vault)?;
     vault.checkpoint()?;
     Ok(value)
+}
+
+/// Unlock an encrypted vault with `identity` (`--identity` /
+/// `$LIMNIUM_IDENTITY`); plain vaults are unaffected.
+fn unlock_vault(
+    vault: &mut Vault,
+    identity: Option<&Path>,
+) -> Result<(), limnium_core::VaultError> {
+    match identity {
+        Some(path) => vault.unlock_with_identity_path(path),
+        None => Ok(()),
+    }
 }
 
 fn to_json<T: serde::Serialize>(value: T) -> CmdResult {
@@ -1637,10 +1755,16 @@ fn schedule_daemon_request(
     remove_source: Option<&Path>,
     rpo: Option<&str>,
     signing_key: Option<&Path>,
+    identity: Option<&Path>,
 ) -> Result<Request, String> {
     if signing_key.is_some() {
         return Err(
             "--signing-key is not supported over daemon IPC; run without --daemon".to_string(),
+        );
+    }
+    if identity.is_some() {
+        return Err(
+            "--identity is not supported over daemon IPC; run without --daemon".to_string(),
         );
     }
     let rpo_secs = rpo
@@ -1664,16 +1788,26 @@ fn schedule(
     remove_source: Option<PathBuf>,
     rpo: Option<String>,
     signing_key: Option<PathBuf>,
+    identity: Option<PathBuf>,
     list: bool,
 ) -> CmdResult {
     Vault::open(vault_dir)?;
     let mut cfg = DaemonConfig::load(vault_dir)?;
     let show = list
-        || (source.is_none() && remove_source.is_none() && rpo.is_none() && signing_key.is_none());
+        || (source.is_none()
+            && remove_source.is_none()
+            && rpo.is_none()
+            && signing_key.is_none()
+            && identity.is_none());
     if let Some(path) = signing_key {
         // Validate the identity before persisting its path.
         SigningIdentity::load(&path)?;
         cfg.set_signing_key(Some(path));
+    }
+    if let Some(path) = identity {
+        // Validate the recipient identity before persisting its path.
+        RecipientIdentity::load(&path)?;
+        cfg.set_identity_key(Some(path));
     }
     let had_remove = remove_source.is_some();
     if let Some(remove) = remove_source {
@@ -2079,8 +2213,10 @@ fn verify_frames_cmd(
     sample: Option<usize>,
     seed: u64,
     ceiling: Option<RetrievalTier>,
+    identity: Option<&Path>,
 ) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
         if let Some(tier) = ceiling {
             vault.set_max_retrieval_tier(Some(tier));
         }
@@ -2096,8 +2232,10 @@ fn verify_cmd(
     sample: Option<usize>,
     seed: u64,
     ceiling: Option<RetrievalTier>,
+    identity: Option<&Path>,
 ) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
         if let Some(tier) = ceiling {
             vault.set_max_retrieval_tier(Some(tier));
         }
@@ -2140,8 +2278,14 @@ fn status_cmd(vault_dir: &Path) -> CmdResult {
     })
 }
 
-fn scrub_cmd(vault_dir: &Path, opts: &ScrubOptions, ceiling: Option<RetrievalTier>) -> CmdResult {
+fn scrub_cmd(
+    vault_dir: &Path,
+    opts: &ScrubOptions,
+    ceiling: Option<RetrievalTier>,
+    identity: Option<&Path>,
+) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
         if let Some(tier) = ceiling {
             vault.set_max_retrieval_tier(Some(tier));
         }
