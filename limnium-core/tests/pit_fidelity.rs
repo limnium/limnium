@@ -403,6 +403,7 @@ fn build_fidelity_fixture(src: &Path, fixed_secs: u64) -> (Vec<u8>, bool) {
         set_xattr(&file_path, "com.apple.FinderInfo", &[0x42u8; 32]);
         set_bsd_flags(&file_path, libc::UF_HIDDEN);
         set_birthtime(&file_path, fixed_secs);
+        set_darwin_acl(&file_path, "everyone allow read").expect("chmod +a ACL fixture");
     }
     // Setting com.apple.* xattrs bumps mtime on APFS: pin mtime last.
     set_mtime(&file_path, fixed_secs);
@@ -462,6 +463,22 @@ fn assert_restored_content_and_links(
 }
 
 #[cfg(target_os = "macos")]
+fn set_darwin_acl(path: &Path, entry: &str) -> std::io::Result<()> {
+    let status = std::process::Command::new("chmod")
+        .arg("+a")
+        .arg(entry)
+        .arg(path)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "chmod +a {entry} failed: {status}"
+        )))
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn assert_macos_fidelity(
     dest: &Path,
     work: &Path,
@@ -482,6 +499,17 @@ fn assert_macos_fidelity(
         "FinderInfo restored"
     );
     assert_ne!(meta.st_flags() & libc::UF_HIDDEN, 0, "UF_HIDDEN restored");
+    let restored_ext = limnifs_core::metadata_ext::capture_from_path(&dest.join("dir/file.txt"));
+    let darwin_acl = restored_ext
+        .acls
+        .iter()
+        .find(|acl| acl.kind == limnifs_core::metadata_ext::AclKind::Darwin)
+        .expect("Darwin ACL restored");
+    assert!(
+        String::from_utf8_lossy(&darwin_acl.raw).contains("everyone:12:allow:read"),
+        "restored ACL text: {}",
+        String::from_utf8_lossy(&darwin_acl.raw)
+    );
     let created = meta
         .created()
         .ok()
@@ -501,6 +529,11 @@ fn assert_macos_fidelity(
         fidelity
             .preserved
             .contains_key("xattr:com.apple.ResourceFork"),
+        "{:?}",
+        fidelity.preserved
+    );
+    assert!(
+        fidelity.preserved.contains_key("acl:Darwin"),
         "{:?}",
         fidelity.preserved
     );
@@ -555,6 +588,15 @@ fn fidelity_fixture_roundtrips_metadata() {
             attrs & 0x2,
             0,
             "hidden FILE_ATTRIBUTE_* restored: {attrs:#x}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let fidelity = report.fidelity.as_ref().expect("fidelity report");
+        assert!(
+            fidelity.preserved.contains_key("win_sd"),
+            "Windows security descriptor restored: {:?}",
+            fidelity.preserved
         );
     }
 
