@@ -112,11 +112,7 @@ impl LimniumApp {
             );
         }
         if status.backup_in_progress {
-            return (
-                "Backing up",
-                ACCENT,
-                "Backing up now · snapshot running".to_string(),
-            );
+            return ("Backing up", ACCENT, status.backup_sentence());
         }
         match status.health() {
             Health::Good => (
@@ -427,34 +423,56 @@ impl LimniumApp {
                         ],
                     )),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(Self::button(
-                        cx,
-                        "backup-now",
-                        "Back Up Now",
-                        ACCENT,
-                        BG,
-                        |this, _, _, cx| {
-                            this.toast =
-                                Some("Snapshot requested (mock — daemon owns the run)".into());
-                            cx.notify();
-                        },
-                    ))
-                    .child(Self::button(
-                        cx,
-                        "pause",
-                        "Pause 1 h",
-                        MUTED,
-                        FG,
-                        |this, _, _, cx| {
-                            this.toast = Some("Paused for 1 h (mock)".into());
-                            cx.notify();
-                        },
-                    )),
-            )
+            .child(Self::overview_actions(cx, status.backup_in_progress))
+    }
+
+    /// Overview action row: backup / pause, plus Stop while a snapshot
+    /// is in flight (#57).
+    fn overview_actions(cx: &mut Context<Self>, backup_in_progress: bool) -> Div {
+        let mut actions = div()
+            .flex()
+            .gap_3()
+            .child(Self::button(
+                cx,
+                "backup-now",
+                "Back Up Now",
+                ACCENT,
+                BG,
+                |this, _, _, cx| {
+                    this.toast = Some("Snapshot requested (mock — daemon owns the run)".into());
+                    cx.notify();
+                },
+            ))
+            .child(Self::button(
+                cx,
+                "pause",
+                "Pause 1 h",
+                MUTED,
+                FG,
+                |this, _, _, cx| {
+                    this.toast = Some("Paused for 1 h (mock)".into());
+                    cx.notify();
+                },
+            ));
+        if backup_in_progress {
+            actions = actions.child(Self::button(
+                cx,
+                "backup-stop",
+                "Stop",
+                DANGER,
+                BG,
+                |this, _, _, cx| {
+                    this.toast = Some(
+                        this.client
+                            .cancel_backup()
+                            .unwrap_or_else(|| "Cancel is unavailable for this client".to_string())
+                            .into(),
+                    );
+                    cx.notify();
+                },
+            ));
+        }
+        actions
     }
 
     // ----- timeline ----------------------------------------------------

@@ -222,6 +222,20 @@ pub fn fmt_bytes(bytes: u64) -> String {
     }
 }
 
+/// Decimal thousands grouping for counts (`4,213`, `18,002`) — the
+/// timeline chip's live file counter (#57). Deterministic, no locale.
+pub fn fmt_count(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,5 +379,15 @@ mod tests {
         assert_eq!(fmt_bytes(41_200_000_000), "38 GB");
         assert_eq!(fmt_bytes(4_200_000), "4 MB");
         assert_eq!(fmt_bytes(512), "512 B");
+    }
+
+    #[test]
+    fn counts_group_thousands() {
+        assert_eq!(fmt_count(0), "0");
+        assert_eq!(fmt_count(999), "999");
+        assert_eq!(fmt_count(1_000), "1,000");
+        assert_eq!(fmt_count(4_213), "4,213");
+        assert_eq!(fmt_count(18_002), "18,002");
+        assert_eq!(fmt_count(1_234_567), "1,234,567");
     }
 }

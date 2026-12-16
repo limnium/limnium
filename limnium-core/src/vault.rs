@@ -30,7 +30,7 @@ use limnifs_core::query;
 use limnifs_core::vault::{VaultReverseIndex, VaultSlabSource, VaultStore};
 use limnifs_core::{parse_metadata_blob, verify};
 use limnifs_format::DropId;
-use limnifs_write::{commit_vault_snapshot, WriteConfig};
+use limnifs_write::{commit_vault_snapshot_with_progress, WriteConfig, WriteProgress};
 use serde::{Deserialize, Serialize};
 
 use crate::cost::PriceTable;
@@ -128,6 +128,32 @@ impl Default for SnapshotOptions {
             capture_extended_metadata: true,
             avg_chunk_size: None,
             profile: None,
+        }
+    }
+}
+
+/// Live progress of a running snapshot (#57): the engine's write
+/// callback counts, serializable for the daemon IPC
+/// (`in_progress.progress`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotProgress {
+    /// Files whose compression work has completed.
+    pub files_done: u64,
+    /// Files the snapshot compresses in this pass.
+    pub files_total: u64,
+    /// Source bytes covered by the completed files.
+    pub bytes_done: u64,
+    /// Source bytes across all files compressed in this pass.
+    pub bytes_total: u64,
+}
+
+impl From<WriteProgress> for SnapshotProgress {
+    fn from(progress: WriteProgress) -> Self {
+        Self {
+            files_done: progress.files_done,
+            files_total: progress.files_total,
+            bytes_done: progress.bytes_done,
+            bytes_total: progress.bytes_total,
         }
     }
 }
@@ -345,6 +371,24 @@ impl Vault {
         tag: &str,
         opts: &SnapshotOptions,
     ) -> Result<SnapshotEntry> {
+        let mut noop = |_: SnapshotProgress| true;
+        self.snapshot_with_progress(source, tag, opts, &mut noop)
+    }
+
+    /// [`Vault::snapshot`] with live progress and cancellation (#57).
+    ///
+    /// `on_progress` receives engine [`SnapshotProgress`] updates while
+    /// files are compressed and returns `true` to continue or `false`
+    /// to cancel. A cancelled run returns [`VaultError::Cancelled`]
+    /// and leaves the vault untouched — no manifest, no catalog entry,
+    /// no new slab; prior snapshots remain restorable.
+    pub fn snapshot_with_progress(
+        &mut self,
+        source: &Path,
+        tag: &str,
+        opts: &SnapshotOptions,
+        on_progress: &mut dyn FnMut(SnapshotProgress) -> bool,
+    ) -> Result<SnapshotEntry> {
         let started = now_ms();
         let source_key = canonical_key(source);
         let prev_bytes: Option<Vec<u8>> = self
@@ -368,7 +412,14 @@ impl Vault {
             config.chunking.min_chunk_size = avg / 4;
             config.chunking.max_chunk_size = avg.saturating_mul(4);
         }
-        let out = commit_vault_snapshot(&mut self.store, source, prev_bytes.as_deref(), &config)?;
+        let mut engine_progress = |progress: WriteProgress| on_progress(progress.into());
+        let out = commit_vault_snapshot_with_progress(
+            &mut self.store,
+            source,
+            prev_bytes.as_deref(),
+            &config,
+            &mut engine_progress,
+        )?;
         let root_hex = hex(out.merkle_root.as_bytes());
 
         let seq = self.catalog.snapshots.last().map_or(1, |e| e.seq + 1);

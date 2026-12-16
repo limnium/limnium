@@ -42,8 +42,8 @@ pub use tierpolicy::{
 };
 pub use vault::{
     drop_prefix, now_ms, parse_manifest, FileNode, FileVersion, ListingRow, NodeKind, PrunePreview,
-    PruneReport, RestoreListingReport, SnapshotEntry, SnapshotOptions, Vault, VaultStatusReport,
-    VerifyFramesReport, VerifyOutcome,
+    PruneReport, RestoreListingReport, SnapshotEntry, SnapshotOptions, SnapshotProgress, Vault,
+    VaultStatusReport, VerifyFramesReport, VerifyOutcome,
 };
 pub use vault_config::{
     EncryptionProfile, LocatorClass, VaultConfig, DEFAULT_BAND_TARGET_BYTES, VAULT_CONFIG_FILE,

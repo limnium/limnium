@@ -91,9 +91,23 @@ pub struct VaultStatus {
     pub redundancy_ok: bool,
     /// A snapshot is running right now (daemon `in_progress`, #25).
     pub backup_in_progress: bool,
+    /// Live progress of the in-flight snapshot (`in_progress.progress`, #57).
+    pub backup_progress: Option<limnium_core::SnapshotProgress>,
 }
 
 impl VaultStatus {
+    /// Status-chip sentence while a snapshot runs (#57): the live
+    /// `Backing up · 4,213 / 18,002 files` form when progress is known.
+    pub fn backup_sentence(&self) -> String {
+        match self.backup_progress {
+            Some(progress) if progress.files_total > 0 => format!(
+                "Backing up · {} / {} files",
+                crate::geometry::fmt_count(progress.files_done),
+                crate::geometry::fmt_count(progress.files_total)
+            ),
+            _ => "Backing up now · snapshot running".to_string(),
+        }
+    }
     pub fn health(&self) -> Health {
         if self.last_snapshot_secs_ago > self.rpo_secs * 24 {
             Health::Bad
@@ -234,6 +248,11 @@ pub trait VaultClient {
         let _ = (policy, to);
         None
     }
+    /// Cancel the daemon's in-flight snapshot (#57); `None` when this
+    /// client cannot cancel (mock-only backends).
+    fn cancel_backup(&self) -> Option<String> {
+        None
+    }
     /// True when this client serves sample data (daemon unreachable).
     fn offline(&self) -> bool {
         false
@@ -259,6 +278,7 @@ impl VaultClient for MockClient {
             audit_hours_ago: 6,
             redundancy_ok: true,
             backup_in_progress: false,
+            backup_progress: None,
         }
     }
 
@@ -569,5 +589,35 @@ fn ev(kind: &str, detail: &str) -> Evidence {
     Evidence {
         kind: kind.into(),
         detail: detail.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_sentence_uses_live_progress() {
+        let mut status = MockClient.status();
+        assert_eq!(
+            status.backup_sentence(),
+            "Backing up now · snapshot running"
+        );
+        status.backup_in_progress = true;
+        status.backup_progress = Some(limnium_core::SnapshotProgress {
+            files_done: 4_213,
+            files_total: 18_002,
+            bytes_done: 10,
+            bytes_total: 100,
+        });
+        assert_eq!(
+            status.backup_sentence(),
+            "Backing up · 4,213 / 18,002 files"
+        );
+        status.backup_progress = Some(limnium_core::SnapshotProgress::default());
+        assert_eq!(
+            status.backup_sentence(),
+            "Backing up now · snapshot running"
+        );
     }
 }

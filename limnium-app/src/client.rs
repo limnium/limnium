@@ -124,7 +124,16 @@ impl VaultClient for DaemonClient {
             } else {
                 (ledger_coverage.unwrap_or(0.0), 0, true)
             };
-            let backup_in_progress = value["in_progress"].is_object();
+            let in_progress = &value["in_progress"];
+            let backup_in_progress = in_progress.is_object();
+            let backup_progress = if backup_in_progress {
+                serde_json::from_value::<limnium_core::SnapshotProgress>(
+                    in_progress["progress"].clone(),
+                )
+                .ok()
+            } else {
+                None
+            };
             return VaultStatus {
                 name: std::path::Path::new(&dir)
                     .file_name()
@@ -139,6 +148,7 @@ impl VaultClient for DaemonClient {
                 audit_hours_ago,
                 redundancy_ok,
                 backup_in_progress,
+                backup_progress,
             };
         }
         self.mock.status()
@@ -361,6 +371,32 @@ impl VaultClient for DaemonClient {
 
     fn offline(&self) -> bool {
         false
+    }
+
+    fn cancel_backup(&self) -> Option<String> {
+        #[cfg(unix)]
+        {
+            let reply = ipc::call(&self.vault, &Request::CancelBackup).ok()?;
+            if !reply.ok {
+                return Some(format!(
+                    "cancel failed: {}",
+                    reply.error.unwrap_or_else(|| "unknown".to_string())
+                ));
+            }
+            let value = reply.result.unwrap_or_default();
+            if value["cancelled"].as_bool().unwrap_or(false) {
+                Some(format!(
+                    "Cancel requested for snapshot of {}",
+                    value["source"].as_str().unwrap_or("?")
+                ))
+            } else {
+                Some("Nothing in flight — no snapshot to cancel".to_string())
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 }
 

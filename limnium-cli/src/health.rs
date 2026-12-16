@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use limnium_core::VerifyOutcome;
+use limnium_core::{VerifyFramesReport, VerifyOutcome};
 use serde::{Deserialize, Serialize};
 
 const HEALTH_FILE: &str = "health.json";
@@ -19,6 +19,20 @@ pub struct HealthRecord {
     pub verified: usize,
     pub failed: usize,
     pub sampled: bool,
+    pub plaintext_bytes: u64,
+    /// Most recent frame-level (LMSK v2) audit (#58), when one has
+    /// run. `serde(default)` keeps older `health.json` readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_verify: Option<FrameVerifyHealth>,
+}
+
+/// Last frame-level audit outcome persisted in `health.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameVerifyHealth {
+    pub last_verify_ms: u64,
+    pub drops_audited: usize,
+    pub frames_verified: usize,
+    pub failed_frames: usize,
     pub plaintext_bytes: u64,
 }
 
@@ -64,6 +78,39 @@ pub fn save(vault_dir: &Path, record: &HealthRecord) {
         HEALTH_FILE,
         serde_json::to_string_pretty(record).ok(),
     );
+}
+
+/// Persist a drop-verify outcome, preserving any frame-audit fields
+/// from a previous `verify --frames` run.
+pub fn save_drop_verify(
+    vault_dir: &Path,
+    verified: usize,
+    failed: usize,
+    sampled: bool,
+    plaintext_bytes: u64,
+) -> HealthRecord {
+    let mut record = load(vault_dir).unwrap_or_default();
+    record.last_verify_ms = limnium_core::now_ms();
+    record.verified = verified;
+    record.failed = failed;
+    record.sampled = sampled;
+    record.plaintext_bytes = plaintext_bytes;
+    save(vault_dir, &record);
+    record
+}
+
+/// Fold a frame-level audit into `health.json`, preserving the
+/// drop-verify fields.
+pub fn record_frame_verify(vault_dir: &Path, report: &VerifyFramesReport) {
+    let mut record = load(vault_dir).unwrap_or_default();
+    record.frame_verify = Some(FrameVerifyHealth {
+        last_verify_ms: limnium_core::now_ms(),
+        drops_audited: report.drops_audited,
+        frames_verified: report.frames_verified,
+        failed_frames: report.failed_frames.len(),
+        plaintext_bytes: report.plaintext_bytes,
+    });
+    save(vault_dir, &record);
 }
 
 pub fn save_coverage(vault_dir: &Path, ledger: &CoverageLedger) {
