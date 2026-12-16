@@ -24,11 +24,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use limnifs_core::drop_record::{DropRecord, NO_DICT};
 use limnifs_core::drop_registry::DropRegistry;
+use limnifs_core::error::CoreError;
 use limnifs_core::fetch::LocatorError;
 use limnifs_core::paged_slab::{PagedSlab, PositionedReader};
 use limnifs_core::slab_source::SlabSource;
 use limnifs_core::vault::VaultIndex;
+use limnifs_core::vault_crypto::VaultKey;
 use limnifs_format::SlabId;
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +98,103 @@ fn scheme_of(uri: &str) -> &str {
 }
 
 type CoreResult<T> = std::result::Result<T, limnifs_core::error::CoreError>;
+
+/// Decode one sealed drop from a paged slab (engine `PagedSlab` has no
+/// vault-key hook): open the AEAD layer with the vault key, then
+/// decompress the payload inside it. Mirrors the engine `SlabStore`
+/// error contract — every failure names the offending slab id.
+fn decode_sealed_drop(
+    slab_id: &SlabId,
+    paged: &PagedSlab,
+    record: &DropRecord,
+    vault_key: Option<&VaultKey>,
+) -> CoreResult<Vec<u8>> {
+    let slab_text = encode_slab_id(slab_id);
+    let drop_text = record.drop_id.to_text();
+    let Some(key) = vault_key else {
+        return Err(CoreError::UnsupportedFeature {
+            feature: format!(
+                "slab {slab_text}: sealed drop {drop_text} (AEAD 0x{:02X}) requires a vault key",
+                record.representation.aead
+            ),
+        });
+    };
+    let start = paged
+        .solid_window_offset()
+        .checked_add(u64::from(record.offset_in_window))
+        .ok_or_else(|| CoreError::Corrupt {
+            reason: format!("slab {slab_text}: drop range overflow"),
+        })?;
+    let len = usize::try_from(record.len_in_window).map_err(|_| CoreError::Corrupt {
+        reason: format!("slab {slab_text}: drop length exceeds usize"),
+    })?;
+    let end = start
+        .checked_add(u64::from(record.len_in_window))
+        .ok_or_else(|| CoreError::Corrupt {
+            reason: format!("slab {slab_text}: drop range overflow"),
+        })?;
+    if end > paged.byte_len() {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "slab {slab_text}: drop range [{start}..{end}] extends past slab length {}",
+                paged.byte_len()
+            ),
+        });
+    }
+    let raw = paged.read_at(start, len).map_err(|e| CoreError::Corrupt {
+        reason: format!("slab {slab_text}: {e}"),
+    })?;
+    if raw.len() != len {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "slab {slab_text}: drop bytes truncated: {} of {len} bytes at slab offset {start}",
+                raw.len()
+            ),
+        });
+    }
+    let plain = limnifs_core::vault_crypto::open_drop(
+        key,
+        record.representation.aead,
+        record.drop_id.as_bytes(),
+        &raw,
+    )
+    .map_err(|e| CoreError::Corrupt {
+        reason: format!("slab {slab_text}: sealed drop {drop_text} failed to open: {e}"),
+    })?;
+    if record.flags & limnifs_core::seekable::DROP_FLAG_SEEKABLE != 0 {
+        if record.dict_id != NO_DICT {
+            return Err(CoreError::UnsupportedFeature {
+                feature: "seekable drop with trained dictionary (not combinable)".into(),
+            });
+        }
+        return limnifs_core::seekable::decode_seekable(
+            record.representation.codec,
+            &plain,
+            record.plaintext_len,
+        );
+    }
+    if record.solid_window_index != 0 {
+        return Err(CoreError::UnsupportedFeature {
+            feature: format!(
+                "solid_window_index {} (only single-window slabs supported in v0.1)",
+                record.solid_window_index
+            ),
+        });
+    }
+    if record.dict_id == NO_DICT {
+        limnifs_core::codec::decompress(record.representation.codec, &plain, record.plaintext_len)
+            .map_err(|e| CoreError::Corrupt {
+                reason: format!("slab {slab_text}: sealed drop {drop_text} decode failed: {e}"),
+            })
+    } else {
+        Err(CoreError::Corrupt {
+            reason: format!(
+                "slab {slab_text}: drop references dict_id 0x{:02X} but no dictionary_section provided",
+                record.dict_id
+            ),
+        })
+    }
+}
 
 fn to_core(error: &LocateError) -> limnifs_core::error::CoreError {
     limnifs_core::error::CoreError::Corrupt {
@@ -1085,6 +1185,9 @@ pub struct LocatorSlabSource {
     registry: Arc<LocatorRegistry>,
     hydration: Arc<HydrationCache>,
     paged: Mutex<BTreeMap<SlabId, Arc<PagedSlab>>>,
+    /// Vault key for sealed drops (#5); `None` fails closed on sealed
+    /// drops with an error naming the slab.
+    vault_key: Option<VaultKey>,
 }
 
 impl LocatorSlabSource {
@@ -1101,7 +1204,33 @@ impl LocatorSlabSource {
             registry,
             hydration,
             paged: Mutex::new(BTreeMap::new()),
+            vault_key: None,
         }
+    }
+
+    /// Attach the vault master key so sealed drops decrypt on read.
+    #[must_use]
+    pub fn with_master_key(mut self, key: VaultKey) -> Self {
+        self.vault_key = Some(key);
+        self
+    }
+
+    fn plaintext_from_paged(
+        &self,
+        slab_id: &SlabId,
+        paged: &PagedSlab,
+        drop_id: &[u8; 32],
+    ) -> Option<CoreResult<Vec<u8>>> {
+        let record = paged.find_record(drop_id)?;
+        if record.representation.aead == 0 {
+            return paged.plaintext_for(drop_id);
+        }
+        Some(decode_sealed_drop(
+            slab_id,
+            paged,
+            record,
+            self.vault_key.as_ref(),
+        ))
     }
 
     fn locators(&self, slab_id: &SlabId) -> CoreResult<Vec<String>> {
@@ -1237,7 +1366,7 @@ impl SlabSource for LocatorSlabSource {
         let slab_id = DropRegistry::slab_of(&*self.index, drop_id)?;
         match self.paged_for(&slab_id) {
             Ok(paged) => {
-                let result = paged.plaintext_for(drop_id);
+                let result = self.plaintext_from_paged(&slab_id, &paged, drop_id);
                 self.maybe_prefetch_neighbors(&slab_id);
                 result
             }

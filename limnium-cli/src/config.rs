@@ -42,6 +42,11 @@ pub struct DaemonConfig {
     /// (#5); `None` leaves daemon snapshots unsigned.
     #[serde(default)]
     pub signing_key: Option<PathBuf>,
+    /// X25519 recipient identity used to unlock the vault master key
+    /// for encrypted vaults (#5); `None` means the daemon cannot read
+    /// or seal drops in an encrypted vault.
+    #[serde(default)]
+    pub identity_key: Option<PathBuf>,
 }
 
 fn default_rpo() -> u64 {
@@ -60,6 +65,7 @@ impl Default for DaemonConfig {
             retention: None,
             power_policy: default_power_policy(),
             signing_key: None,
+            identity_key: None,
         }
     }
 }
@@ -106,6 +112,12 @@ impl DaemonConfig {
     /// returning the previous value.
     pub fn set_signing_key(&mut self, path: Option<PathBuf>) -> Option<PathBuf> {
         std::mem::replace(&mut self.signing_key, path)
+    }
+
+    /// Set or replace the vault recipient identity path (#5),
+    /// returning the previous value.
+    pub fn set_identity_key(&mut self, path: Option<PathBuf>) -> Option<PathBuf> {
+        std::mem::replace(&mut self.identity_key, path)
     }
 }
 

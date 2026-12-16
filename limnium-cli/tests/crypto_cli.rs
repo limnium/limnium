@@ -197,7 +197,7 @@ fn exercise_key_rotation(
     }
     let (master2, generation2) = unwrap_master(alice, vault);
     assert_eq!(generation2, 2);
-    assert_ne!(master2, master1, "rewrap rotates the master key");
+    assert_eq!(master2, master1, "rewrap preserves the vault master key");
     let (carol_master2, _) = unwrap_master(carol, vault);
     assert_eq!(carol_master2, master2);
 
@@ -220,7 +220,7 @@ fn exercise_key_rotation(
     run_fail(&["key", "unwrap", "--identity", bob_s, "--json"], vault);
     let (master3, generation3) = unwrap_master(alice, vault);
     assert_eq!(generation3, 3);
-    assert_ne!(master3, master2);
+    assert_eq!(master3, master2);
     let (carol_master3, _) = unwrap_master(carol, vault);
     assert_eq!(carol_master3, master3);
     master3
@@ -256,6 +256,7 @@ fn key_lifecycle_rewrap_unwrap_and_size_bound() {
     assert_eq!(init["key_recipients"].as_u64(), Some(2));
     assert_eq!(init["generation"].as_u64(), Some(1));
     assert!(vault.join("keys/state.json").exists());
+    assert!(vault.join("vault.key").exists());
     run_fail(&["init", "--recipient", &alice_pub, "--json"], &vault);
 
     let snap = run_ok(
@@ -266,6 +267,8 @@ fn key_lifecycle_rewrap_unwrap_and_size_bound() {
             "day1",
             "--chunk-kb",
             "64",
+            "--identity",
+            alice.to_str().expect("utf8"),
             "--json",
         ],
         &vault,
@@ -503,4 +506,339 @@ fn unencrypted_vault_stays_compatible() {
     let (master, generation) = unwrap_master(&bob, &vault);
     assert_eq!(generation, 1);
     assert_eq!(master.len(), 64);
+}
+
+fn combined(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    )
+}
+
+fn assert_fail_closed(out: &Output, label: &str) {
+    let text = combined(out);
+    assert!(
+        text.contains("identity") || text.contains("encrypted"),
+        "clear fail-closed {label} error: {text}"
+    );
+}
+
+fn sealed_restore_ok(vault: &Path, dest: &Path, identity: &str) {
+    run_ok(
+        &[
+            "restore",
+            "1",
+            "--to",
+            dest.to_str().expect("utf8"),
+            "--identity",
+            identity,
+            "--json",
+        ],
+        vault,
+    );
+}
+
+struct CliIdentities<'a> {
+    alice: &'a str,
+    bob: &'a str,
+    carol: &'a str,
+    bob_pub: &'a str,
+    carol_pub: &'a str,
+}
+
+fn cli_rotation_preserves_sealed_data(
+    vault: &Path,
+    work: &Path,
+    ids: &CliIdentities<'_>,
+    big: &[u8],
+) {
+    let alice_s = ids.alice;
+    let bob_s = ids.bob;
+    let carol_s = ids.carol;
+    let bob_pub = ids.bob_pub;
+    let carol_pub = ids.carol_pub;
+    let (master_before, _) = unwrap_master(Path::new(alice_s), vault);
+    let slabs_before = slab_files(vault);
+    let rewrapped = run_ok(&["rewrap", "--identity", alice_s, "--json"], vault);
+    assert_eq!(rewrapped["generation"].as_u64(), Some(2));
+    assert!(
+        rewrapped["bytes_written"].as_u64().unwrap_or(u64::MAX) < 1_048_576,
+        "{rewrapped}"
+    );
+    assert_eq!(slab_files(vault), slabs_before);
+    let (master_after, _) = unwrap_master(Path::new(bob_s), vault);
+    assert_eq!(master_after, master_before);
+
+    run_ok(
+        &[
+            "key",
+            "add",
+            "--recipient",
+            carol_pub,
+            "--identity",
+            alice_s,
+            "--json",
+        ],
+        vault,
+    );
+    run_ok(
+        &[
+            "key",
+            "remove",
+            "--recipient",
+            bob_pub,
+            "--identity",
+            alice_s,
+            "--json",
+        ],
+        vault,
+    );
+    let removed_dest = work.join("removed");
+    run_fail(
+        &[
+            "restore",
+            "1",
+            "--to",
+            removed_dest.to_str().expect("utf8"),
+            "--identity",
+            bob_s,
+            "--json",
+        ],
+        vault,
+    );
+    let carol_dest = work.join("carol");
+    sealed_restore_ok(vault, &carol_dest, carol_s);
+    assert_eq!(
+        std::fs::read(carol_dest.join("secret.bin")).expect("carol"),
+        big
+    );
+}
+
+fn assert_tamper_names_slab(vault: &Path, target: &Path, identity: &str) {
+    let mut bytes = std::fs::read(target).expect("read slab");
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    std::fs::write(target, &bytes).expect("tamper slab");
+    let report = run_ok(&["verify", "--identity", identity, "--json"], vault);
+    let failed = report["failed"].as_array().expect("failed array");
+    assert_ne!(failed.len(), 0, "tamper must be detected: {report}");
+    let text = failed
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        text.contains("slab "),
+        "verify failure must name the offending slab: {text}"
+    );
+}
+
+#[test]
+fn encrypted_cli_round_trip_rotation_and_tamper() {
+    let work = workdir("encrypted");
+    let _guard = Guard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    let mut big = noise(600_000);
+    let marker = b"LIMNIUM-CLI-SECRET-PLAINTEXT-MARKER-0123456789";
+    big[2_000..2_000 + marker.len()].copy_from_slice(marker);
+    std::fs::write(src.join("secret.bin"), &big).expect("secret");
+    std::fs::write(src.join("note.txt"), b"encrypted cli note").expect("note");
+
+    let alice = work.join("alice.id");
+    let bob = work.join("bob.id");
+    let carol = work.join("carol.id");
+    let alice_pub = gen_identity(&alice, &vault);
+    let bob_pub = gen_identity(&bob, &vault);
+    let carol_pub = gen_identity(&carol, &vault);
+    let alice_s = alice.to_str().expect("utf8");
+    let bob_s = bob.to_str().expect("utf8");
+    let carol_s = carol.to_str().expect("utf8");
+    run_ok(
+        &[
+            "init",
+            "--recipient",
+            &alice_pub,
+            "--recipient",
+            &bob_pub,
+            "--json",
+        ],
+        &vault,
+    );
+
+    // Encrypted vault: snapshot without an identity fails closed.
+    let failed = run_fail(&["backup", src.to_str().expect("utf8"), "--json"], &vault);
+    assert_fail_closed(&failed, "backup");
+    let snap = run_ok(
+        &[
+            "backup",
+            src.to_str().expect("utf8"),
+            "--tag",
+            "enc",
+            "--identity",
+            alice_s,
+            "--json",
+        ],
+        &vault,
+    );
+    assert_eq!(snap["seq"].as_u64(), Some(1));
+
+    // Ciphertext slabs carry no plaintext marker.
+    let slabs = slab_files(&vault);
+    assert_ne!(slabs.len(), 0, "snapshot produced slabs");
+    for (_, bytes) in &slabs {
+        assert!(
+            !bytes.windows(marker.len()).any(|w| w == marker),
+            "plaintext leaked into slab"
+        );
+    }
+
+    // Restore and verify fail closed without an identity.
+    let denied_dest = work.join("denied");
+    let failed = run_fail(
+        &[
+            "restore",
+            "1",
+            "--to",
+            denied_dest.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+    );
+    assert_fail_closed(&failed, "restore");
+    let failed = run_fail(&["verify", "--json"], &vault);
+    assert_fail_closed(&failed, "verify");
+
+    // Bob (the second recipient) restores byte-exact with only his identity.
+    let bob_dest = work.join("bob");
+    sealed_restore_ok(&vault, &bob_dest, bob_s);
+    assert_eq!(
+        std::fs::read(bob_dest.join("secret.bin")).expect("bob"),
+        big
+    );
+    assert_eq!(
+        std::fs::read(bob_dest.join("note.txt")).expect("note"),
+        b"encrypted cli note"
+    );
+    let verified = run_ok(&["verify", "--identity", alice_s, "--json"], &vault);
+    assert!(
+        verified["failed"].as_array().is_some_and(Vec::is_empty),
+        "sealed verify clean: {verified}"
+    );
+
+    // Rotation, recipient changes, and tamper detection.
+    let ids = CliIdentities {
+        alice: alice_s,
+        bob: bob_s,
+        carol: carol_s,
+        bob_pub: &bob_pub,
+        carol_pub: &carol_pub,
+    };
+    cli_rotation_preserves_sealed_data(&vault, &work, &ids, &big);
+    assert_tamper_names_slab(&vault, &slabs[0].0, alice_s);
+}
+
+#[cfg(unix)]
+struct ChildGuard(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_unlocks_encrypted_vault_with_identity() {
+    use std::time::{Duration, Instant};
+
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let work = std::env::temp_dir().join(format!("ldc-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).expect("workdir");
+    let _guard = Guard(work.clone());
+    let vault = work.join("v");
+    let src = work.join("s");
+    std::fs::create_dir_all(&src).expect("src");
+    let data = noise(120_000);
+    std::fs::write(src.join("data.bin"), &data).expect("data");
+
+    let alice = work.join("a.id");
+    let alice_pub = gen_identity(&alice, &vault);
+    let alice_s = alice.to_str().expect("utf8");
+    run_ok(&["init", "--recipient", &alice_pub, "--json"], &vault);
+
+    let child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_limniumd"))
+            .args([
+                "--vault",
+                vault.to_str().expect("utf8"),
+                "--source",
+                src.to_str().expect("utf8"),
+                "--rpo",
+                "3600",
+                "--identity",
+                alice_s,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn limniumd"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let socket = limnium_cli::ipc::socket_path(&vault);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "daemon never opened its socket");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    loop {
+        let status =
+            limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Status).expect("status");
+        assert!(status.ok, "status: {status:?}");
+        let count = status
+            .result
+            .as_ref()
+            .and_then(|v| v["snapshots"].as_u64())
+            .unwrap_or(0);
+        if count >= 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon never snapshotted the encrypted vault"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The daemon holds the unlocked key: daemon-driven verify works.
+    let verified = run_ok(&["--daemon", "verify", "--json"], &vault);
+    assert_eq!(
+        verified["failed"], 0,
+        "daemon verify on sealed vault: {verified}"
+    );
+    assert!(
+        verified["verified"].as_u64().unwrap_or(0) >= 1,
+        "{verified}"
+    );
+    // Stop the daemon (single-writer lock), then restore directly: the
+    // daemon's snapshot is sealed and needs Alice's identity.
+    drop(child);
+    let dest = work.join("r");
+    run_ok(
+        &[
+            "restore",
+            "1",
+            "--to",
+            dest.to_str().expect("utf8"),
+            "--identity",
+            alice_s,
+            "--json",
+        ],
+        &vault,
+    );
+    assert_eq!(std::fs::read(dest.join("data.bin")).expect("data"), data);
 }

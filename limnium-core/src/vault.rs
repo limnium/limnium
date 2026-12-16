@@ -45,6 +45,7 @@ use limnifs_core::slab_store::SlabStore;
 use limnifs_core::vault::{
     SnapshotSlabRegistration, VaultReverseIndex, VaultSlabRecord, VaultStore,
 };
+use limnifs_core::vault_crypto::VaultKey;
 use limnifs_core::{parse_metadata_blob, verify};
 use limnifs_format::{DropId, SlabId};
 use limnifs_write::{WriteConfig, WriteProgress};
@@ -191,6 +192,29 @@ impl From<WriteProgress> for SnapshotProgress {
     }
 }
 
+/// Outcome of the engine write phase of one snapshot: the thin
+/// manifest plus the root and fresh-slab/drop counts to record.
+struct SnapshotWrite {
+    thin_manifest: Vec<u8>,
+    root: [u8; 32],
+    new_slabs: u64,
+    new_drops: u64,
+}
+
+/// Inputs for the unsealed snapshot write path.
+struct PlainSnapshot<'a> {
+    source: &'a Path,
+    tag: &'a str,
+    opts: &'a SnapshotOptions,
+    on_progress: &'a mut dyn FnMut(SnapshotProgress) -> bool,
+    started: u64,
+    source_key: String,
+    prev_bytes: Option<Vec<u8>>,
+    config: WriteConfig,
+    files_total: u64,
+    bytes_total: u64,
+}
+
 /// Top-level vault status for `limnium status` and the daemon IPC.
 #[derive(Clone, Debug, Serialize)]
 pub struct VaultStatusReport {
@@ -226,6 +250,10 @@ pub struct Vault {
     registry: LocatorRegistry,
     hydration: Arc<HydrationCache>,
     clock: Clock,
+    /// Engine vault key for sealing/opening drops (#5); `None` for an
+    /// unencrypted vault or an encrypted vault that has not been
+    /// unlocked with a recipient identity yet.
+    master_key: Option<VaultKey>,
 }
 
 /// Outcome of a BLAKE3 drop verification: run stats plus the
@@ -251,6 +279,46 @@ pub fn drop_prefix(d: &DropId) -> u64 {
     u64::from_be_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ])
+}
+
+/// Verify `ids` through `source`, keeping each failed drop's error
+/// reason alongside the engine report so reports name the offending
+/// slab (engine decode/open errors carry the slab id).
+fn verify_with_reasons(
+    source: &dyn limnifs_core::slab_source::SlabSource,
+    ids: &[DropId],
+) -> (verify::VerifyReport, Vec<String>) {
+    let mut report = verify::VerifyReport::default();
+    let mut reasons = Vec::new();
+    for id in ids {
+        match verify::verify_drop(source, id) {
+            Ok(len) => {
+                report.verified += 1;
+                report.plaintext_bytes += len;
+            }
+            Err(e) => {
+                report.failed.push(*id);
+                reasons.push(e.to_string());
+            }
+        }
+    }
+    (report, reasons)
+}
+
+/// Render one verify failure naming the drop and its slab id.
+fn format_verify_failure(drop: &DropId, slab: Option<SlabId>, reason: &str) -> String {
+    let drop_text = drop.to_text();
+    match slab {
+        Some(slab) => {
+            let slab_text = encode_slab_id(&slab);
+            if reason.contains(&slab_text) {
+                format!("{drop_text}: {reason}")
+            } else {
+                format!("{drop_text} (slab {slab_text}): {reason}")
+            }
+        }
+        None => format!("{drop_text}: {reason}"),
+    }
 }
 
 /// Outcome of a frame-level (sub-drop, LMSK v2) PoR-lite audit
@@ -403,6 +471,7 @@ impl Vault {
             registry: LocatorRegistry::for_vault(dir),
             hydration,
             clock: Arc::new(now_ms),
+            master_key: None,
         };
         vault.sync_provider_ledger();
         if !multi_host {
@@ -607,6 +676,77 @@ impl Vault {
         (self.clock)()
     }
 
+    /// The vault master key attached to this handle, if any.
+    #[must_use]
+    pub fn master_key(&self) -> Option<&VaultKey> {
+        self.master_key.as_ref()
+    }
+
+    /// Attach (or clear) the engine vault key used to seal snapshots
+    /// and open sealed drops (#5).
+    pub fn set_master_key(&mut self, key: Option<VaultKey>) {
+        self.master_key = key;
+    }
+
+    /// Attach the engine vault key (builder form).
+    #[must_use]
+    pub fn with_master_key(mut self, key: VaultKey) -> Self {
+        self.master_key = Some(key);
+        self
+    }
+
+    /// Whether the vault has configured encryption keys (engine
+    /// `vault.key` envelope file or legacy `keys/state.json`).
+    #[must_use]
+    pub fn has_encryption_keys(&self) -> bool {
+        self.dir
+            .join(limnifs_core::vault_crypto::VAULT_KEY_FILE)
+            .exists()
+            || crate::vaultkeys::VaultKeyStore::new(&self.dir)
+                .state_path()
+                .exists()
+    }
+
+    /// Unlock the vault master key with a recipient identity. Plain
+    /// (unencrypted) vaults are a no-op. `--identity` /
+    /// `$LIMNIUM_IDENTITY` and the daemon config feed this.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault is encrypted and `identity` is
+    /// not a current recipient or its envelope fails to unwrap.
+    pub fn unlock_with_identity(
+        &mut self,
+        identity: &crate::vaultkeys::RecipientIdentity,
+    ) -> Result<()> {
+        if !self.has_encryption_keys() {
+            return Ok(());
+        }
+        let key = crate::vaultkeys::VaultKeyStore::new(&self.dir).load_vault_key(identity)?;
+        self.master_key = Some(key);
+        Ok(())
+    }
+
+    /// Load a recipient identity file and unlock the vault with it.
+    ///
+    /// # Errors
+    ///
+    /// Propagates identity-file or unlock errors.
+    pub fn unlock_with_identity_path(&mut self, identity: &Path) -> Result<()> {
+        let identity = crate::vaultkeys::RecipientIdentity::load(identity)?;
+        self.unlock_with_identity(&identity)
+    }
+
+    /// Fail closed when the vault is encrypted but no key is attached.
+    fn require_key_for_encrypted(&self, action: &str) -> Result<()> {
+        if self.master_key.is_none() && self.has_encryption_keys() {
+            return Err(VaultError::Corrupt(format!(
+                "vault is encrypted: provide a recipient identity (--identity or $LIMNIUM_IDENTITY) to {action}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Every slab id in the vault index, ascending.
     #[must_use]
     pub fn slab_ids(&self) -> Vec<SlabId> {
@@ -705,6 +845,7 @@ impl Vault {
         on_progress: &mut dyn FnMut(SnapshotProgress) -> bool,
     ) -> Result<SnapshotEntry> {
         let started = self.clock_ms();
+        self.require_key_for_encrypted("snapshot")?;
         // Multi-host (#7): merge other writers' index entries and
         // catalog rows before choosing the carry-forward base and
         // consulting the drop registry.
@@ -713,7 +854,6 @@ impl Vault {
         }
         let source_key = canonical_key(source);
         let prev_bytes = self.previous_manifest(&source_key)?;
-
         let config = snapshot_config(opts)?;
         let inline_threshold = u64::from(config.defaults.inline_threshold);
         let (files_total, bytes_total) = scan_pending_totals(source, inline_threshold);
@@ -725,6 +865,49 @@ impl Vault {
         }) {
             return Err(VaultError::Cancelled);
         }
+        if let Some(key) = self.master_key.clone() {
+            let written =
+                self.write_snapshot_encrypted(source, prev_bytes.as_deref(), &config, &key, opts)?;
+            let _ = on_progress(SnapshotProgress {
+                files_done: files_total,
+                files_total,
+                bytes_done: bytes_total,
+                bytes_total,
+            });
+            let catalog_lock = multihost::CatalogLock::acquire(&self.dir)?;
+            let entry = self.record_snapshot_locked(written, opts, started, source_key, tag)?;
+            drop(catalog_lock);
+            self.store.checkpoint()?;
+            return Ok(entry);
+        }
+        self.snapshot_plain(PlainSnapshot {
+            source,
+            tag,
+            opts,
+            on_progress,
+            started,
+            source_key,
+            prev_bytes,
+            config,
+            files_total,
+            bytes_total,
+        })
+    }
+
+    /// Unsealed snapshot write + commit path (upstream multi-host flow).
+    fn snapshot_plain(&mut self, plan: PlainSnapshot<'_>) -> Result<SnapshotEntry> {
+        let PlainSnapshot {
+            source,
+            tag,
+            opts,
+            on_progress,
+            started,
+            source_key,
+            prev_bytes,
+            config,
+            files_total,
+            bytes_total,
+        } = plan;
         // Refresh once more immediately before the dedup consult:
         // another host may have committed while we scanned.
         if self.multi_host {
@@ -744,7 +927,6 @@ impl Vault {
         let placement = self.placement_for(&artifact.slabs, opts.slab_storage_class);
         let registrations = Self::slab_registrations(&artifact, &placement);
         self.write_artifact_files(&artifact)?;
-
         // Short critical section: orders the engine CAS index commit,
         // manifest write, and catalog write across hosts. Compression
         // and slab writes happened outside it.
@@ -815,8 +997,28 @@ impl Vault {
     ) -> Result<SnapshotEntry> {
         let (thin_manifest, merkle_root) =
             limnifs_core::vault::rewrite_as_thin(&artifact.bytes, &commit.vault_ref)?;
-        let root_hex = hex(merkle_root.as_bytes());
-        let (blob, root_inode) = parse_manifest(&thin_manifest)?;
+        let written = SnapshotWrite {
+            thin_manifest,
+            root: *merkle_root.as_bytes(),
+            new_slabs: commit.new_slabs as u64,
+            new_drops: commit.new_drops as u64,
+        };
+        self.record_snapshot_locked(written, opts, started, source_key, tag)
+    }
+
+    /// Write the thin manifest (and signature sidecar), assign the next
+    /// sequence number in the merged catalog, and persist the catalog
+    /// for an already-committed snapshot write.
+    fn record_snapshot_locked(
+        &mut self,
+        written: SnapshotWrite,
+        opts: &SnapshotOptions,
+        started: u64,
+        source_key: String,
+        tag: &str,
+    ) -> Result<SnapshotEntry> {
+        let root_hex = hex(&written.root);
+        let (blob, root_inode) = parse_manifest(&written.thin_manifest)?;
         let summary = query::size_summary(&blob, root_inode)?;
 
         let mut catalog = multihost::load_catalog(&self.dir)?;
@@ -826,9 +1028,9 @@ impl Vault {
         let manifest_name = format!("{seq:08}-{root_hex}.lim");
         atomic_write(
             &self.dir.join(SNAPSHOTS_DIR).join(&manifest_name),
-            &thin_manifest,
+            &written.thin_manifest,
         )?;
-        let signature = self.write_signature(opts, &manifest_name, &thin_manifest)?;
+        let signature = self.write_signature(opts, &manifest_name, &written.thin_manifest)?;
         let entry = SnapshotEntry {
             seq,
             root: root_hex,
@@ -836,8 +1038,8 @@ impl Vault {
             tag: tag.to_string(),
             source: source_key,
             manifest: manifest_name,
-            new_slabs: commit.new_slabs as u64,
-            new_drops: commit.new_drops as u64,
+            new_slabs: written.new_slabs,
+            new_drops: written.new_drops,
             logical_bytes: summary.logical_bytes,
             regular_files: summary.regular_files,
             duration_ms: self.clock_ms().saturating_sub(started),
@@ -870,6 +1072,60 @@ impl Vault {
         )?;
         crate::vaultkeys::register_signer(self.dir(), &identity.public_key())?;
         Ok(Some(sig_name))
+    }
+
+    /// Sealed snapshot write path (encrypted vault): the engine seals
+    /// every local drop payload with `key` via
+    /// `commit_vault_snapshot_with_key` (seekable containers disabled
+    /// by the engine for sealed writes) and commits the slab
+    /// registrations itself.
+    fn write_snapshot_encrypted(
+        &mut self,
+        source: &Path,
+        prev_bytes: Option<&[u8]>,
+        config: &WriteConfig,
+        key: &VaultKey,
+        opts: &SnapshotOptions,
+    ) -> Result<SnapshotWrite> {
+        let before: std::collections::BTreeSet<SlabId> =
+            self.store.index.slab_ids().into_iter().collect();
+        let snapshot = limnifs_write::commit_vault_snapshot_with_key(
+            &mut self.store,
+            source,
+            prev_bytes,
+            config,
+            key,
+        )?;
+        // Apply the product's tier placement to the freshly committed
+        // slabs (engine registrations default to unhinted/hot).
+        let new_ids: Vec<SlabId> = self
+            .store
+            .index
+            .slab_ids()
+            .into_iter()
+            .filter(|id| !before.contains(id))
+            .collect();
+        let total = new_ids.len();
+        for (index, slab_id) in new_ids.iter().enumerate() {
+            let class = opts
+                .slab_storage_class
+                .unwrap_or_else(|| self.tier.placement_class(index, total));
+            if class != STORAGE_CLASS_HOT {
+                let locators = self
+                    .store
+                    .index
+                    .slab_record(slab_id)
+                    .map(|record| record.locators.clone())
+                    .unwrap_or_default();
+                self.set_slab_placement(slab_id, locators, Some(class))?;
+            }
+        }
+        Ok(SnapshotWrite {
+            thin_manifest: snapshot.thin_manifest,
+            root: *snapshot.merkle_root.as_bytes(),
+            new_slabs: snapshot.new_slabs as u64,
+            new_drops: snapshot.new_drops as u64,
+        })
     }
 
     /// Storage class for each freshly written slab: the last
@@ -1206,7 +1462,10 @@ impl Vault {
         let manifest = self.manifest_bytes(entry.seq)?;
         let (blob, root_inode) = parse_manifest(&manifest)?;
         let slab_index = self.engine_slab_index();
-        let slab_store = SlabStore::load_mmap_in(&self.dir, &slab_index)?;
+        let mut slab_store = SlabStore::load_mmap_in(&self.dir, &slab_index)?;
+        if let Some(key) = self.master_key.clone() {
+            slab_store.set_vault_key(key);
+        }
         let hints = self.slab_hints();
         let tier_slabs = self.referenced_slab_counts(&blob, root_inode, &slab_store)?;
         let summary = query::stored_size_summary(&blob, root_inode, &slab_store, Some(&hints))?;
@@ -1550,6 +1809,7 @@ impl Vault {
     ) -> Result<VerifyFramesReport> {
         use limnifs_core::seekable::DROP_FLAG_SEEKABLE;
 
+        self.require_key_for_encrypted("verify frames")?;
         let seq = seq.or_else(|| self.latest().map(|e| e.seq)).unwrap_or(0);
         let manifest = self.manifest_bytes(seq)?;
         let (blob, root_inode) = parse_manifest(&manifest)?;
@@ -1654,6 +1914,7 @@ impl Vault {
         seq: Option<u64>,
         sample: Option<(u64, usize)>,
     ) -> Result<VerifyOutcome> {
+        self.require_key_for_encrypted("verify")?;
         if self.multi_host {
             self.refresh()?;
         }
@@ -1679,7 +1940,8 @@ impl Vault {
             None => ids.clone(),
         };
         self.ensure_drop_ceiling(&selected)?;
-        let report = self.with_slab_source(|source| Ok(verify::verify_drops(source, &selected)))?;
+        let (report, reasons) =
+            self.with_slab_source(|source| Ok(verify_with_reasons(source, &selected)))?;
         let mut drops: Vec<u64> = match &plan {
             Some(indices) => indices.iter().map(|&i| drop_prefix(&ids[i])).collect(),
             None => ids.iter().map(drop_prefix).collect(),
@@ -1693,7 +1955,15 @@ impl Vault {
             &report.failed,
             now_ms(),
         );
-        let failed = report.failed.iter().map(|d| d.to_text()).collect();
+        let failed = report
+            .failed
+            .iter()
+            .enumerate()
+            .map(|(index, drop)| {
+                let slab = DropRegistry::slab_of(&self.store.index, drop.as_bytes());
+                format_verify_failure(drop, slab, reasons.get(index).map_or("", String::as_str))
+            })
+            .collect();
         Ok(VerifyOutcome {
             snapshot: seq,
             verified: report.verified,
@@ -1807,17 +2077,26 @@ impl Vault {
         if opts.dry_run || plan.drops.is_empty() {
             return Ok(report);
         }
+        self.require_key_for_encrypted("scrub")?;
         let mut verify_ids = plan.drops;
         verify_ids.sort_unstable();
         let slabs_read: std::collections::BTreeSet<SlabId> = verify_ids
             .iter()
             .filter_map(|id| DropRegistry::slab_of(&self.store.index, id.as_bytes()))
             .collect();
-        let verify_report =
-            self.with_slab_source(|source| Ok(verify::verify_drops(source, &verify_ids)))?;
+        let (verify_report, reasons) =
+            self.with_slab_source(|source| Ok(verify_with_reasons(source, &verify_ids)))?;
         report.verified = verify_report.verified;
         report.plaintext_bytes = verify_report.plaintext_bytes;
-        report.failed = verify_report.failed.iter().map(|d| d.to_text()).collect();
+        report.failed = verify_report
+            .failed
+            .iter()
+            .enumerate()
+            .map(|(index, drop)| {
+                let slab = DropRegistry::slab_of(&self.store.index, drop.as_bytes());
+                format_verify_failure(drop, slab, reasons.get(index).map_or("", String::as_str))
+            })
+            .collect();
         report.slabs_read = slabs_read.len();
         report.journal_updated = crate::scrub::record_journal(
             &self.dir,
@@ -2015,6 +2294,7 @@ impl Vault {
         dest: &Path,
         opts: &RestoreOptions,
     ) -> Result<RestoreReport> {
+        self.require_key_for_encrypted("restore")?;
         if self.multi_host {
             self.refresh()?;
         }
@@ -2039,6 +2319,7 @@ impl Vault {
     /// Stream one file's bytes from a snapshot to `out` without
     /// materializing anything (`limnium cat`, #19).
     pub fn cat<W: Write>(&mut self, seq: u64, path: &str, out: &mut W) -> Result<u64> {
+        self.require_key_for_encrypted("cat")?;
         if self.multi_host {
             self.refresh()?;
         }
@@ -2096,6 +2377,7 @@ impl Vault {
         dest: &Path,
         delete: bool,
     ) -> Result<crate::pit::SyncReport> {
+        self.require_key_for_encrypted("sync")?;
         if self.multi_host {
             self.refresh()?;
         }
@@ -2458,11 +2740,14 @@ impl Vault {
         // before the index is unwrapped back into the store — the
         // engine's own take/drop/unwrap pattern.
         let result = {
-            let source = LocatorSlabSource::new(
+            let mut source = LocatorSlabSource::new(
                 Arc::clone(&shared),
                 Arc::new(registry),
                 Arc::clone(&self.hydration),
             );
+            if let Some(key) = self.master_key.clone() {
+                source = source.with_master_key(key);
+            }
             f(&source)
         };
         match Arc::try_unwrap(shared) {
@@ -2864,6 +3149,7 @@ impl Vault {
     /// content last changed. One pass over the catalog's manifests —
     /// zero slab reads.
     pub fn restore_listing(&self, seq: u64) -> Result<RestoreListingReport> {
+        self.require_key_for_encrypted("list snapshot contents")?;
         if !self.catalog.snapshots.iter().any(|e| e.seq == seq) {
             return Err(VaultError::SnapshotNotFound(seq));
         }

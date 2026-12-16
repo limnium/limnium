@@ -91,27 +91,16 @@ fn init_wraps_master_key_to_recipients_and_never_writes_plaintext() {
     let carol = RecipientIdentity::generate().expect("carol");
     assert!(store.unwrap(&carol).is_err(), "non-recipient cannot unwrap");
 
-    // Envelope file carries recipient metadata + wrapped ciphertext.
-    let envelope_path = store.envelope_path(&alice.public_key());
-    let envelope: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&envelope_path).expect("envelope file"))
-            .expect("envelope json");
-    assert_eq!(envelope["recipient"], alice.public_key_hex());
+    // Engine envelope file carries one HPKE envelope per recipient and
+    // no JSON per-recipient files remain.
+    let vault_key_path = store.vault_key_path();
+    let envelope_bytes = std::fs::read(&vault_key_path).expect("vault.key");
+    assert_eq!(&envelope_bytes[..4], b"LVKE");
     assert_eq!(
-        envelope["recipient_id"]
-            .as_str()
-            .expect("recipient_id")
-            .len(),
-        16
+        envelope_bytes.len(),
+        limnifs_core::vault_crypto::envelope_file_size(2)
     );
-    assert_eq!(envelope["created_ms"], 1_000);
-    assert_eq!(envelope["wrap_algorithm"], WRAP_ALGORITHM);
-    assert_eq!(envelope["generation"], 1);
-    assert_eq!(
-        envelope["ephemeral_public"].as_str().expect("eph").len(),
-        64
-    );
-    assert_eq!(envelope["ciphertext"].as_str().expect("ct").len(), 96);
+    assert!(!store.envelope_path(&alice.public_key()).exists());
 
     // Never the plaintext master key or recipient secret in the vault.
     let text = keys_text(&vault_dir);
@@ -200,10 +189,13 @@ fn rewrap_and_remove_rotate_master_and_strand_removed_recipient() {
     assert_eq!(rewrapped.generation, 2);
     assert_eq!(rewrapped.recipients.len(), 2);
     let master_v2 = store.unwrap(&bob).expect("bob after rewrap").master_key;
-    assert_ne!(master_v2, master_v1, "rewrap must rotate the master key");
+    assert_eq!(
+        master_v2, master_v1,
+        "rewrap preserves the master key so sealed slabs stay readable"
+    );
     assert_eq!(
         store.unwrap(&alice).expect("alice after").master_key,
-        master_v2
+        master_v1
     );
     assert!(
         store.rewrap(&carol, 3_000).is_err(),
@@ -220,13 +212,19 @@ fn rewrap_and_remove_rotate_master_and_strand_removed_recipient() {
         Some(bob.public_key_hex().as_str())
     );
     let master_v3 = store.unwrap(&alice).expect("alice after remove").master_key;
-    assert_ne!(master_v3, master_v2);
+    assert_eq!(master_v3, master_v2);
     assert!(
         store.unwrap(&bob).is_err(),
         "removed recipient must not unwrap"
     );
-    assert!(!store.envelope_path(&bob.public_key()).exists());
-    assert!(store.envelope_path(&alice.public_key()).exists());
+    assert_eq!(
+        std::fs::metadata(store.vault_key_path())
+            .expect("vault.key")
+            .len() as usize,
+        limnifs_core::vault_crypto::envelope_file_size(1),
+        "removed recipient's envelope is gone from vault.key"
+    );
+    assert!(store.vault_key_path().exists());
 
     // Removing the last recipient is refused.
     assert!(store
@@ -474,4 +472,271 @@ fn identity_files_round_trip_and_parse_prefix() {
     let loaded_signer = SigningIdentity::load(&signer_path).expect("load pem");
     assert_eq!(loaded_signer.public_key(), signer.public_key());
     assert_eq!(loaded_signer.seed_bytes(), signer.seed_bytes());
+}
+
+#[test]
+fn encrypted_snapshot_round_trip_zero_knowledge_and_tamper_names_slab() {
+    let work = workdir("sealed");
+    let vault_dir = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    let marker = b"LIMNIUM-ZERO-KNOWLEDGE-PLAINTEXT-MARKER-0123456789";
+    let mut big = noise(600_000);
+    big[1_000..1_000 + marker.len()].copy_from_slice(marker);
+    big[300_000..300_000 + marker.len()].copy_from_slice(marker);
+    std::fs::write(src.join("secret.bin"), &big).expect("write");
+    std::fs::write(src.join("note.txt"), b"sealed note contents").expect("write");
+
+    let alice = RecipientIdentity::generate().expect("alice");
+    let mut vault = Vault::open(&vault_dir).expect("open");
+    let store = VaultKeyStore::new(&vault_dir);
+    store.init(&[alice.public_key()], 1_000).expect("init keys");
+    vault.unlock_with_identity(&alice).expect("unlock");
+    let entry = vault
+        .snapshot(&src, "sealed", &SnapshotOptions::default())
+        .expect("sealed snapshot");
+
+    // Every drop record on disk is AEAD-sealed and no plaintext marker
+    // appears in any slab file.
+    let slab_list = vault.slab_paths().expect("slab paths");
+    assert_ne!(slab_list.len(), 0, "snapshot produced slabs");
+    for (_, path) in &slab_list {
+        let bytes = std::fs::read(path).expect("read slab");
+        assert!(
+            !bytes.windows(marker.len()).any(|w| w == marker),
+            "plaintext leaked into {}",
+            path.display()
+        );
+        let view = limnifs_core::parse_slab(&bytes).expect("parse slab");
+        assert_ne!(view.drop_records().len(), 0);
+        for record in view.drop_records() {
+            assert_eq!(
+                record.representation.aead, 0x01,
+                "drop must carry AEAD 0x01"
+            );
+        }
+    }
+    drop(vault);
+
+    // A fresh handle without the key fails closed with a clear error.
+    let mut vault = Vault::open(&vault_dir).expect("reopen");
+    let denied = work.join("denied");
+    let err = vault
+        .restore(entry.seq, None, &denied, false)
+        .expect_err("sealed restore must fail without key")
+        .to_string();
+    assert!(
+        err.contains("identity") || err.contains("encrypted"),
+        "fail-closed error should be clear: {err}"
+    );
+    assert!(
+        vault.verify(Some(entry.seq), None).is_err(),
+        "sealed verify must fail closed without key"
+    );
+    assert!(vault.restore_listing(entry.seq).is_err());
+
+    // Unlocking with only Alice's identity restores byte-exact.
+    vault.unlock_with_identity(&alice).expect("unlock alice");
+    let dest = work.join("restored");
+    vault
+        .restore(entry.seq, None, &dest, false)
+        .expect("restore with alice");
+    assert_eq!(std::fs::read(dest.join("secret.bin")).expect("secret"), big);
+    assert_eq!(
+        std::fs::read(dest.join("note.txt")).expect("note"),
+        b"sealed note contents"
+    );
+    let outcome = vault.verify(Some(entry.seq), None).expect("verify");
+    assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+
+    // Tamper one slab byte -> verify names the offending slab id.
+    let (target_id, target_path) = slab_list[0].clone();
+    let mut bytes = std::fs::read(&target_path).expect("read slab");
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    std::fs::write(&target_path, &bytes).expect("tamper slab");
+    let outcome = vault
+        .verify(Some(entry.seq), None)
+        .expect("verify tampered");
+    assert_ne!(outcome.failed.len(), 0, "tamper must be detected");
+    let slab_hex = limnium_core::encode_slab_id(&target_id);
+    let joined = outcome.failed.join(" | ");
+    assert!(
+        joined.contains(&slab_hex),
+        "verify failure must name slab {slab_hex}: {joined}"
+    );
+}
+
+#[test]
+fn encrypted_vault_multiple_recipients_and_rotation_keep_readable() {
+    let work = workdir("sealed-rotate");
+    let vault_dir = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    let big = noise(500_000);
+    std::fs::write(src.join("big.bin"), &big).expect("big");
+
+    let alice = RecipientIdentity::generate().expect("alice");
+    let bob = RecipientIdentity::generate().expect("bob");
+    let carol = RecipientIdentity::generate().expect("carol");
+    let mut vault = Vault::open(&vault_dir).expect("open");
+    let store = VaultKeyStore::new(&vault_dir);
+    store
+        .init(&[alice.public_key(), bob.public_key()], 1_000)
+        .expect("init");
+    vault.unlock_with_identity(&alice).expect("unlock alice");
+    let entry = vault
+        .snapshot(&src, "sealed", &SnapshotOptions::default())
+        .expect("snapshot");
+    let slabs_before = snapshot_files(&vault_dir);
+    assert_ne!(slabs_before.len(), 0);
+    drop(vault);
+
+    // Bob (second recipient) can restore with only his identity.
+    let mut vault = Vault::open(&vault_dir).expect("reopen");
+    vault.unlock_with_identity(&bob).expect("unlock bob");
+    let dest_bob = work.join("bob");
+    vault
+        .restore(entry.seq, None, &dest_bob, false)
+        .expect("bob restore");
+    assert_eq!(std::fs::read(dest_bob.join("big.bin")).expect("bob"), big);
+    drop(vault);
+
+    // Rewrap rewrites < 1 MiB, keeps slabs untouched, and the master
+    // key preserved (sealed drops still restore).
+    let report = store.rewrap(&alice, 2_000).expect("rewrap");
+    assert_eq!(report.generation, 2);
+    assert!(report.bytes_written < 1_048_576, "{}", report.bytes_written);
+    assert!(
+        report.envelope_bytes < 1_048_576,
+        "{}",
+        report.envelope_bytes
+    );
+    assert_eq!(snapshot_files(&vault_dir), slabs_before);
+    assert_eq!(
+        store.unwrap(&bob).expect("bob after rewrap").master_key,
+        store.unwrap(&alice).expect("alice after rewrap").master_key
+    );
+
+    // Add Carol, remove Bob: Bob cannot unwrap/restore; Carol can.
+    let added = store
+        .add_recipient(&carol.public_key(), Some(&alice), 3_000)
+        .expect("add carol");
+    assert_eq!(added.recipients.len(), 3);
+    assert_eq!(added.generation, 2);
+    let removed = store
+        .remove_recipient(&bob.public_key(), &alice, 4_000)
+        .expect("remove bob");
+    assert_eq!(removed.generation, 3);
+    assert_eq!(removed.recipients.len(), 2);
+    assert!(store.unwrap(&bob).is_err());
+    let mut vault = Vault::open(&vault_dir).expect("reopen2");
+    assert!(vault.unlock_with_identity(&bob).is_err());
+    assert!(vault
+        .restore(entry.seq, None, &work.join("nope"), false)
+        .is_err());
+    vault.unlock_with_identity(&carol).expect("unlock carol");
+    let dest_carol = work.join("carol");
+    vault
+        .restore(entry.seq, None, &dest_carol, false)
+        .expect("carol restore");
+    assert_eq!(
+        std::fs::read(dest_carol.join("big.bin")).expect("carol"),
+        big
+    );
+    let outcome = vault.verify(Some(entry.seq), None).expect("verify carol");
+    assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+}
+
+fn write_legacy_envelopes(
+    vault_dir: &Path,
+    master: &[u8; 32],
+    recipients: &[&RecipientIdentity],
+    generation: u64,
+) {
+    let keys_dir = vault_dir.join(limnium_core::vaultkeys::KEYS_DIR);
+    std::fs::create_dir_all(&keys_dir).expect("keys dir");
+    let state = limnium_core::vaultkeys::KeyState {
+        version: limnium_core::vaultkeys::KEY_SCHEMA_VERSION,
+        aead: limnium_core::vaultkeys::AEAD_ALGORITHM.to_string(),
+        key_wrap: WRAP_ALGORITHM.to_string(),
+        generation,
+        created_ms: 1,
+        updated_ms: 1,
+    };
+    std::fs::write(
+        keys_dir.join("state.json"),
+        serde_json::to_string_pretty(&state).expect("state json"),
+    )
+    .expect("state write");
+    for identity in recipients {
+        let keypair = limnifs_core::key_wrap::KeyPair::from_secret_bytes(identity.secret_bytes());
+        let wrapped = limnifs_core::key_wrap::wrap_key(&keypair.public(), master).expect("wrap");
+        let envelope = limnium_core::vaultkeys::RecipientEnvelope {
+            version: limnium_core::vaultkeys::KEY_SCHEMA_VERSION,
+            recipient: identity.public_key_hex(),
+            recipient_id: limnium_core::vaultkeys::recipient_id(&identity.public_key()),
+            created_ms: 1,
+            wrap_algorithm: WRAP_ALGORITHM.to_string(),
+            generation,
+            ephemeral_public: limnium_core::vaultkeys::hex_encode(&wrapped.ephemeral_public),
+            ciphertext: limnium_core::vaultkeys::hex_encode(&wrapped.ciphertext),
+        };
+        std::fs::write(
+            keys_dir.join(format!("{}.json", identity.public_key_hex())),
+            serde_json::to_string_pretty(&envelope).expect("envelope json"),
+        )
+        .expect("envelope write");
+    }
+}
+
+#[test]
+fn legacy_json_envelopes_are_readable_and_migrate_to_vault_key() {
+    let work = workdir("legacy");
+    let vault_dir = work.join("vault");
+    let _vault = Vault::open(&vault_dir).expect("open");
+    let alice = RecipientIdentity::generate().expect("alice");
+    let bob = RecipientIdentity::generate().expect("bob");
+    let carol = RecipientIdentity::generate().expect("carol");
+    let master_vec = noise(32);
+    let mut master = [0u8; 32];
+    master.copy_from_slice(&master_vec);
+    write_legacy_envelopes(&vault_dir, &master, &[&alice, &bob], 1);
+
+    let store = VaultKeyStore::new(&vault_dir);
+    assert!(!store.vault_key_path().exists());
+    let before = store.unwrap(&alice).expect("legacy unwrap");
+    assert_eq!(before.master_key, master);
+    assert_eq!(before.generation, 1);
+    let listing = store.list().expect("legacy list");
+    assert!(listing.enabled);
+    assert_eq!(listing.recipients.len(), 2);
+
+    // Rewrap migrates to the engine envelope file, preserves the
+    // master key, and removes the legacy per-recipient envelopes.
+    let report = store.rewrap(&alice, 2_000).expect("migrate");
+    assert_eq!(report.generation, 2);
+    assert!(store.vault_key_path().exists());
+    assert_eq!(
+        store.unwrap(&bob).expect("bob after migrate").master_key,
+        master
+    );
+    assert!(!store.envelope_path(&alice.public_key()).exists());
+    assert!(!store.envelope_path(&bob.public_key()).exists());
+    assert_eq!(
+        store
+            .load_vault_key(&alice)
+            .expect("engine key load")
+            .aead_id(),
+        limnifs_core::aead::AEAD_XCHACHA20_POLY1305
+    );
+
+    let added = store
+        .add_recipient(&carol.public_key(), Some(&alice), 3_000)
+        .expect("add carol");
+    assert_eq!(added.recipients.len(), 3);
+    assert_eq!(
+        store.unwrap(&carol).expect("carol after add").master_key,
+        master
+    );
 }
