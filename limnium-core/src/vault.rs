@@ -883,7 +883,7 @@ impl Vault {
                 bytes_total,
             });
             let catalog_lock = multihost::CatalogLock::acquire(&self.dir)?;
-            let entry = self.record_snapshot_locked(written, opts, started, source_key, tag)?;
+            let entry = self.record_snapshot_locked(&written, opts, started, source_key, tag)?;
             drop(catalog_lock);
             self.store.checkpoint()?;
             return Ok(entry);
@@ -1011,7 +1011,7 @@ impl Vault {
             new_slabs: commit.new_slabs as u64,
             new_drops: commit.new_drops as u64,
         };
-        self.record_snapshot_locked(written, opts, started, source_key, tag)
+        self.record_snapshot_locked(&written, opts, started, source_key, tag)
     }
 
     /// Write the thin manifest (and signature sidecar), assign the next
@@ -1019,7 +1019,7 @@ impl Vault {
     /// for an already-committed snapshot write.
     fn record_snapshot_locked(
         &mut self,
-        written: SnapshotWrite,
+        written: &SnapshotWrite,
         opts: &SnapshotOptions,
         started: u64,
         source_key: String,

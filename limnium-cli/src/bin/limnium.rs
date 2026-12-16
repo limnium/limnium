@@ -1103,6 +1103,7 @@ fn repair_cmd(vault_dir: &Path) -> CmdResult {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn backup_cmd(
     vault_dir: &Path,
     source: &Path,
