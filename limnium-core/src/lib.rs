@@ -15,6 +15,7 @@ pub mod hydrate;
 mod journal;
 pub mod locator;
 mod lock;
+mod multihost;
 pub mod parity;
 pub mod pit;
 pub mod por;

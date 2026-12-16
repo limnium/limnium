@@ -8,19 +8,29 @@
 //! <slab files>            engine-written content slabs
 //! snapshots/NNNNNN-<root>.lim   thin snapshot manifests
 //! catalog.json            the snapshot catalog (atomic rewrites)
-//! limnium.lock            single-writer advisory lock (#25)
+//! limnium.lock            single-writer advisory lock (#25); shared
+//!                         in multi-host mode (#7)
+//! catalog.lock            short product catalog critical section (#7)
 //! journal.log             change journal (#16)
 //! ```
 //!
-//! Crash safety: slabs and their WAL registration are durable before
-//! `commit_vault_snapshot` returns; the manifest file and catalog are
-//! written atomically after that. A crash in between leaves at most an
-//! orphaned slab (reclaimable by prune) or an unreferenced manifest —
-//! never a torn snapshot.
+//! Multi-host (#7): `Vault::open` remains the exclusive single-writer
+//! mode (daemon / offline CLI). `Vault::open_multi_host` takes a
+//! *shared* advisory lock on `limnium.lock` so several hosts can
+//! snapshot into the same vault concurrently: slab writes happen
+//! outside any vault-wide lock (content-addressed, idempotent), the
+//! engine CAS oplog commits index registrations, and the product
+//! catalog is merged under the short `catalog.lock` critical section.
+//!
+//! Crash safety: slabs and their index registration are durable before
+//! the thin snapshot manifest and catalog are written atomically; a
+//! crash in between leaves at most an orphaned slab (reclaimable by
+//! prune) or an unreferenced manifest — never a torn snapshot.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,7 +42,9 @@ use limnifs_core::query;
 use limnifs_core::slab_hints::{SlabHintEntry, SlabHints, STORAGE_CLASS_COLD, STORAGE_CLASS_HOT};
 use limnifs_core::slab_index::{SlabIndex, SlabIndexEntry};
 use limnifs_core::slab_store::SlabStore;
-use limnifs_core::vault::{VaultReverseIndex, VaultSlabRecord, VaultStore};
+use limnifs_core::vault::{
+    SnapshotSlabRegistration, VaultReverseIndex, VaultSlabRecord, VaultStore,
+};
 use limnifs_core::{parse_metadata_blob, verify};
 use limnifs_format::{DropId, SlabId};
 use limnifs_write::{WriteConfig, WriteProgress};
@@ -43,6 +55,7 @@ use crate::error::{Result, VaultError};
 use crate::hydrate::HydrationCache;
 use crate::locator::{LocatorRegistry, LocatorSlabSource, LocatorStatsSnapshot, TieredLocator};
 use crate::lock::LockGuard;
+use crate::multihost::{self, Catalog, CATALOG_FILE, SNAPSHOTS_DIR};
 use crate::restore::{materialize, RestoreOptions, RestoreReport};
 use crate::retention::{keep_set, RetentionPolicy};
 use crate::tier::{effective_class, CostEstimate, RetrievalTier, TierConfig};
@@ -54,10 +67,7 @@ use crate::tombstone::{encode_slab_id, Tombstone, TombstoneManifest};
 use crate::vault_config::VaultConfig;
 
 const LOCK_FILE: &str = "limnium.lock";
-const CATALOG_FILE: &str = "catalog.json";
-const SNAPSHOTS_DIR: &str = "snapshots";
 const JOURNAL_FILE: &str = "journal.log";
-const CATALOG_VERSION: u32 = 1;
 const HYDRATION_DIR: &str = "hydration";
 /// Default disk-backed hydration cache capacity (64 MiB).
 pub const DEFAULT_HYDRATION_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
@@ -115,12 +125,6 @@ fn decode_hex(text: &str) -> Result<Vec<u8>> {
         );
     }
     Ok(out)
-}
-
-#[derive(Serialize, Deserialize)]
-struct Catalog {
-    version: u32,
-    snapshots: Vec<SnapshotEntry>,
 }
 
 /// Per-snapshot knobs. Carry-forward is the incremental engine's
@@ -216,6 +220,7 @@ pub struct Vault {
     store: VaultStore,
     catalog: Catalog,
     _lock: LockGuard,
+    multi_host: bool,
     tier: TierConfig,
     max_retrieval_tier: Option<RetrievalTier>,
     registry: LocatorRegistry,
@@ -328,24 +333,59 @@ pub struct RestoreListingReport {
 }
 
 impl Vault {
-    /// Create (or open) the vault at `dir`, taking the single-writer
-    /// lock.
+    /// Create (or open) the vault at `dir`, taking the exclusive
+    /// single-writer lock (`limnium.lock`).
+    ///
+    /// This is the daemon / offline CLI mode (#25). For concurrent
+    /// snapshot writers sharing one vault across hosts, use
+    /// [`Vault::open_multi_host`] (#7).
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_with_mode(dir, false)
+    }
+
+    /// Create (or open) the vault at `dir` in shared multi-host mode
+    /// (#7): several hosts (processes) may snapshot into the vault
+    /// concurrently.
+    ///
+    /// The vault's `limnium.lock` is taken in **shared** mode (so an
+    /// exclusive daemon/CLI owner still blocks multi-host writers),
+    /// slab writes happen outside any vault-wide lock, index
+    /// registrations commit through the engine's generation CAS, and
+    /// the product catalog is merged under the short `catalog.lock`.
+    /// Destructive maintenance (prune/gc) still expects quiescent
+    /// writers and is not coordinated across hosts.
+    pub fn open_multi_host(dir: &Path) -> Result<Self> {
+        Self::open_with_mode(dir, true)
+    }
+
+    /// Alias for [`Vault::open_multi_host`].
+    pub fn open_shared(dir: &Path) -> Result<Self> {
+        Self::open_multi_host(dir)
+    }
+
+    fn open_with_mode(dir: &Path, multi_host: bool) -> Result<Self> {
         fs::create_dir_all(dir)?;
         fs::create_dir_all(dir.join(SNAPSHOTS_DIR))?;
-        let lock = LockGuard::acquire(&dir.join(LOCK_FILE))?;
-        let is_vault = dir.join("vault.idx").exists() || dir.join(CATALOG_FILE).exists();
-        let store = VaultStore::open(dir)?;
-        let catalog_path = dir.join(CATALOG_FILE);
-        let catalog = if catalog_path.exists() {
-            let text = fs::read_to_string(&catalog_path)?;
-            serde_json::from_str(&text)?
+        let lock_path = dir.join(LOCK_FILE);
+        let lock = if multi_host {
+            LockGuard::acquire_shared(&lock_path)?
         } else {
-            Catalog {
-                version: CATALOG_VERSION,
-                snapshots: Vec::new(),
-            }
+            LockGuard::acquire(&lock_path)?
         };
+        let store = VaultStore::open(dir)?;
+        let mut catalog = multihost::load_catalog(dir)?;
+        if !dir.join(CATALOG_FILE).exists() {
+            // First open creates the catalog under the short catalog
+            // lock, re-reading first so a concurrent first open (or a
+            // commit that raced the initial probe) is never
+            // overwritten with an empty catalog.
+            let _guard = multihost::CatalogLock::acquire(dir)?;
+            if dir.join(CATALOG_FILE).exists() {
+                catalog = multihost::load_catalog(dir)?;
+            } else {
+                multihost::save_catalog(dir, &catalog)?;
+            }
+        }
         let tier = TierConfig::load(dir)?;
         let max_retrieval_tier = tier.max_retrieval_tier;
         let hydration = Arc::new(HydrationCache::open(
@@ -357,6 +397,7 @@ impl Vault {
             store,
             catalog,
             _lock: lock,
+            multi_host,
             tier,
             max_retrieval_tier,
             registry: LocatorRegistry::for_vault(dir),
@@ -364,14 +405,37 @@ impl Vault {
             clock: Arc::new(now_ms),
         };
         vault.sync_provider_ledger();
-        if !is_vault {
-            vault.write_catalog()?;
+        if !multi_host {
+            // Crash recovery (#4): a manifest file written before the
+            // catalog commit is an uncommitted snapshot — drop it so
+            // the vault's on-disk state matches the committed catalog.
+            // In multi-host mode another host may be between its
+            // manifest write and catalog commit, so cleanup is unsafe
+            // (the exclusive/shared lock keeps single-host cleanup
+            // disjoint from any live shared writer).
+            vault.remove_unreferenced_manifests();
         }
-        // Crash recovery (#4): a manifest file written before the
-        // catalog commit is an uncommitted snapshot — drop it so the
-        // vault's on-disk state matches the committed catalog.
-        vault.remove_unreferenced_manifests();
         Ok(vault)
+    }
+
+    /// Whether this vault was opened in shared multi-host mode (#7).
+    #[must_use]
+    pub const fn is_multi_host(&self) -> bool {
+        self.multi_host
+    }
+
+    /// Refresh the in-memory vault registry and snapshot catalog from
+    /// disk, merging any snapshots/catalog rows other hosts committed
+    /// since the last refresh (#7). Cheap when unchanged (two engine
+    /// size stats plus a catalog read only when the JSON changed).
+    ///
+    /// Multi-host readers call this to see snapshots written by other
+    /// hosts; `snapshot` and the read paths (`verify`, `restore`,
+    /// `cat`, `sync`, `scrub`) do it automatically in shared mode.
+    pub fn refresh(&mut self) -> Result<()> {
+        self.store.refresh()?;
+        multihost::refresh_catalog(&self.dir, &mut self.catalog)?;
+        Ok(())
     }
 
     /// Remove `.lim` manifest files under `snapshots/` that no catalog
@@ -641,28 +705,16 @@ impl Vault {
         on_progress: &mut dyn FnMut(SnapshotProgress) -> bool,
     ) -> Result<SnapshotEntry> {
         let started = self.clock_ms();
-        let source_key = canonical_key(source);
-        let prev_bytes: Option<Vec<u8>> = self
-            .catalog
-            .snapshots
-            .iter()
-            .rev()
-            .find(|e| e.source == source_key)
-            .map(|e| self.manifest_bytes(e.seq))
-            .transpose()?;
-
-        let mut config = match opts.profile.as_deref() {
-            Some(name) => WriteConfig::from_profile(name)
-                .ok_or_else(|| VaultError::Corrupt(format!("unknown profile: {name}")))?,
-            None => WriteConfig::default_v0_1(),
-        };
-        config.carry_forward = opts.carry_forward;
-        config.capture_extended_metadata = opts.capture_extended_metadata;
-        if let Some(avg) = opts.avg_chunk_size {
-            config.chunking.avg_chunk_size = avg;
-            config.chunking.min_chunk_size = avg / 4;
-            config.chunking.max_chunk_size = avg.saturating_mul(4);
+        // Multi-host (#7): merge other writers' index entries and
+        // catalog rows before choosing the carry-forward base and
+        // consulting the drop registry.
+        if self.multi_host {
+            self.refresh()?;
         }
+        let source_key = canonical_key(source);
+        let prev_bytes = self.previous_manifest(&source_key)?;
+
+        let config = snapshot_config(opts)?;
         let inline_threshold = u64::from(config.defaults.inline_threshold);
         let (files_total, bytes_total) = scan_pending_totals(source, inline_threshold);
         if !on_progress(SnapshotProgress {
@@ -673,22 +725,12 @@ impl Vault {
         }) {
             return Err(VaultError::Cancelled);
         }
-        let anchor = self.dir.join("vault.idx");
-        let owned = std::mem::take(&mut self.store.index);
-        let shared = Arc::new(owned);
-        let registry: Arc<dyn limnifs_core::drop_registry::DropRegistry> = Arc::clone(&shared) as _;
-        let write_result = limnifs_write::write_against_registry(
-            source,
-            registry,
-            prev_bytes.as_deref().map(|bytes| (bytes, anchor.as_path())),
-            &config,
-        );
-        self.store.index = Arc::try_unwrap(shared).map_err(|_| {
-            VaultError::Corrupt(
-                "internal: snapshot registry clones leaked the vault index".to_string(),
-            )
-        })?;
-        let artifact = write_result?;
+        // Refresh once more immediately before the dedup consult:
+        // another host may have committed while we scanned.
+        if self.multi_host {
+            self.store.refresh()?;
+        }
+        let artifact = self.write_against_vault(source, prev_bytes.as_deref(), &config)?;
         // The write artifact is still in memory here: a cancellation
         // observed at completion leaves the vault untouched.
         if !on_progress(SnapshotProgress {
@@ -700,34 +742,93 @@ impl Vault {
             return Err(VaultError::Cancelled);
         }
         let placement = self.placement_for(&artifact.slabs, opts.slab_storage_class);
-        let (new_slabs, new_drops) = self.commit_artifact(&artifact, &placement)?;
-        let vault_ref = self.store.index.vault_ref();
-        let (thin_manifest, merkle_root) =
-            limnifs_core::vault::rewrite_as_thin(&artifact.bytes, &vault_ref)?;
-        let root_hex = hex(merkle_root.as_bytes());
+        let registrations = Self::slab_registrations(&artifact, &placement);
+        self.write_artifact_files(&artifact)?;
 
-        let seq = self.catalog.snapshots.last().map_or(1, |e| e.seq + 1);
+        // Short critical section: orders the engine CAS index commit,
+        // manifest write, and catalog write across hosts. Compression
+        // and slab writes happened outside it.
+        let catalog_lock = multihost::CatalogLock::acquire(&self.dir)?;
+        let commit = self
+            .store
+            .commit_snapshot_with_retry(&registrations, &mut |vault_ref| {
+                let (_, root) = limnifs_core::vault::rewrite_as_thin(&artifact.bytes, vault_ref)?;
+                Ok(*root.as_bytes())
+            })?;
+        let entry = self.record_snapshot(&artifact, &commit, opts, started, source_key, tag)?;
+        drop(catalog_lock);
+        self.store.checkpoint()?;
+        Ok(entry)
+    }
+
+    /// Previous snapshot manifest for the same canonical source, if
+    /// any (carry-forward base), from the refreshed catalog.
+    fn previous_manifest(&self, source_key: &str) -> Result<Option<Vec<u8>>> {
+        self.catalog
+            .snapshots
+            .iter()
+            .rev()
+            .find(|e| e.source == source_key)
+            .map(|e| self.manifest_bytes(e.seq))
+            .transpose()
+    }
+
+    /// Run the engine writer against the refreshed vault registry. The
+    /// registry is consulted for every drop, so drops committed by any
+    /// prior snapshot (including other hosts in multi-host mode) are
+    /// referenced rather than recompressed.
+    fn write_against_vault(
+        &mut self,
+        source: &Path,
+        prev_bytes: Option<&[u8]>,
+        config: &WriteConfig,
+    ) -> Result<limnifs_write::WriteArtifact> {
+        let anchor = self.dir.join("vault.idx");
+        let owned = std::mem::take(&mut self.store.index);
+        let shared = Arc::new(owned);
+        let registry: Arc<dyn limnifs_core::drop_registry::DropRegistry> = Arc::clone(&shared) as _;
+        let write_result = limnifs_write::write_against_registry(
+            source,
+            registry,
+            prev_bytes.map(|bytes| (bytes, anchor.as_path())),
+            config,
+        );
+        self.store.index = Arc::try_unwrap(shared).map_err(|_| {
+            VaultError::Corrupt(
+                "internal: snapshot registry clones leaked the vault index".to_string(),
+            )
+        })?;
+        Ok(write_result?)
+    }
+
+    /// Finish a committed snapshot under the held catalog lock: write
+    /// the thin manifest (and signature sidecar), assign the next
+    /// sequence number in the merged catalog, and persist the catalog.
+    fn record_snapshot(
+        &mut self,
+        artifact: &limnifs_write::WriteArtifact,
+        commit: &limnifs_core::vault::SnapshotCommit,
+        opts: &SnapshotOptions,
+        started: u64,
+        source_key: String,
+        tag: &str,
+    ) -> Result<SnapshotEntry> {
+        let (thin_manifest, merkle_root) =
+            limnifs_core::vault::rewrite_as_thin(&artifact.bytes, &commit.vault_ref)?;
+        let root_hex = hex(merkle_root.as_bytes());
+        let (blob, root_inode) = parse_manifest(&thin_manifest)?;
+        let summary = query::size_summary(&blob, root_inode)?;
+
+        let mut catalog = multihost::load_catalog(&self.dir)?;
+        multihost::merge_catalog(&self.dir, &mut catalog, &self.catalog);
+        multihost::reconcile_collisions(&self.dir, &mut catalog)?;
+        let seq = multihost::next_seq(&self.dir, &catalog);
         let manifest_name = format!("{seq:08}-{root_hex}.lim");
         atomic_write(
             &self.dir.join(SNAPSHOTS_DIR).join(&manifest_name),
             &thin_manifest,
         )?;
-        let signature = if let Some(identity) = &opts.signing {
-            let bundle = crate::vaultkeys::sign_manifest(identity, &thin_manifest)?;
-            let sig_name = format!("{manifest_name}.sig");
-            atomic_write(
-                &self.dir.join(SNAPSHOTS_DIR).join(&sig_name),
-                &bundle.to_limsig(),
-            )?;
-            crate::vaultkeys::register_signer(self.dir(), &identity.public_key())?;
-            Some(sig_name)
-        } else {
-            None
-        };
-
-        let (blob, root_inode) = parse_manifest(&thin_manifest)?;
-        let summary = query::size_summary(&blob, root_inode)?;
-
+        let signature = self.write_signature(opts, &manifest_name, &thin_manifest)?;
         let entry = SnapshotEntry {
             seq,
             root: root_hex,
@@ -735,17 +836,40 @@ impl Vault {
             tag: tag.to_string(),
             source: source_key,
             manifest: manifest_name,
-            new_slabs,
-            new_drops,
+            new_slabs: commit.new_slabs as u64,
+            new_drops: commit.new_drops as u64,
             logical_bytes: summary.logical_bytes,
             regular_files: summary.regular_files,
             duration_ms: self.clock_ms().saturating_sub(started),
             signature,
         };
-        self.catalog.snapshots.push(entry.clone());
-        self.write_catalog()?;
-        self.store.checkpoint()?;
+        catalog.snapshots.push(entry.clone());
+        catalog
+            .snapshots
+            .sort_by(|a, b| (a.seq, a.manifest.as_str()).cmp(&(b.seq, b.manifest.as_str())));
+        multihost::save_catalog(&self.dir, &catalog)?;
+        self.catalog = catalog;
         Ok(entry)
+    }
+
+    /// Sign the thin manifest and pin the signer when configured.
+    fn write_signature(
+        &self,
+        opts: &SnapshotOptions,
+        manifest_name: &str,
+        thin_manifest: &[u8],
+    ) -> Result<Option<String>> {
+        let Some(identity) = &opts.signing else {
+            return Ok(None);
+        };
+        let bundle = crate::vaultkeys::sign_manifest(identity, thin_manifest)?;
+        let sig_name = format!("{manifest_name}.sig");
+        atomic_write(
+            &self.dir.join(SNAPSHOTS_DIR).join(&sig_name),
+            &bundle.to_limsig(),
+        )?;
+        crate::vaultkeys::register_signer(self.dir(), &identity.public_key())?;
+        Ok(Some(sig_name))
     }
 
     /// Storage class for each freshly written slab: the last
@@ -766,16 +890,12 @@ impl Vault {
         placement
     }
 
-    /// Persist freshly written slabs and register them in the vault
-    /// index with the storage classes from the placement hints.
-    fn commit_artifact(
-        &mut self,
+    /// Build the engine snapshot registrations (slab record + drop ids)
+    /// with storage classes from the placement-hint pipeline.
+    fn slab_registrations(
         artifact: &limnifs_write::WriteArtifact,
         placement: &std::collections::BTreeMap<SlabId, u8>,
-    ) -> Result<(u64, u64)> {
-        // Route the placement through the engine's slab-hint pipeline:
-        // the classifier produces `SlabHintEntry` rows whose
-        // storage_class feeds the vault-index record.
+    ) -> Vec<SnapshotSlabRegistration> {
         let classifier_map = Arc::new(placement.clone());
         let classifier = limnifs_write::slab_hints::SlabHintClassifier(Arc::new(
             move |slab_id: &SlabId, slab_len: u64| {
@@ -795,32 +915,39 @@ impl Vault {
             .iter()
             .map(|entry| (entry.slab_id, entry.storage_class))
             .collect();
-        let mut new_slabs = 0u64;
-        let mut new_drops = 0u64;
+        artifact
+            .slabs
+            .iter()
+            .map(|slab| {
+                let class = hint_classes
+                    .get(&slab.id)
+                    .copied()
+                    .unwrap_or(STORAGE_CLASS_HOT);
+                let storage_class = if class == STORAGE_CLASS_HOT {
+                    None
+                } else {
+                    Some(class)
+                };
+                SnapshotSlabRegistration {
+                    slab_id: slab.id,
+                    record: VaultSlabRecord {
+                        locators: vec![slab.locator.clone()],
+                        storage_class,
+                    },
+                    drop_ids: slab.drop_ids.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Persist freshly written slabs and the metadata sidecar. Names
+    /// are content-addressed, so the write is idempotent: concurrent
+    /// hosts may race on the same path with identical bytes and the
+    /// unique-temp rename leaves a complete file either way.
+    fn write_artifact_files(&self, artifact: &limnifs_write::WriteArtifact) -> Result<()> {
         for slab in &artifact.slabs {
             let fname = slab.locator.rsplit(['/', ':']).next().unwrap_or("slab.bin");
-            let slab_path = self.dir.join(fname);
-            if !slab_path.exists() {
-                fs::write(&slab_path, &slab.bytes)?;
-            }
-            let class = hint_classes
-                .get(&slab.id)
-                .copied()
-                .unwrap_or(STORAGE_CLASS_HOT);
-            let storage_class = if class == STORAGE_CLASS_HOT {
-                None
-            } else {
-                Some(class)
-            };
-            let record = VaultSlabRecord {
-                locators: vec![slab.locator.clone()],
-                storage_class,
-            };
-            let before = self.store.index.slab_count();
-            new_drops += self.store.register_slab(slab.id, record, &slab.drop_ids)? as u64;
-            if self.store.index.slab_count() > before {
-                new_slabs += 1;
-            }
+            write_content_addressed(&self.dir.join(fname), &slab.bytes)?;
         }
         if let Some(sidecar) = &artifact.metadata_sidecar {
             let fname = sidecar
@@ -828,12 +955,9 @@ impl Vault {
                 .rsplit(['/', ':'])
                 .next()
                 .unwrap_or("metadata.bin");
-            let meta_path = self.dir.join(fname);
-            if !meta_path.exists() {
-                fs::write(&meta_path, &sidecar.bytes)?;
-            }
+            write_content_addressed(&self.dir.join(fname), &sidecar.bytes)?;
         }
-        Ok((new_slabs, new_drops))
+        Ok(())
     }
 
     /// Thin manifest bytes for a snapshot. Signed snapshots are
@@ -841,7 +965,7 @@ impl Vault {
     /// before the bytes are returned, so restore/verify/prune all
     /// fail loudly on a tampered manifest or signature.
     pub fn manifest_bytes(&self, seq: u64) -> Result<Vec<u8>> {
-        let entry = self.entry(seq)?;
+        let entry = self.entry_owned(seq)?;
         let manifest_dir = self.dir.join(SNAPSHOTS_DIR);
         let bytes = fs::read(manifest_dir.join(&entry.manifest))?;
         if let Some(sig_name) = &entry.signature {
@@ -856,12 +980,20 @@ impl Vault {
         Ok(bytes)
     }
 
-    fn entry(&self, seq: u64) -> Result<&SnapshotEntry> {
-        self.catalog
-            .snapshots
-            .iter()
-            .find(|e| e.seq == seq)
-            .ok_or(VaultError::SnapshotNotFound(seq))
+    /// Look up a catalog row by sequence number, falling back to the
+    /// on-disk catalog for a snapshot another host committed after our
+    /// last in-memory refresh (#7).
+    fn entry_owned(&self, seq: u64) -> Result<SnapshotEntry> {
+        if let Some(entry) = self.catalog.snapshots.iter().find(|e| e.seq == seq) {
+            return Ok(entry.clone());
+        }
+        if self.multi_host {
+            let disk = multihost::load_catalog(&self.dir)?;
+            if let Some(entry) = disk.snapshots.into_iter().find(|e| e.seq == seq) {
+                return Ok(entry);
+            }
+        }
+        Err(VaultError::SnapshotNotFound(seq))
     }
 
     /// Vault status: counts, bytes on disk, per-tier bytes,
@@ -1522,6 +1654,9 @@ impl Vault {
         seq: Option<u64>,
         sample: Option<(u64, usize)>,
     ) -> Result<VerifyOutcome> {
+        if self.multi_host {
+            self.refresh()?;
+        }
         let seq = seq.or_else(|| self.latest().map(|e| e.seq)).unwrap_or(0);
         let manifest = self.manifest_bytes(seq)?;
         let (blob, root_inode) = parse_manifest(&manifest)?;
@@ -1578,11 +1713,14 @@ impl Vault {
         opts: &crate::scrub::ScrubOptions,
     ) -> Result<crate::scrub::ScrubReport> {
         use crate::scrub::ScrubMode;
+        if self.multi_host {
+            self.refresh()?;
+        }
         let seq = opts
             .seq
             .or_else(|| self.latest().map(|e| e.seq))
             .unwrap_or(0);
-        let root = self.entry(seq)?.root.clone();
+        let root = self.entry_owned(seq)?.root;
         let manifest = self.manifest_bytes(seq)?;
         if opts.mode == ScrubMode::Hashes {
             let check =
@@ -1877,6 +2015,9 @@ impl Vault {
         dest: &Path,
         opts: &RestoreOptions,
     ) -> Result<RestoreReport> {
+        if self.multi_host {
+            self.refresh()?;
+        }
         let manifest = self.manifest_bytes(seq)?;
         let (blob, root_inode) = parse_manifest(&manifest)?;
         let paths = query::path_map(&blob, root_inode)?;
@@ -1898,6 +2039,9 @@ impl Vault {
     /// Stream one file's bytes from a snapshot to `out` without
     /// materializing anything (`limnium cat`, #19).
     pub fn cat<W: Write>(&mut self, seq: u64, path: &str, out: &mut W) -> Result<u64> {
+        if self.multi_host {
+            self.refresh()?;
+        }
         let manifest = self.manifest_bytes(seq)?;
         let (blob, root_inode) = parse_manifest(&manifest)?;
         let paths = query::path_map(&blob, root_inode)?;
@@ -1952,6 +2096,9 @@ impl Vault {
         dest: &Path,
         delete: bool,
     ) -> Result<crate::pit::SyncReport> {
+        if self.multi_host {
+            self.refresh()?;
+        }
         let from_manifest = self.manifest_bytes(from)?;
         let (from_blob, from_root) = parse_manifest(&from_manifest)?;
         let from_paths = query::path_map(&from_blob, from_root)?;
@@ -2330,9 +2477,7 @@ impl Vault {
     }
 
     fn write_catalog(&self) -> Result<()> {
-        let text = serde_json::to_string_pretty(&self.catalog)?;
-        atomic_write(&self.dir.join(CATALOG_FILE), text.as_bytes())?;
-        Ok(())
+        multihost::save_catalog(&self.dir, &self.catalog)
     }
 }
 
@@ -2485,7 +2630,13 @@ fn canonical_key(path: &Path) -> String {
 fn is_vault_metadata(name: &str) -> bool {
     if matches!(
         name,
-        "vault.idx" | "vault.wal" | "vault.lock" | "limnium.lock" | "vault.sock" | "vault.toml"
+        "vault.idx"
+            | "vault.wal"
+            | "vault.lock"
+            | "limnium.lock"
+            | "catalog.lock"
+            | "vault.sock"
+            | "vault.toml"
     ) {
         return true;
     }
@@ -2505,15 +2656,13 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Atomic file replace: write a sibling temp file, fsync, rename.
+/// Atomic file replace: write a unique sibling temp file, fsync, rename.
+/// The unique temp name makes concurrent multi-host writers safe (they
+/// never share a temp path; the rename is atomic).
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
+    let tmp = unique_temp_sibling(path);
     {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)?;
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
@@ -2524,6 +2673,51 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn unique_temp_sibling(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let name = path
+        .file_name()
+        .map_or_else(|| "tmp".to_string(), |v| v.to_string_lossy().to_string());
+    path.with_file_name(format!(".{name}.{}-{n}-{nanos}.tmp", std::process::id()))
+}
+
+/// Write a content-addressed file (slab / metadata sidecar) atomically
+/// and idempotently: an existing file is left alone; a racing writer
+/// writes a unique temp and renames it into place (identical bytes).
+fn write_content_addressed(path: &Path, bytes: &[u8]) -> Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+    let tmp = unique_temp_sibling(path);
+    {
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        file.write_all(bytes)?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Build the engine write config from snapshot options.
+fn snapshot_config(opts: &SnapshotOptions) -> Result<WriteConfig> {
+    let mut config = match opts.profile.as_deref() {
+        Some(name) => WriteConfig::from_profile(name)
+            .ok_or_else(|| VaultError::Corrupt(format!("unknown profile: {name}")))?,
+        None => WriteConfig::default_v0_1(),
+    };
+    config.carry_forward = opts.carry_forward;
+    config.capture_extended_metadata = opts.capture_extended_metadata;
+    if let Some(avg) = opts.avg_chunk_size {
+        config.chunking.avg_chunk_size = avg;
+        config.chunking.min_chunk_size = avg / 4;
+        config.chunking.max_chunk_size = avg.saturating_mul(4);
+    }
+    Ok(config)
 }
 
 /// Kind of a tree node, shared by IPC consumers.
@@ -2782,6 +2976,19 @@ mod metadata_tests {
         assert!(is_vault_metadata("tiers.json"), "tier state is metadata");
         assert!(is_vault_metadata("catalog.json"), "catalog is metadata");
         assert!(is_vault_metadata("vault.idx"), "index is metadata");
+        assert!(is_vault_metadata("vault.wal"), "WAL is metadata");
+        assert!(
+            is_vault_metadata("vault.lock"),
+            "engine CAS lock is metadata"
+        );
+        assert!(
+            is_vault_metadata("limnium.lock"),
+            "product writer lock is metadata"
+        );
+        assert!(
+            is_vault_metadata("catalog.lock"),
+            "product catalog lock is metadata"
+        );
         assert!(
             is_vault_metadata("daemon.json"),
             "daemon config is metadata"

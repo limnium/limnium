@@ -307,6 +307,12 @@ enum Cmd {
         /// Ed25519 signing identity (PKCS#8 PEM) for the thin manifest.
         #[arg(long, env = "LIMNIUM_SIGNING_KEY")]
         signing_key: Option<PathBuf>,
+        /// Multi-host shared-vault mode (#7): coordinate with other
+        /// hosts snapshotting into the same vault through the engine
+        /// CAS oplog and shared `limnium.lock` instead of taking the
+        /// exclusive single-writer lock.
+        #[arg(long)]
+        multi_host: bool,
     },
     /// Vault encryption keys: recipients, envelopes, rotation.
     Key {
@@ -1009,6 +1015,7 @@ fn backup_cmd(
     chunk_kb: Option<u32>,
     profile: Option<String>,
     signing_key: Option<&Path>,
+    multi_host: bool,
 ) -> CmdResult {
     let signing = signing_key.map(SigningIdentity::load).transpose()?;
     let opts = SnapshotOptions {
@@ -1017,7 +1024,7 @@ fn backup_cmd(
         signing,
         ..SnapshotOptions::default()
     };
-    with_vault(vault_dir, |vault| -> CmdResult {
+    with_vault_mode(vault_dir, multi_host, |vault| -> CmdResult {
         vault
             .snapshot(source, tag, &opts)
             .map(|entry| serde_json::to_value(&entry).expect("entry serializes"))
@@ -1031,6 +1038,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd) -> CmdResult {
         chunk_kb,
         profile,
         signing_key,
+        multi_host,
     } = cmd
     else {
         return Err(limnium_core::VaultError::Corrupt(
@@ -1044,6 +1052,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd) -> CmdResult {
         chunk_kb,
         profile,
         signing_key.as_deref(),
+        multi_host,
     )
 }
 
@@ -1393,7 +1402,19 @@ fn pit_daemon_request(cmd: &Cmd) -> Result<Request, String> {
 }
 
 fn with_vault(vault_dir: &Path, f: impl FnOnce(&mut Vault) -> CmdResult) -> CmdResult {
-    let mut vault = Vault::open(vault_dir)?;
+    with_vault_mode(vault_dir, false, f)
+}
+
+fn with_vault_mode(
+    vault_dir: &Path,
+    multi_host: bool,
+    f: impl FnOnce(&mut Vault) -> CmdResult,
+) -> CmdResult {
+    let mut vault = if multi_host {
+        Vault::open_multi_host(vault_dir)?
+    } else {
+        Vault::open(vault_dir)?
+    };
     let value = f(&mut vault)?;
     vault.checkpoint()?;
     Ok(value)

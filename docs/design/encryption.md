@@ -61,7 +61,7 @@ zero-knowledge claims):
 | Vault index | `vault.idx`, `vault.wal` | **Plaintext**: slab ids, drop ids (BLAKE3 of plaintext — leaks content equality), locators, storage class. Plan: encrypt slab-index entries (or store only opaque ids) once the engine supports sealed slabs and encrypted metadata. |
 | Catalog | `catalog.json` | **Plaintext**: snapshot seq/root, timestamps, tag, source path, counts, sizes, signature sidecar name. |
 | Key metadata | `keys/state.json`, keys/`<recipient>.json`, keys/`signers.json` | **Plaintext by design**: algorithm names, generation, timestamps, recipient public keys/ids, ephemeral public key, wrapped-key ciphertext, pinned signer public keys. No secret key material. |
-| Journal / lock / daemon config | `journal.log`, `limnium.lock`, `vault.lock`, `daemon.json` | Operational metadata; keep free of file contents. |
+| Journal / lock / daemon config | `journal.log`, `limnium.lock`, `vault.lock`, `catalog.lock`, `daemon.json` | Operational metadata; keep free of file contents. |
 
 Minimization already enforced:
 

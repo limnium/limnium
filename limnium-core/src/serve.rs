@@ -972,6 +972,7 @@ fn is_reserved_name(name: &str) -> bool {
             | "vault.wal"
             | "vault.lock"
             | "limnium.lock"
+            | "catalog.lock"
             | "vault.sock"
             | "catalog.json"
             | "journal.log"
