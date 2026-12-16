@@ -438,7 +438,15 @@ impl Vault {
         let lock = if multi_host {
             LockGuard::acquire_shared(&lock_path)?
         } else {
-            LockGuard::acquire(&lock_path)?
+            let lock = LockGuard::acquire(&lock_path)?;
+            // The engine's `vault.lock` is a create-new marker removed
+            // only by Drop, so a SIGKILL mid-commit leaves it behind.
+            // We hold the product exclusive single-writer lock, so any
+            // leftover marker is from a dead process and must not
+            // block crash recovery. (Multi-host mode shares the lock
+            // with other live hosts, so it cannot clear it blindly.)
+            let _ = fs::remove_file(dir.join("vault.lock"));
+            lock
         };
         let store = VaultStore::open(dir)?;
         let mut catalog = multihost::load_catalog(dir)?;
