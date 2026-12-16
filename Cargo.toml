@@ -50,7 +50,10 @@ limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 # `http` enables the engine's range-streaming HttpLocator (#2 tiered
 # locator); it is pure std TCP, no new dependency.
 limnifs-core = { version = "0.3.68", features = ["http"] }
-limnifs-write = "0.3.68"
+# `xattr` turns on host extended-attribute capture (macOS com.apple.*
+# resource forks/FinderInfo, user.* xattrs) during snapshot surveys
+# (#19, #23). The crate is MIT/Apache-2.0 and pure Rust.
+limnifs-write = { version = "0.3.68", features = ["xattr"] }
 limnifs-format = "0.3.68"
 clap = { version = "4.5", features = ["derive", "string", "env"] }
 serde = { version = "1.0", features = ["derive"] }

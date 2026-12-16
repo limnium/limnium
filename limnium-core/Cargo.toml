@@ -17,5 +17,31 @@ serde_json.workspace = true
 thiserror.workspace = true
 fs2.workspace = true
 
+# Restore-side xattr materialization (#19, #23). `xattr` is
+# MIT/Apache-2.0, pure Rust, Unix-only; non-Unix targets report host
+# xattrs as lossy in the fidelity report instead.
+[target.'cfg(unix)'.dependencies]
+xattr = "1"
+
+# macOS BSD file flags (`chflags`) for restore fidelity (#19). libc is
+# MIT/Apache-2.0; the calls are small audited `unsafe` blocks in
+# `src/fidelity.rs` (workspace denies unsafe globally).
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+# Windows FILE_ATTRIBUTE_* restoration (`SetFileAttributesW`, #23).
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
+
+# Test-only platform crates for building fidelity fixtures.
+[target.'cfg(unix)'.dev-dependencies]
+xattr = "1"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true
