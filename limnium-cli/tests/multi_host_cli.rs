@@ -42,9 +42,10 @@ fn run_bin(args: &[&str], vault: &Path) -> Output {
 fn assert_ok(out: &Output, what: &str) {
     assert!(
         out.status.success(),
-        "{what} failed ({}): {}",
+        "{what} failed ({}): stderr: {} stdout: {}",
         out.status,
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
     );
 }
 
