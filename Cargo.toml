@@ -44,10 +44,12 @@ limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 # (taxi extract 64 -> 395 MiB/s), and the archive-tier create budget
 # (max-ratio ~2x faster at +0.5/+0.7 pp); 0.3.67 emits LMSK v2 seekable
 # containers with per-frame BLAKE3 commitments (#58), adds the vault
-# snapshot progress callback + cancellation (#57), and EROFS export.
-limnifs-core = "0.3.67"
-limnifs-write = "0.3.67"
-limnifs-format = "0.3.67"
+# snapshot progress callback + cancellation (#57), and EROFS export;
+# 0.3.68 adds solid-window group drops for max-ratio (+2.5/+5.2 pp on
+# php/linux) and read-path decode caching fixes.
+limnifs-core = "0.3.68"
+limnifs-write = "0.3.68"
+limnifs-format = "0.3.68"
 clap = { version = "4.5", features = ["derive", "string", "env"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
