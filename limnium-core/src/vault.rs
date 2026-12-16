@@ -25,27 +25,32 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use limnifs_core::cursor::ManifestCursor;
+use limnifs_core::drop_registry::DropRegistry as _;
 use limnifs_core::locator::LocatorEntry;
 use limnifs_core::metadata::MetadataBlob;
 use limnifs_core::query;
-use limnifs_core::slab_hints::{SlabHintEntry, SlabHints, STORAGE_CLASS_COLD};
+use limnifs_core::slab_hints::{SlabHintEntry, SlabHints, STORAGE_CLASS_COLD, STORAGE_CLASS_HOT};
 use limnifs_core::slab_index::{SlabIndex, SlabIndexEntry};
 use limnifs_core::slab_store::SlabStore;
-use limnifs_core::vault::{VaultReverseIndex, VaultSlabSource, VaultStore};
+use limnifs_core::vault::{VaultReverseIndex, VaultSlabRecord, VaultStore};
 use limnifs_core::{parse_metadata_blob, verify};
 use limnifs_format::{DropId, SlabId};
-use limnifs_write::{commit_vault_snapshot_with_progress, WriteConfig, WriteProgress};
+use limnifs_write::{WriteConfig, WriteProgress};
 use serde::{Deserialize, Serialize};
 
 use crate::cost::{self, CostConfig, CostsReport, PriceTable, StorageClass};
 use crate::error::{Result, VaultError};
+use crate::hydrate::HydrationCache;
+use crate::locator::{LocatorRegistry, LocatorSlabSource, LocatorStatsSnapshot, TieredLocator};
 use crate::lock::LockGuard;
 use crate::restore::{materialize, RestoreReport};
 use crate::retention::{keep_set, RetentionPolicy};
+use crate::tier::{effective_class, CostEstimate, RetrievalTier, TierConfig};
 use crate::tierpolicy::{
     self, TierApplyReport, TierClass, TierPlan, TierSlab, TierState, TierSummary, WarmBackReport,
     WarmBackSelect,
 };
+use crate::tombstone::{encode_slab_id, Tombstone, TombstoneManifest};
 use crate::vault_config::VaultConfig;
 
 const LOCK_FILE: &str = "vault.lock";
@@ -53,6 +58,12 @@ const CATALOG_FILE: &str = "catalog.json";
 const SNAPSHOTS_DIR: &str = "snapshots";
 const JOURNAL_FILE: &str = "journal.log";
 const CATALOG_VERSION: u32 = 1;
+const HYDRATION_DIR: &str = "hydration";
+/// Default disk-backed hydration cache capacity (64 MiB).
+pub const DEFAULT_HYDRATION_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Injectable clock (unix milliseconds) for deterministic tests.
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// One snapshot in the vault catalog.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -177,6 +188,14 @@ pub struct VaultStatusReport {
     /// Bytes held by slab files on disk.
     pub slab_bytes: u64,
     pub latest: Option<SnapshotEntry>,
+    /// Bytes of tombstoned slabs still awaiting their billable horizon.
+    pub pending_reclaim_bytes: u64,
+    /// Number of tombstoned slabs awaiting GC.
+    pub tombstones: usize,
+    /// Bytes live in each storage class (effective: unhinted = hot).
+    pub hot_bytes: u64,
+    pub warm_bytes: u64,
+    pub cold_bytes: u64,
     /// Parsed `vault.toml` (#4); defaults when the file is absent.
     pub vault_config: VaultConfig,
     /// Tier schedule, effective bytes per class, and monthly cost
@@ -189,6 +208,11 @@ pub struct Vault {
     store: VaultStore,
     catalog: Catalog,
     _lock: LockGuard,
+    tier: TierConfig,
+    max_retrieval_tier: Option<RetrievalTier>,
+    registry: LocatorRegistry,
+    hydration: Arc<HydrationCache>,
+    clock: Clock,
 }
 
 /// Outcome of a BLAKE3 drop verification: run stats plus the
@@ -314,11 +338,22 @@ impl Vault {
                 snapshots: Vec::new(),
             }
         };
+        let tier = TierConfig::load(dir)?;
+        let max_retrieval_tier = tier.max_retrieval_tier;
+        let hydration = Arc::new(HydrationCache::open(
+            &dir.join(HYDRATION_DIR),
+            DEFAULT_HYDRATION_CAPACITY_BYTES,
+        )?);
         let vault = Self {
             dir: dir.to_path_buf(),
             store,
             catalog,
             _lock: lock,
+            tier,
+            max_retrieval_tier,
+            registry: LocatorRegistry::for_vault(dir),
+            hydration,
+            clock: Arc::new(now_ms),
         };
         if !is_vault {
             vault.write_catalog()?;
@@ -356,6 +391,116 @@ impl Vault {
         &self.dir
     }
 
+    /// The vault's tier / placement configuration.
+    #[must_use]
+    pub fn tier_config(&self) -> &TierConfig {
+        &self.tier
+    }
+
+    /// Replace and persist the tier config (`<vault>/tier.json`).
+    pub fn set_tier_config(&mut self, config: TierConfig) -> Result<()> {
+        config.validate()?;
+        config.save(&self.dir)?;
+        self.max_retrieval_tier = config.max_retrieval_tier;
+        self.tier = config;
+        Ok(())
+    }
+
+    /// Runtime override for the retrieval-tier ceiling (CLI
+    /// `--max-retrieval-tier`); `None` falls back to the configured
+    /// value.
+    pub fn set_max_retrieval_tier(&mut self, ceiling: Option<RetrievalTier>) {
+        self.max_retrieval_tier = ceiling;
+    }
+
+    /// Effective retrieval-tier ceiling: runtime override, then config.
+    #[must_use]
+    pub fn effective_max_retrieval_tier(&self) -> Option<RetrievalTier> {
+        self.max_retrieval_tier.or(self.tier.max_retrieval_tier)
+    }
+
+    /// Register a locator backend (e.g. a mocked deep archive in tests).
+    pub fn register_locator(&mut self, backend: Arc<dyn TieredLocator>, tier: RetrievalTier) {
+        self.registry.register(backend, tier);
+    }
+
+    /// The locator registry (shared per-tier stats included).
+    #[must_use]
+    pub fn registry(&self) -> &LocatorRegistry {
+        &self.registry
+    }
+
+    /// Per-tier locator access counters since the vault opened.
+    #[must_use]
+    pub fn locator_stats(&self) -> LocatorStatsSnapshot {
+        self.registry.stats()
+    }
+
+    /// The vault's disk-backed hydration cache.
+    #[must_use]
+    pub fn hydration_cache(&self) -> Arc<HydrationCache> {
+        Arc::clone(&self.hydration)
+    }
+
+    /// Install an injectable clock (unix ms) for deterministic tests.
+    pub fn set_clock(&mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) {
+        self.clock = Arc::new(clock);
+    }
+
+    fn clock_ms(&self) -> u64 {
+        (self.clock)()
+    }
+
+    /// Every slab id in the vault index, ascending.
+    #[must_use]
+    pub fn slab_ids(&self) -> Vec<SlabId> {
+        self.store.index.slab_ids()
+    }
+
+    /// A slab's recorded storage class (`None` = unhinted/hot).
+    #[must_use]
+    pub fn slab_storage_class(&self, slab_id: &SlabId) -> Option<u8> {
+        self.store
+            .index
+            .slab_record(slab_id)
+            .and_then(|record| record.storage_class)
+    }
+
+    /// Re-point a slab to new locators / storage class, preserving its
+    /// drop mappings (the migration / test setup path for tiered
+    /// placement).
+    pub fn set_slab_placement(
+        &mut self,
+        slab_id: &SlabId,
+        locators: Vec<String>,
+        storage_class: Option<u8>,
+    ) -> Result<()> {
+        if self.store.index.slab_record(slab_id).is_none() {
+            return Err(VaultError::Corrupt(format!(
+                "unknown slab {}",
+                encode_slab_id(slab_id)
+            )));
+        }
+        let mut drops: Vec<[u8; 32]> = Vec::new();
+        self.store.index.for_each_drop(&mut |drop_id, owner| {
+            if owner == *slab_id {
+                drops.push(*drop_id);
+            }
+        });
+        drops.sort_unstable();
+        self.store.apply_prune(&[], &[*slab_id])?;
+        self.store.register_slab(
+            *slab_id,
+            VaultSlabRecord {
+                locators,
+                storage_class,
+            },
+            &drops,
+        )?;
+        self.store.checkpoint()?;
+        Ok(())
+    }
+
     /// Journal path for the daemon's change recorder.
     #[must_use]
     pub fn journal_path(&self) -> PathBuf {
@@ -391,11 +536,11 @@ impl Vault {
 
     /// [`Vault::snapshot`] with live progress and cancellation (#57).
     ///
-    /// `on_progress` receives engine [`SnapshotProgress`] updates while
-    /// files are compressed and returns `true` to continue or `false`
-    /// to cancel. A cancelled run returns [`VaultError::Cancelled`]
-    /// and leaves the vault untouched — no manifest, no catalog entry,
-    /// no new slab; prior snapshots remain restorable.
+    /// `on_progress` receives [`SnapshotProgress`] updates while files
+    /// are compressed and returns `true` to continue or `false` to
+    /// cancel. A cancelled run returns [`VaultError::Cancelled`] and
+    /// leaves the vault untouched — no manifest, no catalog entry, no
+    /// new slab; prior snapshots remain restorable.
     pub fn snapshot_with_progress(
         &mut self,
         source: &Path,
@@ -403,7 +548,7 @@ impl Vault {
         opts: &SnapshotOptions,
         on_progress: &mut dyn FnMut(SnapshotProgress) -> bool,
     ) -> Result<SnapshotEntry> {
-        let started = now_ms();
+        let started = self.clock_ms();
         let source_key = canonical_key(source);
         let prev_bytes: Option<Vec<u8>> = self
             .catalog
@@ -426,38 +571,57 @@ impl Vault {
             config.chunking.min_chunk_size = avg / 4;
             config.chunking.max_chunk_size = avg.saturating_mul(4);
         }
-        if let Some(class) = opts.slab_storage_class {
-            // One advisory class for every slab packed by this snapshot;
-            // tiered placement (#2) narrows this per slab later.
-            config.slab_hints = Some(limnifs_write::slab_hints::SlabHintClassifier(Arc::new(
-                move |slab_id, slab_len| {
-                    Some(limnifs_write::slab_hints::hint_entry(
-                        slab_id,
-                        slab_len,
-                        class,
-                        "vault storage class",
-                    ))
-                },
-            )));
+        let inline_threshold = u64::from(config.defaults.inline_threshold);
+        let (files_total, bytes_total) = scan_pending_totals(source, inline_threshold);
+        if !on_progress(SnapshotProgress {
+            files_done: 0,
+            files_total,
+            bytes_done: 0,
+            bytes_total,
+        }) {
+            return Err(VaultError::Cancelled);
         }
-        let mut engine_progress = |progress: WriteProgress| on_progress(progress.into());
-        let out = commit_vault_snapshot_with_progress(
-            &mut self.store,
+        let anchor = self.dir.join("vault.idx");
+        let owned = std::mem::take(&mut self.store.index);
+        let shared = Arc::new(owned);
+        let registry: Arc<dyn limnifs_core::drop_registry::DropRegistry> = Arc::clone(&shared) as _;
+        let write_result = limnifs_write::write_against_registry(
             source,
-            prev_bytes.as_deref(),
+            registry,
+            prev_bytes.as_deref().map(|bytes| (bytes, anchor.as_path())),
             &config,
-            &mut engine_progress,
-        )?;
-        let root_hex = hex(out.merkle_root.as_bytes());
+        );
+        self.store.index = Arc::try_unwrap(shared).map_err(|_| {
+            VaultError::Corrupt(
+                "internal: snapshot registry clones leaked the vault index".to_string(),
+            )
+        })?;
+        let artifact = write_result?;
+        // The write artifact is still in memory here: a cancellation
+        // observed at completion leaves the vault untouched.
+        if !on_progress(SnapshotProgress {
+            files_done: files_total,
+            files_total,
+            bytes_done: bytes_total,
+            bytes_total,
+        }) {
+            return Err(VaultError::Cancelled);
+        }
+        let placement = self.placement_for(&artifact.slabs, opts.slab_storage_class);
+        let (new_slabs, new_drops) = self.commit_artifact(&artifact, &placement)?;
+        let vault_ref = self.store.index.vault_ref();
+        let (thin_manifest, merkle_root) =
+            limnifs_core::vault::rewrite_as_thin(&artifact.bytes, &vault_ref)?;
+        let root_hex = hex(merkle_root.as_bytes());
 
         let seq = self.catalog.snapshots.last().map_or(1, |e| e.seq + 1);
         let manifest_name = format!("{seq:08}-{root_hex}.lim");
         atomic_write(
             &self.dir.join(SNAPSHOTS_DIR).join(&manifest_name),
-            &out.thin_manifest,
+            &thin_manifest,
         )?;
 
-        let (blob, root_inode) = parse_manifest(&out.thin_manifest)?;
+        let (blob, root_inode) = parse_manifest(&thin_manifest)?;
         let summary = query::size_summary(&blob, root_inode)?;
 
         let entry = SnapshotEntry {
@@ -467,16 +631,104 @@ impl Vault {
             tag: tag.to_string(),
             source: source_key,
             manifest: manifest_name,
-            new_slabs: out.new_slabs as u64,
-            new_drops: out.new_drops as u64,
+            new_slabs,
+            new_drops,
             logical_bytes: summary.logical_bytes,
             regular_files: summary.regular_files,
-            duration_ms: now_ms().saturating_sub(started),
+            duration_ms: self.clock_ms().saturating_sub(started),
         };
         self.catalog.snapshots.push(entry.clone());
         self.write_catalog()?;
         self.store.checkpoint()?;
         Ok(entry)
+    }
+
+    /// Storage class for each freshly written slab: the last
+    /// `hot_slabs` slabs of this write are hot, the rest take
+    /// `cold_class`.
+    fn placement_for(
+        &self,
+        slabs: &[limnifs_write::SlabArtifact],
+        slab_storage_class: Option<u8>,
+    ) -> std::collections::BTreeMap<SlabId, u8> {
+        let total = slabs.len();
+        let mut placement = std::collections::BTreeMap::new();
+        for (index, slab) in slabs.iter().enumerate() {
+            let class =
+                slab_storage_class.unwrap_or_else(|| self.tier.placement_class(index, total));
+            placement.insert(slab.id, class);
+        }
+        placement
+    }
+
+    /// Persist freshly written slabs and register them in the vault
+    /// index with the storage classes from the placement hints.
+    fn commit_artifact(
+        &mut self,
+        artifact: &limnifs_write::WriteArtifact,
+        placement: &std::collections::BTreeMap<SlabId, u8>,
+    ) -> Result<(u64, u64)> {
+        // Route the placement through the engine's slab-hint pipeline:
+        // the classifier produces `SlabHintEntry` rows whose
+        // storage_class feeds the vault-index record.
+        let classifier_map = Arc::new(placement.clone());
+        let classifier = limnifs_write::slab_hints::SlabHintClassifier(Arc::new(
+            move |slab_id: &SlabId, slab_len: u64| {
+                classifier_map.get(slab_id).map(|&class| {
+                    limnifs_write::slab_hints::hint_entry(
+                        slab_id,
+                        slab_len,
+                        class,
+                        "limnium-placement",
+                    )
+                })
+            },
+        ));
+        let hint_entries =
+            limnifs_write::slab_hints::build_hint_entries(classifier.0.as_ref(), &artifact.slabs);
+        let hint_classes: std::collections::BTreeMap<SlabId, u8> = hint_entries
+            .iter()
+            .map(|entry| (entry.slab_id, entry.storage_class))
+            .collect();
+        let mut new_slabs = 0u64;
+        let mut new_drops = 0u64;
+        for slab in &artifact.slabs {
+            let fname = slab.locator.rsplit(['/', ':']).next().unwrap_or("slab.bin");
+            let slab_path = self.dir.join(fname);
+            if !slab_path.exists() {
+                fs::write(&slab_path, &slab.bytes)?;
+            }
+            let class = hint_classes
+                .get(&slab.id)
+                .copied()
+                .unwrap_or(STORAGE_CLASS_HOT);
+            let storage_class = if class == STORAGE_CLASS_HOT {
+                None
+            } else {
+                Some(class)
+            };
+            let record = VaultSlabRecord {
+                locators: vec![slab.locator.clone()],
+                storage_class,
+            };
+            let before = self.store.index.slab_count();
+            new_drops += self.store.register_slab(slab.id, record, &slab.drop_ids)? as u64;
+            if self.store.index.slab_count() > before {
+                new_slabs += 1;
+            }
+        }
+        if let Some(sidecar) = &artifact.metadata_sidecar {
+            let fname = sidecar
+                .locator
+                .rsplit(['/', ':'])
+                .next()
+                .unwrap_or("metadata.bin");
+            let meta_path = self.dir.join(fname);
+            if !meta_path.exists() {
+                fs::write(&meta_path, &sidecar.bytes)?;
+            }
+        }
+        Ok((new_slabs, new_drops))
     }
 
     /// Thin manifest bytes for a snapshot.
@@ -495,8 +747,9 @@ impl Vault {
             .ok_or(VaultError::SnapshotNotFound(seq))
     }
 
-    /// Vault status: counts plus the bytes slab files hold on disk,
-    /// the parsed `vault.toml`, and the tier schedule summary.
+    /// Vault status: counts, bytes on disk, per-tier bytes,
+    /// pending-reclaim bytes from tombstones, the parsed `vault.toml`,
+    /// and the tier schedule summary.
     pub fn status(&self) -> Result<VaultStatusReport> {
         let mut slab_bytes = 0u64;
         for entry in fs::read_dir(&self.dir)? {
@@ -510,6 +763,21 @@ impl Vault {
             }
             slab_bytes += entry.metadata()?.len();
         }
+        let mut hot_bytes = 0u64;
+        let mut warm_bytes = 0u64;
+        let mut cold_bytes = 0u64;
+        for slab_id in self.store.index.slab_ids() {
+            let Some(record) = self.store.index.slab_record(&slab_id) else {
+                continue;
+            };
+            let size = self.slab_size_bytes(&slab_id, Some(record));
+            match effective_class(record.storage_class) {
+                limnifs_core::slab_hints::STORAGE_CLASS_HOT => hot_bytes += size,
+                limnifs_core::slab_hints::STORAGE_CLASS_WARM => warm_bytes += size,
+                _ => cold_bytes += size,
+            }
+        }
+        let tombstones = TombstoneManifest::load(&self.dir)?;
         let vault_config = VaultConfig::load_or_default(&self.dir)?;
         let tiers = self.tier_summary()?;
         Ok(VaultStatusReport {
@@ -518,9 +786,36 @@ impl Vault {
             slabs: self.store.index.slab_count(),
             slab_bytes,
             latest: self.latest().cloned(),
+            pending_reclaim_bytes: tombstones.pending_bytes(),
+            tombstones: tombstones.tombstones.len(),
+            hot_bytes,
+            warm_bytes,
+            cold_bytes,
             vault_config,
             tiers,
         })
+    }
+
+    /// Best-effort slab byte size: local file metadata when a `file:`
+    /// locator exists, otherwise the locator backend's length.
+    fn slab_size_bytes(&self, _slab_id: &SlabId, record: Option<&VaultSlabRecord>) -> u64 {
+        let Some(record) = record else {
+            return 0;
+        };
+        for uri in &record.locators {
+            if let Ok(name) = limnifs_core::locator::local_sidecar_name(uri) {
+                let path = self.dir.join(name);
+                if let Ok(meta) = fs::metadata(&path) {
+                    return meta.len();
+                }
+            }
+        }
+        for uri in &record.locators {
+            if let Ok(Some(len)) = self.registry.length(uri) {
+                return len;
+            }
+        }
+        0
     }
 
     /// Shared tiering inputs for every slab in the index: bytes on
@@ -847,12 +1142,14 @@ impl Vault {
             let Some(record) = self.store.index.slab_record(&slab_id) else {
                 continue;
             };
-            let Some(uri) = record.locators.first() else {
-                continue;
-            };
-            let name = limnifs_core::locator::local_sidecar_name(uri)
-                .map_err(|e| VaultError::Corrupt(format!("slab locator: {e}")))?;
-            out.push((slab_id, self.dir.join(name)));
+            for uri in &record.locators {
+                if uri.starts_with("file:") {
+                    let name = limnifs_core::locator::local_sidecar_name(uri)
+                        .map_err(|e| VaultError::Corrupt(format!("slab locator: {e}")))?;
+                    out.push((slab_id, self.dir.join(name)));
+                    break;
+                }
+            }
         }
         Ok(out)
     }
@@ -870,7 +1167,11 @@ impl Vault {
     /// Verify every slab against its `.ec` parity sidecar and repair
     /// up to `m` corrupt or missing shards per slab (#65).
     pub fn repair(&self) -> Result<crate::parity::RepairReport> {
-        crate::parity::repair(self.dir())
+        let report = crate::parity::repair(self.dir())?;
+        // Repairs rewrite slab bytes in place; drop cached ranges so a
+        // later verify/restore reads the repaired slab.
+        let _ = self.hydration.clear();
+        Ok(report)
     }
 
     /// Frame-level (sub-drop, LMSK v2) audit (#58, #22): deterministic
@@ -880,7 +1181,7 @@ impl Vault {
     /// Containers without v2 commitments are counted as
     /// `not_auditable`, never silently skipped.
     pub fn verify_frames(
-        &self,
+        &mut self,
         seq: Option<u64>,
         sample: Option<(u64, usize)>,
         frames_per_drop: usize,
@@ -907,59 +1208,69 @@ impl Vault {
                 .collect(),
             None => ids.into_iter().collect(),
         };
+        let ordered_selected: Vec<DropId> = selected.iter().copied().collect();
+        self.ensure_drop_ceiling(&ordered_selected)?;
+        let needed_slabs: std::collections::BTreeSet<SlabId> = ordered_selected
+            .iter()
+            .filter_map(|drop| self.store.index.slab_of(drop.as_bytes()))
+            .collect();
         let frame_seed = sample.map_or(0, |(seed, _)| seed);
         let mut seen: std::collections::BTreeSet<DropId> = std::collections::BTreeSet::new();
-        for (_, path) in self.slab_paths()? {
-            let bytes = fs::read(&path)?;
-            let view = limnifs_core::slab_reader::parse_slab(&bytes)
-                .map_err(|e| VaultError::Corrupt(format!("slab {}: {e}", path.display())))?;
-            let solid = view.solid_window_offset();
-            for record in view.drop_records() {
-                if !selected.contains(&record.drop_id) {
-                    continue;
-                }
-                seen.insert(record.drop_id);
-                if record.flags & DROP_FLAG_SEEKABLE == 0 {
-                    report.not_auditable += 1;
-                    continue;
-                }
-                let start = solid + record.offset_in_window as usize;
-                let end = start + record.len_in_window as usize;
-                let Some(container) = bytes.get(start..end) else {
-                    report.failed_frames.push(format!(
-                        "{}: container range out of bounds",
-                        record.drop_id.to_text()
-                    ));
-                    continue;
-                };
-                let audited = audit_container(
-                    record.representation.codec,
-                    container,
-                    frame_seed,
-                    frames_per_drop,
-                );
-                match audited {
-                    ContainerAudit::NotAuditable => report.not_auditable += 1,
-                    ContainerAudit::Audited {
-                        verified,
-                        failed_frames,
-                        plaintext_bytes,
-                    } => {
-                        report.drops_audited += 1;
-                        report.frames_verified += verified;
-                        report.plaintext_bytes += plaintext_bytes;
-                        for frame in failed_frames {
-                            report
-                                .failed_frames
-                                .push(format!("{}: frame {frame}", record.drop_id.to_text()));
-                        }
+        self.with_slab_source(|source| {
+            for slab_id in &needed_slabs {
+                let bytes = source.fetch_slab_full(slab_id)?;
+                let view = limnifs_core::slab_reader::parse_slab(&bytes).map_err(|e| {
+                    VaultError::Corrupt(format!("slab {}: {e}", encode_slab_id(slab_id)))
+                })?;
+                let solid = view.solid_window_offset();
+                for record in view.drop_records() {
+                    if !selected.contains(&record.drop_id) {
+                        continue;
                     }
-                    ContainerAudit::Corrupt(reason) => report
-                        .failed_frames
-                        .push(format!("{}: {reason}", record.drop_id.to_text())),
+                    seen.insert(record.drop_id);
+                    if record.flags & DROP_FLAG_SEEKABLE == 0 {
+                        report.not_auditable += 1;
+                        continue;
+                    }
+                    let start = solid + record.offset_in_window as usize;
+                    let end = start + record.len_in_window as usize;
+                    let Some(container) = bytes.get(start..end) else {
+                        report.failed_frames.push(format!(
+                            "{}: container range out of bounds",
+                            record.drop_id.to_text()
+                        ));
+                        continue;
+                    };
+                    let audited = audit_container(
+                        record.representation.codec,
+                        container,
+                        frame_seed,
+                        frames_per_drop,
+                    );
+                    match audited {
+                        ContainerAudit::NotAuditable => report.not_auditable += 1,
+                        ContainerAudit::Audited {
+                            verified,
+                            failed_frames,
+                            plaintext_bytes,
+                        } => {
+                            report.drops_audited += 1;
+                            report.frames_verified += verified;
+                            report.plaintext_bytes += plaintext_bytes;
+                            for frame in failed_frames {
+                                report
+                                    .failed_frames
+                                    .push(format!("{}: frame {frame}", record.drop_id.to_text()));
+                            }
+                        }
+                        ContainerAudit::Corrupt(reason) => report
+                            .failed_frames
+                            .push(format!("{}: {reason}", record.drop_id.to_text())),
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
         // A selected drop with no slab record is an integrity anomaly
         // (drop-level verify reports it absent too) — fail loudly.
         for id in selected.difference(&seen) {
@@ -996,17 +1307,17 @@ impl Vault {
             });
         }
         let universe = ids.len();
+        let plan = sample.map(|(seed, count)| verify::sample_plan(seed, universe, count));
+        let selected: Vec<DropId> = match &plan {
+            Some(indices) => indices.iter().map(|&i| ids[i]).collect(),
+            None => ids.clone(),
+        };
+        self.ensure_drop_ceiling(&selected)?;
         self.with_slab_source(|source| {
-            let (report, mut drops) = if let Some((seed, count)) = sample {
-                let plan = verify::sample_plan(seed, universe, count);
-                let sample_ids: Vec<DropId> = plan.iter().map(|&i| ids[i]).collect();
-                let report = verify::verify_drops(source, &sample_ids);
-                let prefixes: Vec<u64> = plan.into_iter().map(|i| drop_prefix(&ids[i])).collect();
-                (report, prefixes)
-            } else {
-                let report = verify::verify_drops(source, &ids);
-                let prefixes = ids.iter().map(drop_prefix).collect();
-                (report, prefixes)
+            let report = verify::verify_drops(source, &selected);
+            let mut drops: Vec<u64> = match &plan {
+                Some(indices) => indices.iter().map(|&i| drop_prefix(&ids[i])).collect(),
+                None => ids.iter().map(drop_prefix).collect(),
             };
             drops.sort_unstable();
             drops.dedup();
@@ -1020,6 +1331,63 @@ impl Vault {
                 universe,
             })
         })
+    }
+
+    /// Reject a restore/verify that would need a slab above the
+    /// retrieval ceiling, before fetching a single byte.
+    fn ensure_drop_ceiling(&self, drops: &[DropId]) -> Result<()> {
+        let Some(ceiling) = self.effective_max_retrieval_tier() else {
+            return Ok(());
+        };
+        let mut checked = std::collections::BTreeSet::new();
+        for drop in drops {
+            let Some(slab_id) = self.store.index.slab_of(drop.as_bytes()) else {
+                continue;
+            };
+            if !checked.insert(slab_id) {
+                continue;
+            }
+            let Some(record) = self.store.index.slab_record(&slab_id) else {
+                continue;
+            };
+            if let Some((uri, tier)) = self.registry.pick_locator(&record.locators) {
+                if tier > ceiling {
+                    return Err(VaultError::TierCeiling {
+                        uri,
+                        required: tier,
+                        ceiling,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ceiling check for one slab; returns its cheapest `(uri, tier)`.
+    fn ensure_slab_ceiling(
+        &self,
+        slab_id: &SlabId,
+        record: &VaultSlabRecord,
+    ) -> Result<(String, RetrievalTier)> {
+        let (uri, tier) = self
+            .registry
+            .pick_locator(&record.locators)
+            .ok_or_else(|| {
+                VaultError::Corrupt(format!(
+                    "slab {} has no locator with a registered backend",
+                    encode_slab_id(slab_id)
+                ))
+            })?;
+        if let Some(ceiling) = self.effective_max_retrieval_tier() {
+            if tier > ceiling {
+                return Err(VaultError::TierCeiling {
+                    uri,
+                    required: tier,
+                    ceiling,
+                });
+            }
+        }
+        Ok((uri, tier))
     }
 
     /// Prefixes (first 8 drop-id bytes) of the snapshot's full drop
@@ -1037,6 +1405,22 @@ impl Vault {
             .collect())
     }
 
+    fn restore_prefix(
+        paths: &std::collections::BTreeMap<PathBuf, query::PathEntry>,
+        subpath: Option<&str>,
+    ) -> Result<PathBuf> {
+        match subpath {
+            Some(sub) => {
+                let sub_path = Path::new(sub);
+                if !paths.contains_key(sub_path) {
+                    return Err(VaultError::PathNotFound(sub.to_string()));
+                }
+                Ok(sub_path.to_path_buf())
+            }
+            None => Ok(PathBuf::new()),
+        }
+    }
+
     /// Restore a snapshot (or its subtree under `subpath`) into `dest`.
     pub fn restore(
         &mut self,
@@ -1048,18 +1432,90 @@ impl Vault {
         let manifest = self.manifest_bytes(seq)?;
         let (blob, root_inode) = parse_manifest(&manifest)?;
         let paths = query::path_map(&blob, root_inode)?;
-        let prefix = match subpath {
-            Some(sub) => {
-                let sub_path = Path::new(sub);
-                if !paths.contains_key(sub_path) {
-                    return Err(VaultError::PathNotFound(sub.to_string()));
-                }
-                sub_path.to_path_buf()
-            }
-            None => PathBuf::new(),
-        };
+        let prefix = Self::restore_prefix(&paths, subpath)?;
+        let drops = crate::restore::selected_drops(&blob, &paths, &prefix)?;
+        self.ensure_drop_ceiling(&drops)?;
         self.with_slab_source(|source| {
             materialize(&blob, &paths, &prefix, source, dest, overwrite, |_, _| {})
+        })
+    }
+
+    /// Project the retrieval cost of restoring `seq` (or its subtree)
+    /// before any bytes are fetched. Manifests and the vault index are
+    /// hot-tier and never contribute cost.
+    pub fn restore_estimate(&self, seq: u64, subpath: Option<&str>) -> Result<RestoreCostPlan> {
+        let manifest = self.manifest_bytes(seq)?;
+        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let paths = query::path_map(&blob, root_inode)?;
+        let prefix = Self::restore_prefix(&paths, subpath)?;
+        let drops = crate::restore::selected_drops(&blob, &paths, &prefix)?;
+        let mut slab_ids: std::collections::BTreeSet<SlabId> = std::collections::BTreeSet::new();
+        for drop in &drops {
+            if let Some(slab_id) = self.store.index.slab_of(drop.as_bytes()) {
+                slab_ids.insert(slab_id);
+            }
+        }
+        let mut usage: Vec<crate::tier::TierUsage> = Vec::new();
+        for slab_id in &slab_ids {
+            let Some(record) = self.store.index.slab_record(slab_id) else {
+                continue;
+            };
+            let (tier, bytes) = match self.registry.pick_locator(&record.locators) {
+                Some((uri, tier)) => {
+                    let bytes = self.registry.length(&uri).ok().flatten().unwrap_or(0);
+                    (tier, bytes)
+                }
+                None => (RetrievalTier::from_storage_class(record.storage_class), 0),
+            };
+            usage.push((tier, bytes, 1));
+        }
+        let estimate = self.registry.cost_model().estimate(&usage);
+        Ok(RestoreCostPlan {
+            snapshot: seq,
+            slabs: slab_ids.len() as u64,
+            drops: drops.len() as u64,
+            estimate,
+        })
+    }
+
+    /// Read one raw window `[offset, offset + length)` from a slab
+    /// through the locator layer, returning the projected cost (from
+    /// the retrieval cost model), the tier used, and per-tier stats.
+    ///
+    /// Enforces the retrieval ceiling before fetching anything.
+    pub fn restore_window(
+        &mut self,
+        slab_id: &SlabId,
+        offset: u64,
+        length: u64,
+    ) -> Result<SlabWindowReport> {
+        let record = self
+            .store
+            .index
+            .slab_record(slab_id)
+            .cloned()
+            .ok_or_else(|| {
+                VaultError::Corrupt(format!("unknown slab {}", encode_slab_id(slab_id)))
+            })?;
+        let (_uri, tier) = self.ensure_slab_ceiling(slab_id, &record)?;
+        let requests = u64::from(length > 0);
+        let cost = self
+            .registry
+            .cost_model()
+            .estimate(&[(tier, length, requests)]);
+        let data = self.with_slab_source(|source| {
+            source
+                .read_window(slab_id, offset, length)
+                .map_err(VaultError::Core)
+        })?;
+        Ok(SlabWindowReport {
+            slab_id: encode_slab_id(slab_id),
+            offset,
+            length: data.len() as u64,
+            tier,
+            data,
+            cost,
+            stats: self.locator_stats(),
         })
     }
 
@@ -1085,14 +1541,14 @@ impl Vault {
         if policy.is_empty() {
             return Ok(PruneReport::default());
         }
-        let keep = keep_set(&self.catalog.snapshots, policy, now_ms());
+        let keep = keep_set(&self.catalog.snapshots, policy, self.clock_ms());
         self.prune_keep(&keep)
     }
 
     /// The exact deletion set a policy would produce — nothing is
     /// touched. Refcounts walk parsed manifests only (zero slab reads).
     pub fn prune_preview(&self, policy: &RetentionPolicy) -> Result<PrunePreview> {
-        let keep = keep_set(&self.catalog.snapshots, policy, now_ms());
+        let keep = keep_set(&self.catalog.snapshots, policy, self.clock_ms());
         let mut rev = VaultReverseIndex::default();
         let mut keep_roots: Vec<[u8; 32]> = Vec::new();
         for entry in &self.catalog.snapshots {
@@ -1106,15 +1562,18 @@ impl Vault {
         }
         let plan = rev.prune_plan(&self.store.index, &keep_roots);
         let mut reclaimed = 0u64;
+        let mut pending = 0u64;
+        let mut tombstoned = 0u64;
         for slab in &plan.dead_slabs {
-            if let Some(record) = self.store.index.slab_record(slab) {
-                for locator in &record.locators {
-                    let name = locator.rsplit(['/', ':']).next().unwrap_or(locator);
-                    let path = self.dir.join(name);
-                    if path.exists() {
-                        reclaimed += fs::metadata(&path).map_or(0, |m| m.len());
-                    }
-                }
+            let record = self.store.index.slab_record(slab);
+            let class = effective_class(record.and_then(|r| r.storage_class));
+            let horizon = self.tier.horizons.ms_for_class(class);
+            let size = self.slab_size_bytes(slab, record);
+            if horizon == 0 {
+                reclaimed += size;
+            } else {
+                pending += size;
+                tombstoned += 1;
             }
         }
         let (kept, deleted): (Vec<SnapshotEntry>, Vec<SnapshotEntry>) = self
@@ -1129,11 +1588,18 @@ impl Vault {
             dead_drops: plan.dead_drops.len() as u64,
             dead_slabs: plan.dead_slabs.len() as u64,
             reclaimed_bytes: reclaimed,
+            tombstoned_slabs: tombstoned,
+            pending_reclaim_bytes: pending,
         })
     }
 
     /// Prune everything outside `keep` (internal; the public entry
     /// points compute the keep set from a count or a policy).
+    ///
+    /// Hot slabs delete immediately. Cold slabs with a billable
+    /// horizon become tombstones (files stay in place) and report as
+    /// `pending_reclaim_bytes` until `gc_execute` after their
+    /// `eligible_at_ms`.
     fn prune_keep(&mut self, keep: &std::collections::BTreeSet<u64>) -> Result<PruneReport> {
         let dead: Vec<SnapshotEntry> = self
             .catalog
@@ -1156,24 +1622,60 @@ impl Vault {
         }
 
         let plan = rev.prune_plan(&self.store.index, &keep_roots);
+        let now = self.clock_ms();
         let mut reclaimed = 0u64;
-        let mut dead_files: Vec<PathBuf> = Vec::new();
+        let mut immediate: Vec<(Vec<String>, Vec<PathBuf>)> = Vec::new();
+        let mut deferred: Vec<Tombstone> = Vec::new();
         for slab in &plan.dead_slabs {
-            if let Some(record) = self.store.index.slab_record(slab) {
-                for locator in &record.locators {
-                    let name = locator.rsplit(['/', ':']).next().unwrap_or(locator);
-                    let path = self.dir.join(name);
-                    if path.exists() {
-                        reclaimed += fs::metadata(&path).map_or(0, |m| m.len());
-                        dead_files.push(path);
+            let Some(record) = self.store.index.slab_record(slab) else {
+                continue;
+            };
+            let class = effective_class(record.storage_class);
+            let horizon = self.tier.horizons.ms_for_class(class);
+            let size = self.slab_size_bytes(slab, Some(record));
+            if horizon == 0 {
+                let mut paths = Vec::new();
+                for uri in &record.locators {
+                    if let Ok(name) = limnifs_core::locator::local_sidecar_name(uri) {
+                        let path = self.dir.join(name);
+                        if path.exists() {
+                            paths.push(path);
+                        }
                     }
                 }
+                reclaimed += size;
+                immediate.push((record.locators.clone(), paths));
+            } else {
+                deferred.push(Tombstone {
+                    slab_id: encode_slab_id(slab),
+                    storage_class: class,
+                    eligible_at_ms: now.saturating_add(horizon),
+                    size_bytes: size,
+                    created_ms: now,
+                    locators: record.locators.clone(),
+                });
             }
         }
-
-        self.store.apply_prune(&plan.dead_drops, &plan.dead_slabs)?;
-        for path in dead_files {
-            let _ = fs::remove_file(&path);
+        let tombstoned = deferred.len() as u64;
+        let pending: u64 = deferred.iter().map(|t| t.size_bytes).sum();
+        if !deferred.is_empty() {
+            let mut manifest = TombstoneManifest::load(&self.dir)?;
+            for tombstone in deferred {
+                manifest.insert(tombstone);
+            }
+            manifest.save(&self.dir)?;
+        }
+        let pruned_slabs: Vec<SlabId> = plan.dead_slabs.clone();
+        self.store.apply_prune(&plan.dead_drops, &pruned_slabs)?;
+        for (locators, paths) in &immediate {
+            for path in paths {
+                let _ = fs::remove_file(path);
+            }
+            for uri in locators {
+                if limnifs_core::locator::local_sidecar_name(uri).is_err() {
+                    let _ = self.registry.delete(uri);
+                }
+            }
         }
         let mut pruned_manifests = 0u64;
         for entry in &dead {
@@ -1190,9 +1692,67 @@ impl Vault {
             dead_drops: plan.dead_drops.len() as u64,
             dead_slabs: plan.dead_slabs.len() as u64,
             reclaimed_bytes: reclaimed,
+            tombstoned_slabs: tombstoned,
+            pending_reclaim_bytes: pending,
         })
     }
 
+    /// Tombstone GC dry-run: due and pending slabs, byte totals.
+    pub fn gc_preview(&self) -> Result<GcPreview> {
+        let manifest = TombstoneManifest::load(&self.dir)?;
+        let now = self.clock_ms();
+        let due = manifest.due(now);
+        let pending = manifest.pending(now);
+        let due_bytes = due.iter().map(|t| t.size_bytes).sum();
+        let pending_reclaim_bytes = pending.iter().map(|t| t.size_bytes).sum();
+        Ok(GcPreview {
+            due,
+            pending,
+            due_bytes,
+            pending_reclaim_bytes,
+        })
+    }
+
+    /// Execute due tombstones: delete only slabs whose billable
+    /// horizon has passed; failed deletions stay journaled.
+    pub fn gc_execute(&mut self) -> Result<GcReport> {
+        let mut manifest = TombstoneManifest::load(&self.dir)?;
+        let now = self.clock_ms();
+        let due = manifest.due(now);
+        let due_slabs = due.len() as u64;
+        let mut reclaimed_slabs = 0u64;
+        let mut reclaimed_bytes = 0u64;
+        let mut failed: Vec<String> = Vec::new();
+        for tombstone in &due {
+            let mut all_ok = true;
+            for uri in &tombstone.locators {
+                if let Err(error) = self.registry.delete(uri) {
+                    all_ok = false;
+                    failed.push(format!("{}: {error}", tombstone.slab_id));
+                }
+            }
+            if all_ok {
+                manifest.remove(&tombstone.slab_id);
+                reclaimed_slabs += 1;
+                reclaimed_bytes += tombstone.size_bytes;
+            }
+        }
+        manifest.save(&self.dir)?;
+        Ok(GcReport {
+            executed: true,
+            due_slabs,
+            reclaimed_slabs,
+            reclaimed_bytes,
+            remaining_tombstones: manifest.tombstones.len() as u64,
+            pending_reclaim_bytes: manifest.pending_bytes(),
+            failed,
+        })
+    }
+
+    /// The current tombstone manifest (read-only view).
+    pub fn tombstones(&self) -> Result<TombstoneManifest> {
+        TombstoneManifest::load(&self.dir)
+    }
     /// Flush the engine index to disk (`vault.idx`).
     pub fn checkpoint(&mut self) -> Result<()> {
         Ok(self.store.checkpoint()?)
@@ -1201,14 +1761,23 @@ impl Vault {
     /// Run `f` with an O(1) slab source over the vault, then restore
     /// the index into the store (the engine's own take/unwrap dance —
     /// never leaves the store empty, even on error paths propagate).
-    fn with_slab_source<T>(&mut self, f: impl FnOnce(&VaultSlabSource) -> Result<T>) -> Result<T> {
+    fn with_slab_source<T>(
+        &mut self,
+        f: impl FnOnce(&LocatorSlabSource) -> Result<T>,
+    ) -> Result<T> {
         let owned = std::mem::take(&mut self.store.index);
         let shared = Arc::new(owned);
+        let mut registry = self.registry.clone();
+        registry.set_ceiling(self.effective_max_retrieval_tier());
         // The source (and every Arc clone it holds) must be dropped
         // before the index is unwrapped back into the store — the
         // engine's own take/drop/unwrap pattern.
         let result = {
-            let source = VaultSlabSource::new(Arc::clone(&shared), &self.dir);
+            let source = LocatorSlabSource::new(
+                Arc::clone(&shared),
+                Arc::new(registry),
+                Arc::clone(&self.hydration),
+            );
             f(&source)
         };
         match Arc::try_unwrap(shared) {
@@ -1236,7 +1805,12 @@ pub struct PrunePreview {
     pub delete: Vec<SnapshotEntry>,
     pub dead_drops: u64,
     pub dead_slabs: u64,
+    /// Bytes reclaimable immediately (hot slabs).
     pub reclaimed_bytes: u64,
+    /// Cold slabs deferred into tombstones.
+    pub tombstoned_slabs: u64,
+    /// Bytes left in place behind tombstones.
+    pub pending_reclaim_bytes: u64,
 }
 
 /// Prune outcome.
@@ -1247,6 +1821,52 @@ pub struct PruneReport {
     pub dead_drops: u64,
     pub dead_slabs: u64,
     pub reclaimed_bytes: u64,
+    pub tombstoned_slabs: u64,
+    pub pending_reclaim_bytes: u64,
+}
+
+/// Projected retrieval cost of a restore (manifests/index are hot and
+/// cost nothing).
+#[derive(Clone, Debug, Serialize)]
+pub struct RestoreCostPlan {
+    pub snapshot: u64,
+    pub slabs: u64,
+    pub drops: u64,
+    pub estimate: CostEstimate,
+}
+
+/// Outcome of reading one raw slab window through the locator layer.
+#[derive(Clone, Debug, Serialize)]
+pub struct SlabWindowReport {
+    pub slab_id: String,
+    pub offset: u64,
+    pub length: u64,
+    pub tier: RetrievalTier,
+    pub data: Vec<u8>,
+    pub cost: CostEstimate,
+    /// Per-tier locator access counters at the time of the read.
+    pub stats: LocatorStatsSnapshot,
+}
+
+/// Dry-run view of tombstone GC.
+#[derive(Clone, Debug, Serialize)]
+pub struct GcPreview {
+    pub due: Vec<Tombstone>,
+    pub pending: Vec<Tombstone>,
+    pub due_bytes: u64,
+    pub pending_reclaim_bytes: u64,
+}
+
+/// Outcome of `gc_execute` (or a dry run with `executed = false`).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct GcReport {
+    pub executed: bool,
+    pub due_slabs: u64,
+    pub reclaimed_slabs: u64,
+    pub reclaimed_bytes: u64,
+    pub remaining_tombstones: u64,
+    pub pending_reclaim_bytes: u64,
+    pub failed: Vec<String>,
 }
 
 /// Parse a thin (or standalone) manifest into its metadata blob and
@@ -1267,6 +1887,36 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<(MetadataBlob, u64)> {
         .root_inode_number()
         .ok_or_else(|| VaultError::Corrupt("manifest metadata has no root inode".to_string()))?;
     Ok((blob, root))
+}
+
+/// Approximate the engine progress totals for `source`: regular files
+/// larger than the inline threshold, and their byte sum (the files the
+/// parallel compression pass reports on).
+fn scan_pending_totals(path: &Path, inline_threshold: u64) -> (u64, u64) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return (0, 0);
+    };
+    if meta.file_type().is_file() {
+        let len = meta.len();
+        return if len > inline_threshold {
+            (1, len)
+        } else {
+            (0, 0)
+        };
+    }
+    if !meta.file_type().is_dir() {
+        return (0, 0);
+    }
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let (child_files, child_bytes) = scan_pending_totals(&entry.path(), inline_threshold);
+            files += child_files;
+            bytes += child_bytes;
+        }
+    }
+    (files, bytes)
 }
 
 /// Unix milliseconds.

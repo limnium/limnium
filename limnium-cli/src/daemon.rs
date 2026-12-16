@@ -496,7 +496,7 @@ fn verify_value(
 }
 
 fn verify_frames_value(
-    vault: &Vault,
+    vault: &mut Vault,
     sample: Option<usize>,
     seed: u64,
 ) -> Result<serde_json::Value, String> {

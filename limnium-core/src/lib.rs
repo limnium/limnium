@@ -10,7 +10,9 @@ pub mod consolidate;
 pub mod cost;
 pub mod error;
 pub mod http;
+pub mod hydrate;
 mod journal;
+pub mod locator;
 mod lock;
 pub mod parity;
 pub mod por;
@@ -20,7 +22,9 @@ pub mod restore;
 pub mod retention;
 pub mod serve;
 pub mod sparse;
+pub mod tier;
 pub mod tierpolicy;
+pub mod tombstone;
 pub mod vault;
 pub mod vault_config;
 
@@ -35,7 +39,13 @@ pub use cost::{
     ProviderReport, TierSpend,
 };
 pub use error::{Result, VaultError};
+pub use hydrate::{HydrationCache, HydrationEntry, HydrationStats};
 pub use journal::ChangeJournal;
+pub use locator::{
+    HttpRangeLocator, LocalFileLocator, LocateError, LocatorRegistry, LocatorSlabSource,
+    LocatorStatsSnapshot, MockDeepArchiveLocator, MockDeepArchiveStats, RestoreJobState,
+    RestoreJournal, RestoreJournalEntry, TieredLocator,
+};
 pub use parity::{ParityCreateReport, RepairReport};
 pub use por::{audit, AuditHistory, AuditParams, AuditReport, CommitmentManifest, RangedLocator};
 pub use redundancy::{
@@ -46,15 +56,21 @@ pub use remote::{restore_remote, RemoteRestoreReport};
 pub use retention::{keep_set, path_matches, PathRule, RetentionPolicy};
 pub use serve::{HostConfig, ServeConfig, Server};
 pub use sparse::{ExportSlab, SparsebundleReport};
+pub use tier::{
+    CostEstimate, CostLine, Horizons, RetrievalCostModel, RetrievalPrice, RetrievalTier,
+    TierConfig, DAY_MS,
+};
 pub use tierpolicy::{
     plan_tiering, summarize, warm_back, TierApplyReport, TierClass, TierCostProjection,
     TierHorizon, TierOverride, TierPlan, TierPolicy, TierSlab, TierState, TierSummary, TierTotals,
     TierTransition, WarmBackEntry, WarmBackReport, WarmBackSelect,
 };
+pub use tombstone::{decode_slab_id, encode_slab_id, Tombstone, TombstoneManifest};
 pub use vault::{
-    drop_prefix, now_ms, parse_manifest, FileNode, FileVersion, ListingRow, NodeKind, PrunePreview,
-    PruneReport, RestoreListingReport, SnapshotEntry, SnapshotOptions, SnapshotProgress, Vault,
-    VaultStatusReport, VerifyFramesReport, VerifyOutcome,
+    drop_prefix, now_ms, parse_manifest, FileNode, FileVersion, GcPreview, GcReport, ListingRow,
+    NodeKind, PrunePreview, PruneReport, RestoreCostPlan, RestoreListingReport, SlabWindowReport,
+    SnapshotEntry, SnapshotOptions, SnapshotProgress, Vault, VaultStatusReport, VerifyFramesReport,
+    VerifyOutcome,
 };
 pub use vault_config::{
     EncryptionProfile, LocatorClass, VaultConfig, DEFAULT_BAND_TARGET_BYTES, VAULT_CONFIG_FILE,
