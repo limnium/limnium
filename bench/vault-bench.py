@@ -1,243 +1,1288 @@
 #!/usr/bin/env python3
-"""Vault benchmark suite (#15).
+"""Limnium vault benchmark suite (#15).
 
-Measures Limnium's backup (cold + incremental), restore, sampled verify,
-and prune on fixed synthetic corpora, plus write amplification (logical
-bytes vs stored bytes). When a competitor binary (restic, borg, kopia) is
-on PATH, the same corpus is run through it for comparison rows; tools
-that are absent are reported as skipped, never fabricated.
+Measures Limnium's backup (cold + incremental mutation rounds), restore,
+random-file restore, verify (full + sampled + frame audit), and prune on
+a fixed synthetic corpus, plus the same workload for restic / borg /
+kopia when their CLI is installed. Tools that are absent are reported as
+skipped, never fabricated.
 
-Output: a markdown table on stdout and (when set) $GITHUB_STEP_SUMMARY.
+Every operation records wall time, CPU-s (children rusage user+sys),
+uploaded bytes (on-disk repository/vault delta) and repository/vault
+size after the operation. The companion `bench/squashfs_amp.py` harness
+measures bytes decompressed per useful byte for cold 4 KiB random reads
+(zstd-15 SquashFS vs seekable frames).
+
+Output: one `bench_*.md` artifact (default `bench_limnium.md` in
+`$BENCH_OUT_DIR`, `$RUNNER_TEMP`, or the cwd), printed to stdout and
+appended to `$GITHUB_STEP_SUMMARY` when set.
 """
 
 import json
 import os
+import platform
+import random
+import resource
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import squashfs_amp  # noqa: E402
+
 CORPUS_MB = int(os.environ.get("BENCH_CORPUS_MB", "256"))
-INCR_ROUNDS = int(os.environ.get("BENCH_INCR_ROUNDS", "6"))
-VERIFY_SAMPLE = int(os.environ.get("BENCH_VERIFY_SAMPLE", "256"))
+INCR_ROUNDS = int(os.environ.get("BENCH_INCR_ROUNDS", "5"))
+VERIFY_SAMPLE = os.environ.get("BENCH_VERIFY_SAMPLE")
 PRUNE_KEEP = int(os.environ.get("BENCH_PRUNE_KEEP", "3"))
+# Synthetic mutation model (configurable rates/bytes per round).
+MUTATE_MODIFY = int(os.environ.get("BENCH_MUTATE_MODIFY", "1"))
+MUTATE_APPEND = int(os.environ.get("BENCH_MUTATE_APPEND", "1"))
+MUTATE_NEW = int(os.environ.get("BENCH_MUTATE_NEW", "1"))
+MUTATE_DELETE = int(os.environ.get("BENCH_MUTATE_DELETE", "1"))
+MUTATE_MODIFY_BYTES = int(os.environ.get("BENCH_MUTATE_MODIFY_BYTES", "4096"))
+MUTATE_APPEND_BYTES = int(os.environ.get("BENCH_MUTATE_APPEND_BYTES", str(64 * 1024)))
+MUTATE_NEW_BYTES = int(os.environ.get("BENCH_MUTATE_NEW_BYTES", str(64 * 1024)))
+REPORT_NAME = os.environ.get("BENCH_REPORT_NAME", "bench_limnium.md")
 
 limnium = shutil.which("limnium") or os.path.join(
     os.getcwd(), "target", "release", "limnium"
 )
-if not os.path.exists(limnium):
-    sys.exit(f"limnium binary not found at {limnium} — run `cargo build --release -p limnium-cli`")
-
 MB = 1024 * 1024
 
 
-def seed_corpus(src: str) -> int:
+def tool_missing(binary):
+    return shutil.which(binary) is None
+
+
+# ---------------------------------------------------------------------------
+# Measurement primitives
+# ---------------------------------------------------------------------------
+
+
+def child_cpu():
+    """Cumulative CPU seconds (user+sys) of terminated child processes."""
+    try:
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return ru.ru_utime + ru.ru_stime
+    except (AttributeError, ValueError):  # pragma: no cover - platform fallback
+        return 0.0
+
+
+class OpResult:
+    def __init__(self, wall_s, cpu_s, stdout, stderr, rc):
+        self.wall_s = wall_s
+        self.cpu_s = cpu_s
+        self.stdout = stdout
+        self.stderr = stderr
+        self.rc = rc
+
+
+def run_cmd(args, env=None, cwd=None, timeout=7200):
+    cpu0 = child_cpu()
+    start = time.monotonic()
+    proc = subprocess.run(
+        args,
+        env=env,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    wall = time.monotonic() - start
+    cpu = max(0.0, child_cpu() - cpu0)
+    return OpResult(wall, cpu, proc.stdout or "", proc.stderr or "", proc.returncode)
+
+
+def run_checked(args, env=None, cwd=None, timeout=7200):
+    out = run_cmd(args, env=env, cwd=cwd, timeout=timeout)
+    if out.rc != 0:
+        detail = (out.stderr or out.stdout).strip().splitlines()
+        detail = detail[-1][:240] if detail else f"exit {out.rc}"
+        raise RuntimeError(f"`{' '.join(args)}` failed: {detail}")
+    return out
+
+
+def timed_block(actions):
+    """Run zero-arg action callables as one measured operation."""
+    cpu0 = child_cpu()
+    start = time.monotonic()
+    results = []
+    for action in actions:
+        results.append(action())
+    return time.monotonic() - start, max(0.0, child_cpu() - cpu0), results
+
+
+def dir_bytes(path):
+    if not os.path.exists(path):
+        return 0
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def first_line(text):
+    for line in text.strip().splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def engine_version():
+    lock = os.path.join(os.getcwd(), "Cargo.lock")
+    try:
+        text = open(lock, encoding="utf-8").read()
+    except OSError:
+        return None
+    marker = 'name = "limnifs-core"\nversion = "'
+    idx = text.find(marker)
+    if idx < 0:
+        return None
+    rest = text[idx + len(marker) :]
+    return rest.split('"', 1)[0]
+
+
+# ---------------------------------------------------------------------------
+# Deterministic corpus + mutation model
+# ---------------------------------------------------------------------------
+
+
+def seed_corpus(src):
     """Deterministic mixed corpus: compressible text + incompressible noise."""
-    rng_state = 12345
-
-    def noise(n: int) -> bytes:
-        nonlocal rng_state
-        out = bytearray(n)
-        for i in range(n):
-            rng_state = (rng_state * 1103515245 + 12345) & 0x7FFFFFFF
-            out[i] = rng_state & 0xFF
-        return bytes(out)
-
-    text_unit = (b"the quick brown fox jumps over the lazy dog. " * 24_000)[: MB]
+    rng = random.Random(12345)
+    text_unit = (b"the quick brown fox jumps over the lazy dog. " * 24_000)[:MB]
     os.makedirs(src, exist_ok=True)
     written = 0
     files = 0
     while written < CORPUS_MB * MB:
-        for name, blob in (("text", text_unit), ("noise", noise(MB))):
+        for name, blob in (("text", text_unit), ("noise", rng.randbytes(MB))):
             with open(os.path.join(src, f"{name}{files:03d}.bin"), "wb") as f:
                 f.write(blob)
             written += len(blob)
-            files += 1
+        files += 1
     return written
 
 
-def timed(fn):
-    start = time.monotonic()
-    result = fn()
-    return time.monotonic() - start, result
+def _deterministic_bytes(n, seed):
+    return random.Random(seed).randbytes(n)
+
+
+def apply_mutation(src, round_idx, base_files):
+    """Apply one deterministic mutation round to a source copy.
+
+    Changes are content-defined and reproducible for every tool:
+    overwrite a fixed byte window in `MUTATE_MODIFY` files, append
+    `MUTATE_APPEND_BYTES` to `appends.log` for `MUTATE_APPEND` streams,
+    add `MUTATE_NEW` files, and delete the previous round's added files
+    for `MUTATE_DELETE`.
+    """
+    rng = random.Random(9000 + round_idx)
+    # Modify existing files (same-size overwrite keeps chunk boundaries
+    # stable; one or a few chunks change).
+    for i in range(MUTATE_MODIFY):
+        if not base_files:
+            break
+        name = base_files[(round_idx * 7 + i * 13) % len(base_files)]
+        path = os.path.join(src, name)
+        if not os.path.exists(path):
+            continue
+        data = bytearray(open(path, "rb").read())
+        size = min(MUTATE_MODIFY_BYTES, len(data))
+        if size <= 0:
+            continue
+        offset = rng.randrange(0, max(1, len(data) - size + 1))
+        data[offset : offset + size] = _deterministic_bytes(size, 5000 + round_idx * 31 + i)
+        open(path, "wb").write(bytes(data))
+    # Append to a log file (append-only mutation).
+    if MUTATE_APPEND > 0:
+        path = os.path.join(src, "appends.log")
+        with open(path, "ab") as f:
+            for i in range(MUTATE_APPEND):
+                f.write(_deterministic_bytes(MUTATE_APPEND_BYTES, 6000 + round_idx * 17 + i))
+    # Add new small files.
+    new_dir = os.path.join(src, "new")
+    os.makedirs(new_dir, exist_ok=True)
+    for i in range(MUTATE_NEW):
+        path = os.path.join(new_dir, f"round-{round_idx:02d}-{i}.bin")
+        open(path, "wb").write(_deterministic_bytes(MUTATE_NEW_BYTES, 7000 + round_idx * 29 + i))
+    # Delete the previous round's added files.
+    if MUTATE_DELETE > 0 and round_idx > 1:
+        prev_dir = os.path.join(src, "new")
+        for i in range(MUTATE_DELETE):
+            path = os.path.join(prev_dir, f"round-{round_idx - 1:02d}-{i}.bin")
+            if os.path.exists(path):
+                os.remove(path)
+
+
+def base_file_list(src):
+    return sorted(
+        name
+        for name in os.listdir(src)
+        if os.path.isfile(os.path.join(src, name))
+        and (name.startswith("text") or name.startswith("noise"))
+    )
+
+
+# ---------------------------------------------------------------------------
+# Result collection
+# ---------------------------------------------------------------------------
 
 
 class Bench:
     def __init__(self):
         self.rows = []
+        self.versions = {}
+        self.skipped = []
+        self.notes = []
+        self.logical_bytes = 0
 
-    def add(self, tool, op, secs, extra=""):
-        self.rows.append((tool, op, secs, extra))
+    def add(
+        self,
+        tool,
+        op,
+        wall_s=0.0,
+        cpu_s=0.0,
+        uploaded_bytes=0,
+        total_bytes=0,
+        notes="",
+        measured=True,
+        skipped=False,
+    ):
+        self.rows.append(
+            {
+                "tool": tool,
+                "op": op,
+                "wall_s": wall_s,
+                "cpu_s": cpu_s,
+                "uploaded_bytes": uploaded_bytes,
+                "total_bytes": total_bytes,
+                "notes": notes,
+                "measured": measured,
+                "skipped": skipped,
+            }
+        )
 
-    def markdown(self):
-        lines = [
-            f"## Vault benchmark (#15) — corpus {CORPUS_MB} MB, {INCR_ROUNDS} incremental rounds",
-            "",
-            "| tool | operation | time | notes |",
-            "|---|---|---|---|",
-        ]
-        for tool, op, secs, extra in self.rows:
-            lines.append(f"| {tool} | {op} | {secs:.2f}s | {extra} |")
-        return "\n".join(lines)
+    def skip_tool(self, tool, why):
+        self.versions[tool] = why
+        self.skipped.append(f"{tool}: {why}")
+        self.add(tool, "all", notes=why, measured=False, skipped=True)
+
+    def rows_for(self, tool):
+        return [r for r in self.rows if r["tool"] == tool]
 
 
-def bench_limnium(work: str, src: str, logical_bytes: int, bench: Bench):
-    vault = os.path.join(work, "vault")
+def maybe_pin(tool, version_text):
+    key = "BENCH_PIN_" + tool.upper().replace("-", "_")
+    expected = os.environ.get(key)
+    if expected and expected not in version_text:
+        return f"version pin mismatch ({key}={expected!r}, found {version_text!r})"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Limnium workload
+# ---------------------------------------------------------------------------
+
+
+def bench_limnium(work, base_src, bench):
+    if not os.path.exists(limnium):
+        bench.skip_tool("limnium", "limnium binary not found")
+        return
+    version = first_line(run_cmd([limnium, "--version"]).stdout)
+    bench.versions["limnium"] = version or "present"
+    ev = engine_version()
+    if ev:
+        bench.versions["limnifs-engine"] = ev
+    pin_note = maybe_pin("limnium", bench.versions["limnium"])
+    if pin_note:
+        bench.skip_tool("limnium", pin_note)
+        return
+
+    src = os.path.join(work, "limnium-src")
+    shutil.copytree(base_src, src)
+    vault = os.path.join(work, "limnium-vault")
     env = {**os.environ, "LIMNIUM_VAULT": vault}
+    base_files = base_file_list(src)
+    run_checked([limnium, "init"], env=env)
 
-    def run(*args):
-        out = subprocess.run(
-            [limnium, *args], env=env, capture_output=True, text=True
+    def backup(tag):
+        before = dir_bytes(vault)
+        out = run_checked([limnium, "backup", src, "--tag", tag, "--json"], env=env)
+        after = dir_bytes(vault)
+        entry = json.loads(out.stdout)
+        bench.add(
+            "limnium",
+            f"backup ({tag})",
+            out.wall_s,
+            out.cpu_s,
+            after - before,
+            after,
+            notes=(
+                f"{entry.get('new_slabs', '?')} new slab(s), "
+                f"{entry.get('new_drops', '?')} new drop(s), "
+                f"seq {entry.get('seq', '?')}"
+            ),
         )
-        if out.returncode != 0:
-            sys.exit(f"`limnium {' '.join(args)}` failed: {out.stderr}")
-        return out.stdout
+        return entry
 
-    run("init")
+    backup("cold")
+    for i in range(1, INCR_ROUNDS + 1):
+        apply_mutation(src, i, base_files)
+        backup(f"incr{i}")
 
-    secs, entry = timed(
-        lambda: json.loads(
-            run("backup", src, "--tag", "cold", "--json")
-        )
-    )
-    bench.add("limnium", "backup (cold)", secs, f"{entry['new_slabs']} new slab(s)")
-
-    secs, _ = timed(lambda: run("backup", src, "--tag", "incr0", "--json"))
-    bench.add("limnium", "backup (unchanged)", secs, "carry-forward, zero content read")
-
-    edits = 0
-    start = time.monotonic()
-    for i in range(INCR_ROUNDS):
-        path = os.path.join(src, "text000.bin")
-        data = bytearray(open(path, "rb").read())
-        data[len(data) // 2 : len(data) // 2 + 2048] = b"E" * 2048
-        open(path, "wb").write(bytes(data))
-        edits += 1
-        run("backup", src, "--tag", f"incr{i + 1}", "--json")
+    # Full verify, sampled 1% verify, frame audit.
+    before = dir_bytes(vault)
+    full = run_checked([limnium, "verify", "--json"], env=env)
+    full_json = json.loads(full.stdout)
+    verified = int(full_json.get("verified", 0))
+    failed = full_json.get("failed", [])
+    failed_n = len(failed) if isinstance(failed, list) else int(failed or 0)
     bench.add(
         "limnium",
-        f"backup x{INCR_ROUNDS} (2 KB edit each)",
-        time.monotonic() - start,
-        f"{edits} small edits between snapshots",
+        "verify (full)",
+        full.wall_s,
+        full.cpu_s,
+        0,
+        dir_bytes(vault),
+        notes=f"{verified} drops verified, {failed_n} failed, {full_json.get('plaintext_bytes', 0)} plaintext bytes",
+    )
+    sample = (
+        int(VERIFY_SAMPLE)
+        if VERIFY_SAMPLE is not None
+        else max(1, verified // 100)
+    )
+    samp = run_checked([limnium, "verify", "--sample", str(sample), "--json"], env=env)
+    samp_json = json.loads(samp.stdout)
+    bench.add(
+        "limnium",
+        f"verify (sample {sample}, ~1%)",
+        samp.wall_s,
+        samp.cpu_s,
+        0,
+        dir_bytes(vault),
+        notes=f"{samp_json.get('verified', 0)} drops verified, {samp_json.get('coverage', 0):.2f} coverage",
+    )
+    frames = run_cmd([limnium, "verify", "--frames", "--sample", "16", "--json"], env=env)
+    if frames.rc == 0:
+        frames_json = json.loads(frames.stdout)
+        bench.add(
+            "limnium",
+            "verify --frames (sample 16)",
+            frames.wall_s,
+            frames.cpu_s,
+            0,
+            dir_bytes(vault),
+            notes=(
+                f"{frames_json.get('drops_audited', 0)} drop(s), "
+                f"{frames_json.get('frames_verified', 0)} frame(s) verified, "
+                f"{len(frames_json.get('failed_frames', []))} failed, "
+                f"{frames_json.get('not_auditable', 0)} not auditable"
+            ),
+        )
+    else:
+        bench.add(
+            "limnium",
+            "verify --frames (sample 16)",
+            frames.wall_s,
+            frames.cpu_s,
+            0,
+            dir_bytes(vault),
+            notes=f"failed: {(frames.stderr or frames.stdout).strip()[:160]}",
+            measured=False,
+        )
+
+    # Random single-file restore from the oldest snapshot (flat lookup),
+    # measured before prune removes snapshot 1.
+    dest1 = os.path.join(work, "limnium-random")
+    rand = run_checked(
+        [limnium, "restore", "1", "--path", "text000.bin", "--to", dest1, "--json"],
+        env=env,
+    )
+    rj1 = json.loads(rand.stdout)
+    bench.add(
+        "limnium",
+        "restore (path, snapshot 1)",
+        rand.wall_s,
+        rand.cpu_s,
+        0,
+        dir_bytes(vault),
+        notes=f"{rj1.get('files', 0)} file(s), {rj1.get('bytes', 0)} B (single-file lookup)",
     )
 
-    status = json.loads(run("status", "--json"))
-    stored = status.get("slab_bytes", 0)
-    amp = logical_bytes / stored if stored else 0
-    bench.add("limnium", "write amplification", 0.0, f"{amp:.2f}x logical/stored ({stored} B stored)")
-
-    dest = os.path.join(work, "restored")
-    latest = status["latest"]["seq"]
-    secs, _ = timed(lambda: run("restore", str(latest), "--to", dest))
-    bench.add("limnium", "restore (latest)", secs)
-
-    secs, _ = timed(lambda: run("verify", "--sample", str(VERIFY_SAMPLE), "--json"))
-    bench.add("limnium", f"verify (sample {VERIFY_SAMPLE})", secs)
-
-    secs, _ = timed(
-        lambda: run("prune", "--dry-run", "--keep-latest", str(PRUNE_KEEP), "--json")
+    # Prune to keep the newest PRUNE_KEEP (1 cold + 5 incr = 6 → keeps 3 = 50%).
+    before = dir_bytes(vault)
+    prune = run_checked(
+        [limnium, "prune", "--keep-latest", str(PRUNE_KEEP), "--json"], env=env
     )
-    bench.add("limnium", f"prune --dry-run (keep {PRUNE_KEEP})", secs)
+    after = dir_bytes(vault)
+    pj = json.loads(prune.stdout)
+    bench.add(
+        "limnium",
+        f"prune (keep {PRUNE_KEEP})",
+        prune.wall_s,
+        prune.cpu_s,
+        after - before,
+        after,
+        notes=(
+            f"pruned {pj.get('pruned_snapshots', 0)} snapshot(s), "
+            f"{pj.get('pruned_manifests', 0)} manifest(s), "
+            f"{pj.get('dead_slabs', 0)} slab(s), "
+            f"reclaimed {pj.get('reclaimed_bytes', 0)} B"
+        ),
+    )
+
+    # Full restore of the latest snapshot.
+    dest = os.path.join(work, "limnium-restored")
+    rest = run_checked(
+        [limnium, "restore", str(INCR_ROUNDS + 1), "--to", dest, "--json"], env=env
+    )
+    rj = json.loads(rest.stdout)
+    bench.add(
+        "limnium",
+        "restore (latest)",
+        rest.wall_s,
+        rest.cpu_s,
+        0,
+        dir_bytes(vault),
+        notes=f"{rj.get('files', 0)} file(s), {rj.get('bytes', 0)} B",
+    )
+
+    # Random single-file restore from the oldest snapshot was measured
+    # before prune above.
+
+    status = json.loads(run_checked([limnium, "status", "--json"], env=env).stdout)
+    bench.notes.append(
+        f"limnium status after prune: {status.get('snapshots')} snapshots, "
+        f"{status.get('slabs')} slabs, {status.get('slab_bytes')} slab bytes"
+    )
 
 
-def has(binary: str) -> bool:
-    return shutil.which(binary) is not None
+# ---------------------------------------------------------------------------
+# Competitors
+# ---------------------------------------------------------------------------
 
 
-def bench_restic(work: str, src: str, bench: Bench):
-    if not has("restic"):
-        bench.add("restic", "-", 0.0, "not installed — skipped")
+def _competitor_version(bench, tool, args):
+    if tool_missing(tool):
+        bench.skip_tool(tool, "not installed — skipped")
+        return None
+    out = run_cmd([tool, *args])
+    version = first_line(out.stdout or out.stderr)
+    bench.versions[tool] = version or "present"
+    pin_note = maybe_pin(tool, bench.versions[tool])
+    if pin_note:
+        bench.skip_tool(tool, pin_note)
+        return None
+    return bench.versions[tool]
+
+
+def bench_restic(work, base_src, bench):
+    if _competitor_version(bench, "restic", ["version"]) is None:
         return
+    src = os.path.join(work, "restic-src")
+    shutil.copytree(base_src, src)
     repo = os.path.join(work, "restic-repo")
+    env = {**os.environ, "RESTIC_REPOSITORY": repo, "RESTIC_PASSWORD": "bench"}
+    base_files = base_file_list(src)
+    try:
+        run_checked(["restic", "init"], env=env)
+
+        def backup(tag):
+            before = dir_bytes(repo)
+            out = run_checked(["restic", "backup", src], env=env)
+            after = dir_bytes(repo)
+            bench.add(
+                "restic",
+                f"backup ({tag})",
+                out.wall_s,
+                out.cpu_s,
+                after - before,
+                after,
+            )
+
+        backup("cold")
+        for i in range(1, INCR_ROUNDS + 1):
+            apply_mutation(src, i, base_files)
+            backup(f"incr{i}")
+
+        before = dir_bytes(repo)
+        prune = run_checked(
+            ["restic", "forget", "--keep-last", str(PRUNE_KEEP), "--prune"],
+            env=env,
+        )
+        after = dir_bytes(repo)
+        bench.add(
+            "restic",
+            f"prune (forget --keep-last {PRUNE_KEEP} --prune)",
+            prune.wall_s,
+            prune.cpu_s,
+            after - before,
+            after,
+        )
+
+        verify = run_checked(["restic", "check"], env=env)
+        bench.add(
+            "restic",
+            "verify (check)",
+            verify.wall_s,
+            verify.cpu_s,
+            0,
+            dir_bytes(repo),
+            notes="repository structure check (restic check)",
+        )
+
+        dest = os.path.join(work, "restic-restored")
+        restore = run_checked(["restic", "restore", "latest", "--target", dest], env=env)
+        bench.add(
+            "restic",
+            "restore (latest)",
+            restore.wall_s,
+            restore.cpu_s,
+            0,
+            dir_bytes(repo),
+        )
+    except Exception as exc:  # noqa: BLE001 - record failed competitor honestly
+        bench.add("restic", "failed", notes=str(exc)[:240], measured=False, skipped=True)
+        bench.skipped.append(f"restic: {exc}")
+
+
+def _run_first_supported(candidates, env=None):
+    """Run candidate command lists; retry only on 'unknown command' errors."""
+    last = None
+    for args in candidates:
+        out = run_cmd(args, env=env)
+        if out.rc == 0:
+            return out, args
+        msg = (out.stderr + out.stdout).lower()
+        unsupported = any(
+            token in msg
+            for token in (
+                "unknown command",
+                "unrecognized",
+                "not a valid command",
+                "no such command",
+                "unknown subcommand",
+                "flag provided but not defined",
+                "unknown flag",
+                "invalid choice",
+                "usage: borg check",
+            )
+        )
+        if not unsupported:
+            raise RuntimeError(
+                f"`{' '.join(args)}` failed: {(out.stderr or out.stdout).strip()[:200]}"
+            )
+        last = out
+    raise RuntimeError(f"no supported command variant: {last}")
+
+
+def bench_borg(work, base_src, bench):
+    if _competitor_version(bench, "borg", ["--version"]) is None:
+        return
+    src = os.path.join(work, "borg-src")
+    shutil.copytree(base_src, src)
+    repo = os.path.join(work, "borg-repo")
     env = {
         **os.environ,
-        "RESTIC_REPOSITORY": repo,
-        "RESTIC_PASSWORD": "bench",
+        "BORG_PASSPHRASE": "",
+        "BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK": "yes",
+        "BORG_RELOCATED_REPO_ACCESS_IS_OK": "yes",
     }
-
-    def run(*args):
-        out = subprocess.run(["restic", *args], env=env, capture_output=True, text=True)
-        if out.returncode != 0:
-            raise RuntimeError(out.stderr.strip()[:200])
-
+    base_files = base_file_list(src)
     try:
-        run("init")
-        secs, _ = timed(lambda: run("backup", src))
-        bench.add("restic", "backup (cold)", secs)
-        secs, _ = timed(lambda: run("backup", src))
-        bench.add("restic", "backup (unchanged)", secs)
-        secs, _ = timed(lambda: run("restore", "latest", "--target", os.path.join(work, "restic-out")))
-        bench.add("restic", "restore (latest)", secs)
-    except RuntimeError as e:
-        bench.add("restic", "-", 0.0, f"failed: {e}")
+        run_checked(["borg", "init", "-e", "none", repo], env=env)
+
+        def backup(tag):
+            before = dir_bytes(repo)
+            out = run_checked(["borg", "create", f"{repo}::{tag}", src], env=env)
+            after = dir_bytes(repo)
+            bench.add(
+                "borg",
+                f"backup ({tag})",
+                out.wall_s,
+                out.cpu_s,
+                after - before,
+                after,
+            )
+
+        backup("cold")
+        for i in range(1, INCR_ROUNDS + 1):
+            apply_mutation(src, i, base_files)
+            backup(f"incr{i}")
+
+        actions = [
+            lambda: run_checked(["borg", "prune", "--keep-last", str(PRUNE_KEEP), repo], env=env)
+        ]
+        # Borg reclaims space on compact (1.2+); include it when supported.
+        compact_help = run_cmd(["borg", "compact", "--help"], env=env)
+        if compact_help.rc == 0:
+            actions.append(lambda: run_checked(["borg", "compact", repo], env=env))
+            prune_label = f"prune + compact (keep {PRUNE_KEEP})"
+        else:
+            prune_label = f"prune (keep {PRUNE_KEEP}; compact unsupported)"
+        before = dir_bytes(repo)
+        wall, cpu, _ = timed_block(actions)
+        after = dir_bytes(repo)
+        bench.add("borg", prune_label, wall, cpu, after - before, after)
+
+        verify_out, verify_args = _run_first_supported(
+            [["borg", "check", "--verify-data", repo], ["borg", "check", repo]],
+            env=env,
+        )
+        bench.add(
+            "borg",
+            "verify (check)",
+            verify_out.wall_s,
+            verify_out.cpu_s,
+            0,
+            dir_bytes(repo),
+            notes=" ".join(verify_args[:2]),
+        )
+
+        dest = os.path.join(work, "borg-restored")
+        os.makedirs(dest, exist_ok=True)
+        restore = run_checked(
+            ["borg", "extract", f"{repo}::incr{INCR_ROUNDS}"], env=env, cwd=dest
+        )
+        bench.add(
+            "borg",
+            "restore (latest)",
+            restore.wall_s,
+            restore.cpu_s,
+            0,
+            dir_bytes(repo),
+        )
+    except Exception as exc:  # noqa: BLE001
+        bench.add("borg", "failed", notes=str(exc)[:240], measured=False, skipped=True)
+        bench.skipped.append(f"borg: {exc}")
 
 
-def bench_borg(work: str, src: str, bench: Bench):
-    if not has("borg"):
-        bench.add("borg", "-", 0.0, "not installed — skipped")
+def bench_kopia(work, base_src, bench):
+    if _competitor_version(bench, "kopia", ["--version"]) is None:
         return
-    repo = os.path.join(work, "borg-repo")
-    env = {**os.environ, "BORG_PASSPHRASE": "", "BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK": "yes"}
-
-    def run(*args):
-        out = subprocess.run(["borg", *args], env=env, capture_output=True, text=True)
-        if out.returncode != 0:
-            raise RuntimeError((out.stderr or out.stdout).strip()[:200])
-
-    try:
-        run("init", "-e", "none", repo)
-        secs, _ = timed(lambda: run("create", f"{repo}::cold", src))
-        bench.add("borg", "backup (cold)", secs)
-        secs, _ = timed(lambda: run("create", f"{repo}::incr0", src))
-        bench.add("borg", "backup (unchanged)", secs)
-        secs, _ = timed(lambda: run("extract", "--list", f"{repo}::incr0"))
-        bench.add("borg", "extract (list-only)", secs)
-    except RuntimeError as e:
-        bench.add("borg", "-", 0.0, f"failed: {e}")
-
-
-def bench_kopia(work: str, src: str, bench: Bench):
-    if not has("kopia"):
-        bench.add("kopia", "-", 0.0, "not installed — skipped")
-        return
+    src = os.path.join(work, "kopia-src")
+    shutil.copytree(base_src, src)
     repo = os.path.join(work, "kopia-repo")
     env = {**os.environ, "KOPIA_PASSWORD": "bench"}
-
-    def run(*args):
-        out = subprocess.run(["kopia", *args], env=env, capture_output=True, text=True)
-        if out.returncode != 0:
-            raise RuntimeError((out.stderr or out.stdout).strip()[:200])
-
+    base_files = base_file_list(src)
     try:
-        run("repo", "create", "filesystem", "--path", repo, "--override-hostname", "bench")
-        secs, _ = timed(lambda: run("snapshot", "create", src))
-        bench.add("kopia", "backup (cold)", secs)
-        secs, _ = timed(lambda: run("snapshot", "create", src))
-        bench.add("kopia", "backup (unchanged)", secs)
-        secs, _ = timed(lambda: run("restore", "latest", os.path.join(work, "kopia-out")))
-        bench.add("kopia", "restore (latest)", secs)
-    except RuntimeError as e:
-        bench.add("kopia", "-", 0.0, f"failed: {e}")
+        run_checked(
+            [
+                "kopia",
+                "repo",
+                "create",
+                "filesystem",
+                "--path",
+                repo,
+                "--override-hostname",
+                "bench",
+            ],
+            env=env,
+        )
+
+        def backup(tag):
+            before = dir_bytes(repo)
+            out = run_checked(["kopia", "snapshot", "create", src], env=env)
+            after = dir_bytes(repo)
+            bench.add(
+                "kopia",
+                f"backup ({tag})",
+                out.wall_s,
+                out.cpu_s,
+                after - before,
+                after,
+            )
+
+        backup("cold")
+        for i in range(1, INCR_ROUNDS + 1):
+            apply_mutation(src, i, base_files)
+            backup(f"incr{i}")
+
+        expire_candidates = [
+            ["kopia", "snapshot", "expire", "--all", "--keep-latest", str(PRUNE_KEEP)],
+            ["kopia", "snapshot", "expire", "--keep-latest", str(PRUNE_KEEP)],
+        ]
+        expire_out, expire_args = _run_first_supported(expire_candidates, env=env)
+        maint_candidates = [
+            ["kopia", "maintenance", "run", "--full"],
+            ["kopia", "maintenance", "run", "--full", "--safety=none"],
+        ]
+        before = dir_bytes(repo)
+        wall0 = expire_out.wall_s
+        cpu0 = expire_out.cpu_s
+        maint_out, maint_args = _run_first_supported(maint_candidates, env=env)
+        after = dir_bytes(repo)
+        bench.add(
+            "kopia",
+            f"prune (expire keep-latest {PRUNE_KEEP} + maintenance)",
+            wall0 + maint_out.wall_s,
+            cpu0 + maint_out.cpu_s,
+            after - before,
+            after,
+            notes=f"{' '.join(expire_args)}; {' '.join(maint_args)}",
+        )
+
+        verify_out, verify_args = _run_first_supported(
+            [
+                ["kopia", "snapshot", "verify"],
+                ["kopia", "content", "verify"],
+                ["kopia", "fs", "verify"],
+            ],
+            env=env,
+        )
+        bench.add(
+            "kopia",
+            "verify",
+            verify_out.wall_s,
+            verify_out.cpu_s,
+            0,
+            dir_bytes(repo),
+            notes=" ".join(verify_args[:2]),
+        )
+
+        dest = os.path.join(work, "kopia-restored")
+        restore = run_checked(["kopia", "restore", "latest", dest], env=env)
+        bench.add(
+            "kopia",
+            "restore (latest)",
+            restore.wall_s,
+            restore.cpu_s,
+            0,
+            dir_bytes(repo),
+        )
+    except Exception as exc:  # noqa: BLE001
+        bench.add("kopia", "failed", notes=str(exc)[:240], measured=False, skipped=True)
+        bench.skipped.append(f"kopia: {exc}")
 
 
-def main() -> None:
+# ---------------------------------------------------------------------------
+# Report generation
+# ---------------------------------------------------------------------------
+
+
+def _fmt_bytes(value):
+    sign = "-" if value < 0 else ""
+    value = abs(int(value))
+    if value >= 1024**3:
+        return f"{sign}{value / 1024**3:.2f} GiB"
+    if value >= 1024**2:
+        return f"{sign}{value / 1024**2:.2f} MiB"
+    if value >= 1024:
+        return f"{sign}{value / 1024:.1f} KiB"
+    return f"{sign}{value} B"
+
+
+def _find_row(bench, tool, predicate):
+    for row in bench.rows_for(tool):
+        if not row["skipped"] and predicate(row):
+            return row
+    return None
+
+
+def _summary_for(bench, tool):
+    rows = bench.rows_for(tool)
+    timed = [r for r in rows if r["measured"] and not r["skipped"]]
+    cold = _find_row(bench, tool, lambda r: r["op"] == "backup (cold)")
+    incr = [
+        r
+        for r in timed
+        if r["op"].startswith("backup (incr")
+    ]
+    prune = next((r for r in timed if r["op"].startswith("prune")), None)
+    verify = next((r for r in timed if r["op"].startswith("verify")), None)
+    restore_full = _find_row(bench, tool, lambda r: r["op"] == "restore (latest)")
+    restore_random = _find_row(
+        bench, tool, lambda r: r["op"].startswith("restore (path")
+    )
+    incr_wall = sum(r["wall_s"] for r in incr)
+    incr_cpu = sum(r["cpu_s"] for r in incr)
+    incr_upload = sum(r["uploaded_bytes"] for r in incr)
+    incr_after = incr[-1]["total_bytes"] if incr else (cold["total_bytes"] if cold else 0)
+    ratio = (
+        bench.logical_bytes / cold["total_bytes"]
+        if cold and cold["total_bytes"]
+        else None
+    )
+    return {
+        "cold": cold,
+        "incr": incr,
+        "incr_wall": incr_wall,
+        "incr_cpu": incr_cpu,
+        "incr_upload": incr_upload,
+        "incr_after": incr_after,
+        "prune": prune,
+        "verify": verify,
+        "restore": restore_full,
+        "restore_random": restore_random,
+        "ratio": ratio,
+    }
+
+
+def _amp_rows(amp_rows, fmt, block):
+    label = f"{block // 1024}K"
+    return [
+        r
+        for r in amp_rows
+        if r["format"] == fmt and r["block"] == label and r["measured"]
+    ]
+
+
+def acceptance_answers(bench, amp):
+    answers = []
+    amp_rows = amp["rows"]
+    blocks = [128 * 1024, 512 * 1024, 1024 * 1024]
+
+    # 1. Random access vs squashfs (bytes decompressed per useful byte).
+    cold_pairs = []
+    for block in blocks:
+        sq = [
+            r
+            for r in _amp_rows(amp_rows, "squashfs-zstd15", block)
+            if r["cache_state"] == "cold" and r["threads"] == 1
+        ]
+        lm = [
+            r
+            for r in _amp_rows(amp_rows, "limni-frames-model", block)
+            if r["cache_state"] == "cold" and r["threads"] == 1
+        ]
+        if sq and lm:
+            cold_pairs.append(
+                f"{block // 1024}K: squashfs={sq[0]['amplification']:.1f}x, "
+                f"limni-frames={lm[0]['amplification']:.1f}x"
+            )
+    engine_rows = [r for r in amp_rows if r["format"] == "limni-engine-lmsk" and r["measured"]]
+    engine_note = ""
+    if engine_rows:
+        eng_cold = [
+            r for r in engine_rows if r["cache_state"] == "cold" and r["threads"] == 1
+        ]
+        if eng_cold:
+            engine_note = (
+                f" Actual engine LMSK v2 slab: {eng_cold[0]['amplification']:.1f}x "
+                f"at {eng_cold[0]['block']}."
+            )
+    if cold_pairs:
+        answers.append(
+            (
+                "Beats squashfs on random access?",
+                "Measured; matched-block-size amplification is identical by "
+                "construction (both decompress one frame/block per cold 4 KiB "
+                "read). " + "; ".join(cold_pairs) + ". Warm reads: 0x both sides. "
+                "No matched-size random-access amplification advantage is shown by "
+                "this harness; the differentiator is block/frame size." + engine_note,
+                "measured",
+            )
+        )
+    else:
+        answers.append(
+            (
+                "Beats squashfs on random access?",
+                "Pending — squashfs/seekable-frame amplification rows were skipped "
+                f"({'; '.join(amp['skipped']) or 'tools absent'}).",
+                "pending",
+            )
+        )
+
+    # 2. Integrity.
+    verify_row = _find_row(bench, "limnium", lambda r: r["op"] == "verify (full)")
+    frames_row = _find_row(bench, "limnium", lambda r: r["op"].startswith("verify --frames"))
+    if verify_row:
+        frame_note = ""
+        if frames_row:
+            frame_note = f" Frame audit row: {frames_row['notes']}."
+        answers.append(
+            (
+                "Beats squashfs on integrity?",
+                f"Partial (Limnium side measured): full BLAKE3 verify {verify_row['notes']} "
+                f"in {verify_row['wall_s']:.2f}s.{frame_note} SquashFS has no "
+                "verify/repair path in this harness, so the comparison is pending.",
+                "partial",
+            )
+        )
+    else:
+        answers.append(
+            ("Beats squashfs on integrity?", "Pending — Limnium verify was not measured.", "pending")
+        )
+
+    # 3. Cloud restore.
+    answers.append(
+        (
+            "Beats squashfs on cloud restore?",
+            "Pending — this harness measures local on-disk restore only; no cloud "
+            "provider or tier simulation is included (#2, #20–#22).",
+            "pending",
+        )
+    )
+
+    # 4. Competitive on create.
+    lim = _summary_for(bench, "limnium")
+    comp_tools = [t for t in ("restic", "borg", "kopia") if not tool_missing(t)]
+    create_lines = []
+    for tool in comp_tools:
+        s = _summary_for(bench, tool)
+        if s["cold"] and lim["cold"]:
+            create_lines.append(
+                f"{tool} cold {s['cold']['wall_s']:.2f}s/{s['cold']['cpu_s']:.2f}s CPU "
+                f"vs Limnium {lim['cold']['wall_s']:.2f}s/{lim['cold']['cpu_s']:.2f}s; "
+                f"incrementals: {tool} {s['incr_wall']:.2f}s vs Limnium "
+                f"{lim['incr_wall']:.2f}s"
+            )
+    if create_lines and lim["cold"]:
+        answers.append(
+            (
+                "Competitive on create?",
+                "Measured: " + "; ".join(create_lines) + ".",
+                "measured",
+            )
+        )
+    elif lim["cold"]:
+        answers.append(
+            (
+                "Competitive on create?",
+                f"Pending — no competitor measured. Limnium cold create measured "
+                f"{lim['cold']['wall_s']:.2f}s/{lim['cold']['cpu_s']:.2f}s CPU "
+                f"({lim['cold']['notes']}); incrementals {lim['incr_wall']:.2f}s total.",
+                "pending",
+            )
+        )
+    else:
+        answers.append(
+            ("Competitive on create?", "Pending — no create measurement.", "pending")
+        )
+
+    # 5. Ratio within X%.
+    ratio_lines = []
+    for tool in comp_tools:
+        s = _summary_for(bench, tool)
+        if s["cold"] and lim["cold"] and s["cold"]["total_bytes"] and lim["cold"]["total_bytes"]:
+            diff = (
+                (lim["cold"]["total_bytes"] - s["cold"]["total_bytes"])
+                / s["cold"]["total_bytes"]
+                * 100.0
+            )
+            ratio_lines.append(
+                f"{tool}: Limnium stored {lim['cold']['total_bytes']} B vs "
+                f"{s['cold']['total_bytes']} B ({diff:+.1f}%)"
+            )
+    if ratio_lines:
+        answers.append(
+            (
+                "Within X% on ratio?",
+                "Measured on the same logical corpus (cold backup stored bytes): "
+                + "; ".join(ratio_lines)
+                + (
+                    f". Limnium logical/stored = {lim['ratio']:.2f}x."
+                    if lim["ratio"]
+                    else "."
+                ),
+                "measured",
+            )
+        )
+    else:
+        answers.append(
+            (
+                "Within X% on ratio?",
+                "Pending — no competitor stored bytes measured"
+                + (
+                    f"; Limnium logical/stored = {lim['ratio']:.2f}x "
+                    f"({lim['cold']['total_bytes']} B stored for "
+                    f"{bench.logical_bytes} B logical)."
+                    if lim["ratio"]
+                    else "."
+                ),
+                "pending",
+            )
+        )
+
+    # 6. Prune cost.
+    prune_lines = []
+    for tool in comp_tools:
+        s = _summary_for(bench, tool)
+        if s["prune"] and lim["prune"]:
+            prune_lines.append(
+                f"{tool} {s['prune']['wall_s']:.2f}s/{s['prune']['cpu_s']:.2f}s CPU vs "
+                f"Limnium {lim['prune']['wall_s']:.2f}s/{lim['prune']['cpu_s']:.2f}s"
+            )
+    if prune_lines and lim["prune"]:
+        answers.append(
+            (
+                "Beats restic/kopia on prune cost?",
+                "Measured: " + "; ".join(prune_lines) + ".",
+                "measured",
+            )
+        )
+    elif lim["prune"]:
+        answers.append(
+            (
+                "Beats restic/kopia on prune cost?",
+                f"Pending — no competitor prune measured; Limnium prune measured "
+                f"{lim['prune']['wall_s']:.2f}s/{lim['prune']['cpu_s']:.2f}s CPU "
+                f"({lim['prune']['notes']}).",
+                "pending",
+            )
+        )
+    else:
+        answers.append(
+            ("Beats restic/kopia on prune cost?", "Pending — prune was not measured.", "pending")
+        )
+
+    answers.append(
+        (
+            "Tier-native restore?",
+            "Pending — no tiered storage classes or remote locator in this harness (#2).",
+            "pending",
+        )
+    )
+    answers.append(
+        (
+            "Cross-host dedup?",
+            "Pending — single-host harness; multi-host registry is #7.",
+            "pending",
+        )
+    )
+    return answers
+
+
+def render_report(bench, amp):
+    lines = []
+    lines.append("# Limnium benchmark report (#15)")
+    lines.append("")
+    lines.append(
+        f"- Generated: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} "
+        f"(UTC) on {platform.platform()}"
+    )
+    lines.append(
+        f"- Logical corpus: {bench.logical_bytes} B ({_fmt_bytes(bench.logical_bytes)}), "
+        f"{INCR_ROUNDS} incremental mutation rounds, prune keep-latest {PRUNE_KEEP}"
+    )
+    lines.append(
+        f"- Mutation model per round (env-configurable): modify {MUTATE_MODIFY} file(s) "
+        f"× {MUTATE_MODIFY_BYTES} B, append {MUTATE_APPEND} × {MUTATE_APPEND_BYTES} B, "
+        f"add {MUTATE_NEW} file(s) × {MUTATE_NEW_BYTES} B, delete {MUTATE_DELETE} "
+        "previous-round file(s)"
+    )
+    lines.append("")
+    lines.append("## Methodology")
+    lines.append("")
+    lines.append(
+        "- Every operation records wall time (monotonic), CPU-s (children rusage "
+        "user+sys), **uploaded bytes** = change in on-disk repository/vault size for "
+        "the operation (negative after prune), and **repo/vault bytes after** = total "
+        "on-disk size."
+    )
+    lines.append(
+        "- Limnium runs the same deterministic mutation sequence against the same "
+        "logical corpus as each competitor; every tool gets a fresh copy of the base "
+        "corpus. Unchanged/unchanged incremental carry-forward is Limnium's normal "
+        "engine behavior."
+    )
+    lines.append(
+        "- Competitor commands: restic `backup` / `forget --keep-last N --prune` / "
+        "`check` / `restore latest`; borg `create` / `prune` (+ `compact` when "
+        "supported) / `check --verify-data` (falls back to `check` if unsupported); "
+        "kopia `snapshot create` / `snapshot expire --keep-latest N` + "
+        "`maintenance run --full` / `snapshot verify` (alternates) / `restore latest`."
+    )
+    lines.append(
+        "- Tool versions are pinned into this artifact; set `BENCH_PIN_<TOOL>` "
+        "(e.g. `BENCH_PIN_RESTIC`) to a version substring to enforce an exact pin "
+        "(mismatch is reported as skipped, never measured)."
+    )
+    lines.append(
+        "- Absent tools are reported as skipped; no benchmark number is fabricated."
+    )
+    for note in bench.notes:
+        lines.append(f"- {note}")
+    lines.append("")
+
+    lines.append("## Tool versions")
+    lines.append("")
+    lines.append("| tool | version / status |")
+    lines.append("|---|---|")
+    if not bench.versions:
+        lines.append("| (none) | (no versions recorded) |")
+    for tool in sorted(bench.versions):
+        lines.append(f"| {tool} | {bench.versions[tool].replace('|', '/')} |")
+    lines.append("")
+
+    lines.append("## Acceptance-question answers (#15)")
+    lines.append("")
+    lines.append(
+        "Only measured data is used for a verdict; unmeasured dimensions are marked "
+        "**pending**."
+    )
+    lines.append("")
+    lines.append("| acceptance question | answer | status |")
+    lines.append("|---|---|---|")
+    for question, answer, status in acceptance_answers(bench, amp):
+        safe = answer.replace("|", "/").replace("\n", " ")
+        lines.append(f"| {question} | {safe} | {status} |")
+    lines.append("")
+
+    lines.append("## Per-tool summary")
+    lines.append("")
+    lines.append(
+        "| tool | cold backup (s / CPU-s) | incrementals total (s / CPU-s) | "
+        "incr Δ bytes | prune (s / CPU-s) | verify (s) | restore latest (s) | "
+        "cold stored bytes | logical/stored |"
+    )
+    lines.append("|---|---|---|---|---|---|---|---|---|")
+    tools = ["limnium", "restic", "borg", "kopia"]
+    for tool in tools:
+        s = _summary_for(bench, tool)
+        if not (s["cold"] or s["incr"] or s["prune"] or s["verify"] or s["restore"]):
+            why = next(
+                (item.split(": ", 1)[1] for item in bench.skipped if item.startswith(tool + ": ")),
+                bench.versions.get(tool, "skipped"),
+            )
+            lines.append(f"| {tool} | skipped: {why} | | | | | | | |")
+            continue
+        cold = (
+            f"{s['cold']['wall_s']:.2f} / {s['cold']['cpu_s']:.2f}"
+            if s["cold"]
+            else "—"
+        )
+        incr = (
+            f"{s['incr_wall']:.2f} / {s['incr_cpu']:.2f} ({len(s['incr'])} rounds)"
+            if s["incr"]
+            else "—"
+        )
+        incr_delta = f"{s['incr_upload']} ({_fmt_bytes(s['incr_upload'])})" if s["incr"] else "—"
+        prune = (
+            f"{s['prune']['wall_s']:.2f} / {s['prune']['cpu_s']:.2f}"
+            if s["prune"]
+            else "—"
+        )
+        verify = f"{s['verify']['wall_s']:.2f}" if s["verify"] else "—"
+        restore = f"{s['restore']['wall_s']:.2f}" if s["restore"] else "—"
+        cold_bytes = s["cold"]["total_bytes"] if s["cold"] else 0
+        ratio = f"{s['ratio']:.2f}x" if s["ratio"] else "—"
+        lines.append(
+            f"| {tool} | {cold} | {incr} | {incr_delta} | {prune} | {verify} | "
+            f"{restore} | {cold_bytes} ({_fmt_bytes(cold_bytes)}) | {ratio} |"
+        )
+    lines.append("")
+
+    lines.append("## Operation detail")
+    lines.append("")
+    lines.append(
+        "| tool | operation | wall s | CPU s | uploaded/Δ bytes | repo/vault bytes after | notes |"
+    )
+    lines.append("|---|---|---|---|---|---|---|")
+    for row in bench.rows:
+        if row["skipped"]:
+            lines.append(
+                f"| {row['tool']} | {row['op']} | — | — | — | — | "
+                f"{row['notes'].replace('|', '/')} |"
+            )
+            continue
+        lines.append(
+            f"| {row['tool']} | {row['op']} | {row['wall_s']:.2f} | "
+            f"{row['cpu_s']:.2f} | {row['uploaded_bytes']} "
+            f"({_fmt_bytes(row['uploaded_bytes'])}) | {row['total_bytes']} "
+            f"({_fmt_bytes(row['total_bytes'])}) | "
+            f"{row['notes'].replace('|', '/')} |"
+        )
+    lines.append("")
+
+    lines.append("## SquashFS amplification harness (#15 / limnifs/limnifs#281)")
+    lines.append("")
+    for note in amp["notes"]:
+        lines.append(f"- {note}")
+    lines.append("")
+    lines.append(
+        "| backend | block/frame size | threads | cache | reads | useful bytes | "
+        "decompressed bytes | amplification (decompressed/useful) | wall s | measured | notes |"
+    )
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
+    for row in amp["rows"]:
+        amp_text = (
+            f"{row['amplification']:.2f}x"
+            if row["amplification"] is not None
+            else "—"
+        )
+        lines.append(
+            f"| {row['format']} | {row['block']} | {row['threads']} | "
+            f"{row['cache_state']} | {row['reads']} | {row['useful_bytes']} | "
+            f"{row['decompressed_bytes']} | {amp_text} | {row['wall_s']:.4f} | "
+            f"{'yes' if row['measured'] else 'no (synthetic)'} | "
+            f"{row['notes'].replace('|', '/')} |"
+        )
+    lines.append("")
+    lines.append("### SquashFS harness tool versions")
+    lines.append("")
+    lines.append("| tool | version / status |")
+    lines.append("|---|---|")
+    for name, version in amp["versions"].items():
+        lines.append(f"| {name} | {version or 'not installed — skipped'} |")
+    lines.append("")
+
+    lines.append("## Skipped / unavailable")
+    lines.append("")
+    if not bench.skipped and not amp["skipped"]:
+        lines.append("- none")
+    for item in bench.skipped:
+        lines.append(f"- {item}")
+    for item in amp["skipped"]:
+        lines.append(f"- {item}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+
+def main():
+    if not os.path.exists(limnium):
+        sys.exit(
+            f"limnium binary not found at {limnium} — run `cargo build --release -p limnium-cli`"
+        )
     work = tempfile.mkdtemp(prefix="limnium-bench-")
-    src = os.path.join(work, "src")
-    logical_bytes = seed_corpus(src)
-    bench = Bench()
-    bench_limnium(work, src, logical_bytes, bench)
-    bench_restic(work, src, bench)
-    bench_borg(work, src, bench)
-    bench_kopia(work, src, bench)
-
-    table = bench.markdown()
-    print(table)
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
-        with open(summary, "a") as f:
-            f.write(table + "\n")
-    shutil.rmtree(work, ignore_errors=True)
+    try:
+        base_src = os.path.join(work, "base-src")
+        bench = Bench()
+        bench.logical_bytes = seed_corpus(base_src)
+        bench_limnium(work, base_src, bench)
+        bench_restic(work, base_src, bench)
+        bench_borg(work, base_src, bench)
+        bench_kopia(work, base_src, bench)
+        print("vault workloads done; running squashfs amplification harness", flush=True)
+        try:
+            amp = squashfs_amp.run(limnium_bin=limnium)
+        except Exception as exc:  # noqa: BLE001 - record harness failure honestly
+            amp = {
+                "rows": [],
+                "versions": {},
+                "notes": [],
+                "skipped": [f"squashfs amplification harness failed: {exc}"],
+                "corpus_bytes": 0,
+            }
+        report = render_report(bench, amp)
+        out_dir = (
+            os.environ.get("BENCH_OUT_DIR")
+            or os.environ.get("RUNNER_TEMP")
+            or os.getcwd()
+        )
+        os.makedirs(out_dir, exist_ok=True)
+        report_path = os.path.join(out_dir, REPORT_NAME)
+        with open(report_path, "w", encoding="utf-8") as f:
+            f.write(report + "\n")
+        print(report)
+        print(f"\nreport written to {report_path}")
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as f:
+                f.write(report + "\n")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -74,7 +74,7 @@ The screen you never have to open — glanceable protection status.
 │  Next snapshot in 1 m   ● on schedule (RPO 5 m)          │
 │                                                          │
 │  Last snapshot   today 14:02   +3.1 GB new · 41 s        │
-│  Vault health    scrub 100% · audit 6 h ago · 3-2-1 ✓    │
+│  Limnium health  scrub 100% · audit 6 h ago · 3-2-1 ✓    │
 │                                                          │
 │  [ Back Up Now ]      Pause 1 h ⌄                        │
 └──────────────────────────────────────────────────────────┘
@@ -316,7 +316,7 @@ GUI.
 
 | State | Treatment |
 |---|---|
-| First run | One screen, one CTA: choose what to protect → "Protect this Mac" (Gemini entry). Vault creation shows the reduction estimate before the first snapshot. |
+| First run | One screen, one CTA: choose what to protect → "Protect this Mac" (Gemini entry). Limnium setup shows the reduction estimate before the first snapshot. |
 | Daemon offline | Banner + inline "Start daemon" (or install); every screen renders its last-known data with a stale watermark. |
 | Scanning/snapshot in progress | The Overview hero becomes the progress panel; menu-bar icon shows a pie; other screens stay usable. |
 | Empty states | The lake ripple illustration + one sentence + the next action. Never a blank pane. |
@@ -403,9 +403,10 @@ cross-fades ≤ 100 ms.
 ## 8. Implementation phases (GPUI)
 
 1. **Shell + mock client (this PR)** — sidebar navigation, all screens
-   as layouts with deterministic mock data behind a `VaultClient`
-   trait (`MockClient` today; the daemon IPC client replaces it — same
-   trait, no GUI changes). Sunburst widget (pure geometry, unit-
+   as layouts with deterministic mock data behind the client trait
+   (`VaultClient` in code pending the #27 rename; `MockClient` today;
+   the daemon IPC client replaces it — same trait, no GUI changes).
+   Sunburst widget (pure geometry, unit-
    tested) + timeline chart + review-queue interactions.
 2. **IPC client** — JSON-RPC over the daemon socket; live telemetry
    replaces mocks (#25). No screen redesign expected — the trait was
