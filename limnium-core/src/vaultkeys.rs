@@ -805,13 +805,33 @@ impl VaultKeyStore {
         Ok(Some(state))
     }
 
-    /// Every envelope file in `<vault>/keys/`, sorted by recipient
-    /// (deterministic output; no `HashMap` iteration).
+    /// Every recipient envelope, sorted by recipient (deterministic
+    /// output; no `HashMap` iteration): engine `vault.key` envelopes
+    /// when that file exists, otherwise legacy `keys/*.json` files.
     ///
     /// # Errors
     ///
     /// Returns an error if an envelope file is malformed.
     pub fn envelopes(&self) -> Result<Vec<RecipientEnvelope>> {
+        if self.vault_key_path().exists() {
+            let state = self.state()?;
+            let generation = state.as_ref().map_or(1, |s| s.generation);
+            let created_ms = state.as_ref().map_or(0, |s| s.created_ms);
+            let (_, envelopes) = self.engine_envelopes()?;
+            return Ok(envelopes
+                .into_iter()
+                .map(|envelope| RecipientEnvelope {
+                    version: KEY_SCHEMA_VERSION,
+                    recipient: hex_encode(&envelope.recipient),
+                    recipient_id: recipient_id(&envelope.recipient),
+                    created_ms,
+                    wrap_algorithm: WRAP_ALGORITHM.to_string(),
+                    generation,
+                    ephemeral_public: hex_encode(&envelope.wrapped.ephemeral_public),
+                    ciphertext: hex_encode(&envelope.wrapped.ciphertext),
+                })
+                .collect());
+        }
         let dir = self.keys_dir();
         if !dir.exists() {
             return Ok(Vec::new());
