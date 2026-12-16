@@ -8,7 +8,7 @@
 //! <slab files>            engine-written content slabs
 //! snapshots/NNNNNN-<root>.lim   thin snapshot manifests
 //! catalog.json            the snapshot catalog (atomic rewrites)
-//! vault.lock              single-writer advisory lock (#25)
+//! limnium.lock            single-writer advisory lock (#25)
 //! journal.log             change journal (#16)
 //! ```
 //!
@@ -53,7 +53,7 @@ use crate::tierpolicy::{
 use crate::tombstone::{encode_slab_id, Tombstone, TombstoneManifest};
 use crate::vault_config::VaultConfig;
 
-const LOCK_FILE: &str = "vault.lock";
+const LOCK_FILE: &str = "limnium.lock";
 const CATALOG_FILE: &str = "catalog.json";
 const SNAPSHOTS_DIR: &str = "snapshots";
 const JOURNAL_FILE: &str = "journal.log";
@@ -2311,7 +2311,7 @@ fn canonical_key(path: &Path) -> String {
 fn is_vault_metadata(name: &str) -> bool {
     if matches!(
         name,
-        "vault.idx" | "vault.wal" | "vault.lock" | "vault.sock" | "vault.toml"
+        "vault.idx" | "vault.wal" | "vault.lock" | "limnium.lock" | "vault.sock" | "vault.toml"
     ) {
         return true;
     }

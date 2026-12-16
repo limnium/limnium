@@ -14,7 +14,7 @@ content-addressed, immutable slabs instead of fixed-size bands.
   catalog.json          committed snapshot catalog (atomic rewrite)
   journal.log           OS change journal
   tiers.json            effective tier overrides (hot/warm/cold)
-  vault.lock            single-writer advisory lock
+  limnium.lock          single-writer advisory lock
 ```
 
 `limnium init` writes `vault.toml` with sensible defaults (idempotent:
@@ -34,7 +34,7 @@ warm_days = 30                 # up to 30 days warm, older slabs cold
 Unknown sections/keys or contradictory values are rejected on load, not
 silently ignored. `vault.toml` and the other metadata files (`*.json`,
 `*.lim`, `*.log`, `*.tmp`, `*.ec`, `vault.idx`, `vault.wal`,
-`vault.lock`, `vault.sock`) are excluded from `slab_bytes` accounting.
+`limnium.lock`, `vault.lock`, `vault.sock`) are excluded from `slab_bytes` accounting.
 
 ## Reclaim: exact slab deletes, no repack
 
@@ -62,7 +62,7 @@ the slab bytes. Therefore:
 * **Only new slabs need uploading.** After a snapshot, list the vault
   directory and copy files whose names the remote does not have yet —
   e.g. `rsync -a --ignore-existing <vault>/ remote:<vault>/` (add
-  `--exclude vault.lock --exclude '*.tmp' --exclude '*.wal'` if you
+  `--exclude limnium.lock --exclude `vault.lock --exclude '*.tmp' --exclude '*.wal'` if you
   sync while stopped, or stop `limniumd` first). Slabs already on the
   remote are byte-identical, so skipping them is always correct.
 * **Unchanged slabs cost zero bytes even when other slabs changed.**
@@ -74,7 +74,7 @@ the slab bytes. Therefore:
 * **Deploys are crash-safe.** Copy slabs first, then the atomic
   `snapshots/*.lim` manifests and `catalog.json`/`vault.idx`; an
   interrupted sync leaves unreferenced slabs that a later sync or prune
-  cleans up. Never upload `vault.lock`.
+  cleans up. Never upload `limnium.lock` (single-writer lock) or `vault.lock` (engine CAS lock).
 * **Prune propagates as deletion by name.** A reclaimed slab disappears
   from the index and from the source vault; the remote copy is removed
   by name (or left for garbage collection) without touching survivors.
