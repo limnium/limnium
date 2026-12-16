@@ -157,6 +157,40 @@ enum RedundancyAction {
     },
 }
 
+#[derive(Clone, Subcommand)]
+enum ProviderAction {
+    /// Add or replace a provider endpoint in `<vault>/providers.json`.
+    Add {
+        /// Provider id matching a price-book row (`b2`, `r2`, custom).
+        #[arg(long)]
+        id: String,
+        /// Local directory object-store root (`<root>/<name>`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Plain-HTTP range endpoint base URL (`<base_url>/<name>`).
+        #[arg(long)]
+        url: Option<String>,
+        /// Tie-break latency in milliseconds (default 0).
+        #[arg(long)]
+        latency_ms: Option<u32>,
+        /// Routing storage-class override (`hot` | `warm` | `cold`).
+        #[arg(long)]
+        storage_class: Option<String>,
+        /// Allow cold/archive replicas in routed reads.
+        #[arg(long)]
+        allow_archive: bool,
+    },
+    /// List configured providers, read counters, and the egress ledger.
+    List,
+    /// Copy every slab to the listed providers and write provider
+    /// replica locators into the vault index.
+    Place {
+        /// Provider ids to place replicas on (repeatable or comma-separated).
+        #[arg(long = "providers", value_delimiter = ',')]
+        providers: Vec<String>,
+    },
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum FidelityArg {
     Report,
@@ -495,6 +529,11 @@ enum Cmd {
     },
     /// Estimate monthly provider costs for a vault size (#24).
     Providers(ProvidersArgs),
+    /// Configure storage providers and replica placement (#20).
+    Provider {
+        #[command(subcommand)]
+        action: ProviderAction,
+    },
     /// Project a vault's monthly cost from stored bytes × price config (#20, #59).
     #[command(alias = "cost")]
     Costs,
@@ -687,6 +726,7 @@ fn main() -> ExitCode {
                 | Cmd::Schedule { .. }
                 | Cmd::Retention { .. }
                 | Cmd::Providers(_)
+                | Cmd::Provider { .. }
                 | Cmd::Serve { .. }
                 | Cmd::Agent { .. }
                 | Cmd::Gc { .. }
@@ -1080,6 +1120,7 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
         Cmd::Export { action } => export_cmd(vault_dir, action),
         command @ Cmd::Verify { .. } => verify_cmd_args(vault_dir, &command),
         Cmd::Providers(args) => providers_cmd(&args),
+        Cmd::Provider { action } => provider_cmd(vault_dir, action),
         Cmd::Costs => costs_cmd(vault_dir),
         Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action),
         Cmd::Parity { action } => parity_cmd(vault_dir, action),
@@ -1696,6 +1737,115 @@ fn providers_cmd(args: &ProvidersArgs) -> CmdResult {
     };
     let report = limnium_core::cost::estimate_providers(&book, &request);
     serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+}
+
+fn provider_cmd(vault_dir: &Path, action: ProviderAction) -> CmdResult {
+    match action {
+        ProviderAction::Add {
+            id,
+            dir,
+            url,
+            latency_ms,
+            storage_class,
+            allow_archive,
+        } => provider_add_cmd(
+            vault_dir,
+            &id,
+            dir.as_deref(),
+            url.as_deref(),
+            latency_ms.unwrap_or(0),
+            storage_class.as_deref(),
+            allow_archive,
+        ),
+        ProviderAction::List => with_vault(vault_dir, |vault| -> CmdResult {
+            let config = vault.provider_config()?;
+            let stats = vault.provider_stats();
+            let ledger = vault.provider_ledger();
+            Ok(serde_json::json!({
+                "providers": config.providers,
+                "allow_archive": config.allow_archive,
+                "stats": stats,
+                "egress": ledger,
+            }))
+        }),
+        ProviderAction::Place { providers } => {
+            if providers.is_empty() {
+                return Err(limnium_core::VaultError::Corrupt(
+                    "at least one --providers id is required".to_string(),
+                ));
+            }
+            with_vault(vault_dir, |vault| -> CmdResult {
+                let report = vault.place_provider_replicas(&providers)?;
+                serde_json::to_value(report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            })
+        }
+    }
+}
+
+fn provider_add_cmd(
+    vault_dir: &Path,
+    id: &str,
+    dir: Option<&Path>,
+    url: Option<&str>,
+    latency_ms: u32,
+    storage_class: Option<&str>,
+    allow_archive: bool,
+) -> CmdResult {
+    let class = storage_class
+        .map(|text| {
+            limnium_core::cost::StorageClass::parse(text).ok_or_else(|| {
+                limnium_core::VaultError::Corrupt(format!(
+                    "unknown storage class `{text}` (hot | warm | cold)"
+                ))
+            })
+        })
+        .transpose()?;
+    let transport = match (dir, url) {
+        (Some(root), None) => limnium_core::provider_route::ProviderTransport::LocalDir {
+            root: root.to_path_buf(),
+        },
+        (None, Some(base_url)) => {
+            if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+                return Err(limnium_core::VaultError::Corrupt(format!(
+                    "provider URL must start with http://: {base_url}"
+                )));
+            }
+            limnium_core::provider_route::ProviderTransport::Http {
+                base_url: base_url.to_string(),
+            }
+        }
+        _ => {
+            return Err(limnium_core::VaultError::Corrupt(
+                "provider add needs exactly one of --dir or --url".to_string(),
+            ));
+        }
+    };
+    let cost = limnium_core::cost::CostConfig::load(vault_dir)?;
+    if cost.price_book().provider(id).is_none() {
+        return Err(limnium_core::VaultError::Corrupt(format!(
+            "unknown provider `{id}`: add a price row to cost.json first"
+        )));
+    }
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let mut config = vault.provider_config()?;
+        config.providers.retain(|endpoint| endpoint.id != id);
+        config
+            .providers
+            .push(limnium_core::provider_route::ProviderEndpoint {
+                id: id.to_string(),
+                transport,
+                latency_ms,
+                storage_class: class,
+            });
+        config.providers.sort_by(|a, b| a.id.cmp(&b.id));
+        if allow_archive {
+            config.allow_archive = true;
+        }
+        config.validate()?;
+        vault.set_provider_config(&config)?;
+        serde_json::to_value(config).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    })
 }
 
 fn costs_cmd(vault_dir: &Path) -> CmdResult {
@@ -2675,6 +2825,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "prune" => print_prune_report(value),
         "gc" => print_gc_report(value),
         "placement" => println!("placement config: {value}"),
+        "provider" => print_provider(value),
         "retention" => {
             if value.is_null() {
                 println!("retention: none configured");
@@ -2730,6 +2881,65 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
             }
         }
         _ => {}
+    }
+}
+
+fn print_provider(value: &serde_json::Value) {
+    if let Some(list) = value["providers"].as_array() {
+        if list.is_empty() {
+            println!("no providers configured");
+            return;
+        }
+        for endpoint in list {
+            let id = endpoint["id"].as_str().unwrap_or("?");
+            let transport = endpoint["transport"].as_object();
+            let location = transport.map_or_else(
+                || "?".to_string(),
+                |transport| {
+                    if let Some(root) = transport
+                        .get("local-dir")
+                        .and_then(|value| value.get("root"))
+                        .and_then(|value| value.as_str())
+                    {
+                        format!("local dir {root}")
+                    } else if let Some(url) = transport
+                        .get("http")
+                        .and_then(|value| value.get("base_url"))
+                        .and_then(|value| value.as_str())
+                    {
+                        format!("http {url}")
+                    } else {
+                        "?".to_string()
+                    }
+                },
+            );
+            let stats = &value["stats"][id];
+            println!(
+                "provider {id} -> {location} · {} read(s), {} fetched, {} failure(s)",
+                stats["requests"].as_u64().unwrap_or(0),
+                fmt_bytes(stats["bytes_fetched"].as_u64().unwrap_or(0)),
+                stats["failures"].as_u64().unwrap_or(0),
+            );
+        }
+        return;
+    }
+    if value.get("slabs").is_some() {
+        let providers = value["providers"]
+            .as_array()
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|value| value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        println!(
+            "placed {} replica(s) of {} slab(s) ({} copied) on {}",
+            value["replicas_written"],
+            value["slabs"],
+            fmt_bytes(value["bytes_written"].as_u64().unwrap_or(0)),
+            providers,
+        );
     }
 }
 
@@ -3069,6 +3279,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Retention { .. } => "retention",
         Cmd::Verify { .. } => "verify",
         Cmd::Providers(_) => "providers",
+        Cmd::Provider { .. } => "provider",
         Cmd::Costs => "costs",
         Cmd::Consolidate { .. } => "consolidate",
         Cmd::Parity { action } => match action {

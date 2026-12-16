@@ -363,6 +363,7 @@ impl Vault {
             hydration,
             clock: Arc::new(now_ms),
         };
+        vault.sync_provider_ledger();
         if !is_vault {
             vault.write_catalog()?;
         }
@@ -442,6 +443,89 @@ impl Vault {
     #[must_use]
     pub fn locator_stats(&self) -> LocatorStatsSnapshot {
         self.registry.stats()
+    }
+
+    /// Provider endpoint configuration (`<vault>/providers.json`).
+    pub fn provider_config(&self) -> Result<crate::provider_route::ProviderConfig> {
+        crate::provider_route::ProviderConfig::load(&self.dir)
+    }
+
+    /// Replace and persist the provider configuration (rebuilds the
+    /// provider router and refreshes the stored-bytes egress ledger).
+    pub fn set_provider_config(
+        &mut self,
+        config: &crate::provider_route::ProviderConfig,
+    ) -> Result<()> {
+        config.validate()?;
+        config.save(&self.dir)?;
+        let book = CostConfig::load(&self.dir)?.price_book();
+        let router = crate::provider_route::ProviderRouter::from_config(&self.dir, config, &book)?;
+        router.load_usage(&self.dir)?;
+        self.registry.set_provider_router(router);
+        self.sync_provider_ledger();
+        Ok(())
+    }
+
+    /// Register an in-process provider transport (tests / mocks).
+    pub fn register_provider(&mut self, provider: std::sync::Arc<dyn crate::cost::SlabProvider>) {
+        self.registry.register_provider(provider);
+        self.sync_provider_ledger();
+    }
+
+    /// Per-provider routed-read counters since the vault opened.
+    #[must_use]
+    pub fn provider_stats(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::provider_route::ProviderUsage> {
+        self.registry.provider_stats()
+    }
+
+    /// Month-to-date provider egress ledger snapshot.
+    #[must_use]
+    pub fn provider_ledger(&self) -> crate::cost::EgressLedger {
+        self.registry.provider_ledger()
+    }
+
+    /// Refresh the router's stored-bytes ledger from the vault's slab
+    /// replicas (the free-egress allowance base for read routing).
+    fn sync_provider_ledger(&self) {
+        let mut stored: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+        for slab_id in self.store.index.slab_ids() {
+            let Some(record) = self.store.index.slab_record(&slab_id) else {
+                continue;
+            };
+            let size = self.slab_size_bytes(&slab_id, Some(record));
+            for uri in &record.locators {
+                if let Some((provider, _)) = crate::provider_route::parse_provider_locator(uri) {
+                    *stored.entry(provider.to_string()).or_insert(0) += size;
+                }
+            }
+        }
+        self.registry.set_provider_stored_bytes(stored);
+    }
+
+    /// Snapshot of each slab's locator list and storage class.
+    pub fn slab_locators(&self) -> Vec<(limnifs_format::SlabId, Vec<String>, Option<u8>)> {
+        self.store
+            .index
+            .slab_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let record = self.store.index.slab_record(&id)?;
+                Some((id, record.locators.clone(), record.storage_class))
+            })
+            .collect()
+    }
+
+    /// Copy every slab to the listed providers and record provider
+    /// replica locators in the vault index (#20).
+    pub fn place_provider_replicas(
+        &mut self,
+        provider_ids: &[String],
+    ) -> Result<crate::provider_route::ProviderPlacementReport> {
+        let report = crate::provider_route::place_replicas(self, provider_ids)?;
+        self.sync_provider_ledger();
+        Ok(report)
     }
 
     /// The vault's disk-backed hydration cache.
@@ -1009,12 +1093,14 @@ impl Vault {
                 .map_or_else(|| format!("0x{codec:02x}"), str::to_string);
             per_codec_bytes.insert(name, *bytes);
         }
-        let mut report = cost::build_costs_report(
+        let shares = self.provider_cost_shares(&config, &blob, root_inode, &slab_store)?;
+        let mut report = cost::build_costs_report_with_shares(
             Some(entry.seq),
             summary.stored_bytes,
             per_codec_bytes,
             &tier_bytes,
             &tier_slabs,
+            &shares,
             &config,
             now_ms,
         )?;
@@ -1138,6 +1224,92 @@ impl Vault {
             .into_iter()
             .map(|(class, ids)| (class, ids.len() as u64))
             .collect())
+    }
+
+    /// Split each storage class's referenced slabs across provider
+    /// replicas for `Vault::costs()`: slabs with `provider:` locators
+    /// bill on every holder; slabs without one fall back to the
+    /// configured tier provider.
+    fn provider_cost_shares(
+        &self,
+        config: &CostConfig,
+        blob: &MetadataBlob,
+        root_inode: u64,
+        slab_store: &SlabStore,
+    ) -> Result<Vec<cost::ClassProviderShares>> {
+        let mut seen: std::collections::BTreeSet<limnifs_format::DropId> =
+            std::collections::BTreeSet::new();
+        let mut slab_bytes: std::collections::BTreeMap<
+            StorageClass,
+            std::collections::BTreeMap<SlabId, u64>,
+        > = std::collections::BTreeMap::new();
+        for (_, item) in query::path_map(blob, root_inode)? {
+            let Some(inode) = blob.inode_by_number(item.inode_number) else {
+                continue;
+            };
+            for drop_id in query::file_drops(inode) {
+                if !seen.insert(drop_id) {
+                    continue;
+                }
+                let Some((record, slab_id)) = slab_store.drop_record(drop_id.as_bytes()) else {
+                    continue;
+                };
+                let raw = self
+                    .store
+                    .index
+                    .slab_record(&slab_id)
+                    .and_then(|record| record.storage_class);
+                let class = StorageClass::from_engine(raw);
+                *slab_bytes
+                    .entry(class)
+                    .or_default()
+                    .entry(slab_id)
+                    .or_insert(0) += u64::from(record.len_in_window);
+            }
+        }
+        let mut out = Vec::new();
+        for (class, slabs) in slab_bytes {
+            let mut total_weight = 0u64;
+            let mut rows: std::collections::BTreeMap<String, (u64, u64)> =
+                std::collections::BTreeMap::new();
+            for (slab_id, weight) in slabs {
+                let weight = weight.max(1);
+                total_weight += weight;
+                let mut providers: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                if let Some(record) = self.store.index.slab_record(&slab_id) {
+                    for uri in &record.locators {
+                        if let Some((provider, _)) =
+                            crate::provider_route::parse_provider_locator(uri)
+                        {
+                            providers.insert(provider.to_string());
+                        }
+                    }
+                }
+                if providers.is_empty() {
+                    providers.insert(config.provider_for(class).to_string());
+                }
+                for provider in providers {
+                    let entry = rows.entry(provider).or_insert((0, 0));
+                    entry.0 += weight;
+                    entry.1 += 1;
+                }
+            }
+            let providers = rows
+                .into_iter()
+                .map(|(provider, (weight_bytes, slabs))| cost::ProviderShareRow {
+                    provider,
+                    weight_bytes,
+                    slabs,
+                })
+                .collect();
+            out.push(cost::ClassProviderShares {
+                class,
+                total_weight_bytes: total_weight,
+                providers,
+            });
+        }
+        Ok(out)
     }
 
     /// Stored compressed bytes of every drop in a retrieval-class (cold)
@@ -2117,9 +2289,11 @@ impl Vault {
     pub fn tombstones(&self) -> Result<TombstoneManifest> {
         TombstoneManifest::load(&self.dir)
     }
-    /// Flush the engine index to disk (`vault.idx`).
+    /// Flush the engine index and provider usage ledger to disk.
     pub fn checkpoint(&mut self) -> Result<()> {
-        Ok(self.store.checkpoint()?)
+        self.store.checkpoint()?;
+        self.registry.save_provider_usage(&self.dir)?;
+        Ok(())
     }
 
     /// Run `f` with an O(1) slab source over the vault, then restore

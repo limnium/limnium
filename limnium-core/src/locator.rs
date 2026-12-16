@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
 use crate::hydrate::HydrationCache;
+use crate::provider_route::{self, ProviderRouter, ProviderUsage};
 use crate::tier::{RetrievalCostModel, RetrievalTier};
 use crate::tombstone::encode_slab_id;
 
@@ -55,6 +56,9 @@ pub enum LocateError {
     Delete(String),
     /// The underlying locator failed.
     Locator(LocatorError),
+    /// A provider replica route failed (no eligible/configured replica
+    /// or every replica attempt failed).
+    Provider(String),
 }
 
 impl std::fmt::Display for LocateError {
@@ -73,6 +77,7 @@ impl std::fmt::Display for LocateError {
             ),
             Self::Delete(reason) => write!(f, "delete failed: {reason}"),
             Self::Locator(e) => write!(f, "{e}"),
+            Self::Provider(reason) => write!(f, "provider route failed: {reason}"),
         }
     }
 }
@@ -299,6 +304,7 @@ pub struct LocatorRegistry {
     stats: Arc<LocatorStatsInner>,
     cost_model: RetrievalCostModel,
     ceiling: Option<RetrievalTier>,
+    provider_route: ProviderRouter,
 }
 
 impl Default for LocatorRegistry {
@@ -316,10 +322,13 @@ impl LocatorRegistry {
             stats: Arc::new(LocatorStatsInner::default()),
             cost_model: RetrievalCostModel::standard(),
             ceiling: None,
+            provider_route: ProviderRouter::new(crate::cost::PriceBook::default_2026()),
         }
     }
 
-    /// The default vault registry: local `file:` (Hot) + `http:` (Warm).
+    /// The default vault registry: local `file:` (Hot) + `http:` (Warm)
+    /// plus the vault's configured provider endpoints (`providers.json`)
+    /// over its price book (`cost.json`, default 2026 list prices).
     #[must_use]
     pub fn for_vault(vault_dir: &Path) -> Self {
         let mut registry = Self::new();
@@ -328,6 +337,15 @@ impl LocatorRegistry {
             RetrievalTier::Hot,
         );
         registry.register(Arc::new(HttpRangeLocator::new()), RetrievalTier::Warm);
+        let config = provider_route::ProviderConfig::load(vault_dir).unwrap_or_default();
+        let book = crate::cost::CostConfig::load(vault_dir).map_or_else(
+            |_| crate::cost::PriceBook::default_2026(),
+            |config| config.price_book(),
+        );
+        if let Ok(router) = ProviderRouter::from_config(vault_dir, &config, &book) {
+            let _ = router.load_usage(vault_dir);
+            registry.provider_route = router;
+        }
         registry
     }
 
@@ -347,6 +365,59 @@ impl LocatorRegistry {
         self.ceiling = ceiling;
     }
 
+    /// Replace the provider router (after a provider config change).
+    pub fn set_provider_router(&mut self, router: ProviderRouter) {
+        self.provider_route = router;
+    }
+
+    /// Register an in-process provider transport (`SlabProvider`).
+    pub fn register_provider(&mut self, provider: Arc<dyn crate::cost::SlabProvider>) {
+        self.provider_route.register_custom(provider, 0, None);
+    }
+
+    /// Per-provider routed-read counters.
+    #[must_use]
+    pub fn provider_stats(&self) -> BTreeMap<String, ProviderUsage> {
+        self.provider_route.stats()
+    }
+
+    /// Month-to-date provider egress ledger snapshot.
+    #[must_use]
+    pub fn provider_ledger(&self) -> crate::cost::EgressLedger {
+        self.provider_route.ledger()
+    }
+
+    /// Replace the stored-bytes base of the free-egress allowance.
+    pub fn set_provider_stored_bytes(&self, stored: BTreeMap<String, u64>) {
+        self.provider_route.set_stored_bytes(stored);
+    }
+
+    /// Persist provider ledger + routed-read counters.
+    pub fn save_provider_usage(&self, vault_dir: &Path) -> Result<()> {
+        self.provider_route.save_usage(vault_dir)
+    }
+
+    /// Write a provider object (placement path).
+    pub fn write_provider_object(
+        &self,
+        provider_id: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> std::result::Result<(), LocateError> {
+        self.provider_route.write_object(provider_id, name, bytes)
+    }
+
+    /// True when the provider id has a configured/registered transport.
+    #[must_use]
+    pub fn has_provider(&self, provider_id: &str) -> bool {
+        self.provider_route.has_provider(provider_id)
+    }
+
+    fn provider_allow_archive(&self) -> bool {
+        self.ceiling
+            .is_some_and(|ceiling| ceiling >= RetrievalTier::Cold)
+    }
+
     /// Current retrieval ceiling.
     #[must_use]
     pub const fn ceiling(&self) -> Option<RetrievalTier> {
@@ -359,9 +430,14 @@ impl LocatorRegistry {
         &self.cost_model
     }
 
-    /// Tier assigned to `uri`'s scheme, if registered.
+    /// Tier assigned to `uri`'s scheme, if registered. Provider
+    /// replica locators (`provider:<id>/<name>`) take the provider's
+    /// routing retrieval tier.
     #[must_use]
     pub fn tier_of(&self, uri: &str) -> Option<RetrievalTier> {
+        if let Some((provider, _)) = provider_route::parse_provider_locator(uri) {
+            return self.provider_route.retrieval_tier(provider);
+        }
         let scheme = scheme_of(uri);
         self.entries
             .iter()
@@ -428,16 +504,33 @@ impl LocatorRegistry {
             .ok_or_else(|| LocateError::UnsupportedScheme(scheme.to_string()))
     }
 
-    /// Fetch the whole resource at `uri`.
-    pub fn fetch(&self, uri: &str) -> std::result::Result<Vec<u8>, LocateError> {
+    fn fetch_scheme(
+        &self,
+        uri: &str,
+        spec: FetchSpec,
+    ) -> std::result::Result<Vec<u8>, LocateError> {
         let entry = self.entry_for(uri)?;
-        let bytes = entry.backend.fetch(uri)?;
+        let bytes = match spec {
+            FetchSpec::Full => entry.backend.fetch(uri)?,
+            FetchSpec::Range(offset, length) => entry.backend.fetch_range(uri, offset, length)?,
+        };
         self.stats.record(
             entry.tier,
             1,
             u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         );
         Ok(bytes)
+    }
+
+    /// Fetch the whole resource at `uri`.
+    pub fn fetch(&self, uri: &str) -> std::result::Result<Vec<u8>, LocateError> {
+        if provider_route::parse_provider_locator(uri).is_some() {
+            let locators = [uri.to_string()];
+            return self
+                .fetch_slab_uris(&locators, FetchSpec::Full)
+                .map(|(bytes, _)| bytes);
+        }
+        self.fetch_scheme(uri, FetchSpec::Full)
     }
 
     /// Fetch `[offset, offset + length)` at `uri`.
@@ -447,18 +540,145 @@ impl LocatorRegistry {
         offset: u64,
         length: u64,
     ) -> std::result::Result<Vec<u8>, LocateError> {
-        let entry = self.entry_for(uri)?;
-        let bytes = entry.backend.fetch_range(uri, offset, length)?;
-        self.stats.record(
-            entry.tier,
-            1,
-            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        );
-        Ok(bytes)
+        if provider_route::parse_provider_locator(uri).is_some() {
+            let locators = [uri.to_string()];
+            return self
+                .fetch_slab_uris(&locators, FetchSpec::Range(offset, length))
+                .map(|(bytes, _)| bytes);
+        }
+        self.fetch_scheme(uri, FetchSpec::Range(offset, length))
+    }
+
+    /// Fetch a slab's locators through provider routing: provider
+    /// replicas (`provider:<id>/<name>`) are ranked by effective read
+    /// cost with fallback on failure; other scheme locators are tried
+    /// cheapest-tier-first as a fallback.
+    pub fn fetch_slab_uris(
+        &self,
+        locators: &[String],
+        spec: FetchSpec,
+    ) -> std::result::Result<(Vec<u8>, RetrievalTier), LocateError> {
+        let (provider_uris, scheme_uris) = split_provider_locators(locators);
+        let mut provider_err = None;
+        if !provider_uris.is_empty() {
+            let range = match spec {
+                FetchSpec::Full => None,
+                FetchSpec::Range(offset, length) => Some((offset, length)),
+            };
+            match self.provider_route.fetch(
+                &provider_uris,
+                range,
+                self.ceiling,
+                self.provider_allow_archive(),
+            ) {
+                Ok(Some(fetch)) => {
+                    let tier = self
+                        .provider_route
+                        .retrieval_tier(&fetch.provider)
+                        .unwrap_or(RetrievalTier::Warm);
+                    self.stats.record(
+                        tier,
+                        1,
+                        u64::try_from(fetch.bytes.len()).unwrap_or(u64::MAX),
+                    );
+                    return Ok((fetch.bytes, tier));
+                }
+                Ok(None) => {}
+                Err(error) => provider_err = Some(error),
+            }
+        }
+        self.fetch_scheme_fallback(&scheme_uris, spec, provider_err)
+    }
+
+    fn fetch_scheme_fallback(
+        &self,
+        scheme_uris: &[String],
+        spec: FetchSpec,
+        provider_err: Option<LocateError>,
+    ) -> std::result::Result<(Vec<u8>, RetrievalTier), LocateError> {
+        let mut ranked: Vec<(usize, String, RetrievalTier)> = scheme_uris
+            .iter()
+            .enumerate()
+            .filter_map(|(index, uri)| self.tier_of(uri).map(|tier| (index, uri.clone(), tier)))
+            .collect();
+        ranked.sort_by_key(|(index, _, tier)| (tier.index(), *index));
+        if ranked.is_empty() {
+            if let Some(error) = provider_err {
+                return Err(error);
+            }
+            let scheme = scheme_uris
+                .first()
+                .map_or("", |uri| scheme_of(uri))
+                .to_string();
+            return Err(LocateError::UnsupportedScheme(scheme));
+        }
+        let mut last_err = None;
+        for (_, uri, tier) in ranked {
+            match self.fetch_scheme(&uri, spec) {
+                Ok(bytes) => return Ok((bytes, tier)),
+                Err(LocateError::Ceiling {
+                    uri,
+                    required,
+                    ceiling,
+                }) if provider_err.is_none() => {
+                    return Err(LocateError::Ceiling {
+                        uri,
+                        required,
+                        ceiling,
+                    });
+                }
+                Err(error) => last_err = Some(error),
+            }
+        }
+        provider_err
+            .or(last_err)
+            .map_or_else(|| Err(LocateError::UnsupportedScheme(String::new())), Err)
+    }
+
+    /// Fetch a slab range from its full locator list.
+    pub fn fetch_locators_range(
+        &self,
+        locators: &[String],
+        offset: u64,
+        length: u64,
+    ) -> std::result::Result<(Vec<u8>, RetrievalTier), LocateError> {
+        self.fetch_slab_uris(locators, FetchSpec::Range(offset, length))
+    }
+
+    /// Fetch a whole slab from its full locator list.
+    pub fn fetch_locators(
+        &self,
+        locators: &[String],
+    ) -> std::result::Result<(Vec<u8>, RetrievalTier), LocateError> {
+        self.fetch_slab_uris(locators, FetchSpec::Full)
+    }
+
+    /// First cheaply-known length among a slab's locators.
+    #[must_use]
+    pub fn slab_length(&self, locators: &[String]) -> Option<u64> {
+        locators
+            .iter()
+            .find_map(|uri| self.length(uri).ok().flatten())
+    }
+
+    /// Retrieval tier governing caching for a slab's locator list:
+    /// provider replicas are remote (never Hot) even when a local
+    /// fallback copy is also listed.
+    #[must_use]
+    pub fn route_tier(&self, locators: &[String]) -> Option<RetrievalTier> {
+        let provider_tier = locators
+            .iter()
+            .filter(|uri| provider_route::parse_provider_locator(uri).is_some())
+            .filter_map(|uri| self.tier_of(uri))
+            .min();
+        provider_tier.or_else(|| self.pick_locator(locators).map(|(_, tier)| tier))
     }
 
     /// Resource length when the backend knows it without a data read.
     pub fn length(&self, uri: &str) -> std::result::Result<Option<u64>, LocateError> {
+        if let Some((provider, name)) = provider_route::parse_provider_locator(uri) {
+            return self.provider_route.length(provider, name);
+        }
         let entry = self.entry_ignoring_ceiling(uri)?;
         Ok(entry.backend.length(uri)?)
     }
@@ -466,12 +686,34 @@ impl LocatorRegistry {
     /// Delete the resource at `uri` (GC path; deletion is not a
     /// retrieval and is not blocked by the retrieval ceiling).
     pub fn delete(&self, uri: &str) -> std::result::Result<(), LocateError> {
+        if let Some((provider, name)) = provider_route::parse_provider_locator(uri) {
+            return self.provider_route.delete_object(provider, name);
+        }
         let entry = self.entry_ignoring_ceiling(uri)?;
         entry
             .backend
             .delete(uri)
             .map_err(|e| LocateError::Delete(format!("{uri}: {e}")))
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum FetchSpec {
+    Full,
+    Range(u64, u64),
+}
+
+fn split_provider_locators(locators: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut provider = Vec::new();
+    let mut scheme = Vec::new();
+    for uri in locators {
+        if provider_route::parse_provider_locator(uri).is_some() {
+            provider.push(uri.clone());
+        } else {
+            scheme.push(uri.clone());
+        }
+    }
+    (provider, scheme)
 }
 
 /// State of a journaled archive restore job.
@@ -862,21 +1104,22 @@ impl LocatorSlabSource {
         }
     }
 
-    fn locate(&self, slab_id: &SlabId) -> CoreResult<(String, RetrievalTier)> {
+    fn locators(&self, slab_id: &SlabId) -> CoreResult<Vec<String>> {
         let record = self.index.slab_record(slab_id).ok_or_else(|| {
             limnifs_core::error::CoreError::Corrupt {
                 reason: format!("slab {} not in vault index", encode_slab_id(slab_id)),
             }
         })?;
-        self.registry.pick_locator(&record.locators).ok_or_else(|| {
-            limnifs_core::error::CoreError::Corrupt {
-                reason: format!(
-                    "slab {} has no locator with a registered backend ({:?})",
-                    encode_slab_id(slab_id),
-                    record.locators
-                ),
-            }
-        })
+        if record.locators.is_empty() {
+            return Err(limnifs_core::error::CoreError::Corrupt {
+                reason: format!("slab {} has no locators", encode_slab_id(slab_id)),
+            });
+        }
+        Ok(record.locators.clone())
+    }
+
+    fn cache_enabled(&self, locators: &[String]) -> bool {
+        self.registry.route_tier(locators) != Some(RetrievalTier::Hot)
     }
 
     fn paged_for(&self, slab_id: &SlabId) -> CoreResult<Arc<PagedSlab>> {
@@ -889,14 +1132,15 @@ impl LocatorSlabSource {
         {
             return Ok(existing);
         }
-        let (uri, tier) = self.locate(slab_id)?;
+        let locators = self.locators(slab_id)?;
         // Local hot-tier reads are cheap and may change in place (repair,
         // corruption), so the hydration cache only fronts remote tiers.
-        let cache_enabled = tier != RetrievalTier::Hot;
+        let cache_enabled = self.cache_enabled(&locators);
         let registry = Arc::clone(&self.registry);
         let hydration = Arc::clone(&self.hydration);
         let slab = *slab_id;
-        let reader_uri = uri.clone();
+        let locator_display = reader_locators_display(&locators);
+        let reader_locators = locators;
         let reader: Arc<dyn PositionedReader> =
             Arc::new(move |offset: u64, len: usize| -> CoreResult<Vec<u8>> {
                 let length = u64::try_from(len).unwrap_or(u64::MAX);
@@ -905,8 +1149,8 @@ impl LocatorSlabSource {
                         return Ok(bytes);
                     }
                 }
-                let bytes = registry
-                    .fetch_range(&reader_uri, offset, length)
+                let (bytes, _) = registry
+                    .fetch_locators_range(&reader_locators, offset, length)
                     .map_err(|e| to_core(&e))?;
                 if cache_enabled {
                     let _ = hydration.put(&slab, offset, &bytes);
@@ -915,7 +1159,10 @@ impl LocatorSlabSource {
             });
         let slab_view =
             PagedSlab::open(reader).map_err(|error| limnifs_core::error::CoreError::Corrupt {
-                reason: format!("slab {} ({uri}): {error}", encode_slab_id(slab_id)),
+                reason: format!(
+                    "slab {} ({locator_display}): {error}",
+                    encode_slab_id(slab_id)
+                ),
             })?;
         let shared = Arc::new(slab_view);
         self.paged
@@ -934,24 +1181,24 @@ impl LocatorSlabSource {
             .hydration
             .prefetch_slabs(slab_id, &ordered, |neighbor| {
                 let record = self.index.slab_record(neighbor)?;
-                let (uri, _) = self.registry.pick_locator(&record.locators)?;
-                self.registry.fetch(&uri).ok()
+                let (bytes, _) = self.registry.fetch_locators(&record.locators).ok()?;
+                Some(bytes)
             });
     }
 
     /// Read a raw slab window `[offset, offset + length)` through the
     /// registry and hydration cache (exact ranged GET on the wire).
     pub fn read_window(&self, slab_id: &SlabId, offset: u64, length: u64) -> CoreResult<Vec<u8>> {
-        let (uri, tier) = self.locate(slab_id)?;
-        let cache_enabled = tier != RetrievalTier::Hot;
+        let locators = self.locators(slab_id)?;
+        let cache_enabled = self.cache_enabled(&locators);
         if cache_enabled {
             if let Some(bytes) = self.hydration.get(slab_id, offset, length) {
                 return Ok(bytes);
             }
         }
-        let bytes = self
+        let (bytes, _) = self
             .registry
-            .fetch_range(&uri, offset, length)
+            .fetch_locators_range(&locators, offset, length)
             .map_err(|e| to_core(&e))?;
         if cache_enabled {
             let _ = self.hydration.put(slab_id, offset, &bytes);
@@ -962,17 +1209,24 @@ impl LocatorSlabSource {
 
     /// Fetch the complete slab container bytes via the best locator.
     pub fn fetch_slab_full(&self, slab_id: &SlabId) -> CoreResult<Vec<u8>> {
-        let (uri, tier) = self.locate(slab_id)?;
-        if let Some(length) = self.registry.length(&uri).map_err(|e| to_core(&e))? {
+        let locators = self.locators(slab_id)?;
+        if let Some(length) = self.registry.slab_length(&locators) {
             return self.read_window(slab_id, 0, length);
         }
-        let bytes = self.registry.fetch(&uri).map_err(|e| to_core(&e))?;
+        let (bytes, tier) = self
+            .registry
+            .fetch_locators(&locators)
+            .map_err(|e| to_core(&e))?;
         if tier != RetrievalTier::Hot {
             let _ = self.hydration.put(slab_id, 0, &bytes);
             self.maybe_prefetch_neighbors(slab_id);
         }
         Ok(bytes)
     }
+}
+
+fn reader_locators_display(locators: &[String]) -> String {
+    locators.first().cloned().unwrap_or_default()
 }
 
 impl SlabSource for LocatorSlabSource {

@@ -1,0 +1,947 @@
+//! Multi-provider vault configuration, replica placement and
+//! egress-aware routed reads (#20).
+//!
+//! A vault can span several storage providers: provider endpoints are
+//! declared in `<vault>/providers.json` ([`ProviderConfig`]), slab
+//! replica locators use the `provider:<id>/<name>` scheme, and reads
+//! route to the cheapest eligible replica (the cost model lives in
+//! [`crate::cost`]: free egress allowance, then zero-egress providers,
+//! then cheapest paid egress, with deterministic latency/id tie-breaks).
+//!
+//! Transport is deliberately dependency-free: local-directory object
+//! stores (`<root>/<name>`), the engine's plain-HTTP range locator
+//! (`<base_url>/<name>`), or a custom in-process [`SlabProvider`]
+//! (tests, mocks). The ledger and counters record what was actually
+//! fetched so restores are billable line by line.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use limnifs_core::fetch::{Locator as _, LocatorError};
+use limnifs_core::http_locator::HttpLocator;
+use serde::{Deserialize, Serialize};
+
+use crate::cost::{
+    self, EgressLedger, PriceBook, ProviderPricing, Replica, SlabProvider, StorageClass,
+};
+use crate::error::{Result, VaultError};
+use crate::locator::LocateError;
+use crate::tier::RetrievalTier;
+use crate::vault::Vault;
+
+/// Provider configuration file inside the vault directory.
+pub const PROVIDER_CONFIG_FILE: &str = "providers.json";
+
+/// Persisted routed-read counters + month-to-date egress ledger.
+pub const PROVIDER_USAGE_FILE: &str = "provider-usage.json";
+
+/// Locator URI scheme for a provider replica: `provider:<id>/<name>`.
+pub const PROVIDER_LOCATOR_SCHEME: &str = "provider";
+
+/// Transport backing one configured provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderTransport {
+    /// Local-directory object store: objects live at `<root>/<name>`.
+    LocalDir { root: PathBuf },
+    /// Plain-HTTP range endpoint: object `name` lives at `<base_url>/<name>`.
+    Http { base_url: String },
+}
+
+/// One provider endpoint. `id` matches a price-book row in
+/// [`crate::cost::PriceBook`] (default 2026 rows or `cost.json`
+/// overrides).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderEndpoint {
+    pub id: String,
+    pub transport: ProviderTransport,
+    /// Tie-break latency in milliseconds (default 0).
+    #[serde(default)]
+    pub latency_ms: u32,
+    /// Optional storage-class override for routing eligibility
+    /// (default: the price row's tier).
+    #[serde(default)]
+    pub storage_class: Option<StorageClass>,
+}
+
+/// Vault-level provider configuration (`<vault>/providers.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    #[serde(default)]
+    pub providers: Vec<ProviderEndpoint>,
+    /// Allow cold/archive provider replicas in routed reads (#20:
+    /// never archive unless asked).
+    #[serde(default)]
+    pub allow_archive: bool,
+}
+
+impl ProviderConfig {
+    /// Load `<vault>/providers.json`, or defaults when absent.
+    pub fn load(vault_dir: &Path) -> Result<Self> {
+        let path = vault_dir.join(PROVIDER_CONFIG_FILE);
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path)?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// Persist atomically (temp + rename).
+    pub fn save(&self, vault_dir: &Path) -> Result<()> {
+        let path = vault_dir.join(PROVIDER_CONFIG_FILE);
+        let text = serde_json::to_string_pretty(self)?;
+        crate::vault::atomic_write(&path, text.as_bytes())
+    }
+
+    /// Validate ids, transports, and membership.
+    pub fn validate(&self) -> Result<()> {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for endpoint in &self.providers {
+            if !valid_provider_id(&endpoint.id) {
+                return Err(VaultError::Corrupt(format!(
+                    "invalid provider id `{}` (letters, digits, '-', '_', '.' only)",
+                    endpoint.id
+                )));
+            }
+            if !seen.insert(endpoint.id.as_str()) {
+                return Err(VaultError::Corrupt(format!(
+                    "duplicate provider id `{}` in {PROVIDER_CONFIG_FILE}",
+                    endpoint.id
+                )));
+            }
+            match &endpoint.transport {
+                ProviderTransport::LocalDir { root } => {
+                    if root.as_os_str().is_empty() {
+                        return Err(VaultError::Corrupt(format!(
+                            "provider `{}` has an empty local-dir root",
+                            endpoint.id
+                        )));
+                    }
+                }
+                ProviderTransport::Http { base_url } => {
+                    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+                        return Err(VaultError::Corrupt(format!(
+                            "provider `{}` http base_url must start with http://: {base_url}",
+                            endpoint.id
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn endpoint(&self, id: &str) -> Option<&ProviderEndpoint> {
+        self.providers.iter().find(|endpoint| endpoint.id == id)
+    }
+}
+
+fn valid_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn valid_object_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
+}
+
+/// Build the replica locator URI `provider:<id>/<name>`.
+pub fn provider_locator(provider: &str, name: &str) -> Result<String> {
+    if !valid_provider_id(provider) {
+        return Err(VaultError::Corrupt(format!(
+            "invalid provider id `{provider}`"
+        )));
+    }
+    if !valid_object_name(name) {
+        return Err(VaultError::Corrupt(format!(
+            "invalid slab object name `{name}`"
+        )));
+    }
+    Ok(format!("{PROVIDER_LOCATOR_SCHEME}:{provider}/{name}"))
+}
+
+/// Parse a `provider:<id>/<name>` replica locator. Returns `None` for
+/// other schemes or malformed names.
+#[must_use]
+pub fn parse_provider_locator(uri: &str) -> Option<(&str, &str)> {
+    let rest = uri.strip_prefix("provider:")?;
+    let (provider, name) = rest.split_once('/')?;
+    if !valid_provider_id(provider) || !valid_object_name(name) {
+        return None;
+    }
+    Some((provider, name))
+}
+
+fn provider_retrieval_tier(provider_id: &str, class: StorageClass) -> RetrievalTier {
+    match class {
+        StorageClass::Hot | StorageClass::Warm => RetrievalTier::Warm,
+        StorageClass::Cold => {
+            if provider_id.contains("deep") {
+                RetrievalTier::Deep
+            } else {
+                RetrievalTier::Cold
+            }
+        }
+    }
+}
+
+fn io_to_locator(error: io::Error) -> LocatorError {
+    if error.kind() == io::ErrorKind::NotFound {
+        LocatorError::NotFound
+    } else {
+        LocatorError::Io(error)
+    }
+}
+
+fn invalid_name(name: &str) -> LocatorError {
+    LocatorError::InvalidUri {
+        reason: format!("invalid provider object name `{name}`"),
+    }
+}
+
+#[derive(Clone)]
+enum Backend {
+    LocalDir(PathBuf),
+    Http(String),
+    Custom(Arc<dyn SlabProvider>),
+}
+
+impl Backend {
+    fn read(&self, name: &str) -> std::result::Result<Vec<u8>, LocatorError> {
+        if !valid_object_name(name) {
+            return Err(invalid_name(name));
+        }
+        match self {
+            Self::LocalDir(root) => std::fs::read(root.join(name)).map_err(io_to_locator),
+            Self::Http(base) => HttpLocator::new().fetch(&http_url(base, name)),
+            Self::Custom(provider) => provider.read(name).map_err(io_to_locator),
+        }
+    }
+
+    fn read_range(
+        &self,
+        name: &str,
+        offset: u64,
+        length: u64,
+    ) -> std::result::Result<Vec<u8>, LocatorError> {
+        if !valid_object_name(name) {
+            return Err(invalid_name(name));
+        }
+        match self {
+            Self::LocalDir(root) => local_range(&root.join(name), offset, length),
+            Self::Http(base) => {
+                HttpLocator::new().fetch_range(&http_url(base, name), offset, length)
+            }
+            Self::Custom(provider) => provider
+                .read_range(name, offset, length)
+                .map_err(io_to_locator),
+        }
+    }
+
+    fn length(&self, name: &str) -> std::result::Result<Option<u64>, LocatorError> {
+        if !valid_object_name(name) {
+            return Err(invalid_name(name));
+        }
+        match self {
+            Self::LocalDir(root) => match std::fs::metadata(root.join(name)) {
+                Ok(meta) => Ok(Some(meta.len())),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(io_to_locator(error)),
+            },
+            Self::Http(_) => Ok(None),
+            Self::Custom(provider) => provider.length(name).map_err(io_to_locator),
+        }
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> std::result::Result<(), LocatorError> {
+        if !valid_object_name(name) {
+            return Err(invalid_name(name));
+        }
+        match self {
+            Self::LocalDir(root) => {
+                std::fs::create_dir_all(root).map_err(io_to_locator)?;
+                let tmp = root.join(format!("{name}.tmp"));
+                let target = root.join(name);
+                std::fs::write(&tmp, bytes).map_err(io_to_locator)?;
+                std::fs::rename(&tmp, &target).map_err(io_to_locator)
+            }
+            Self::Http(_) => Err(LocatorError::InvalidUri {
+                reason: "HTTP provider transport is read-only (no PUT support)".to_string(),
+            }),
+            Self::Custom(provider) => provider.write(name, bytes).map_err(io_to_locator),
+        }
+    }
+
+    fn delete(&self, name: &str) -> std::result::Result<(), LocatorError> {
+        if !valid_object_name(name) {
+            return Err(invalid_name(name));
+        }
+        match self {
+            Self::LocalDir(root) => match std::fs::remove_file(root.join(name)) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(io_to_locator(error)),
+            },
+            Self::Http(_) => Err(LocatorError::InvalidUri {
+                reason: "HTTP provider transport does not support delete".to_string(),
+            }),
+            Self::Custom(provider) => provider.delete(name).map_err(io_to_locator),
+        }
+    }
+}
+
+fn http_url(base: &str, name: &str) -> String {
+    format!("{}/{}", base.trim_end_matches('/'), name)
+}
+
+fn local_range(
+    path: &Path,
+    offset: u64,
+    length: u64,
+) -> std::result::Result<Vec<u8>, LocatorError> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).map_err(io_to_locator)?;
+    let total = file.metadata().map_err(io_to_locator)?.len();
+    if offset >= total || length == 0 {
+        return Ok(Vec::new());
+    }
+    let want = length.min(total - offset);
+    let want_usize = usize::try_from(want).unwrap_or(usize::MAX);
+    let mut out = vec![0u8; want_usize];
+    file.seek(SeekFrom::Start(offset)).map_err(io_to_locator)?;
+    file.read_exact(&mut out).map_err(io_to_locator)?;
+    Ok(out)
+}
+
+#[derive(Clone)]
+struct ProviderRuntime {
+    latency_ms: u32,
+    storage_class: Option<StorageClass>,
+    backend: Backend,
+}
+
+#[derive(Default)]
+struct RouterState {
+    runtimes: BTreeMap<String, ProviderRuntime>,
+    ledger: EgressLedger,
+    stats: BTreeMap<String, ProviderUsage>,
+}
+
+/// Per-provider routed-read counters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderUsage {
+    /// Successful fetches served by this provider (billable requests).
+    pub requests: u64,
+    /// Bytes fetched from this provider.
+    pub bytes_fetched: u64,
+    /// Failed fetch attempts (fallback trials; not billed).
+    pub failures: u64,
+}
+
+/// Result of a routed provider read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderFetch {
+    pub provider: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct UsageFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    ledger: EgressLedger,
+    #[serde(default)]
+    stats: BTreeMap<String, ProviderUsage>,
+}
+
+struct Candidate {
+    provider: String,
+    name: String,
+    runtime: ProviderRuntime,
+    storage_class: StorageClass,
+}
+
+/// Egress-aware provider router: holds the configured transports, the
+/// price book, the month-to-date egress ledger, and per-provider
+/// counters. Clones share the same live state.
+#[derive(Clone)]
+pub struct ProviderRouter {
+    book: Arc<PriceBook>,
+    allow_archive: bool,
+    state: Arc<Mutex<RouterState>>,
+}
+
+impl ProviderRouter {
+    /// Empty router over `book` (no endpoints configured).
+    #[must_use]
+    pub fn new(book: PriceBook) -> Self {
+        Self {
+            book: Arc::new(book),
+            allow_archive: false,
+            state: Arc::new(Mutex::new(RouterState::default())),
+        }
+    }
+
+    /// Build from `<vault>/providers.json`; relative local-dir roots
+    /// resolve against `vault_dir`.
+    pub fn from_config(
+        vault_dir: &Path,
+        config: &ProviderConfig,
+        book: &PriceBook,
+    ) -> Result<Self> {
+        config.validate()?;
+        let mut runtimes = BTreeMap::new();
+        for endpoint in &config.providers {
+            let backend = match &endpoint.transport {
+                ProviderTransport::LocalDir { root } => {
+                    let root = if root.is_absolute() {
+                        root.clone()
+                    } else {
+                        vault_dir.join(root)
+                    };
+                    Backend::LocalDir(root)
+                }
+                ProviderTransport::Http { base_url } => Backend::Http(base_url.clone()),
+            };
+            runtimes.insert(
+                endpoint.id.clone(),
+                ProviderRuntime {
+                    latency_ms: endpoint.latency_ms,
+                    storage_class: endpoint.storage_class,
+                    backend,
+                },
+            );
+        }
+        Ok(Self {
+            book: Arc::new(book.clone()),
+            allow_archive: config.allow_archive,
+            state: Arc::new(Mutex::new(RouterState {
+                runtimes,
+                ledger: EgressLedger::default(),
+                stats: BTreeMap::new(),
+            })),
+        })
+    }
+
+    /// Register an in-process provider transport (overrides a
+    /// configured endpoint with the same id).
+    pub fn register_custom(
+        &mut self,
+        provider: Arc<dyn SlabProvider>,
+        latency_ms: u32,
+        storage_class: Option<StorageClass>,
+    ) {
+        if let Ok(mut state) = self.state.lock() {
+            state.runtimes.insert(
+                provider.id().to_string(),
+                ProviderRuntime {
+                    latency_ms,
+                    storage_class,
+                    backend: Backend::Custom(provider),
+                },
+            );
+        }
+    }
+
+    #[must_use]
+    pub fn has_provider(&self, provider_id: &str) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| state.runtimes.contains_key(provider_id))
+    }
+
+    /// Retrieval tier used for ceilings and caching.
+    #[must_use]
+    pub fn retrieval_tier(&self, provider_id: &str) -> Option<RetrievalTier> {
+        let state = self.state.lock().ok()?;
+        let runtime = state.runtimes.get(provider_id)?;
+        let pricing = self.book.provider(provider_id)?;
+        let class = runtime.storage_class.unwrap_or(pricing.tier);
+        Some(provider_retrieval_tier(provider_id, class))
+    }
+
+    /// Object length on a provider when cheaply known.
+    pub fn length(
+        &self,
+        provider_id: &str,
+        name: &str,
+    ) -> std::result::Result<Option<u64>, LocateError> {
+        let runtime = self.runtime(provider_id)?;
+        runtime.backend.length(name).map_err(LocateError::Locator)
+    }
+
+    /// Write an object to a provider transport (placement path).
+    pub fn write_object(
+        &self,
+        provider_id: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> std::result::Result<(), LocateError> {
+        let runtime = self.runtime(provider_id)?;
+        runtime
+            .backend
+            .write(name, bytes)
+            .map_err(LocateError::Locator)
+    }
+
+    /// Delete an object from a provider transport.
+    pub fn delete_object(
+        &self,
+        provider_id: &str,
+        name: &str,
+    ) -> std::result::Result<(), LocateError> {
+        let runtime = self.runtime(provider_id)?;
+        runtime.backend.delete(name).map_err(LocateError::Locator)
+    }
+
+    fn runtime(&self, provider_id: &str) -> std::result::Result<ProviderRuntime, LocateError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| LocateError::Provider("provider router lock poisoned".to_string()))?;
+        state.runtimes.get(provider_id).cloned().ok_or_else(|| {
+            LocateError::Provider(format!(
+                "provider `{provider_id}` is not configured in {PROVIDER_CONFIG_FILE}"
+            ))
+        })
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> BTreeMap<String, ProviderUsage> {
+        self.state
+            .lock()
+            .map_or_else(|_| BTreeMap::new(), |state| state.stats.clone())
+    }
+
+    #[must_use]
+    pub fn ledger(&self) -> EgressLedger {
+        self.state
+            .lock()
+            .map_or_else(|_| EgressLedger::default(), |state| state.ledger.clone())
+    }
+
+    /// Replace the stored-bytes base of the free-egress allowance.
+    pub fn set_stored_bytes(&self, stored: BTreeMap<String, u64>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.ledger.stored_bytes = stored;
+        }
+    }
+
+    /// Load persisted egress ledger + counters (`provider-usage.json`).
+    pub fn load_usage(&self, vault_dir: &Path) -> Result<()> {
+        let path = vault_dir.join(PROVIDER_USAGE_FILE);
+        if !path.exists() {
+            return Ok(());
+        }
+        let text = std::fs::read_to_string(&path)?;
+        let usage: UsageFile = serde_json::from_str(&text)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| VaultError::Corrupt("provider router lock poisoned".to_string()))?;
+        state.ledger.egressed_bytes = usage.ledger.egressed_bytes;
+        state.ledger.stored_bytes = usage.ledger.stored_bytes;
+        state.stats = usage.stats;
+        Ok(())
+    }
+
+    /// Persist the egress ledger + counters atomically. Vaults with no
+    /// provider activity never create the file.
+    pub fn save_usage(&self, vault_dir: &Path) -> Result<()> {
+        let usage = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| VaultError::Corrupt("provider router lock poisoned".to_string()))?;
+            if state.ledger.stored_bytes.is_empty()
+                && state.ledger.egressed_bytes.is_empty()
+                && state.stats.is_empty()
+            {
+                return Ok(());
+            }
+            UsageFile {
+                version: 1,
+                ledger: state.ledger.clone(),
+                stats: state.stats.clone(),
+            }
+        };
+        let path = vault_dir.join(PROVIDER_USAGE_FILE);
+        let text = serde_json::to_string_pretty(&usage)?;
+        crate::vault::atomic_write(&path, text.as_bytes())
+    }
+
+    /// Fetch the object from the cheapest eligible provider replica,
+    /// falling back to the next-ranked replica on failure. `range`
+    /// selects a byte range (`None` fetches the whole object).
+    pub fn fetch(
+        &self,
+        locators: &[String],
+        range: Option<(u64, u64)>,
+        ceiling: Option<RetrievalTier>,
+        allow_archive: bool,
+    ) -> std::result::Result<Option<ProviderFetch>, LocateError> {
+        let parsed = provider_replicas(locators);
+        if parsed.is_empty() {
+            return Ok(None);
+        }
+        let (candidates, issues, ceiling_block) = self.resolve_candidates(&parsed, ceiling);
+        if candidates.is_empty() {
+            if let Some((uri, required)) = ceiling_block {
+                return Err(LocateError::Ceiling {
+                    uri,
+                    required,
+                    ceiling: ceiling.unwrap_or(required),
+                });
+            }
+            return Err(LocateError::Provider(format!(
+                "no usable provider replica ({})",
+                if issues.is_empty() {
+                    locators.join(", ")
+                } else {
+                    issues.join("; ")
+                }
+            )));
+        }
+        let bytes_for_rank = match range {
+            Some((_, length)) => length,
+            None => candidates
+                .iter()
+                .filter_map(|c| c.runtime.backend.length(&c.name).ok().flatten())
+                .max()
+                .unwrap_or(0),
+        };
+        let replicas: Vec<Replica> = candidates
+            .iter()
+            .map(|c| Replica {
+                provider: c.provider.clone(),
+                storage_class: c.storage_class,
+                latency_ms: c.runtime.latency_ms,
+            })
+            .collect();
+        let ledger = self.ledger();
+        let ranked = cost::rank_replicas(
+            &replicas,
+            &self.book,
+            &ledger,
+            bytes_for_rank,
+            allow_archive || self.allow_archive,
+        );
+        if ranked.is_empty() {
+            return Err(LocateError::Provider(format!(
+                "no eligible provider replica for {bytes_for_rank} byte(s) \
+                 (archive replicas need allow_archive)"
+            )));
+        }
+        let ranked_ids: Vec<String> = ranked.into_iter().map(|r| r.provider.clone()).collect();
+        self.fetch_ranked(&candidates, &ranked_ids, range)
+    }
+
+    fn resolve_candidates(
+        &self,
+        parsed: &[(String, String, String)],
+        ceiling: Option<RetrievalTier>,
+    ) -> (Vec<Candidate>, Vec<String>, Option<(String, RetrievalTier)>) {
+        let Ok(state) = self.state.lock() else {
+            return (
+                Vec::new(),
+                vec!["provider router lock poisoned".to_string()],
+                None,
+            );
+        };
+        let mut candidates = Vec::new();
+        let mut issues = Vec::new();
+        let mut ceiling_block = None;
+        for (uri, provider, name) in parsed {
+            let Some(runtime) = state.runtimes.get(provider).cloned() else {
+                issues.push(format!("provider `{provider}` is not configured"));
+                continue;
+            };
+            let Some(pricing): Option<ProviderPricing> = self.book.provider(provider).cloned()
+            else {
+                issues.push(format!("provider `{provider}` has no price row"));
+                continue;
+            };
+            let storage_class = runtime.storage_class.unwrap_or(pricing.tier);
+            let tier = provider_retrieval_tier(provider, storage_class);
+            if let Some(max) = ceiling {
+                if tier > max {
+                    ceiling_block = Some((uri.clone(), tier));
+                    continue;
+                }
+            }
+            candidates.push(Candidate {
+                provider: provider.clone(),
+                name: name.clone(),
+                runtime,
+                storage_class,
+            });
+        }
+        (candidates, issues, ceiling_block)
+    }
+
+    fn fetch_ranked(
+        &self,
+        candidates: &[Candidate],
+        ranked_ids: &[String],
+        range: Option<(u64, u64)>,
+    ) -> std::result::Result<Option<ProviderFetch>, LocateError> {
+        let mut failures: Vec<String> = Vec::new();
+        for provider_id in ranked_ids {
+            let Some(candidate) = candidates.iter().find(|c| c.provider == *provider_id) else {
+                continue;
+            };
+            let outcome = match range {
+                Some((offset, length)) => {
+                    candidate
+                        .runtime
+                        .backend
+                        .read_range(&candidate.name, offset, length)
+                }
+                None => candidate.runtime.backend.read(&candidate.name),
+            };
+            match outcome {
+                Ok(bytes) => {
+                    let fetched = bytes.len() as u64;
+                    if let Ok(mut state) = self.state.lock() {
+                        let usage = state.stats.entry(candidate.provider.clone()).or_default();
+                        usage.requests = usage.requests.saturating_add(1);
+                        usage.bytes_fetched = usage.bytes_fetched.saturating_add(fetched);
+                        state.ledger.charge(&candidate.provider, fetched);
+                    }
+                    return Ok(Some(ProviderFetch {
+                        provider: candidate.provider.clone(),
+                        bytes,
+                    }));
+                }
+                Err(error) => {
+                    if let Ok(mut state) = self.state.lock() {
+                        state
+                            .stats
+                            .entry(candidate.provider.clone())
+                            .or_default()
+                            .failures += 1;
+                    }
+                    failures.push(format!("{}: {error}", candidate.provider));
+                }
+            }
+        }
+        Err(LocateError::Provider(format!(
+            "all provider replicas failed: {}",
+            failures.join("; ")
+        )))
+    }
+}
+
+fn provider_replicas(locators: &[String]) -> Vec<(String, String, String)> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut out = Vec::new();
+    for uri in locators {
+        let Some((provider, name)) = parse_provider_locator(uri) else {
+            continue;
+        };
+        if !seen.insert(provider) {
+            continue;
+        }
+        out.push((uri.clone(), provider.to_string(), name.to_string()));
+    }
+    out
+}
+
+/// Outcome of [`place_replicas`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderPlacementReport {
+    pub providers: Vec<String>,
+    pub slabs: u64,
+    pub replicas_written: u64,
+    pub bytes_written: u64,
+}
+
+/// Copy every slab object to each listed provider and record
+/// `provider:<id>/<name>` replica locators in the vault index.
+pub fn place_replicas(
+    vault: &mut Vault,
+    provider_ids: &[String],
+) -> Result<ProviderPlacementReport> {
+    if provider_ids.is_empty() {
+        return Err(VaultError::Corrupt(
+            "at least one provider id is required".to_string(),
+        ));
+    }
+    let mut unique: Vec<String> = Vec::new();
+    for id in provider_ids {
+        if !vault.registry().has_provider(id) {
+            return Err(VaultError::Corrupt(format!(
+                "provider `{id}` is not configured in {PROVIDER_CONFIG_FILE}"
+            )));
+        }
+        if !unique.contains(id) {
+            unique.push(id.clone());
+        }
+    }
+    let target: BTreeSet<&str> = unique.iter().map(String::as_str).collect();
+    let slabs = vault.slab_locators();
+    let mut report = ProviderPlacementReport {
+        providers: unique.clone(),
+        slabs: 0,
+        replicas_written: 0,
+        bytes_written: 0,
+    };
+    for (slab_id, locators, storage_class) in slabs {
+        let name = slab_object_name(&slab_id, &locators);
+        let bytes = read_slab_bytes(vault, &locators)?;
+        for id in &unique {
+            vault
+                .registry()
+                .write_provider_object(id, &name, &bytes)
+                .map_err(|error| locate_to_vault(&error))?;
+            report.replicas_written += 1;
+            report.bytes_written += bytes.len() as u64;
+        }
+        let mut new_locators: Vec<String> = locators
+            .iter()
+            .filter(|uri| {
+                parse_provider_locator(uri).is_none_or(|(provider, _)| !target.contains(provider))
+            })
+            .cloned()
+            .collect();
+        for id in &unique {
+            let uri = provider_locator(id, &name)?;
+            if !new_locators.contains(&uri) {
+                new_locators.push(uri);
+            }
+        }
+        if new_locators != locators {
+            vault.set_slab_placement(&slab_id, new_locators, storage_class)?;
+        }
+        report.slabs += 1;
+    }
+    Ok(report)
+}
+
+fn locate_to_vault(error: &LocateError) -> VaultError {
+    VaultError::Locator(error.to_string())
+}
+
+fn slab_object_name(slab_id: &limnifs_format::SlabId, locators: &[String]) -> String {
+    for uri in locators {
+        if let Some((_, name)) = parse_provider_locator(uri) {
+            return name.to_string();
+        }
+        if let Ok(name) = limnifs_core::locator::local_sidecar_name(uri) {
+            return name.to_string();
+        }
+    }
+    format!("{}.bin", crate::tierpolicy::slab_locator_stem(slab_id))
+}
+
+fn read_slab_bytes(vault: &Vault, locators: &[String]) -> Result<Vec<u8>> {
+    for uri in locators {
+        if let Ok(name) = limnifs_core::locator::local_sidecar_name(uri) {
+            let path = vault.dir().join(name);
+            if path.is_file() {
+                return Ok(std::fs::read(path)?);
+            }
+        }
+    }
+    vault
+        .registry()
+        .fetch_locators(locators)
+        .map(|(bytes, _)| bytes)
+        .map_err(|error| locate_to_vault(&error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_locator_roundtrip_and_flat_name_guard() {
+        let uri = provider_locator("prov-a", "slab-0.bin").expect("locator");
+        assert_eq!(uri, "provider:prov-a/slab-0.bin");
+        assert_eq!(parse_provider_locator(&uri), Some(("prov-a", "slab-0.bin")));
+        assert!(parse_provider_locator("file:slab-0.bin").is_none());
+        assert!(parse_provider_locator("provider:prov-a/../escape").is_none());
+        assert!(provider_locator("bad/id", "slab.bin").is_err());
+        assert!(provider_locator("ok", "../slab.bin").is_err());
+    }
+
+    #[test]
+    fn router_fetches_cheapest_transport_and_falls_back_on_failure() {
+        let book = PriceBook::default_2026();
+        let mut router = ProviderRouter::new(book.clone());
+        let b2 = Arc::new(crate::cost::MemoryProvider::new("b2"));
+        let r2 = Arc::new(crate::cost::MemoryProvider::new("r2"));
+        b2.write("slab-0.bin", b"lake-bytes").expect("write b2");
+        r2.write("slab-0.bin", b"lake-bytes").expect("write r2");
+        router.register_custom(b2.clone(), 5, None);
+        router.register_custom(r2.clone(), 20, None);
+        let locators = vec![
+            provider_locator("b2", "slab-0.bin").expect("b2 locator"),
+            provider_locator("r2", "slab-0.bin").expect("r2 locator"),
+        ];
+        // Stored bytes 0 → B2's free allowance is 0, so its $10/TB
+        // egress is worse than R2's zero: R2 wins.
+        let fetched = router
+            .fetch(&locators, Some((0, 10)), None, false)
+            .expect("fetch")
+            .expect("route");
+        assert_eq!(fetched.provider, "r2");
+        assert_eq!(fetched.bytes, b"lake-bytes");
+        let stats = router.stats();
+        assert_eq!(stats["r2"].requests, 1);
+        assert_eq!(stats["r2"].bytes_fetched, 10);
+        assert_eq!(stats.get("b2").map_or(0, |s| s.requests), 0);
+        assert_eq!(router.ledger().egressed_bytes.get("r2"), Some(&10));
+
+        // Break R2: the router falls back to B2 and records the failure.
+        router.delete_object("r2", "slab-0.bin").expect("delete r2");
+        let fetched = router
+            .fetch(&locators, None, None, false)
+            .expect("fetch")
+            .expect("route");
+        assert_eq!(fetched.provider, "b2");
+        assert_eq!(fetched.bytes, b"lake-bytes");
+        let stats = router.stats();
+        assert_eq!(stats["r2"].failures, 1, "failed replica counted");
+        assert_eq!(stats["b2"].requests, 1, "fallback served the read");
+        assert_eq!(stats["b2"].bytes_fetched, 10);
+    }
+
+    #[test]
+    fn provider_config_roundtrip_and_validation() {
+        let dir = std::env::temp_dir().join(format!("limnium-providercfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut config = ProviderConfig::load(&dir).expect("default");
+        assert!(config.providers.is_empty(), "no file: empty config");
+        config.providers.push(ProviderEndpoint {
+            id: "prov-a".to_string(),
+            transport: ProviderTransport::LocalDir {
+                root: PathBuf::from("providers/a/slabs"),
+            },
+            latency_ms: 3,
+            storage_class: None,
+        });
+        config.validate().expect("valid");
+        config.save(&dir).expect("save");
+        let back = ProviderConfig::load(&dir).expect("load");
+        assert_eq!(back, config);
+        let mut duplicate = config.clone();
+        duplicate.providers.push(config.providers[0].clone());
+        assert!(duplicate.validate().is_err(), "duplicate id refused");
+        let mut bad = config.clone();
+        bad.providers[0].transport = ProviderTransport::Http {
+            base_url: "ftp://nope".to_string(),
+        };
+        assert!(bad.validate().is_err(), "bad scheme refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
