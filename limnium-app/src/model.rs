@@ -43,6 +43,35 @@ impl Screen {
         Screen::Costs,
         Screen::Settings,
     ];
+
+    /// Parse a screen key (`overview`, `timeline`, `explore`, `restore`,
+    /// `review`, `costs`, `settings`) — used by the launch screen env hint.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "overview" => Some(Screen::Overview),
+            "timeline" => Some(Screen::Timeline),
+            "explore" | "explorer" => Some(Screen::Explorer),
+            "restore" => Some(Screen::Restore),
+            "review" => Some(Screen::Review),
+            "costs" => Some(Screen::Costs),
+            "settings" => Some(Screen::Settings),
+            _ => None,
+        }
+    }
+
+    /// One-line description shown under the screen title.
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Screen::Overview => "Protection at a glance",
+            Screen::Timeline => "Every snapshot, every version",
+            Screen::Explorer => "What lives in your vault",
+            Screen::Restore => "Browse and restore any snapshot",
+            Screen::Review => "Consolidate duplicates and near-duplicates",
+            Screen::Costs => "Spend, audit coverage, and retrieval cost",
+            Screen::Settings => "Schedule, sources, retention, providers",
+        }
+    }
 }
 
 use std::path::Path;
