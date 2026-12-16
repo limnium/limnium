@@ -1164,7 +1164,7 @@ mod frame_audit_tests {
                 plaintext_bytes,
             } => {
                 assert!(verified >= 4, "all sampled frames verified");
-                assert!(failed_frames.is_empty());
+                assert!(failed_frames.is_empty(), "{failed_frames:?}");
                 assert_eq!(plaintext_bytes, pt.len() as u64);
             }
             other => panic!("expected audited v2 container, got {other:?}"),
