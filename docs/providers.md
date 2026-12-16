@@ -188,3 +188,34 @@ With replicas across two providers, restores route automatically to
 the cheapest eligible replica: B2's free 3× egress allowance first,
 then zero-egress providers (R2/Wasabi), and never a retrieval-class
 replica unless explicitly asked (#20's egress-aware read routing).
+
+## Multi-provider vaults (`<vault>/providers.json`)
+
+A vault spans two providers by declaring endpoints in
+`<vault>/providers.json` (or with the CLI):
+
+```sh
+limnium provider add --id b2 --dir /mnt/b2/slabs --latency-ms 5
+limnium provider add --id r2 --dir /mnt/r2/slabs --latency-ms 20
+limnium provider place --providers b2,r2
+limnium provider list
+```
+
+`provider add` records an endpoint (`local-dir` root or a plain-`http`
+range base URL); the provider id must match a price row in
+`cost.json`/the default table, so every read is priced. `provider
+place` copies each slab object to every listed provider (`<root>/<name>`
+layout) and writes `provider:<id>/<name>` replica locators into the
+vault index. `--allow-archive` (or `--max-retrieval-tier cold+`) is
+required before cold/archive replicas are eligible.
+
+On every slab read the locator layer resolves the `provider:` replicas,
+ranks them by effective read cost (free egress allowance, then
+zero-egress, then cheapest paid egress; ties break on latency then
+provider id), fetches via the provider transport, and records requests
+and bytes in `<vault>/provider-usage.json` (the egress ledger and
+counters survive process restarts so exhausted allowances stay
+exhausted). If the chosen replica fails, the next-ranked replica is
+tried. `limnium cost` prices every replica: storage and PUT requests are
+billed per provider that holds a slab (`Vault::costs()` splits the
+storage-class bytes across replica providers by slab weight).

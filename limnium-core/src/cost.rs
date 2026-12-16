@@ -1069,6 +1069,13 @@ impl EgressLedger {
     }
 }
 
+/// Public read-cost of fetching `bytes` from `pricing` under `ledger`
+/// (retrieval + billable egress after the provider's free allowance).
+#[must_use]
+pub fn read_cost_usd(pricing: &ProviderPricing, ledger: &EgressLedger, bytes: u64) -> f64 {
+    read_cost(pricing, ledger, bytes)
+}
+
 fn read_cost(pricing: &ProviderPricing, ledger: &EgressLedger, bytes: u64) -> f64 {
     let stored = ledger.stored_bytes.get(&pricing.id).copied().unwrap_or(0);
     let used = ledger.egressed_bytes.get(&pricing.id).copied().unwrap_or(0);
@@ -1078,6 +1085,41 @@ fn read_cost(pricing: &ProviderPricing, ledger: &EgressLedger, bytes: u64) -> f6
     let egress = billable / BYTES_PER_TB * pricing.egress_per_tb;
     let retrieval = usd_per_tb(bytes, pricing.retrieval_per_tb);
     egress + retrieval
+}
+
+/// Rank replicas by effective read cost (ascending), filtering
+/// unknown providers and — unless `allow_archive` — retrieval-class
+/// replicas. Ties (cost within 1e-12) break on latency then provider
+/// id, deterministically.
+#[must_use]
+pub fn rank_replicas<'a>(
+    replicas: &'a [Replica],
+    book: &PriceBook,
+    ledger: &EgressLedger,
+    bytes: u64,
+    allow_archive: bool,
+) -> Vec<&'a Replica> {
+    let mut candidates: Vec<(&Replica, f64)> = Vec::new();
+    for replica in replicas {
+        let Some(pricing) = book.provider(&replica.provider) else {
+            continue;
+        };
+        if replica.storage_class == StorageClass::Cold && !allow_archive {
+            continue;
+        }
+        candidates.push((replica, read_cost(pricing, ledger, bytes)));
+    }
+    candidates.sort_by(|(left, left_cost), (right, right_cost)| {
+        if (left_cost - right_cost).abs() <= 1e-12 {
+            (left.latency_ms, left.provider.as_str())
+                .cmp(&(right.latency_ms, right.provider.as_str()))
+        } else {
+            left_cost
+                .partial_cmp(right_cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }
+    });
+    candidates.into_iter().map(|(replica, _)| replica).collect()
 }
 
 /// Pick the replica with the lowest effective read cost for `bytes`:
@@ -1093,31 +1135,9 @@ pub fn route_read<'a>(
     bytes: u64,
     allow_archive: bool,
 ) -> Option<&'a Replica> {
-    let mut best: Option<(&Replica, f64)> = None;
-    for replica in replicas {
-        let Some(pricing) = book.provider(&replica.provider) else {
-            continue;
-        };
-        if replica.storage_class == StorageClass::Cold && !allow_archive {
-            continue;
-        }
-        let cost = read_cost(pricing, ledger, bytes);
-        let better = match best {
-            None => true,
-            Some((current, current_cost)) => {
-                if (cost - current_cost).abs() <= 1e-12 {
-                    (replica.latency_ms, replica.provider.as_str())
-                        < (current.latency_ms, current.provider.as_str())
-                } else {
-                    cost < current_cost
-                }
-            }
-        };
-        if better {
-            best = Some((replica, cost));
-        }
-    }
-    best.map(|(replica, _)| replica)
+    rank_replicas(replicas, book, ledger, bytes, allow_archive)
+        .into_iter()
+        .next()
 }
 
 /// A flat, content-addressed slab store endpoint. Locators are flat
@@ -1128,6 +1148,34 @@ pub trait SlabProvider: Send + Sync {
     fn read(&self, locator: &str) -> io::Result<Vec<u8>>;
     fn write(&self, locator: &str, bytes: &[u8]) -> io::Result<()>;
     fn exists(&self, locator: &str) -> bool;
+
+    /// Fetch `[offset, offset + length)`; the default reads the whole
+    /// object and slices it.
+    fn read_range(&self, locator: &str, offset: u64, length: u64) -> io::Result<Vec<u8>> {
+        let bytes = self.read(locator)?;
+        let total = bytes.len() as u64;
+        if offset >= total || length == 0 {
+            return Ok(Vec::new());
+        }
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let end = usize::try_from(offset.saturating_add(length).min(total)).unwrap_or(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+
+    /// Object length in bytes when cheaply known without a data read.
+    fn length(&self, locator: &str) -> io::Result<Option<u64>> {
+        let _ = locator;
+        Ok(None)
+    }
+
+    /// Delete the object (idempotent; missing is success).
+    fn delete(&self, locator: &str) -> io::Result<()> {
+        let _ = locator;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "provider does not support delete",
+        ))
+    }
 }
 
 fn validate_locator(locator: &str) -> io::Result<()> {
@@ -1193,6 +1241,36 @@ impl SlabProvider for LocalDirProvider {
     fn exists(&self, locator: &str) -> bool {
         validate_locator(locator).is_ok() && self.root.join(locator).is_file()
     }
+
+    fn read_range(&self, locator: &str, offset: u64, length: u64) -> io::Result<Vec<u8>> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        validate_locator(locator)?;
+        let mut file = std::fs::File::open(self.root.join(locator))?;
+        let total = file.metadata()?.len();
+        if offset >= total || length == 0 {
+            return Ok(Vec::new());
+        }
+        let want = length.min(total - offset);
+        let want_usize = usize::try_from(want).unwrap_or(usize::MAX);
+        let mut out = vec![0u8; want_usize];
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut out)?;
+        Ok(out)
+    }
+
+    fn length(&self, locator: &str) -> io::Result<Option<u64>> {
+        validate_locator(locator)?;
+        Ok(Some(std::fs::metadata(self.root.join(locator))?.len()))
+    }
+
+    fn delete(&self, locator: &str) -> io::Result<()> {
+        validate_locator(locator)?;
+        match std::fs::remove_file(self.root.join(locator)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// In-memory provider for mocked two-provider routing tests.
@@ -1251,6 +1329,36 @@ impl SlabProvider for MemoryProvider {
                 .files
                 .lock()
                 .is_ok_and(|files| files.contains_key(locator))
+    }
+
+    fn read_range(&self, locator: &str, offset: u64, length: u64) -> io::Result<Vec<u8>> {
+        let bytes = self.read(locator)?;
+        let total = bytes.len() as u64;
+        if offset >= total || length == 0 {
+            return Ok(Vec::new());
+        }
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let end = usize::try_from(offset.saturating_add(length).min(total)).unwrap_or(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+
+    fn length(&self, locator: &str) -> io::Result<Option<u64>> {
+        validate_locator(locator)?;
+        Ok(self
+            .files
+            .lock()
+            .map_err(|_| io::Error::other("provider lock poisoned"))?
+            .get(locator)
+            .map(|bytes| bytes.len() as u64))
+    }
+
+    fn delete(&self, locator: &str) -> io::Result<()> {
+        validate_locator(locator)?;
+        self.files
+            .lock()
+            .map_err(|_| io::Error::other("provider lock poisoned"))?
+            .remove(locator);
+        Ok(())
     }
 }
 
@@ -1378,14 +1486,64 @@ pub struct CostsReport {
     pub warnings: Vec<String>,
 }
 
+/// Relative weight and slab count for one provider within a storage
+/// class. Weights are logical stored bytes of the slabs holding a
+/// replica on that provider (#20).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderShareRow {
+    pub provider: String,
+    pub weight_bytes: u64,
+    /// Distinct slabs holding a replica here (one PUT per slab).
+    pub slabs: u64,
+}
+
+/// Per-storage-class provider replica shares. `total_weight_bytes` is
+/// the weight of each distinct slab once (the allocation denominator),
+/// so mirrored slabs bill their full stored bytes on each replica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassProviderShares {
+    pub class: StorageClass,
+    pub total_weight_bytes: u64,
+    pub providers: Vec<ProviderShareRow>,
+}
+
 /// Assemble a [`CostsReport`] from measured per-tier stored bytes/slab
 /// counts and per-codec bytes — pure arithmetic against the price book.
+/// Classes without provider replica shares price as a single
+/// `tier_providers` row.
 pub fn build_costs_report(
     snapshot: Option<u64>,
     stored_bytes: u64,
     per_codec_bytes: BTreeMap<String, u64>,
     tier_bytes: &BTreeMap<StorageClass, u64>,
     tier_slabs: &BTreeMap<StorageClass, u64>,
+    config: &CostConfig,
+    now_ms: u64,
+) -> Result<CostsReport> {
+    build_costs_report_with_shares(
+        snapshot,
+        stored_bytes,
+        per_codec_bytes,
+        tier_bytes,
+        tier_slabs,
+        &[],
+        config,
+        now_ms,
+    )
+}
+
+/// [`build_costs_report`] with per-provider replica shares: each
+/// replicated slab is billed on every provider that holds a replica
+/// (storage + one PUT per slab), split proportionally to the slab
+/// weights observed in the vault index.
+#[allow(clippy::too_many_arguments)]
+pub fn build_costs_report_with_shares(
+    snapshot: Option<u64>,
+    stored_bytes: u64,
+    per_codec_bytes: BTreeMap<String, u64>,
+    tier_bytes: &BTreeMap<StorageClass, u64>,
+    tier_slabs: &BTreeMap<StorageClass, u64>,
+    shares: &[ClassProviderShares],
     config: &CostConfig,
     now_ms: u64,
 ) -> Result<CostsReport> {
@@ -1398,36 +1556,18 @@ pub fn build_costs_report(
         if bytes == 0 {
             continue;
         }
-        let provider_id = config.provider_for(class);
-        let Some(pricing) = book.provider(provider_id) else {
-            return Err(VaultError::Corrupt(format!(
-                "cost config names unknown provider `{provider_id}` for tier {}",
-                class.as_str()
-            )));
-        };
-        let slabs = tier_slabs.get(&class).copied().unwrap_or(0);
-        let line = pricing.line(bytes, 0, 0, slabs);
-        monthly_usd += line.total_usd;
-        if provider_id == LOCAL_PROVIDER {
-            let warning = format!(
-                "`{}` tier is priced as local storage ($0/TB-month); set tier_providers in \
-                 {CONFIG_FILE} to price an external provider.",
-                class.as_str()
-            );
-            if !warnings.contains(&warning) {
-                warnings.push(warning);
-            }
+        if let Some(class_shares) = shares
+            .iter()
+            .find(|share| share.class == class && !share.providers.is_empty())
+        {
+            monthly_usd +=
+                append_shared_tiers(&book, class, bytes, class_shares, &mut tiers, &mut warnings)?;
+            continue;
         }
-        tiers.push(TierSpend {
-            tier: class,
-            provider: pricing.id.clone(),
-            provider_name: pricing.name.clone(),
-            bytes,
-            slabs,
-            storage_usd: line.storage_usd,
-            request_usd: line.request_usd,
-            month_usd: line.total_usd,
-        });
+        let slabs = tier_slabs.get(&class).copied().unwrap_or(0);
+        let row = single_tier_spend(&book, class, bytes, slabs, config, &mut warnings)?;
+        monthly_usd += row.month_usd;
+        tiers.push(row);
     }
     let cold = book.provider(config.provider_for(StorageClass::Cold));
     let cold_restore_per_tb_usd = cold.map_or(0.0, |pricing| {
@@ -1448,6 +1588,96 @@ pub fn build_costs_report(
         cold_restore_time,
         warnings,
     })
+}
+
+fn push_local_warning(provider_id: &str, class: StorageClass, warnings: &mut Vec<String>) {
+    if provider_id != LOCAL_PROVIDER {
+        return;
+    }
+    let warning = format!(
+        "`{}` tier is priced as local storage ($0/TB-month); set tier_providers in \
+         {CONFIG_FILE} to price an external provider.",
+        class.as_str()
+    );
+    if !warnings.contains(&warning) {
+        warnings.push(warning);
+    }
+}
+
+fn single_tier_spend(
+    book: &PriceBook,
+    class: StorageClass,
+    bytes: u64,
+    slabs: u64,
+    config: &CostConfig,
+    warnings: &mut Vec<String>,
+) -> Result<TierSpend> {
+    let provider_id = config.provider_for(class);
+    let Some(pricing) = book.provider(provider_id) else {
+        return Err(VaultError::Corrupt(format!(
+            "cost config names unknown provider `{provider_id}` for tier {}",
+            class.as_str()
+        )));
+    };
+    let line = pricing.line(bytes, 0, 0, slabs);
+    push_local_warning(provider_id, class, warnings);
+    Ok(TierSpend {
+        tier: class,
+        provider: pricing.id.clone(),
+        provider_name: pricing.name.clone(),
+        bytes,
+        slabs,
+        storage_usd: line.storage_usd,
+        request_usd: line.request_usd,
+        month_usd: line.total_usd,
+    })
+}
+
+fn append_shared_tiers(
+    book: &PriceBook,
+    class: StorageClass,
+    bytes: u64,
+    shares: &ClassProviderShares,
+    tiers: &mut Vec<TierSpend>,
+    warnings: &mut Vec<String>,
+) -> Result<f64> {
+    let mut rows: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    for row in &shares.providers {
+        let entry = rows.entry(row.provider.as_str()).or_insert((0, 0));
+        entry.0 += row.weight_bytes;
+        entry.1 += row.slabs;
+    }
+    let total_weight = shares.total_weight_bytes;
+    let count = rows.len() as u64;
+    let mut total_usd = 0.0;
+    for (provider_id, (weight, slabs)) in rows {
+        let Some(pricing) = book.provider(provider_id) else {
+            return Err(VaultError::Corrupt(format!(
+                "vault slabs are placed on unknown provider `{provider_id}` for tier {}; \
+                 add a price row to {CONFIG_FILE}",
+                class.as_str()
+            )));
+        };
+        let alloc = if total_weight > 0 {
+            (bytes as f64 * weight as f64 / total_weight as f64).round() as u64
+        } else {
+            bytes.checked_div(count).unwrap_or(0)
+        };
+        let line = pricing.line(alloc, 0, 0, slabs);
+        push_local_warning(provider_id, class, warnings);
+        total_usd += line.total_usd;
+        tiers.push(TierSpend {
+            tier: class,
+            provider: pricing.id.clone(),
+            provider_name: pricing.name.clone(),
+            bytes: alloc,
+            slabs,
+            storage_usd: line.storage_usd,
+            request_usd: line.request_usd,
+            month_usd: line.total_usd,
+        });
+    }
+    Ok(total_usd)
 }
 
 /// Elapsed fraction of the current UTC month in `[0, 1)`.

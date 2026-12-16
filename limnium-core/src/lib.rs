@@ -18,6 +18,7 @@ mod lock;
 pub mod parity;
 pub mod pit;
 pub mod por;
+pub mod provider_route;
 pub mod redundancy;
 pub mod remote;
 pub mod restore;
@@ -38,9 +39,9 @@ pub use consolidate::{
     MergePolicy, MergeReport, NearCluster, Provenance, ReconstructEntry, ReconstructPlan,
 };
 pub use cost::{
-    build_costs_report, estimate_providers, parse_size, route_read, ClassPrice, CostConfig,
-    CostsReport, EstimateRequest, PriceBook, PriceTable, ProviderEstimate, ProviderPricing,
-    ProviderReport, TierSpend,
+    build_costs_report, estimate_providers, parse_size, rank_replicas, read_cost_usd, route_read,
+    ClassPrice, ClassProviderShares, CostConfig, CostsReport, EstimateRequest, PriceBook,
+    PriceTable, ProviderEstimate, ProviderPricing, ProviderReport, ProviderShareRow, TierSpend,
 };
 pub use error::{Result, VaultError};
 pub use fidelity::{FidelityLossEntry, FidelityReport};
@@ -54,6 +55,10 @@ pub use locator::{
 pub use parity::{ParityCreateReport, RepairReport};
 pub use pit::{DiffChange, DiffEntry, DiffReport, LsReport, SyncReport};
 pub use por::{audit, AuditHistory, AuditParams, AuditReport, CommitmentManifest, RangedLocator};
+pub use provider_route::{
+    parse_provider_locator, provider_locator, ProviderConfig, ProviderEndpoint, ProviderFetch,
+    ProviderPlacementReport, ProviderRouter, ProviderTransport, ProviderUsage,
+};
 pub use redundancy::{
     audit as redundancy_audit, plan_placements, restore_plan, RedundancyAuditReport,
     RedundancyConfig, RestorePlan, Topology,

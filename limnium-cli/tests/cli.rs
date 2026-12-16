@@ -2223,3 +2223,119 @@ fn costs_cli_projects_vault_bill_from_config_price() {
     assert!(text.contains("Backblaze B2"), "{text}");
     assert!(text.contains("projected $"), "{text}");
 }
+
+fn write_two_provider_cost_config(vault: &Path) {
+    std::fs::write(
+        vault.join("cost.json"),
+        r#"{
+  "providers": [
+    {"id": "prov-a", "name": "Provider A", "tier": "hot", "storage_per_tb_month": 4.0, "egress_per_tb": 100.0, "put_per_1k_usd": 0.01},
+    {"id": "prov-b", "name": "Provider B", "tier": "hot", "storage_per_tb_month": 8.0, "egress_per_tb": 0.0, "put_per_1k_usd": 0.02}
+  ]
+}"#,
+    )
+    .expect("cost config");
+}
+
+fn add_local_provider(vault: &Path, id: &str, root: &Path, latency_ms: &str) {
+    run_bin(
+        &[
+            "provider",
+            "add",
+            "--id",
+            id,
+            "--dir",
+            root.to_str().expect("utf8"),
+            "--latency-ms",
+            latency_ms,
+        ],
+        vault,
+        None,
+    );
+}
+
+#[test]
+fn provider_cli_configures_two_providers_places_replicas_and_routes() {
+    let work = workdir("provider-cli");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    let root_a = work.join("providers/a/slabs");
+    let root_b = work.join("providers/b/slabs");
+    std::fs::create_dir_all(&src).expect("src");
+    let original = payload(400_000, 9);
+    std::fs::write(src.join("data.bin"), &original).expect("write");
+
+    run_bin(&["init"], &vault, None);
+    write_two_provider_cost_config(&vault);
+    add_local_provider(&vault, "prov-a", &root_a, "5");
+    add_local_provider(&vault, "prov-b", &root_b, "10");
+    run_bin(
+        &["backup", src.to_str().expect("utf8"), "--tag", "day1"],
+        &vault,
+        None,
+    );
+    let placed = json_output(&run_bin(
+        &[
+            "provider",
+            "place",
+            "--providers",
+            "prov-a,prov-b",
+            "--json",
+        ],
+        &vault,
+        None,
+    ));
+    let slabs = placed["slabs"].as_u64().expect("slabs");
+    assert!(slabs >= 1, "placed slabs: {placed}");
+    assert_eq!(placed["replicas_written"].as_u64(), Some(slabs * 2));
+
+    // Restore routes to prov-b (zero egress; prov-a pays $100/TB).
+    let dest = work.join("restored");
+    run_bin(
+        &[
+            "restore",
+            "1",
+            "--to",
+            dest.to_str().expect("utf8"),
+            "--overwrite",
+        ],
+        &vault,
+        None,
+    );
+    assert_eq!(
+        std::fs::read(dest.join("data.bin")).expect("restored data.bin"),
+        original
+    );
+    let listed = json_output(&run_bin(&["provider", "list", "--json"], &vault, None));
+    assert_eq!(listed["providers"].as_array().map(Vec::len), Some(2));
+    assert!(
+        listed["stats"]["prov-b"]["requests"].as_u64().unwrap_or(0) > 0,
+        "prov-b served the restore: {listed}"
+    );
+    assert_eq!(
+        listed["stats"]["prov-a"]["requests"].as_u64().unwrap_or(0),
+        0,
+        "prov-a was not read: {listed}"
+    );
+
+    // The bill shows one row per provider replica.
+    let costs = json_output(&run_bin(&["cost", "--json"], &vault, None));
+    let tiers = costs["tiers"].as_array().expect("tiers");
+    assert_eq!(tiers.len(), 2, "two provider rows: {costs}");
+    let providers: Vec<&str> = tiers
+        .iter()
+        .filter_map(|tier| tier["provider"].as_str())
+        .collect();
+    assert!(providers.contains(&"prov-a"), "{providers:?}");
+    assert!(providers.contains(&"prov-b"), "{providers:?}");
+    assert!(
+        costs["monthly_usd"].as_f64().unwrap_or(0.0) > 0.0,
+        "priced bill: {costs}"
+    );
+
+    // Human output names the configured providers.
+    let out = run_bin(&["provider", "list"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(text.contains("prov-b"), "{text}");
+}
