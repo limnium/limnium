@@ -585,6 +585,43 @@ fn agent_cmd(vault_dir: &Path, json: bool, args: &AgentCliArgs) -> CmdResult {
     serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
 }
 
+fn snapshots_cmd(vault_dir: &Path) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        serde_json::to_value(vault.snapshots())
+            .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    })
+}
+
+fn verify_dispatch(
+    vault_dir: &Path,
+    seq: Option<u64>,
+    sample: Option<usize>,
+    seed: u64,
+    frames: bool,
+) -> CmdResult {
+    if frames {
+        verify_frames_cmd(vault_dir, seq, sample, seed)
+    } else {
+        verify_cmd(vault_dir, seq, sample, seed)
+    }
+}
+
+fn parity_cmd(vault_dir: &Path, action: ParityAction) -> CmdResult {
+    match action {
+        ParityAction::Create { k, m, force } => parity_create_cmd(vault_dir, k, m, force),
+        ParityAction::Regenerate { from, k, m, force } => {
+            parity_regenerate_cmd(vault_dir, &from, k, m, force)
+        }
+    }
+}
+
+fn repair_cmd(vault_dir: &Path) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let report = vault.repair()?;
+        serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    })
+}
+
 fn backup_cmd(
     vault_dir: &Path,
     source: &Path,
@@ -613,10 +650,7 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
             chunk_kb,
             profile,
         } => backup_cmd(vault_dir, &source, &tag, chunk_kb, profile),
-        Cmd::Snapshots => with_vault(vault_dir, |vault| -> CmdResult {
-            serde_json::to_value(vault.snapshots())
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
-        }),
+        Cmd::Snapshots => snapshots_cmd(vault_dir),
         Cmd::Status => status_cmd(vault_dir),
         Cmd::Cancel => Err(limnium_core::VaultError::Unavailable(
             "cancel drives the running daemon — rerun with --daemon".to_string(),
@@ -677,25 +711,10 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
             sample,
             seed,
             frames,
-        } => {
-            if frames {
-                verify_frames_cmd(vault_dir, seq, sample, seed)
-            } else {
-                verify_cmd(vault_dir, seq, sample, seed)
-            }
-        }
+        } => verify_dispatch(vault_dir, seq, sample, seed, frames),
         Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action),
-        Cmd::Parity { action } => match action {
-            ParityAction::Create { k, m, force } => parity_create_cmd(vault_dir, k, m, force),
-            ParityAction::Regenerate { from, k, m, force } => {
-                parity_regenerate_cmd(vault_dir, &from, k, m, force)
-            }
-        },
-        Cmd::Repair => with_vault(vault_dir, |vault| -> CmdResult {
-            let report = vault.repair()?;
-            serde_json::to_value(report)
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
-        }),
+        Cmd::Parity { action } => parity_cmd(vault_dir, action),
+        Cmd::Repair => repair_cmd(vault_dir),
         Cmd::Redundancy { action } => redundancy_cmd(vault_dir, &action),
         Cmd::Audit {
             percent,
