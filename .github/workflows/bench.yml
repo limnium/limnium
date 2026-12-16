@@ -1,16 +1,29 @@
-name: Vault benchmark
+name: Limnium benchmark
 
-# #15's vault-level dimensions: backup/restore/prune/verify timings and
-# write amplification on a fixed synthetic corpus, with comparison rows
-# for restic/borg/kopia when installed on the runner. On demand; also a
-# usable local harness (`python3 bench/vault-bench.py`).
+# #15's vault-level dimensions: backup/restore/prune/verify timings,
+# CPU-s, uploaded bytes and vault growth on a fixed synthetic corpus,
+# with comparison rows for restic/borg/kopia when installed, plus the
+# squashfs amplification harness (zstd-15 SquashFS vs seekable frames).
+# Emits one disclosed `bench_limnium.md` artifact with the acceptance
+# question answers. On demand; also a usable local harness
+# (`python3 bench/vault-bench.py`).
 on:
   workflow_dispatch:
+    inputs:
+      corpus_mb:
+        description: "Limnium vault corpus size in MiB"
+        default: "256"
+      sqfs_corpus_mb:
+        description: "SquashFS amplification corpus size in MiB"
+        default: "16"
 
 jobs:
   vault-bench:
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
+    env:
+      BENCH_CORPUS_MB: ${{ inputs.corpus_mb }}
+      BENCH_SQFS_CORPUS_MB: ${{ inputs.sqfs_corpus_mb }}
     steps:
       - uses: actions/checkout@v6
 
@@ -20,17 +33,17 @@ jobs:
       - name: Build release binaries
         run: cargo build --release -p limnium-cli
 
-      - name: Install competitors (best-effort)
+      - name: Install competitors and squashfs tools (best-effort)
         run: |
-          brew install --quiet borgbackup kopia restic || true
+          brew install --quiet borgbackup kopia restic squashfs zstd || true
 
       - name: Bench
         run: python3 bench/vault-bench.py
 
-      - name: Upload bench table
+      - name: Upload benchmark report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vault-bench
-          path: ${{ runner.temp }}/*.md
-          if-no-files-found: ignore
+          name: bench-report
+          path: ${{ runner.temp }}/bench_*.md
+          if-no-files-found: warn

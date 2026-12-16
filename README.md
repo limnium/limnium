@@ -9,6 +9,10 @@ parity repair, and restore that fetches only the bytes it needs — from
 a local disk, a home server, S3-compatible storage, or Glacier-class
 cold tiers.
 
+See [docs/use-cases.md](docs/use-cases.md) for the use-case catalog
+(U1–U10, [#29](https://github.com/limnium/limnium/issues/29)), from a
+single-laptop backup to recovery forensics.
+
 ## Repository topology
 
 | Repo | What lives there |
@@ -23,7 +27,7 @@ cold tiers.
 snapshot execution, restore orchestration, and scrub schedules. The
 `limnium` CLI and the GPUI desktop app are **clients** of the daemon
 over local IPC — every feature drivable from either, and the GUI is a
-replaceable client by law. Vaults are flat: one content-addressed slab
+replaceable client by law. Limnium's vaults are flat: one content-addressed slab
 namespace, snapshots as thin manifests, per-slab storage classes from
 NVMe to Glacier Deep, parity across providers, and append-only serve
 endpoints for remote targets.

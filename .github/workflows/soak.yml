@@ -27,8 +27,12 @@ jobs:
           SOAK_BUDGET_STATUS: "60"
           SOAK_BUDGET_VERIFY: "60"
           SOAK_BUDGET_RESTORE: "120"
+          SOAK_BUDGET_RESTORE_FILE: "30"
+          SOAK_BUDGET_LIST_SNAPSHOT: "30"
           SOAK_BUDGET_ANALYZE: "300"
           SOAK_BUDGET_PRUNE: "60"
+          SOAK_BUDGET_PRUNE_APPLY: "180"
+          SOAK_BUDGET_VERIFY_POST: "120"
         run: python3 .github/soak.py
 
       - name: Upload soak summary
