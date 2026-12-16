@@ -68,43 +68,25 @@ fn platform_name(platform: Platform) -> &'static str {
 /// yet (the product-boundary gaps stay explicit rather than silent).
 fn product_gap_loss(inode: &Inode, rel: &str, target: Platform) -> Option<FidelityLossEntry> {
     let ext = ExtendedMetadata::from_inode(inode);
-    let (attribute, reason) =
-        if ext.win_security_descriptor.is_some() && target == Platform::Windows {
-            (
-                "win_sd".to_string(),
-                "Windows security descriptor materialization is not supported".to_string(),
+    ext.acls
+        .iter()
+        .find(|acl| {
+            !matches!(
+                (acl.kind, target),
+                (
+                    AclKind::PosixAccess | AclKind::PosixDefault,
+                    Platform::Linux
+                ) | (AclKind::Darwin, Platform::MacOs)
             )
-        } else {
-            ext.acls
-                .iter()
-                .find(|acl| {
-                    matches!(
-                        acl.kind,
-                        AclKind::Darwin | AclKind::NfsV4 | AclKind::Unknown(_)
-                    )
-                })
-                .map_or_else(
-                    || (String::new(), String::new()),
-                    |acl| {
-                        (
-                            format!("acl:{:?}", acl.kind),
-                            format!(
-                                "ACL kind {:?} materialization is not supported on this platform",
-                                acl.kind
-                            ),
-                        )
-                    },
-                )
-        };
-    if attribute.is_empty() {
-        None
-    } else {
-        Some(FidelityLossEntry {
-            path: rel.to_string(),
-            attribute,
-            reason,
         })
-    }
+        .map(|acl| FidelityLossEntry {
+            path: rel.to_string(),
+            attribute: format!("acl:{:?}", acl.kind),
+            reason: format!(
+                "ACL kind {:?} materialization is not supported on this platform",
+                acl.kind
+            ),
+        })
 }
 
 /// Pre-flight loss check for `--fidelity strict`: the first field that
@@ -247,12 +229,8 @@ impl FidelityAccum {
                 set_windows_attrs(out, attrs)
             });
         }
-        if ext.win_security_descriptor.is_some() {
-            let reason = predicted.get("win_sd").map_or(
-                "Windows security descriptor materialization is not supported",
-                String::as_str,
-            );
-            self.record_loss(rel, "win_sd", reason);
+        if let Some(sd) = ext.win_security_descriptor.as_deref() {
+            self.attempt(rel, "win_sd", predicted, || apply_windows_sd(out, sd));
         }
         for acl in &ext.acls {
             let attr = format!("acl:{:?}", acl.kind);
@@ -419,6 +397,12 @@ fn apply_host_xattr(path: &Path, key: &str, value: &[u8]) -> std::io::Result<()>
 }
 
 fn apply_acl(path: &Path, kind: AclKind, raw: &[u8]) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if kind == AclKind::Darwin {
+            return set_darwin_acl(path, raw);
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         let name = match kind {
@@ -438,6 +422,103 @@ fn apply_acl(path: &Path, kind: AclKind, raw: &[u8]) -> std::io::Result<()> {
         Err(unsupported(&format!(
             "ACL kind {kind:?} materialization is not supported on this platform"
         )))
+    }
+}
+
+/// Restore a macOS extended ACL stored as the engine's canonical
+/// `!#acl 1\n...` text form via the native ACL API.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn set_darwin_acl(path: &Path, raw: &[u8]) -> std::io::Result<()> {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    const ACL_TYPE_EXTENDED: u32 = 0x0000_0100;
+    extern "C" {
+        fn acl_from_text(text: *const c_char) -> *mut c_void;
+        fn acl_set_link_np(path_p: *const c_char, acl_type: u32, acl: *mut c_void) -> c_int;
+        fn acl_free(obj: *mut c_void) -> c_int;
+    }
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte")
+    })?;
+    let text = CString::new(raw).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ACL record contains a NUL byte",
+        )
+    })?;
+    // SAFETY: `text` is a valid NUL-terminated C string; the returned
+    // ACL handle is null on parse failure and must be released with
+    // acl_free.
+    let acl = unsafe { acl_from_text(text.as_ptr()) };
+    if acl.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "could not parse macOS ACL record",
+        ));
+    }
+    // SAFETY: `c_path` is a valid NUL-terminated path and `acl` is a
+    // live ACL handle; acl_set_link_np does not retain it.
+    let rc = unsafe { acl_set_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED, acl) };
+    // SAFETY: `acl` was returned by acl_from_text and is owned here.
+    unsafe {
+        let _ = acl_free(acl);
+    }
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Restore a Windows self-relative `SECURITY_DESCRIPTOR` (owner, group,
+/// DACL — the same information the engine captures) with
+/// `SetFileSecurityW`.
+#[allow(unsafe_code)]
+fn apply_windows_sd(path: &Path, sd: &[u8]) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt as _;
+
+        const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+        const GROUP_SECURITY_INFORMATION: u32 = 0x0000_0002;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            #[link_name = "SetFileSecurityW"]
+            fn set_file_security_w(
+                file_name: *const u16,
+                security_information: u32,
+                security_descriptor: *const c_void,
+            ) -> i32;
+        }
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let info =
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 path and `sd`
+        // is a self-relative SECURITY_DESCRIPTOR captured by the engine.
+        let ok = unsafe { set_file_security_w(wide.as_ptr(), info, sd.as_ptr().cast()) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, sd);
+        Err(unsupported(
+            "Windows security descriptor is Windows-specific",
+        ))
     }
 }
 
@@ -615,14 +696,75 @@ mod tests {
         assert!(preflight_loss(&inode, "f", Platform::Linux).is_some());
 
         // A Windows security descriptor is lossless in the engine model
-        // on Windows but not yet materialized here: report the gap.
+        // on Windows and materialized by apply_windows_sd: no gap.
         let sd = ExtendedMetadata {
             win_security_descriptor: Some(vec![1, 2, 3]),
             ..ExtendedMetadata::default()
         };
         let inode = synthetic_inode(sd.to_xattrs());
-        let loss = preflight_loss(&inode, "f", Platform::Windows).expect("product gap");
-        assert_eq!(loss.attribute, "win_sd");
+        assert!(
+            preflight_loss(&inode, "f", Platform::Windows).is_none(),
+            "win_sd is materialized on Windows"
+        );
+
+        // NFSv4 ACLs are engine-lossless on Linux but not materialized
+        // by this restore implementation yet: report the product gap.
+        let nfs = ExtendedMetadata {
+            acls: vec![limnifs_core::metadata_ext::AclRecord {
+                kind: AclKind::NfsV4,
+                raw: vec![1, 2, 3],
+            }],
+            ..ExtendedMetadata::default()
+        };
+        let inode = synthetic_inode(nfs.to_xattrs());
+        let loss = preflight_loss(&inode, "f", Platform::Linux).expect("product gap");
+        assert_eq!(loss.attribute, "acl:NfsV4");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_acl_materializes_and_recaptures() {
+        let dir = std::env::temp_dir().join(format!("limnium-macos-acl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("acl.txt");
+        std::fs::write(&file, b"acl").expect("write");
+        let raw = b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow:read\n";
+        apply_acl(&file, AclKind::Darwin, raw).expect("apply macOS ACL");
+        let ext = limnifs_core::metadata_ext::capture_from_path(&file);
+        let acl = ext
+            .acls
+            .iter()
+            .find(|acl| acl.kind == AclKind::Darwin)
+            .expect("Darwin ACL recaptured");
+        assert_eq!(
+            String::from_utf8_lossy(&acl.raw),
+            String::from_utf8_lossy(raw)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_security_descriptor_materializes() {
+        let dir = std::env::temp_dir().join(format!("limnium-win-sd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let source = dir.join("source.txt");
+        std::fs::write(&source, b"source").expect("write");
+        let captured = limnifs_core::metadata_ext::capture_from_path(&source);
+        let sd = captured
+            .win_security_descriptor
+            .expect("security descriptor captured");
+        let copy = dir.join("copy.txt");
+        std::fs::write(&copy, b"copy").expect("write copy");
+        apply_windows_sd(&copy, &sd).expect("apply security descriptor");
+        let after = limnifs_core::metadata_ext::capture_from_path(&copy);
+        assert!(
+            after.win_security_descriptor.is_some(),
+            "security descriptor readable after restore"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

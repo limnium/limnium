@@ -44,11 +44,18 @@ the two-Mac recovery workflow (`consolidate analyze` / `reconstruct` /
 applies the configured retention policy after each one, and serves the
 CLI and GUI over local IPC — the GUI's timeline, explorer, restore
 browser, and duplicate-review screens are live over IPC. Builds on
-engine v0.3.67 (crates.io); a nightly 10k-snapshot soak workflow pins
-the product-scale contract. The sparse-container config/export (#4) and
-the per-path retention + tier-schedule engine (#18) are in place. Next
-in the issue tree (#1): tiered storage locators (#2), cross-cloud
-(#20–#22), and PoR-lite frame audits (#22).
+engine v0.3.70 (crates.io), whose 0.3.70 release closes platform
+metadata capture (macOS ACLs, Linux POSIX ACLs + capabilities, Windows
+ADS + security descriptors) and the max-ratio archive create budget
+(deferred solid-group compression + xz preset 1 metadata); a nightly
+10k-snapshot soak workflow pins the product-scale contract. The full
+vault feature set is in place: tiered storage locators (#2), tombstone
+prune GC (#3), sparse containers (#4), client-side encryption + key
+envelopes (#5), scrub/verify (#6), multi-host dedup (#7), GFS
+retention + per-path rules + tier schedules (#18), point-in-time access
++ metadata fidelity (#19/#23), provider cost model/routing (#20/#24),
+redundancy + PoR audits (#21/#22), consolidation (#28), serve/agent
+(#30) and the GPUI desktop app (#26).
 
 ## Quickstart
 
@@ -141,11 +148,16 @@ snapshot on Linux reports `birthtime`, `bsd_flags`, `com.apple.*` xattrs,
 `ads:*`, Windows fields and unknown `limnifs.meta.*` keys as unsupported
 while the vault keeps them intact for a lossless restore on the source
 OS. `--fidelity strict` fails before materializing when any entry would be
-lossy. Engine 0.3.67 captures birthtime, macOS BSD flags, Windows
-attributes, and host xattrs; macOS ACLs, Linux capabilities/POSIX ACLs
-and Windows ADS/security descriptors are materialized when present in the
-manifest but are not yet captured by the engine (and are reported as
-lossy/product gaps).
+lossy. Engine 0.3.70 captures birthtime, macOS BSD flags, host xattrs,
+macOS extended ACLs (`limnifs.meta.acl` Darwin text form), Linux POSIX
+access/default ACLs + file capabilities (`security.capability`),
+Windows attributes, NTFS ADS, and self-relative security descriptors.
+Restore materializes all of them on their native target: macOS ACLs
+via the ACL API, Linux POSIX ACLs via `system.posix_acl_*` xattrs,
+Windows ADS via alternate-stream writes and `SetFileSecurityW` for
+owner/group/DACL. Linux immutable flags (`chattr +i/+a`) await a
+reserved spec key and remain preserved-but-unsupported; NFSv4 ACLs are
+preserved opaquely and reported as a product gap.
 
 ### Bare-metal restore (#19)
 
