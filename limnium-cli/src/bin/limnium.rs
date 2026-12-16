@@ -37,6 +37,11 @@ struct Cli {
     #[arg(long, global = true)]
     daemon: bool,
 
+    /// X25519 recipient identity file unlocking an encrypted vault
+    /// (`--identity` / `$LIMNIUM_IDENTITY`).
+    #[arg(long, global = true, env = "LIMNIUM_IDENTITY")]
+    identity: Option<PathBuf>,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -225,24 +230,15 @@ enum KeyAction {
         /// Recipient public key (hex, optional `x25519:` prefix).
         #[arg(long)]
         recipient: String,
-        /// Existing recipient identity file (required on an encrypted vault).
-        #[arg(long, env = "LIMNIUM_IDENTITY")]
-        identity: Option<PathBuf>,
     },
     /// Remove a recipient and rotate the master key (envelopes only).
     Remove {
         /// Recipient public key to remove.
         #[arg(long)]
         recipient: String,
-        /// Existing recipient identity file authorizing the rotation.
-        #[arg(long, env = "LIMNIUM_IDENTITY")]
-        identity: PathBuf,
     },
     /// Unwrap the vault master key with a recipient identity.
     Unwrap {
-        /// Recipient identity file.
-        #[arg(long, env = "LIMNIUM_IDENTITY")]
-        identity: PathBuf,
         /// Write the master key hex to this file (0600) instead of printing.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -313,10 +309,6 @@ enum Cmd {
         /// exclusive single-writer lock.
         #[arg(long)]
         multi_host: bool,
-        /// X25519 recipient identity unlocking the vault master key
-        /// (required to snapshot into an encrypted vault).
-        #[arg(long, env = "LIMNIUM_IDENTITY")]
-        identity: Option<PathBuf>,
     },
     /// Vault encryption keys: recipients, envelopes, rotation.
     Key {
@@ -325,11 +317,7 @@ enum Cmd {
     },
     /// Rotate the vault master key: rewrap the tiny recipient
     /// envelopes only (never slab bytes).
-    Rewrap {
-        /// Recipient identity file authorizing the rotation.
-        #[arg(long, env = "LIMNIUM_IDENTITY")]
-        identity: PathBuf,
-    },
+    Rewrap,
     /// List snapshots.
     Snapshots,
     /// Every recorded revision of one path across snapshots.
@@ -371,9 +359,6 @@ enum Cmd {
         /// report; strict refuses lossy restores.
         #[arg(long, value_enum)]
         fidelity: Option<FidelityArg>,
-        /// X25519 recipient identity unlocking an encrypted vault.
-        #[arg(long, env = "LIMNIUM_IDENTITY")]
-        identity: Option<PathBuf>,
     },
     /// List one level of a snapshot's tree (or a single file).
     Ls {
@@ -382,9 +367,6 @@ enum Cmd {
         /// Subdirectory or file path inside the snapshot.
         #[arg(long)]
         path: Option<String>,
-        /// X25519 recipient identity unlocking an encrypted vault.
-        #[arg(long, env = "LIMNIUM_IDENTITY")]
-        identity: Option<PathBuf>,
     },
     /// Write one file's bytes from a snapshot to stdout.
     Cat {
@@ -392,9 +374,6 @@ enum Cmd {
         seq: u64,
         /// File path inside the snapshot.
         path: String,
-        /// X25519 recipient identity unlocking an encrypted vault.
-        #[arg(long, env = "LIMNIUM_IDENTITY")]
-        identity: Option<PathBuf>,
     },
     /// Tree diff between two snapshots: added, removed, changed.
     Diff {
@@ -421,9 +400,6 @@ enum Cmd {
         /// paths only; untracked destination files are never touched).
         #[arg(long)]
         delete: bool,
-        /// X25519 recipient identity unlocking an encrypted vault.
-        #[arg(long, env = "LIMNIUM_IDENTITY")]
-        identity: Option<PathBuf>,
     },
     /// Serve a vault directory as an append-only repository endpoint (#30):
     /// ranged GET, chunked/content-length PUT, manifest CAS, bearer-auth
@@ -553,9 +529,6 @@ enum Cmd {
         /// Repair failing slabs from their `.ec` parity sidecars (#6).
         #[arg(long)]
         repair: bool,
-        /// X25519 recipient identity unlocking an encrypted vault.
-        #[arg(long, env = "LIMNIUM_IDENTITY")]
-        identity: Option<PathBuf>,
     },
     /// Estimate monthly provider costs for a vault size (#24).
     Providers(ProvidersArgs),
@@ -610,10 +583,6 @@ enum Cmd {
         /// Ed25519 signing identity (PKCS#8 PEM) for daemon snapshots.
         #[arg(long)]
         signing_key: Option<PathBuf>,
-        /// X25519 recipient identity unlocking an encrypted vault for
-        /// daemon snapshots and reads.
-        #[arg(long, env = "LIMNIUM_IDENTITY")]
-        identity: Option<PathBuf>,
         /// Show the current schedule.
         #[arg(long)]
         list: bool,
@@ -719,14 +688,10 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let vault_dir = cli.vault.clone().unwrap_or_else(default_vault_dir);
     let json = cli.json;
+    let identity = cli.identity.clone();
 
     // `cat` writes raw bytes to stdout: bypass the JSON/human printers.
-    if let Cmd::Cat {
-        seq,
-        path,
-        identity,
-    } = &cli.cmd
-    {
+    if let Cmd::Cat { seq, path } = &cli.cmd {
         return run_cat(&vault_dir, *seq, path, identity.as_deref(), cli.daemon);
     }
 
@@ -765,7 +730,7 @@ fn main() -> ExitCode {
             &cli.cmd,
             Cmd::Init { .. }
                 | Cmd::Key { .. }
-                | Cmd::Rewrap { .. }
+                | Cmd::Rewrap
                 | Cmd::Retention { .. }
                 | Cmd::Providers(_)
                 | Cmd::Provider { .. }
@@ -779,7 +744,7 @@ fn main() -> ExitCode {
         return run_via_daemon(&vault_dir, &cli.cmd, json, cmd_kind);
     }
 
-    let result = run_direct(&vault_dir, json, cli.cmd);
+    let result = run_direct(&vault_dir, json, identity.as_deref(), cli.cmd);
 
     match result {
         Ok(value) => {
@@ -1050,7 +1015,7 @@ fn verify_dispatch(vault_dir: &Path, args: &VerifyArgs) -> CmdResult {
     scrub_cmd(vault_dir, &opts, ceiling, args.identity.as_deref())
 }
 
-fn verify_cmd_args(vault_dir: &Path, cmd: &Cmd) -> CmdResult {
+fn verify_cmd_args(vault_dir: &Path, cmd: &Cmd, identity: Option<&Path>) -> CmdResult {
     let Cmd::Verify {
         seq,
         sample,
@@ -1062,7 +1027,6 @@ fn verify_cmd_args(vault_dir: &Path, cmd: &Cmd) -> CmdResult {
         max_retrieval_gb,
         dry_run,
         repair,
-        identity,
     } = cmd
     else {
         return Err(limnium_core::VaultError::Corrupt(
@@ -1082,7 +1046,7 @@ fn verify_cmd_args(vault_dir: &Path, cmd: &Cmd) -> CmdResult {
             max_retrieval_gb: *max_retrieval_gb,
             dry_run: *dry_run,
             repair: *repair,
-            identity: identity.clone(),
+            identity: identity.map(Path::to_path_buf),
         },
     )
 }
@@ -1129,7 +1093,7 @@ fn backup_cmd(
     })
 }
 
-fn backup_dispatch(vault_dir: &Path, cmd: Cmd) -> CmdResult {
+fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdResult {
     let Cmd::Backup {
         source,
         tag,
@@ -1137,7 +1101,6 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd) -> CmdResult {
         profile,
         signing_key,
         multi_host,
-        identity,
     } = cmd
     else {
         return Err(limnium_core::VaultError::Corrupt(
@@ -1152,19 +1115,19 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd) -> CmdResult {
         profile,
         signing_key.as_deref(),
         multi_host,
-        identity.as_deref(),
+        identity,
     )
 }
 
-fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
-    if let Some(result) = pit_direct_cmd(vault_dir, &cmd) {
+fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -> CmdResult {
+    if let Some(result) = pit_direct_cmd(vault_dir, &cmd, identity) {
         return result;
     }
     match cmd {
         Cmd::Init { recipients } => init_vault(vault_dir, &recipients),
-        cmd @ Cmd::Backup { .. } => backup_dispatch(vault_dir, cmd),
-        Cmd::Key { action } => key_cmd(vault_dir, action),
-        Cmd::Rewrap { identity } => rewrap_cmd(vault_dir, &identity),
+        cmd @ Cmd::Backup { .. } => backup_dispatch(vault_dir, cmd, identity),
+        Cmd::Key { action } => key_cmd(vault_dir, action, identity),
+        Cmd::Rewrap => rewrap_cmd(vault_dir, identity),
         Cmd::Snapshots => snapshots_cmd(vault_dir),
         Cmd::Versions { path } => versions_cmd(vault_dir, &path),
         Cmd::Status => status_cmd(vault_dir),
@@ -1179,7 +1142,6 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
             token,
             max_retrieval_tier,
             fidelity,
-            identity,
         } => restore_cmd(
             vault_dir,
             json,
@@ -1193,7 +1155,7 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
                 token,
                 max_retrieval_tier,
                 fidelity,
-                identity,
+                identity: identity.map(Path::to_path_buf),
             },
         ),
         Cmd::Ls { .. } | Cmd::Cat { .. } | Cmd::Diff { .. } | Cmd::Sync { .. } => {
@@ -1230,7 +1192,7 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
         Cmd::Tier { action } => tier_cmd(vault_dir, action),
         Cmd::WarmBack { all, slabs } => warm_back_cmd(vault_dir, all, slabs),
         Cmd::Export { action } => export_cmd(vault_dir, action),
-        command @ Cmd::Verify { .. } => verify_cmd_args(vault_dir, &command),
+        command @ Cmd::Verify { .. } => verify_cmd_args(vault_dir, &command, identity),
         Cmd::Providers(args) => providers_cmd(&args),
         Cmd::Provider { action } => provider_cmd(vault_dir, action),
         Cmd::Costs => costs_cmd(vault_dir),
@@ -1244,7 +1206,6 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
             remove_source,
             rpo,
             signing_key,
-            identity,
             list,
         } => schedule(
             vault_dir,
@@ -1298,14 +1259,12 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             remove_source,
             rpo,
             signing_key,
-            identity,
             ..
         } => schedule_daemon_request(
             source.as_deref(),
             remove_source.as_deref(),
             rpo.as_deref(),
             signing_key.as_deref(),
-            identity.as_deref(),
         )
         .map_err(|message| format!("error: {message}")),
         Cmd::Consolidate {
@@ -1448,33 +1407,16 @@ fn run_cat(
 }
 
 /// Dispatch the point-in-time direct commands (`ls`, `cat`, `diff`, `sync`).
-fn pit_direct_cmd(vault_dir: &Path, cmd: &Cmd) -> Option<CmdResult> {
+fn pit_direct_cmd(vault_dir: &Path, cmd: &Cmd, identity: Option<&Path>) -> Option<CmdResult> {
     match cmd {
-        Cmd::Ls {
-            seq,
-            path,
-            identity,
-        } => Some(ls_cmd(
-            vault_dir,
-            *seq,
-            path.as_deref(),
-            identity.as_deref(),
-        )),
+        Cmd::Ls { seq, path } => Some(ls_cmd(vault_dir, *seq, path.as_deref(), identity)),
         Cmd::Diff { from, to, path } => Some(diff_cmd(vault_dir, *from, *to, path.as_deref())),
         Cmd::Sync {
             from,
             to,
             dest,
             delete,
-            identity,
-        } => Some(sync_cmd(
-            vault_dir,
-            *from,
-            *to,
-            dest,
-            *delete,
-            identity.as_deref(),
-        )),
+        } => Some(sync_cmd(vault_dir, *from, *to, dest, *delete, identity)),
         Cmd::Cat { .. } => Some(cat_not_dispatched()),
         _ => None,
     }
@@ -1698,20 +1640,25 @@ fn unwrap_key_cmd(vault_dir: &Path, identity: &Path, out: Option<PathBuf>) -> Cm
     }
 }
 
-fn key_cmd(vault_dir: &Path, action: KeyAction) -> CmdResult {
+fn require_identity<'a>(
+    identity: Option<&'a Path>,
+    action: &str,
+) -> Result<&'a Path, limnium_core::VaultError> {
+    identity.ok_or_else(|| {
+        limnium_core::VaultError::Corrupt(format!(
+            "{action} requires --identity (or $LIMNIUM_IDENTITY)"
+        ))
+    })
+}
+
+fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdResult {
     match action {
         KeyAction::Generate { out } => generate_identity_cmd(out),
         KeyAction::GenerateSigning { out } => generate_signing_cmd(out),
-        KeyAction::Add {
-            recipient,
-            identity,
-        } => {
+        KeyAction::Add { recipient } => {
             ensure_vault_dir(vault_dir)?;
             let public = parse_public_key(&recipient)?;
-            let identity = identity
-                .as_deref()
-                .map(RecipientIdentity::load)
-                .transpose()?;
+            let identity = identity.map(RecipientIdentity::load).transpose()?;
             let report = VaultKeyStore::new(vault_dir).add_recipient(
                 &public,
                 identity.as_ref(),
@@ -1719,13 +1666,10 @@ fn key_cmd(vault_dir: &Path, action: KeyAction) -> CmdResult {
             )?;
             to_json(report)
         }
-        KeyAction::Remove {
-            recipient,
-            identity,
-        } => {
+        KeyAction::Remove { recipient } => {
             ensure_vault_dir(vault_dir)?;
             let public = parse_public_key(&recipient)?;
-            let identity = RecipientIdentity::load(&identity)?;
+            let identity = RecipientIdentity::load(require_identity(identity, "key remove")?)?;
             let report = VaultKeyStore::new(vault_dir).remove_recipient(
                 &public,
                 &identity,
@@ -1733,7 +1677,10 @@ fn key_cmd(vault_dir: &Path, action: KeyAction) -> CmdResult {
             )?;
             to_json(report)
         }
-        KeyAction::Unwrap { identity, out } => unwrap_key_cmd(vault_dir, &identity, out),
+        KeyAction::Unwrap { out } => {
+            let identity = require_identity(identity, "key unwrap")?;
+            unwrap_key_cmd(vault_dir, identity, out)
+        }
         KeyAction::List => {
             ensure_vault_dir(vault_dir)?;
             to_json(VaultKeyStore::new(vault_dir).list()?)
@@ -1741,9 +1688,9 @@ fn key_cmd(vault_dir: &Path, action: KeyAction) -> CmdResult {
     }
 }
 
-fn rewrap_cmd(vault_dir: &Path, identity: &Path) -> CmdResult {
+fn rewrap_cmd(vault_dir: &Path, identity: Option<&Path>) -> CmdResult {
     ensure_vault_dir(vault_dir)?;
-    let identity = RecipientIdentity::load(identity)?;
+    let identity = RecipientIdentity::load(require_identity(identity, "rewrap")?)?;
     let report = VaultKeyStore::new(vault_dir).rewrap(&identity, limnium_core::now_ms())?;
     to_json(report)
 }
@@ -1756,16 +1703,10 @@ fn schedule_daemon_request(
     remove_source: Option<&Path>,
     rpo: Option<&str>,
     signing_key: Option<&Path>,
-    identity: Option<&Path>,
 ) -> Result<Request, String> {
     if signing_key.is_some() {
         return Err(
             "--signing-key is not supported over daemon IPC; run without --daemon".to_string(),
-        );
-    }
-    if identity.is_some() {
-        return Err(
-            "--identity is not supported over daemon IPC; run without --daemon".to_string(),
         );
     }
     let rpo_secs = rpo
@@ -1789,7 +1730,7 @@ fn schedule(
     remove_source: Option<PathBuf>,
     rpo: Option<String>,
     signing_key: Option<PathBuf>,
-    identity: Option<PathBuf>,
+    identity: Option<&Path>,
     list: bool,
 ) -> CmdResult {
     Vault::open(vault_dir)?;
@@ -1807,8 +1748,8 @@ fn schedule(
     }
     if let Some(path) = identity {
         // Validate the recipient identity before persisting its path.
-        RecipientIdentity::load(&path)?;
-        cfg.set_identity_key(Some(path));
+        RecipientIdentity::load(path)?;
+        cfg.set_identity_key(Some(path.to_path_buf()));
     }
     let had_remove = remove_source.is_some();
     if let Some(remove) = remove_source {
@@ -3560,7 +3501,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Init { .. } => "init",
         Cmd::Backup { .. } => "backup",
         Cmd::Key { .. } => "key",
-        Cmd::Rewrap { .. } => "rewrap",
+        Cmd::Rewrap => "rewrap",
         Cmd::Snapshots => "snapshots",
         Cmd::Versions { .. } => "versions",
         Cmd::Status => "status",
