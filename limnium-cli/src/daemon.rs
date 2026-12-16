@@ -33,6 +33,11 @@ pub struct Options {
     pub sources: Vec<PathBuf>,
     pub watch: bool,
     pub once: bool,
+    /// Shared multi-host vault mode (#7): take `limnium.lock` shared
+    /// and coordinate snapshot commits with other hosts via the engine
+    /// CAS instead of holding the exclusive single-writer lock. The
+    /// daemon still owns this host's schedule and local IPC.
+    pub multi_host: bool,
 }
 
 /// Run the daemon until `Shutdown` arrives (or one pass with
@@ -106,8 +111,12 @@ fn load_signer(
 }
 
 fn try_run(opts: &Options) -> Result<i32, String> {
-    let vault = Vault::open(&opts.vault)
-        .map_err(|e| format!("vault: {e} (is another limniumd or limnium command running?)"))?;
+    let vault = if opts.multi_host {
+        Vault::open_multi_host(&opts.vault)
+    } else {
+        Vault::open(&opts.vault)
+    }
+    .map_err(|e| format!("vault: {e} (is another limniumd or limnium command running?)"))?;
     let mut config = DaemonConfig::load(&opts.vault).map_err(|e| format!("daemon config: {e}"))?;
     if let Some(rpo) = opts.rpo_override {
         config.set_rpo(rpo);

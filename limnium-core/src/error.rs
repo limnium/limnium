@@ -9,6 +9,10 @@ pub enum VaultError {
     /// Another process holds the vault's advisory lock.
     #[error("vault is locked by another process — is limniumd running?")]
     Locked,
+    /// A shared-vault critical section stayed contended past its
+    /// bounded wait (multi-host catalog lock, #7).
+    #[error("vault contention: {0}")]
+    Contention(String),
     #[error("snapshot {0} not found")]
     SnapshotNotFound(u64),
     #[error("path not found in snapshot: {0}")]

@@ -9,6 +9,7 @@ use limnium_cli::config;
 use limnium_cli::daemon::{self, Options};
 
 #[derive(Parser)]
+#[allow(clippy::struct_excessive_bools)] // independent CLI flags
 #[command(
     name = "limniumd",
     version,
@@ -41,6 +42,12 @@ struct Args {
     /// `service.rs`'s documented tradeoff) can key off it.
     #[arg(long)]
     service_run: bool,
+
+    /// Shared multi-host vault mode (#7): coordinate snapshots with
+    /// other hosts writing into the same vault via the engine CAS.
+    /// The daemon still owns this host's schedule and local IPC.
+    #[arg(long)]
+    multi_host: bool,
 }
 
 fn main() -> ExitCode {
@@ -64,6 +71,7 @@ fn main() -> ExitCode {
         sources: args.source,
         watch: args.watch,
         once: args.once,
+        multi_host: args.multi_host,
     });
     ExitCode::from(code.clamp(0, 255) as u8)
 }
