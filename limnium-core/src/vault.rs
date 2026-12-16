@@ -169,6 +169,61 @@ pub fn drop_prefix(d: &DropId) -> u64 {
     ])
 }
 
+/// Outcome of a frame-level (sub-drop, LMSK v2) PoR-lite audit
+/// (#58, #22).
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct VerifyFramesReport {
+    pub snapshot: u64,
+    pub drops_audited: usize,
+    pub frames_verified: usize,
+    pub failed_frames: Vec<String>,
+    /// Sampled drops whose container has no LMSK v2 per-frame
+    /// commitments (LMSK v1 seekable or monolithic drops) — reported,
+    /// never silently skipped.
+    pub not_auditable: usize,
+    pub plaintext_bytes: u64,
+}
+
+/// Classification of one drop's raw container for frame auditing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ContainerAudit {
+    /// LMSK v1 (or otherwise footprint-less) container: no per-frame
+    /// BLAKE3 commitments to check.
+    NotAuditable,
+    /// LMSK v2 container: sampled frames verified against commitments.
+    Audited {
+        verified: usize,
+        failed_frames: Vec<usize>,
+        plaintext_bytes: u64,
+    },
+    /// The container cannot be parsed as a seekable footer.
+    Corrupt(String),
+}
+
+fn audit_container(
+    codec: u8,
+    container: &[u8],
+    seed: u64,
+    frames_per_drop: usize,
+) -> ContainerAudit {
+    use limnifs_core::seekable::{parse_seek_footer, SEEKABLE_VERSION_V2};
+    let footer = match parse_seek_footer(container) {
+        Ok(footer) => footer,
+        Err(e) => return ContainerAudit::Corrupt(e.to_string()),
+    };
+    if footer.version < SEEKABLE_VERSION_V2 {
+        return ContainerAudit::NotAuditable;
+    }
+    match verify::verify_sampled_frames(codec, container, seed, frames_per_drop) {
+        Ok(audit) => ContainerAudit::Audited {
+            verified: audit.verified,
+            failed_frames: audit.failed_frames,
+            plaintext_bytes: audit.plaintext_bytes,
+        },
+        Err(e) => ContainerAudit::Corrupt(e.to_string()),
+    }
+}
+
 /// One row of a snapshot's flat listing (GUI restore browser).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ListingRow {
@@ -380,6 +435,100 @@ impl Vault {
     /// up to `m` corrupt or missing shards per slab (#65).
     pub fn repair(&self) -> Result<crate::parity::RepairReport> {
         crate::parity::repair(self.dir())
+    }
+
+    /// Frame-level (sub-drop, LMSK v2) audit (#58, #22): deterministic
+    /// sample over a snapshot's drops, verifying sampled frames
+    /// against the per-frame BLAKE3 commitments in each seekable
+    /// container's LMSK v2 footer, read from the raw slab bytes.
+    /// Containers without v2 commitments are counted as
+    /// `not_auditable`, never silently skipped.
+    pub fn verify_frames(
+        &self,
+        seq: Option<u64>,
+        sample: Option<(u64, usize)>,
+        frames_per_drop: usize,
+    ) -> Result<VerifyFramesReport> {
+        use limnifs_core::seekable::DROP_FLAG_SEEKABLE;
+
+        let seq = seq.or_else(|| self.latest().map(|e| e.seq)).unwrap_or(0);
+        let manifest = self.manifest_bytes(seq)?;
+        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let mut ids: Vec<DropId> = crate::restore::drop_universe(&blob, root_inode)?;
+        ids.sort_unstable();
+        ids.dedup();
+        let mut report = VerifyFramesReport {
+            snapshot: seq,
+            ..VerifyFramesReport::default()
+        };
+        if ids.is_empty() {
+            return Ok(report);
+        }
+        let selected: std::collections::BTreeSet<DropId> = match sample {
+            Some((seed, count)) => verify::sample_plan(seed, ids.len(), count)
+                .into_iter()
+                .map(|i| ids[i])
+                .collect(),
+            None => ids.into_iter().collect(),
+        };
+        let frame_seed = sample.map_or(0, |(seed, _)| seed);
+        let mut seen: std::collections::BTreeSet<DropId> = std::collections::BTreeSet::new();
+        for (_, path) in self.slab_paths()? {
+            let bytes = fs::read(&path)?;
+            let view = limnifs_core::slab_reader::parse_slab(&bytes)
+                .map_err(|e| VaultError::Corrupt(format!("slab {}: {e}", path.display())))?;
+            let solid = view.solid_window_offset();
+            for record in view.drop_records() {
+                if !selected.contains(&record.drop_id) {
+                    continue;
+                }
+                seen.insert(record.drop_id);
+                if record.flags & DROP_FLAG_SEEKABLE == 0 {
+                    report.not_auditable += 1;
+                    continue;
+                }
+                let start = solid + record.offset_in_window as usize;
+                let end = start + record.len_in_window as usize;
+                let Some(container) = bytes.get(start..end) else {
+                    report.failed_frames.push(format!(
+                        "{}: container range out of bounds",
+                        record.drop_id.to_text()
+                    ));
+                    continue;
+                };
+                let audited = audit_container(
+                    record.representation.codec,
+                    container,
+                    frame_seed,
+                    frames_per_drop,
+                );
+                match audited {
+                    ContainerAudit::NotAuditable => report.not_auditable += 1,
+                    ContainerAudit::Audited {
+                        verified,
+                        failed_frames,
+                        plaintext_bytes,
+                    } => {
+                        report.drops_audited += 1;
+                        report.frames_verified += verified;
+                        report.plaintext_bytes += plaintext_bytes;
+                        for frame in failed_frames {
+                            report
+                                .failed_frames
+                                .push(format!("{}: frame {frame}", record.drop_id.to_text()));
+                        }
+                    }
+                    ContainerAudit::Corrupt(reason) => report
+                        .failed_frames
+                        .push(format!("{}: {reason}", record.drop_id.to_text())),
+                }
+            }
+        }
+        // Selected drops with no slab record are inline manifest drops
+        // (or absent): no seekable container to audit.
+        report.not_auditable += selected.len() - seen.len();
+        report.failed_frames.sort();
+        Ok(report)
     }
 
     /// Verify a snapshot's drops (all, or a deterministic sample).
@@ -975,5 +1124,66 @@ fn sum_sizes(node: &mut FileNode) {
     for child in &mut node.children {
         sum_sizes(child);
         node.size += child.size;
+    }
+}
+
+#[cfg(test)]
+mod frame_audit_tests {
+    use super::{audit_container, ContainerAudit};
+    use limnifs_core::codec::{CodecTunables, CODEC_LZ4};
+    use limnifs_core::seekable::{encode_seekable, encode_seekable_v2};
+
+    fn plaintext() -> Vec<u8> {
+        let mut out = Vec::with_capacity(1_200_000);
+        for i in 0..20_000 {
+            out.extend_from_slice(
+                format!("line {i}: the quick brown limnium fox jumps over the lazy lake\n")
+                    .as_bytes(),
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn audit_container_classifies_v1_and_v2_and_catches_frame_bitrot() {
+        let pt = plaintext();
+        assert!(pt.len() > 1_048_576);
+        let tunables = CodecTunables::default();
+
+        let v1 = encode_seekable(CODEC_LZ4, &pt, &tunables).expect("v1 container");
+        assert_eq!(
+            audit_container(CODEC_LZ4, &v1, 7, 8),
+            ContainerAudit::NotAuditable
+        );
+
+        let v2 = encode_seekable_v2(CODEC_LZ4, &pt, &tunables).expect("v2 container");
+        match audit_container(CODEC_LZ4, &v2, 7, 8) {
+            ContainerAudit::Audited {
+                verified,
+                failed_frames,
+                plaintext_bytes,
+            } => {
+                assert!(verified >= 4, "all sampled frames verified");
+                assert!(failed_frames.is_empty());
+                assert_eq!(plaintext_bytes, pt.len() as u64);
+            }
+            other => panic!("expected audited v2 container, got {other:?}"),
+        }
+
+        // Flip one byte inside the first frame body: its BLAKE3
+        // commitment (or decode) must report frame 0 as failed.
+        let mut damaged = v2;
+        damaged[0] ^= 0xFF;
+        match audit_container(CODEC_LZ4, &damaged, 7, 8) {
+            ContainerAudit::Audited { failed_frames, .. } => {
+                assert!(failed_frames.contains(&0), "{failed_frames:?}");
+            }
+            other => panic!("expected audited container with failed frame, got {other:?}"),
+        }
+
+        assert!(matches!(
+            audit_container(CODEC_LZ4, b"not a seekable container", 1, 4),
+            ContainerAudit::Corrupt(_)
+        ));
     }
 }

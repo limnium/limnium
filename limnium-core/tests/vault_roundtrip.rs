@@ -712,3 +712,69 @@ fn parity_create_and_repair_recovers_bitrot() {
     assert_eq!(stable.repaired, 0);
     assert_eq!(stable.healthy, stable.sidecars);
 }
+
+#[test]
+fn frame_level_verify_reports_seekable_drops_and_is_deterministic() {
+    use limnifs_core::seekable::DROP_FLAG_SEEKABLE;
+
+    let work = workdir("frames");
+    let vault_dir = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("tree");
+    // Compressible >1 MiB text -> the writer emits one seekable
+    // container drop (DROP_FLAG_SEEKABLE in its drop record).
+    let text = "The quick brown fox jumps over the lazy limnium lake. ".repeat(60_000);
+    std::fs::write(src.join("big.txt"), text).expect("data");
+
+    let mut vault = Vault::open(&vault_dir).expect("open");
+    let opts = SnapshotOptions {
+        avg_chunk_size: Some(2 * 1024 * 1024),
+        ..SnapshotOptions::default()
+    };
+    vault.snapshot(&src, "big", &opts).expect("snap");
+
+    // The vault really contains a seekable-flagged drop.
+    let mut seekable = 0usize;
+    for slab in slab_files(&vault_dir) {
+        let bytes = std::fs::read(&slab).expect("read slab");
+        let view = limnifs_core::slab_reader::parse_slab(&bytes).expect("slab view");
+        seekable += view
+            .drop_records()
+            .iter()
+            .filter(|r| r.flags & DROP_FLAG_SEEKABLE != 0)
+            .count();
+    }
+    assert!(seekable >= 1, "expected a seekable container drop");
+
+    let report = vault.verify_frames(None, None, 8).expect("frame audit");
+    assert_eq!(report.snapshot, 1);
+    assert!(report.failed_frames.is_empty(), "{report:?}");
+    assert!(
+        report.drops_audited + report.not_auditable >= 1,
+        "sampled drop must be audited or explicitly not-auditable: {report:?}"
+    );
+    if report.drops_audited > 0 {
+        // The engine wrote LMSK v2 containers with per-frame commitments.
+        assert!(report.frames_verified >= 1, "{report:?}");
+        assert!(report.plaintext_bytes > 0, "{report:?}");
+    } else {
+        // limnifs-write 0.3.66 emits LMSK v1 containers (no per-frame
+        // commitments): the drop is reported, never silently skipped.
+        assert!(report.not_auditable >= 1, "{report:?}");
+    }
+
+    // Deterministic per seed: the same sample yields the same report.
+    let a = vault
+        .verify_frames(None, Some((9, 1)), 4)
+        .expect("sample a");
+    let b = vault
+        .verify_frames(None, Some((9, 1)), 4)
+        .expect("sample b");
+    assert_eq!(a.drops_audited, b.drops_audited);
+    assert_eq!(a.frames_verified, b.frames_verified);
+    assert_eq!(a.not_auditable, b.not_auditable);
+    assert_eq!(a.failed_frames, b.failed_frames);
+
+    // Unknown snapshot is an error, not an empty audit.
+    assert!(vault.verify_frames(Some(99), None, 8).is_err());
+}

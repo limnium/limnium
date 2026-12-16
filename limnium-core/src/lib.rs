@@ -25,5 +25,5 @@ pub use retention::{keep_set, RetentionPolicy};
 pub use vault::{
     drop_prefix, now_ms, parse_manifest, FileNode, FileVersion, ListingRow, NodeKind, PrunePreview,
     PruneReport, RestoreListingReport, SnapshotEntry, SnapshotOptions, Vault, VaultStatusReport,
-    VerifyOutcome,
+    VerifyFramesReport, VerifyOutcome,
 };

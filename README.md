@@ -58,6 +58,7 @@ limnium snapshots                              # list
 limnium status                                 # "5.2 TB logical → 1.8 TB stored (2.9×)"
 limnium restore 1 --to /tmp/restored            # whole snapshot, or --path sub/tree
 limnium verify                                 # BLAKE3-verify every drop
+limnium verify --frames --sample 64            # sub-drop LMSK v2 frame audit (#58)
 limnium prune --keep-latest 30                 # refcount prune, dead slabs reclaimed
 limnium prune --dry-run --daily 14 --weekly 8 --monthly 24 --hold 7   # GFS preview
 limnium retention --hourly 24 --daily 30 --weekly 12 --monthly 24 --yearly 7
