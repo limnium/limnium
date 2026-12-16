@@ -321,6 +321,7 @@ impl VaultClient for MockClient {
             logical_bytes: 5_200_000_000_000 - h * 300_000_000,
             regular_files: *files,
             duration_ms: *dur * 1_000,
+            signature: None,
         })
         .collect()
     }
