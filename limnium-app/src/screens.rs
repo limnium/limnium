@@ -4,34 +4,46 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
-    div, prelude::*, px, ClickEvent, Context, Div, FontWeight, IntoElement, Rgba, SharedString,
-    Window,
+    div, prelude::*, px, ClickEvent, Context, CursorStyle, Div, FocusHandle, FontWeight,
+    IntoElement, KeyDownEvent, Rgba, SharedString, Window,
 };
 
 use crate::geometry::{fmt_bytes, reduction_ratio, timeline_layout};
 use crate::model::{
-    Decisions, Health, NodeKind, Policy, Provenance, RestoreListing, RestoreRow, ReviewCluster,
-    ReviewSummary, Screen, SnapshotInfo, TreeNode, Variant, VaultClient, VaultStatus,
+    expand_home, rpo_literal, Decisions, Health, NodeKind, Outcome, Policy, Provenance,
+    RestoreListing, ReviewCluster, ReviewSummary, Screen, Settings, SnapshotInfo, TreeNode,
+    Variant, VaultClient, VaultStatus,
+};
+use crate::plan::{
+    default_restore_root, edit_path_input, restore_selection, PathInputEdit, RestoreSelection,
 };
 use crate::theme::{
     dim, ACCENT, BG, BORDER, CARD, DANGER, EXACT, FG, FG_MUTED, MUTED, OK, PALETTE, SIMILAR, WARN,
 };
 use crate::widgets::{dot, paint, partition_segments, SUN_SIZE};
 
-const RPO_CHOICES: [&str; 4] = ["5 m", "15 m", "1 h", "Daily"];
+const RPO_CHOICES: [(&str, u64); 4] = [
+    ("5 m", 300),
+    ("15 m", 900),
+    ("1 h", 3_600),
+    ("Daily", 86_400),
+];
 
 pub struct LimniumApp {
     client: Box<dyn VaultClient>,
     screen: Screen,
     tl_file_mode: bool,
+    tl_path: Option<String>,
     tl_selected: Option<usize>,
     explorer_physical: bool,
     explorer_path: Vec<usize>,
-    restore_snapshot_ix: usize,
+    restore_snapshot: Option<u64>,
     restore_selected: BTreeSet<usize>,
     restore_sheet: bool,
+    restore_result: Option<String>,
+    source_input: String,
+    source_focus: FocusHandle,
     decisions: Decisions,
-    rpo_ix: usize,
     toast: Option<SharedString>,
 }
 
@@ -41,27 +53,24 @@ enum ModePane {
     Explorer,
 }
 
-impl Default for LimniumApp {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl LimniumApp {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let (client, _offline) = crate::client::pick();
         Self {
             client,
             screen: Screen::Overview,
             tl_file_mode: false,
+            tl_path: None,
             tl_selected: None,
             explorer_physical: false,
             explorer_path: Vec::new(),
-            restore_snapshot_ix: 0,
+            restore_snapshot: None,
             restore_selected: BTreeSet::new(),
             restore_sheet: false,
+            restore_result: None,
+            source_input: String::new(),
+            source_focus: cx.focus_handle(),
             decisions: BTreeMap::new(),
-            rpo_ix: 0,
             toast: None,
         }
     }
@@ -104,6 +113,13 @@ impl LimniumApp {
     }
 
     fn status_sentence(status: &VaultStatus) -> (&'static str, Rgba, String) {
+        if !status.online() {
+            return (
+                "Offline",
+                WARN,
+                "Offline · limniumd unreachable".to_string(),
+            );
+        }
         if !status.protected {
             return (
                 "Paused",
@@ -144,8 +160,9 @@ impl LimniumApp {
         }
     }
 
-    fn card(title: &str, lines: Vec<String>) -> Div {
-        let mut col = div()
+    /// Card shell: title chip + column body.
+    fn panel(title: &str) -> Div {
+        div()
             .flex()
             .flex_col()
             .gap_2()
@@ -160,7 +177,11 @@ impl LimniumApp {
                     .text_size(px(11.))
                     .text_color(FG_MUTED)
                     .child(title.to_string()),
-            );
+            )
+    }
+
+    fn card(title: &str, lines: Vec<String>) -> Div {
+        let mut col = Self::panel(title);
         for line in lines {
             col = col.child(div().text_size(px(13.)).text_color(FG).child(line));
         }
@@ -170,7 +191,7 @@ impl LimniumApp {
     fn mode_button(
         cx: &mut Context<Self>,
         id: &'static str,
-        label: &'static str,
+        label: &str,
         selected: bool,
         pane: ModePane,
         value: bool,
@@ -426,34 +447,27 @@ impl LimniumApp {
             .child(Self::overview_actions(cx, status.backup_in_progress))
     }
 
-    /// Overview action row: backup / pause, plus Stop while a snapshot
-    /// is in flight (#57).
+    /// Overview action row: Back Up Now through daemon IPC, plus Stop
+    /// while a snapshot is in flight (#57).
     fn overview_actions(cx: &mut Context<Self>, backup_in_progress: bool) -> Div {
-        let mut actions = div()
-            .flex()
-            .gap_3()
-            .child(Self::button(
-                cx,
-                "backup-now",
-                "Back Up Now",
-                ACCENT,
-                BG,
-                |this, _, _, cx| {
-                    this.toast = Some("Snapshot requested (mock — daemon owns the run)".into());
-                    cx.notify();
-                },
-            ))
-            .child(Self::button(
-                cx,
-                "pause",
-                "Pause 1 h",
-                MUTED,
-                FG,
-                |this, _, _, cx| {
-                    this.toast = Some("Paused for 1 h (mock)".into());
-                    cx.notify();
-                },
-            ));
+        let mut actions = div().flex().gap_3().child(Self::button(
+            cx,
+            "backup-now",
+            "Back Up Now",
+            ACCENT,
+            BG,
+            |this, _, _, cx| {
+                let outcome = this.client.trigger_backup();
+                this.toast = Some(
+                    outcome_message(
+                        outcome,
+                        "Sample data — connect limniumd to request a backup",
+                    )
+                    .into(),
+                );
+                cx.notify();
+            },
+        ));
         if backup_in_progress {
             actions = actions.child(Self::button(
                 cx,
@@ -477,11 +491,31 @@ impl LimniumApp {
 
     // ----- timeline ----------------------------------------------------
 
+    /// The path whose revision timeline is shown: the file picked from
+    /// the restore browser, else the first file of the latest snapshot.
+    fn timeline_file_path(&self) -> Option<String> {
+        if let Some(path) = &self.tl_path {
+            return Some(path.clone());
+        }
+        let latest = self.client.snapshots().iter().map(|s| s.seq).max()?;
+        self.client
+            .restore_listing(latest)
+            .rows
+            .into_iter()
+            .find(|row| row.kind == NodeKind::File)
+            .map(|row| row.name)
+    }
+
     fn render_timeline(&mut self, cx: &mut Context<Self>) -> Div {
+        let file_path = self.timeline_file_path();
         let chart = if self.tl_file_mode {
-            self.timeline_chart_versions()
+            self.timeline_chart_versions(file_path.as_deref())
         } else {
             self.timeline_chart_snapshots()
+        };
+        let file_label = match &file_path {
+            Some(path) => format!("This file: {}", path.rsplit('/').next().unwrap_or(path)),
+            None => "This file".to_string(),
         };
 
         let mut root = div().flex().flex_col().gap_4();
@@ -500,14 +534,14 @@ impl LimniumApp {
                 .child(Self::mode_button(
                     cx,
                     "tl-file",
-                    "This file: thesis.ch",
+                    &file_label,
                     self.tl_file_mode,
                     ModePane::Timeline,
                     true,
                 )),
         );
         root = root.child(chart);
-        root = root.child(self.timeline_details(cx));
+        root = root.child(self.timeline_details(file_path.as_deref(), cx));
         root
     }
 
@@ -552,8 +586,8 @@ impl LimniumApp {
         chart
     }
 
-    fn timeline_chart_versions(&mut self) -> Div {
-        let versions = self.client.file_versions("thesis.ch");
+    fn timeline_chart_versions(&mut self, path: Option<&str>) -> Div {
+        let versions = path.map_or_else(Vec::new, |path| self.client.file_versions(path));
         let times: Vec<u64> = versions.iter().map(|v| v.at_ms).collect();
         let xs = timeline_layout(&times, 900.0, 24.0);
         let mut chart = div()
@@ -584,21 +618,26 @@ impl LimniumApp {
         chart
     }
 
-    fn timeline_details(&mut self, cx: &mut Context<Self>) -> Div {
+    fn timeline_details(&mut self, file_path: Option<&str>, cx: &mut Context<Self>) -> Div {
         if self.tl_file_mode {
-            let versions = self.client.file_versions("thesis.ch");
+            let versions = file_path.map_or_else(Vec::new, |path| self.client.file_versions(path));
             let selected = self.tl_selected.and_then(|i| versions.get(i).cloned());
-            let lines = match selected {
-                Some(v) => vec![
+            let lines = match (file_path, selected) {
+                (None, _) => vec!["no snapshots yet — back up a source first".to_string()],
+                (Some(_), Some(v)) => vec![
                     format!("size {} · Δ {} B", fmt_bytes(v.size), v.delta_bytes),
                     "carried forward where Δ = 0".to_string(),
                 ],
-                None => vec!["select a version dot — dots show when the file changed".to_string()],
+                (Some(_), None) => {
+                    vec!["select a version dot — dots show when the file changed".to_string()]
+                }
             };
-            return Self::card("thesis.ch — every version", lines);
+            let title = format!("{} — every version", file_path.unwrap_or("file"));
+            return Self::card(&title, lines);
         }
         let snapshots = self.client.snapshots();
         let selected = self.tl_selected.and_then(|i| snapshots.get(i).cloned());
+        let selected_seq = selected.as_ref().map(|s| s.seq);
         let lines = match selected {
             Some(s) => vec![
                 format!(
@@ -624,7 +663,10 @@ impl LimniumApp {
                         "Restore this snapshot",
                         MUTED,
                         FG,
-                        |this, _, _, cx| {
+                        move |this, _, _, cx| {
+                            this.restore_snapshot = selected_seq;
+                            this.restore_selected.clear();
+                            this.restore_sheet = false;
                             this.screen = Screen::Restore;
                             cx.notify();
                         },
@@ -873,11 +915,12 @@ impl LimniumApp {
 
     fn render_restore(&mut self, cx: &mut Context<Self>) -> Div {
         let snapshots = self.client.snapshots();
-        let snap_id = snapshots.get(self.restore_snapshot_ix).map_or(0, |s| s.seq);
+        let snap_id = self
+            .restore_snapshot
+            .unwrap_or_else(|| snapshots.iter().map(|s| s.seq).max().unwrap_or(0));
         let listing = self.client.restore_listing(snap_id);
-
-        let selected_bytes: u64 = self.selected_bytes(&listing, |r| r.size);
-        let selected_cold: u64 = self.selected_bytes(&listing, |r| r.cold_bytes);
+        let plan = restore_selection(&listing, &self.restore_selected);
+        let dest_root = default_restore_root(snap_id);
 
         let mut root = div().flex().flex_col().gap_4();
         root = root.child(
@@ -885,7 +928,7 @@ impl LimniumApp {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(self.restore_picker(&snapshots, cx))
+                .child(Self::restore_picker(&snapshots, snap_id, cx))
                 .child(
                     div()
                         .text_size(px(11.))
@@ -908,11 +951,11 @@ impl LimniumApp {
                 .items_center()
                 .justify_between()
                 .child(div().text_size(px(12.)).text_color(FG_MUTED).child(format!(
-                    "{} items · {} selected{}",
-                    self.restore_selected.len(),
-                    fmt_bytes(selected_bytes),
-                    if selected_cold > 0 {
-                        format!(" ({} cold)", fmt_bytes(selected_cold))
+                    "{} target(s) selected · {}{}",
+                    plan.targets.len(),
+                    fmt_bytes(plan.bytes),
+                    if plan.cold_bytes > 0 {
+                        format!(" ({} cold)", fmt_bytes(plan.cold_bytes))
                     } else {
                         String::new()
                     }
@@ -931,36 +974,43 @@ impl LimniumApp {
                     },
                 )),
         );
+        if let Some(result) = &self.restore_result {
+            let lines = result
+                .lines()
+                .map(std::string::ToString::to_string)
+                .collect();
+            root = root.child(Self::card("Last restore", lines));
+        }
         if self.restore_sheet {
             let costs = self.client.costs();
             root = root.child(Self::render_cost_sheet(
-                selected_bytes,
-                selected_cold,
+                &plan,
+                &dest_root,
                 costs.cold_restore_per_tb_usd,
                 &costs.cold_restore_time,
+                snap_id,
                 cx,
             ));
         }
         root
     }
 
-    fn selected_bytes(&self, listing: &RestoreListing, pick: impl Fn(&RestoreRow) -> u64) -> u64 {
-        listing
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| self.restore_selected.contains(i))
-            .map(|(_, r)| pick(r))
-            .sum()
-    }
-
-    fn restore_picker(&mut self, snapshots: &[SnapshotInfo], cx: &mut Context<Self>) -> Div {
-        let mut picker = div().flex().gap_2();
-        for (i, _s) in snapshots.iter().take(4).enumerate() {
-            let selected = self.restore_snapshot_ix == i;
+    fn restore_picker(snapshots: &[SnapshotInfo], current: u64, cx: &mut Context<Self>) -> Div {
+        let mut picker = div().flex().items_center().gap_2();
+        if snapshots.is_empty() {
+            return picker.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(FG_MUTED)
+                    .child("no snapshots yet"),
+            );
+        }
+        for snap in snapshots.iter().rev().take(4) {
+            let seq = snap.seq;
+            let selected = current == seq;
             picker = picker.child(
                 div()
-                    .id(("snap", i))
+                    .id(SharedString::from(format!("snap-{seq}")))
                     .cursor_pointer()
                     .rounded_md()
                     .px_3()
@@ -971,11 +1021,12 @@ impl LimniumApp {
                     .border_color(if selected { ACCENT } else { BORDER })
                     .text_color(if selected { FG } else { FG_MUTED })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.restore_snapshot_ix = i;
+                        this.restore_snapshot = Some(seq);
                         this.restore_selected.clear();
+                        this.restore_sheet = false;
                         cx.notify();
                     }))
-                    .child(format!("snapshot {}", i + 1)),
+                    .child(format!("snapshot #{seq}")),
             );
         }
         picker
@@ -983,6 +1034,16 @@ impl LimniumApp {
 
     fn restore_rows(&mut self, listing: &RestoreListing, cx: &mut Context<Self>) -> Div {
         let mut rows = div().flex().flex_col().gap_1();
+        if listing.rows.is_empty() {
+            rows = rows.child(
+                div()
+                    .px_3()
+                    .py_4()
+                    .text_size(px(12.))
+                    .text_color(FG_MUTED)
+                    .child("no rows — the snapshot is empty or the daemon is offline"),
+            );
+        }
         for (i, row) in listing.rows.iter().enumerate() {
             let checked = self.restore_selected.contains(&i);
             let mut size_text = div().text_color(FG).child(fmt_bytes(row.size));
@@ -1035,40 +1096,66 @@ impl LimniumApp {
                                 row.name
                             ))),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .text_color(FG_MUTED)
-                            .child(div().child(format!("v{}", row.versions)))
-                            .child(div().child(row.last_change.clone()))
-                            .child(size_text),
-                    ),
+                    .child(Self::restore_row_meta(row, i, size_text, cx)),
             );
         }
         rows
     }
 
-    fn render_cost_sheet(
-        hot_bytes: u64,
-        cold_bytes: u64,
-        cold_restore_per_tb_usd: f64,
-        cold_restore_time: &str,
+    /// Row metadata: version count, last change, size, and (for files)
+    /// the jump to the timeline's per-file revision view.
+    fn restore_row_meta(
+        row: &crate::model::RestoreRow,
+        index: usize,
+        size_text: Div,
         cx: &mut Context<Self>,
     ) -> Div {
-        let cost_usd = cold_bytes as f64 / 1e12 * cold_restore_per_tb_usd;
-        let cold_line = if cold_restore_time.is_empty() {
-            format!(
-                "{} on the cold tier — ~${cost_usd:.2} to restore",
-                fmt_bytes(cold_bytes)
-            )
-        } else {
-            format!(
-                "{} on the cold tier — ~${cost_usd:.2} to restore, {cold_restore_time}",
-                fmt_bytes(cold_bytes)
-            )
-        };
+        let mut meta = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .text_color(FG_MUTED)
+            .child(div().child(format!("v{}", row.versions)))
+            .child(div().child(row.last_change.clone()))
+            .child(size_text);
+        if row.kind == NodeKind::File {
+            let path = row.name.clone();
+            meta = meta.child(
+                div()
+                    .id(SharedString::from(format!("rs-versions-{index}")))
+                    .cursor_pointer()
+                    .rounded_md()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(11.))
+                    .text_color(ACCENT)
+                    .hover(|s| s.bg(MUTED))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tl_path = Some(path.clone());
+                        this.tl_file_mode = true;
+                        this.tl_selected = None;
+                        this.screen = Screen::Timeline;
+                        cx.notify();
+                    }))
+                    .child("versions →"),
+            );
+        }
+        meta
+    }
+
+    fn render_cost_sheet(
+        plan: &RestoreSelection,
+        dest_root: &std::path::Path,
+        cold_restore_per_tb_usd: f64,
+        cold_restore_time: &str,
+        seq: u64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let cold_bytes = plan.cold_bytes;
+        let hot_bytes = plan.bytes.saturating_sub(cold_bytes);
+        let cold_line = cold_preview_line(cold_bytes, cold_restore_per_tb_usd, cold_restore_time);
+        let targets = plan.targets.clone();
+        let dest = dest_root.to_path_buf();
         div()
             .absolute()
             .inset_0()
@@ -1095,10 +1182,12 @@ impl LimniumApp {
                             .text_color(FG)
                             .child("Restore cost preview"),
                     )
-                    .child(div().text_size(px(13.)).text_color(FG).child(format!(
-                        "{} hot — free, instant",
-                        fmt_bytes(hot_bytes.saturating_sub(cold_bytes))
-                    )))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(FG)
+                            .child(format!("{} hot — free, instant", fmt_bytes(hot_bytes))),
+                    )
                     .child(
                         div()
                             .text_size(px(13.))
@@ -1108,6 +1197,12 @@ impl LimniumApp {
                             } else {
                                 "no cold-tier bytes touched".to_string()
                             }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(FG)
+                            .child(format!("destination: {}", dest.display())),
                     )
                     .child(
                         div()
@@ -1138,14 +1233,41 @@ impl LimniumApp {
                                 "Restore now",
                                 ACCENT,
                                 BG,
-                                |this, _, _, cx| {
+                                move |this, _, _, cx| {
                                     this.restore_sheet = false;
-                                    this.toast = Some("Restore queued (mock)".into());
+                                    let result = this.execute_restore(seq, &targets, &dest);
+                                    this.toast = Some(result.clone().into());
+                                    this.restore_result = Some(result);
                                     cx.notify();
                                 },
                             )),
                     ),
             )
+    }
+
+    /// Run the selected restore targets through the client, one IPC
+    /// `Restore` per target (each lands under `root/<snapshot path>`).
+    fn execute_restore(
+        &mut self,
+        seq: u64,
+        targets: &[crate::plan::RestoreTarget],
+        dest_root: &std::path::Path,
+    ) -> String {
+        if targets.is_empty() {
+            return "Nothing selected to restore".to_string();
+        }
+        let mut messages = Vec::new();
+        for target in targets {
+            let to = target.destination(dest_root);
+            match self.client.restore(seq, Some(&target.path), &to, false) {
+                Some(message) => messages.push(message),
+                None => {
+                    return "Restore unavailable offline — sample data only; connect limniumd"
+                        .to_string()
+                }
+            }
+        }
+        messages.join(" · ")
     }
 
     // ----- review ------------------------------------------------------
@@ -1406,13 +1528,72 @@ impl LimniumApp {
 
     // ----- settings ----------------------------------------------------
 
+    fn hint(text: String) -> Div {
+        div().text_size(px(11.)).text_color(FG_MUTED).child(text)
+    }
+
     fn render_settings(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut rpo_row = div().flex().gap_2();
-        for (i, choice) in RPO_CHOICES.iter().enumerate() {
-            let selected = self.rpo_ix == i;
-            rpo_row = rpo_row.child(
+        let settings = self.client.settings();
+        let offline = self.client.offline();
+        let mut root = div().flex().flex_col().gap_4();
+        if offline {
+            root = root.child(
                 div()
-                    .id(("rpo", i))
+                    .rounded_md()
+                    .px_4()
+                    .py_2()
+                    .bg(dim(WARN, 0.14))
+                    .text_size(px(12.))
+                    .text_color(WARN)
+                    .child("Sample data — daemon offline; changes need a running limniumd"),
+            );
+        }
+        root.child(Self::settings_vault_card(&settings))
+            .child(Self::settings_schedule_card(&settings, cx))
+            .child(self.settings_sources_card(&settings, cx))
+            .child(Self::settings_retention_card(&settings))
+            .child(Self::settings_providers_card(&settings))
+            .child(Self::settings_daemon_card(&settings, offline))
+    }
+
+    fn settings_vault_card(settings: &Settings) -> Div {
+        let vault_path = if settings.vault_path.is_empty() {
+            "unknown"
+        } else {
+            &settings.vault_path
+        };
+        Self::card(
+            "Vault",
+            vec![
+                format!("vault path: {vault_path}"),
+                format!(
+                    "encryption profile: {} · locator: {}",
+                    settings.encryption_profile, settings.locator_class
+                ),
+                "CLI: limnium status".to_string(),
+            ],
+        )
+    }
+
+    fn settings_schedule_card(settings: &Settings, cx: &mut Context<Self>) -> Div {
+        let current_rpo = settings.schedule.rpo_secs;
+        let rpo_text = if current_rpo == 0 {
+            "unknown".to_string()
+        } else {
+            rpo_literal(current_rpo)
+        };
+        let mut card = Self::panel("Schedule (RPO)").child(
+            div().text_size(px(13.)).text_color(FG).child(format!(
+                "RPO {rpo_text} ({current_rpo} s) · power policy {}",
+                settings.schedule.power_policy
+            )),
+        );
+        let mut choices_row = div().flex().items_center().gap_2();
+        for (label, secs) in RPO_CHOICES {
+            let selected = current_rpo == secs;
+            choices_row = choices_row.child(
+                div()
+                    .id(SharedString::from(format!("rpo-{secs}")))
                     .cursor_pointer()
                     .rounded_md()
                     .px_3()
@@ -1422,57 +1603,245 @@ impl LimniumApp {
                     .border_1()
                     .border_color(if selected { ACCENT } else { BORDER })
                     .text_color(if selected { FG } else { FG_MUTED })
+                    .hover(|s| s.bg(MUTED))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.rpo_ix = i;
-                        this.toast =
-                            Some("this sets `--rpo` in ~/.limnium/config.toml (mock)".into());
+                        let outcome = this.client.set_rpo(secs);
+                        this.toast = Some(
+                            outcome_message(
+                                outcome,
+                                "Sample data — connect limniumd to change the schedule",
+                            )
+                            .into(),
+                        );
                         cx.notify();
                     }))
-                    .child((*choice).to_string()),
+                    .child(label),
             );
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
+        card = card.child(choices_row);
+        if !RPO_CHOICES.iter().any(|(_, secs)| *secs == current_rpo) && current_rpo > 0 {
+            card = card.child(Self::chip(&format!("custom {rpo_text}"), WARN));
+        }
+        card.child(Self::hint(format!(
+            "CLI: limnium --daemon schedule --rpo {}",
+            if current_rpo == 0 {
+                "5m"
+            } else {
+                rpo_text.as_str()
+            }
+        )))
+    }
+
+    fn settings_sources_card(&mut self, settings: &Settings, cx: &mut Context<Self>) -> Div {
+        let mut card = Self::panel("Sources");
+        if settings.schedule.sources.is_empty() {
+            card = card.child(div().text_size(px(13.)).text_color(FG_MUTED).child(
+                "no sources configured — add one below or run `limnium schedule --source <dir>`",
+            ));
+        }
+        for source in &settings.schedule.sources {
+            let path = source.path.clone();
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(13.))
+                    .child(
+                        div()
+                            .text_color(FG)
+                            .child(format!("{}  (tag {})", source.path, source.tag)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("remove-src-{path}")))
+                            .cursor_pointer()
+                            .rounded_md()
+                            .px_2()
+                            .py_1()
+                            .text_size(px(11.))
+                            .text_color(FG_MUTED)
+                            .hover(|s| s.bg(MUTED))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let outcome = this.client.remove_source(&path);
+                                this.toast = Some(
+                                    outcome_message(
+                                        outcome,
+                                        "Sample data — connect limniumd to change sources",
+                                    )
+                                    .into(),
+                                );
+                                cx.notify();
+                            }))
+                            .child("Remove"),
+                    ),
+            );
+        }
+        let focus = self.source_focus.clone();
+        let focus_click = focus.clone();
+        let field_text = if self.source_input.is_empty() {
+            "path to a directory — e.g. ~/Documents".to_string()
+        } else {
+            self.source_input.clone()
+        };
+        let field = div()
+            .id("source-input")
+            .track_focus(&focus)
+            .cursor(CursorStyle::IBeam)
+            .flex_grow()
+            .rounded_md()
+            .px_3()
+            .py_2()
+            .text_size(px(12.))
+            .bg(BG)
+            .border_1()
+            .border_color(BORDER)
+            .text_color(if self.source_input.is_empty() {
+                FG_MUTED
+            } else {
+                FG
+            })
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.focus(&focus_click);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(Self::on_source_key))
+            .child(field_text);
+        let add_row = div().flex().gap_2().mt_2().child(field).child(Self::button(
+            cx,
+            "source-add",
+            "Add",
+            ACCENT,
+            BG,
+            |this, _, _, cx| {
+                this.submit_source();
+                cx.notify();
+            },
+        ));
+        card.child(add_row).child(Self::hint(
+            "CLI: limnium --daemon schedule --source <dir> · --remove-source <dir>".to_string(),
+        ))
+    }
+
+    fn settings_retention_card(settings: &Settings) -> Div {
+        let retention = settings
+            .schedule
+            .retention
+            .as_deref()
+            .unwrap_or("none configured");
+        Self::panel("Retention")
             .child(
-                Self::card(
-                    "Schedule (RPO)",
-                    vec!["pause on battery ≤ 20% · resume on power".to_string()],
-                )
-                .child(rpo_row),
+                div()
+                    .text_size(px(13.))
+                    .text_color(FG)
+                    .child(retention.to_string()),
             )
-            .child(Self::card(
-                "Sources & exclusions",
-                vec![
-                    "~/Desktop · ~/Documents · ~/Photos (tagged: this-mac)".to_string(),
-                    "excluded: node_modules, .cache, VM scratch — 143 files would match today"
-                        .to_string(),
-                ],
+            .child(Self::hint(
+                "CLI: limnium retention · limnium prune --dry-run".to_string(),
             ))
-            .child(Self::card(
-                "Retention",
-                vec![
-                    "hourly 7 d · daily 30 d · weekly 1 y · monthly forever".to_string(),
-                    "projected vault size with this policy: 1.9 TB".to_string(),
-                ],
-            ))
-            .child(Self::card(
-                "Providers",
-                vec![
-                    "Backblaze B2 (hot) · Cloudflare R2 (warm) · S3 Glacier Deep (archive)"
-                        .to_string(),
-                    "pricing estimator: ~$5.30/mo at current sizes".to_string(),
-                ],
-            ))
-            .child(Self::card(
-                "Encryption",
-                vec!["2 recipients · HPKE key wrap · last rotation 2026-11-02".to_string()],
-            ))
-            .child(Self::card(
-                "Daemon",
-                vec!["connected · launchd service · limniumd 0.1.0".to_string()],
-            ))
+    }
+
+    fn settings_providers_card(settings: &Settings) -> Div {
+        let mut card = Self::panel("Providers & costs");
+        if settings.providers.is_empty() {
+            card = card.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(FG_MUTED)
+                    .child("no provider costs recorded yet"),
+            );
+        }
+        for row in &settings.providers {
+            card = card.child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_size(px(13.))
+                    .child(
+                        div().flex().items_center().gap_2().child(
+                            div()
+                                .text_color(FG)
+                                .child(format!("{} · {}", row.provider, row.tier)),
+                        ),
+                    )
+                    .child(div().text_color(FG_MUTED).child(format!(
+                        "{} · ${:.2}/mo",
+                        fmt_bytes(row.bytes),
+                        row.month_cost_usd
+                    ))),
+            );
+        }
+        card.child(div().text_size(px(13.)).text_color(FG).child(format!(
+            "projected ${:.2}/mo · cold restore ${:.2}/TB",
+            settings.projected_month_usd, settings.cold_restore_per_tb_usd
+        )))
+        .child(Self::hint("CLI: limnium costs".to_string()))
+    }
+
+    fn settings_daemon_card(settings: &Settings, offline: bool) -> Div {
+        let connection = if offline {
+            "sample data — daemon offline"
+        } else {
+            "connected · live via limniumd IPC"
+        };
+        Self::card(
+            "Daemon",
+            vec![
+                connection.to_string(),
+                format!(
+                    "encryption {} · locator {} · signing key {}",
+                    settings.encryption_profile,
+                    settings.locator_class,
+                    settings.schedule.signing_key.as_deref().unwrap_or("none")
+                ),
+                "CLI: limnium daemon status".to_string(),
+            ],
+        )
+    }
+
+    /// Settings → Add source: send the typed path to the daemon.
+    fn submit_source(&mut self) {
+        let raw = self.source_input.trim().to_string();
+        if raw.is_empty() {
+            self.toast = Some("Enter a source directory path first".into());
+            return;
+        }
+        let path = expand_home(&raw, crate::model::home_dir().as_deref());
+        let outcome = self.client.add_source(&path);
+        let ok = outcome.as_ref().is_some_and(|outcome| outcome.ok);
+        self.toast = Some(
+            outcome_message(outcome, "Sample data — connect limniumd to change sources").into(),
+        );
+        if ok {
+            self.source_input.clear();
+        }
+    }
+
+    fn on_source_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        match edit_path_input(
+            &self.source_input,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                self.source_input = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                self.submit_source();
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
+        }
     }
 
     // ----- root --------------------------------------------------------
@@ -1531,6 +1900,27 @@ impl Render for LimniumApp {
             )
             .child(self.render_toast())
     }
+}
+
+/// Cold-tier restore preview sentence: stored cold bytes × the
+/// vault's configured $/TB, plus the configured retrieval delay.
+fn cold_preview_line(cold_bytes: u64, per_tb_usd: f64, cold_time: &str) -> String {
+    let cost_usd = cold_bytes as f64 / 1e12 * per_tb_usd;
+    if cold_time.is_empty() {
+        format!(
+            "{} on the cold tier — ~${cost_usd:.2} to restore",
+            fmt_bytes(cold_bytes)
+        )
+    } else {
+        format!(
+            "{} on the cold tier — ~${cost_usd:.2} to restore, {cold_time}",
+            fmt_bytes(cold_bytes)
+        )
+    }
+}
+
+fn outcome_message(outcome: Option<Outcome>, offline: &str) -> String {
+    outcome.map_or_else(|| offline.to_string(), |outcome| outcome.message)
 }
 
 fn source_color(source: &str) -> Rgba {

@@ -3,20 +3,22 @@
 
 use std::path::{Path, PathBuf};
 
+use limnium_cli::config::DaemonConfig;
 use limnium_cli::fmtutil::fmt_time;
 use limnium_cli::ipc::{self, Request};
 use limnium_core::{AnalyzeReport, FileNode, FileVersion, SnapshotEntry};
 
 use crate::model::{
-    Costs, Evidence, MockClient, Policy, Provenance, RestoreListing, ReviewCluster, ReviewSummary,
-    SpendRow, Variant, VaultClient, VaultStatus,
+    schedule_info, Costs, Evidence, MockClient, Outcome, Policy, Provenance, RestoreListing,
+    ReviewCluster, ReviewSummary, ScheduleInfo, Settings, SpendRow, Variant, VaultClient,
+    VaultStatus,
 };
 
 /// Client backed by a running `limniumd`. Every screen is served over
-/// daemon IPC; the sample fixtures are the labeled offline fallback.
+/// daemon IPC; failures degrade to empty/offline states, never to
+/// fabricated fixtures (sample data is served only by [`MockClient`]).
 pub struct DaemonClient {
     vault: PathBuf,
-    mock: MockClient,
 }
 
 impl DaemonClient {
@@ -27,7 +29,6 @@ impl DaemonClient {
         if ipc::call(vault, &Request::Ping).is_ok() {
             return Some(Self {
                 vault: vault.to_path_buf(),
-                mock: MockClient,
             });
         }
         #[cfg(not(unix))]
@@ -52,6 +53,25 @@ impl DaemonClient {
             min_jaccard: 0.25,
         })?;
         serde_json::from_value(value).ok()
+    }
+
+    /// Fetch and decode the daemon schedule config, distinguishing a
+    /// transport failure (`None`) from a daemon error (`Some(Err)`).
+    #[cfg(unix)]
+    fn schedule_request(&self, request: &Request) -> Option<Result<DaemonConfig, String>> {
+        let reply = ipc::call(&self.vault, request).ok()?;
+        if !reply.ok {
+            return Some(Err(reply
+                .error
+                .unwrap_or_else(|| "unknown daemon error".to_string())));
+        }
+        match reply.result {
+            Some(value) => Some(
+                serde_json::from_value::<DaemonConfig>(value)
+                    .map_err(|e| format!("malformed schedule reply: {e}")),
+            ),
+            None => Some(Err("daemon reply carried no schedule".to_string())),
+        }
     }
 
     /// Recovered-file count for the Review summary: when a snapshot is
@@ -137,6 +157,7 @@ impl VaultClient for DaemonClient {
                 name: std::path::Path::new(&dir)
                     .file_name()
                     .map_or_else(|| dir.clone(), |n| n.to_string_lossy().to_string()),
+                connection: crate::model::Connection::Live,
                 protected: true,
                 rpo_secs,
                 last_snapshot_secs_ago: elapsed,
@@ -150,7 +171,7 @@ impl VaultClient for DaemonClient {
                 backup_progress,
             };
         }
-        self.mock.status()
+        VaultStatus::offline()
     }
 
     fn snapshots(&self) -> Vec<SnapshotEntry> {
@@ -215,7 +236,7 @@ impl VaultClient for DaemonClient {
                 recovered_files_with_path: self.recovered_files_with_path(),
             };
         }
-        self.mock.review_summary()
+        ReviewSummary::default()
     }
 
     fn review_clusters(&self) -> Vec<ReviewCluster> {
@@ -264,7 +285,7 @@ impl VaultClient for DaemonClient {
                 })
                 .collect();
         }
-        self.mock.review_clusters()
+        Vec::new()
     }
 
     fn costs(&self) -> Costs {
@@ -274,7 +295,7 @@ impl VaultClient for DaemonClient {
                 return costs_from_report(&report);
             }
         }
-        self.mock.costs()
+        Costs::default()
     }
 
     fn restore_listing(&self, snapshot_id: u64) -> RestoreListing {
@@ -299,7 +320,10 @@ impl VaultClient for DaemonClient {
                 };
             }
         }
-        self.mock.restore_listing(snapshot_id)
+        RestoreListing {
+            snapshot_id,
+            rows: Vec::new(),
+        }
     }
 
     fn restore(&self, seq: u64, path: Option<&str>, to: &Path, overwrite: bool) -> Option<String> {
@@ -371,6 +395,144 @@ impl VaultClient for DaemonClient {
         #[cfg(not(unix))]
         {
             let _ = (policy, to);
+            None
+        }
+    }
+
+    fn settings(&self) -> Settings {
+        #[cfg(unix)]
+        if let Some(status) = self.call(&Request::Status) {
+            let vault_path = status["dir"].as_str().unwrap_or("").to_string();
+            let encryption_profile = status["vault_config"]["encryption_profile"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_string();
+            let locator_class = status["vault_config"]["locator_class"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_string();
+            let schedule = self
+                .call(&Request::Schedule)
+                .and_then(|value| serde_json::from_value::<DaemonConfig>(value).ok())
+                .map_or_else(
+                    || ScheduleInfo {
+                        rpo_secs: status["rpo_secs"].as_u64().unwrap_or(300),
+                        ..ScheduleInfo::default()
+                    },
+                    |cfg| schedule_info(&cfg),
+                );
+            let costs = self.costs();
+            return Settings {
+                vault_path,
+                schedule,
+                encryption_profile,
+                locator_class,
+                providers: costs.rows,
+                projected_month_usd: costs.projected_month_usd,
+                cold_restore_per_tb_usd: costs.cold_restore_per_tb_usd,
+            };
+        }
+        Settings::default()
+    }
+
+    fn trigger_backup(&self) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let reply = ipc::call(&self.vault, &Request::Backup).ok()?;
+            Some(if reply.ok {
+                Outcome::done("Backup requested — limniumd is starting a snapshot")
+            } else {
+                Outcome::failed(format!(
+                    "backup failed: {}",
+                    reply.error.unwrap_or_else(|| "unknown".to_string())
+                ))
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    fn set_rpo(&self, rpo_secs: u64) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let request = Request::ScheduleSet {
+                rpo_secs: Some(rpo_secs),
+                add_source: None,
+                remove_source: None,
+            };
+            match self.schedule_request(&request)? {
+                Ok(cfg) => Some(Outcome::done(format!(
+                    "RPO set to {} ({} s) — daemon schedule updated",
+                    crate::model::rpo_literal(cfg.rpo_secs),
+                    cfg.rpo_secs
+                ))),
+                Err(error) => Some(Outcome::failed(format!("set RPO failed: {error}"))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rpo_secs;
+            None
+        }
+    }
+
+    fn add_source(&self, path: &str) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let expanded = crate::model::expand_home(path, crate::model::home_dir().as_deref());
+            let request = Request::ScheduleSet {
+                rpo_secs: None,
+                add_source: Some(expanded.clone()),
+                remove_source: None,
+            };
+            match self.schedule_request(&request)? {
+                Ok(cfg) => {
+                    let wanted = std::fs::canonicalize(&expanded)
+                        .unwrap_or_else(|_| PathBuf::from(&expanded));
+                    let label = cfg
+                        .sources
+                        .iter()
+                        .find(|s| s.path == wanted)
+                        .map_or(expanded.clone(), |s| {
+                            format!("{} (tag {})", s.path.display(), s.tag)
+                        });
+                    Some(Outcome::done(format!(
+                        "Source added: {label} — {} source(s)",
+                        cfg.sources.len()
+                    )))
+                }
+                Err(error) => Some(Outcome::failed(format!("add source failed: {error}"))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    fn remove_source(&self, path: &str) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let expanded = crate::model::expand_home(path, crate::model::home_dir().as_deref());
+            let request = Request::ScheduleSet {
+                rpo_secs: None,
+                add_source: None,
+                remove_source: Some(expanded.clone()),
+            };
+            match self.schedule_request(&request)? {
+                Ok(cfg) => Some(Outcome::done(format!(
+                    "Source removed: {expanded} — {} source(s)",
+                    cfg.sources.len()
+                ))),
+                Err(error) => Some(Outcome::failed(format!("remove source failed: {error}"))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
             None
         }
     }

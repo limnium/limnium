@@ -1,11 +1,14 @@
 //! View-model types and the client seam.
 //!
 //! IPC-first law: the GUI never implements vault logic. Every screen
-//! consumes a [`VaultClient`]. [`MockClient`] serves deterministic
-//! fixture data until the daemon IPC client (#25) lands — same trait,
-//! no screen redesign expected.
+//! consumes a [`VaultClient`]: [`crate::client::DaemonClient`] serves
+//! live daemon IPC, and [`MockClient`] serves deterministic fixtures
+//! only when the daemon is unreachable — labelled as sample data.
 
 use std::collections::BTreeMap;
+
+use limnium_cli::config::DaemonConfig;
+use limnium_core::RetentionPolicy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -77,9 +80,19 @@ pub enum Health {
     Bad,
 }
 
+/// Whether a status reading came from a live daemon or an offline
+/// placeholder/sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Connection {
+    Live,
+    Offline,
+}
+
 #[derive(Debug, Clone)]
 pub struct VaultStatus {
     pub name: String,
+    /// Live daemon vs offline placeholder/sample.
+    pub connection: Connection,
     pub protected: bool,
     pub rpo_secs: u64,
     pub last_snapshot_secs_ago: u64,
@@ -96,6 +109,31 @@ pub struct VaultStatus {
 }
 
 impl VaultStatus {
+    /// True when served live by `limniumd`.
+    pub fn online(&self) -> bool {
+        self.connection == Connection::Live
+    }
+
+    /// Honest placeholder when no daemon answers: no fabricated
+    /// snapshot or byte figures.
+    pub fn offline() -> Self {
+        Self {
+            name: "Vault unavailable".into(),
+            connection: Connection::Offline,
+            protected: false,
+            rpo_secs: 300,
+            last_snapshot_secs_ago: 0,
+            next_snapshot_secs: 0,
+            logical_bytes: 0,
+            stored_bytes: 0,
+            scrub_coverage: 0.0,
+            audit_hours_ago: 0,
+            redundancy_ok: false,
+            backup_in_progress: false,
+            backup_progress: None,
+        }
+    }
+
     /// Status-chip sentence while a snapshot runs (#57): the live
     /// `Backing up · 4,213 / 18,002 files` form when progress is known.
     pub fn backup_sentence(&self) -> String {
@@ -181,7 +219,7 @@ pub struct ReviewCluster {
     pub evidence: Vec<Evidence>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ReviewSummary {
     /// Exact duplicates — auto-resolved under the Trust law.
     pub exact_groups: u64,
@@ -201,7 +239,7 @@ pub struct SpendRow {
     pub month_cost_usd: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Costs {
     pub month_to_date_usd: f64,
     pub projected_month_usd: f64,
@@ -234,7 +272,145 @@ pub struct RestoreListing {
     pub rows: Vec<RestoreRow>,
 }
 
-/// The seam the daemon IPC client (#25) will implement.
+/// One protected source from the daemon's schedule config.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceConfig {
+    pub path: String,
+    pub tag: String,
+}
+
+/// The daemon's schedule config as the Settings screen shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScheduleInfo {
+    pub rpo_secs: u64,
+    pub sources: Vec<SourceConfig>,
+    pub retention: Option<String>,
+    pub power_policy: String,
+    pub signing_key: Option<String>,
+}
+
+/// Real config values for the Settings screen (no fixtures when the
+/// daemon is reachable; the offline sample client labels its own).
+#[derive(Debug, Clone, Default)]
+pub struct Settings {
+    pub vault_path: String,
+    pub schedule: ScheduleInfo,
+    pub encryption_profile: String,
+    pub locator_class: String,
+    pub providers: Vec<SpendRow>,
+    pub projected_month_usd: f64,
+    pub cold_restore_per_tb_usd: f64,
+}
+
+/// Result of a client action; `None` from the trait methods means the
+/// client cannot perform it (offline sample data).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub ok: bool,
+    pub message: String,
+}
+
+impl Outcome {
+    pub fn done(message: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            message: message.into(),
+        }
+    }
+
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: message.into(),
+        }
+    }
+}
+
+/// Map the daemon's persisted `daemon.json` config onto the Settings
+/// view-model (`limnium schedule --list` is the CLI twin).
+pub fn schedule_info(cfg: &DaemonConfig) -> ScheduleInfo {
+    ScheduleInfo {
+        rpo_secs: cfg.rpo_secs,
+        sources: cfg
+            .sources
+            .iter()
+            .map(|s| SourceConfig {
+                path: s.path.display().to_string(),
+                tag: s.tag.clone(),
+            })
+            .collect(),
+        retention: cfg.retention.as_ref().map(retention_summary),
+        power_policy: cfg.power_policy.clone(),
+        signing_key: cfg.signing_key.as_ref().map(|p| p.display().to_string()),
+    }
+}
+
+/// Plain-language retention summary for the Settings screen.
+pub fn retention_summary(policy: &RetentionPolicy) -> String {
+    if policy.is_empty() {
+        return "keep everything (no retention policy)".to_string();
+    }
+    let mut parts = Vec::new();
+    for (label, value) in [
+        ("hourly", policy.hourly),
+        ("daily", policy.daily),
+        ("weekly", policy.weekly),
+        ("monthly", policy.monthly),
+        ("yearly", policy.yearly),
+    ] {
+        if let Some(count) = value {
+            parts.push(format!("{label} {count}"));
+        }
+    }
+    if let Some(count) = policy.keep_latest {
+        parts.push(format!("keep latest {count}"));
+    }
+    if !policy.hold.is_empty() {
+        parts.push(format!("{} held", policy.hold.len()));
+    }
+    if !policy.paths.is_empty() {
+        parts.push(format!("{} path rule(s)", policy.paths.len()));
+    }
+    parts.join(" · ")
+}
+
+/// Compact RPO literal accepted by `limnium schedule --rpo`
+/// (`5m`, `15m`, `1h`, `1d`, or `<n>s`).
+pub fn rpo_literal(secs: u64) -> String {
+    if secs > 0 && secs % 86_400 == 0 {
+        format!("{}d", secs / 86_400)
+    } else if secs > 0 && secs % 3_600 == 0 {
+        format!("{}h", secs / 3_600)
+    } else if secs > 0 && secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Expand a leading `~/` (or bare `~`) against `home` — the GUI has no
+/// shell to do it.
+pub fn expand_home(path: &str, home: Option<&Path>) -> String {
+    let trimmed = path.trim();
+    if trimmed == "~" {
+        return home.map_or_else(|| trimmed.to_string(), |h| h.display().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = home {
+            return home.join(rest).display().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// `$HOME`, or `%USERPROFILE%` on Windows shells without HOME.
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+}
+
+/// The client seam: live daemon IPC or the labelled offline sample.
 pub trait VaultClient {
     fn status(&self) -> VaultStatus;
     fn snapshots(&self) -> Vec<SnapshotInfo>;
@@ -244,6 +420,29 @@ pub trait VaultClient {
     fn review_clusters(&self) -> Vec<ReviewCluster>;
     fn costs(&self) -> Costs;
     fn restore_listing(&self, snapshot_id: u64) -> RestoreListing;
+    /// Settings view-model: vault path, schedule/sources, retention,
+    /// providers/costs. Live from the daemon when connected.
+    fn settings(&self) -> Settings;
+    /// Ask the daemon to snapshot now (`Request::Backup`); `None` when
+    /// this client cannot trigger backups.
+    fn trigger_backup(&self) -> Option<Outcome> {
+        None
+    }
+    /// Change the daemon schedule's RPO through IPC.
+    fn set_rpo(&self, rpo_secs: u64) -> Option<Outcome> {
+        let _ = rpo_secs;
+        None
+    }
+    /// Add/replace a protected source through IPC.
+    fn add_source(&self, path: &str) -> Option<Outcome> {
+        let _ = path;
+        None
+    }
+    /// Remove a protected source through IPC.
+    fn remove_source(&self, path: &str) -> Option<Outcome> {
+        let _ = path;
+        None
+    }
     /// Trigger a restore through the daemon; `None` when this client
     /// cannot restore (mock-only backends).
     fn restore(&self, seq: u64, path: Option<&str>, to: &Path, overwrite: bool) -> Option<String> {
@@ -268,14 +467,15 @@ pub trait VaultClient {
 }
 
 /// Deterministic fixtures; every number is stable across runs so UI
-/// work and tests are reproducible. Replaced wholesale by the IPC
-/// client — the trait is the contract.
+/// work and tests are reproducible. Served only when `limniumd` is
+/// unreachable, and labelled as sample data (`offline() == true`).
 pub struct MockClient;
 
 impl VaultClient for MockClient {
     fn status(&self) -> VaultStatus {
         VaultStatus {
             name: "Macintosh lake".into(),
+            connection: Connection::Offline,
             protected: true,
             rpo_secs: 300,
             last_snapshot_secs_ago: 240,
@@ -582,6 +782,42 @@ impl VaultClient for MockClient {
             ],
         }
     }
+
+    fn settings(&self) -> Settings {
+        let costs = self.costs();
+        Settings {
+            vault_path: "/Sample/Macintosh lake.vault".into(),
+            schedule: ScheduleInfo {
+                rpo_secs: 300,
+                sources: vec![
+                    SourceConfig {
+                        path: "~/Desktop".into(),
+                        tag: "this-mac".into(),
+                    },
+                    SourceConfig {
+                        path: "~/Documents".into(),
+                        tag: "this-mac".into(),
+                    },
+                    SourceConfig {
+                        path: "~/Photos".into(),
+                        tag: "this-mac".into(),
+                    },
+                ],
+                retention: Some("hourly 7 · daily 30 · weekly 52 · monthly 12".into()),
+                power_policy: "ac-only".into(),
+                signing_key: None,
+            },
+            encryption_profile: "none".into(),
+            locator_class: "local".into(),
+            providers: costs.rows.clone(),
+            projected_month_usd: costs.projected_month_usd,
+            cold_restore_per_tb_usd: costs.cold_restore_per_tb_usd,
+        }
+    }
+
+    fn offline(&self) -> bool {
+        true
+    }
 }
 
 /// Convenience: ordered map type for decided clusters in UI state.
@@ -607,6 +843,122 @@ fn ev(kind: &str, detail: &str) -> Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mock_client_is_labelled_offline_sample() {
+        let client = MockClient;
+        assert!(client.offline(), "sample fixtures must be labelled offline");
+        assert!(!client.status().online());
+        assert!(client.trigger_backup().is_none());
+        assert!(client.set_rpo(900).is_none());
+        assert!(client.add_source("/data").is_none());
+        assert!(client.remove_source("/data").is_none());
+        let settings = client.settings();
+        assert_eq!(settings.schedule.rpo_secs, 300);
+        assert_eq!(settings.schedule.sources.len(), 3);
+        assert_eq!(settings.providers.len(), 3);
+    }
+
+    #[test]
+    fn schedule_info_maps_daemon_config() {
+        let cfg: DaemonConfig = serde_json::from_str(
+            r#"{
+                "sources": [
+                    {"path": "/data/docs", "tag": "docs"},
+                    {"path": "/data/photos"}
+                ],
+                "rpo_secs": 900,
+                "retention": {"daily": 30, "weekly": 52, "keep_latest": 7},
+                "power_policy": "always",
+                "signing_key": "/keys/sign.pem"
+            }"#,
+        )
+        .expect("config json");
+        let info = schedule_info(&cfg);
+        assert_eq!(info.rpo_secs, 900);
+        assert_eq!(info.sources.len(), 2);
+        assert_eq!(info.sources[0].path, "/data/docs");
+        assert_eq!(info.sources[0].tag, "docs");
+        assert_eq!(info.sources[1].tag, "auto", "missing tag defaults");
+        assert_eq!(
+            info.retention.as_deref(),
+            Some("daily 30 · weekly 52 · keep latest 7")
+        );
+        assert_eq!(info.power_policy, "always");
+        assert_eq!(info.signing_key.as_deref(), Some("/keys/sign.pem"));
+        assert_eq!(
+            schedule_info(&DaemonConfig::default()),
+            ScheduleInfo {
+                rpo_secs: 300,
+                sources: Vec::new(),
+                retention: None,
+                power_policy: "ac-only".into(),
+                signing_key: None,
+            }
+        );
+    }
+
+    #[test]
+    fn retention_summary_is_plain_language() {
+        let empty = RetentionPolicy::default();
+        assert_eq!(
+            retention_summary(&empty),
+            "keep everything (no retention policy)"
+        );
+        let policy = RetentionPolicy {
+            hourly: Some(7),
+            daily: Some(30),
+            weekly: Some(52),
+            keep_latest: Some(3),
+            hold: vec![1, 2],
+            ..RetentionPolicy::default()
+        };
+        assert_eq!(
+            retention_summary(&policy),
+            "hourly 7 · daily 30 · weekly 52 · keep latest 3 · 2 held"
+        );
+    }
+
+    #[test]
+    fn rpo_literals_roundtrip_through_cli_parser() {
+        for secs in [90, 300, 900, 3_600, 86_400, 9_000] {
+            let literal = rpo_literal(secs);
+            assert_eq!(
+                limnium_cli::config::parse_rpo(&literal).expect("parse rpo literal"),
+                secs,
+                "literal {literal} must parse back to {secs}"
+            );
+        }
+        assert_eq!(rpo_literal(300), "5m");
+        assert_eq!(rpo_literal(3_600), "1h");
+        assert_eq!(rpo_literal(86_400), "1d");
+        assert_eq!(rpo_literal(90), "90s");
+    }
+
+    #[test]
+    fn expand_home_handles_tilde_and_absolute_paths() {
+        let home = Path::new("/Users/lake");
+        assert_eq!(
+            expand_home("~/Documents", Some(home)),
+            "/Users/lake/Documents"
+        );
+        assert_eq!(expand_home("  /data/src ", Some(home)), "/data/src");
+        assert_eq!(expand_home("~", Some(home)), "/Users/lake");
+        assert_eq!(expand_home("~/Docs", None), "~/Docs");
+        assert_eq!(expand_home("relative/dir", Some(home)), "relative/dir");
+    }
+
+    #[test]
+    fn outcome_constructors() {
+        assert_eq!(
+            Outcome::done("ok"),
+            Outcome {
+                ok: true,
+                message: "ok".into()
+            }
+        );
+        assert!(!Outcome::failed("no").ok);
+    }
 
     #[test]
     fn backup_sentence_uses_live_progress() {

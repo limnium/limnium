@@ -89,15 +89,17 @@ The screen you never have to open — glanceable protection status.
 - Health row: scrub coverage, audit freshness (#22), redundancy
   compliance (#21) — each with its own mini-status and explainers on
   hover (P4).
-- Primary action: **Back Up Now** (runs the daemon's snapshot
-  immediately; disabled with reason if the daemon is offline). Pause is
-  a secondary menu (1 h / until tomorrow / indefinitely, battery-aware
-  note).
+- Primary action: **Back Up Now** (`Request::Backup`; runs the daemon's
+  snapshot immediately; empty feedback "connect limniumd" if offline).
+  The power policy (`ac-only` / `always`) is shown read-only in Settings;
+  a pause control stays deferred until the daemon exposes it over IPC
+  (CLI parity first).
 - Live progress replaces the hero while a snapshot runs (P6): phase
   (prefilter → journal → chunking → commit), files/s, bytes in/out,
   ETA — the same RateLimitedReporter stream the CLI prints (#25).
 
-CLI parity: `limnium status`, `limnium backup`, `limnium daemon --pause`.
+CLI parity: `limnium status`, `limnium --daemon backup`,
+`limnium --daemon cancel`.
 
 ### 3.2 Timeline
 
@@ -126,7 +128,7 @@ The Time-Machine star-field, done as data (#26).
 - Range brushes: drag to select a window (e.g. "show December");
   keyboard arrows step snapshot-by-snapshot.
 
-CLI parity: `limnium snapshots [--path P]`.
+CLI parity: `limnium snapshots` (all files), `limnium versions <path>` (this file).
 
 ### 3.3 Storage explorer
 
@@ -317,7 +319,7 @@ GUI.
 | State | Treatment |
 |---|---|
 | First run | One screen, one CTA: choose what to protect → "Protect this Mac" (Gemini entry). Limnium setup shows the reduction estimate before the first snapshot. |
-| Daemon offline | Banner + inline "Start daemon" (or install); every screen renders its last-known data with a stale watermark. |
+| Daemon offline | Status bar reads "Sample data — daemon offline"; every screen renders the labelled offline sample (`MockClient`) or an honest empty state — never fixtures presented as live data. Settings shows an offline banner. |
 | Scanning/snapshot in progress | The Overview hero becomes the progress panel; menu-bar icon shows a pie; other screens stay usable. |
 | Empty states | The lake ripple illustration + one sentence + the next action. Never a blank pane. |
 | Errors | Inline at the point of action, with the retry and the underlying cause (DaisyDisk's error taxonomy: permission / network / read-only / missing). |
@@ -390,15 +392,25 @@ cross-fades ≤ 100 ms.
 
 | GUI surface | CLI |
 |---|---|
-| Overview / status, RPO dot | `limnium status` |
-| Back Up Now / Pause | `limnium backup`, `limnium daemon --pause` |
-| Timeline (all/file) | `limnium snapshots [--path P]` |
+| Overview / status, RPO dot | `limnium status`, `limnium --daemon status` |
+| Back Up Now | `limnium --daemon backup` (direct: `limnium backup <src>`) |
+| Stop in-flight snapshot | `limnium --daemon cancel` |
+| Timeline (all/file) | `limnium snapshots`, `limnium versions <path>` |
 | Explorer logical/physical | `limnium vault usage`, `limnium vault slabs` |
-| Restore + cost sheet | `limnium restore` (+ `--dry-run` prints the same sheet) |
+| Restore browser rows | `limnium ls <seq> [--path P]` (same `RestoreListing` data) |
+| Restore selected rows + cost preview | `limnium restore <seq> --path <P> --to <dest>` (prints the projected retrieval cost before restoring; GUI destination is `~/Limnium Restore/snapshot-<seq>`; multiple selected rows = one `--path` restore each into the same root) |
 | Consolidate stages | `limnium consolidate init/import/--analyze/--reconstruct/--merge` |
 | Apply / undo | `limnium sync`, restore of the pre-apply snapshot |
 | Costs & audit | `limnium vault cost`, `limnium audit history` |
-| Settings panes | config keys + flags (each pane prints its command) |
+| Settings — schedule / RPO | `limnium --daemon schedule --list`, `limnium --daemon schedule --rpo 15m` |
+| Settings — sources | `limnium --daemon schedule --source <dir>`, `limnium --daemon schedule --remove-source <dir>` |
+| Settings — retention (read-only) | `limnium retention`, `limnium prune --dry-run` |
+| Settings — providers / costs | `limnium costs` |
+| Settings — vault / daemon | `limnium status`, `limnium daemon status` |
+
+Every GUI action goes through a daemon request that the CLI also
+issues: `Backup`, `CancelBackup`, `Restore`, `Schedule` /
+`ScheduleSet` (#26). There is no GUI-only mutation.
 
 ## 8. Implementation phases (GPUI)
 
@@ -414,3 +426,12 @@ cross-fades ≤ 100 ms.
 3. **Real data depth** — explorer physical mode, cost model wiring
    (#20/#24), consolidate pipeline views (#28).
 4. **Windows/Linux** — follows the CLI/daemon parity gates.
+
+**Current wiring status** (#26 closeout): the real-conflict flows are
+wired over IPC — Back Up Now (`Request::Backup`), Stop
+(`CancelBackup`), restore selection → cost preview → `Request::Restore`
+with a result card, and Settings reads live `Status`, `Schedule`, and
+`Costs` data with RPO and source edits via `Request::ScheduleSet`
+(mirrored by `limnium --daemon schedule`). The offline sample client is
+labelled everywhere. Human visual/pixel review is issue #60; GPUI
+Windows/Linux maturity remains a platform follow-up.
