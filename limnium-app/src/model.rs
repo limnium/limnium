@@ -208,6 +208,14 @@ pub struct Costs {
     pub rows: Vec<SpendRow>,
     pub audit_coverage: f64,
     pub last_audit_hours_ago: u64,
+    /// Whether an audit has actually been recorded (`false` = show
+    /// "no audit yet" instead of a fabricated coverage figure).
+    pub has_audit: bool,
+    /// Configured cold-tier restore price ($/TB, retrieval + egress)
+    /// for the restore cost preview.
+    pub cold_restore_per_tb_usd: f64,
+    /// Cold-tier restore-time description from the price table.
+    pub cold_restore_time: String,
 }
 
 #[derive(Debug, Clone)]
@@ -507,6 +515,9 @@ impl VaultClient for MockClient {
             projected_month_usd: 5.30,
             audit_coverage: 0.94,
             last_audit_hours_ago: 6,
+            has_audit: true,
+            cold_restore_per_tb_usd: 112.0,
+            cold_restore_time: "12-48 h".into(),
             rows: vec![
                 SpendRow {
                     provider: "Backblaze B2".into(),

@@ -131,6 +131,25 @@ fn write_atomic(vault_dir: &Path, file: &str, json: Option<String>) {
     }
 }
 
+/// Attach the vault's audit context to a cost report (same coverage
+/// rule as `Request::Status`: the accumulated ledger when one exists,
+/// otherwise the last run's success ratio).
+pub fn attach_costs_audit(vault_dir: &Path, report: &mut limnium_core::CostsReport) {
+    let ledger = load_coverage(vault_dir);
+    let health = load(vault_dir);
+    report.audit_coverage = ledger.map(|l| l.coverage).or_else(|| {
+        health.as_ref().map(|record| {
+            let total = record.verified + record.failed;
+            if total > 0 {
+                record.verified as f64 / total as f64
+            } else {
+                1.0
+            }
+        })
+    });
+    report.last_audit_ms = health.map(|record| record.last_verify_ms);
+}
+
 /// Fold one verify run into the ledger and recompute coverage against
 /// `universe` (the snapshot's full prefix set). `outcome.drops` is the
 /// sample (or full universe) this run verified; drops absent from the

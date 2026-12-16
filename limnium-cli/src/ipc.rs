@@ -58,6 +58,9 @@ pub enum Request {
     RestoreListing {
         seq: u64,
     },
+    /// Per-tier stored bytes × the vault's price config → monthly cost
+    /// projection (#59), with audit health context.
+    Costs,
     /// Merge snapshots into a staging tree under `policy`, writing the
     /// decision report beside it. Losers stay in the vault.
     ConsolidateMerge {

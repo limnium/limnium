@@ -25,15 +25,19 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use limnifs_core::cursor::ManifestCursor;
+use limnifs_core::locator::LocatorEntry;
 use limnifs_core::metadata::MetadataBlob;
 use limnifs_core::query;
+use limnifs_core::slab_hints::{SlabHintEntry, SlabHints, STORAGE_CLASS_COLD};
+use limnifs_core::slab_index::{SlabIndex, SlabIndexEntry};
+use limnifs_core::slab_store::SlabStore;
 use limnifs_core::vault::{VaultReverseIndex, VaultSlabSource, VaultStore};
 use limnifs_core::{parse_metadata_blob, verify};
-use limnifs_format::DropId;
+use limnifs_format::{DropId, SlabId};
 use limnifs_write::{commit_vault_snapshot_with_progress, WriteConfig, WriteProgress};
 use serde::{Deserialize, Serialize};
 
-use crate::cost::PriceTable;
+use crate::cost::{self, CostConfig, CostsReport, PriceTable, StorageClass};
 use crate::error::{Result, VaultError};
 use crate::lock::LockGuard;
 use crate::restore::{materialize, RestoreReport};
@@ -119,6 +123,11 @@ pub struct SnapshotOptions {
     /// Engine compression profile (`max-speed`, `balanced`,
     /// `max-ratio-fast`, `max-ratio`, `competitive`; `None` = engine default).
     pub profile: Option<String>,
+    /// Advisory storage class for the snapshot's slabs (engine
+    /// `slab_hints` constants: 0 hot, 1 warm, 2 cold; `None` =
+    /// unhinted/hot). Drives per-tier cost accounting and cold-restore
+    /// hints (#2, #59).
+    pub slab_storage_class: Option<u8>,
 }
 
 impl Default for SnapshotOptions {
@@ -128,6 +137,7 @@ impl Default for SnapshotOptions {
             capture_extended_metadata: true,
             avg_chunk_size: None,
             profile: None,
+            slab_storage_class: None,
         }
     }
 }
@@ -272,6 +282,10 @@ pub struct ListingRow {
     /// When this content last changed (oldest snapshot of the current
     /// size run), unix ms.
     pub last_change_ms: u64,
+    /// Stored compressed bytes of this file's drops that live in
+    /// retrieval-class (cold) slabs — 0 when every slab is hot.
+    #[serde(default)]
+    pub cold_bytes: u64,
 }
 
 /// A snapshot's flat listing for the GUI restore browser.
@@ -411,6 +425,20 @@ impl Vault {
             config.chunking.avg_chunk_size = avg;
             config.chunking.min_chunk_size = avg / 4;
             config.chunking.max_chunk_size = avg.saturating_mul(4);
+        }
+        if let Some(class) = opts.slab_storage_class {
+            // One advisory class for every slab packed by this snapshot;
+            // tiered placement (#2) narrows this per slab later.
+            config.slab_hints = Some(limnifs_write::slab_hints::SlabHintClassifier(Arc::new(
+                move |slab_id, slab_len| {
+                    Some(limnifs_write::slab_hints::hint_entry(
+                        slab_id,
+                        slab_len,
+                        class,
+                        "vault storage class",
+                    ))
+                },
+            )));
         }
         let mut engine_progress = |progress: WriteProgress| on_progress(progress.into());
         let out = commit_vault_snapshot_with_progress(
@@ -616,6 +644,61 @@ impl Vault {
         Ok(report)
     }
 
+    /// Monthly cost projection for the vault's live snapshot (#20, #59):
+    /// per-storage-class stored bytes (engine `stored_size_summary` with
+    /// the vault index's `VaultSlabRecord.storage_class`) × the vault's
+    /// price config (`<vault>/cost.json`, default 2026 list prices).
+    pub fn costs(&self) -> Result<CostsReport> {
+        self.costs_at(now_ms())
+    }
+
+    /// `costs` at an explicit clock — deterministic for tests (drives
+    /// the month-to-date projection).
+    pub fn costs_at(&self, now_ms: u64) -> Result<CostsReport> {
+        let config = CostConfig::load(&self.dir)?;
+        let Some(entry) = self.latest() else {
+            return Ok(CostsReport::default());
+        };
+        let manifest = self.manifest_bytes(entry.seq)?;
+        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let slab_index = self.engine_slab_index();
+        let slab_store = SlabStore::load_mmap_in(&self.dir, &slab_index)?;
+        let hints = self.slab_hints();
+        let tier_slabs = self.referenced_slab_counts(&blob, root_inode, &slab_store)?;
+        let summary = query::stored_size_summary(&blob, root_inode, &slab_store, Some(&hints))?;
+        let mut tier_bytes: std::collections::BTreeMap<StorageClass, u64> =
+            std::collections::BTreeMap::new();
+        for (class_code, bytes) in &summary.per_tier_stored {
+            let class = StorageClass::from_engine(Some(*class_code));
+            *tier_bytes.entry(class).or_insert(0) += *bytes;
+        }
+        // Inline metadata always lives on the hot tier (cost honesty
+        // law #11: manifests/index are never retrieval-class).
+        *tier_bytes.entry(StorageClass::Hot).or_insert(0) += summary.inline_bytes;
+        let mut per_codec_bytes = std::collections::BTreeMap::new();
+        for (codec, bytes) in &summary.per_codec_stored {
+            let name = limnifs_core::codec::codec_name(*codec)
+                .map_or_else(|| format!("0x{codec:02x}"), str::to_string);
+            per_codec_bytes.insert(name, *bytes);
+        }
+        let mut report = cost::build_costs_report(
+            Some(entry.seq),
+            summary.stored_bytes,
+            per_codec_bytes,
+            &tier_bytes,
+            &tier_slabs,
+            &config,
+            now_ms,
+        )?;
+        if summary.unresolved_drops > 0 {
+            report.warnings.push(format!(
+                "{} drop(s) referenced by snapshot #{} are missing from the vault slabs.",
+                summary.unresolved_drops, entry.seq
+            ));
+        }
+        Ok(report)
+    }
+
     /// Effective tier schedule, bytes/slabs per class, and monthly
     /// storage cost projection (no manifest reads — O(slabs)).
     pub fn tier_summary(&self) -> Result<TierSummary> {
@@ -648,6 +731,112 @@ impl Vault {
             &self.store.index.vault_id(),
             &slabs,
         )
+    }
+
+    /// Engine slab index built from the vault index's registered slabs.
+    fn engine_slab_index(&self) -> SlabIndex {
+        let mut entries = Vec::new();
+        for slab_id in self.store.index.slab_ids() {
+            let Some(record) = self.store.index.slab_record(&slab_id) else {
+                continue;
+            };
+            let Some(locator) = record.locators.first() else {
+                continue;
+            };
+            entries.push(SlabIndexEntry {
+                slab_id,
+                locators: vec![LocatorEntry {
+                    uri: locator.clone(),
+                }],
+            });
+        }
+        SlabIndex { entries }
+    }
+
+    /// Slab-hint entries derived from `VaultSlabRecord.storage_class`
+    /// (for `stored_size_summary`). Hot slabs stay unhinted.
+    fn slab_hints(&self) -> SlabHints {
+        let mut hints = SlabHints::default();
+        for slab_id in self.store.index.slab_ids() {
+            let raw = self
+                .store
+                .index
+                .slab_record(&slab_id)
+                .and_then(|record| record.storage_class);
+            let class = StorageClass::from_engine(raw);
+            if class != StorageClass::Hot {
+                hints.entries.push(SlabHintEntry {
+                    slab_id,
+                    storage_class: class.to_engine(),
+                    role: 0,
+                    slab_len: 0,
+                    hint: String::new(),
+                });
+            }
+        }
+        hints
+    }
+
+    /// Distinct slabs referenced by the live tree, counted per storage
+    /// class — the object count behind request fees (one slab = one PUT).
+    fn referenced_slab_counts(
+        &self,
+        blob: &MetadataBlob,
+        root_inode: u64,
+        slab_store: &SlabStore,
+    ) -> Result<std::collections::BTreeMap<StorageClass, u64>> {
+        let mut slabs: std::collections::BTreeMap<
+            StorageClass,
+            std::collections::BTreeSet<SlabId>,
+        > = std::collections::BTreeMap::new();
+        for (_, item) in query::path_map(blob, root_inode)? {
+            let Some(inode) = blob.inode_by_number(item.inode_number) else {
+                continue;
+            };
+            for drop_id in query::file_drops(inode) {
+                let Some((_, slab_id)) = slab_store.drop_record(drop_id.as_bytes()) else {
+                    continue;
+                };
+                let raw = self
+                    .store
+                    .index
+                    .slab_record(&slab_id)
+                    .and_then(|record| record.storage_class);
+                let class = StorageClass::from_engine(raw);
+                slabs.entry(class).or_default().insert(slab_id);
+            }
+        }
+        Ok(slabs
+            .into_iter()
+            .map(|(class, ids)| (class, ids.len() as u64))
+            .collect())
+    }
+
+    /// Stored compressed bytes of every drop in a retrieval-class (cold)
+    /// slab, keyed by drop id. Reads only cold slabs; returns empty when
+    /// every slab is hot.
+    fn cold_drop_bytes(&self) -> Result<std::collections::BTreeMap<[u8; 32], u64>> {
+        let mut out = std::collections::BTreeMap::new();
+        for slab_id in self.store.index.slab_ids() {
+            let Some(record) = self.store.index.slab_record(&slab_id) else {
+                continue;
+            };
+            if record.storage_class != Some(STORAGE_CLASS_COLD) {
+                continue;
+            }
+            let Some(uri) = record.locators.first() else {
+                continue;
+            };
+            let name = limnifs_core::locator::local_sidecar_name(uri)
+                .map_err(|e| VaultError::Corrupt(format!("slab locator: {e}")))?;
+            let bytes = fs::read(self.dir.join(name))?;
+            let view = limnifs_core::slab_reader::parse_slab(&bytes)
+                .map_err(|e| VaultError::Corrupt(format!("slab {name}: {e}")))?;
+            for drop in view.drop_records() {
+                out.insert(*drop.drop_id.as_bytes(), u64::from(drop.len_in_window));
+            }
+        }
+        Ok(out)
     }
 
     /// On-disk path of every slab in the vault index, resolved through
@@ -1312,6 +1501,7 @@ impl Vault {
         }
         let manifest = self.manifest_bytes(seq)?;
         let (blob, root_inode) = parse_manifest(&manifest)?;
+        let cold_drops = self.cold_drop_bytes()?;
         let rows = query::path_map(&blob, root_inode)?
             .into_iter()
             .filter(|(path, _)| !path.as_os_str().is_empty())
@@ -1323,12 +1513,23 @@ impl Vault {
                 } else {
                     NodeKind::File
                 };
+                let cold_bytes = if cold_drops.is_empty() {
+                    0
+                } else {
+                    blob.inode_by_number(item.inode_number).map_or(0, |inode| {
+                        query::file_drops(inode)
+                            .iter()
+                            .map(|drop_id| cold_drops.get(drop_id.as_bytes()).copied().unwrap_or(0))
+                            .sum()
+                    })
+                };
                 ListingRow {
                     path: key,
                     kind,
                     size: item.size,
                     versions,
                     last_change_ms,
+                    cold_bytes,
                 }
             })
             .collect();

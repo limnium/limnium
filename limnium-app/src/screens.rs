@@ -932,7 +932,14 @@ impl LimniumApp {
                 )),
         );
         if self.restore_sheet {
-            root = root.child(Self::render_cost_sheet(selected_bytes, selected_cold, cx));
+            let costs = self.client.costs();
+            root = root.child(Self::render_cost_sheet(
+                selected_bytes,
+                selected_cold,
+                costs.cold_restore_per_tb_usd,
+                &costs.cold_restore_time,
+                cx,
+            ));
         }
         root
     }
@@ -1043,8 +1050,25 @@ impl LimniumApp {
         rows
     }
 
-    fn render_cost_sheet(hot_bytes: u64, cold_bytes: u64, cx: &mut Context<Self>) -> Div {
-        let cost_usd = cold_bytes as f64 / 1e9 * 0.033;
+    fn render_cost_sheet(
+        hot_bytes: u64,
+        cold_bytes: u64,
+        cold_restore_per_tb_usd: f64,
+        cold_restore_time: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let cost_usd = cold_bytes as f64 / 1e12 * cold_restore_per_tb_usd;
+        let cold_line = if cold_restore_time.is_empty() {
+            format!(
+                "{} on the cold tier — ~${cost_usd:.2} to restore",
+                fmt_bytes(cold_bytes)
+            )
+        } else {
+            format!(
+                "{} on the cold tier — ~${cost_usd:.2} to restore, {cold_restore_time}",
+                fmt_bytes(cold_bytes)
+            )
+        };
         div()
             .absolute()
             .inset_0()
@@ -1080,10 +1104,7 @@ impl LimniumApp {
                             .text_size(px(13.))
                             .text_color(if cold_bytes > 0 { WARN } else { FG_MUTED })
                             .child(if cold_bytes > 0 {
-                                format!(
-                                    "{} on Glacier Deep Archive — ~${cost_usd:.2}, 3–5 h",
-                                    fmt_bytes(cold_bytes)
-                                )
+                                cold_line
                             } else {
                                 "no cold-tier bytes touched".to_string()
                             }),
@@ -1326,6 +1347,14 @@ impl LimniumApp {
 
     fn render_costs(&mut self) -> Div {
         let costs = self.client.costs();
+        let audit_lines = if costs.has_audit {
+            vec![
+                format!("{:.0}% bytes verified", costs.audit_coverage * 100.0),
+                format!("last audit {} h ago", costs.last_audit_hours_ago),
+            ]
+        } else {
+            vec!["no audit recorded yet".to_string()]
+        };
         let mut rows = div().flex().flex_col().gap_2();
         for r in &costs.rows {
             rows = rows.child(
@@ -1370,13 +1399,7 @@ impl LimniumApp {
                             format!("${:.2} projected this month", costs.projected_month_usd),
                         ],
                     ))
-                    .child(Self::card(
-                        "Audit",
-                        vec![
-                            format!("{:.0}% bytes verified", costs.audit_coverage * 100.0),
-                            format!("last audit {} h ago", costs.last_audit_hours_ago),
-                        ],
-                    )),
+                    .child(Self::card("Audit", audit_lines)),
             )
             .child(Self::card("Per provider", vec![String::new()]).child(rows))
     }
@@ -1524,7 +1547,7 @@ fn tier_color(tier: &str) -> Rgba {
     match tier {
         "hot" => OK,
         "warm" => ACCENT,
-        "archive" => WARN,
+        "cold" | "archive" => WARN,
         _ => FG_MUTED,
     }
 }

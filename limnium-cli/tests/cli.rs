@@ -315,6 +315,31 @@ fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
     assert_gui_consolidate(vault, latest);
     assert_gui_merge(work, vault);
     assert_gui_verify(vault);
+    assert_gui_costs(vault);
+}
+
+/// The Costs backend (#59): daemon IPC serves per-tier bytes × price.
+#[cfg(unix)]
+fn assert_gui_costs(vault: &Path) {
+    let costs =
+        limnium_cli::ipc::call(vault, &limnium_cli::ipc::Request::Costs).expect("costs over IPC");
+    assert!(costs.ok, "costs over IPC: {costs:?}");
+    let costs = costs.result.expect("costs result");
+    assert!(
+        costs["snapshot"].as_u64().is_some(),
+        "costs report: {costs}"
+    );
+    let stored = costs["stored_bytes"].as_u64().unwrap_or(0);
+    assert!(stored > 0, "stored bytes measured: {costs}");
+    let tiers = costs["tiers"].as_array().expect("tiers");
+    assert!(!tiers.is_empty(), "per-tier spend rows: {costs}");
+    let tier_bytes: u64 = tiers.iter().map(|t| t["bytes"].as_u64().unwrap_or(0)).sum();
+    assert_eq!(tier_bytes, stored, "tier bytes sum to stored bytes");
+    assert_eq!(tiers[0]["provider"], "local", "default price config: local");
+    assert!(
+        costs["cold_restore_per_tb_usd"].as_f64().is_some(),
+        "cold restore price present: {costs}"
+    );
 }
 
 #[cfg(unix)]
@@ -421,6 +446,11 @@ fn assert_gui_consolidate(vault: &Path, latest: u64) {
     );
     let data_row = rows.iter().find(|r| r["path"] == "data.bin").expect("row");
     assert!(data_row["versions"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(
+        data_row["cold_bytes"].as_u64(),
+        Some(0),
+        "hot slabs carry no cold bytes: {data_row}"
+    );
 }
 
 #[cfg(unix)]
@@ -569,6 +599,17 @@ fn cli_daemon_mode_maps_commands_to_ipc() {
         serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
             .expect("daemon analyze json");
     assert_eq!(value["snapshots_scanned"], 2);
+
+    // --daemon costs must hit the daemon's Costs endpoint.
+    let out = run_bin(&["--daemon", "costs", "--json"], &vault, None);
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("daemon costs json");
+    assert!(value["stored_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(
+        value["tiers"].as_array().is_some_and(|t| !t.is_empty()),
+        "daemon costs rows: {value}"
+    );
 
     // An unsupported command with --daemon fails loudly, never Pings.
     let bad = Command::new(env!("CARGO_BIN_EXE_limnium"))
@@ -1756,4 +1797,183 @@ fn audit_cli_third_party_auditor_and_markdown() {
         "{markdown}"
     );
     assert!(markdown.contains("Root consistent: true"), "{markdown}");
+}
+
+fn run_providers_json(vault: &Path, args: &[&str]) -> serde_json::Value {
+    let out = run_bin(args, vault, None);
+    serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+        .expect("providers json")
+}
+
+#[test]
+fn providers_estimator_matches_hand_computed_2026_prices() {
+    let work = workdir("providers");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault"); // never opened: the estimator is vault-free
+
+    // Active 2 TB: B2 $6/TB = $12, Wasabi $7.99/TB = $15.98, R2 $15/TB = $30.
+    let report = run_providers_json(
+        &vault,
+        &[
+            "providers",
+            "--size",
+            "2TB",
+            "--profile",
+            "active",
+            "--json",
+        ],
+    );
+    assert_eq!(report["size_bytes"].as_u64(), Some(2_000_000_000_000));
+    assert_eq!(report["billable_bytes"].as_u64(), Some(2_000_000_000_000));
+    let estimates = report["estimates"].as_array().expect("estimates");
+    let ids: Vec<&str> = estimates
+        .iter()
+        .map(|e| e["id"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(ids, ["b2", "wasabi", "r2"]);
+    let b2_storage = estimates[0]["storage_usd"].as_f64().unwrap_or(0.0);
+    let b2 = estimates[0]["monthly_usd"].as_f64().unwrap_or(0.0);
+    let wasabi_storage = estimates[1]["storage_usd"].as_f64().unwrap_or(0.0);
+    let wasabi = estimates[1]["monthly_usd"].as_f64().unwrap_or(0.0);
+    let r2 = estimates[2]["monthly_usd"].as_f64().unwrap_or(0.0);
+    assert!(
+        (b2_storage - 12.0).abs() < 0.05,
+        "B2 2 TB storage: {b2_storage}"
+    );
+    assert!(
+        (wasabi_storage - 15.98).abs() < 0.05,
+        "Wasabi storage: {wasabi_storage}"
+    );
+    // 32 MiB slabs: 2 TB ≈ 59.6k PUTs → ≈ $0.30 request fees on B2/Wasabi.
+    let b2_requests = estimates[0]["request_usd"].as_f64().unwrap_or(0.0);
+    assert!(
+        (0.2..=0.4).contains(&b2_requests),
+        "B2 requests: {b2_requests}"
+    );
+    assert!(
+        (b2 - (b2_storage + b2_requests)).abs() < 1e-6,
+        "B2 total: {b2}"
+    );
+    assert!((wasabi - (wasabi_storage + b2_requests)).abs() < 1e-6);
+    // R2's 1M free Class A ops/month cover 59.6k PUTs — zero request fees.
+    assert!((r2 - 30.0).abs() < 0.05, "R2 2 TB: {r2}");
+    assert!(estimates[2]["request_usd"].as_f64().unwrap_or(1.0) < 1e-9);
+    // Warnings cover the traps: Wasabi minimums, R2 2027 rise.
+    let wasabi_warnings = estimates[1]["warnings"].to_string();
+    assert!(
+        wasabi_warnings.contains("1 TB minimum"),
+        "{wasabi_warnings}"
+    );
+    assert!(wasabi_warnings.contains("90-day"), "{wasabi_warnings}");
+    let r2_warnings = estimates[2]["warnings"].to_string();
+    assert!(r2_warnings.contains("2027"), "{r2_warnings}");
+
+    // Archive 1 TB with EC 4+2 (1.5×): Deep = 1.5 TB × $1.01 = $1.515.
+    let report = run_providers_json(
+        &vault,
+        &[
+            "providers",
+            "--size",
+            "1TB",
+            "--profile",
+            "archive",
+            "--redundancy",
+            "ec",
+            "--json",
+        ],
+    );
+    assert_eq!(report["billable_bytes"].as_u64(), Some(1_500_000_000_000));
+    let deep = report["estimates"]
+        .as_array()
+        .and_then(|e| e.iter().find(|e| e["id"] == "glacier-deep"))
+        .expect("glacier-deep row");
+    let storage = deep["storage_usd"].as_f64().unwrap_or(0.0);
+    assert!((storage - 1.515).abs() < 0.01, "Deep EC storage: {storage}");
+    let deep_warnings = deep["warnings"].to_string();
+    assert!(deep_warnings.contains("$92.00/TB"), "{deep_warnings}");
+    assert!(deep_warnings.contains("180-day"), "{deep_warnings}");
+
+    // Human output names providers and prints the projected monthly cost.
+    let out = run_bin(
+        &["providers", "--size", "500GB", "--profile", "mixed"],
+        &vault,
+        None,
+    );
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(text.contains("b2+glacier-deep"), "{text}");
+    assert!(text.contains("$3.00/mo") || text.contains("/mo"), "{text}");
+    assert!(text.contains("notes:"), "{text}");
+
+    // Bad inputs fail loudly.
+    let bad = Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args(["providers", "--size", "2TB", "--profile", "nope"])
+        .env("LIMNIUM_VAULT", &vault)
+        .output()
+        .expect("spawn");
+    assert!(!bad.status.success(), "unknown profile must fail");
+}
+
+#[test]
+fn costs_cli_projects_vault_bill_from_config_price() {
+    let work = workdir("costs-cli");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("photo.bin"), payload(300_000, 3)).expect("write");
+
+    run_bin(&["init"], &vault, None);
+    run_bin(
+        &["backup", src.to_str().expect("utf8"), "--tag", "day1"],
+        &vault,
+        None,
+    );
+    // Price the hot tier at B2 ($6/TB-month) via the vault config.
+    std::fs::write(
+        vault.join("cost.json"),
+        r#"{"tier_providers":{"hot":"b2"}}"#,
+    )
+    .expect("cost config");
+
+    let out = run_bin(&["costs", "--json"], &vault, None);
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("costs json");
+    let stored = report["stored_bytes"].as_u64().expect("stored bytes");
+    assert!(stored > 0, "stored bytes: {report}");
+    let tiers = report["tiers"].as_array().expect("tiers");
+    assert_eq!(tiers.len(), 1);
+    assert_eq!(tiers[0]["provider"], "b2");
+    assert_eq!(tiers[0]["tier"], "hot");
+    assert_eq!(tiers[0]["bytes"].as_u64(), Some(stored));
+    let slabs = tiers[0]["slabs"].as_u64().unwrap_or(0);
+    let hand_storage = stored as f64 / 1e12 * 6.0;
+    let hand = hand_storage + slabs as f64 / 1_000.0 * 0.005;
+    let storage = tiers[0]["storage_usd"].as_f64().unwrap_or(0.0);
+    assert!(
+        (storage - hand_storage).abs() <= hand_storage.max(1e-12) * 0.05,
+        "storage ${storage} vs hand-computed ${hand_storage}"
+    );
+    let monthly = report["monthly_usd"].as_f64().unwrap_or(0.0);
+    assert!(
+        (monthly - hand).abs() <= hand.max(1e-9) * 0.05,
+        "monthly ${monthly} vs hand-computed ${hand}"
+    );
+    assert!(
+        report["month_to_date_usd"].as_f64().unwrap_or(0.0) <= monthly + 1e-9,
+        "month-to-date cannot exceed the full-month projection"
+    );
+
+    // `limnium cost` is the same surface (alias).
+    let out = run_bin(&["cost", "--json"], &vault, None);
+    let alias: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("cost alias json");
+    assert_eq!(alias["stored_bytes"], report["stored_bytes"]);
+
+    // Human output shows the provider row and the projection.
+    let out = run_bin(&["costs"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(text.contains("Backblaze B2"), "{text}");
+    assert!(text.contains("projected $"), "{text}");
 }

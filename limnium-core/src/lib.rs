@@ -29,7 +29,11 @@ pub use consolidate::{
     analyze, merge, reconstruct, AnalyzeReport, ClusterDecision, ExactGroup, FileMember,
     MergePolicy, MergeReport, NearCluster, Provenance, ReconstructEntry, ReconstructPlan,
 };
-pub use cost::{ClassPrice, PriceTable};
+pub use cost::{
+    build_costs_report, estimate_providers, parse_size, route_read, ClassPrice, CostConfig,
+    CostsReport, EstimateRequest, PriceBook, PriceTable, ProviderEstimate, ProviderPricing,
+    ProviderReport, TierSpend,
+};
 pub use error::{Result, VaultError};
 pub use journal::ChangeJournal;
 pub use parity::{ParityCreateReport, RepairReport};
