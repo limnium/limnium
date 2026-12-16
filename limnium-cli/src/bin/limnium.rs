@@ -330,6 +330,11 @@ enum Cmd {
         #[arg(long)]
         frames: bool,
     },
+    /// Estimate monthly provider costs for a vault size (#24).
+    Providers(ProvidersArgs),
+    /// Project a vault's monthly cost from stored bytes × price config (#20, #59).
+    #[command(alias = "cost")]
+    Costs,
     /// Multi-source consolidation & near-duplicate forensics (#28).
     Consolidate {
         #[command(subcommand)]
@@ -423,6 +428,29 @@ struct PolicyArgs {
     hold: Vec<u64>,
 }
 
+#[derive(clap::Args, Clone, Debug)]
+struct ProvidersArgs {
+    /// Stored size, e.g. `2TB`, `500GB`, `1.5TB`.
+    #[arg(long)]
+    size: String,
+    /// Access profile: `active` (all hot), `archive` (all cold),
+    /// `mixed` (20% hot / 80% archive).
+    #[arg(long, default_value = "mixed")]
+    profile: String,
+    /// Redundancy: `none`, `mirror`, `mirror:N`, `ec`, `ec:K+M` (default 4+2).
+    #[arg(long, default_value = "none")]
+    redundancy: String,
+    /// Expected monthly retrieval volume (e.g. `100GB`).
+    #[arg(long)]
+    retrieval: Option<String>,
+    /// Expected monthly egress volume (e.g. `100GB`).
+    #[arg(long)]
+    egress: Option<String>,
+    /// Slab target for request-cost math (default 32 MiB; cloud targets 16–64 MB).
+    #[arg(long, default_value = "32MiB")]
+    slab_size: String,
+}
+
 impl PolicyArgs {
     fn into_policy(self) -> RetentionPolicy {
         RetentionPolicy {
@@ -478,6 +506,7 @@ fn main() -> ExitCode {
             Cmd::Init
                 | Cmd::Schedule { .. }
                 | Cmd::Retention { .. }
+                | Cmd::Providers(_)
                 | Cmd::Serve { .. }
                 | Cmd::Agent { .. }
                 | Cmd::Restore { from: Some(_), .. }
@@ -591,6 +620,12 @@ fn cancel_cmd() -> CmdResult {
     ))
 }
 
+fn serve_handled_before_dispatch() -> CmdResult {
+    Err(limnium_core::VaultError::Corrupt(
+        "serve is handled before dispatch".to_string(),
+    ))
+}
+
 fn snapshots_cmd(vault_dir: &Path) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
         serde_json::to_value(vault.snapshots())
@@ -679,9 +714,7 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
                 token,
             },
         ),
-        Cmd::Serve { .. } => Err(limnium_core::VaultError::Corrupt(
-            "serve is handled before dispatch".to_string(),
-        )),
+        Cmd::Serve { .. } => serve_handled_before_dispatch(),
         Cmd::Agent {
             source,
             token,
@@ -716,6 +749,8 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
             seed,
             frames,
         } => verify_dispatch(vault_dir, seq, sample, seed, frames),
+        Cmd::Providers(args) => providers_cmd(&args),
+        Cmd::Costs => costs_cmd(vault_dir),
         Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action),
         Cmd::Parity { action } => parity_cmd(vault_dir, action),
         Cmd::Repair => repair_cmd(vault_dir),
@@ -757,6 +792,7 @@ fn run_via_daemon(
 ) -> std::process::ExitCode {
     let request = match cmd {
         Cmd::Status => Request::Status,
+        Cmd::Costs => Request::Costs,
         Cmd::Backup { .. } => Request::Backup,
         Cmd::Cancel => Request::CancelBackup,
         Cmd::Snapshots => Request::Snapshots,
@@ -1030,6 +1066,46 @@ fn export_cmd(vault_dir: &Path, action: ExportAction) -> CmdResult {
                 .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
         }),
     }
+}
+
+fn providers_cmd(args: &ProvidersArgs) -> CmdResult {
+    let parse = limnium_core::VaultError::Corrupt;
+    let size_bytes = limnium_core::cost::parse_size(&args.size).map_err(parse)?;
+    let profile = limnium_core::cost::Profile::parse(&args.profile).ok_or_else(|| {
+        parse(format!(
+            "unknown profile `{}` (active | archive | mixed)",
+            args.profile
+        ))
+    })?;
+    let redundancy = limnium_core::cost::Redundancy::parse(&args.redundancy).map_err(parse)?;
+    let slab_bytes = limnium_core::cost::parse_size(&args.slab_size).map_err(parse)?;
+    let retrieval_bytes = match args.retrieval.as_deref() {
+        Some(text) => limnium_core::cost::parse_size(text).map_err(parse)?,
+        None => 0,
+    };
+    let egress_bytes = match args.egress.as_deref() {
+        Some(text) => limnium_core::cost::parse_size(text).map_err(parse)?,
+        None => 0,
+    };
+    let book = limnium_core::cost::PriceBook::default_2026();
+    let request = limnium_core::cost::EstimateRequest {
+        size_bytes,
+        profile,
+        redundancy,
+        slab_bytes,
+        retrieval_bytes,
+        egress_bytes,
+    };
+    let report = limnium_core::cost::estimate_providers(&book, &request);
+    serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+}
+
+fn costs_cmd(vault_dir: &Path) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let mut report = vault.costs()?;
+        limnium_cli::health::attach_costs_audit(vault.dir(), &mut report);
+        serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    })
 }
 
 fn verify_frames_cmd(
@@ -1420,6 +1496,8 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         }
         "snapshots" => print_snapshot_table(value),
         "status" => print_status(value),
+        "providers" => print_providers(value),
+        "costs" => print_vault_costs(value),
         other => print_report(other, value),
     }
     let _ = std::io::stdout().flush();
@@ -1575,6 +1653,113 @@ fn print_warm_back(value: &serde_json::Value) {
             slab["from"].as_str().unwrap_or("?"),
             slab["to"].as_str().unwrap_or("?"),
         );
+    }
+}
+
+fn redundancy_label(value: &serde_json::Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.to_string();
+    }
+    if value["mirror"].is_object() {
+        return format!(
+            "mirror {}x",
+            value["mirror"]["replicas"].as_u64().unwrap_or(1)
+        );
+    }
+    if value["ec"].is_object() {
+        return format!(
+            "ec {}+{}",
+            value["ec"]["data"].as_u64().unwrap_or(0),
+            value["ec"]["parity"].as_u64().unwrap_or(0)
+        );
+    }
+    "?".to_string()
+}
+
+fn print_providers(value: &serde_json::Value) {
+    let size = value["size_bytes"].as_u64().unwrap_or(0);
+    let billable = value["billable_bytes"].as_u64().unwrap_or(0);
+    let factor = value["redundancy_factor"].as_f64().unwrap_or(1.0);
+    println!(
+        "size {} · profile {} · redundancy {} ({factor:.2}x) · {} billable · {} slab target",
+        limnium_core::cost::format_size(size),
+        value["profile"].as_str().unwrap_or("?"),
+        redundancy_label(&value["redundancy"]),
+        limnium_core::cost::format_size(billable),
+        limnium_core::cost::format_size(value["slab_bytes"].as_u64().unwrap_or(0)),
+    );
+    let Some(estimates) = value["estimates"].as_array() else {
+        return;
+    };
+    for estimate in estimates {
+        println!(
+            "  {:<24} {:>10}  (storage ${:.2} · requests ${:.2} · full restore ${:.2})",
+            estimate["id"].as_str().unwrap_or("?"),
+            format_usd(estimate["monthly_usd"].as_f64().unwrap_or(0.0)),
+            estimate["storage_usd"].as_f64().unwrap_or(0.0),
+            estimate["request_usd"].as_f64().unwrap_or(0.0),
+            estimate["full_restore_usd"].as_f64().unwrap_or(0.0),
+        );
+        for warning in estimate["warnings"].as_array().into_iter().flatten() {
+            println!("      ! {}", warning.as_str().unwrap_or(""));
+        }
+    }
+    if let Some(warnings) = value["warnings"].as_array() {
+        println!("notes:");
+        for warning in warnings {
+            println!("  - {}", warning.as_str().unwrap_or(""));
+        }
+    }
+}
+
+fn format_usd(amount: f64) -> String {
+    format!("${amount:.2}/mo")
+}
+
+fn print_vault_costs(value: &serde_json::Value) {
+    let stored = value["stored_bytes"].as_u64().unwrap_or(0);
+    let Some(snapshot) = value["snapshot"].as_u64() else {
+        println!("no snapshots yet — nothing to cost");
+        return;
+    };
+    println!(
+        "vault snapshot #{snapshot} · {} stored",
+        limnium_core::cost::format_size(stored)
+    );
+    if let Some(codecs) = value["per_codec_bytes"].as_object() {
+        let mut parts: Vec<String> = codecs
+            .iter()
+            .map(|(name, bytes)| {
+                format!(
+                    "{name} {}",
+                    limnium_core::cost::format_size(bytes.as_u64().unwrap_or(0))
+                )
+            })
+            .collect();
+        parts.sort();
+        if !parts.is_empty() {
+            println!("  codecs: {}", parts.join(" · "));
+        }
+    }
+    for tier in value["tiers"].as_array().into_iter().flatten() {
+        println!(
+            "  {:<5} {:<28} {:>10}  ${:.4}/mo  ({} slab(s) · storage ${:.4} · requests ${:.4})",
+            tier["tier"].as_str().unwrap_or("?"),
+            tier["provider_name"].as_str().unwrap_or("?"),
+            limnium_core::cost::format_size(tier["bytes"].as_u64().unwrap_or(0)),
+            tier["month_usd"].as_f64().unwrap_or(0.0),
+            tier["slabs"].as_u64().unwrap_or(0),
+            tier["storage_usd"].as_f64().unwrap_or(0.0),
+            tier["request_usd"].as_f64().unwrap_or(0.0),
+        );
+    }
+    println!(
+        "projected ${:.2}/month · month to date ${:.2}",
+        value["projected_month_usd"].as_f64().unwrap_or(0.0),
+        value["month_to_date_usd"].as_f64().unwrap_or(0.0),
+    );
+    for warning in value["warnings"].as_array().into_iter().flatten() {
+        println!("  ! {}", warning.as_str().unwrap_or(""));
     }
 }
 
@@ -1866,6 +2051,8 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Prune { .. } => "prune",
         Cmd::Retention { .. } => "retention",
         Cmd::Verify { .. } => "verify",
+        Cmd::Providers(_) => "providers",
+        Cmd::Costs => "costs",
         Cmd::Consolidate { .. } => "consolidate",
         Cmd::Parity { action } => match action {
             ParityAction::Create { .. } => "parity",

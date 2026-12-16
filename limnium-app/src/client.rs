@@ -9,12 +9,11 @@ use limnium_core::{AnalyzeReport, FileNode, FileVersion, SnapshotEntry};
 
 use crate::model::{
     Costs, Evidence, MockClient, Policy, Provenance, RestoreListing, ReviewCluster, ReviewSummary,
-    Variant, VaultClient, VaultStatus,
+    SpendRow, Variant, VaultClient, VaultStatus,
 };
 
-/// Client backed by a running `limniumd`. Screen data that the daemon
-/// does not serve yet (review, costs, restore listings) falls through
-/// to the sample fixtures, clearly labeled in the UI.
+/// Client backed by a running `limniumd`. Every screen is served over
+/// daemon IPC; the sample fixtures are the labeled offline fallback.
 pub struct DaemonClient {
     vault: PathBuf,
     mock: MockClient,
@@ -269,6 +268,12 @@ impl VaultClient for DaemonClient {
     }
 
     fn costs(&self) -> Costs {
+        #[cfg(unix)]
+        if let Some(value) = self.call(&Request::Costs) {
+            if let Ok(report) = serde_json::from_value::<limnium_core::CostsReport>(value) {
+                return costs_from_report(&report);
+            }
+        }
         self.mock.costs()
     }
 
@@ -288,7 +293,7 @@ impl VaultClient for DaemonClient {
                             size: row.size,
                             versions: row.versions,
                             last_change: relative_ago(row.last_change_ms),
-                            cold_bytes: 0, // tier transitions (#18/#2) land later
+                            cold_bytes: row.cold_bytes,
                         })
                         .collect(),
                 };
@@ -419,6 +424,36 @@ pub fn pick() -> (Box<dyn VaultClient>, bool) {
         return (Box::new(client), false);
     }
     (Box::new(MockClient), true)
+}
+
+/// Map the daemon's cost report onto the Costs screen view-model:
+/// every row is (stored bytes × config price) from the vault — no
+/// fabricated constants.
+#[cfg(unix)]
+fn costs_from_report(report: &limnium_core::CostsReport) -> Costs {
+    let now_ms = limnium_core::now_ms();
+    let last_audit_hours_ago = report
+        .last_audit_ms
+        .map_or(0, |ms| now_ms.saturating_sub(ms) / 3_600_000);
+    Costs {
+        month_to_date_usd: report.month_to_date_usd,
+        projected_month_usd: report.projected_month_usd,
+        audit_coverage: report.audit_coverage.unwrap_or(0.0),
+        last_audit_hours_ago,
+        has_audit: report.audit_coverage.is_some() || report.last_audit_ms.is_some(),
+        cold_restore_per_tb_usd: report.cold_restore_per_tb_usd,
+        cold_restore_time: report.cold_restore_time.clone(),
+        rows: report
+            .tiers
+            .iter()
+            .map(|tier| SpendRow {
+                provider: tier.provider_name.clone(),
+                tier: tier.tier.as_str().to_string(),
+                bytes: tier.bytes,
+                month_cost_usd: tier.month_usd,
+            })
+            .collect(),
+    }
 }
 
 /// Human "time ago" for listing rows; deterministic, no locale.

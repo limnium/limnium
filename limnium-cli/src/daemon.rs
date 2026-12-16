@@ -346,6 +346,11 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
         Request::RestoreListing { seq } => with_vault_json(shared, |vault| {
             vault.restore_listing(*seq).map_err(|e| e.to_string())
         }),
+        Request::Costs => with_vault_json(shared, |vault| {
+            let mut report = vault.costs().map_err(|e| e.to_string())?;
+            crate::health::attach_costs_audit(vault.dir(), &mut report);
+            serde_json::to_value(&report).map_err(|e| e.to_string())
+        }),
         Request::ConsolidateMerge { policy, to } => {
             with_vault_json(shared, |vault| consolidate_merge(vault, policy, to))
         }
