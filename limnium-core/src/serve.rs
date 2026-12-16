@@ -1,0 +1,1489 @@
+//! `limnium serve` — repository server mode (#30): turns a directory
+//! vault into an append-only HTTP/1.1 endpoint for remote agents and
+//! ranged remote restores.
+//!
+//! ## Wire protocol (HTTP/1.1, std-only, no TLS in-process)
+//!
+//! | Method | Path | Semantics |
+//! |---|---|---|
+//! | `GET` | `/slabs/<name>` | Full body (200) or `Range: bytes=a-b` (206/416) |
+//! | `PUT` | `/slabs/<name>` | Append-only content-addressed upload: same bytes → 200, different bytes → 409 |
+//! | `GET` | `/manifests/<name>` | Thin snapshot manifest bytes |
+//! | `PUT` | `/manifests/<name>` | Append-only CAS: same bytes → 200, different bytes → 409 |
+//! | `GET` | `/catalog` | Snapshot manifest catalog (name/seq/root/size) |
+//! | `GET` | `/index` | Full drop → slab index |
+//! | `GET`/`POST` | `/locate` | Small drop → slab lookups for ranged restore |
+//! | `GET` | `/health` | Liveness probe (unauthenticated) |
+//!
+//! `DELETE` is refused with 405: the server is append-only. Slabs are
+//! content-addressed (a slab's name carries its content hash), so a
+//! client can only ever add new objects — pruning/deleting is a
+//! server-owner maintenance action performed on the server's disk
+//! with the maintenance credential (the server's own filesystem
+//! access), never over the client protocol.
+//!
+//! Authentication is a per-client bearer token configured in
+//! `<vault>/serve.json` (`hosts` map: `name → {token, quota_bytes}`).
+//! Every authenticated request updates the host's persisted stats
+//! (`<vault>/serve-stats.json`): stored bytes, request count,
+//! bytes served, and last-seen time.
+//!
+//! The served vault is an ordinary Limnium vault directory: slabs are
+//! flat files in the vault root, manifests live in `snapshots/`, and
+//! the server keeps `catalog.json` + `vault.idx` in sync so the same
+//! directory can be read by `limnium restore` locally or mirrored to
+//! cloud storage (#21).
+//!
+//! TLS: no TLS is implemented in-process. Put the server behind a TLS
+//! terminator — an ACME/Let's Encrypt reverse proxy (Caddy, nginx),
+//! Tailscale, or the platform's web server — and restrict `--bind` to
+//! the loopback or private interface.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use limnifs_core::query;
+use limnifs_core::vault::{VaultIndex, VaultSlabRecord};
+use limnifs_format::SlabId;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, VaultError};
+use crate::http::read_chunked_body;
+use crate::vault::{now_ms, parse_manifest, SnapshotEntry};
+
+/// Config file inside the vault directory.
+pub const SERVE_CONFIG_FILE: &str = "serve.json";
+/// Persisted per-host stats file inside the vault directory.
+pub const STATS_FILE: &str = "serve-stats.json";
+/// Persisted drop → slab index file inside the vault directory.
+pub const INDEX_FILE: &str = "serve-index.json";
+/// Default bind address when neither `--bind` nor `serve.json` sets one.
+pub const DEFAULT_BIND: &str = "127.0.0.1:7878";
+
+const MAX_HEADER_LINE: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 1 << 30;
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(120);
+
+// ---------------------------------------------------------------------------
+// Config + persisted stats
+// ---------------------------------------------------------------------------
+
+/// Server configuration (`<vault>/serve.json`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ServeConfig {
+    /// Default bind address (`--bind` overrides it).
+    #[serde(default)]
+    pub bind: Option<String>,
+    /// Per-client hosts keyed by host name.
+    #[serde(default)]
+    pub hosts: BTreeMap<String, HostConfig>,
+}
+
+/// One client host: bearer token plus optional byte quota.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HostConfig {
+    pub token: String,
+    /// Maximum total stored bytes attributed to this host (`None` = unlimited).
+    #[serde(default)]
+    pub quota_bytes: Option<u64>,
+}
+
+impl ServeConfig {
+    /// Load `<vault>/serve.json`, or defaults when absent.
+    ///
+    /// # Errors
+    ///
+    /// Propagates I/O and JSON errors.
+    pub fn load(vault_dir: &Path) -> Result<Self> {
+        Self::load_file(&vault_dir.join(SERVE_CONFIG_FILE))
+    }
+
+    /// Load a specific config file, or defaults when absent.
+    ///
+    /// # Errors
+    ///
+    /// Propagates I/O and JSON errors.
+    pub fn load_file(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// Persist to `<vault>/serve.json`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates I/O and JSON errors.
+    pub fn save(&self, vault_dir: &Path) -> Result<()> {
+        self.save_file(&vault_dir.join(SERVE_CONFIG_FILE))
+    }
+
+    /// Persist to a specific path (atomic temp + rename).
+    ///
+    /// # Errors
+    ///
+    /// Propagates I/O and JSON errors.
+    pub fn save_file(&self, path: &Path) -> Result<()> {
+        let text = serde_json::to_string_pretty(self)?;
+        atomic_write(path, text.as_bytes())?;
+        Ok(())
+    }
+
+    /// Resolve a bearer token to its host name.
+    #[must_use]
+    pub fn host_for_token(&self, token: &str) -> Option<String> {
+        self.hosts
+            .iter()
+            .find(|(_, host)| host.token == token)
+            .map(|(name, _)| name.clone())
+    }
+
+    /// Quota for a host, when configured.
+    #[must_use]
+    pub fn quota_for(&self, host: &str) -> Option<u64> {
+        self.hosts.get(host).and_then(|h| h.quota_bytes)
+    }
+}
+
+/// Per-host server statistics (persisted in `serve-stats.json`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HostStats {
+    /// Bytes of new objects stored on behalf of this host.
+    #[serde(default)]
+    pub stored_bytes: u64,
+    /// Authenticated requests served.
+    #[serde(default)]
+    pub requests: u64,
+    /// Response body bytes served to this host.
+    #[serde(default)]
+    pub bytes_served: u64,
+    /// Unix milliseconds of the most recent authenticated request.
+    #[serde(default)]
+    pub last_seen_ms: u64,
+}
+
+/// All hosts' stats.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ServeStats {
+    #[serde(default)]
+    pub hosts: BTreeMap<String, HostStats>,
+}
+
+// ---------------------------------------------------------------------------
+// Shared wire types (catalog / locate)
+// ---------------------------------------------------------------------------
+
+/// One manifest in the served catalog.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CatalogEntry {
+    pub name: String,
+    /// Snapshot sequence parsed from `NNNNNNNN-<root>.lim`, when conforming.
+    #[serde(default)]
+    pub seq: Option<u64>,
+    /// Manifest root hex parsed from the name, when conforming.
+    #[serde(default)]
+    pub root: Option<String>,
+    pub size: u64,
+}
+
+/// `GET /catalog` reply.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CatalogReply {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub manifests: Vec<CatalogEntry>,
+}
+
+/// `GET`/`POST /locate` request (`POST` body).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocateRequest {
+    pub drops: Vec<String>,
+}
+
+/// `GET`/`POST /locate` reply: drop hex → slab file name.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LocateReply {
+    #[serde(default)]
+    pub drops: BTreeMap<String, String>,
+    #[serde(default)]
+    pub missing: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------
+
+/// A running server handle. Drop (or [`Server::stop`]) shuts it down.
+pub struct Server {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Server {
+    /// Bind and start serving `vault_dir` on `bind` with `config`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates bind, vault setup, and persistence errors.
+    pub fn start(vault_dir: &Path, bind: &str, config: ServeConfig) -> Result<Self> {
+        let ctx = Arc::new(ServerCtx::load(vault_dir, config)?);
+        let listener = TcpListener::bind(bind)
+            .map_err(|e| VaultError::Corrupt(format!("cannot bind {bind}: {e}")))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| VaultError::Corrupt(format!("local_addr: {e}")))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let ctx = Arc::clone(&ctx);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || accept_loop(&listener, &ctx, &stop))
+        };
+        Ok(Self {
+            addr,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    /// The bound socket address (useful with port 0).
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// The endpoint URL for clients.
+    #[must_use]
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Stop accepting and join the accept loop.
+    pub fn stop(&mut self) {
+        if self.stop.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let wake = wake_addr(self.addr);
+        let _ = TcpStream::connect(wake);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Block until the server stops (used by `limnium serve`).
+    pub fn wait(&mut self) {
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn wake_addr(addr: SocketAddr) -> SocketAddr {
+    if addr.ip().is_unspecified() {
+        let ip = if addr.is_ipv6() {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        } else {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        };
+        SocketAddr::new(ip, addr.port())
+    } else {
+        addr
+    }
+}
+
+fn accept_loop(listener: &TcpListener, ctx: &Arc<ServerCtx>, stop: &AtomicBool) {
+    for stream in listener.incoming() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        match stream {
+            Ok(stream) => {
+                let ctx = Arc::clone(ctx);
+                thread::spawn(move || {
+                    let _ = handle_connection(stream, &ctx);
+                });
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+struct ServerCtx {
+    vault_dir: PathBuf,
+    manifests_dir: PathBuf,
+    config: ServeConfig,
+    state: Mutex<State>,
+}
+
+struct State {
+    stats: ServeStats,
+    index: IndexState,
+    catalog: LocalCatalog,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SlabInfo {
+    ordinal: u64,
+    hash: String,
+    #[serde(default)]
+    drops: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct IndexState {
+    vault_id: [u8; 32],
+    slabs: BTreeMap<String, SlabInfo>,
+    drops: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct IndexFile {
+    version: u32,
+    vault_id: String,
+    #[serde(default)]
+    slabs: BTreeMap<String, SlabInfo>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct LocalCatalog {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    snapshots: Vec<SnapshotEntry>,
+}
+
+impl ServerCtx {
+    fn load(vault_dir: &Path, config: ServeConfig) -> Result<Self> {
+        fs::create_dir_all(vault_dir)?;
+        let manifests_dir = vault_dir.join("snapshots");
+        fs::create_dir_all(&manifests_dir)?;
+        let stats_path = vault_dir.join(STATS_FILE);
+        let mut stats: ServeStats = if stats_path.exists() {
+            serde_json::from_slice(&fs::read(&stats_path)?)?
+        } else {
+            ServeStats::default()
+        };
+        for name in config.hosts.keys() {
+            stats.hosts.entry(name.clone()).or_default();
+        }
+        let index = load_index(vault_dir);
+        let catalog = load_local_catalog(&manifests_dir)?;
+        let ctx = Self {
+            vault_dir: vault_dir.to_path_buf(),
+            manifests_dir,
+            config,
+            state: Mutex::new(State {
+                stats,
+                index,
+                catalog,
+            }),
+        };
+        {
+            let guard = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
+            persist_stats(vault_dir, &guard.stats)?;
+            persist_index_files(vault_dir, &guard.index)?;
+            persist_local_catalog(vault_dir, &guard.catalog)?;
+        }
+        Ok(ctx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistence helpers
+// ---------------------------------------------------------------------------
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = unique_temp_path(path);
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn unique_temp_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let name = path
+        .file_name()
+        .map_or_else(|| "tmp".to_string(), |n| n.to_string_lossy().to_string());
+    path.with_file_name(format!(".{name}.tmp-{}-{nanos}-{n}", std::process::id()))
+}
+
+fn persist_stats(vault_dir: &Path, stats: &ServeStats) -> Result<()> {
+    let json = serde_json::to_vec_pretty(stats)?;
+    atomic_write(&vault_dir.join(STATS_FILE), &json)
+}
+
+fn persist_local_catalog(vault_dir: &Path, catalog: &LocalCatalog) -> Result<()> {
+    let json = serde_json::to_vec_pretty(catalog)?;
+    atomic_write(&vault_dir.join("catalog.json"), &json)
+}
+
+fn persist_index_files(vault_dir: &Path, index: &IndexState) -> Result<()> {
+    let file = IndexFile {
+        version: 1,
+        vault_id: hex_lower(&index.vault_id),
+        slabs: index.slabs.clone(),
+    };
+    let json = serde_json::to_vec_pretty(&file)?;
+    atomic_write(&vault_dir.join(INDEX_FILE), &json)?;
+    let mut vi = VaultIndex::with_id(index.vault_id);
+    for (name, info) in &index.slabs {
+        let Some(hash) = decode_hex32(&info.hash) else {
+            continue;
+        };
+        let drops: Vec<[u8; 32]> = info.drops.iter().filter_map(|d| decode_hex32(d)).collect();
+        vi.register_slab(
+            SlabId::new(info.ordinal, hash),
+            VaultSlabRecord {
+                locators: vec![format!("file:{name}")],
+                storage_class: None,
+            },
+            &drops,
+        );
+    }
+    atomic_write(&vault_dir.join("vault.idx"), &vi.serialize())
+}
+
+fn load_index(vault_dir: &Path) -> IndexState {
+    let path = vault_dir.join(INDEX_FILE);
+    if let Ok(text) = fs::read_to_string(&path) {
+        if let Ok(file) = serde_json::from_str::<IndexFile>(&text) {
+            if let Some(vault_id) = decode_hex32(&file.vault_id) {
+                let mut state = IndexState {
+                    vault_id,
+                    slabs: file.slabs,
+                    drops: BTreeMap::new(),
+                };
+                rebuild_drops(&mut state);
+                return state;
+            }
+        }
+    }
+    let mut state = IndexState {
+        vault_id: derive_vault_id(vault_dir),
+        ..IndexState::default()
+    };
+    scan_slabs(vault_dir, &mut state);
+    rebuild_drops(&mut state);
+    state
+}
+
+fn rebuild_drops(state: &mut IndexState) {
+    state.drops.clear();
+    for (name, info) in &state.slabs {
+        for drop in &info.drops {
+            state
+                .drops
+                .entry(drop.clone())
+                .or_insert_with(|| name.clone());
+        }
+    }
+}
+
+/// Rebuild the slab index from slab files already present in the vault
+/// root (used when `serve-index.json` is absent).
+fn scan_slabs(vault_dir: &Path, state: &mut IndexState) {
+    let Ok(entries) = fs::read_dir(vault_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.')
+            || !Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+            || is_reserved_name(&name)
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path()) else {
+            continue;
+        };
+        if let Some(info) = parse_slab_index_info(&bytes) {
+            state.slabs.insert(
+                name,
+                SlabInfo {
+                    ordinal: info.ordinal,
+                    hash: info.hash,
+                    drops: info.drops,
+                },
+            );
+        }
+    }
+}
+
+fn derive_vault_id(vault_dir: &Path) -> [u8; 32] {
+    let mut state: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in vault_dir.to_string_lossy().as_bytes() {
+        state ^= u64::from(*byte);
+        state = state.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut out = [0u8; 32];
+    for lane in 0..4 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        out[lane * 8..lane * 8 + 8].copy_from_slice(&z.to_le_bytes());
+    }
+    out
+}
+
+fn load_local_catalog(manifests_dir: &Path) -> Result<LocalCatalog> {
+    let vault_dir = manifests_dir.parent().unwrap_or_else(|| Path::new("."));
+    let path = vault_dir.join("catalog.json");
+    let mut catalog: LocalCatalog = if path.exists() {
+        serde_json::from_slice(&fs::read(&path)?).unwrap_or_default()
+    } else {
+        LocalCatalog::default()
+    };
+    catalog.version = 1;
+    catalog
+        .snapshots
+        .retain(|entry| manifests_dir.join(&entry.manifest).is_file());
+    let known: BTreeSet<String> = catalog
+        .snapshots
+        .iter()
+        .map(|e| e.manifest.clone())
+        .collect();
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(manifests_dir) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with('.') && !known.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    for name in names {
+        let path = manifests_dir.join(&name);
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let created_ms = file_mtime_ms(&path).unwrap_or_else(now_ms);
+        if let Some(entry) = local_catalog_entry(&name, &bytes, created_ms) {
+            catalog.snapshots.push(entry);
+        }
+    }
+    catalog
+        .snapshots
+        .sort_by(|a, b| (a.seq, &a.manifest).cmp(&(b.seq, &b.manifest)));
+    Ok(catalog)
+}
+
+fn file_mtime_ms(path: &Path) -> Option<u64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let elapsed = modified.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(elapsed.as_millis()).ok()
+}
+
+fn local_catalog_entry(name: &str, manifest: &[u8], created_ms: u64) -> Option<SnapshotEntry> {
+    let stem = name.strip_suffix(".lim")?;
+    let (seq_text, root) = stem.split_once('-')?;
+    let seq = seq_text.parse::<u64>().ok()?;
+    if root.is_empty() {
+        return None;
+    }
+    let mut logical_bytes = 0;
+    let mut regular_files = 0;
+    if let Ok((blob, root_inode)) = parse_manifest(manifest) {
+        if let Ok(summary) = query::size_summary(&blob, root_inode) {
+            logical_bytes = summary.logical_bytes;
+            regular_files = summary.regular_files;
+        }
+    }
+    Some(SnapshotEntry {
+        seq,
+        root: root.to_string(),
+        created_ms,
+        tag: "remote".to_string(),
+        source: String::new(),
+        manifest: name.to_string(),
+        new_slabs: 0,
+        new_drops: 0,
+        logical_bytes,
+        regular_files,
+        duration_ms: 0,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Connection handling
+// ---------------------------------------------------------------------------
+
+struct ParsedRequest {
+    method: String,
+    path: String,
+    query: Vec<(String, String)>,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct Response {
+    status: u16,
+    reason: &'static str,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn new(status: u16, reason: &'static str, content_type: &str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            reason,
+            headers: vec![("Content-Type".to_string(), content_type.to_string())],
+            body,
+        }
+    }
+
+    fn text(status: u16, reason: &'static str, body: impl Into<String>) -> Self {
+        Self::new(
+            status,
+            reason,
+            "text/plain; charset=utf-8",
+            body.into().into_bytes(),
+        )
+    }
+
+    fn json<T: Serialize>(status: u16, reason: &'static str, value: &T) -> Self {
+        let body = match serde_json::to_vec(value) {
+            Ok(bytes) => bytes,
+            Err(_) => b"{}".to_vec(),
+        };
+        Self::new(status, reason, "application/json", body)
+    }
+
+    fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_string(), value.into()));
+        self
+    }
+}
+
+fn handle_connection(stream: TcpStream, ctx: &Arc<ServerCtx>) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(CONNECTION_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+    let req = match read_request(&mut reader, &mut writer) {
+        Ok(req) => req,
+        Err(e) => {
+            let resp = Response::text(400, "Bad Request", format!("malformed request: {e}"));
+            let _ = write_response(&mut writer, &resp);
+            return Ok(());
+        }
+    };
+    let resp = process(&req, ctx);
+    write_response(&mut writer, &resp)
+}
+
+fn read_request(
+    reader: &mut BufReader<TcpStream>,
+    writer: &mut TcpStream,
+) -> std::io::Result<ParsedRequest> {
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "empty connection",
+        ));
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_ascii_uppercase();
+    let target = parts.next().unwrap_or("").to_string();
+    if method.is_empty() || target.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "malformed request line",
+        ));
+    }
+    let (raw_path, raw_query) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target.as_str(), ""),
+    };
+
+    let mut headers = BTreeMap::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "request truncated mid-headers",
+            ));
+        }
+        if line.len() > MAX_HEADER_LINE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "header line too long",
+            ));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+
+    if headers
+        .get("expect")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("100-continue"))
+    {
+        writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        writer.flush()?;
+    }
+
+    let body = if headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        let body = read_chunked_body(reader)?;
+        if body.len() > MAX_BODY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "request body too large",
+            ));
+        }
+        body
+    } else if let Some(len_text) = headers.get("content-length") {
+        let len = len_text.parse::<usize>().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid content-length")
+        })?;
+        if len > MAX_BODY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "request body too large",
+            ));
+        }
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body)?;
+        body
+    } else {
+        Vec::new()
+    };
+
+    Ok(ParsedRequest {
+        method,
+        path: raw_path.to_string(),
+        query: parse_query(raw_query),
+        headers,
+        body,
+    })
+}
+
+fn parse_query(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        out.push((percent_decode(k), percent_decode(v)));
+    }
+    out
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn write_response(stream: &mut TcpStream, resp: &Response) -> std::io::Result<()> {
+    let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
+    let mut has_length = false;
+    for (name, value) in &resp.headers {
+        if name.eq_ignore_ascii_case("content-length") {
+            has_length = true;
+        }
+        let _ = write!(head, "{name}: {value}\r\n");
+    }
+    if !has_length {
+        let _ = write!(head, "Content-Length: {}\r\n", resp.body.len());
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&resp.body)?;
+    stream.flush()
+}
+
+// ---------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------
+
+fn process(req: &ParsedRequest, ctx: &Arc<ServerCtx>) -> Response {
+    if req.method == "GET" && req.path == "/health" {
+        return Response::json(
+            200,
+            "OK",
+            &serde_json::json!({"ok": true, "service": "limnium-serve"}),
+        );
+    }
+    let Some(host) = authenticate(req, &ctx.config) else {
+        return Response::text(401, "Unauthorized", "authentication required")
+            .header("WWW-Authenticate", "Bearer realm=\"limnium\"");
+    };
+    let resp = route(req, ctx, &host);
+    record_request(ctx, &host, &resp);
+    resp
+}
+
+fn authenticate(req: &ParsedRequest, config: &ServeConfig) -> Option<String> {
+    let header = req.headers.get("authorization")?;
+    let (scheme, token) = header.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    config.host_for_token(token.trim())
+}
+
+fn record_request(ctx: &ServerCtx, host: &str, resp: &Response) {
+    let mut state = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = state.stats.hosts.entry(host.to_string()).or_default();
+    entry.requests = entry.requests.saturating_add(1);
+    entry.last_seen_ms = now_ms();
+    entry.bytes_served = entry.bytes_served.saturating_add(resp.body.len() as u64);
+    let _ = persist_stats(&ctx.vault_dir, &state.stats);
+}
+
+fn route(req: &ParsedRequest, ctx: &Arc<ServerCtx>, host: &str) -> Response {
+    if req.method == "DELETE" {
+        return Response::text(
+            405,
+            "Method Not Allowed",
+            "append-only vault: DELETE is not permitted",
+        )
+        .header("Allow", "GET, PUT");
+    }
+    let trimmed = req.path.trim_start_matches('/');
+    let parts: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+    match (req.method.as_str(), parts.as_slice()) {
+        ("GET", ["catalog"]) => catalog_response(ctx),
+        ("GET", ["index"]) => index_response(ctx),
+        ("GET", ["locate"]) => {
+            let drops: Vec<String> = req
+                .query
+                .iter()
+                .filter(|(k, _)| k == "drop")
+                .map(|(_, v)| v.clone())
+                .collect();
+            locate_response(ctx, &drops)
+        }
+        ("POST", ["locate"]) => match parse_locate_request(&req.body) {
+            Ok(drops) => locate_response(ctx, &drops),
+            Err(e) => Response::text(400, "Bad Request", format!("invalid locate request: {e}")),
+        },
+        ("GET", ["slabs", name]) => {
+            if !is_safe_name(name) || is_reserved_name(name) {
+                return Response::text(404, "Not Found", "not found");
+            }
+            serve_static_file(&ctx.vault_dir.join(name), &req.headers)
+        }
+        ("GET", ["manifests", name]) => {
+            if !is_safe_name(name) {
+                return Response::text(404, "Not Found", "not found");
+            }
+            serve_static_file(&ctx.manifests_dir.join(name), &req.headers)
+        }
+        ("PUT", ["slabs", name]) => put_object(ctx, host, ObjectKind::Slab, name, &req.body),
+        ("PUT", ["manifests", name]) => {
+            put_object(ctx, host, ObjectKind::Manifest, name, &req.body)
+        }
+        (_, ["slabs" | "manifests", ..]) => {
+            Response::text(405, "Method Not Allowed", "method not allowed")
+                .header("Allow", "GET, PUT")
+        }
+        _ => Response::text(404, "Not Found", "no such endpoint"),
+    }
+}
+
+fn is_safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 160
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn is_reserved_name(name: &str) -> bool {
+    matches!(
+        name,
+        "vault.idx" | "vault.wal" | "vault.lock" | "vault.sock" | "catalog.json" | "journal.log"
+    ) || name == SERVE_CONFIG_FILE
+        || name == STATS_FILE
+        || name == INDEX_FILE
+        || name.starts_with("serve.")
+        || name.starts_with("vault.")
+}
+
+fn catalog_response(ctx: &ServerCtx) -> Response {
+    match read_catalog_entries(&ctx.manifests_dir) {
+        Ok(manifests) => Response::json(
+            200,
+            "OK",
+            &CatalogReply {
+                version: 1,
+                manifests,
+            },
+        ),
+        Err(e) => Response::text(500, "Internal Server Error", format!("catalog: {e}")),
+    }
+}
+
+fn read_catalog_entries(manifests_dir: &Path) -> std::io::Result<Vec<CatalogEntry>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(manifests_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let size = entry.metadata()?.len();
+        let (seq, root) = parse_manifest_name(&name);
+        entries.push(CatalogEntry {
+            name,
+            seq,
+            root,
+            size,
+        });
+    }
+    entries.sort_by(|a, b| (a.seq.unwrap_or(0), &a.name).cmp(&(b.seq.unwrap_or(0), &b.name)));
+    Ok(entries)
+}
+
+fn parse_manifest_name(name: &str) -> (Option<u64>, Option<String>) {
+    let Some(stem) = name.strip_suffix(".lim") else {
+        return (None, None);
+    };
+    let Some((seq_text, root)) = stem.split_once('-') else {
+        return (None, None);
+    };
+    let seq = seq_text.parse::<u64>().ok();
+    let root = if !root.is_empty() && root.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(root.to_string())
+    } else {
+        None
+    };
+    (seq, root)
+}
+
+fn index_response(ctx: &ServerCtx) -> Response {
+    let state = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let slabs: Vec<&String> = state.index.slabs.keys().collect();
+    Response::json(
+        200,
+        "OK",
+        &serde_json::json!({
+            "version": 1,
+            "drops": state.index.drops,
+            "slabs": slabs,
+        }),
+    )
+}
+
+fn parse_locate_request(body: &[u8]) -> std::result::Result<Vec<String>, String> {
+    if let Ok(list) = serde_json::from_slice::<Vec<String>>(body) {
+        return Ok(list);
+    }
+    serde_json::from_slice::<LocateRequest>(body)
+        .map(|r| r.drops)
+        .map_err(|e| e.to_string())
+}
+
+fn locate_response(ctx: &ServerCtx, drops: &[String]) -> Response {
+    let state = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut reply = LocateReply::default();
+    for drop in drops {
+        let key = drop.trim().to_ascii_lowercase();
+        if let Some(slab) = state.index.drops.get(&key) {
+            reply.drops.insert(key, slab.clone());
+        } else {
+            reply.missing.push(key);
+        }
+    }
+    Response::json(200, "OK", &reply)
+}
+
+// ---------------------------------------------------------------------------
+// Static file serving with Range
+// ---------------------------------------------------------------------------
+
+enum RangeParse {
+    Ignore,
+    Unsatisfiable,
+    Range(u64, u64),
+}
+
+fn parse_range_header(header: &str, total: u64) -> RangeParse {
+    let Some(specs) = header.trim().strip_prefix("bytes=") else {
+        return RangeParse::Ignore;
+    };
+    let spec = specs.split(',').next().unwrap_or("").trim();
+    let Some((start_text, end_text)) = spec.split_once('-') else {
+        return RangeParse::Unsatisfiable;
+    };
+    if total == 0 {
+        return RangeParse::Unsatisfiable;
+    }
+    let start_text = start_text.trim();
+    let end_text = end_text.trim();
+    if start_text.is_empty() {
+        let Ok(suffix) = end_text.parse::<u64>() else {
+            return RangeParse::Unsatisfiable;
+        };
+        if suffix == 0 {
+            return RangeParse::Unsatisfiable;
+        }
+        return RangeParse::Range(total.saturating_sub(suffix), total - 1);
+    }
+    let Ok(start) = start_text.parse::<u64>() else {
+        return RangeParse::Unsatisfiable;
+    };
+    if start >= total {
+        return RangeParse::Unsatisfiable;
+    }
+    let end = if end_text.is_empty() {
+        total - 1
+    } else {
+        let Ok(end_raw) = end_text.parse::<u64>() else {
+            return RangeParse::Unsatisfiable;
+        };
+        if end_raw < start {
+            return RangeParse::Unsatisfiable;
+        }
+        end_raw.min(total - 1)
+    };
+    RangeParse::Range(start, end)
+}
+
+fn serve_static_file(path: &Path, headers: &BTreeMap<String, String>) -> Response {
+    let Ok(meta) = fs::metadata(path) else {
+        return Response::text(404, "Not Found", "not found");
+    };
+    if !meta.is_file() {
+        return Response::text(404, "Not Found", "not found");
+    }
+    let total = meta.len();
+    if let Some(range_header) = headers.get("range") {
+        match parse_range_header(range_header, total) {
+            RangeParse::Range(start, end) => {
+                return read_range_response(path, start, end, total);
+            }
+            RangeParse::Unsatisfiable => {
+                return Response::text(416, "Range Not Satisfiable", "range not satisfiable")
+                    .header("Content-Range", format!("bytes */{total}"));
+            }
+            RangeParse::Ignore => {}
+        }
+    }
+    let body = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => return Response::text(500, "Internal Server Error", format!("read: {e}")),
+    };
+    Response::new(200, "OK", "application/octet-stream", body).header("Accept-Ranges", "bytes")
+}
+
+fn read_range_response(path: &Path, start: u64, end: u64, total: u64) -> Response {
+    let len = end - start + 1;
+    let Ok(len_us) = usize::try_from(len) else {
+        return Response::text(416, "Range Not Satisfiable", "range too large");
+    };
+    let Ok(mut file) = File::open(path) else {
+        return Response::text(500, "Internal Server Error", "open failed");
+    };
+    if let Err(e) = file.seek(SeekFrom::Start(start)) {
+        return Response::text(500, "Internal Server Error", format!("seek: {e}"));
+    }
+    let mut buf = vec![0u8; len_us];
+    if let Err(e) = file.read_exact(&mut buf) {
+        return Response::text(500, "Internal Server Error", format!("read: {e}"));
+    }
+    Response::new(206, "Partial Content", "application/octet-stream", buf)
+        .header("Accept-Ranges", "bytes")
+        .header("Content-Range", format!("bytes {start}-{end}/{total}"))
+}
+
+// ---------------------------------------------------------------------------
+// Append-only PUT
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum ObjectKind {
+    Slab,
+    Manifest,
+}
+
+struct ParsedSlabInfo {
+    ordinal: u64,
+    hash: String,
+    drops: Vec<String>,
+}
+
+fn parse_slab_index_info(body: &[u8]) -> Option<ParsedSlabInfo> {
+    let view = limnifs_core::parse_slab(body).ok()?;
+    let slab_id = view.header().slab_id;
+    let drops = view
+        .drop_records()
+        .iter()
+        .map(|record| hex_lower(record.drop_id.as_bytes()))
+        .collect();
+    Some(ParsedSlabInfo {
+        ordinal: slab_id.ordinal,
+        hash: hex_lower(&slab_id.hash),
+        drops,
+    })
+}
+
+fn put_object(ctx: &ServerCtx, host: &str, kind: ObjectKind, name: &str, body: &[u8]) -> Response {
+    if !is_safe_name(name) {
+        return Response::text(400, "Bad Request", format!("invalid object name: {name}"));
+    }
+    if matches!(kind, ObjectKind::Slab) && is_reserved_name(name) {
+        return Response::text(400, "Bad Request", format!("reserved object name: {name}"));
+    }
+    let dir = match kind {
+        ObjectKind::Slab => &ctx.vault_dir,
+        ObjectKind::Manifest => &ctx.manifests_dir,
+    };
+    let final_path = dir.join(name);
+    let tmp = unique_temp_path(&final_path);
+    if let Err(e) = write_temp(&tmp, body) {
+        let _ = fs::remove_file(&tmp);
+        return Response::text(500, "Internal Server Error", format!("stage {name}: {e}"));
+    }
+    let parsed_slab = match kind {
+        ObjectKind::Slab => parse_slab_index_info(body),
+        ObjectKind::Manifest => None,
+    };
+    let catalog_entry = match kind {
+        ObjectKind::Manifest => local_catalog_entry(name, body, now_ms()),
+        ObjectKind::Slab => None,
+    };
+
+    let mut state = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if final_path.exists() {
+        let _ = fs::remove_file(&tmp);
+        return existing_object_response(&final_path, name, body);
+    }
+    if let Some(resp) = quota_response(ctx, &state, host, body.len(), &tmp) {
+        return resp;
+    }
+    if let Err(e) = fs::rename(&tmp, &final_path) {
+        let _ = fs::remove_file(&tmp);
+        return Response::text(500, "Internal Server Error", format!("store {name}: {e}"));
+    }
+    {
+        let entry = state.stats.hosts.entry(host.to_string()).or_default();
+        entry.stored_bytes = entry.stored_bytes.saturating_add(body.len() as u64);
+    }
+    let payload = serde_json::json!({"stored": name, "bytes": body.len(), "created": true});
+    match kind {
+        ObjectKind::Slab => {
+            if let Err(e) = apply_slab_index(ctx, &mut state, name, parsed_slab) {
+                return Response::text(500, "Internal Server Error", format!("index: {e}"));
+            }
+            Response::json(201, "Created", &payload)
+        }
+        ObjectKind::Manifest => {
+            if let Some(entry) = catalog_entry {
+                if !state
+                    .catalog
+                    .snapshots
+                    .iter()
+                    .any(|e| e.manifest == entry.manifest)
+                {
+                    state.catalog.snapshots.push(entry);
+                    state
+                        .catalog
+                        .snapshots
+                        .sort_by(|a, b| (a.seq, &a.manifest).cmp(&(b.seq, &b.manifest)));
+                    if let Err(e) = persist_local_catalog(&ctx.vault_dir, &state.catalog) {
+                        return Response::text(
+                            500,
+                            "Internal Server Error",
+                            format!("catalog: {e}"),
+                        );
+                    }
+                }
+            }
+            Response::json(201, "Created", &payload)
+        }
+    }
+}
+
+fn write_temp(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(body)?;
+    file.flush()?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn existing_object_response(path: &Path, name: &str, body: &[u8]) -> Response {
+    let existing = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Response::text(
+                500,
+                "Internal Server Error",
+                format!("read existing {name}: {e}"),
+            );
+        }
+    };
+    if existing == body {
+        Response::json(
+            200,
+            "OK",
+            &serde_json::json!({"stored": name, "created": false}),
+        )
+    } else {
+        Response::text(
+            409,
+            "Conflict",
+            format!("append-only: {name} already exists with different bytes"),
+        )
+    }
+}
+
+fn quota_response(
+    ctx: &ServerCtx,
+    state: &State,
+    host: &str,
+    incoming: usize,
+    tmp: &Path,
+) -> Option<Response> {
+    let quota = ctx.config.quota_for(host)?;
+    let used = state.stats.hosts.get(host).map_or(0, |s| s.stored_bytes);
+    if used.saturating_add(incoming as u64) <= quota {
+        return None;
+    }
+    let _ = fs::remove_file(tmp);
+    Some(Response::text(
+        403,
+        "Forbidden",
+        format!("quota exceeded for host {host}: {used} + {incoming} > {quota}"),
+    ))
+}
+
+fn apply_slab_index(
+    ctx: &ServerCtx,
+    state: &mut State,
+    name: &str,
+    info: Option<ParsedSlabInfo>,
+) -> Result<()> {
+    let Some(info) = info else {
+        return Ok(());
+    };
+    for drop in &info.drops {
+        state
+            .index
+            .drops
+            .entry(drop.clone())
+            .or_insert_with(|| name.to_string());
+    }
+    state.index.slabs.insert(
+        name.to_string(),
+        SlabInfo {
+            ordinal: info.ordinal,
+            hash: info.hash,
+            drops: info.drops,
+        },
+    );
+    persist_index_files(&ctx.vault_dir, &state.index)
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in text.as_bytes().chunks_exact(2).enumerate() {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out[i] = (hi * 16 + lo) as u8;
+    }
+    Some(out)
+}
+
+/// Parse a CLI `--token name=token[:quota_bytes]` spec into
+/// `(name, HostConfig)`. Also used by tests/tools.
+///
+/// # Errors
+///
+/// Returns [`VaultError::Corrupt`] for malformed specs.
+pub fn parse_token_spec(spec: &str) -> Result<(String, HostConfig)> {
+    let Some((name, rest)) = spec.split_once('=') else {
+        return Err(VaultError::Corrupt(format!(
+            "invalid --token spec (want name=token[:quota_bytes]): {spec}"
+        )));
+    };
+    let (token, quota) = match rest.split_once(':') {
+        Some((t, q)) => {
+            let quota = q
+                .parse::<u64>()
+                .map_err(|_| VaultError::Corrupt(format!("invalid quota in --token: {q}")))?;
+            (t, Some(quota))
+        }
+        None => (rest, None),
+    };
+    if name.is_empty() || token.is_empty() {
+        return Err(VaultError::Corrupt(format!(
+            "invalid --token spec (empty name or token): {spec}"
+        )));
+    }
+    Ok((
+        name.to_string(),
+        HostConfig {
+            token: token.to_string(),
+            quota_bytes: quota,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_names_reject_traversal() {
+        assert!(is_safe_name("slab-0-deadbeef.bin"));
+        assert!(is_safe_name("00000001-abc.lim"));
+        assert!(!is_safe_name(""));
+        assert!(!is_safe_name("../evil"));
+        assert!(!is_safe_name("a/b"));
+        assert!(!is_safe_name(".hidden"));
+        assert!(!is_safe_name("bad name"));
+    }
+
+    #[test]
+    fn reserved_names_block_config_files() {
+        assert!(is_reserved_name("serve.json"));
+        assert!(is_reserved_name("vault.idx"));
+        assert!(is_reserved_name("catalog.json"));
+        assert!(!is_reserved_name("slab-0-abc.bin"));
+    }
+
+    #[test]
+    fn range_parsing_cases() {
+        match parse_range_header("bytes=0-9", 20) {
+            RangeParse::Range(0, 9) => {}
+            _ => panic!("expected 0-9"),
+        }
+        match parse_range_header("bytes=5-", 20) {
+            RangeParse::Range(5, 19) => {}
+            _ => panic!("expected 5-19"),
+        }
+        match parse_range_header("bytes=-5", 20) {
+            RangeParse::Range(15, 19) => {}
+            _ => panic!("expected 15-19"),
+        }
+        match parse_range_header("bytes=5-100", 20) {
+            RangeParse::Range(5, 19) => {}
+            _ => panic!("expected clamp 5-19"),
+        }
+        match parse_range_header("bytes=20-", 20) {
+            RangeParse::Unsatisfiable => {}
+            _ => panic!("expected unsatisfiable"),
+        }
+        match parse_range_header("bytes=9-2", 20) {
+            RangeParse::Unsatisfiable => {}
+            _ => panic!("expected unsatisfiable"),
+        }
+    }
+
+    #[test]
+    fn token_spec_parses_quota() {
+        let (name, host) = parse_token_spec("laptop=abc123:5000").unwrap();
+        assert_eq!(name, "laptop");
+        assert_eq!(host.token, "abc123");
+        assert_eq!(host.quota_bytes, Some(5000));
+        let (name, host) = parse_token_spec("work=tok").unwrap();
+        assert_eq!(name, "work");
+        assert_eq!(host.quota_bytes, None);
+        assert!(parse_token_spec("broken").is_err());
+    }
+
+    #[test]
+    fn manifest_name_parsing() {
+        let (seq, root) = parse_manifest_name("00000001-deadbeef.lim");
+        assert_eq!(seq, Some(1));
+        assert_eq!(root.as_deref(), Some("deadbeef"));
+        assert_eq!(parse_manifest_name("arbitrary.lim"), (None, None));
+    }
+}

@@ -5,19 +5,24 @@
 //! the CLI and the daemon (`limniumd`) expose the same functions; the
 //! GUI consumes the daemon's IPC, never this crate directly.
 
+pub mod agent;
 pub mod consolidate;
 pub mod cost;
 pub mod error;
+pub mod http;
 mod journal;
 mod lock;
 pub mod parity;
+pub mod remote;
 pub mod restore;
 pub mod retention;
+pub mod serve;
 pub mod sparse;
 pub mod tierpolicy;
 pub mod vault;
 pub mod vault_config;
 
+pub use agent::{run_agent, AgentOptions, AgentReport};
 pub use consolidate::{
     analyze, merge, reconstruct, AnalyzeReport, ClusterDecision, ExactGroup, FileMember,
     MergePolicy, MergeReport, NearCluster, Provenance, ReconstructEntry, ReconstructPlan,
@@ -26,7 +31,9 @@ pub use cost::{ClassPrice, PriceTable};
 pub use error::{Result, VaultError};
 pub use journal::ChangeJournal;
 pub use parity::{ParityCreateReport, RepairReport};
+pub use remote::{restore_remote, RemoteRestoreReport};
 pub use retention::{keep_set, path_matches, PathRule, RetentionPolicy};
+pub use serve::{HostConfig, ServeConfig, Server};
 pub use sparse::{ExportSlab, SparsebundleReport};
 pub use tierpolicy::{
     plan_tiering, summarize, warm_back, TierApplyReport, TierClass, TierCostProjection,

@@ -11,7 +11,6 @@ use limnifs_core::inode::ContentHandle;
 use limnifs_core::metadata::MetadataBlob;
 use limnifs_core::query::{self, PathEntry};
 use limnifs_core::slab_source::SlabSource;
-use limnifs_core::vault::VaultSlabSource;
 
 use crate::error::{Result, VaultError};
 
@@ -32,7 +31,7 @@ pub(crate) fn materialize(
     blob: &MetadataBlob,
     paths: &BTreeMap<PathBuf, PathEntry>,
     prefix: &Path,
-    source: &VaultSlabSource,
+    source: &dyn SlabSource,
     dest: &Path,
     overwrite: bool,
     mut progress: impl FnMut(u64, u64),
@@ -112,7 +111,7 @@ pub(crate) fn materialize(
 fn write_sliced(
     out_path: &Path,
     slices: &[limnifs_core::inode::SliceRef],
-    source: &VaultSlabSource,
+    source: &dyn SlabSource,
     report: &mut RestoreReport,
 ) -> Result<()> {
     let file = File::create(out_path)?;
