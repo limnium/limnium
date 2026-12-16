@@ -647,4 +647,28 @@ mod tests {
             "oldest verified is last: {ordered:?}"
         );
     }
+    #[test]
+    fn retrieval_volume_prices_with_the_shared_price_table() {
+        let prices = PriceTable::indicative();
+        let hot = RetrievalVolume {
+            hot_bytes: 1_000_000_000,
+            hot_requests: 1_000,
+            ..RetrievalVolume::default()
+        };
+        assert!(
+            hot.cost_usd(&prices).abs() < 1e-12,
+            "hot/local retrieval is free under the indicative table"
+        );
+        assert!(hot.local_only(), "hot-only volume is local");
+        let cold = RetrievalVolume {
+            cold_bytes: 1_000_000_000,
+            cold_requests: 1_000,
+            ..RetrievalVolume::default()
+        };
+        assert!(
+            (cold.cost_usd(&prices) - 0.0205).abs() < 1e-12,
+            "cold retrieval uses PriceTable (per-GB + per-1k requests)"
+        );
+        assert!(!cold.local_only(), "cold volume is not local-only");
+    }
 }
