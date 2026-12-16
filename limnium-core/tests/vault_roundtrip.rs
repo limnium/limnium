@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use limnium_core::{SnapshotOptions, Vault, VaultError};
+use limnium_core::{SnapshotOptions, SnapshotProgress, Vault, VaultError};
 
 fn workdir(name: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -749,19 +749,14 @@ fn frame_level_verify_reports_seekable_drops_and_is_deterministic() {
     let report = vault.verify_frames(None, None, 8).expect("frame audit");
     assert_eq!(report.snapshot, 1);
     assert!(report.failed_frames.is_empty(), "{report:?}");
+    // limnifs-write 0.3.67 emits LMSK v2 containers with per-frame
+    // BLAKE3 commitments — the seekable drop is really audited.
     assert!(
-        report.drops_audited + report.not_auditable >= 1,
-        "sampled drop must be audited or explicitly not-auditable: {report:?}"
+        report.drops_audited >= 1,
+        "expected audited LMSK v2 drops: {report:?}"
     );
-    if report.drops_audited > 0 {
-        // The engine wrote LMSK v2 containers with per-frame commitments.
-        assert!(report.frames_verified >= 1, "{report:?}");
-        assert!(report.plaintext_bytes > 0, "{report:?}");
-    } else {
-        // limnifs-write 0.3.66 emits LMSK v1 containers (no per-frame
-        // commitments): the drop is reported, never silently skipped.
-        assert!(report.not_auditable >= 1, "{report:?}");
-    }
+    assert!(report.frames_verified >= 1, "{report:?}");
+    assert!(report.plaintext_bytes > 0, "{report:?}");
 
     // Deterministic per seed: the same sample yields the same report.
     let a = vault
@@ -777,4 +772,170 @@ fn frame_level_verify_reports_seekable_drops_and_is_deterministic() {
 
     // Unknown snapshot is an error, not an empty audit.
     assert!(vault.verify_frames(Some(99), None, 8).is_err());
+}
+
+#[test]
+fn frame_level_verify_reports_corrupted_v2_frame() {
+    use limnifs_core::seekable::{parse_seek_footer, DROP_FLAG_SEEKABLE, SEEKABLE_VERSION_V2};
+
+    let work = workdir("frame-corrupt");
+    let vault_dir = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("tree");
+    let text = "The quick brown fox jumps over the lazy limnium lake. ".repeat(60_000);
+    std::fs::write(src.join("big.txt"), text).expect("data");
+
+    let mut vault = Vault::open(&vault_dir).expect("open");
+    let opts = SnapshotOptions {
+        avg_chunk_size: Some(2 * 1024 * 1024),
+        ..SnapshotOptions::default()
+    };
+    vault.snapshot(&src, "big", &opts).expect("snap");
+
+    // Clean baseline: the v2 container audits with no failures.
+    let clean = vault.verify_frames(None, None, 8).expect("clean audit");
+    assert!(clean.drops_audited >= 1, "{clean:?}");
+    assert!(clean.failed_frames.is_empty(), "{clean:?}");
+
+    // Corrupt one byte inside a real LMSK v2 seekable drop container:
+    // the container start is frame 0's body.
+    let mut damaged_drop = None;
+    for slab in slab_files(&vault_dir) {
+        let mut bytes = std::fs::read(&slab).expect("read slab");
+        let view = limnifs_core::slab_reader::parse_slab(&bytes).expect("slab view");
+        let solid = view.solid_window_offset();
+        let target = view
+            .drop_records()
+            .iter()
+            .filter(|r| r.flags & DROP_FLAG_SEEKABLE != 0)
+            .find_map(|r| {
+                let start = solid + r.offset_in_window as usize;
+                let end = start + r.len_in_window as usize;
+                let container = bytes.get(start..end)?;
+                let footer = parse_seek_footer(container).ok()?;
+                (footer.version >= SEEKABLE_VERSION_V2).then(|| (r.drop_id.to_text(), start))
+            });
+        if let Some((drop_text, start)) = target {
+            bytes[start] ^= 0xFF;
+            std::fs::write(&slab, &bytes).expect("write damaged slab");
+            damaged_drop = Some(drop_text);
+            break;
+        }
+    }
+    let damaged_drop = damaged_drop.expect("expected a v2 seekable drop container");
+
+    // The frame audit catches the corruption: the failed frame names
+    // the drop id and frame index without auditing unreadable state.
+    let report = vault
+        .verify_frames(None, None, 4_096)
+        .expect("damaged audit");
+    assert!(report.drops_audited >= 1, "{report:?}");
+    assert!(
+        report
+            .failed_frames
+            .iter()
+            .any(|f| f.contains(&damaged_drop) && f.contains(": frame ")),
+        "expected a failed frame for {damaged_drop}: {report:?}"
+    );
+}
+
+#[test]
+fn snapshot_progress_is_monotonic_and_cancel_leaves_vault_usable() {
+    let work = workdir("progress");
+    let vault_dir = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("tree");
+    // More files than one engine progress batch (64), so the callback
+    // reports batch boundaries as well as start and completion.
+    let mut expected_bytes = 0u64;
+    for i in 0..70u64 {
+        let bytes = pattern(8192, (i % 200) as u8);
+        expected_bytes += bytes.len() as u64;
+        std::fs::write(src.join(format!("f{i}.bin")), bytes).expect("write");
+    }
+
+    let mut vault = Vault::open(&vault_dir).expect("open vault");
+    let opts = SnapshotOptions::default();
+
+    let mut seen: Vec<SnapshotProgress> = Vec::new();
+    let entry = vault
+        .snapshot_with_progress(&src, "first", &opts, &mut |progress| {
+            seen.push(progress);
+            true
+        })
+        .expect("progress snapshot");
+    assert_eq!(entry.seq, 1);
+    assert!(!seen.is_empty(), "progress callback must fire");
+    assert_eq!(seen[0].files_done, 0);
+    assert_eq!(seen[0].files_total, 70);
+    assert_eq!(seen[0].bytes_total, expected_bytes);
+    let last = seen.last().expect("progress report");
+    assert_eq!(last.files_done, 70);
+    assert_eq!(last.bytes_done, expected_bytes);
+    for pair in seen.windows(2) {
+        assert!(
+            pair[1].files_done >= pair[0].files_done,
+            "files_done must be monotonic: {seen:?}"
+        );
+        assert!(
+            pair[1].bytes_done >= pair[0].bytes_done,
+            "bytes_done must be monotonic: {seen:?}"
+        );
+        assert_eq!(pair[1].files_total, pair[0].files_total, "{seen:?}");
+        assert_eq!(pair[1].bytes_total, pair[0].bytes_total, "{seen:?}");
+    }
+
+    // Serializable for IPC with the exact status-reply field names.
+    let json = serde_json::to_value(seen[0]).expect("progress serializes");
+    assert_eq!(json["files_done"], 0);
+    assert_eq!(json["files_total"], 70);
+    assert!(json["bytes_done"].is_u64(), "{json}");
+    assert!(json["bytes_total"].is_u64(), "{json}");
+
+    // New work, then cancel from the progress callback at the first
+    // callback reporting completed files.
+    for i in 0..70u64 {
+        std::fs::write(
+            src.join(format!("new{i}.bin")),
+            pattern(8192, (i + 90) as u8),
+        )
+        .expect("write new");
+    }
+    let mut calls = 0usize;
+    let err = vault
+        .snapshot_with_progress(&src, "cancel-me", &opts, &mut |progress| {
+            calls += 1;
+            progress.files_done == 0
+        })
+        .expect_err("cancelled snapshot must error");
+    assert!(matches!(err, VaultError::Cancelled), "{err:?}");
+    assert!(calls >= 2, "callback saw start and a completed-file report");
+
+    // Nothing was committed: catalog, manifests and snapshot count intact.
+    assert_eq!(vault.snapshots().len(), 1);
+    assert_eq!(vault.latest().map(|e| e.seq), Some(1));
+    let manifest_files = std::fs::read_dir(vault_dir.join("snapshots"))
+        .expect("snapshots dir")
+        .filter_map(Result::ok)
+        .count();
+    assert_eq!(manifest_files, 1, "no manifest written for a cancelled run");
+
+    // Prior snapshot stays intact and restorable.
+    let restored = work.join("restored");
+    vault.restore(1, None, &restored, false).expect("restore 1");
+    for i in 0..70u64 {
+        assert_eq!(
+            std::fs::read(restored.join(format!("f{i}.bin"))).expect("restored"),
+            pattern(8192, (i % 200) as u8)
+        );
+    }
+
+    // The vault stays usable: a fresh snapshot succeeds as seq 2.
+    let next = vault
+        .snapshot(&src, "after-cancel", &opts)
+        .expect("snapshot after cancel");
+    assert_eq!(next.seq, 2);
+    assert_eq!(next.regular_files, 140);
+    let verify = vault.verify(None, None).expect("verify after cancel");
+    assert!(verify.failed.is_empty(), "{verify:?}");
 }

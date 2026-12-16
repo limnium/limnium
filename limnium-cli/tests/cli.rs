@@ -237,16 +237,27 @@ fn daemon_serves_ipc_and_schedules() {
     let ping = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Ping).expect("ping");
     assert!(ping.ok);
 
-    let status =
-        limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Status).expect("status");
-    assert!(status.ok);
-    // The daemon snapshots each source immediately on start.
-    let initial = status
-        .result
-        .as_ref()
-        .and_then(|v| v["snapshots"].as_u64())
-        .expect("snapshot count");
-    assert!(initial >= 1, "daemon must snapshot on start, saw {initial}");
+    // The daemon snapshots each source immediately on start. Status
+    // stays responsive while that snapshot runs (cached counts plus
+    // `in_progress`), so wait for the snapshot to land.
+    let initial = loop {
+        let status =
+            limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Status).expect("status");
+        assert!(status.ok);
+        let count = status
+            .result
+            .as_ref()
+            .and_then(|v| v["snapshots"].as_u64())
+            .expect("snapshot count");
+        if count >= 1 {
+            break count;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon must snapshot on start, saw {count}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
 
     // Request another backup, wait for it to land.
     let backup =
@@ -1213,4 +1224,162 @@ fn backup_accepts_engine_profile_and_rejects_unknown() {
         .output()
         .expect("spawn");
     assert!(!bad.status.success(), "unknown profile must fail cleanly");
+}
+
+/// Snapshot count from the daemon's `Snapshots` reply.
+#[cfg(unix)]
+fn snapshot_count(vault: &Path) -> u64 {
+    let reply =
+        limnium_cli::ipc::call(vault, &limnium_cli::ipc::Request::Snapshots).expect("snapshots");
+    reply
+        .result
+        .and_then(|v| v.as_array().map(|a| a.len() as u64))
+        .unwrap_or(0)
+}
+
+/// Poll `Status` until a snapshot reports non-zero total files;
+/// returns the observed `progress` object.
+#[cfg(unix)]
+fn wait_for_progress(vault: &Path, deadline: Instant) -> serde_json::Value {
+    while Instant::now() < deadline {
+        let status =
+            limnium_cli::ipc::call(vault, &limnium_cli::ipc::Request::Status).expect("status");
+        assert!(status.ok, "{status:?}");
+        let value = status.result.expect("status result");
+        let in_progress = &value["in_progress"];
+        if in_progress.is_object() {
+            let progress = &in_progress["progress"];
+            assert!(
+                progress.is_object(),
+                "in_progress must carry progress: {in_progress}"
+            );
+            if progress["files_total"].as_u64().unwrap_or(0) > 0 {
+                assert!(progress["files_done"].is_u64(), "{progress}");
+                assert!(progress["bytes_done"].is_u64(), "{progress}");
+                assert!(progress["bytes_total"].is_u64(), "{progress}");
+                return progress.clone();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("Status must carry live snapshot progress");
+}
+
+/// Wait until Status reports no in-flight snapshot.
+#[cfg(unix)]
+fn wait_for_idle(vault: &Path, deadline: Instant) {
+    loop {
+        let status =
+            limnium_cli::ipc::call(vault, &limnium_cli::ipc::Request::Status).expect("status");
+        let value = status.result.expect("status result");
+        if !value["in_progress"].is_object() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "in-flight state never cleared");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Live progress in Status while a snapshot runs, plus a cancel that
+/// stops the run without committing a snapshot and leaves the vault
+/// usable (#57).
+#[cfg(unix)]
+#[test]
+fn daemon_reports_progress_and_cancels_snapshot() {
+    let work = workdir("dprog");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    let hold = work.join("hold-progress");
+    std::fs::create_dir_all(&src).expect("tree");
+    std::fs::write(src.join("seed.bin"), payload(200_000, 1)).expect("seed");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_limniumd"))
+        .args([
+            "--vault",
+            vault.to_str().expect("utf8"),
+            "--source",
+            src.to_str().expect("utf8"),
+            "--rpo",
+            "3600",
+        ])
+        .env("LIMNIUM_TEST_PROGRESS_HOLD_FILE", &hold)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn limniumd");
+    let socket = limnium_cli::ipc::socket_path(&vault);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "daemon never opened its socket");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Wait for the daemon's startup snapshot.
+    while snapshot_count(&vault) < 1 {
+        assert!(Instant::now() < deadline, "daemon never snapshotted");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let base = snapshot_count(&vault);
+
+    // Fresh work; the test hold file makes the engine progress
+    // callback wait for the cancel so the integration test is
+    // deterministic under any scheduler load.
+    for i in 0..128u16 {
+        std::fs::write(
+            src.join(format!("batch{i}.bin")),
+            payload(32_000, (i % 200) as u8 + 2),
+        )
+        .expect("write batch");
+    }
+    std::fs::write(&hold, b"hold").expect("hold file");
+    let backup =
+        limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Backup).expect("backup request");
+    assert!(backup.ok);
+
+    let observed = wait_for_progress(&vault, deadline);
+    assert!(
+        observed["files_total"].as_u64().unwrap_or(0) >= 128,
+        "{observed}"
+    );
+
+    // Cancel the in-flight snapshot.
+    let cancel =
+        limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::CancelBackup).expect("cancel");
+    assert!(cancel.ok, "{cancel:?}");
+    assert_eq!(cancel.result.expect("cancel result")["cancelled"], true);
+
+    // The daemon clears in-flight state; the cancelled run committed
+    // nothing.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    wait_for_idle(&vault, deadline);
+    assert_eq!(
+        snapshot_count(&vault),
+        base,
+        "cancelled snapshot must not commit"
+    );
+    std::fs::remove_file(&hold).expect("release hold");
+
+    // Nothing in flight: cancel is honest, and the vault still backs up.
+    let cancel = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::CancelBackup)
+        .expect("cancel idle");
+    assert_eq!(cancel.result.expect("cancel result")["cancelled"], false);
+
+    let backup = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Backup)
+        .expect("backup after cancel");
+    assert!(backup.ok);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while snapshot_count(&vault) <= base {
+        assert!(Instant::now() < deadline, "vault unusable after cancel");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    wait_for_idle(&vault, deadline);
+
+    // The CLI client can drive cancel too.
+    let out = run_bin(&["--daemon", "cancel", "--json"], &vault, None);
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("cli cancel json");
+    assert_eq!(value["cancelled"], false);
+
+    let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
+    let _ = child.wait();
 }

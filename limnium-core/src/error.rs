@@ -22,9 +22,27 @@ pub enum VaultError {
     #[error("{0}")]
     Core(#[from] limnifs_core::error::CoreError),
     #[error("{0}")]
-    Write(#[from] limnifs_write::WriteError),
+    Write(limnifs_write::WriteError),
+    /// A snapshot was cancelled by its progress callback (#57). The
+    /// engine leaves the vault untouched: prior snapshots stay
+    /// restorable and the vault remains usable.
+    #[error("snapshot cancelled")]
+    Cancelled,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    /// The operation needs something this context does not have
+    /// (e.g. the resident daemon for an in-flight cancel).
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+impl From<limnifs_write::WriteError> for VaultError {
+    fn from(error: limnifs_write::WriteError) -> Self {
+        match error {
+            limnifs_write::WriteError::Cancelled => Self::Cancelled,
+            other => Self::Write(other),
+        }
+    }
 }

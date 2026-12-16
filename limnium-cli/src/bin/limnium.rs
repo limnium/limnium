@@ -145,6 +145,8 @@ enum Cmd {
     Snapshots,
     /// Vault status: counts, bytes on disk, the reduction figure.
     Status,
+    /// Cancel the daemon's in-flight snapshot, if any (`--daemon`).
+    Cancel,
     /// Restore a snapshot (or one subtree) into a destination.
     Restore {
         /// Snapshot sequence number (see `snapshots`).
@@ -361,6 +363,9 @@ fn run_direct(vault_dir: &Path, cmd: Cmd) -> CmdResult {
             serde_json::to_value(vault.status()?)
                 .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
         }),
+        Cmd::Cancel => Err(limnium_core::VaultError::Unavailable(
+            "cancel drives the running daemon — rerun with --daemon".to_string(),
+        )),
         Cmd::Restore {
             seq,
             path,
@@ -421,6 +426,7 @@ fn run_via_daemon(
     let request = match cmd {
         Cmd::Status => Request::Status,
         Cmd::Backup { .. } => Request::Backup,
+        Cmd::Cancel => Request::CancelBackup,
         Cmd::Snapshots => Request::Snapshots,
         Cmd::Verify {
             seq: None,
@@ -683,6 +689,7 @@ fn verify_frames_cmd(
 ) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
         let report = vault.verify_frames(seq, sample.map(|count| (seed, count)), 8)?;
+        limnium_cli::health::record_frame_verify(vault.dir(), &report);
         serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
     })
 }
@@ -692,15 +699,12 @@ fn verify_cmd(vault_dir: &Path, seq: Option<u64>, sample: Option<usize>, seed: u
         let outcome = vault.verify(seq, sample.map(|c| (seed, c)))?;
         let universe = vault.drop_prefix_universe(Some(outcome.snapshot))?;
         let coverage = limnium_cli::health::record_verify(vault.dir(), &outcome, &universe);
-        limnium_cli::health::save(
+        limnium_cli::health::save_drop_verify(
             vault.dir(),
-            &limnium_cli::health::HealthRecord {
-                last_verify_ms: limnium_core::now_ms(),
-                verified: outcome.verified,
-                failed: outcome.failed.len(),
-                sampled: sample.is_some(),
-                plaintext_bytes: outcome.plaintext_bytes,
-            },
+            outcome.verified,
+            outcome.failed.len(),
+            sample.is_some(),
+            outcome.plaintext_bytes,
         );
         Ok(serde_json::json!({
             "snapshot": seq,
@@ -1051,6 +1055,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
                 value["out"].as_str().unwrap_or("?"),
             );
         }
+        "cancel" => print_cancel(value),
         "verify" => print_verify(value),
         "consolidate" => print_consolidate(value),
         "parity" => {
@@ -1094,6 +1099,17 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
     }
 }
 
+fn print_cancel(value: &serde_json::Value) {
+    if value["cancelled"].as_bool().unwrap_or(false) {
+        println!(
+            "cancel requested for snapshot of {}",
+            value["source"].as_str().unwrap_or("?")
+        );
+    } else {
+        println!("nothing in flight — no snapshot to cancel");
+    }
+}
+
 fn print_verify(value: &serde_json::Value) {
     if value["frames_verified"].is_number() {
         let failed = value["failed_frames"].as_array().map_or(0, Vec::len);
@@ -1125,6 +1141,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Backup { .. } => "backup",
         Cmd::Snapshots => "snapshots",
         Cmd::Status => "status",
+        Cmd::Cancel => "cancel",
         Cmd::Restore { .. } => "restore",
         Cmd::Prune { .. } => "prune",
         Cmd::Retention { .. } => "retention",

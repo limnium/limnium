@@ -20,7 +20,9 @@ use crate::config::{DaemonConfig, Source};
 #[cfg(unix)]
 use crate::ipc;
 use crate::ipc::{Reply, Request};
-use limnium_core::{ChangeJournal, SnapshotOptions, Vault};
+use limnium_core::{
+    ChangeJournal, SnapshotEntry, SnapshotOptions, SnapshotProgress, Vault, VaultError,
+};
 
 /// Daemon runtime options.
 #[derive(Clone, Debug)]
@@ -53,19 +55,29 @@ pub fn run(opts: &Options) -> i32 {
 }
 
 struct Shared {
-    vault: Vault,
+    /// The vault sits behind its own lock: a snapshot holds it for the
+    /// whole run while `Status` and `CancelBackup` stay responsive through
+    /// the outer `Shared` lock (#57).
+    vault: Arc<Mutex<Vault>>,
+    vault_dir: PathBuf,
     config: DaemonConfig,
     journal: ChangeJournal,
     backup_requested: bool,
     shutdown: bool,
-    /// Source currently being snapshotted, for live Status (#25).
+    /// Source currently being snapshotted, for live Status (#25, #57).
     in_progress: Option<InFlight>,
+    /// Set by `CancelBackup`; the snapshot progress callback returns
+    /// `false` once it is set.
+    cancel_requested: bool,
     /// Why the schedule is holding, for live Status (#56): `battery`
     /// or `thermal`. Null while snapshots may proceed.
     paused: Option<&'static str>,
     /// Latest power/thermal reading (#56). Seeded by `try_run` before
     /// the socket appears; refreshed by the schedule when due.
     power: crate::power::PowerState,
+    /// Last known vault status, served by Status while a snapshot holds
+    /// the vault lock.
+    last_status: Option<limnium_core::VaultStatusReport>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -73,6 +85,8 @@ struct InFlight {
     source: String,
     tag: String,
     started_ms: u64,
+    /// Engine progress for this run (#57).
+    progress: SnapshotProgress,
 }
 
 fn try_run(opts: &Options) -> Result<i32, String> {
@@ -98,7 +112,8 @@ fn try_run(opts: &Options) -> Result<i32, String> {
     }
     let journal =
         ChangeJournal::open(&vault.journal_path()).map_err(|e| format!("journal: {e}"))?;
-
+    let initial_status = vault.status().map_err(|e| format!("vault status: {e}"))?;
+    let vault_dir = vault.dir().to_path_buf();
     // Probe power before the socket appears (#56): the schedule's
     // first pass reuses this reading, so clients that connect the
     // instant the socket opens see the startup snapshot, not a poll.
@@ -109,53 +124,25 @@ fn try_run(opts: &Options) -> Result<i32, String> {
     };
 
     let shared = Arc::new(Mutex::new(Shared {
-        vault,
+        vault: Arc::new(Mutex::new(vault)),
+        vault_dir,
         config: config.clone(),
         journal,
         backup_requested: opts.once,
         shutdown: false,
         in_progress: None,
+        cancel_requested: false,
         paused: None,
         power,
+        last_status: Some(initial_status),
     }));
     let stop = Arc::new(AtomicBool::new(false));
-
     // The listener: a Unix socket on macOS/Linux, a named pipe on
     // Windows — the connection handling below is platform-neutral.
     #[cfg(unix)]
-    let socket = {
-        let socket = ipc::socket_path(&opts.vault);
-        let _ = std::fs::remove_file(&socket);
-        let listener = std::os::unix::net::UnixListener::bind(&socket)
-            .map_err(|e| format!("bind {}: {e}", socket.display()))?;
-        let ipc_shared = Arc::clone(&shared);
-        let ipc_stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if ipc_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let Ok(stream) = stream else { continue };
-                let shared = Arc::clone(&ipc_shared);
-                std::thread::spawn(move || handle_connection(stream, &shared));
-            }
-        });
-        socket
-    };
+    let socket = start_ipc(opts, &shared, &stop)?;
     #[cfg(windows)]
-    {
-        let ipc_shared = Arc::clone(&shared);
-        let ipc_stop = Arc::clone(&stop);
-        let vault_dir = opts.vault.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = crate::pipe::serve(&vault_dir, &ipc_stop, move |stream| {
-                let shared = Arc::clone(&ipc_shared);
-                std::thread::spawn(move || handle_connection(stream, &shared));
-            }) {
-                eprintln!("limniumd: named-pipe server: {e}");
-            }
-        });
-    }
+    start_ipc(opts, &shared, &stop);
 
     #[cfg(feature = "watch")]
     let _watchers = if opts.watch {
@@ -186,6 +173,46 @@ fn try_run(opts: &Options) -> Result<i32, String> {
     #[cfg(unix)]
     let _ = std::fs::remove_file(&socket);
     Ok(code)
+}
+
+#[cfg(unix)]
+fn start_ipc(
+    opts: &Options,
+    shared: &Arc<Mutex<Shared>>,
+    stop: &Arc<AtomicBool>,
+) -> Result<PathBuf, String> {
+    let socket = ipc::socket_path(&opts.vault);
+    let _ = std::fs::remove_file(&socket);
+    let listener = std::os::unix::net::UnixListener::bind(&socket)
+        .map_err(|e| format!("bind {}: {e}", socket.display()))?;
+    let ipc_shared = Arc::clone(shared);
+    let ipc_stop = Arc::clone(stop);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if ipc_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(stream) = stream else { continue };
+            let shared = Arc::clone(&ipc_shared);
+            std::thread::spawn(move || handle_connection(stream, &shared));
+        }
+    });
+    Ok(socket)
+}
+
+#[cfg(windows)]
+fn start_ipc(opts: &Options, shared: &Arc<Mutex<Shared>>, stop: &Arc<AtomicBool>) {
+    let ipc_shared = Arc::clone(shared);
+    let ipc_stop = Arc::clone(stop);
+    let vault_dir = opts.vault.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = crate::pipe::serve(&vault_dir, &ipc_stop, move |stream| {
+            let shared = Arc::clone(&ipc_shared);
+            std::thread::spawn(move || handle_connection(stream, &shared));
+        }) {
+            eprintln!("limniumd: named-pipe server: {e}");
+        }
+    });
 }
 
 fn push_source(config: &mut DaemonConfig, path: &Path) {
@@ -236,35 +263,62 @@ where
     }
 }
 
-fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
-    let Ok(mut state) = shared.lock() else {
-        return Reply::err("daemon state poisoned");
-    };
-    match request {
-        Request::Ping => Reply::ok(serde_json::json!({"pong": true})),
-        Request::Status => handle_status(&mut state),
-        Request::Backup => {
-            state.backup_requested = true;
-            Reply::ok(serde_json::json!({"scheduled": true}))
-        }
-        Request::Snapshots => match serde_json::to_value(state.vault.snapshots()) {
+fn vault_arc(shared: &Arc<Mutex<Shared>>) -> Result<Arc<Mutex<Vault>>, Reply> {
+    let state = shared
+        .lock()
+        .map_err(|_| Reply::err("daemon state poisoned"))?;
+    Ok(Arc::clone(&state.vault))
+}
+
+/// Run `f` with the vault lock held — never while holding the outer
+/// `Shared` lock (the snapshot progress callback takes `Shared` while
+/// the snapshot holds the vault lock; reversing that order would
+/// deadlock).
+fn with_vault<T>(
+    shared: &Arc<Mutex<Shared>>,
+    f: impl FnOnce(&mut Vault) -> Result<T, String>,
+) -> Result<T, Reply> {
+    let vault = vault_arc(shared)?;
+    let mut guard = vault
+        .lock()
+        .map_err(|_| Reply::err("vault state poisoned"))?;
+    f(&mut guard).map_err(Reply::err)
+}
+
+fn with_vault_json<T: serde::Serialize>(
+    shared: &Arc<Mutex<Shared>>,
+    f: impl FnOnce(&mut Vault) -> Result<T, String>,
+) -> Reply {
+    match with_vault(shared, f) {
+        Ok(value) => match serde_json::to_value(&value) {
             Ok(value) => Reply::ok(value),
             Err(e) => Reply::err(e.to_string()),
         },
-        Request::Tree { seq } => match state.vault.snapshot_tree(*seq) {
-            Ok(tree) => match serde_json::to_value(&tree) {
-                Ok(value) => Reply::ok(value),
-                Err(e) => Reply::err(e.to_string()),
-            },
-            Err(e) => Reply::err(e.to_string()),
-        },
-        Request::FileVersions { path } => match state.vault.file_versions(path) {
-            Ok(versions) => match serde_json::to_value(&versions) {
-                Ok(value) => Reply::ok(value),
-                Err(e) => Reply::err(e.to_string()),
-            },
-            Err(e) => Reply::err(e.to_string()),
-        },
+        Err(reply) => reply,
+    }
+}
+
+fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
+    match request {
+        Request::Ping => Reply::ok(serde_json::json!({"pong": true})),
+        Request::Status => handle_status(shared),
+        Request::Backup => {
+            let Ok(mut state) = shared.lock() else {
+                return Reply::err("daemon state poisoned");
+            };
+            state.backup_requested = true;
+            Reply::ok(serde_json::json!({"scheduled": true}))
+        }
+        Request::CancelBackup => handle_cancel_backup(shared),
+        Request::Snapshots => with_vault_json(shared, |vault| {
+            serde_json::to_value(vault.snapshots()).map_err(|e| e.to_string())
+        }),
+        Request::Tree { seq } => with_vault_json(shared, |vault| {
+            vault.snapshot_tree(*seq).map_err(|e| e.to_string())
+        }),
+        Request::FileVersions { path } => with_vault_json(shared, |vault| {
+            vault.file_versions(path).map_err(|e| e.to_string())
+        }),
         Request::Restore {
             seq,
             path,
@@ -272,207 +326,287 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             overwrite,
         } => {
             let dest = std::path::PathBuf::from(&to);
-            match state
-                .vault
-                .restore(*seq, path.as_deref(), &dest, *overwrite)
-            {
-                Ok(report) => match serde_json::to_value(&report) {
-                    Ok(value) => Reply::ok(value),
-                    Err(e) => Reply::err(e.to_string()),
-                },
-                Err(e) => Reply::err(e.to_string()),
-            }
+            with_vault_json(shared, |vault| {
+                vault
+                    .restore(*seq, path.as_deref(), &dest, *overwrite)
+                    .map_err(|e| e.to_string())
+            })
         }
-        Request::Analyze { seqs, min_jaccard } => {
-            match limnium_core::analyze(&state.vault, seqs, *min_jaccard) {
-                Ok(report) => match serde_json::to_value(&report) {
-                    Ok(value) => Reply::ok(value),
-                    Err(e) => Reply::err(e.to_string()),
-                },
-                Err(e) => Reply::err(e.to_string()),
-            }
-        }
+        Request::Analyze { seqs, min_jaccard } => with_vault_json(shared, |vault| {
+            limnium_core::analyze(vault, seqs, *min_jaccard).map_err(|e| e.to_string())
+        }),
         Request::Reconstruct {
             recovered,
             oracles,
             min_jaccard,
-        } => handle_reconstruct(&state.vault, *recovered, oracles, *min_jaccard),
-        Request::RestoreListing { seq } => match state.vault.restore_listing(*seq) {
-            Ok(listing) => match serde_json::to_value(&listing) {
-                Ok(value) => Reply::ok(value),
-                Err(e) => Reply::err(e.to_string()),
-            },
-            Err(e) => Reply::err(e.to_string()),
-        },
+        } => with_vault_json(shared, |vault| {
+            limnium_core::reconstruct(vault, *recovered, oracles, *min_jaccard)
+                .map_err(|e| e.to_string())
+        }),
+        Request::RestoreListing { seq } => with_vault_json(shared, |vault| {
+            vault.restore_listing(*seq).map_err(|e| e.to_string())
+        }),
         Request::ConsolidateMerge { policy, to } => {
-            handle_consolidate_merge(&mut state.vault, policy, to)
+            with_vault_json(shared, |vault| consolidate_merge(vault, policy, to))
         }
         Request::Verify {
             sample,
             seed,
             frames,
-        } => {
+        } => with_vault_json(shared, |vault| {
             if *frames {
-                handle_verify_frames(&state.vault, *sample, *seed)
+                verify_frames_value(vault, *sample, *seed)
             } else {
-                handle_verify(&mut state.vault, *sample, *seed)
+                verify_value(vault, *sample, *seed)
             }
-        }
+        }),
         Request::Shutdown => {
+            let Ok(mut state) = shared.lock() else {
+                return Reply::err("daemon state poisoned");
+            };
             state.shutdown = true;
             Reply::ok(serde_json::json!({"shutdown": true}))
         }
     }
 }
 
-/// The vault status plus schedule context for GUI clients (#25, #56):
-/// `rpo_secs`, `health`, `in_progress`, and `paused` when the power
-/// policy is holding the schedule.
-fn handle_status(state: &mut Shared) -> Reply {
-    match state.vault.status() {
-        Ok(status) => match serde_json::to_value(&status) {
-            Ok(mut value) => {
-                // Schedule context for GUI clients.
-                if let Some(obj) = value.as_object_mut() {
-                    obj.insert(
-                        "rpo_secs".to_string(),
-                        serde_json::json!(state.config.rpo_secs),
-                    );
-                    obj.insert(
-                        "health".to_string(),
-                        serde_json::json!(crate::health::load(state.vault.dir())),
-                    );
-                    obj.insert(
-                        "coverage".to_string(),
-                        serde_json::json!(crate::health::load_coverage(state.vault.dir())
-                            .map_or(serde_json::Value::Null, |l| serde_json::json!(l.coverage))),
-                    );
-                    obj.insert(
-                        "in_progress".to_string(),
-                        serde_json::json!(state.in_progress),
-                    );
-                    if let Some(reason) = state.paused {
-                        obj.insert("paused".to_string(), serde_json::json!({"reason": reason}));
-                    }
+/// The vault status plus schedule context for GUI clients (#25, #56,
+/// #57): `rpo_secs`, `health`, `in_progress` (with live `progress`),
+/// and `paused` when the power policy is holding the schedule.
+/// While a snapshot holds the vault lock, the last cached status is
+/// served so progress stays observable.
+fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
+    let (vault, vault_dir, rpo_secs, in_progress, paused) = {
+        let Ok(state) = shared.lock() else {
+            return Reply::err("daemon state poisoned");
+        };
+        (
+            Arc::clone(&state.vault),
+            state.vault_dir.clone(),
+            state.config.rpo_secs,
+            state.in_progress.clone(),
+            state.paused,
+        )
+    };
+    let status = match vault.try_lock() {
+        Ok(vault) => match vault.status() {
+            Ok(status) => {
+                if let Ok(mut state) = shared.lock() {
+                    state.last_status = Some(status.clone());
                 }
-                Reply::ok(value)
+                status
             }
-            Err(e) => Reply::err(e.to_string()),
+            Err(e) => return Reply::err(e.to_string()),
         },
-        Err(e) => Reply::err(e.to_string()),
-    }
-}
-
-fn handle_verify(vault: &mut Vault, sample: Option<usize>, seed: u64) -> Reply {
-    match vault.verify(None, sample.map(|count| (seed, count))) {
-        Ok(outcome) => {
-            let universe = vault
-                .drop_prefix_universe(Some(outcome.snapshot))
-                .unwrap_or_default();
-            let coverage = crate::health::record_verify(vault.dir(), &outcome, &universe);
-            let record = crate::health::HealthRecord {
-                last_verify_ms: limnium_core::now_ms(),
-                verified: outcome.verified,
-                failed: outcome.failed.len(),
-                sampled: sample.is_some(),
-                plaintext_bytes: outcome.plaintext_bytes,
-            };
-            crate::health::save(vault.dir(), &record);
-            match serde_json::to_value(serde_json::json!({
-                "last_verify_ms": record.last_verify_ms,
-                "verified": record.verified,
-                "failed": record.failed,
-                "sampled": record.sampled,
-                "plaintext_bytes": record.plaintext_bytes,
-                "coverage": coverage.coverage,
-            })) {
-                Ok(value) => Reply::ok(value),
-                Err(e) => Reply::err(e.to_string()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let cached = shared
+                .lock()
+                .ok()
+                .and_then(|state| state.last_status.clone());
+            match cached {
+                Some(status) => status,
+                None => return Reply::err("vault busy (snapshot in progress)"),
             }
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => return Reply::err("vault state poisoned"),
+    };
+    match serde_json::to_value(&status) {
+        Ok(mut value) => {
+            // Schedule context for GUI clients.
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("rpo_secs".to_string(), serde_json::json!(rpo_secs));
+                obj.insert(
+                    "health".to_string(),
+                    serde_json::json!(crate::health::load(&vault_dir)),
+                );
+                obj.insert(
+                    "coverage".to_string(),
+                    serde_json::json!(crate::health::load_coverage(&vault_dir)
+                        .map_or(serde_json::Value::Null, |l| serde_json::json!(l.coverage))),
+                );
+                obj.insert("in_progress".to_string(), serde_json::json!(in_progress));
+                if let Some(reason) = paused {
+                    obj.insert("paused".to_string(), serde_json::json!({"reason": reason}));
+                }
+            }
+            Reply::ok(value)
         }
         Err(e) => Reply::err(e.to_string()),
     }
 }
 
-fn handle_verify_frames(vault: &Vault, sample: Option<usize>, seed: u64) -> Reply {
-    match vault.verify_frames(None, sample.map(|count| (seed, count)), 8) {
-        Ok(report) => match serde_json::to_value(&report) {
-            Ok(value) => Reply::ok(value),
-            Err(e) => Reply::err(e.to_string()),
-        },
-        Err(e) => Reply::err(e.to_string()),
+/// Cancel the in-flight snapshot (#57): sets the cancel flag the
+/// progress callback observes. Honest reply when nothing is running.
+fn handle_cancel_backup(shared: &Arc<Mutex<Shared>>) -> Reply {
+    let Ok(mut state) = shared.lock() else {
+        return Reply::err("daemon state poisoned");
+    };
+    let in_flight = state
+        .in_progress
+        .as_ref()
+        .map(|f| (f.source.clone(), f.tag.clone()));
+    match in_flight {
+        Some((source, tag)) => {
+            state.cancel_requested = true;
+            Reply::ok(serde_json::json!({
+                "cancelled": true,
+                "source": source,
+                "tag": tag,
+            }))
+        }
+        None => Reply::ok(serde_json::json!({
+            "cancelled": false,
+            "message": "no snapshot in flight",
+        })),
     }
 }
 
-fn handle_reconstruct(vault: &Vault, recovered: u64, oracles: &[u64], min_jaccard: f64) -> Reply {
-    match limnium_core::reconstruct(vault, recovered, oracles, min_jaccard) {
-        Ok(plan) => match serde_json::to_value(&plan) {
-            Ok(value) => Reply::ok(value),
-            Err(e) => Reply::err(e.to_string()),
-        },
-        Err(e) => Reply::err(e.to_string()),
-    }
+fn verify_value(
+    vault: &mut Vault,
+    sample: Option<usize>,
+    seed: u64,
+) -> Result<serde_json::Value, String> {
+    let outcome = vault
+        .verify(None, sample.map(|count| (seed, count)))
+        .map_err(|e| e.to_string())?;
+    let universe = vault
+        .drop_prefix_universe(Some(outcome.snapshot))
+        .unwrap_or_default();
+    let coverage = crate::health::record_verify(vault.dir(), &outcome, &universe);
+    let record = crate::health::save_drop_verify(
+        vault.dir(),
+        outcome.verified,
+        outcome.failed.len(),
+        sample.is_some(),
+        outcome.plaintext_bytes,
+    );
+    Ok(serde_json::json!({
+        "last_verify_ms": record.last_verify_ms,
+        "verified": record.verified,
+        "failed": record.failed,
+        "sampled": record.sampled,
+        "plaintext_bytes": record.plaintext_bytes,
+        "coverage": coverage.coverage,
+    }))
 }
 
-fn handle_consolidate_merge(vault: &mut Vault, policy: &str, to: &str) -> Reply {
+fn verify_frames_value(
+    vault: &Vault,
+    sample: Option<usize>,
+    seed: u64,
+) -> Result<serde_json::Value, String> {
+    let report = vault
+        .verify_frames(None, sample.map(|count| (seed, count)), 8)
+        .map_err(|e| e.to_string())?;
+    crate::health::record_frame_verify(vault.dir(), &report);
+    serde_json::to_value(&report).map_err(|e| e.to_string())
+}
+
+fn consolidate_merge(
+    vault: &mut Vault,
+    policy: &str,
+    to: &str,
+) -> Result<serde_json::Value, String> {
     let parsed = match policy {
         "newest-wins" => limnium_core::MergePolicy::NewestWins,
         "largest-wins" => limnium_core::MergePolicy::LargestWins,
         "keep-all" => limnium_core::MergePolicy::KeepAll,
         other => {
-            return Reply::err(format!(
+            return Err(format!(
                 "unknown merge policy `{other}` (newest-wins | largest-wins | keep-all)"
             ));
         }
     };
     let dest = std::path::PathBuf::from(to);
-    match limnium_core::merge(vault, &[], parsed, &dest, 0.25) {
-        Ok(report) => match serde_json::to_value(&report) {
-            Ok(value) => Reply::ok(value),
-            Err(e) => Reply::err(e.to_string()),
-        },
-        Err(e) => Reply::err(e.to_string()),
-    }
+    let report = limnium_core::merge(vault, &[], parsed, &dest, 0.25).map_err(|e| e.to_string())?;
+    serde_json::to_value(&report).map_err(|e| e.to_string())
 }
 
 /// Snapshot one source, marking it in-flight in `Shared` so live
-/// Status shows the run. Returns whether the snapshot succeeded.
+/// Status shows the run and its progress. Returns whether the
+/// snapshot succeeded.
 fn run_source_snapshot(shared: &Arc<Mutex<Shared>>, source: &Source) -> bool {
-    if let Ok(mut state) = shared.lock() {
-        state.in_progress = Some(InFlight {
-            source: source.path.display().to_string(),
-            tag: source.tag.clone(),
-            started_ms: now_ms(),
-        });
-    }
-    let outcome = match shared.lock() {
+    run_source_snapshot_with(shared, source, |vault, on_progress| {
+        vault.snapshot_with_progress(
+            &source.path,
+            &source.tag,
+            &SnapshotOptions::default(),
+            on_progress,
+        )
+    })
+}
+
+/// [`run_source_snapshot`] with an injectable snapshot call: the
+/// default is the engine-backed `snapshot_with_progress`; tests drive
+/// a slow deterministic callback to observe live Status + cancel.
+fn run_source_snapshot_with<F>(shared: &Arc<Mutex<Shared>>, source: &Source, snapshot: F) -> bool
+where
+    F: FnOnce(
+        &mut Vault,
+        &mut dyn FnMut(SnapshotProgress) -> bool,
+    ) -> limnium_core::Result<SnapshotEntry>,
+{
+    let vault = match shared.lock() {
         Ok(mut state) => {
-            let result = state
-                .vault
-                .snapshot(&source.path, &source.tag, &SnapshotOptions::default())
-                .map(|entry| {
-                    let seen = state.journal.drain().map_or(0, |p| p.len());
-                    // Retention (#18): prune under the configured
-                    // policy right after a successful snapshot.
-                    let pruned = state.config.retention.clone().and_then(|policy| {
-                        state
-                            .vault
-                            .prune_with_policy(&policy)
-                            .ok()
-                            .map(|report| report.pruned_snapshots)
-                    });
-                    state.in_progress = None;
-                    (entry, seen, pruned)
-                });
-            if result.is_err() {
-                state.in_progress = None;
-            }
-            result.map_err(|e| e.to_string())
+            state.in_progress = Some(InFlight {
+                source: source.path.display().to_string(),
+                tag: source.tag.clone(),
+                started_ms: now_ms(),
+                progress: SnapshotProgress::default(),
+            });
+            state.cancel_requested = false;
+            Arc::clone(&state.vault)
         }
-        Err(_) => Err("daemon state poisoned".to_string()),
+        Err(_) => return false,
+    };
+    let outcome = {
+        let Ok(mut guard) = vault.lock() else {
+            clear_in_flight(shared);
+            return false;
+        };
+        let mut on_progress = |progress: SnapshotProgress| -> bool {
+            let proceed = match shared.lock() {
+                Ok(mut state) => {
+                    if let Some(in_flight) = state.in_progress.as_mut() {
+                        in_flight.progress = progress;
+                    }
+                    !state.cancel_requested
+                }
+                Err(_) => false,
+            };
+            #[cfg(debug_assertions)]
+            if proceed && test_hold_progress() {
+                return wait_for_test_cancel(shared);
+            }
+            proceed
+        };
+        snapshot(&mut guard, &mut on_progress)
+    };
+    // Clear in-flight state whichever way the snapshot ended.
+    let (seen, retention) = match shared.lock() {
+        Ok(mut state) => {
+            state.in_progress = None;
+            state.cancel_requested = false;
+            let seen = if outcome.is_ok() {
+                state.journal.drain().map_or(0, |p| p.len())
+            } else {
+                0
+            };
+            (seen, state.config.retention.clone())
+        }
+        Err(_) => (0, None),
     };
     match outcome {
-        Ok((entry, seen, pruned)) => {
+        Ok(entry) => {
+            // Retention (#18): prune under the configured policy right
+            // after a successful snapshot.
+            let pruned = retention.and_then(|policy| {
+                vault
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.prune_with_policy(&policy).ok())
+                    .map(|report| report.pruned_snapshots)
+            });
             telemetry(
                 "snapshot",
                 serde_json::json!({
@@ -488,16 +622,55 @@ fn run_source_snapshot(shared: &Arc<Mutex<Shared>>, source: &Source) -> bool {
             );
             true
         }
-        Err(message) => {
+        Err(VaultError::Cancelled) => {
+            telemetry(
+                "snapshot-cancelled",
+                serde_json::json!({
+                    "tag": source.tag,
+                    "source": source.path.display().to_string(),
+                }),
+            );
+            false
+        }
+        Err(error) => {
             telemetry(
                 "error",
                 serde_json::json!({
-                    "message": format!("snapshot of {} failed: {message}", source.path.display()),
+                    "message": format!("snapshot of {} failed: {error}", source.path.display()),
                 }),
             );
             false
         }
     }
+}
+
+fn clear_in_flight(shared: &Arc<Mutex<Shared>>) {
+    if let Ok(mut state) = shared.lock() {
+        state.in_progress = None;
+        state.cancel_requested = false;
+    }
+}
+
+/// Test harness (#57): when `LIMNIUM_TEST_PROGRESS_HOLD_FILE` names an
+/// existing file, the progress callback blocks until `CancelBackup`
+/// arrives, making live-progress + cancel integration tests
+/// deterministic instead of race-prone.
+#[cfg(debug_assertions)]
+fn test_hold_progress() -> bool {
+    std::env::var_os("LIMNIUM_TEST_PROGRESS_HOLD_FILE")
+        .is_some_and(|path| PathBuf::from(path).exists())
+}
+
+#[cfg(debug_assertions)]
+fn wait_for_test_cancel(shared: &Arc<Mutex<Shared>>) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while std::time::Instant::now() < deadline {
+        if shared.lock().map_or(true, |state| state.cancel_requested) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
 /// Why the schedule should hold this cycle under the configured
@@ -528,31 +701,33 @@ fn hold_reason(shared: &Arc<Mutex<Shared>>, first_cycle: &mut bool) -> Option<&'
 /// fact the audit produced.
 fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
     const AUDIT_SAMPLE_DROPS: usize = 64;
-    if let Ok(mut state) = shared.lock() {
-        if let Ok(outcome) = state.vault.verify(None, Some((cycle, AUDIT_SAMPLE_DROPS))) {
-            let universe = state
-                .vault
-                .drop_prefix_universe(Some(outcome.snapshot))
-                .unwrap_or_default();
-            let coverage = crate::health::record_verify(state.vault.dir(), &outcome, &universe);
-            let record = crate::health::HealthRecord {
-                last_verify_ms: limnium_core::now_ms(),
-                verified: outcome.verified,
-                failed: outcome.failed.len(),
-                sampled: true,
-                plaintext_bytes: outcome.plaintext_bytes,
-            };
-            crate::health::save(state.vault.dir(), &record);
-            telemetry(
-                "verify",
-                serde_json::json!({
-                    "verified": record.verified,
-                    "failed": record.failed,
-                    "plaintext_bytes": record.plaintext_bytes,
-                    "coverage": coverage.coverage,
-                }),
-            );
-        }
+    let Ok(vault) = shared.lock().map(|state| Arc::clone(&state.vault)) else {
+        return;
+    };
+    let Ok(mut vault) = vault.lock() else {
+        return;
+    };
+    if let Ok(outcome) = vault.verify(None, Some((cycle, AUDIT_SAMPLE_DROPS))) {
+        let universe = vault
+            .drop_prefix_universe(Some(outcome.snapshot))
+            .unwrap_or_default();
+        let coverage = crate::health::record_verify(vault.dir(), &outcome, &universe);
+        let record = crate::health::save_drop_verify(
+            vault.dir(),
+            outcome.verified,
+            outcome.failed.len(),
+            true,
+            outcome.plaintext_bytes,
+        );
+        telemetry(
+            "verify",
+            serde_json::json!({
+                "verified": record.verified,
+                "failed": record.failed,
+                "plaintext_bytes": record.plaintext_bytes,
+                "coverage": coverage.coverage,
+            }),
+        );
     }
 }
 
@@ -702,4 +877,128 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use std::time::Instant;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-daemon-test-{}-{name}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn test_shared(vault_dir: &Path) -> Arc<Mutex<Shared>> {
+        let vault = Vault::open(vault_dir).expect("open vault");
+        let status = vault.status().expect("status");
+        let journal = ChangeJournal::open(&vault.journal_path()).expect("journal");
+        Arc::new(Mutex::new(Shared {
+            vault: Arc::new(Mutex::new(vault)),
+            vault_dir: vault_dir.to_path_buf(),
+            config: DaemonConfig::default(),
+            journal,
+            backup_requested: false,
+            shutdown: false,
+            in_progress: None,
+            cancel_requested: false,
+            paused: None,
+            power: crate::power::PowerState::default(),
+            last_status: Some(status),
+        }))
+    }
+
+    #[test]
+    fn status_carries_progress_during_snapshot_and_cancel_works() {
+        let dir = temp_dir("progress");
+        let shared = test_shared(&dir.join("vault"));
+        let source = Source {
+            path: dir.join("src"),
+            tag: "test".to_string(),
+        };
+        let worker = Arc::clone(&shared);
+        let worker_source = source.clone();
+        // Deterministic slow snapshot: reports progress steps through
+        // the same callback the engine uses, then waits for cancel.
+        let handle = std::thread::spawn(move || {
+            run_source_snapshot_with(&worker, &worker_source, |_vault, on_progress| {
+                assert!(on_progress(SnapshotProgress {
+                    files_done: 0,
+                    files_total: 10,
+                    bytes_done: 0,
+                    bytes_total: 1_000,
+                }));
+                assert!(on_progress(SnapshotProgress {
+                    files_done: 4,
+                    files_total: 10,
+                    bytes_done: 400,
+                    bytes_total: 1_000,
+                }));
+                loop {
+                    if !on_progress(SnapshotProgress {
+                        files_done: 7,
+                        files_total: 10,
+                        bytes_done: 700,
+                        bytes_total: 1_000,
+                    }) {
+                        return Err(VaultError::Cancelled);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        });
+
+        // Status stays responsive while the snapshot holds the vault
+        // lock and carries the live progress payload.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_progress = false;
+        while Instant::now() < deadline {
+            let reply = handle_request(&Request::Status, &shared);
+            assert!(reply.ok, "{reply:?}");
+            let value = reply.result.expect("status result");
+            let in_progress = &value["in_progress"];
+            if in_progress["progress"]["files_done"].as_u64() == Some(7) {
+                assert_eq!(in_progress["tag"], "test");
+                assert_eq!(in_progress["progress"]["files_total"], 10);
+                assert_eq!(in_progress["progress"]["bytes_done"], 700);
+                assert_eq!(in_progress["progress"]["bytes_total"], 1_000);
+                saw_progress = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_progress, "Status must expose live snapshot progress");
+
+        let cancel = handle_request(&Request::CancelBackup, &shared);
+        assert!(cancel.ok, "{cancel:?}");
+        let cancel = cancel.result.expect("cancel result");
+        assert_eq!(cancel["cancelled"], true);
+        assert_eq!(cancel["source"], source.path.display().to_string());
+
+        assert!(
+            !handle.join().expect("snapshot thread"),
+            "cancelled run reports failure"
+        );
+
+        // In-flight state is cleared; nothing in flight is an honest reply.
+        let status = handle_request(&Request::Status, &shared)
+            .result
+            .expect("status result");
+        assert!(status["in_progress"].is_null(), "{status}");
+        let cancel = handle_request(&Request::CancelBackup, &shared)
+            .result
+            .expect("cancel result");
+        assert_eq!(cancel["cancelled"], false, "{cancel}");
+
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

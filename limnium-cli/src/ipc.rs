@@ -23,6 +23,8 @@ pub enum Request {
     Ping,
     Status,
     Backup,
+    /// Cancel the daemon's in-flight snapshot, if any (#57).
+    CancelBackup,
     Snapshots,
     /// The nested file tree of a snapshot (GUI explorer).
     Tree {

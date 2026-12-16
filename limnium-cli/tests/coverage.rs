@@ -80,3 +80,50 @@ fn coverage_ledger_accumulates_across_runs() {
     assert_eq!(l3.verified.len(), universe.len());
     let _ = std::fs::remove_dir_all(&work);
 }
+
+#[test]
+fn health_record_accepts_old_json_and_carries_frame_verify_fields() {
+    let work = workdir("healthcompat");
+    let dir = work.join("vault");
+    std::fs::create_dir_all(&dir).expect("vault dir");
+
+    // A pre-#58 health.json (no `frame_verify`) still loads.
+    let old =
+        r#"{"last_verify_ms":123,"verified":7,"failed":0,"sampled":true,"plaintext_bytes":456}"#;
+    std::fs::write(health::path(&dir), old).expect("write old health");
+    let loaded = health::load(&dir).expect("old health.json loads");
+    assert_eq!(loaded.verified, 7);
+    assert!(loaded.frame_verify.is_none());
+
+    // Recording a frame audit preserves the drop-verify fields.
+    let report = limnium_core::VerifyFramesReport {
+        snapshot: 1,
+        drops_audited: 2,
+        frames_verified: 8,
+        failed_frames: Vec::new(),
+        not_auditable: 1,
+        plaintext_bytes: 9_000,
+    };
+    health::record_frame_verify(&dir, &report);
+    let after_frames = health::load(&dir).expect("health after frame verify");
+    assert_eq!(after_frames.verified, 7);
+    assert_eq!(after_frames.plaintext_bytes, 456);
+    let frame = after_frames.frame_verify.expect("frame verify recorded");
+    assert_eq!(frame.drops_audited, 2);
+    assert_eq!(frame.frames_verified, 8);
+    assert_eq!(frame.failed_frames, 0);
+    assert_eq!(frame.plaintext_bytes, 9_000);
+
+    // A later drop verify keeps the frame-audit summary.
+    let record = health::save_drop_verify(&dir, 11, 1, false, 12_345);
+    assert_eq!(record.verified, 11);
+    assert_eq!(record.failed, 1);
+    assert_eq!(
+        record
+            .frame_verify
+            .expect("frame verify survives")
+            .frames_verified,
+        8
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
