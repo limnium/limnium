@@ -100,11 +100,23 @@ pub enum Request {
     /// Run a BLAKE3 drop verification (all drops or a deterministic sample)
     /// and persist the result in `<vault>/health.json` (#6, #26).
     /// With `frames: true`, run the frame-level LMSK v2 audit instead (#58).
+    /// The scrub fields are optional and serde-defaulted for backward
+    /// compatibility (#6): `scrub` is `full` / `sample` / `hashes`.
     Verify {
         sample: Option<usize>,
         seed: u64,
         #[serde(default)]
         frames: bool,
+        #[serde(default)]
+        scrub: Option<String>,
+        #[serde(default)]
+        percent: Option<f64>,
+        #[serde(default)]
+        max_retrieval_gb: Option<f64>,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        repair: bool,
     },
     Shutdown,
 }
@@ -345,6 +357,35 @@ mod tests {
             base64_decode("Zm9=AAAA").is_none(),
             "padding in a non-final chunk is invalid"
         );
+    }
+
+    #[test]
+    fn legacy_verify_request_json_defaults_scrub_fields() {
+        let request: Request =
+            serde_json::from_str(r#"{"cmd":"verify","sample":8,"seed":42,"frames":false}"#)
+                .expect("legacy verify request must deserialize");
+        match request {
+            Request::Verify {
+                sample,
+                seed,
+                frames,
+                scrub,
+                percent,
+                max_retrieval_gb,
+                dry_run,
+                repair,
+            } => {
+                assert_eq!(sample, Some(8));
+                assert_eq!(seed, 42);
+                assert!(!frames, "frames defaults to false");
+                assert!(scrub.is_none(), "scrub defaults to None");
+                assert!(percent.is_none(), "percent defaults to None");
+                assert!(max_retrieval_gb.is_none(), "cap defaults to None");
+                assert!(!dry_run, "dry_run defaults to false");
+                assert!(!repair, "repair defaults to false");
+            }
+            other => panic!("expected Verify, got {other:?}"),
+        }
     }
 
     #[cfg(windows)]
