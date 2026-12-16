@@ -298,6 +298,67 @@ fn with_vault_json<T: serde::Serialize>(
     }
 }
 
+fn handle_restore_request(
+    shared: &Arc<Mutex<Shared>>,
+    seq: u64,
+    path: Option<&str>,
+    to: &str,
+    overwrite: bool,
+    fidelity: Option<&str>,
+) -> Reply {
+    let mode = match fidelity {
+        None | Some("off") => limnium_core::FidelityMode::Off,
+        Some("report") => limnium_core::FidelityMode::Report,
+        Some("strict") => limnium_core::FidelityMode::Strict,
+        Some(other) => {
+            return Reply::err(format!("unknown fidelity mode `{other}` (report | strict)"));
+        }
+    };
+    let opts = limnium_core::RestoreOptions {
+        overwrite,
+        fidelity: mode,
+    };
+    let dest = std::path::PathBuf::from(to);
+    with_vault_json(shared, |vault| {
+        vault
+            .restore_with(seq, path, &dest, &opts)
+            .map_err(|e| e.to_string())
+    })
+}
+
+fn handle_cat_request(shared: &Arc<Mutex<Shared>>, seq: u64, path: &str) -> Reply {
+    match with_vault(shared, |vault| {
+        let mut bytes = Vec::new();
+        let size = vault
+            .cat(seq, path, &mut bytes)
+            .map_err(|e| e.to_string())?;
+        Ok((size, bytes))
+    }) {
+        Ok((size, bytes)) => Reply::ok(serde_json::json!({
+            "seq": seq,
+            "path": path,
+            "size": size,
+            "data_b64": crate::ipc::base64_encode(&bytes),
+        })),
+        Err(reply) => reply,
+    }
+}
+
+fn handle_sync_request(
+    shared: &Arc<Mutex<Shared>>,
+    from: u64,
+    to: u64,
+    dest: &str,
+    delete: bool,
+) -> Reply {
+    let dest_dir = std::path::PathBuf::from(dest);
+    with_vault_json(shared, |vault| {
+        vault
+            .sync(from, to, &dest_dir, delete)
+            .map_err(|e| e.to_string())
+    })
+}
+
 fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
     match request {
         Request::Ping => Reply::ok(serde_json::json!({"pong": true})),
@@ -324,14 +385,30 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             path,
             to,
             overwrite,
-        } => {
-            let dest = std::path::PathBuf::from(&to);
-            with_vault_json(shared, |vault| {
-                vault
-                    .restore(*seq, path.as_deref(), &dest, *overwrite)
-                    .map_err(|e| e.to_string())
-            })
-        }
+            fidelity,
+        } => handle_restore_request(
+            shared,
+            *seq,
+            path.as_deref(),
+            to,
+            *overwrite,
+            fidelity.as_deref(),
+        ),
+        Request::Ls { seq, path } => with_vault_json(shared, |vault| {
+            vault.ls(*seq, path.as_deref()).map_err(|e| e.to_string())
+        }),
+        Request::Cat { seq, path } => handle_cat_request(shared, *seq, path),
+        Request::Diff { from, to, path } => with_vault_json(shared, |vault| {
+            vault
+                .diff(*from, *to, path.as_deref())
+                .map_err(|e| e.to_string())
+        }),
+        Request::Sync {
+            from,
+            to,
+            dest,
+            delete,
+        } => handle_sync_request(shared, *from, *to, dest, *delete),
         Request::Analyze { seqs, min_jaccard } => with_vault_json(shared, |vault| {
             limnium_core::analyze(vault, seqs, *min_jaccard).map_err(|e| e.to_string())
         }),

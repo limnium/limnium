@@ -13,6 +13,12 @@ pub enum VaultError {
     SnapshotNotFound(u64),
     #[error("path not found in snapshot: {0}")]
     PathNotFound(String),
+    #[error("not a regular file in snapshot: {0}")]
+    NotARegularFile(String),
+    #[error("fidelity strict: restore would be lossy: {0}")]
+    FidelityStrict(String),
+    #[error("sync destination must be a directory: {0}")]
+    NotADirectory(String),
     #[error("not a Limnium vault (run `limnium init` first): {0}")]
     NotAVault(String),
     #[error("snapshot carry-forward base is unreadable: seq {0}")]

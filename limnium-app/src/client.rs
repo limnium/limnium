@@ -310,6 +310,7 @@ impl VaultClient for DaemonClient {
                 path: path.map(std::string::ToString::to_string),
                 to: to.to_string_lossy().to_string(),
                 overwrite,
+                fidelity: None,
             };
             let reply = ipc::call(&self.vault, &request).ok()?;
             if reply.ok {

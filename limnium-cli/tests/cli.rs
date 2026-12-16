@@ -316,6 +316,7 @@ fn assert_gui_ipc_screens(work: &Path, vault: &Path, src: &Path, latest: u64) {
     assert_gui_merge(work, vault);
     assert_gui_verify(vault);
     assert_gui_costs(vault);
+    assert_gui_point_in_time_ipc(work, vault, src, latest);
 }
 
 /// The Costs backend (#59): daemon IPC serves per-tier bytes × price.
@@ -339,6 +340,88 @@ fn assert_gui_costs(vault: &Path) {
     assert!(
         costs["cold_restore_per_tb_usd"].as_f64().is_some(),
         "cold restore price present: {costs}"
+    );
+}
+
+/// Point-in-time endpoints over IPC: ls, cat, diff, sync (#19).
+#[cfg(unix)]
+fn assert_gui_point_in_time_ipc(work: &Path, vault: &Path, src: &Path, latest: u64) {
+    let ls = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::Ls {
+            seq: latest,
+            path: None,
+        },
+    )
+    .expect("ls over IPC");
+    assert!(ls.ok, "ls over IPC: {ls:?}");
+    let ls = ls.result.expect("ls result");
+    assert!(
+        ls["entries"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["path"] == "data.bin")),
+        "ls must list data.bin: {ls}"
+    );
+
+    let cat = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::Cat {
+            seq: latest,
+            path: "data.bin".to_string(),
+        },
+    )
+    .expect("cat over IPC");
+    assert!(cat.ok, "cat over IPC: {cat:?}");
+    let cat = cat.result.expect("cat result");
+    let decoded = limnium_cli::ipc::base64_decode(cat["data_b64"].as_str().expect("data_b64"))
+        .expect("base64 decode");
+    assert_eq!(
+        decoded,
+        std::fs::read(src.join("data.bin")).expect("source data"),
+        "cat over IPC must be byte-exact"
+    );
+
+    let diff = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::Diff {
+            from: latest - 1,
+            to: latest,
+            path: None,
+        },
+    )
+    .expect("diff over IPC");
+    assert!(diff.ok, "diff over IPC: {diff:?}");
+    let diff = diff.result.expect("diff result");
+    assert!(diff["entries"].is_array(), "{diff}");
+
+    let sync_dest = work.join("ipc-sync");
+    let restore = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::Restore {
+            seq: latest - 1,
+            path: None,
+            to: sync_dest.to_string_lossy().to_string(),
+            overwrite: true,
+            fidelity: None,
+        },
+    )
+    .expect("restore for sync");
+    assert!(restore.ok, "restore for sync: {restore:?}");
+    let sync = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::Sync {
+            from: latest - 1,
+            to: latest,
+            dest: sync_dest.to_string_lossy().to_string(),
+            delete: false,
+        },
+    )
+    .expect("sync over IPC");
+    assert!(sync.ok, "sync over IPC: {sync:?}");
+    assert_eq!(
+        std::fs::read(sync_dest.join("data.bin")).expect("synced data"),
+        std::fs::read(src.join("data.bin")).expect("source data"),
+        "sync must bring the destination to the target snapshot"
     );
 }
 
@@ -382,6 +465,7 @@ fn assert_gui_restore(work: &Path, vault: &Path, src: &Path, latest: u64) {
             path: None,
             to: restore_dir.to_string_lossy().to_string(),
             overwrite: true,
+            fidelity: None,
         },
     )
     .expect("restore");
@@ -964,6 +1048,158 @@ fn consolidate_analyze_cli_reports_exact_and_near_dups() {
     assert_eq!(report["files_scanned"], 4);
     assert_eq!(report["exact_groups"].as_array().map_or(0, Vec::len), 1);
     assert_eq!(report["near_clusters"].as_array().map_or(0, Vec::len), 1);
+}
+
+/// Two-snapshot vault for the point-in-time CLI tests: snapshot 2 edits
+/// `alpha.txt` and adds `sub/new.txt`, while `sub/big.bin` is unchanged.
+fn build_pit_cli_vault(work: &Path) -> (PathBuf, PathBuf, Vec<u8>) {
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(src.join("sub")).expect("tree");
+    std::fs::write(src.join("alpha.txt"), b"hello").expect("alpha");
+    let big = payload(200_000, 2);
+    std::fs::write(src.join("sub/big.bin"), &big).expect("big");
+    run_bin(&["init"], &vault, None);
+    run_bin(
+        &[
+            "backup",
+            src.to_str().expect("utf8"),
+            "--tag",
+            "one",
+            "--chunk-kb",
+            "64",
+        ],
+        &vault,
+        None,
+    );
+    std::fs::write(src.join("alpha.txt"), b"hello world").expect("alpha 2");
+    std::fs::write(src.join("sub/new.txt"), b"new").expect("new");
+    run_bin(
+        &[
+            "backup",
+            src.to_str().expect("utf8"),
+            "--tag",
+            "two",
+            "--chunk-kb",
+            "64",
+        ],
+        &vault,
+        None,
+    );
+    (vault, src, big)
+}
+
+#[test]
+fn point_in_time_cli_ls_cat_and_diff() {
+    let work = workdir("pit-cli");
+    let _guard = BinGuard(work.clone());
+    let (vault, _src, big) = build_pit_cli_vault(&work);
+
+    // ls: root and subpath, JSON shape.
+    let out = run_bin(&["ls", "1", "--json"], &vault, None);
+    let listing: serde_json::Value = serde_json::from_slice(&out.stdout).expect("ls json");
+    let paths: Vec<&str> = listing["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert_eq!(paths, vec!["alpha.txt", "sub"]);
+    let out = run_bin(&["ls", "1", "--path", "sub", "--json"], &vault, None);
+    let sub_listing: serde_json::Value = serde_json::from_slice(&out.stdout).expect("ls sub json");
+    let sub_paths: Vec<&str> = sub_listing["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert_eq!(sub_paths, vec!["sub/big.bin"]);
+
+    // cat: raw binary stdout, byte-exact.
+    let cat = run_bin(&["cat", "1", "sub/big.bin"], &vault, None);
+    assert_eq!(cat.stdout, big, "cat must emit the file's raw bytes");
+
+    let out = run_bin(&["diff", "1", "2", "--json"], &vault, None);
+    let diff: serde_json::Value = serde_json::from_slice(&out.stdout).expect("diff json");
+    assert_eq!(diff["added"], 1, "{diff}");
+    assert_eq!(diff["removed"], 0, "{diff}");
+    assert_eq!(diff["changed"], 1, "{diff}");
+    let entries = diff["entries"].as_array().expect("entries");
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["path"] == "sub/new.txt" && entry["change"] == "added"),
+        "{diff}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["path"] == "alpha.txt" && entry["content_changed"] == true),
+        "{diff}"
+    );
+}
+
+#[test]
+fn point_in_time_cli_restore_fidelity_and_sync() {
+    let work = workdir("pit-cli-sync");
+    let _guard = BinGuard(work.clone());
+    let (vault, _src, big) = build_pit_cli_vault(&work);
+
+    // Restore old snapshot with a fidelity report, then delta-sync.
+    let dest = work.join("sync-dest");
+    let out = run_bin(
+        &[
+            "restore",
+            "1",
+            "--to",
+            dest.to_str().expect("utf8"),
+            "--fidelity",
+            "report",
+            "--json",
+        ],
+        &vault,
+        None,
+    );
+    let restored: serde_json::Value = serde_json::from_slice(&out.stdout).expect("restore json");
+    assert!(
+        restored["fidelity"].is_object(),
+        "fidelity report must be present: {restored}"
+    );
+    let expected_target = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "windows"
+    };
+    assert_eq!(restored["fidelity"]["target"], expected_target);
+
+    let out = run_bin(
+        &[
+            "sync",
+            "--from",
+            "1",
+            "--to",
+            "2",
+            dest.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+        None,
+    );
+    let sync: serde_json::Value = serde_json::from_slice(&out.stdout).expect("sync json");
+    assert_eq!(sync["files_written"], 2, "{sync}");
+    assert_eq!(sync["bytes_written"], 14, "{sync}");
+    assert_eq!(sync["files_skipped"], 1, "{sync}");
+    assert_eq!(
+        std::fs::read(dest.join("alpha.txt")).expect("alpha"),
+        b"hello world"
+    );
+    assert_eq!(
+        std::fs::read(dest.join("sub/new.txt")).expect("new"),
+        b"new"
+    );
+    assert_eq!(std::fs::read(dest.join("sub/big.bin")).expect("big"), big);
 }
 
 #[test]

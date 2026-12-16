@@ -40,6 +40,36 @@ pub enum Request {
         path: Option<String>,
         to: String,
         overwrite: bool,
+        /// `report` or `strict` fidelity mode (#19, #23).
+        #[serde(default)]
+        fidelity: Option<String>,
+    },
+    /// One level of a snapshot's tree (point-in-time `ls`, #19).
+    Ls {
+        seq: u64,
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Byte-exact single-file read (`limnium cat`); bytes ride base64 in
+    /// the JSON line reply (#19).
+    Cat {
+        seq: u64,
+        path: String,
+    },
+    /// Manifest-only tree diff between two snapshots (#19).
+    Diff {
+        from: u64,
+        to: u64,
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Delta restore: overlay `to` onto a tree restored from `from` (#19).
+    Sync {
+        from: u64,
+        to: u64,
+        dest: String,
+        #[serde(default)]
+        delete: bool,
     },
     /// Exact-duplicate and near-duplicate clustering across snapshots
     /// (GUI Review screen; pure vault read).
@@ -110,6 +140,89 @@ impl Reply {
 #[must_use]
 pub fn socket_path(vault_dir: &Path) -> PathBuf {
     vault_dir.join(SOCKET_FILE)
+}
+
+/// Standard base64 (RFC 4648, padded) — the transport encoding for
+/// `Cat` replies over the JSON-line IPC. Not a security boundary.
+#[must_use]
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(ALPHABET[(b0 >> 2) as usize] as char);
+        out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(b2 & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Decode canonical padded base64 (`None` on malformed input).
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let last_chunk = bytes.len() / 4;
+    let mut out = Vec::with_capacity(last_chunk * 3);
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let is_last = index + 1 == last_chunk;
+        let a = value(chunk[0])?;
+        let b = value(chunk[1])?;
+        let c = if chunk[2] == b'=' {
+            None
+        } else {
+            Some(value(chunk[2])?)
+        };
+        let d = if chunk[3] == b'=' {
+            None
+        } else {
+            Some(value(chunk[3])?)
+        };
+        match (c, d) {
+            (None, None) => {
+                if !is_last {
+                    return None;
+                }
+                out.push((a << 2) | (b >> 4));
+            }
+            (Some(c), None) => {
+                if !is_last {
+                    return None;
+                }
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+            }
+            (Some(c), Some(d)) => {
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+                out.push((c << 6) | d);
+            }
+            (None, Some(_)) => return None,
+        }
+    }
+    Some(out)
 }
 
 /// FNV-1a 64-bit — the vault identity in the Windows pipe name. Not
@@ -209,6 +322,29 @@ mod tests {
         assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn base64_roundtrips_padded_and_binary_payloads() {
+        for payload in [
+            &b""[..],
+            &b"f"[..],
+            &b"fo"[..],
+            &b"foo"[..],
+            &b"\x00\xff\x10\x80binary"[..],
+        ] {
+            let encoded = base64_encode(payload);
+            assert_eq!(base64_decode(&encoded).as_deref(), Some(payload));
+        }
+        assert_eq!(base64_encode(b"foobar\n"), "Zm9vYmFyCg==");
+        assert_eq!(base64_decode("Zm9="), Some(b"fo".to_vec()));
+        assert!(base64_decode("not base64!").is_none());
+        assert!(base64_decode("====").is_none());
+        assert!(base64_decode("Zm9!").is_none());
+        assert!(
+            base64_decode("Zm9=AAAA").is_none(),
+            "padding in a non-final chunk is invalid"
+        );
     }
 
     #[cfg(windows)]

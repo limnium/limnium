@@ -94,6 +94,79 @@ Unchanged files cost nothing: the second snapshot of an untouched tree
 reads zero bytes of file content and writes zero slabs. A 2 KB edit to
 a large file costs a few chunks, not the file.
 
+### Point-in-time access and delta restore (#19)
+
+```sh
+limnium ls 12                                    # list a snapshot's root
+limnium ls 12 --path Documents/                  # one directory level, or a file
+limnium cat 12 Documents/notes.md                # raw bytes to stdout, byte-exact
+limnium diff 11 12 --path Documents              # added / removed / changed + size Δ
+limnium restore 11 --to /Volumes/Restore         # baseline tree (metadata included)
+limnium sync --from 11 --to 12 /Volumes/Restore  # rsync-class incremental restore
+```
+
+`sync` overlays the `--from` → `--to` tree changes onto a destination that
+already represents `--from`: unchanged files are never re-read or
+rewritten (only missing or size-mismatched ones are materialized, so an
+empty destination still converges to the full `--to` tree); added and
+changed files write only their new payload bytes; metadata-only changes
+reapply metadata without touching content; hardlinks are recreated at
+zero payload cost. Paths present in `--from` but absent from `--to` are
+**left in place** by default and reported (`removed_left`); pass
+`--delete` to remove them — strictly paths tracked by `--from`, never
+untracked destination files. The report includes `files_written`,
+`bytes_written`, `total_bytes`, and `write_ratio`: syncing a 1%-changed
+snapshot writes ≤ 1% of the snapshot's bytes (pinned by a test).
+
+### Metadata fidelity (#19, #23)
+
+Snapshots record a portable metadata superset: POSIX mode/ownership/times,
+host xattrs (macOS resource forks and FinderInfo, user xattrs), and the
+engine's reserved `limnifs.meta.*` fields (birthtime, BSD `st_flags`,
+Windows attributes/security descriptors, ACLs, NTFS ADS, unknown future
+keys — preserved opaquely). Restore materializes what the target OS
+supports: mode, ownership, mtime/atime/birthtime, host xattrs, hardlink
+identities, symlinks, macOS BSD flags, Linux POSIX ACLs, Windows
+ADS/attributes.
+
+```sh
+limnium restore 12 --to /tmp/restored --fidelity report
+limnium restore 12 --to /tmp/restored --fidelity strict
+```
+
+`--fidelity report` returns the field-by-field preservation report
+(`preserved` / `unsupported` counts, per-path losses with reasons, and
+`lossless`), making the cross-OS boundary explicit: restoring a macOS
+snapshot on Linux reports `birthtime`, `bsd_flags`, `com.apple.*` xattrs,
+`ads:*`, Windows fields and unknown `limnifs.meta.*` keys as unsupported
+while the vault keeps them intact for a lossless restore on the source
+OS. `--fidelity strict` fails before materializing when any entry would be
+lossy. Engine 0.3.67 captures birthtime, macOS BSD flags, Windows
+attributes, and host xattrs; macOS ACLs, Linux capabilities/POSIX ACLs
+and Windows ADS/security descriptors are materialized when present in the
+manifest but are not yet captured by the engine (and are reported as
+lossy/product gaps).
+
+### Bare-metal restore (#19)
+
+Booting a fresh OS from a boot medium takes the `limnium` binary, access
+to the vault (local disk, `limnium serve` endpoint, or object storage),
+and any vault key material:
+
+```sh
+limnium snapshots --vault /Volumes/Vault          # confirm the catalog
+limnium restore <seq> --to /Volumes/Recovery --fidelity report
+limnium verify --vault /Volumes/Vault             # BLAKE3-verify every drop
+```
+
+Snapshots are flat manifests over content-addressed slabs, so a restore
+needs no prior state and can be resumed or brought up to date with
+`sync`. Restore to a fresh APFS/ext4/NTFS volume carries the metadata
+superset above; cross-OS restores surface the lossy boundary through
+`--fidelity report` (or refuse with `strict`). Key material must be
+recoverable independently of the wiped machine — a lost key fails the
+restore loudly rather than producing a partial tree.
+
 ### Consolidation (#28) — the two-Mac recovery workflow
 
 ```sh

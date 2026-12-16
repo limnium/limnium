@@ -9,12 +9,14 @@ pub mod agent;
 pub mod consolidate;
 pub mod cost;
 pub mod error;
+pub mod fidelity;
 pub mod http;
 pub mod hydrate;
 mod journal;
 pub mod locator;
 mod lock;
 pub mod parity;
+pub mod pit;
 pub mod por;
 pub mod redundancy;
 pub mod remote;
@@ -39,6 +41,7 @@ pub use cost::{
     ProviderReport, TierSpend,
 };
 pub use error::{Result, VaultError};
+pub use fidelity::{FidelityLossEntry, FidelityReport};
 pub use hydrate::{HydrationCache, HydrationEntry, HydrationStats};
 pub use journal::ChangeJournal;
 pub use locator::{
@@ -47,12 +50,14 @@ pub use locator::{
     RestoreJournal, RestoreJournalEntry, TieredLocator,
 };
 pub use parity::{ParityCreateReport, RepairReport};
+pub use pit::{DiffChange, DiffEntry, DiffReport, LsReport, SyncReport};
 pub use por::{audit, AuditHistory, AuditParams, AuditReport, CommitmentManifest, RangedLocator};
 pub use redundancy::{
     audit as redundancy_audit, plan_placements, restore_plan, RedundancyAuditReport,
     RedundancyConfig, RestorePlan, Topology,
 };
 pub use remote::{restore_remote, RemoteRestoreReport};
+pub use restore::{FidelityMode, RestoreOptions, RestoreReport};
 pub use retention::{keep_set, path_matches, PathRule, RetentionPolicy};
 pub use serve::{HostConfig, ServeConfig, Server};
 pub use sparse::{ExportSlab, SparsebundleReport};

@@ -5,13 +5,13 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use limnium_cli::config::{self, DaemonConfig, Source};
 use limnium_cli::fmtutil::fmt_bytes;
 use limnium_cli::ipc::{self, Request};
 use limnium_core::{
-    PathRule, RetentionPolicy, RetrievalTier, SnapshotOptions, TierConfig, Vault, VaultConfig,
-    WarmBackSelect,
+    FidelityMode, PathRule, RestoreOptions, RetentionPolicy, RetrievalTier, SnapshotOptions,
+    TierConfig, Vault, VaultConfig, WarmBackSelect,
 };
 
 #[derive(Parser)]
@@ -154,6 +154,21 @@ enum RedundancyAction {
     },
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum FidelityArg {
+    Report,
+    Strict,
+}
+
+impl FidelityArg {
+    fn into_mode(self) -> FidelityMode {
+        match self {
+            Self::Report => FidelityMode::Report,
+            Self::Strict => FidelityMode::Strict,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Subcommand)]
 enum DaemonAction {
     /// Install and start the service (launchd on macOS, systemd on Linux, SCM on Windows).
@@ -235,6 +250,51 @@ enum Cmd {
         /// ceiling (`hot` | `warm` | `cold` | `deep`).
         #[arg(long)]
         max_retrieval_tier: Option<String>,
+        /// Metadata fidelity: report reads/writes the preservation
+        /// report; strict refuses lossy restores.
+        #[arg(long, value_enum)]
+        fidelity: Option<FidelityArg>,
+    },
+    /// List one level of a snapshot's tree (or a single file).
+    Ls {
+        /// Snapshot sequence number.
+        seq: u64,
+        /// Subdirectory or file path inside the snapshot.
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Write one file's bytes from a snapshot to stdout.
+    Cat {
+        /// Snapshot sequence number.
+        seq: u64,
+        /// File path inside the snapshot.
+        path: String,
+    },
+    /// Tree diff between two snapshots: added, removed, changed.
+    Diff {
+        /// Older snapshot.
+        from: u64,
+        /// Newer snapshot.
+        to: u64,
+        /// Restrict the diff to this subtree.
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Delta restore: apply the `--from` → `--to` changes onto an
+    /// existing restored tree.
+    Sync {
+        /// Snapshot the destination currently represents.
+        #[arg(long)]
+        from: u64,
+        /// Snapshot to bring the destination to.
+        #[arg(long)]
+        to: u64,
+        /// Destination directory.
+        dest: PathBuf,
+        /// Delete paths removed between `--from` and `--to` (tracked
+        /// paths only; untracked destination files are never touched).
+        #[arg(long)]
+        delete: bool,
     },
     /// Serve a vault directory as an append-only repository endpoint (#30):
     /// ranged GET, chunked/content-length PUT, manifest CAS, bearer-auth
@@ -465,6 +525,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let vault_dir = cli.vault.clone().unwrap_or_else(default_vault_dir);
     let json = cli.json;
+
+    // `cat` writes raw bytes to stdout: bypass the JSON/human printers.
+    if let Cmd::Cat { seq, path } = &cli.cmd {
+        return run_cat(&vault_dir, *seq, path, cli.daemon);
+    }
+
     let cmd_kind = cmd_kind(&cli.cmd);
 
     // `serve` blocks until terminated; it never goes through the daemon
@@ -546,6 +612,7 @@ struct RestoreCliArgs {
     from: Option<String>,
     token: Option<String>,
     max_retrieval_tier: Option<String>,
+    fidelity: Option<FidelityArg>,
 }
 
 struct AgentCliArgs {
@@ -558,6 +625,11 @@ struct AgentCliArgs {
 
 fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult {
     if let Some(from) = args.from.as_deref() {
+        if args.fidelity.is_some() {
+            return Err(limnium_core::VaultError::Corrupt(
+                "--fidelity is only supported for local restores".to_string(),
+            ));
+        }
         let report = limnium_core::restore_remote(
             from,
             args.token.as_deref(),
@@ -581,6 +653,12 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
         ));
     }
     let ceiling = parse_ceiling(args.max_retrieval_tier.as_deref())?;
+    let opts = RestoreOptions {
+        overwrite: args.overwrite,
+        fidelity: args
+            .fidelity
+            .map_or(FidelityMode::Off, FidelityArg::into_mode),
+    };
     with_vault(vault_dir, |vault| -> CmdResult {
         if let Some(tier) = ceiling {
             vault.set_max_retrieval_tier(Some(tier));
@@ -589,7 +667,7 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
         if !json {
             println!("{}", plan.estimate.render());
         }
-        let report = vault.restore(seq, args.path.as_deref(), &args.to, args.overwrite)?;
+        let report = vault.restore_with(seq, args.path.as_deref(), &args.to, &opts)?;
         let mut value = serde_json::to_value(&report)
             .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
         if let Some(object) = value.as_object_mut() {
@@ -700,6 +778,9 @@ fn backup_cmd(
 }
 
 fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
+    if let Some(result) = pit_direct_cmd(vault_dir, &cmd) {
+        return result;
+    }
     match cmd {
         Cmd::Init => init_vault(vault_dir),
         Cmd::Backup {
@@ -720,6 +801,7 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
             from,
             token,
             max_retrieval_tier,
+            fidelity,
         } => restore_cmd(
             vault_dir,
             json,
@@ -732,8 +814,12 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
                 from,
                 token,
                 max_retrieval_tier,
+                fidelity,
             },
         ),
+        Cmd::Ls { .. } | Cmd::Cat { .. } | Cmd::Diff { .. } | Cmd::Sync { .. } => {
+            cat_not_dispatched()
+        }
         Cmd::Serve { .. } => serve_handled_before_dispatch(),
         Cmd::Agent {
             source,
@@ -814,34 +900,13 @@ fn run_via_daemon(
             seed: *seed,
             frames: *frames,
         },
-        Cmd::Restore {
-            seq,
-            manifest,
-            path,
-            to,
-            overwrite,
-            from,
-            ..
-        } => {
-            if from.is_some() {
-                eprintln!(
-                    "error: --from is not supported through the daemon; run without --daemon"
-                );
-                return std::process::ExitCode::FAILURE;
-            }
-            if manifest.is_some() {
-                eprintln!("error: --manifest requires --from");
-                return std::process::ExitCode::FAILURE;
-            }
-            let Some(seq) = seq else {
-                eprintln!("error: restore requires a snapshot sequence number");
-                return std::process::ExitCode::FAILURE;
-            };
-            Request::Restore {
-                seq: *seq,
-                path: path.clone(),
-                to: to.to_string_lossy().to_string(),
-                overwrite: *overwrite,
+        Cmd::Restore { .. } | Cmd::Ls { .. } | Cmd::Diff { .. } | Cmd::Sync { .. } => {
+            match pit_daemon_request(cmd) {
+                Ok(request) => request,
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    return std::process::ExitCode::FAILURE;
+                }
             }
         }
         Cmd::Consolidate {
@@ -897,6 +962,165 @@ fn run_via_daemon(
 }
 
 type CmdResult = Result<serde_json::Value, limnium_core::VaultError>;
+
+/// `limnium cat`: write a snapshot file's raw bytes to stdout.
+fn run_cat(vault_dir: &Path, seq: u64, path: &str, daemon: bool) -> ExitCode {
+    let bytes = if daemon {
+        match ipc::call(
+            vault_dir,
+            &Request::Cat {
+                seq,
+                path: path.to_string(),
+            },
+        ) {
+            Ok(reply) if reply.ok => {
+                let value = reply.result.unwrap_or_default();
+                let Some(encoded) = value["data_b64"].as_str() else {
+                    eprintln!("error: daemon reply carried no file data");
+                    return ExitCode::FAILURE;
+                };
+                let Some(decoded) = ipc::base64_decode(encoded) else {
+                    eprintln!("error: daemon reply carried malformed file data");
+                    return ExitCode::FAILURE;
+                };
+                decoded
+            }
+            Ok(reply) => {
+                eprintln!("daemon error: {}", reply.error.unwrap_or_default());
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!(
+                    "error: daemon not reachable ({e}); run without --daemon for direct vault access"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let mut vault = match Vault::open(vault_dir) {
+            Ok(vault) => vault,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut buffer = Vec::new();
+        if let Err(e) = vault.cat(seq, path, &mut buffer) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        if let Err(e) = vault.checkpoint() {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        buffer
+    };
+    let mut stdout = std::io::stdout().lock();
+    if let Err(e) = stdout.write_all(&bytes).and_then(|()| stdout.flush()) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// Dispatch the point-in-time direct commands (`ls`, `cat`, `diff`, `sync`).
+fn pit_direct_cmd(vault_dir: &Path, cmd: &Cmd) -> Option<CmdResult> {
+    match cmd {
+        Cmd::Ls { seq, path } => Some(ls_cmd(vault_dir, *seq, path.as_deref())),
+        Cmd::Diff { from, to, path } => Some(diff_cmd(vault_dir, *from, *to, path.as_deref())),
+        Cmd::Sync {
+            from,
+            to,
+            dest,
+            delete,
+        } => Some(sync_cmd(vault_dir, *from, *to, dest, *delete)),
+        Cmd::Cat { .. } => Some(cat_not_dispatched()),
+        _ => None,
+    }
+}
+
+fn cat_not_dispatched() -> CmdResult {
+    Err(limnium_core::VaultError::Corrupt(
+        "internal: cat is dispatched directly from main".to_string(),
+    ))
+}
+
+fn ls_cmd(vault_dir: &Path, seq: u64, path: Option<&str>) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let report = vault.ls(seq, path)?;
+        serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    })
+}
+
+fn diff_cmd(vault_dir: &Path, from: u64, to: u64, path: Option<&str>) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let report = vault.diff(from, to, path)?;
+        serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    })
+}
+
+fn sync_cmd(vault_dir: &Path, from: u64, to: u64, dest: &Path, delete: bool) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let report = vault.sync(from, to, dest, delete)?;
+        serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    })
+}
+
+/// Map the point-in-time commands to their daemon IPC requests.
+fn pit_daemon_request(cmd: &Cmd) -> Result<Request, String> {
+    match cmd {
+        Cmd::Restore {
+            seq,
+            manifest,
+            path,
+            to,
+            overwrite,
+            from,
+            fidelity,
+            ..
+        } => {
+            if from.is_some() {
+                return Err(
+                    "--from is not supported through the daemon; run without --daemon".to_string(),
+                );
+            }
+            if manifest.is_some() {
+                return Err("--manifest requires --from".to_string());
+            }
+            let Some(seq) = seq else {
+                return Err("restore requires a snapshot sequence number".to_string());
+            };
+            Ok(Request::Restore {
+                seq: *seq,
+                path: path.clone(),
+                to: to.to_string_lossy().to_string(),
+                overwrite: *overwrite,
+                fidelity: fidelity.map(|f| f.into_mode().as_str().to_string()),
+            })
+        }
+        Cmd::Ls { seq, path } => Ok(Request::Ls {
+            seq: *seq,
+            path: path.clone(),
+        }),
+        Cmd::Diff { from, to, path } => Ok(Request::Diff {
+            from: *from,
+            to: *to,
+            path: path.clone(),
+        }),
+        Cmd::Sync {
+            from,
+            to,
+            dest,
+            delete,
+        } => Ok(Request::Sync {
+            from: *from,
+            to: *to,
+            dest: dest.to_string_lossy().to_string(),
+            delete: *delete,
+        }),
+        _ => Err("internal: not a point-in-time command".to_string()),
+    }
+}
 
 fn with_vault(vault_dir: &Path, f: impl FnOnce(&mut Vault) -> CmdResult) -> CmdResult {
     let mut vault = Vault::open(vault_dir)?;
@@ -1950,15 +2174,10 @@ fn print_gc_report(value: &serde_json::Value) {
 
 fn print_report(cmd: &str, value: &serde_json::Value) {
     match cmd {
-        "restore" => {
-            let skipped = value["skipped"].as_array().map_or(0, Vec::len);
-            println!(
-                "restored {} files ({}) · {} skipped",
-                value["files"],
-                fmt_bytes(value["bytes"].as_u64().unwrap_or(0)),
-                skipped,
-            );
-        }
+        "restore" => print_restore(value),
+        "ls" => print_ls(value),
+        "diff" => print_diff(value),
+        "sync" => print_sync(value),
         "prune" => print_prune_report(value),
         "gc" => print_gc_report(value),
         "placement" => println!("placement config: {value}"),
@@ -2028,6 +2247,113 @@ fn print_cancel(value: &serde_json::Value) {
         );
     } else {
         println!("nothing in flight — no snapshot to cancel");
+    }
+}
+
+fn print_restore(value: &serde_json::Value) {
+    let skipped = value["skipped"].as_array().map_or(0, Vec::len);
+    let hardlinks = value["hardlinks"].as_u64().unwrap_or(0);
+    println!(
+        "restored {} files ({}) · {} skipped{}",
+        value["files"],
+        fmt_bytes(value["bytes"].as_u64().unwrap_or(0)),
+        skipped,
+        if hardlinks > 0 {
+            format!(" · {hardlinks} hard link(s)")
+        } else {
+            String::new()
+        },
+    );
+    let Some(fidelity) = value.get("fidelity").filter(|f| f.is_object()) else {
+        return;
+    };
+    let lossless = fidelity["lossless"].as_bool().unwrap_or(false);
+    let losses = fidelity["losses"].as_array().map_or(0, Vec::len);
+    println!(
+        "fidelity ({}): {} of {} entries lossless · {} unsupported field(s)",
+        fidelity["target"].as_str().unwrap_or("?"),
+        fidelity["lossless_entries"],
+        fidelity["entries"],
+        losses,
+    );
+    if !lossless {
+        if let Some(entries) = fidelity["losses"].as_array() {
+            for loss in entries.iter().take(10) {
+                println!(
+                    "  ! {}: {} ({})",
+                    loss["path"].as_str().unwrap_or("?"),
+                    loss["attribute"].as_str().unwrap_or("?"),
+                    loss["reason"].as_str().unwrap_or("?"),
+                );
+            }
+        }
+    }
+}
+
+fn print_ls(value: &serde_json::Value) {
+    let Some(rows) = value["entries"].as_array() else {
+        return;
+    };
+    for row in rows {
+        let kind = if row["kind"] == "Dir" { "d" } else { "-" };
+        println!(
+            "{kind} {:>12}  {}",
+            fmt_bytes(row["size"].as_u64().unwrap_or(0)),
+            row["path"].as_str().unwrap_or("?"),
+        );
+    }
+}
+
+fn print_diff(value: &serde_json::Value) {
+    println!(
+        "diff #{} → #{}: +{} added · -{} removed · ~{} changed · Δ {} bytes",
+        value["from"],
+        value["to"],
+        value["added"],
+        value["removed"],
+        value["changed"],
+        value["delta_bytes"],
+    );
+    if let Some(entries) = value["entries"].as_array() {
+        for entry in entries {
+            println!(
+                "  {:<7} {} ({}, Δ {} bytes)",
+                entry["change"].as_str().unwrap_or("?"),
+                entry["path"].as_str().unwrap_or("?"),
+                if entry["kind"] == "Dir" {
+                    "dir"
+                } else {
+                    "file"
+                },
+                entry["delta_bytes"],
+            );
+        }
+    }
+}
+
+fn print_sync(value: &serde_json::Value) {
+    let percent = value["write_ratio"].as_f64().unwrap_or(0.0) * 100.0;
+    println!(
+        "synced #{} → #{} into {} · wrote {} file(s) ({}, {:.2}% of {}) · skipped {} file(s) ({})",
+        value["from"],
+        value["to"],
+        value["dest"].as_str().unwrap_or("?"),
+        value["files_written"],
+        fmt_bytes(value["bytes_written"].as_u64().unwrap_or(0)),
+        percent,
+        fmt_bytes(value["total_bytes"].as_u64().unwrap_or(0)),
+        value["files_skipped"],
+        fmt_bytes(value["bytes_skipped"].as_u64().unwrap_or(0)),
+    );
+    let removed_left = value["removed_left"].as_u64().unwrap_or(0);
+    if removed_left > 0 {
+        println!(
+            "  {removed_left} path(s) removed in --to left in place (pass --delete to remove them)"
+        );
+    }
+    let deleted = value["deleted"].as_u64().unwrap_or(0);
+    if deleted > 0 {
+        println!("  deleted {deleted} path(s) tracked in --from");
     }
 }
 
@@ -2205,6 +2531,10 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Status => "status",
         Cmd::Cancel => "cancel",
         Cmd::Restore { .. } => "restore",
+        Cmd::Ls { .. } => "ls",
+        Cmd::Cat { .. } => "cat",
+        Cmd::Diff { .. } => "diff",
+        Cmd::Sync { .. } => "sync",
         Cmd::Serve { .. } => "serve",
         Cmd::Agent { .. } => "agent",
         Cmd::Prune { .. } => "prune",

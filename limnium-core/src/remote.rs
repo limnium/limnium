@@ -79,7 +79,11 @@ pub fn restore_remote(
     let drops = selected_drops(&blob, &paths, &prefix);
     let drops_map = locate_drops(&client, &drops)?;
     let source = RemoteSlabSource::new(client.clone(), drops_map);
-    let restore = materialize(&blob, &paths, &prefix, &source, dest, overwrite, |_, _| {})?;
+    let opts = crate::restore::RestoreOptions {
+        overwrite,
+        ..crate::restore::RestoreOptions::default()
+    };
+    let restore = materialize(&blob, &paths, &prefix, &source, dest, &opts, |_, _| {})?;
     Ok(RemoteRestoreReport {
         restore,
         manifest: manifest_name,

@@ -43,7 +43,7 @@ use crate::error::{Result, VaultError};
 use crate::hydrate::HydrationCache;
 use crate::locator::{LocatorRegistry, LocatorSlabSource, LocatorStatsSnapshot, TieredLocator};
 use crate::lock::LockGuard;
-use crate::restore::{materialize, RestoreReport};
+use crate::restore::{materialize, RestoreOptions, RestoreReport};
 use crate::retention::{keep_set, RetentionPolicy};
 use crate::tier::{effective_class, CostEstimate, RetrievalTier, TierConfig};
 use crate::tierpolicy::{
@@ -1429,6 +1429,26 @@ impl Vault {
         dest: &Path,
         overwrite: bool,
     ) -> Result<RestoreReport> {
+        self.restore_with(
+            seq,
+            subpath,
+            dest,
+            &RestoreOptions {
+                overwrite,
+                ..RestoreOptions::default()
+            },
+        )
+    }
+
+    /// Restore with explicit options: overwrite policy and fidelity
+    /// handling (`--fidelity report|strict`, #19/#23).
+    pub fn restore_with(
+        &mut self,
+        seq: u64,
+        subpath: Option<&str>,
+        dest: &Path,
+        opts: &RestoreOptions,
+    ) -> Result<RestoreReport> {
         let manifest = self.manifest_bytes(seq)?;
         let (blob, root_inode) = parse_manifest(&manifest)?;
         let paths = query::path_map(&blob, root_inode)?;
@@ -1436,7 +1456,92 @@ impl Vault {
         let drops = crate::restore::selected_drops(&blob, &paths, &prefix)?;
         self.ensure_drop_ceiling(&drops)?;
         self.with_slab_source(|source| {
-            materialize(&blob, &paths, &prefix, source, dest, overwrite, |_, _| {})
+            materialize(&blob, &paths, &prefix, source, dest, opts, |_, _| {})
+        })
+    }
+
+    /// List one level of a snapshot's tree (or a single file), reusing
+    /// the restore listing (#19).
+    pub fn ls(&self, seq: u64, path: Option<&str>) -> Result<crate::pit::LsReport> {
+        let listing = self.restore_listing(seq)?;
+        crate::pit::filter_listing(&listing, path)
+    }
+
+    /// Stream one file's bytes from a snapshot to `out` without
+    /// materializing anything (`limnium cat`, #19).
+    pub fn cat<W: Write>(&mut self, seq: u64, path: &str, out: &mut W) -> Result<u64> {
+        let manifest = self.manifest_bytes(seq)?;
+        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let paths = query::path_map(&blob, root_inode)?;
+        let key = PathBuf::from(crate::pit::normalize_snapshot_path(path));
+        let Some(entry) = paths.get(&key) else {
+            return Err(VaultError::PathNotFound(path.to_string()));
+        };
+        if query::is_directory(entry.mode) {
+            return Err(VaultError::NotARegularFile(path.to_string()));
+        }
+        let inode = blob.inode_by_number(entry.inode_number).ok_or_else(|| {
+            VaultError::Corrupt(format!(
+                "inode {} missing from metadata",
+                entry.inode_number
+            ))
+        })?;
+        self.with_slab_source(|source| crate::restore::write_inode_bytes(inode, source, out, path))
+    }
+
+    /// Manifest-only tree diff between two snapshots (#19).
+    pub fn diff(
+        &self,
+        from: u64,
+        to: u64,
+        subpath: Option<&str>,
+    ) -> Result<crate::pit::DiffReport> {
+        let from_manifest = self.manifest_bytes(from)?;
+        let (from_blob, from_root) = parse_manifest(&from_manifest)?;
+        let from_paths = query::path_map(&from_blob, from_root)?;
+        let to_manifest = self.manifest_bytes(to)?;
+        let (to_blob, to_root) = parse_manifest(&to_manifest)?;
+        let to_paths = query::path_map(&to_blob, to_root)?;
+        crate::pit::diff_maps(
+            &from_blob,
+            &from_paths,
+            &to_blob,
+            &to_paths,
+            subpath,
+            from,
+            to,
+        )
+    }
+
+    /// Delta restore: overlay snapshot `to` onto a destination that
+    /// represents snapshot `from` (#19). See [`crate::pit`] for the
+    /// exact semantics (unchanged files untouched, removed paths left
+    /// in place unless `delete` is set).
+    pub fn sync(
+        &mut self,
+        from: u64,
+        to: u64,
+        dest: &Path,
+        delete: bool,
+    ) -> Result<crate::pit::SyncReport> {
+        let from_manifest = self.manifest_bytes(from)?;
+        let (from_blob, from_root) = parse_manifest(&from_manifest)?;
+        let from_paths = query::path_map(&from_blob, from_root)?;
+        let to_manifest = self.manifest_bytes(to)?;
+        let (to_blob, to_root) = parse_manifest(&to_manifest)?;
+        let to_paths = query::path_map(&to_blob, to_root)?;
+        self.with_slab_source(|source| {
+            crate::pit::sync_tree(
+                &from_blob,
+                &from_paths,
+                &to_blob,
+                &to_paths,
+                from,
+                to,
+                dest,
+                delete,
+                source,
+            )
         })
     }
 
