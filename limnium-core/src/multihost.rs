@@ -93,7 +93,7 @@ impl CatalogLock {
                         _proc: proc_guard,
                     });
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                Err(e) if is_lock_contended(&e) => {
                     drop(file);
                     if Instant::now() >= deadline {
                         return Err(VaultError::Contention(
@@ -112,6 +112,15 @@ impl Drop for CatalogLock {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self.file);
     }
+}
+
+/// Is this error the OS lock-contention error? Windows reports
+/// `ERROR_LOCK_VIOLATION`, which does not always map to
+/// `ErrorKind::WouldBlock`, so compare the platform contention code too.
+fn is_lock_contended(error: &std::io::Error) -> bool {
+    error.kind() == ErrorKind::WouldBlock
+        || (error.raw_os_error().is_some()
+            && error.raw_os_error() == fs2::lock_contended_error().raw_os_error())
 }
 
 fn catalog_process_mutex() -> &'static Mutex<()> {

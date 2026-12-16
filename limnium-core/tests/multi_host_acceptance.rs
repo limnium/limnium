@@ -399,7 +399,7 @@ fn stale_multi_host_reader_sees_other_hosts_snapshot_on_read_paths() {
     // Read paths refresh in shared mode: manifest lookup falls back to
     // the on-disk catalog, verify/restore refresh index+catalog.
     let manifest = reader.manifest_bytes(1).expect("manifest via disk catalog");
-    assert!(!manifest.is_empty());
+    assert_ne!(manifest.len(), 0, "manifest must not be empty");
     let outcome = reader.verify(Some(1), None).expect("verify");
     assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
     let dest = work.join("restored");
