@@ -328,6 +328,11 @@ enum Cmd {
     },
     /// List snapshots.
     Snapshots,
+    /// Every recorded revision of one path across snapshots.
+    Versions {
+        /// Path inside the snapshot (e.g. `Documents/thesis.ch`).
+        path: String,
+    },
     /// Vault status: counts, bytes on disk, the reduction figure.
     Status,
     /// Cancel the daemon's in-flight snapshot, if any (`--daemon`).
@@ -577,6 +582,9 @@ enum Cmd {
         /// Add/replace this protected source.
         #[arg(long)]
         source: Option<PathBuf>,
+        /// Remove this protected source.
+        #[arg(long)]
+        remove_source: Option<PathBuf>,
         /// Time between snapshots: `90`, `5m`, `15m`, `1h`, `1d`.
         #[arg(long)]
         rpo: Option<String>,
@@ -729,7 +737,6 @@ fn main() -> ExitCode {
             Cmd::Init { .. }
                 | Cmd::Key { .. }
                 | Cmd::Rewrap { .. }
-                | Cmd::Schedule { .. }
                 | Cmd::Retention { .. }
                 | Cmd::Providers(_)
                 | Cmd::Provider { .. }
@@ -882,6 +889,42 @@ fn serve_handled_before_dispatch() -> CmdResult {
     Err(limnium_core::VaultError::Corrupt(
         "serve is handled before dispatch".to_string(),
     ))
+}
+
+fn versions_cmd(vault_dir: &Path, path: &str) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let versions = vault.file_versions(path)?;
+        serde_json::to_value(versions).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    })
+}
+
+fn print_versions(value: &serde_json::Value) {
+    let Some(list) = value.as_array() else {
+        return;
+    };
+    if list.is_empty() {
+        println!("no recorded versions");
+        return;
+    }
+    println!(
+        "{:<4} {:<20} {:>12} {:>12}",
+        "#", "recorded", "size", "delta"
+    );
+    for entry in list {
+        let delta = entry["delta_bytes"].as_i64().unwrap_or(0);
+        let delta_text = if delta >= 0 {
+            format!("+{}", fmt_bytes(delta.unsigned_abs()))
+        } else {
+            format!("-{}", fmt_bytes(delta.unsigned_abs()))
+        };
+        println!(
+            "{:<4} {:<20} {:>12} {:>12}",
+            entry["seq"],
+            limnium_cli::fmtutil::fmt_time(entry["at_ms"].as_u64().unwrap_or(0)),
+            fmt_bytes(entry["size"].as_u64().unwrap_or(0)),
+            delta_text,
+        );
+    }
 }
 
 fn snapshots_cmd(vault_dir: &Path) -> CmdResult {
@@ -1066,6 +1109,7 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
         Cmd::Key { action } => key_cmd(vault_dir, action),
         Cmd::Rewrap { identity } => rewrap_cmd(vault_dir, &identity),
         Cmd::Snapshots => snapshots_cmd(vault_dir),
+        Cmd::Versions { path } => versions_cmd(vault_dir, &path),
         Cmd::Status => status_cmd(vault_dir),
         Cmd::Cancel => cancel_cmd(),
         Cmd::Restore {
@@ -1138,26 +1182,25 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
         Cmd::Audit { args } => audit_cmd(vault_dir, &args),
         Cmd::Schedule {
             source,
+            remove_source,
             rpo,
             signing_key,
             list,
-        } => schedule(vault_dir, source, rpo, signing_key, list),
+        } => schedule(vault_dir, source, remove_source, rpo, signing_key, list),
         Cmd::Daemon { action } => daemon_service(vault_dir, action),
     }
 }
 
-fn run_via_daemon(
-    vault_dir: &Path,
-    cmd: &Cmd,
-    json: bool,
-    cmd_kind: &'static str,
-) -> std::process::ExitCode {
-    let request = match cmd {
-        Cmd::Status => Request::Status,
-        Cmd::Costs => Request::Costs,
-        Cmd::Backup { .. } => Request::Backup,
-        Cmd::Cancel => Request::CancelBackup,
-        Cmd::Snapshots => Request::Snapshots,
+/// Map a CLI command onto its daemon IPC request; `Err` carries the
+/// user-facing error line (`error: ...`) exactly as printed.
+fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
+    match cmd {
+        Cmd::Status => Ok(Request::Status),
+        Cmd::Costs => Ok(Request::Costs),
+        Cmd::Backup { .. } => Ok(Request::Backup),
+        Cmd::Cancel => Ok(Request::CancelBackup),
+        Cmd::Snapshots => Ok(Request::Snapshots),
+        Cmd::Versions { path } => Ok(Request::FileVersions { path: path.clone() }),
         Cmd::Verify {
             seq: None,
             sample,
@@ -1169,7 +1212,7 @@ fn run_via_daemon(
             dry_run,
             repair,
             ..
-        } => Request::Verify {
+        } => Ok(Request::Verify {
             sample: *sample,
             seed: *seed,
             frames: *frames,
@@ -1178,40 +1221,62 @@ fn run_via_daemon(
             max_retrieval_gb: *max_retrieval_gb,
             dry_run: *dry_run,
             repair: *repair,
-        },
+        }),
         Cmd::Restore { .. } | Cmd::Ls { .. } | Cmd::Diff { .. } | Cmd::Sync { .. } => {
-            match pit_daemon_request(cmd) {
-                Ok(request) => request,
-                Err(message) => {
-                    eprintln!("error: {message}");
-                    return std::process::ExitCode::FAILURE;
-                }
-            }
+            pit_daemon_request(cmd).map_err(|message| format!("error: {message}"))
         }
+        Cmd::Schedule {
+            source,
+            remove_source,
+            rpo,
+            signing_key,
+            ..
+        } => schedule_daemon_request(
+            source.as_deref(),
+            remove_source.as_deref(),
+            rpo.as_deref(),
+            signing_key.as_deref(),
+        )
+        .map_err(|message| format!("error: {message}")),
         Cmd::Consolidate {
             action: ConsolidateAction::Analyze { seqs, min_jaccard },
-        } => Request::Analyze {
+        } => Ok(Request::Analyze {
             seqs: seqs.clone(),
             min_jaccard: *min_jaccard,
-        },
+        }),
         Cmd::Consolidate {
             action: ConsolidateAction::Merge {
                 seqs, policy, to, ..
             },
         } => {
             if !seqs.is_empty() {
-                eprintln!("error: daemon merge covers every snapshot; --seq is not supported with --daemon");
-                return std::process::ExitCode::FAILURE;
+                return Err(
+                    "error: daemon merge covers every snapshot; --seq is not supported with --daemon"
+                        .to_string(),
+                );
             }
-            Request::ConsolidateMerge {
+            Ok(Request::ConsolidateMerge {
                 policy: policy.clone(),
                 to: to.to_string_lossy().to_string(),
-            }
+            })
         }
-        _ => {
-            eprintln!(
-                "error: this command has no daemon endpoint — run it without --daemon (stop limniumd first if the vault is locked)"
-            );
+        _ => Err(
+            "error: this command has no daemon endpoint — run it without --daemon (stop limniumd first if the vault is locked)"
+                .to_string(),
+        ),
+    }
+}
+
+fn run_via_daemon(
+    vault_dir: &Path,
+    cmd: &Cmd,
+    json: bool,
+    cmd_kind: &'static str,
+) -> std::process::ExitCode {
+    let request = match daemon_request(cmd) {
+        Ok(request) => request,
+        Err(message) => {
+            eprintln!("{message}");
             return std::process::ExitCode::FAILURE;
         }
     };
@@ -1564,20 +1629,64 @@ fn rewrap_cmd(vault_dir: &Path, identity: &Path) -> CmdResult {
     to_json(report)
 }
 
+/// Map `limnium schedule` onto the daemon IPC requests: a bare/list
+/// invocation reads the config; any change sends a partial
+/// `ScheduleSet` and prints the updated config.
+fn schedule_daemon_request(
+    source: Option<&Path>,
+    remove_source: Option<&Path>,
+    rpo: Option<&str>,
+    signing_key: Option<&Path>,
+) -> Result<Request, String> {
+    if signing_key.is_some() {
+        return Err(
+            "--signing-key is not supported over daemon IPC; run without --daemon".to_string(),
+        );
+    }
+    let rpo_secs = rpo
+        .map(config::parse_rpo)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let changed = source.is_some() || remove_source.is_some() || rpo_secs.is_some();
+    if !changed {
+        return Ok(Request::Schedule);
+    }
+    Ok(Request::ScheduleSet {
+        rpo_secs,
+        add_source: source.map(|p| p.to_string_lossy().to_string()),
+        remove_source: remove_source.map(|p| p.to_string_lossy().to_string()),
+    })
+}
+
 fn schedule(
     vault_dir: &Path,
     source: Option<PathBuf>,
+    remove_source: Option<PathBuf>,
     rpo: Option<String>,
     signing_key: Option<PathBuf>,
     list: bool,
 ) -> CmdResult {
     Vault::open(vault_dir)?;
     let mut cfg = DaemonConfig::load(vault_dir)?;
-    let show = list || (source.is_none() && rpo.is_none() && signing_key.is_none());
+    let show = list
+        || (source.is_none() && remove_source.is_none() && rpo.is_none() && signing_key.is_none());
     if let Some(path) = signing_key {
         // Validate the identity before persisting its path.
         SigningIdentity::load(&path)?;
         cfg.set_signing_key(Some(path));
+    }
+    let had_remove = remove_source.is_some();
+    if let Some(remove) = remove_source {
+        let canonical = std::fs::canonicalize(&remove).unwrap_or_else(|_| remove.clone());
+        let before = cfg.sources.len();
+        cfg.sources
+            .retain(|s| s.path != canonical && s.path != remove);
+        if cfg.sources.len() == before {
+            return Err(limnium_core::VaultError::Corrupt(format!(
+                "source not configured: {}",
+                remove.display()
+            )));
+        }
     }
     if let Some(src) = source {
         let canonical = std::fs::canonicalize(&src).unwrap_or(src);
@@ -1593,6 +1702,11 @@ fn schedule(
         } else {
             cfg.sources.push(entry);
         }
+    }
+    if had_remove && cfg.sources.is_empty() {
+        return Err(limnium_core::VaultError::Corrupt(
+            "cannot remove the last configured source".to_string(),
+        ));
     }
     if let Some(rpo_text) = rpo {
         cfg.set_rpo(config::parse_rpo(&rpo_text)?);
@@ -2424,6 +2538,7 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
             );
         }
         "snapshots" => print_snapshot_table(value),
+        "versions" => print_versions(value),
         "status" => print_status(value),
         "providers" => print_providers(value),
         "costs" => print_vault_costs(value),
@@ -2884,23 +2999,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
             println!("{}", value["message"].as_str().unwrap_or("?"));
         }
         "agent" => print_agent_report(value),
-        "schedule" => {
-            let Some(sources) = value["sources"].as_array() else {
-                return;
-            };
-            println!(
-                "schedule: every {} s, {} source(s)",
-                value["rpo_secs"],
-                sources.len()
-            );
-            for source in sources {
-                println!(
-                    "  · {} (tag {})",
-                    source["path"].as_str().unwrap_or("?"),
-                    source["tag"].as_str().unwrap_or("?")
-                );
-            }
-        }
+        "schedule" => print_schedule(value),
         _ => {}
     }
 }
@@ -2961,6 +3060,39 @@ fn print_provider(value: &serde_json::Value) {
             fmt_bytes(value["bytes_written"].as_u64().unwrap_or(0)),
             providers,
         );
+    }
+}
+
+fn print_schedule(value: &serde_json::Value) {
+    let sources = value["sources"].as_array();
+    let count = sources.map_or(value["sources"].as_u64().unwrap_or(0), |a| a.len() as u64);
+    println!("schedule: every {} s, {count} source(s)", value["rpo_secs"]);
+    for source in sources.into_iter().flatten() {
+        println!(
+            "  · {} (tag {})",
+            source["path"].as_str().unwrap_or("?"),
+            source["tag"].as_str().unwrap_or("?")
+        );
+    }
+    if let Some(retention) = value.get("retention").filter(|r| r.is_object()) {
+        let field = |name: &str| {
+            retention
+                .get(name)
+                .and_then(serde_json::Value::as_u64)
+                .map_or("∞".to_string(), |n| n.to_string())
+        };
+        println!(
+            "retention: hourly {} · daily {} · weekly {} · monthly {} · yearly {} · keep-latest {}",
+            field("hourly"),
+            field("daily"),
+            field("weekly"),
+            field("monthly"),
+            field("yearly"),
+            field("keep_latest"),
+        );
+    }
+    if let Some(policy) = value["power_policy"].as_str() {
+        println!("power policy: {policy}");
     }
 }
 
@@ -3285,6 +3417,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Key { .. } => "key",
         Cmd::Rewrap { .. } => "rewrap",
         Cmd::Snapshots => "snapshots",
+        Cmd::Versions { .. } => "versions",
         Cmd::Status => "status",
         Cmd::Cancel => "cancel",
         Cmd::Restore { .. } => "restore",

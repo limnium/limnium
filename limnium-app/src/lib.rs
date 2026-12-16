@@ -4,6 +4,7 @@
 pub mod client;
 pub mod geometry;
 pub mod model;
+pub mod plan;
 pub mod screens;
 pub mod theme;
 pub mod widgets;

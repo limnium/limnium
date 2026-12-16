@@ -1147,6 +1147,21 @@ fn point_in_time_cli_ls_cat_and_diff() {
             .any(|entry| entry["path"] == "alpha.txt" && entry["content_changed"] == true),
         "{diff}"
     );
+
+    // versions: both revisions of alpha.txt in order, with size delta.
+    let out = run_bin(&["versions", "alpha.txt", "--json"], &vault, None);
+    let versions: serde_json::Value = serde_json::from_slice(&out.stdout).expect("versions json");
+    let list = versions.as_array().expect("versions array");
+    assert_eq!(list.len(), 2, "{versions}");
+    assert_eq!(list[0]["seq"], 1);
+    assert_eq!(list[1]["seq"], 2);
+    assert_eq!(
+        list[1]["delta_bytes"], 6,
+        "hello (5 B) -> hello world (11 B): {versions}"
+    );
+    let out = run_bin(&["versions", "sub/big.bin"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(text.contains('#') && text.contains("recorded"), "{text}");
 }
 
 #[test]
@@ -1669,6 +1684,235 @@ fn daemon_reports_progress_and_cancels_snapshot() {
 
     let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
     let _ = child.wait();
+}
+
+/// Spawn `limniumd` with one source, wait for its socket and the
+/// initial startup snapshot.
+#[cfg(unix)]
+fn spawn_daemon_with_source(vault: &Path, src: &Path, rpo: &str) -> (std::process::Child, PathBuf) {
+    let child = Command::new(env!("CARGO_BIN_EXE_limniumd"))
+        .args([
+            "--vault",
+            vault.to_str().expect("utf8"),
+            "--source",
+            src.to_str().expect("utf8"),
+            "--rpo",
+            rpo,
+        ])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn limniumd");
+    let socket = limnium_cli::ipc::socket_path(vault);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "daemon never opened its socket");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    while snapshot_count(vault) < 1 {
+        assert!(Instant::now() < deadline, "daemon never snapshotted");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    (child, socket)
+}
+
+#[cfg(unix)]
+fn shutdown_daemon(vault: &Path, socket: &Path, mut child: std::process::Child) {
+    let _ = limnium_cli::ipc::call(vault, &limnium_cli::ipc::Request::Shutdown);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while socket.exists() {
+        assert!(Instant::now() < deadline, "daemon never removed its socket");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.wait();
+}
+
+/// Invalid schedule edits are refused with clear daemon errors.
+#[cfg(unix)]
+fn assert_schedule_validation_errors(vault: &Path, last_source: &Path) {
+    let bad = Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args([
+            "--daemon",
+            "schedule",
+            "--remove-source",
+            last_source.to_str().expect("utf8"),
+        ])
+        .env("LIMNIUM_VAULT", vault)
+        .output()
+        .expect("spawn limnium");
+    assert!(!bad.status.success(), "removing the last source must fail");
+    assert!(
+        String::from_utf8_lossy(bad.stderr.as_slice()).contains("last configured source"),
+        "stderr: {}",
+        String::from_utf8_lossy(bad.stderr.as_slice())
+    );
+    let zero = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::ScheduleSet {
+            rpo_secs: Some(0),
+            add_source: None,
+            remove_source: None,
+        },
+    )
+    .expect("zero rpo request");
+    assert!(!zero.ok, "{zero:?}");
+    let missing = limnium_cli::ipc::call(
+        vault,
+        &limnium_cli::ipc::Request::ScheduleSet {
+            rpo_secs: None,
+            add_source: None,
+            remove_source: Some("/no/such/source".to_string()),
+        },
+    )
+    .expect("missing source request");
+    assert!(!missing.ok, "{missing:?}");
+}
+
+/// Schedule/config over daemon IPC: the Settings screen's schedule,
+/// RPO, and source edits (and their CLI twins) round-trip through the
+/// daemon, persist to `daemon.json`, and drive the scheduler (#26).
+#[cfg(unix)]
+#[test]
+fn daemon_schedule_config_roundtrip_over_ipc() {
+    let work = workdir("dsched");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src_a = work.join("src-a");
+    let src_b = work.join("src-b");
+    std::fs::create_dir_all(&src_a).expect("src-a");
+    std::fs::create_dir_all(&src_b).expect("src-b");
+    std::fs::write(src_a.join("a.bin"), payload(50_000, 3)).expect("write a");
+    std::fs::write(src_b.join("b.bin"), payload(50_000, 4)).expect("write b");
+    let (child, socket) = spawn_daemon_with_source(&vault, &src_a, "3600");
+
+    // Request::Schedule returns the live config; the CLI --daemon
+    // --list twin prints the same JSON.
+    let schedule = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Schedule)
+        .expect("schedule request");
+    assert!(schedule.ok, "{schedule:?}");
+    let cfg = schedule.result.expect("schedule result");
+    assert_eq!(cfg["rpo_secs"], 3600, "{cfg}");
+    assert_eq!(cfg["sources"].as_array().map(Vec::len), Some(1), "{cfg}");
+    let out = run_bin(&["--daemon", "schedule", "--list", "--json"], &vault, None);
+    let listed = json_output(&out);
+    assert_eq!(listed["rpo_secs"], 3600, "{listed}");
+    assert_eq!(
+        listed["sources"].as_array().map(Vec::len),
+        Some(1),
+        "{listed}"
+    );
+    // CLI twin of the timeline's per-file view rides Request::FileVersions.
+    let versions = run_bin(&["--daemon", "versions", "a.bin", "--json"], &vault, None);
+    let versions = json_output(&versions);
+    assert_eq!(versions.as_array().map(Vec::len), Some(1), "{versions}");
+
+    // RPO + add-source apply through the CLI daemon path, persist to
+    // daemon.json, and show up live in Status.
+    let out = run_bin(
+        &[
+            "--daemon",
+            "schedule",
+            "--rpo",
+            "15m",
+            "--source",
+            src_b.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+        None,
+    );
+    let updated = json_output(&out);
+    assert_eq!(updated["rpo_secs"], 900, "{updated}");
+    assert_eq!(
+        updated["sources"].as_array().map(Vec::len),
+        Some(2),
+        "{updated}"
+    );
+    let status =
+        limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Status).expect("status request");
+    assert_eq!(
+        status.result.expect("status result")["rpo_secs"],
+        900,
+        "Status must report the updated RPO"
+    );
+    let persisted: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vault.join("daemon.json")).expect("daemon.json"),
+    )
+    .expect("daemon config json");
+    assert_eq!(persisted["rpo_secs"], 900, "{persisted}");
+    let out = run_bin(&["--daemon", "schedule", "--list"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(
+        text.contains("schedule: every 900 s, 2 source(s)"),
+        "human schedule output: {text}"
+    );
+
+    // Remove one source via the CLI twin; invalid edits error.
+    let out = run_bin(
+        &[
+            "--daemon",
+            "schedule",
+            "--remove-source",
+            src_a.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+        None,
+    );
+    let after = json_output(&out);
+    assert_eq!(
+        after["sources"].as_array().map(Vec::len),
+        Some(1),
+        "{after}"
+    );
+    assert_schedule_validation_errors(&vault, &src_b);
+    shutdown_daemon(&vault, &socket, child);
+}
+
+/// Adding a source through the raw `ScheduleSet` request (what the GUI
+/// sends) updates the scheduler: a requested backup covers both sources.
+#[cfg(unix)]
+#[test]
+fn daemon_schedule_add_source_drives_scheduler() {
+    let work = workdir("sadd");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src_a = work.join("src-a");
+    let src_b = work.join("src-b");
+    std::fs::create_dir_all(&src_a).expect("src-a");
+    std::fs::create_dir_all(&src_b).expect("src-b");
+    std::fs::write(src_a.join("a.bin"), payload(40_000, 5)).expect("write a");
+    std::fs::write(src_b.join("b.bin"), payload(40_000, 6)).expect("write b");
+    let (child, socket) = spawn_daemon_with_source(&vault, &src_a, "3600");
+    let base = snapshot_count(&vault);
+
+    let add = limnium_cli::ipc::call(
+        &vault,
+        &limnium_cli::ipc::Request::ScheduleSet {
+            rpo_secs: None,
+            add_source: Some(src_b.to_str().expect("utf8").to_string()),
+            remove_source: None,
+        },
+    )
+    .expect("add source request");
+    assert!(add.ok, "{add:?}");
+    assert_eq!(
+        add.result.expect("add result")["sources"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    let backup =
+        limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Backup).expect("backup");
+    assert!(backup.ok);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while snapshot_count(&vault) < base + 2 {
+        assert!(
+            Instant::now() < deadline,
+            "requested backup must snapshot both configured sources"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    shutdown_daemon(&vault, &socket, child);
 }
 
 fn json_output(out: &Output) -> serde_json::Value {

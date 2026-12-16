@@ -75,6 +75,9 @@ struct Shared {
     /// Set by `CancelBackup`; the snapshot progress callback returns
     /// `false` once it is set.
     cancel_requested: bool,
+    /// Timestamp of a `ScheduleSet` RPO change; the schedule loop
+    /// restarts its countdown from that instant on its next wake.
+    reschedule_ms: Option<u64>,
     /// Why the schedule is holding, for live Status (#56): `battery`
     /// or `thermal`. Null while snapshots may proceed.
     paused: Option<&'static str>,
@@ -159,6 +162,7 @@ fn try_run(opts: &Options) -> Result<i32, String> {
         shutdown: false,
         in_progress: None,
         cancel_requested: false,
+        reschedule_ms: None,
         paused: None,
         power,
         last_status: Some(initial_status),
@@ -194,7 +198,7 @@ fn try_run(opts: &Options) -> Result<i32, String> {
         }),
     );
 
-    let code = schedule_loop(&shared, &config.sources, opts.once);
+    let code = schedule_loop(&shared, opts.once);
     // A stopped daemon must not leave a stale socket behind: new
     // clients would hang on it instead of failing fast. (Windows has
     // no on-disk socket; the pipe dies with the process.)
@@ -399,6 +403,17 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             Reply::ok(serde_json::json!({"scheduled": true}))
         }
         Request::CancelBackup => handle_cancel_backup(shared),
+        Request::Schedule => handle_schedule(shared),
+        Request::ScheduleSet {
+            rpo_secs,
+            add_source,
+            remove_source,
+        } => handle_schedule_set(
+            shared,
+            *rpo_secs,
+            add_source.as_deref(),
+            remove_source.as_deref(),
+        ),
         Request::Snapshots => with_vault_json(shared, |vault| {
             serde_json::to_value(vault.snapshots()).map_err(|e| e.to_string())
         }),
@@ -533,6 +548,82 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
             }
             Reply::ok(value)
         }
+        Err(e) => Reply::err(e.to_string()),
+    }
+}
+
+/// The daemon's live schedule config: sources, RPO, retention, power
+/// policy, signing key (#26 GUI Settings).
+fn handle_schedule(shared: &Arc<Mutex<Shared>>) -> Reply {
+    let Ok(state) = shared.lock() else {
+        return Reply::err("daemon state poisoned");
+    };
+    match serde_json::to_value(&state.config) {
+        Ok(value) => Reply::ok(value),
+        Err(e) => Reply::err(e.to_string()),
+    }
+}
+
+/// Apply a partial schedule update, persist `<vault>/daemon.json`, and
+/// return the full updated config. `None` fields leave the setting
+/// untouched.
+fn handle_schedule_set(
+    shared: &Arc<Mutex<Shared>>,
+    rpo_secs: Option<u64>,
+    add_source: Option<&str>,
+    remove_source: Option<&str>,
+) -> Reply {
+    let Ok(mut state) = shared.lock() else {
+        return Reply::err("daemon state poisoned");
+    };
+    if rpo_secs == Some(0) {
+        return Reply::err("rpo_secs must be greater than zero");
+    }
+    let mut next = state.config.clone();
+    if let Some(secs) = rpo_secs {
+        next.set_rpo(secs);
+    }
+    if let Some(path) = remove_source {
+        let trimmed = path.trim();
+        let canonical = std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+        let raw = PathBuf::from(trimmed);
+        let before = next.sources.len();
+        next.sources
+            .retain(|s| s.path != canonical && s.path != raw);
+        if next.sources.len() == before {
+            return Reply::err(format!("source not configured: {trimmed}"));
+        }
+    }
+    if let Some(path) = add_source {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Reply::err("source path is empty");
+        }
+        let canonical = std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+        let tag = canonical
+            .file_name()
+            .map_or_else(|| "auto".to_string(), |n| n.to_string_lossy().to_string());
+        if let Some(existing) = next.sources.iter_mut().find(|s| s.path == canonical) {
+            existing.tag = tag;
+        } else {
+            next.sources.push(Source {
+                path: canonical,
+                tag,
+            });
+        }
+    }
+    if remove_source.is_some() && next.sources.is_empty() {
+        return Reply::err("cannot remove the last configured source");
+    }
+    if let Err(e) = next.save(&state.vault_dir) {
+        return Reply::err(format!("save daemon config: {e}"));
+    }
+    if rpo_secs.is_some() {
+        state.reschedule_ms = Some(now_ms());
+    }
+    state.config = next;
+    match serde_json::to_value(&state.config) {
+        Ok(value) => Reply::ok(value),
         Err(e) => Reply::err(e.to_string()),
     }
 }
@@ -949,7 +1040,7 @@ fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
 /// The RPO loop: snapshot every source when due or on request.
 /// Scheduled passes hold while the power policy says the host can't
 /// take them (#56); explicit requests always run.
-fn schedule_loop(shared: &Arc<Mutex<Shared>>, sources: &[Source], once: bool) -> i32 {
+fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
     const AUDIT_EVERY_CYCLES: u64 = 12;
     /// How long a held schedule waits before re-polling power.
     const HOLD_RECHECK_MS: u64 = 5_000;
@@ -961,15 +1052,18 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, sources: &[Source], once: bool) ->
     // Until the first due cycle runs, power comes from `try_run`.
     let mut first_cycle = true;
     loop {
-        let (due, manual, shutdown) = match shared.lock() {
+        let (due, manual, shutdown, sources) = match shared.lock() {
             Ok(mut state) => {
                 if state.shutdown {
-                    (false, false, true)
+                    (false, false, true, Vec::new())
                 } else {
+                    if let Some(changed_ms) = state.reschedule_ms.take() {
+                        next_due = changed_ms + state.config.rpo_secs * 1_000;
+                    }
                     let manual = state.backup_requested;
                     let due = manual || now_ms() >= next_due;
                     state.backup_requested = false;
-                    (due, manual, false)
+                    (due, manual, false, state.config.sources.clone())
                 }
             }
             Err(_) => return 1,
@@ -1004,7 +1098,7 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, sources: &[Source], once: bool) ->
                 if let Ok(mut state) = shared.lock() {
                     state.paused = None;
                 }
-                for source in sources {
+                for source in &sources {
                     if run_source_snapshot(shared, source) && once {
                         return 0;
                     }
@@ -1125,6 +1219,7 @@ mod tests {
             shutdown: false,
             in_progress: None,
             cancel_requested: false,
+            reschedule_ms: None,
             paused: None,
             power: crate::power::PowerState::default(),
             last_status: Some(status),

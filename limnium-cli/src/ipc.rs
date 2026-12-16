@@ -25,6 +25,21 @@ pub enum Request {
     Backup,
     /// Cancel the daemon's in-flight snapshot, if any (#57).
     CancelBackup,
+    /// The daemon's schedule config (`<vault>/daemon.json`): sources,
+    /// RPO, retention, power policy, signing key (#26 GUI Settings).
+    Schedule,
+    /// Update the daemon's schedule config. Omitted fields stay
+    /// unchanged; the reply is the full updated config. Every field
+    /// is serde-defaulted so minimal requests stay forward/backward
+    /// compatible (#26 GUI Settings, CLI `limnium schedule --daemon`).
+    ScheduleSet {
+        #[serde(default)]
+        rpo_secs: Option<u64>,
+        #[serde(default)]
+        add_source: Option<String>,
+        #[serde(default)]
+        remove_source: Option<String>,
+    },
     Snapshots,
     /// The nested file tree of a snapshot (GUI explorer).
     Tree {
@@ -386,6 +401,34 @@ mod tests {
             }
             other => panic!("expected Verify, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn schedule_requests_serialize_kebab_case_and_default_fields() {
+        let request: Request = serde_json::from_str(r#"{"cmd":"schedule"}"#).expect("schedule get");
+        assert!(matches!(request, Request::Schedule));
+        let set: Request = serde_json::from_str(r#"{"cmd":"schedule-set","rpo_secs":900}"#)
+            .expect("minimal schedule-set");
+        match set {
+            Request::ScheduleSet {
+                rpo_secs,
+                add_source,
+                remove_source,
+            } => {
+                assert_eq!(rpo_secs, Some(900));
+                assert!(add_source.is_none(), "add_source defaults to None");
+                assert!(remove_source.is_none(), "remove_source defaults to None");
+            }
+            other => panic!("expected ScheduleSet, got {other:?}"),
+        }
+        let full = Request::ScheduleSet {
+            rpo_secs: None,
+            add_source: Some("/data".to_string()),
+            remove_source: Some("/old".to_string()),
+        };
+        let line = serde_json::to_string(&full).expect("serialize");
+        assert!(line.contains(r#""cmd":"schedule-set""#), "{line}");
+        assert!(line.contains(r#""add_source":"/data""#), "{line}");
     }
 
     #[cfg(windows)]

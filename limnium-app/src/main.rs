@@ -1,9 +1,10 @@
 //! `limnium-app` — the GPUI desktop client. A replaceable client of
 //! `limniumd`, never a second implementation of vault logic.
 //!
-//! Current state: the UI shell with mock data behind the `VaultClient`
-//! seam (see docs/design/app-ux.md §8) — the daemon IPC client (#25)
-//! will replace the mock without screen redesign.
+//! Real operations (backup, cancel, schedule/sources, restore) ride
+//! the daemon's local IPC; when `limniumd` is unreachable the client
+//! falls back to the labelled sample data in `MockClient` (see
+//! docs/design/app-ux.md §8).
 
 use gpui::{prelude::*, px, size, App, Application, Bounds, WindowBounds, WindowOptions};
 
@@ -21,7 +22,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| LimniumApp::new()),
+            |_, cx| cx.new(LimniumApp::new),
         )
         .unwrap();
         cx.activate(true);
