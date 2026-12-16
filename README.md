@@ -40,10 +40,11 @@ the two-Mac recovery workflow (`consolidate analyze` / `reconstruct` /
 applies the configured retention policy after each one, and serves the
 CLI and GUI over local IPC — the GUI's timeline, explorer, restore
 browser, and duplicate-review screens are live over IPC. Builds on
-engine v0.3.64 (crates.io); a nightly 10k-snapshot soak workflow pins
-the product-scale contract. Next in the issue tree (#1): tiered storage
-(#2), the sparse container (#4), cross-cloud (#20–#22), and PoR-lite
-frame audits (#22).
+engine v0.3.67 (crates.io); a nightly 10k-snapshot soak workflow pins
+the product-scale contract. The sparse-container config/export (#4) and
+the per-path retention + tier-schedule engine (#18) are in place. Next
+in the issue tree (#1): tiered storage locators (#2), cross-cloud
+(#20–#22), and PoR-lite frame audits (#22).
 
 ## Quickstart
 
@@ -64,7 +65,26 @@ limnium prune --dry-run --daily 14 --weekly 8 --monthly 24 --hold 7   # GFS prev
 limnium retention --hourly 24 --daily 30 --weekly 12 --monthly 24 --yearly 7
                                                # persist: the daemon auto-prunes after
                                                # every snapshot it takes
+limnium retention --path databases --keep-latest 2    # per-path rule (source path prefix/glob)
+limnium tier plan                              # hot -> warm -> cold schedule + cost projection
+limnium tier apply                             # record tier transitions (tiers.json)
+limnium warm-back --all                        # restore previous classes + retrieval estimate
+limnium export sparsebundle --out lake.sparsebundle   # sparsebundle-shaped slab bands
 ```
+
+### Sparse container & sync (#4)
+
+`limnium init` writes `vault.toml` (band target = engine slab max,
+locator class, encryption profile, tier horizons). Slabs are
+content-addressed (`slab-<ordinal>-<hash8>.bin`) and immutable, so the
+rsync/upload story is trivial: **upload only slab files whose names the
+remote lacks** — unchanged slabs cost zero bytes even when other slabs
+changed (unlike sparse bundles, where touching one band re-uploads the
+whole band). Prune deletes exactly the unreferenced slabs, never
+repacks, and `limnium export sparsebundle` writes a sparsebundle-shaped
+bundle (`Info.plist` + `bands/` + `bands.json` + `token`) of raw slab
+bands — sparsebundle-shaped, not hdiutil-mountable. Details:
+[`docs/sparse-container.md`](docs/sparse-container.md).
 
 Unchanged files cost nothing: the second snapshot of an untouched tree
 reads zero bytes of file content and writes zero slabs. A 2 KB edit to
@@ -101,12 +121,30 @@ journal (FSEvents / inotify / USN) between snapshots. A lost journal
 only costs speed — every snapshot stays correct through the stat
 pre-filter.
 
+### Retention policies, per-path rules, and tier transitions (#18)
+
+Global GFS buckets (`hourly`/`daily`/`weekly`/`monthly`/`yearly`),
+`--keep-latest`, and legal `--hold` snapshots live in `daemon.json`.
+`limnium retention --path PATTERN <gfs flags>` adds a per-path rule
+matched against snapshot source paths (prefix on component boundaries,
+or `*`/`?` glob). A snapshot's effective policy is the first matching
+rule, else the global policy; a rule with no fields falls back to the
+global policy; holds from any rule are unconditional. Tier transitions
+move aging slabs hot → warm → cold on the `[tiers]` schedule in
+`vault.toml`, with a monthly cost projection; `limnium warm-back`
+reverses a transition to the pre-tiering class and prints the estimated
+retrieval cost. Details:
+[`docs/retention-tiers.md`](docs/retention-tiers.md).
+
 ### Guarantees
 
 - **Crash-safe by construction.** Slabs and their WAL registration are
   durable before a snapshot's manifest commits; a crash leaves at most
   an orphaned slab (reclaimed by prune), never a torn snapshot. Pinned
-  by a test that SIGKILLs the daemon mid-snapshot three times running.
+  by a test that SIGKILLs the daemon mid-snapshot three times running,
+  plus a direct crash-window simulation: the vault opens, the
+  uncommitted snapshot is dropped (its unreferenced manifest removed),
+  and prior snapshots stay restorable.
 - **Single writer.** The vault takes an advisory lock; `limniumd` and
   offline CLI commands never write concurrently.
 - **Verified restores.** Every drop is BLAKE3-checked on decode.

@@ -33,10 +33,16 @@ use limnifs_format::DropId;
 use limnifs_write::{commit_vault_snapshot, WriteConfig};
 use serde::{Deserialize, Serialize};
 
+use crate::cost::PriceTable;
 use crate::error::{Result, VaultError};
 use crate::lock::LockGuard;
 use crate::restore::{materialize, RestoreReport};
 use crate::retention::{keep_set, RetentionPolicy};
+use crate::tierpolicy::{
+    self, TierApplyReport, TierClass, TierPlan, TierSlab, TierState, TierSummary, WarmBackReport,
+    WarmBackSelect,
+};
+use crate::vault_config::VaultConfig;
 
 const LOCK_FILE: &str = "vault.lock";
 const CATALOG_FILE: &str = "catalog.json";
@@ -135,6 +141,11 @@ pub struct VaultStatusReport {
     /// Bytes held by slab files on disk.
     pub slab_bytes: u64,
     pub latest: Option<SnapshotEntry>,
+    /// Parsed `vault.toml` (#4); defaults when the file is absent.
+    pub vault_config: VaultConfig,
+    /// Tier schedule, effective bytes per class, and monthly cost
+    /// projection (#18).
+    pub tiers: TierSummary,
 }
 
 pub struct Vault {
@@ -272,7 +283,32 @@ impl Vault {
         if !is_vault {
             vault.write_catalog()?;
         }
+        // Crash recovery (#4): a manifest file written before the
+        // catalog commit is an uncommitted snapshot — drop it so the
+        // vault's on-disk state matches the committed catalog.
+        vault.remove_unreferenced_manifests();
         Ok(vault)
+    }
+
+    /// Remove `.lim` manifest files under `snapshots/` that no catalog
+    /// entry references (crash remnants from an uncommitted snapshot).
+    fn remove_unreferenced_manifests(&self) {
+        let Ok(entries) = fs::read_dir(self.dir.join(SNAPSHOTS_DIR)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lim"))
+            {
+                continue;
+            }
+            if self.catalog.snapshots.iter().any(|e| e.manifest == name) {
+                continue;
+            }
+            let _ = fs::remove_file(entry.path());
+        }
     }
 
     #[must_use]
@@ -380,7 +416,8 @@ impl Vault {
             .ok_or(VaultError::SnapshotNotFound(seq))
     }
 
-    /// Vault status: counts plus the bytes slab files hold on disk.
+    /// Vault status: counts plus the bytes slab files hold on disk,
+    /// the parsed `vault.toml`, and the tier schedule summary.
     pub fn status(&self) -> Result<VaultStatusReport> {
         let mut slab_bytes = 0u64;
         for entry in fs::read_dir(&self.dir)? {
@@ -394,13 +431,172 @@ impl Vault {
             }
             slab_bytes += entry.metadata()?.len();
         }
+        let vault_config = VaultConfig::load_or_default(&self.dir)?;
+        let tiers = self.tier_summary()?;
         Ok(VaultStatusReport {
             dir: self.dir.to_string_lossy().to_string(),
             snapshots: self.catalog.snapshots.len(),
             slabs: self.store.index.slab_count(),
             slab_bytes,
             latest: self.latest().cloned(),
+            vault_config,
+            tiers,
         })
+    }
+
+    /// Shared tiering inputs for every slab in the index: bytes on
+    /// disk, base class from the engine record, and (when `births` is
+    /// supplied) the slab's age timestamp. Slabs unreferenced by any
+    /// snapshot get `born_ms = now_ms` (they stay hot until pruned).
+    fn tier_slabs(
+        &self,
+        births: Option<&std::collections::BTreeMap<limnifs_format::SlabId, u64>>,
+        now_ms: u64,
+    ) -> Vec<TierSlab> {
+        let mut slabs = Vec::new();
+        for slab_id in self.store.index.slab_ids() {
+            let Some(record) = self.store.index.slab_record(&slab_id) else {
+                continue;
+            };
+            let base_class = TierClass::from_storage_class(
+                record
+                    .storage_class
+                    .unwrap_or(limnifs_core::slab_hints::STORAGE_CLASS_HOT),
+            );
+            let born_ms = births
+                .and_then(|map| map.get(&slab_id).copied())
+                .unwrap_or(now_ms);
+            slabs.push(TierSlab {
+                key: tierpolicy::slab_key(&slab_id),
+                label: tierpolicy::slab_locator_stem(&slab_id),
+                bytes: self.slab_local_bytes(&slab_id),
+                born_ms,
+                base_class,
+            });
+        }
+        slabs
+    }
+
+    /// On-disk byte length of a slab's local sidecar (0 when absent).
+    fn slab_local_bytes(&self, slab_id: &limnifs_format::SlabId) -> u64 {
+        let Some(record) = self.store.index.slab_record(slab_id) else {
+            return 0;
+        };
+        for locator in &record.locators {
+            let Ok(name) = limnifs_core::locator::local_sidecar_name(locator) else {
+                continue;
+            };
+            if let Ok(meta) = fs::metadata(self.dir.join(name)) {
+                return meta.len();
+            }
+        }
+        0
+    }
+
+    /// Earliest snapshot creation time per slab: the slab was born no
+    /// later than the oldest snapshot referencing it. Deterministic
+    /// (iterates the catalog in order).
+    fn slab_births(&self) -> Result<std::collections::BTreeMap<limnifs_format::SlabId, u64>> {
+        use limnifs_core::drop_registry::DropRegistry;
+        let mut births = std::collections::BTreeMap::new();
+        for entry in &self.catalog.snapshots {
+            let manifest = self.manifest_bytes(entry.seq)?;
+            let (blob, root_inode) = parse_manifest(&manifest)?;
+            for drop in crate::restore::drop_universe(&blob, root_inode)? {
+                if let Some(slab) = DropRegistry::slab_of(&self.store.index, drop.as_bytes()) {
+                    births
+                        .entry(slab)
+                        .and_modify(|born: &mut u64| *born = (*born).min(entry.created_ms))
+                        .or_insert(entry.created_ms);
+                }
+            }
+        }
+        Ok(births)
+    }
+
+    /// The tier transition schedule with proposed transitions and
+    /// monthly cost projection, evaluated at `now_ms`.
+    pub fn tier_plan_at(&self, now_ms: u64) -> Result<TierPlan> {
+        let config = VaultConfig::load_or_default(&self.dir)?;
+        let state = TierState::load(&self.dir)?;
+        let births = self.slab_births()?;
+        let slabs = self.tier_slabs(Some(&births), now_ms);
+        Ok(tierpolicy::plan_tiering(
+            &slabs,
+            &state,
+            &config.tiers,
+            &PriceTable::indicative(),
+            now_ms,
+        ))
+    }
+
+    /// The current tier transition plan (at wall-clock now).
+    pub fn tier_plan(&self) -> Result<TierPlan> {
+        self.tier_plan_at(now_ms())
+    }
+
+    /// Apply the tier transition plan at `now_ms`, recording one
+    /// override per moved slab in `<vault>/tiers.json`. The report
+    /// carries the plan (and its cost projection) so callers print
+    /// the projected cost alongside what changed.
+    pub fn tier_apply_at(&mut self, now_ms: u64) -> Result<TierApplyReport> {
+        let plan = self.tier_plan_at(now_ms)?;
+        let mut state = TierState::load(&self.dir)?;
+        let applied = state.apply(&plan.transitions);
+        state.save(&self.dir)?;
+        Ok(TierApplyReport { applied, plan })
+    }
+
+    /// Apply the tier transition plan at wall-clock now.
+    pub fn tier_apply(&mut self) -> Result<TierApplyReport> {
+        self.tier_apply_at(now_ms())
+    }
+
+    /// Restore selected tiered slabs to the class they had before
+    /// tiering, returning the retrieval cost estimate.
+    pub fn warm_back(&mut self, select: &WarmBackSelect) -> Result<WarmBackReport> {
+        let slabs = self.tier_slabs(None, 0);
+        let mut state = TierState::load(&self.dir)?;
+        let before = state.clone();
+        let report = tierpolicy::warm_back(&mut state, &slabs, select, &PriceTable::indicative())?;
+        if state != before {
+            state.save(&self.dir)?;
+        }
+        Ok(report)
+    }
+
+    /// Effective tier schedule, bytes/slabs per class, and monthly
+    /// storage cost projection (no manifest reads — O(slabs)).
+    pub fn tier_summary(&self) -> Result<TierSummary> {
+        let config = VaultConfig::load_or_default(&self.dir)?;
+        let state = TierState::load(&self.dir)?;
+        let slabs = self.tier_slabs(None, 0);
+        Ok(tierpolicy::summarize(
+            &slabs,
+            &state,
+            &config.tiers,
+            &PriceTable::indicative(),
+        ))
+    }
+
+    /// Export the vault as a sparsebundle-shaped bundle of slab bands
+    /// (#4) at `out`, using the configured band target size.
+    pub fn export_sparsebundle(&self, out: &Path) -> Result<crate::sparse::SparsebundleReport> {
+        let config = VaultConfig::load_or_default(&self.dir)?;
+        let mut slabs = Vec::new();
+        for (id, path) in self.slab_paths()? {
+            let name = path.file_name().map_or_else(
+                || format!("{}.bin", tierpolicy::slab_locator_stem(&id)),
+                |name| name.to_string_lossy().to_string(),
+            );
+            slabs.push(crate::sparse::ExportSlab { name, path });
+        }
+        crate::sparse::export(
+            out,
+            config.band_target_bytes,
+            &self.store.index.vault_id(),
+            &slabs,
+        )
     }
 
     /// On-disk path of every slab in the vault index, resolved through
@@ -706,9 +902,6 @@ impl Vault {
             .filter(|e| !keep.contains(&e.seq))
             .cloned()
             .collect();
-        if dead.is_empty() {
-            return Ok(PruneReport::default());
-        }
 
         let mut rev = VaultReverseIndex::default();
         let mut keep_roots: Vec<[u8; 32]> = Vec::new();
@@ -856,7 +1049,7 @@ fn canonical_key(path: &Path) -> String {
 fn is_vault_metadata(name: &str) -> bool {
     if matches!(
         name,
-        "vault.idx" | "vault.wal" | "vault.lock" | "vault.sock"
+        "vault.idx" | "vault.wal" | "vault.lock" | "vault.sock" | "vault.toml"
     ) {
         return true;
     }
@@ -866,7 +1059,7 @@ fn is_vault_metadata(name: &str) -> bool {
     matches!(ext.as_str(), "json" | "lim" | "log" | "sock" | "tmp" | "ec")
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -877,7 +1070,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Atomic file replace: write a sibling temp file, fsync, rename.
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     {
         let mut file = OpenOptions::new()
@@ -1128,6 +1321,132 @@ fn sum_sizes(node: &mut FileNode) {
     for child in &mut node.children {
         sum_sizes(child);
         node.size += child.size;
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::is_vault_metadata;
+
+    #[test]
+    fn vault_metadata_files_are_not_slabs() {
+        assert!(is_vault_metadata("vault.toml"), "vault.toml is metadata");
+        assert!(is_vault_metadata("tiers.json"), "tier state is metadata");
+        assert!(is_vault_metadata("catalog.json"), "catalog is metadata");
+        assert!(is_vault_metadata("vault.idx"), "index is metadata");
+        assert!(
+            is_vault_metadata("daemon.json"),
+            "daemon config is metadata"
+        );
+        assert!(
+            !is_vault_metadata("slab-0-abcd1234.bin"),
+            "slab files stay counted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod crash_tests {
+    use super::*;
+
+    fn workdir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("limnium-vault-crash-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("workdir");
+        dir
+    }
+
+    #[test]
+    fn crash_after_slab_commit_and_manifest_write_keeps_prior_snapshot() {
+        let work = workdir("mid-snapshot");
+        let vault_dir = work.join("vault");
+        let src = work.join("src");
+        fs::create_dir_all(&src).expect("src");
+        let first = b"first snapshot content\n".repeat(1_000);
+        fs::write(src.join("a.txt"), &first).expect("write first");
+
+        let mut vault = Vault::open(&vault_dir).expect("open");
+        vault
+            .snapshot(&src, "s1", &SnapshotOptions::default())
+            .expect("snap 1");
+        let prior_manifest = vault.manifest_bytes(1).expect("manifest 1");
+        drop(vault);
+
+        // Simulate kill -9 in the snapshot window: the engine wrote the
+        // new slabs + their WAL registration and the manifest file was
+        // written atomically, but the catalog was never updated.
+        let second = b"second snapshot content\n".repeat(1_000);
+        fs::write(src.join("a.txt"), &second).expect("write second");
+        fs::write(src.join("b.txt"), b"brand new file").expect("write new");
+        let outcome = {
+            let mut store = limnifs_core::vault::VaultStore::open(&vault_dir).expect("store");
+            let mut config = limnifs_write::WriteConfig::default_v0_1();
+            config.carry_forward = true;
+            let outcome = limnifs_write::commit_vault_snapshot(
+                &mut store,
+                &src,
+                Some(&prior_manifest),
+                &config,
+            )
+            .expect("engine commit");
+            // Drop without checkpoint: the WAL frames stay on disk and
+            // replay on the next open, exactly like a SIGKILL.
+            outcome
+        };
+        assert!(outcome.new_slabs >= 1, "crashed snapshot wrote new slabs");
+        let orphan_manifest = format!("000002-{}.lim", hex(outcome.merkle_root.as_bytes()));
+        fs::write(
+            vault_dir.join(SNAPSHOTS_DIR).join(&orphan_manifest),
+            &outcome.thin_manifest,
+        )
+        .expect("orphan manifest");
+
+        // Reopen: vault opens, the uncommitted snapshot is dropped, the
+        // prior snapshot is intact and restores byte-exact.
+        let mut vault = Vault::open(&vault_dir).expect("reopen after crash");
+        let seqs: Vec<u64> = vault.snapshots().iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1], "uncommitted snapshot dropped");
+        assert!(
+            !vault_dir
+                .join(SNAPSHOTS_DIR)
+                .join(&orphan_manifest)
+                .exists(),
+            "orphan manifest cleaned on open"
+        );
+        let outcome = vault.verify(Some(1), None).expect("verify prior");
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        let restored = work.join("restored");
+        vault
+            .restore(1, None, &restored, false)
+            .expect("restore prior");
+        assert_eq!(fs::read(restored.join("a.txt")).expect("a.txt"), first);
+
+        // The orphaned slabs are reclaimable by prune even though no
+        // catalog snapshot is deleted.
+        let before = vault.status().expect("status").slab_bytes;
+        let report = vault.prune_keep_latest(1).expect("prune orphans");
+        assert!(
+            report.dead_slabs >= 1,
+            "orphan slabs must be reclaimable: {report:?}"
+        );
+        assert!(report.reclaimed_bytes > 0, "{report:?}");
+        let after = vault.status().expect("status after").slab_bytes;
+        assert!(after < before, "prune reclaimed orphan slab bytes");
+
+        // Recovery continues: the next snapshot commits as seq 2 and
+        // restores byte-exact.
+        vault
+            .snapshot(&src, "after-recovery", &SnapshotOptions::default())
+            .expect("snap after recovery");
+        let seqs: Vec<u64> = vault.snapshots().iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2]);
+        let restored2 = work.join("restored2");
+        vault
+            .restore(2, None, &restored2, false)
+            .expect("restore 2");
+        assert_eq!(fs::read(restored2.join("a.txt")).expect("a.txt"), second);
+        let _ = fs::remove_dir_all(&work);
     }
 }
 

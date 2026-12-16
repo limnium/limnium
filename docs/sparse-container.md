@@ -1,0 +1,125 @@
+# Sparse container & sync (#4)
+
+Limnium's vault is the sparse-bundle analog done right: a directory of
+content-addressed, immutable slabs instead of fixed-size bands.
+
+## Layout
+
+```text
+<vault>/
+  vault.toml            config: band target, locator class, encryption profile, tier horizons
+  vault.idx / vault.wal engine index checkpoint + crash-safe WAL
+  slabs (slab-<ordinal>-<hash8>.bin)  content-addressed slab files
+  snapshots/NNNNNN-<root>.lim         thin snapshot manifests
+  catalog.json          committed snapshot catalog (atomic rewrite)
+  journal.log           OS change journal
+  tiers.json            effective tier overrides (hot/warm/cold)
+  vault.lock            single-writer advisory lock
+```
+
+`limnium init` writes `vault.toml` with sensible defaults (idempotent:
+an existing file is validated and left untouched):
+
+```toml
+[vault]
+band_target_bytes = 62914560   # aligns to the engine slab max (60 MiB)
+locator_class = "local"        # the only locator class implemented today
+encryption_profile = "none"    # key management is not implemented yet
+
+[tiers]
+hot_days = 7                   # younger slabs stay hot
+warm_days = 30                 # up to 30 days warm, older slabs cold
+```
+
+Unknown sections/keys or contradictory values are rejected on load, not
+silently ignored. `vault.toml` and the other metadata files (`*.json`,
+`*.lim`, `*.log`, `*.tmp`, `*.ec`, `vault.idx`, `vault.wal`,
+`vault.lock`, `vault.sock`) are excluded from `slab_bytes` accounting.
+
+## Reclaim: exact slab deletes, no repack
+
+Slabs are content-addressed and immutable, so prune never rewrites a
+live slab. Deleting a snapshot walks the retained manifests (zero slab
+reads), finds the drops that only dead snapshots referenced, and
+deletes exactly the slabs that hold none of the surviving drops — no
+"fully-empty band only" limitation, and no restic-style repack. After
+deleting 80% of the files and pruning to the surviving snapshot the
+reclaim is slab-exact (pinned by
+`limnium-core/tests/sparse_container.rs`).
+
+## Growth: append-only
+
+There is no preallocation, no bitmap, and no resize concept. New data
+is new slabs; unchanged files are carried forward by reference and cost
+zero bytes.
+
+## rsync / upload story
+
+Slab file names are content-addressed (`slab-<ordinal>-<hash8>.bin`),
+immutable, and never renamed while referenced: the name is derived from
+the slab bytes. Therefore:
+
+* **Only new slabs need uploading.** After a snapshot, list the vault
+  directory and copy files whose names the remote does not have yet —
+  e.g. `rsync -a --ignore-existing <vault>/ remote:<vault>/` (add
+  `--exclude vault.lock --exclude '*.tmp' --exclude '*.wal'` if you
+  sync while stopped, or stop `limniumd` first). Slabs already on the
+  remote are byte-identical, so skipping them is always correct.
+* **Unchanged slabs cost zero bytes even when other slabs changed.**
+  This is the structural delta versus sparse bundles, where changing
+  anything inside a band re-uploads the whole band (a fixed-size band
+  holding 8 MiB of untouched data). Here a changed file produces only
+  its own new content-addressed slab(s); every other slab name is
+  unchanged and is not transferred.
+* **Deploys are crash-safe.** Copy slabs first, then the atomic
+  `snapshots/*.lim` manifests and `catalog.json`/`vault.idx`; an
+  interrupted sync leaves unreferenced slabs that a later sync or prune
+  cleans up. Never upload `vault.lock`.
+* **Prune propagates as deletion by name.** A reclaimed slab disappears
+  from the index and from the source vault; the remote copy is removed
+  by name (or left for garbage collection) without touching survivors.
+
+## Crash safety
+
+Slabs and their WAL registration are durable before a snapshot's
+manifest is written, and the manifest file and catalog are written
+atomically afterwards. A `kill -9` mid-snapshot leaves at most an
+orphaned slab or an unreferenced manifest:
+
+* on reopen the vault ignores any manifest the committed catalog does
+  not reference (and removes the orphan file),
+* the prior snapshots are intact, verify clean, and restore byte-exact,
+* orphan slabs are reclaimed by prune even when no catalog snapshot is
+  deleted.
+
+Pinned by the direct crash simulation in `limnium-core/src/vault.rs`
+and the daemon SIGKILL test in `limnium-cli/tests/cli.rs`.
+
+## Sparsebundle export (sparsebundle-shaped, not hdiutil-mountable)
+
+```sh
+limnium export sparsebundle --out ~/lake.sparsebundle
+```
+
+writes a directory shaped like an Apple sparsebundle:
+
+```text
+lake.sparsebundle/
+  Info.plist     XML plist: band-size, size, bundle-backingstore-version,
+                 diskimage-bundle-type, plus limnium-band-format /
+                 limnium-vault-id
+  bands/0, bands/1, ...   band files, lowercase-hex index, packing whole
+                 slabs in canonical slab-id order up to band_target_bytes
+  bands.json     deterministic band -> slab mapping
+  token          format marker `limnium-slab-bands-v1`
+```
+
+**Compatibility note:** the standard sparsebundle keys and directory
+shape are present so tools that understand band directories recognize
+the bundle, but the band bytes are raw Limnium slabs, **not** an APFS or
+HFS+ filesystem image — `hdiutil` will not mount it. Mounting is a
+separate FUSE/hdiutil bridge; this export exists to move vault bytes in
+a Mac-native, rsync-friendly band layout. Export refuses to overwrite a
+non-empty directory, writes no timestamps (byte-identical for identical
+inputs), and never splits a slab across bands (an oversized slab gets
+its own band).

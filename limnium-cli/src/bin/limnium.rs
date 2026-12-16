@@ -9,7 +9,9 @@ use clap::{Parser, Subcommand};
 use limnium_cli::config::{self, DaemonConfig, Source};
 use limnium_cli::fmtutil::fmt_bytes;
 use limnium_cli::ipc::{self, Request};
-use limnium_core::{RetentionPolicy, SnapshotOptions, Vault};
+use limnium_core::{
+    PathRule, RetentionPolicy, SnapshotOptions, Vault, VaultConfig, WarmBackSelect,
+};
 
 #[derive(Parser)]
 #[command(
@@ -100,6 +102,26 @@ enum DaemonAction {
     Status,
 }
 
+#[derive(Clone, Subcommand)]
+enum ExportAction {
+    /// Write a sparsebundle-shaped bundle of slab bands (Info.plist,
+    /// bands/, bands.json, token) into DIR.
+    Sparsebundle {
+        /// Destination `.sparsebundle` directory (must not exist or be empty).
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, Subcommand)]
+enum TierAction {
+    /// Show the tier transition schedule, proposed transitions, and
+    /// monthly cost projection (read-only).
+    Plan,
+    /// Apply the proposed transitions to the vault's tier state.
+    Apply,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Create the vault if it does not exist.
@@ -155,6 +177,35 @@ enum Cmd {
         /// Clear the configured retention policy.
         #[arg(long)]
         clear: bool,
+        /// Add/replace a per-path rule: a source-path prefix or glob
+        /// with the supplied GFS flags as its own policy.
+        #[arg(long)]
+        path: Option<String>,
+        /// Remove all per-path rules.
+        #[arg(long)]
+        clear_paths: bool,
+    },
+    /// Tier transitions as a retention lever: plan or apply hot → warm
+    /// → cold transitions with a cost projection (#18).
+    Tier {
+        #[command(subcommand)]
+        action: TierAction,
+    },
+    /// Restore tiered slabs to their previous class, with a retrieval
+    /// cost estimate.
+    WarmBack {
+        /// Restore every tiered slab.
+        #[arg(long)]
+        all: bool,
+        /// Restore one slab (canonical key or locator stem such as
+        /// `slab-2-abcd1234`); repeatable.
+        #[arg(long = "slab")]
+        slabs: Vec<String>,
+    },
+    /// Export the vault as a sparsebundle-shaped bundle (#4).
+    Export {
+        #[command(subcommand)]
+        action: ExportAction,
     },
     /// BLAKE3-verify snapshot drops (all, or a deterministic sample).
     Verify {
@@ -236,6 +287,7 @@ impl PolicyArgs {
             yearly: self.yearly,
             keep_latest: self.keep_latest,
             hold: self.hold,
+            paths: Vec::new(),
         }
     }
 }
@@ -324,7 +376,12 @@ fn run_direct(vault_dir: &Path, cmd: Cmd) -> CmdResult {
             policy,
             show,
             clear,
-        } => retention_cmd(vault_dir, policy.into_policy(), show, clear),
+            path,
+            clear_paths,
+        } => retention_cmd(vault_dir, policy, show, clear, path, clear_paths),
+        Cmd::Tier { action } => tier_cmd(vault_dir, action),
+        Cmd::WarmBack { all, slabs } => warm_back_cmd(vault_dir, all, slabs),
+        Cmd::Export { action } => export_cmd(vault_dir, action),
         Cmd::Verify {
             seq,
             sample,
@@ -449,9 +506,14 @@ fn with_vault(vault_dir: &Path, f: impl FnOnce(&mut Vault) -> CmdResult) -> CmdR
 
 fn init_vault(vault_dir: &Path) -> CmdResult {
     let vault = Vault::open(vault_dir)?;
+    // #4: write the default sparse-container config when absent;
+    // existing vaults without `vault.toml` get one; an existing valid
+    // file is left untouched (idempotent), a malformed one errors.
+    let config = VaultConfig::init_if_missing(vault_dir)?;
     Ok(serde_json::json!({
         "dir": vault.dir().to_string_lossy(),
         "snapshots": vault.snapshots().len(),
+        "config": config,
     }))
 }
 
@@ -516,19 +578,101 @@ fn prune_cmd(vault_dir: &Path, mut policy: RetentionPolicy, dry_run: bool) -> Cm
     })
 }
 
-fn retention_cmd(vault_dir: &Path, policy: RetentionPolicy, show: bool, clear: bool) -> CmdResult {
+fn retention_cmd(
+    vault_dir: &Path,
+    policy_args: PolicyArgs,
+    _show: bool,
+    clear: bool,
+    path: Option<String>,
+    clear_paths: bool,
+) -> CmdResult {
     let mut cfg = config::DaemonConfig::load(vault_dir)?;
     if clear {
         cfg.retention = None;
         cfg.save(vault_dir)?;
-    } else if !policy.is_empty() {
-        cfg.retention = Some(policy);
+    } else if clear_paths {
+        if let Some(retention) = cfg.retention.as_mut() {
+            retention.paths.clear();
+            if retention.is_empty() {
+                cfg.retention = None;
+            }
+        }
         cfg.save(vault_dir)?;
-    } else if !show {
-        // Default with no flags: show the current policy.
+    } else if let Some(pattern) = path {
+        let rule_policy = policy_args.into_policy();
+        let mut base = cfg.retention.clone().unwrap_or_default();
+        let rule = PathRule {
+            path: pattern.clone(),
+            policy: rule_policy,
+        };
+        if let Some(existing) = base.paths.iter_mut().find(|r| r.path == pattern) {
+            existing.policy = rule.policy;
+        } else {
+            base.paths.push(rule);
+        }
+        base.validate()?;
+        cfg.retention = Some(base);
+        cfg.save(vault_dir)?;
+    } else {
+        let policy = policy_args.into_policy();
+        if !policy.is_empty() {
+            // Setting the global GFS fields keeps any per-path rules.
+            let mut next = policy;
+            if let Some(existing) = cfg.retention.as_ref() {
+                next.paths.clone_from(&existing.paths);
+            }
+            next.validate()?;
+            cfg.retention = Some(next);
+            cfg.save(vault_dir)?;
+        }
     }
     serde_json::to_value(&cfg.retention)
         .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+}
+
+fn tier_cmd(vault_dir: &Path, action: TierAction) -> CmdResult {
+    match action {
+        TierAction::Plan => with_vault(vault_dir, |vault| -> CmdResult {
+            let plan = vault.tier_plan()?;
+            serde_json::to_value(plan).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
+        TierAction::Apply => with_vault(vault_dir, |vault| -> CmdResult {
+            let report = vault.tier_apply()?;
+            serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
+    }
+}
+
+fn warm_back_cmd(vault_dir: &Path, all: bool, slabs: Vec<String>) -> CmdResult {
+    let select = match (all, slabs.is_empty()) {
+        (true, true) => WarmBackSelect::All,
+        (false, false) => WarmBackSelect::Slabs(slabs),
+        (true, false) => {
+            return Err(limnium_core::VaultError::Corrupt(
+                "warm-back: choose either --all or --slab <id>, not both".to_string(),
+            ))
+        }
+        (false, true) => {
+            return Err(limnium_core::VaultError::Corrupt(
+                "warm-back: select slabs with --all or --slab <id>".to_string(),
+            ))
+        }
+    };
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let report = vault.warm_back(&select)?;
+        serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    })
+}
+
+fn export_cmd(vault_dir: &Path, action: ExportAction) -> CmdResult {
+    match action {
+        ExportAction::Sparsebundle { out } => with_vault(vault_dir, |vault| -> CmdResult {
+            let report = vault.export_sparsebundle(&out)?;
+            serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
+    }
 }
 
 fn verify_frames_cmd(
@@ -737,6 +881,7 @@ fn print_status(value: &serde_json::Value) {
         fmt_bytes(value["slab_bytes"].as_u64().unwrap_or(0)),
     );
     let latest = &value["latest"];
+    print_status_tiers(value);
     if !latest.is_object() {
         return;
     }
@@ -756,6 +901,96 @@ fn print_status(value: &serde_json::Value) {
         fmt_bytes(logical),
         fmt_bytes(stored),
     );
+}
+
+fn print_status_tiers(value: &serde_json::Value) {
+    let tiers = &value["tiers"];
+    let totals = &tiers["totals"];
+    if !totals.is_object() {
+        return;
+    }
+    let policy = &tiers["policy"];
+    let hot_days = policy["hot_days"].as_u64().unwrap_or(0);
+    let warm_days = policy["warm_days"].as_u64().unwrap_or(0);
+    println!(
+        "tiers: {} hot ({} B) · {} warm ({} B) · {} cold ({} B) · schedule hot ≤ {}d, warm ≤ {}d, cold > {}d · projected ${:.4}/mo",
+        totals["hot_slabs"],
+        totals["hot_bytes"],
+        totals["warm_slabs"],
+        totals["warm_bytes"],
+        totals["cold_slabs"],
+        totals["cold_bytes"],
+        hot_days,
+        warm_days,
+        warm_days,
+        tiers["projected_monthly_usd"].as_f64().unwrap_or(0.0),
+    );
+}
+
+fn print_tier(value: &serde_json::Value) {
+    // `tier apply` wraps the plan under "plan"; `tier plan` is the plan.
+    let (plan, applied) = match value.get("plan") {
+        Some(plan) => (plan, value["applied"].as_u64()),
+        None => (value, None),
+    };
+    let policy = &plan["policy"];
+    let hot_days = policy["hot_days"].as_u64().unwrap_or(0);
+    let warm_days = policy["warm_days"].as_u64().unwrap_or(0);
+    println!("tier schedule: hot ≤ {hot_days}d · warm ≤ {warm_days}d · cold > {warm_days}d");
+    let transitions = plan["transitions"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    println!(
+        "proposed transitions: {} slab(s){}",
+        transitions.len(),
+        applied.map_or_else(String::new, |n| format!(" · {n} applied")),
+    );
+    for t in transitions.iter().take(20) {
+        println!(
+            "  · {} ({}): {} → {} ({}d old)",
+            t["label"].as_str().unwrap_or("?"),
+            fmt_bytes(t["bytes"].as_u64().unwrap_or(0)),
+            t["from"].as_str().unwrap_or("?"),
+            t["to"].as_str().unwrap_or("?"),
+            t["age_days"],
+        );
+    }
+    if transitions.len() > 20 {
+        println!("  … {} more", transitions.len() - 20);
+    }
+    println!(
+        "projected monthly storage: ${:.4} → ${:.4}",
+        plan["projected"]["before_monthly_usd"]
+            .as_f64()
+            .unwrap_or(0.0),
+        plan["projected"]["after_monthly_usd"]
+            .as_f64()
+            .unwrap_or(0.0),
+    );
+}
+
+fn print_warm_back(value: &serde_json::Value) {
+    let restored = value["restored"].as_u64().unwrap_or(0);
+    if restored == 0 {
+        println!("warm-back: no tiered slabs matched");
+        return;
+    }
+    println!(
+        "warm-back: restored {} slab(s) · estimated retrieval cost ${:.4}",
+        restored,
+        value["estimated_retrieval_cost_usd"]
+            .as_f64()
+            .unwrap_or(0.0),
+    );
+    for slab in value["slabs"].as_array().map_or(&[][..], Vec::as_slice) {
+        println!(
+            "  · {} ({}): {} → {}",
+            slab["label"].as_str().unwrap_or("?"),
+            fmt_bytes(slab["bytes"].as_u64().unwrap_or(0)),
+            slab["from"].as_str().unwrap_or("?"),
+            slab["to"].as_str().unwrap_or("?"),
+        );
+    }
 }
 
 fn print_report(cmd: &str, value: &serde_json::Value) {
@@ -804,6 +1039,17 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
             } else {
                 println!("retention: {value}");
             }
+        }
+        "tier" => print_tier(value),
+        "warm-back" => print_warm_back(value),
+        "export" => {
+            println!(
+                "sparsebundle: {} band(s) · {} slab(s) · {} · wrote {}",
+                value["bands"],
+                value["slabs"],
+                fmt_bytes(value["total_bytes"].as_u64().unwrap_or(0)),
+                value["out"].as_str().unwrap_or("?"),
+            );
         }
         "verify" => print_verify(value),
         "consolidate" => print_consolidate(value),
@@ -888,5 +1134,8 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Repair => "repair",
         Cmd::Schedule { .. } => "schedule",
         Cmd::Daemon { .. } => "daemon",
+        Cmd::Tier { .. } => "tier",
+        Cmd::WarmBack { .. } => "warm-back",
+        Cmd::Export { .. } => "export",
     }
 }
