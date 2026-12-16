@@ -148,7 +148,10 @@ enum Cmd {
     /// Restore a snapshot (or one subtree) into a destination.
     Restore {
         /// Snapshot sequence number (see `snapshots`).
-        seq: u64,
+        seq: Option<u64>,
+        /// Select the manifest by name (with `--from`; wins over `seq`).
+        #[arg(long)]
+        manifest: Option<String>,
         /// Restore only this subtree.
         #[arg(long)]
         path: Option<String>,
@@ -158,6 +161,50 @@ enum Cmd {
         /// Replace existing files.
         #[arg(long)]
         overwrite: bool,
+        /// Restore from a remote `limnium serve` endpoint (`http://host:port`).
+        #[arg(long = "from")]
+        from: Option<String>,
+        /// Bearer token for the remote endpoint.
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Serve a vault directory as an append-only repository endpoint (#30):
+    /// ranged GET, chunked/content-length PUT, manifest CAS, bearer-auth
+    /// per-host tokens/quotas/stats. No DELETE endpoint — maintenance
+    /// (prune/delete) is a server-side action with the owner's filesystem
+    /// credential, never a client credential. No in-process TLS: terminate
+    /// TLS via a reverse proxy (ACME/Let's Encrypt), Tailscale, or the
+    /// platform web server and bind to loopback/private interfaces.
+    Serve {
+        /// Bind address (default: `serve.json` bind, or 127.0.0.1:7878).
+        #[arg(long)]
+        bind: Option<String>,
+        /// Client token spec `name=token[:quota_bytes]` (repeatable).
+        #[arg(long = "token")]
+        tokens: Vec<String>,
+        /// Serve config path (default: `<vault>/serve.json`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Snapshot a source locally (staging vault = offline queue) and push
+    /// new slabs + manifests to a `limnium serve` endpoint (idempotent,
+    /// offline-tolerant). Pass the endpoint URL as the global `--vault`.
+    Agent {
+        /// Source tree to snapshot and push.
+        #[arg(long)]
+        source: PathBuf,
+        /// Bearer token for the serve endpoint.
+        #[arg(long)]
+        token: Option<String>,
+        /// Label recorded with the snapshot.
+        #[arg(long, default_value = "agent")]
+        tag: String,
+        /// Local staging vault (the offline queue; default: `~/.limnium/agent-vault`).
+        #[arg(long)]
+        staging: Option<PathBuf>,
+        /// Repeat every N seconds (default: one run, then exit).
+        #[arg(long)]
+        interval: Option<u64>,
     },
     /// Prune old snapshots under a GFS retention policy (or `--keep-latest`).
     Prune {
@@ -298,17 +345,49 @@ fn main() -> ExitCode {
     let json = cli.json;
     let cmd_kind = cmd_kind(&cli.cmd);
 
+    // `serve` blocks until terminated; it never goes through the daemon
+    // or the direct-command result printer.
+    if matches!(&cli.cmd, Cmd::Serve { .. }) {
+        let Cmd::Serve {
+            bind,
+            tokens,
+            config,
+        } = cli.cmd
+        else {
+            unreachable!("checked above");
+        };
+        let args = limnium_cli::serve::ServeCli {
+            vault_dir: &vault_dir,
+            bind: bind.as_deref(),
+            tokens: &tokens,
+            config: config.as_deref(),
+            json,
+        };
+        return match limnium_cli::serve::serve_blocking(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     // Daemon-first commands: when the daemon is running, drive it.
     if cli.daemon
         && !matches!(
-            cli.cmd,
-            Cmd::Init | Cmd::Schedule { .. } | Cmd::Retention { .. }
+            &cli.cmd,
+            Cmd::Init
+                | Cmd::Schedule { .. }
+                | Cmd::Retention { .. }
+                | Cmd::Serve { .. }
+                | Cmd::Agent { .. }
+                | Cmd::Restore { from: Some(_), .. }
         )
     {
         return run_via_daemon(&vault_dir, &cli.cmd, json, cmd_kind);
     }
 
-    let result = run_direct(&vault_dir, cli.cmd);
+    let result = run_direct(&vault_dir, json, cli.cmd);
 
     match result {
         Ok(value) => {
@@ -333,7 +412,100 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_direct(vault_dir: &Path, cmd: Cmd) -> CmdResult {
+struct RestoreCliArgs {
+    seq: Option<u64>,
+    manifest: Option<String>,
+    path: Option<String>,
+    to: PathBuf,
+    overwrite: bool,
+    from: Option<String>,
+    token: Option<String>,
+}
+
+struct AgentCliArgs {
+    source: PathBuf,
+    token: Option<String>,
+    tag: String,
+    staging: Option<PathBuf>,
+    interval: Option<u64>,
+}
+
+fn restore_cmd(vault_dir: &Path, args: RestoreCliArgs) -> CmdResult {
+    if let Some(from) = args.from {
+        let report = limnium_core::restore_remote(
+            &from,
+            args.token.as_deref(),
+            args.seq,
+            args.manifest.as_deref(),
+            args.path.as_deref(),
+            &args.to,
+            args.overwrite,
+        )?;
+        return serde_json::to_value(&report)
+            .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()));
+    }
+    let seq = args.seq.ok_or_else(|| {
+        limnium_core::VaultError::Corrupt(
+            "restore requires a snapshot sequence number (or --from)".to_string(),
+        )
+    })?;
+    if args.manifest.is_some() {
+        return Err(limnium_core::VaultError::Corrupt(
+            "--manifest requires --from".to_string(),
+        ));
+    }
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let report = vault.restore(seq, args.path.as_deref(), &args.to, args.overwrite)?;
+        serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    })
+}
+
+fn agent_cmd(vault_dir: &Path, json: bool, args: &AgentCliArgs) -> CmdResult {
+    let remote = limnium_cli::serve::remote_url(vault_dir)?;
+    if let Some(secs) = args.interval {
+        let secs = secs.max(1);
+        loop {
+            let report = limnium_cli::serve::agent_once(
+                &remote,
+                &args.source,
+                args.token.as_deref(),
+                &args.tag,
+                args.staging.as_deref(),
+            )?;
+            print_agent(json, &report);
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+        }
+    }
+    let report = limnium_cli::serve::agent_once(
+        &remote,
+        &args.source,
+        args.token.as_deref(),
+        &args.tag,
+        args.staging.as_deref(),
+    )?;
+    serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+}
+
+fn backup_cmd(
+    vault_dir: &Path,
+    source: &Path,
+    tag: &str,
+    chunk_kb: Option<u32>,
+    profile: Option<String>,
+) -> CmdResult {
+    let opts = SnapshotOptions {
+        avg_chunk_size: chunk_kb.map(|kb| kb * 1_024),
+        profile,
+        ..SnapshotOptions::default()
+    };
+    with_vault(vault_dir, |vault| -> CmdResult {
+        vault
+            .snapshot(source, tag, &opts)
+            .map(|entry| serde_json::to_value(&entry).expect("entry serializes"))
+    })
+}
+
+fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
     match cmd {
         Cmd::Init => init_vault(vault_dir),
         Cmd::Backup {
@@ -341,18 +513,7 @@ fn run_direct(vault_dir: &Path, cmd: Cmd) -> CmdResult {
             tag,
             chunk_kb,
             profile,
-        } => {
-            let opts = SnapshotOptions {
-                avg_chunk_size: chunk_kb.map(|kb| kb * 1_024),
-                profile,
-                ..SnapshotOptions::default()
-            };
-            with_vault(vault_dir, |vault| -> CmdResult {
-                vault
-                    .snapshot(&source, &tag, &opts)
-                    .map(|entry| serde_json::to_value(&entry).expect("entry serializes"))
-            })
-        }
+        } => backup_cmd(vault_dir, &source, &tag, chunk_kb, profile),
         Cmd::Snapshots => with_vault(vault_dir, |vault| -> CmdResult {
             serde_json::to_value(vault.snapshots())
                 .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
@@ -363,14 +524,44 @@ fn run_direct(vault_dir: &Path, cmd: Cmd) -> CmdResult {
         }),
         Cmd::Restore {
             seq,
+            manifest,
             path,
             to,
             overwrite,
-        } => with_vault(vault_dir, |vault| -> CmdResult {
-            let report = vault.restore(seq, path.as_deref(), &to, overwrite)?;
-            serde_json::to_value(&report)
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
-        }),
+            from,
+            token,
+        } => restore_cmd(
+            vault_dir,
+            RestoreCliArgs {
+                seq,
+                manifest,
+                path,
+                to,
+                overwrite,
+                from,
+                token,
+            },
+        ),
+        Cmd::Serve { .. } => Err(limnium_core::VaultError::Corrupt(
+            "serve is handled before dispatch".to_string(),
+        )),
+        Cmd::Agent {
+            source,
+            token,
+            tag,
+            staging,
+            interval,
+        } => agent_cmd(
+            vault_dir,
+            json,
+            &AgentCliArgs {
+                source,
+                token,
+                tag,
+                staging,
+                interval,
+            },
+        ),
         Cmd::Prune { policy, dry_run } => prune_cmd(vault_dir, policy.into_policy(), dry_run),
         Cmd::Retention {
             policy,
@@ -434,15 +625,34 @@ fn run_via_daemon(
         },
         Cmd::Restore {
             seq,
+            manifest,
             path,
             to,
             overwrite,
-        } => Request::Restore {
-            seq: *seq,
-            path: path.clone(),
-            to: to.to_string_lossy().to_string(),
-            overwrite: *overwrite,
-        },
+            from,
+            ..
+        } => {
+            if from.is_some() {
+                eprintln!(
+                    "error: --from is not supported through the daemon; run without --daemon"
+                );
+                return std::process::ExitCode::FAILURE;
+            }
+            if manifest.is_some() {
+                eprintln!("error: --manifest requires --from");
+                return std::process::ExitCode::FAILURE;
+            }
+            let Some(seq) = seq else {
+                eprintln!("error: restore requires a snapshot sequence number");
+                return std::process::ExitCode::FAILURE;
+            };
+            Request::Restore {
+                seq: *seq,
+                path: path.clone(),
+                to: to.to_string_lossy().to_string(),
+                overwrite: *overwrite,
+            }
+        }
         Cmd::Consolidate {
             action: ConsolidateAction::Analyze { seqs, min_jaccard },
         } => Request::Analyze {
@@ -1073,6 +1283,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "daemon" => {
             println!("{}", value["message"].as_str().unwrap_or("?"));
         }
+        "agent" => print_agent_report(value),
         "schedule" => {
             let Some(sources) = value["sources"].as_array() else {
                 return;
@@ -1119,6 +1330,38 @@ fn print_verify(value: &serde_json::Value) {
     );
 }
 
+fn print_agent(json: bool, report: &limnium_core::AgentReport) {
+    if json {
+        match serde_json::to_string(report) {
+            Ok(text) => println!("{text}"),
+            Err(_) => println!("{{}}"),
+        }
+        return;
+    }
+    println!(
+        "agent: snapshot #{} → {} · pushed {} manifest(s) ({} slab(s), {}) · {} already present",
+        report.latest_seq.unwrap_or(0),
+        report.remote,
+        report.pushed_manifests,
+        report.uploaded_slabs,
+        fmt_bytes(report.uploaded_bytes),
+        report.skipped_manifests,
+    );
+    let _ = std::io::stdout().flush();
+}
+
+fn print_agent_report(value: &serde_json::Value) {
+    println!(
+        "agent: snapshot #{} → {} · pushed {} manifest(s) ({} slab(s), {}) · {} already present",
+        value["latest_seq"],
+        value["remote"].as_str().unwrap_or("?"),
+        value["pushed_manifests"],
+        value["uploaded_slabs"],
+        fmt_bytes(value["uploaded_bytes"].as_u64().unwrap_or(0)),
+        value["skipped_manifests"],
+    );
+}
+
 fn cmd_kind(cmd: &Cmd) -> &'static str {
     match cmd {
         Cmd::Init => "init",
@@ -1126,6 +1369,8 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Snapshots => "snapshots",
         Cmd::Status => "status",
         Cmd::Restore { .. } => "restore",
+        Cmd::Serve { .. } => "serve",
+        Cmd::Agent { .. } => "agent",
         Cmd::Prune { .. } => "prune",
         Cmd::Retention { .. } => "retention",
         Cmd::Verify { .. } => "verify",

@@ -10,4 +10,5 @@ pub mod ipc;
 #[cfg(windows)]
 pub mod pipe;
 pub mod power;
+pub mod serve;
 pub mod service;
