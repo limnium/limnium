@@ -524,9 +524,13 @@ impl Vault {
                 }
             }
         }
-        // Selected drops with no slab record are inline manifest drops
-        // (or absent): no seekable container to audit.
-        report.not_auditable += selected.len() - seen.len();
+        // A selected drop with no slab record is an integrity anomaly
+        // (drop-level verify reports it absent too) — fail loudly.
+        for id in selected.difference(&seen) {
+            report
+                .failed_frames
+                .push(format!("{}: drop record not found in slabs", id.to_text()));
+        }
         report.failed_frames.sort();
         Ok(report)
     }
