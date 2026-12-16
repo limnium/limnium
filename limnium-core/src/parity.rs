@@ -85,6 +85,63 @@ pub fn parity_create(
     Ok(report)
 }
 
+/// Regenerate `.ec` parity sidecars from the data slabs
+/// (`parity-from-data`): sidecars that are missing or do not
+/// deserialize are re-encoded from the slab bytes; healthy sidecars
+/// are skipped unless `overwrite`.
+///
+/// # Errors
+///
+/// Propagates I/O errors and parity-encode failures.
+pub fn regenerate_from_data(
+    slabs: &[(SlabId, PathBuf)],
+    k: u8,
+    m: u8,
+    overwrite: bool,
+) -> Result<ParityCreateReport> {
+    let mut report = ParityCreateReport {
+        slabs: slabs.len(),
+        k,
+        m,
+        ..ParityCreateReport::default()
+    };
+    for (slab_id, path) in slabs {
+        let sidecar = sidecar_path(path);
+        if sidecar.exists() && !overwrite {
+            let healthy = fs::read(&sidecar)
+                .ok()
+                .and_then(|bytes| SlabParitySet::deserialize(&bytes).ok())
+                .is_some();
+            if healthy {
+                report.skipped += 1;
+                continue;
+            }
+        }
+        let bytes = fs::read(path)?;
+        let parity = SlabParitySet::encode(*slab_id, &bytes, k, m)
+            .map_err(|e| VaultError::Corrupt(format!("parity encode: {e}")))?;
+        write_atomic(&sidecar, &parity.serialize())?;
+        report.created += 1;
+    }
+    Ok(report)
+}
+
+/// Regenerate a damaged slab from its `.ec` parity bundle
+/// (`parity-from-parity`): reconstructs corrupt or missing shards from
+/// the surviving shards in the sidecar (plus any intact slab shards)
+/// without reading any other data copy. A slab file that is missing
+/// entirely is rebuilt from the sidecar alone when `m >= k`; with the
+/// usual `m < k` the provider layer spreads shards across providers
+/// and reconstructs via
+/// [`crate::redundancy::reconstruct_slab_from_shards`].
+///
+/// # Errors
+///
+/// Propagates I/O and decode errors.
+pub fn regenerate_from_parity(vault_dir: &Path) -> Result<RepairReport> {
+    repair(vault_dir)
+}
+
 /// Verify each slab against its `.ec` sidecar and repair up to `m`
 /// corrupt or missing shards. Rewrites the slab and sidecar atomically
 /// only when something was reconstructed.
@@ -136,4 +193,57 @@ pub fn repair(vault_dir: &Path) -> Result<RepairReport> {
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regenerate_restores_sidecars_and_slabs_from_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-parity-test-{}-{}",
+            std::process::id(),
+            now_seq()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let slab_path = dir.join("slab-0.bin");
+        let bytes: Vec<u8> = (0..40_000).map(|i| ((i * 17 + 5) % 251) as u8).collect();
+        fs::write(&slab_path, &bytes).expect("slab");
+        let id = SlabId::new(1, [7u8; 32]);
+        let slabs = vec![(id, slab_path.clone())];
+        let report = regenerate_from_data(&slabs, 2, 2, false).expect("from data");
+        assert_eq!(report.created, 1);
+        let sidecar = dir.join("slab-0.bin.ec");
+        let saved = fs::read(&sidecar).expect("sidecar");
+        assert!(SlabParitySet::deserialize(&saved).is_ok());
+        // Healthy sidecar is skipped; a corrupt one is rebuilt.
+        let again = regenerate_from_data(&slabs, 2, 2, false).expect("again");
+        assert_eq!(again.skipped, 1);
+        assert_eq!(again.created, 0);
+        fs::write(&sidecar, b"garbage").expect("corrupt");
+        let rebuilt = regenerate_from_data(&slabs, 2, 2, false).expect("rebuilt");
+        assert_eq!(rebuilt.created, 1);
+        assert_eq!(
+            fs::read(&sidecar).expect("sidecar").as_slice(),
+            saved.as_slice()
+        );
+
+        // k=2, m=2: losing the whole slab file, the sidecar's two
+        // parity shards (k shards) reconstruct it without re-reading
+        // any data slab (parity-from-parity).
+        fs::remove_file(&slab_path).expect("remove slab");
+        let repaired = regenerate_from_parity(&dir).expect("from parity");
+        assert_eq!(repaired.repaired, 1);
+        assert!(repaired.failed.is_empty(), "{:?}", repaired.failed);
+        assert_eq!(fs::read(&slab_path).expect("restored slab"), bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn now_seq() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    }
 }

@@ -13,6 +13,8 @@ pub mod http;
 mod journal;
 mod lock;
 pub mod parity;
+pub mod por;
+pub mod redundancy;
 pub mod remote;
 pub mod restore;
 pub mod retention;
@@ -31,6 +33,11 @@ pub use cost::{ClassPrice, PriceTable};
 pub use error::{Result, VaultError};
 pub use journal::ChangeJournal;
 pub use parity::{ParityCreateReport, RepairReport};
+pub use por::{audit, AuditHistory, AuditParams, AuditReport, CommitmentManifest, RangedLocator};
+pub use redundancy::{
+    audit as redundancy_audit, plan_placements, restore_plan, RedundancyAuditReport,
+    RedundancyConfig, RestorePlan, Topology,
+};
 pub use remote::{restore_remote, RemoteRestoreReport};
 pub use retention::{keep_set, path_matches, PathRule, RetentionPolicy};
 pub use serve::{HostConfig, ServeConfig, Server};

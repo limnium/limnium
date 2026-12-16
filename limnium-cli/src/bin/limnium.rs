@@ -90,6 +90,67 @@ enum ParityAction {
         #[arg(long)]
         force: bool,
     },
+    /// Regenerate parity after a loss: `--from data` re-encodes missing
+    /// or damaged `.ec` sidecars from the healthy slab
+    /// (parity-from-data); `--from parity` reconstructs damaged slabs
+    /// from the `.ec` sidecar shards (parity-from-parity).
+    Regenerate {
+        /// `data` (parity-from-data) or `parity` (parity-from-parity).
+        #[arg(long, default_value = "data")]
+        from: String,
+        /// Data shards per slab (used with --from data).
+        #[arg(long, default_value_t = 4)]
+        k: u8,
+        /// Parity shards per slab (used with --from data).
+        #[arg(long, default_value_t = 2)]
+        m: u8,
+        /// Re-encode sidecars that already exist (used with --from data).
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum RedundancyAction {
+    /// Define the redundancy topology, providers, and placement plan
+    /// (`<vault>/redundancy.json`).
+    Set {
+        /// `mirror` | `stripe-parity` | `tiered` | `three-two-one`.
+        #[arg(long)]
+        topology: String,
+        /// Provider specs `name:domain:media[:local][:object-lock]`.
+        #[arg(long = "providers", value_delimiter = ',')]
+        providers: Vec<String>,
+        /// Distinct replicas (mirror).
+        #[arg(long)]
+        replicas: Option<usize>,
+        /// Data shards per slab (stripe-parity).
+        #[arg(long)]
+        k: Option<u8>,
+        /// Parity shards per slab (stripe-parity).
+        #[arg(long)]
+        m: Option<u8>,
+        /// Hot provider name (tiered).
+        #[arg(long)]
+        hot: Option<String>,
+        /// Cold-archive provider name (tiered).
+        #[arg(long)]
+        cold: Option<String>,
+        /// Snapshot-manifest object lock: `none` | `governance` | `compliance`.
+        #[arg(long = "object-lock", default_value = "none")]
+        object_lock: String,
+        /// Object-lock retention window in days.
+        #[arg(long = "lock-days", default_value_t = 0)]
+        lock_days: u32,
+    },
+    /// Audit the vault's slabs against the configured topology.
+    Audit,
+    /// Restore plan assuming one or more providers are lost.
+    RestorePlan {
+        /// Failed provider names (repeatable).
+        #[arg(long = "failed")]
+        failed: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, Subcommand)]
@@ -274,7 +335,7 @@ enum Cmd {
         #[command(subcommand)]
         action: ConsolidateAction,
     },
-    /// Reed-Solomon slab parity: create `.ec` sidecars (#65).
+    /// Reed-Solomon slab parity: create or regenerate `.ec` sidecars (#65, #21).
     Parity {
         #[command(subcommand)]
         action: ParityAction,
@@ -282,6 +343,42 @@ enum Cmd {
     /// Verify slabs against their `.ec` parity sidecars and repair
     /// corrupt or missing shards (#65).
     Repair,
+    /// Multi-provider redundancy policy, placement, and 3-2-1 audit (#21).
+    Redundancy {
+        #[command(subcommand)]
+        action: RedundancyAction,
+    },
+    /// PoR-lite spot-check audit: ranged-GET frame challenges over
+    /// per-frame BLAKE3 commitments (#22).
+    Audit {
+        /// Percentage of the vault's slabs to sample (default 1%).
+        #[arg(long, default_value_t = 1.0)]
+        percent: f64,
+        /// Deterministic audit seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Frames sampled per selected slab.
+        #[arg(long = "frames-per-slab", default_value_t = 8)]
+        frames_per_slab: usize,
+        /// Exported hash-only commitment manifest (third-party auditor mode).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Raw slab directory (with `--manifest`; default: current directory).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Audit history file (default: `<vault>/audit-history.json`).
+        #[arg(long)]
+        history: Option<PathBuf>,
+        /// Export the vault's hash-only commitment manifest to this file and exit.
+        #[arg(long)]
+        export: Option<PathBuf>,
+        /// Print a Markdown audit report.
+        #[arg(long)]
+        markdown: bool,
+        /// Retrieval price per GB in USD for the cost estimate.
+        #[arg(long = "price-per-gb", default_value_t = 0.01)]
+        price_per_gb: f64,
+    },
     /// Install, remove, or inspect the daemon's system service.
     Daemon {
         #[command(subcommand)]
@@ -520,10 +617,7 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
             serde_json::to_value(vault.snapshots())
                 .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
         }),
-        Cmd::Status => with_vault(vault_dir, |vault| -> CmdResult {
-            serde_json::to_value(vault.status()?)
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
-        }),
+        Cmd::Status => status_cmd(vault_dir),
         Cmd::Cancel => Err(limnium_core::VaultError::Unavailable(
             "cancel drives the running daemon — rerun with --daemon".to_string(),
         )),
@@ -591,18 +685,42 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
             }
         }
         Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action),
-        Cmd::Parity {
-            action: ParityAction::Create { k, m, force },
-        } => with_vault(vault_dir, |vault| -> CmdResult {
-            let report = vault.parity_create(k, m, force)?;
-            serde_json::to_value(report)
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
-        }),
+        Cmd::Parity { action } => match action {
+            ParityAction::Create { k, m, force } => parity_create_cmd(vault_dir, k, m, force),
+            ParityAction::Regenerate { from, k, m, force } => {
+                parity_regenerate_cmd(vault_dir, &from, k, m, force)
+            }
+        },
         Cmd::Repair => with_vault(vault_dir, |vault| -> CmdResult {
             let report = vault.repair()?;
             serde_json::to_value(report)
                 .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
         }),
+        Cmd::Redundancy { action } => redundancy_cmd(vault_dir, &action),
+        Cmd::Audit {
+            percent,
+            seed,
+            frames_per_slab,
+            manifest,
+            root,
+            history,
+            export,
+            markdown,
+            price_per_gb,
+        } => audit_cmd(
+            vault_dir,
+            &AuditCmdArgs {
+                percent,
+                seed,
+                frames_per_slab,
+                manifest,
+                root,
+                history,
+                export,
+                markdown,
+                price_per_gb,
+            },
+        ),
         Cmd::Schedule { source, rpo, list } => schedule(vault_dir, source, rpo, list),
         Cmd::Daemon { action } => daemon_service(vault_dir, action),
     }
@@ -926,6 +1044,225 @@ fn verify_cmd(vault_dir: &Path, seq: Option<u64>, sample: Option<usize>, seed: u
     })
 }
 
+fn status_cmd(vault_dir: &Path) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let mut value = serde_json::to_value(vault.status()?)
+            .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+        if let Some(config) = limnium_core::redundancy::load_config(vault.dir())? {
+            let keys = slab_keys(vault)?;
+            let audit = limnium_core::redundancy::audit(&config, &keys);
+            value["redundancy"] = serde_json::json!({
+                "topology": audit.topology,
+                "compliant": audit.compliant,
+                "non_compliant": audit.non_compliant.len(),
+                "object_lock": audit.object_lock.mode,
+            });
+        }
+        Ok(value)
+    })
+}
+
+fn parity_create_cmd(vault_dir: &Path, k: u8, m: u8, force: bool) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let report = vault.parity_create(k, m, force)?;
+        serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    })
+}
+
+fn print_parity_regenerate(value: &serde_json::Value) {
+    if value["sidecars"].is_number() {
+        let failed = value["failed"].as_array().map_or(0, Vec::len);
+        println!(
+            "parity regenerate (from parity): checked {} sidecar(s) · rebuilt {} slab(s) ({} shards) · {} healthy · {} failed",
+            value["sidecars"],
+            value["repaired"],
+            value["shards_reconstructed"],
+            value["healthy"],
+            failed,
+        );
+    } else {
+        println!(
+            "parity regenerate (from data): {} slab(s) · {} sidecar(s) rebuilt · {} healthy sidecar(s) skipped (k={} m={})",
+            value["slabs"], value["created"], value["skipped"], value["k"], value["m"],
+        );
+    }
+}
+
+fn parity_regenerate_cmd(vault_dir: &Path, from: &str, k: u8, m: u8, force: bool) -> CmdResult {
+    match from.trim().to_ascii_lowercase().as_str() {
+        "data" => with_vault(vault_dir, |vault| -> CmdResult {
+            let report =
+                limnium_core::parity::regenerate_from_data(&vault.slab_paths()?, k, m, force)?;
+            serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
+        "parity" => with_vault(vault_dir, |vault| -> CmdResult {
+            let report = limnium_core::parity::regenerate_from_parity(vault.dir())?;
+            serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
+        other => Err(limnium_core::VaultError::Corrupt(format!(
+            "unknown --from `{other}` (data | parity)"
+        ))),
+    }
+}
+
+fn slab_keys(vault: &Vault) -> Result<Vec<String>, limnium_core::VaultError> {
+    Ok(vault
+        .slab_paths()?
+        .iter()
+        .map(|(id, _)| limnium_core::redundancy::slab_key(id))
+        .collect())
+}
+
+fn load_redundancy(
+    vault_dir: &Path,
+) -> Result<limnium_core::redundancy::RedundancyConfig, limnium_core::VaultError> {
+    limnium_core::redundancy::load_config(vault_dir)?.ok_or_else(|| {
+        limnium_core::VaultError::Corrupt(
+            "no redundancy policy configured — run `limnium redundancy set` first".into(),
+        )
+    })
+}
+
+fn redundancy_cmd(vault_dir: &Path, action: &RedundancyAction) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let keys = slab_keys(vault)?;
+        match action {
+            RedundancyAction::Set {
+                topology,
+                providers,
+                replicas,
+                k,
+                m,
+                hot,
+                cold,
+                object_lock,
+                lock_days,
+            } => {
+                let topology = limnium_core::redundancy::parse_topology(
+                    topology,
+                    *replicas,
+                    *k,
+                    *m,
+                    hot.as_deref(),
+                    cold.as_deref(),
+                )?;
+                if providers.is_empty() {
+                    return Err(limnium_core::VaultError::Corrupt(
+                        "at least one --providers spec is required \
+                         (name:domain:media[:local][:object-lock])"
+                            .into(),
+                    ));
+                }
+                let mut parsed = Vec::with_capacity(providers.len());
+                for spec in providers {
+                    parsed.push(limnium_core::redundancy::parse_provider_spec(spec)?);
+                }
+                let placements =
+                    limnium_core::redundancy::plan_placements(&parsed, &topology, &keys)?;
+                let config = limnium_core::redundancy::RedundancyConfig {
+                    version: 1,
+                    providers: parsed,
+                    topology,
+                    object_lock: limnium_core::redundancy::ObjectLockPolicy {
+                        mode: limnium_core::redundancy::ObjectLockMode::parse(object_lock)?,
+                        retention_days: *lock_days,
+                    },
+                    placements,
+                };
+                limnium_core::redundancy::save_config(vault_dir, &config)?;
+                let report = limnium_core::redundancy::audit(&config, &keys);
+                let mut value = serde_json::to_value(&config)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+                value["audit"] = serde_json::to_value(&report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+                Ok(value)
+            }
+            RedundancyAction::Audit => {
+                let config = load_redundancy(vault_dir)?;
+                let report = limnium_core::redundancy::audit(&config, &keys);
+                serde_json::to_value(&report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            }
+            RedundancyAction::RestorePlan { failed } => {
+                let config = load_redundancy(vault_dir)?;
+                let plan = limnium_core::redundancy::restore_plan(&config, &keys, failed);
+                serde_json::to_value(&plan)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            }
+        }
+    })
+}
+
+struct AuditCmdArgs {
+    percent: f64,
+    seed: u64,
+    frames_per_slab: usize,
+    manifest: Option<PathBuf>,
+    root: Option<PathBuf>,
+    history: Option<PathBuf>,
+    export: Option<PathBuf>,
+    markdown: bool,
+    price_per_gb: f64,
+}
+
+fn audit_cmd(vault_dir: &Path, args: &AuditCmdArgs) -> CmdResult {
+    if let Some(out) = &args.export {
+        let mut vault = Vault::open(vault_dir)?;
+        let built = limnium_core::por::build_manifest(&vault.slab_paths()?)?;
+        limnium_core::por::write_json_file(out, &built.manifest)?;
+        vault.checkpoint()?;
+        return Ok(serde_json::json!({
+            "exported": out.to_string_lossy(),
+            "root": built.manifest.root,
+            "frames": built.frames,
+            "auditable_slabs": built.auditable_slabs,
+            "not_auditable_slabs": built.not_auditable_slabs,
+            "not_auditable_drops": built.not_auditable_drops,
+        }));
+    }
+
+    let (manifest, mut locator, history_file) = if let Some(manifest_file) = &args.manifest {
+        let manifest = limnium_core::por::load_manifest(manifest_file)?;
+        let root = args.root.clone().unwrap_or_else(|| PathBuf::from("."));
+        let locator = limnium_core::por::LocalSlabLocator::new(&root);
+        (manifest, locator, args.history.clone())
+    } else {
+        let mut vault = Vault::open(vault_dir)?;
+        let built = limnium_core::por::build_manifest(&vault.slab_paths()?)?;
+        vault.checkpoint()?;
+        drop(vault);
+        let locator = limnium_core::por::LocalSlabLocator::new(vault_dir);
+        let history_file = args
+            .history
+            .clone()
+            .unwrap_or_else(|| limnium_core::por::history_path(vault_dir));
+        (built.manifest, locator, Some(history_file))
+    };
+
+    let mut history = match &history_file {
+        Some(path) => limnium_core::por::load_history(path)?,
+        None => limnium_core::por::AuditHistory::default(),
+    };
+    let params = limnium_core::AuditParams {
+        percent: args.percent,
+        seed: args.seed,
+        frames_per_slab: args.frames_per_slab,
+        price_per_gb: args.price_per_gb,
+    };
+    let report = limnium_core::por::audit(&manifest, &mut locator, &params, &mut history)?;
+    if let Some(path) = &history_file {
+        limnium_core::por::save_history(path, &history)?;
+    }
+    let mut value = serde_json::to_value(&report)
+        .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+    if args.markdown {
+        value["markdown"] = serde_json::Value::String(limnium_core::por::render_markdown(&report));
+    }
+    Ok(value)
+}
+
 fn consolidate_cmd(vault_dir: &Path, action: ConsolidateAction) -> CmdResult {
     match action {
         ConsolidateAction::Analyze { seqs, min_jaccard } => {
@@ -1115,6 +1452,17 @@ fn print_status(value: &serde_json::Value) {
         fmt_bytes(logical),
         fmt_bytes(stored),
     );
+    if value["redundancy"].is_object() {
+        println!(
+            "redundancy {} · {}/{} slab(s) compliant · object lock: {}",
+            value["redundancy"]["topology"].as_str().unwrap_or("?"),
+            value["redundancy"]["compliant"],
+            value["slabs"],
+            value["redundancy"]["object_lock"]
+                .as_str()
+                .unwrap_or("none"),
+        );
+    }
 }
 
 fn print_status_tiers(value: &serde_json::Value) {
@@ -1274,6 +1622,9 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
                 value["slabs"], value["k"], value["m"], value["created"], value["skipped"],
             );
         }
+        "parity-regenerate" => print_parity_regenerate(value),
+        "redundancy" => print_redundancy(value),
+        "audit" => print_audit(value),
         "repair" => {
             let failed = value["failed"].as_array().map_or(0, Vec::len);
             println!(
@@ -1318,6 +1669,105 @@ fn print_cancel(value: &serde_json::Value) {
         );
     } else {
         println!("nothing in flight — no snapshot to cancel");
+    }
+}
+
+fn print_redundancy(value: &serde_json::Value) {
+    if value.get("audit").is_some() {
+        println!(
+            "redundancy {} configured · {} provider(s) · placements for {} slab(s) · object lock: {}",
+            value["topology"]["kind"].as_str().unwrap_or("?"),
+            value["providers"].as_array().map_or(0, Vec::len),
+            value["placements"].as_array().map_or(0, Vec::len),
+            value["object_lock"]["mode"].as_str().unwrap_or("none"),
+        );
+        print_redundancy_audit(&value["audit"]);
+    } else if value.get("failed_providers").is_some() {
+        println!(
+            "restore plan: {} slab(s) restorable, {} unrecoverable · failed provider(s): {}",
+            value["restorable"],
+            value["unrecoverable"].as_array().map_or(0, Vec::len),
+            value["failed_providers"]
+                .as_array()
+                .map_or_else(String::new, |list| {
+                    list.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }),
+        );
+        for slab in value["slabs"].as_array().into_iter().flatten() {
+            let name = slab["slab"].as_str().unwrap_or("?");
+            match slab["action"].as_str().unwrap_or("?") {
+                "replica" => println!(
+                    "  {} → replica from {}",
+                    name,
+                    slab["provider"].as_str().unwrap_or("?")
+                ),
+                "reconstruct" => println!(
+                    "  {} → reconstruct from {} shard(s), missing {:?}",
+                    name,
+                    slab["available_shards"].as_array().map_or(0, Vec::len),
+                    slab["missing_shards"],
+                ),
+                other => println!(
+                    "  {} → {} (available shards {:?})",
+                    name, other, slab["available_shards"]
+                ),
+            }
+        }
+    } else {
+        print_redundancy_audit(value);
+    }
+}
+
+fn print_redundancy_audit(audit: &serde_json::Value) {
+    println!(
+        "{} audit: {}/{} slab(s) compliant",
+        audit["topology"].as_str().unwrap_or("?"),
+        audit["compliant"],
+        audit["slabs"],
+    );
+    for slab in audit["non_compliant"].as_array().into_iter().flatten() {
+        let reasons: Vec<&str> = slab["reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.as_str())
+            .collect();
+        println!(
+            "  ! {} — {}",
+            slab["slab"].as_str().unwrap_or("?"),
+            reasons.join("; ")
+        );
+    }
+}
+
+fn print_audit(value: &serde_json::Value) {
+    if let Some(markdown) = value["markdown"].as_str() {
+        print!("{markdown}");
+        return;
+    }
+    let failed = value["failed"].as_array().map_or(0, Vec::len);
+    println!(
+        "PoR-lite audit (seed {}, run {}): {} slab(s) · {} frame(s) sampled, {} verified, {} merkle · {} failed",
+        value["seed"],
+        value["run"],
+        value["slabs_sampled"],
+        value["frames_sampled"],
+        value["frames_verified"],
+        value["merkle_verified"],
+        failed,
+    );
+    println!(
+        "fetched {} in {} ranged GET(s) ({:.4}% of vault) · estimated retrieval ${:.4}",
+        fmt_bytes(value["bytes_fetched"].as_u64().unwrap_or(0)),
+        value["gets"],
+        value["fraction_fetched"].as_f64().unwrap_or(0.0) * 100.0,
+        value["estimated_cost_usd"].as_f64().unwrap_or(0.0),
+    );
+    for failure in value["failed"].as_array().into_iter().flatten() {
+        println!("  ! {}", failure.as_str().unwrap_or("?"));
     }
 }
 
@@ -1392,8 +1842,13 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Retention { .. } => "retention",
         Cmd::Verify { .. } => "verify",
         Cmd::Consolidate { .. } => "consolidate",
-        Cmd::Parity { .. } => "parity",
+        Cmd::Parity { action } => match action {
+            ParityAction::Create { .. } => "parity",
+            ParityAction::Regenerate { .. } => "parity-regenerate",
+        },
         Cmd::Repair => "repair",
+        Cmd::Redundancy { .. } => "redundancy",
+        Cmd::Audit { .. } => "audit",
         Cmd::Schedule { .. } => "schedule",
         Cmd::Daemon { .. } => "daemon",
         Cmd::Tier { .. } => "tier",
