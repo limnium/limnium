@@ -376,6 +376,7 @@ mod tests {
             logical_bytes: 0,
             regular_files: 0,
             duration_ms: 0,
+            signature: None,
         }
     }
 

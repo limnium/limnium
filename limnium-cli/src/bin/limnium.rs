@@ -9,6 +9,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use limnium_cli::config::{self, DaemonConfig, Source};
 use limnium_cli::fmtutil::fmt_bytes;
 use limnium_cli::ipc::{self, Request};
+use limnium_core::vaultkeys::{
+    parse_public_key, RecipientIdentity, SigningIdentity, VaultKeyStore,
+};
 use limnium_core::{
     FidelityMode, PathRule, RestoreOptions, RetentionPolicy, RetrievalTier, ScrubMode,
     ScrubOptions, SnapshotOptions, TierConfig, Vault, VaultConfig, WarmBackSelect,
@@ -169,6 +172,51 @@ impl FidelityArg {
     }
 }
 
+#[derive(Clone, Subcommand)]
+enum KeyAction {
+    /// Generate an X25519 recipient identity; prints its public key.
+    Generate {
+        /// Write the identity (including secret key) to this file.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Generate an Ed25519 manifest-signing identity (PKCS#8 PEM).
+    GenerateSigning {
+        /// Write the signing identity PEM to this file.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Wrap the vault master key to another recipient.
+    Add {
+        /// Recipient public key (hex, optional `x25519:` prefix).
+        #[arg(long)]
+        recipient: String,
+        /// Existing recipient identity file (required on an encrypted vault).
+        #[arg(long, env = "LIMNIUM_IDENTITY")]
+        identity: Option<PathBuf>,
+    },
+    /// Remove a recipient and rotate the master key (envelopes only).
+    Remove {
+        /// Recipient public key to remove.
+        #[arg(long)]
+        recipient: String,
+        /// Existing recipient identity file authorizing the rotation.
+        #[arg(long, env = "LIMNIUM_IDENTITY")]
+        identity: PathBuf,
+    },
+    /// Unwrap the vault master key with a recipient identity.
+    Unwrap {
+        /// Recipient identity file.
+        #[arg(long, env = "LIMNIUM_IDENTITY")]
+        identity: PathBuf,
+        /// Write the master key hex to this file (0600) instead of printing.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// List recipients and envelope metadata (never key material).
+    List,
+}
+
 #[derive(Clone, Copy, Subcommand)]
 enum DaemonAction {
     /// Install and start the service (launchd on macOS, systemd on Linux, SCM on Windows).
@@ -202,7 +250,12 @@ enum TierAction {
 #[derive(Subcommand)]
 enum Cmd {
     /// Create the vault if it does not exist.
-    Init,
+    Init {
+        /// Wrap the new vault master key to this recipient public key
+        /// (hex; repeatable). Omit for an unencrypted vault.
+        #[arg(long = "recipient")]
+        recipients: Vec<String>,
+    },
     /// Snapshot a source tree into the vault (incremental; unchanged
     /// files are carried forward without being read).
     Backup {
@@ -217,6 +270,21 @@ enum Cmd {
         /// Compression profile (`max-speed`, `balanced`, `max-ratio-fast`, `max-ratio`).
         #[arg(long)]
         profile: Option<String>,
+        /// Ed25519 signing identity (PKCS#8 PEM) for the thin manifest.
+        #[arg(long, env = "LIMNIUM_SIGNING_KEY")]
+        signing_key: Option<PathBuf>,
+    },
+    /// Vault encryption keys: recipients, envelopes, rotation.
+    Key {
+        #[command(subcommand)]
+        action: KeyAction,
+    },
+    /// Rotate the vault master key: rewrap the tiny recipient
+    /// envelopes only (never slab bytes).
+    Rewrap {
+        /// Recipient identity file authorizing the rotation.
+        #[arg(long, env = "LIMNIUM_IDENTITY")]
+        identity: PathBuf,
     },
     /// List snapshots.
     Snapshots,
@@ -467,6 +535,9 @@ enum Cmd {
         /// Time between snapshots: `90`, `5m`, `15m`, `1h`, `1d`.
         #[arg(long)]
         rpo: Option<String>,
+        /// Ed25519 signing identity (PKCS#8 PEM) for daemon snapshots.
+        #[arg(long)]
+        signing_key: Option<PathBuf>,
         /// Show the current schedule.
         #[arg(long)]
         list: bool,
@@ -610,7 +681,9 @@ fn main() -> ExitCode {
     if cli.daemon
         && !matches!(
             &cli.cmd,
-            Cmd::Init
+            Cmd::Init { .. }
+                | Cmd::Key { .. }
+                | Cmd::Rewrap { .. }
                 | Cmd::Schedule { .. }
                 | Cmd::Retention { .. }
                 | Cmd::Providers(_)
@@ -895,10 +968,13 @@ fn backup_cmd(
     tag: &str,
     chunk_kb: Option<u32>,
     profile: Option<String>,
+    signing_key: Option<&Path>,
 ) -> CmdResult {
+    let signing = signing_key.map(SigningIdentity::load).transpose()?;
     let opts = SnapshotOptions {
         avg_chunk_size: chunk_kb.map(|kb| kb * 1_024),
         profile,
+        signing,
         ..SnapshotOptions::default()
     };
     with_vault(vault_dir, |vault| -> CmdResult {
@@ -908,18 +984,38 @@ fn backup_cmd(
     })
 }
 
+fn backup_dispatch(vault_dir: &Path, cmd: Cmd) -> CmdResult {
+    let Cmd::Backup {
+        source,
+        tag,
+        chunk_kb,
+        profile,
+        signing_key,
+    } = cmd
+    else {
+        return Err(limnium_core::VaultError::Corrupt(
+            "internal: backup_dispatch called with a non-backup command".to_string(),
+        ));
+    };
+    backup_cmd(
+        vault_dir,
+        &source,
+        &tag,
+        chunk_kb,
+        profile,
+        signing_key.as_deref(),
+    )
+}
+
 fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
     if let Some(result) = pit_direct_cmd(vault_dir, &cmd) {
         return result;
     }
     match cmd {
-        Cmd::Init => init_vault(vault_dir),
-        Cmd::Backup {
-            source,
-            tag,
-            chunk_kb,
-            profile,
-        } => backup_cmd(vault_dir, &source, &tag, chunk_kb, profile),
+        Cmd::Init { recipients } => init_vault(vault_dir, &recipients),
+        cmd @ Cmd::Backup { .. } => backup_dispatch(vault_dir, cmd),
+        Cmd::Key { action } => key_cmd(vault_dir, action),
+        Cmd::Rewrap { identity } => rewrap_cmd(vault_dir, &identity),
         Cmd::Snapshots => snapshots_cmd(vault_dir),
         Cmd::Status => status_cmd(vault_dir),
         Cmd::Cancel => cancel_cmd(),
@@ -990,7 +1086,12 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
         Cmd::Repair => repair_cmd(vault_dir),
         Cmd::Redundancy { action } => redundancy_cmd(vault_dir, &action),
         Cmd::Audit { args } => audit_cmd(vault_dir, &args),
-        Cmd::Schedule { source, rpo, list } => schedule(vault_dir, source, rpo, list),
+        Cmd::Schedule {
+            source,
+            rpo,
+            signing_key,
+            list,
+        } => schedule(vault_dir, source, rpo, signing_key, list),
         Cmd::Daemon { action } => daemon_service(vault_dir, action),
     }
 }
@@ -1257,28 +1358,165 @@ fn with_vault(vault_dir: &Path, f: impl FnOnce(&mut Vault) -> CmdResult) -> CmdR
     Ok(value)
 }
 
-fn init_vault(vault_dir: &Path) -> CmdResult {
+fn to_json<T: serde::Serialize>(value: T) -> CmdResult {
+    serde_json::to_value(value).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+}
+
+fn ensure_vault_dir(vault_dir: &Path) -> Result<(), limnium_core::VaultError> {
+    if vault_dir.join("catalog.json").exists() || vault_dir.join("vault.idx").exists() {
+        Ok(())
+    } else {
+        Err(limnium_core::VaultError::NotAVault(
+            vault_dir.to_string_lossy().to_string(),
+        ))
+    }
+}
+
+fn init_vault(vault_dir: &Path, recipients: &[String]) -> CmdResult {
     let vault = Vault::open(vault_dir)?;
     // #4: write the default sparse-container config when absent;
     // existing vaults without `vault.toml` get one; an existing valid
     // file is left untouched (idempotent), a malformed one errors.
     let config = VaultConfig::init_if_missing(vault_dir)?;
-    Ok(serde_json::json!({
+    let mut report = serde_json::json!({
         "dir": vault.dir().to_string_lossy(),
         "snapshots": vault.snapshots().len(),
         "config": config,
-    }))
+    });
+    if !recipients.is_empty() {
+        let mut public_keys = Vec::with_capacity(recipients.len());
+        for recipient in recipients {
+            public_keys.push(parse_public_key(recipient)?);
+        }
+        let init = VaultKeyStore::new(vault.dir()).init(&public_keys, limnium_core::now_ms())?;
+        report["key_recipients"] = serde_json::json!(init.recipients.len());
+        report["generation"] = serde_json::json!(init.generation);
+    }
+    Ok(report)
+}
+
+fn generate_identity_cmd(out: Option<PathBuf>) -> CmdResult {
+    let identity = RecipientIdentity::generate()?;
+    let public = identity.public_key_hex();
+    if let Some(path) = out {
+        identity.save(&path)?;
+        Ok(serde_json::json!({
+            "public_key": public,
+            "identity_file": path.to_string_lossy(),
+        }))
+    } else {
+        Ok(serde_json::json!({
+            "public_key": public,
+            "identity": identity.document(),
+        }))
+    }
+}
+
+fn generate_signing_cmd(out: Option<PathBuf>) -> CmdResult {
+    let identity = SigningIdentity::generate()?;
+    let public = identity.public_key_hex();
+    if let Some(path) = out {
+        identity.save_pem(&path)?;
+        Ok(serde_json::json!({
+            "public_key": public,
+            "identity_file": path.to_string_lossy(),
+        }))
+    } else {
+        Ok(serde_json::json!({
+            "public_key": public,
+            "pem": identity.to_pem(),
+        }))
+    }
+}
+
+fn unwrap_key_cmd(vault_dir: &Path, identity: &Path, out: Option<PathBuf>) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    let identity = RecipientIdentity::load(identity)?;
+    let unwrapped = VaultKeyStore::new(vault_dir).unwrap(&identity)?;
+    if let Some(path) = out {
+        limnium_core::vaultkeys::atomic_write_private(
+            &path,
+            unwrapped.master_key_hex().as_bytes(),
+        )?;
+        Ok(serde_json::json!({
+            "recipient": unwrapped.recipient,
+            "generation": unwrapped.generation,
+            "master_key_file": path.to_string_lossy(),
+        }))
+    } else {
+        Ok(serde_json::json!({
+            "recipient": unwrapped.recipient,
+            "generation": unwrapped.generation,
+            "master_key": unwrapped.master_key_hex(),
+        }))
+    }
+}
+
+fn key_cmd(vault_dir: &Path, action: KeyAction) -> CmdResult {
+    match action {
+        KeyAction::Generate { out } => generate_identity_cmd(out),
+        KeyAction::GenerateSigning { out } => generate_signing_cmd(out),
+        KeyAction::Add {
+            recipient,
+            identity,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let public = parse_public_key(&recipient)?;
+            let identity = identity
+                .as_deref()
+                .map(RecipientIdentity::load)
+                .transpose()?;
+            let report = VaultKeyStore::new(vault_dir).add_recipient(
+                &public,
+                identity.as_ref(),
+                limnium_core::now_ms(),
+            )?;
+            to_json(report)
+        }
+        KeyAction::Remove {
+            recipient,
+            identity,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let public = parse_public_key(&recipient)?;
+            let identity = RecipientIdentity::load(&identity)?;
+            let report = VaultKeyStore::new(vault_dir).remove_recipient(
+                &public,
+                &identity,
+                limnium_core::now_ms(),
+            )?;
+            to_json(report)
+        }
+        KeyAction::Unwrap { identity, out } => unwrap_key_cmd(vault_dir, &identity, out),
+        KeyAction::List => {
+            ensure_vault_dir(vault_dir)?;
+            to_json(VaultKeyStore::new(vault_dir).list()?)
+        }
+    }
+}
+
+fn rewrap_cmd(vault_dir: &Path, identity: &Path) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    let identity = RecipientIdentity::load(identity)?;
+    let report = VaultKeyStore::new(vault_dir).rewrap(&identity, limnium_core::now_ms())?;
+    to_json(report)
 }
 
 fn schedule(
     vault_dir: &Path,
     source: Option<PathBuf>,
     rpo: Option<String>,
+    signing_key: Option<PathBuf>,
     list: bool,
 ) -> CmdResult {
     Vault::open(vault_dir)?;
     let mut cfg = DaemonConfig::load(vault_dir)?;
-    let show = list || (source.is_none() && rpo.is_none());
+    let show = list || (source.is_none() && rpo.is_none() && signing_key.is_none());
+    if let Some(path) = signing_key {
+        // Validate the identity before persisting its path.
+        SigningIdentity::load(&path)?;
+        cfg.set_signing_key(Some(path));
+    }
     if let Some(src) = source {
         let canonical = std::fs::canonicalize(&src).unwrap_or(src);
         let tag = canonical
@@ -1995,7 +2233,14 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
     match cmd {
         "init" => {
             println!("vault ready at {}", value["dir"].as_str().unwrap_or("?"));
+            if let Some(count) = value["key_recipients"].as_u64() {
+                println!(
+                    "master key wrapped to {count} recipient(s) · generation {}",
+                    value["generation"]
+                );
+            }
         }
+        "key" | "rewrap" => print_key_report(value),
         "backup" => {
             println!(
                 "snapshot #{} · tag {} · {} files · +{} new drops · {} logical · {} ms",
@@ -2034,6 +2279,88 @@ fn print_snapshot_table(value: &serde_json::Value) {
             fmt_bytes(entry["logical_bytes"].as_u64().unwrap_or(0)),
             entry["new_drops"],
         );
+    }
+}
+
+fn print_key_report(value: &serde_json::Value) {
+    if let Some(key) = value["master_key"].as_str() {
+        println!(
+            "master key for {} (generation {}): {key}",
+            value["recipient"].as_str().unwrap_or("?"),
+            value["generation"],
+        );
+        return;
+    }
+    if let Some(path) = value["master_key_file"].as_str() {
+        println!(
+            "master key for {} (generation {}) written to {path}",
+            value["recipient"].as_str().unwrap_or("?"),
+            value["generation"],
+        );
+        return;
+    }
+    if let Some(identity) = value["identity"].as_object() {
+        println!(
+            "recipient {}\nidentity (KEEP SECRET): {identity:?}",
+            value["public_key"].as_str().unwrap_or("?")
+        );
+        return;
+    }
+    if let Some(pem) = value["pem"].as_str() {
+        println!(
+            "signing public key {}\n{pem}",
+            value["public_key"].as_str().unwrap_or("?")
+        );
+        return;
+    }
+    if let Some(path) = value["identity_file"].as_str() {
+        println!(
+            "public key {} · identity saved to {path}",
+            value["public_key"].as_str().unwrap_or("?")
+        );
+        return;
+    }
+    if value["enabled"].is_boolean() {
+        if !value["enabled"].as_bool().unwrap_or(false) {
+            println!("vault keys: none (unencrypted vault)");
+            return;
+        }
+        let recipients = value["recipients"].as_array().map_or(0, Vec::len);
+        println!(
+            "vault keys: generation {} · {} · {} · {recipients} recipient(s)",
+            value["generation"],
+            value["aead"].as_str().unwrap_or("?"),
+            value["key_wrap"].as_str().unwrap_or("?"),
+        );
+        if let Some(list) = value["recipients"].as_array() {
+            for entry in list {
+                println!(
+                    "  · {} (id {}) · generation {} · created {} · {}",
+                    entry["recipient"].as_str().unwrap_or("?"),
+                    entry["recipient_id"].as_str().unwrap_or("?"),
+                    entry["generation"],
+                    entry["created_ms"],
+                    entry["wrap_algorithm"].as_str().unwrap_or("?"),
+                );
+            }
+        }
+        return;
+    }
+    if let Some(recipients) = value["recipients"].as_array() {
+        let removed = value["removed"]
+            .as_str()
+            .map_or_else(String::new, |r| format!(" · removed {r}"));
+        println!(
+            "generation {} · {} recipient(s){removed} · {} written to keys/",
+            value["generation"],
+            recipients.len(),
+            fmt_bytes(value["bytes_written"].as_u64().unwrap_or(0)),
+        );
+        for recipient in recipients {
+            if let Some(text) = recipient.as_str() {
+                println!("  · {text}");
+            }
+        }
     }
 }
 
@@ -2722,8 +3049,10 @@ fn print_agent_report(value: &serde_json::Value) {
 
 fn cmd_kind(cmd: &Cmd) -> &'static str {
     match cmd {
-        Cmd::Init => "init",
+        Cmd::Init { .. } => "init",
         Cmd::Backup { .. } => "backup",
+        Cmd::Key { .. } => "key",
+        Cmd::Rewrap { .. } => "rewrap",
         Cmd::Snapshots => "snapshots",
         Cmd::Status => "status",
         Cmd::Cancel => "cancel",

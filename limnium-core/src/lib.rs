@@ -30,6 +30,7 @@ pub mod tierpolicy;
 pub mod tombstone;
 pub mod vault;
 pub mod vault_config;
+pub mod vaultkeys;
 
 pub use agent::{run_agent, AgentOptions, AgentReport};
 pub use consolidate::{

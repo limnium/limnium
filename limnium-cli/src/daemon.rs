@@ -79,6 +79,9 @@ struct Shared {
     /// Last known vault status, served by Status while a snapshot holds
     /// the vault lock.
     last_status: Option<limnium_core::VaultStatusReport>,
+    /// Ed25519 manifest-signing identity when `daemon.json` configures
+    /// one (#5); `None` leaves snapshots unsigned.
+    signer: Option<limnium_core::vaultkeys::SigningIdentity>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -88,6 +91,18 @@ struct InFlight {
     started_ms: u64,
     /// Engine progress for this run (#57).
     progress: SnapshotProgress,
+}
+
+fn load_signer(
+    config: &DaemonConfig,
+) -> Result<Option<limnium_core::vaultkeys::SigningIdentity>, String> {
+    match config.signing_key.as_deref() {
+        Some(path) => Ok(Some(
+            limnium_core::vaultkeys::SigningIdentity::load(path)
+                .map_err(|e| format!("signing key {}: {e}", path.display()))?,
+        )),
+        None => Ok(None),
+    }
 }
 
 fn try_run(opts: &Options) -> Result<i32, String> {
@@ -124,6 +139,8 @@ fn try_run(opts: &Options) -> Result<i32, String> {
         crate::power::PowerState::default()
     };
 
+    let signer = load_signer(&config)?;
+
     let shared = Arc::new(Mutex::new(Shared {
         vault: Arc::new(Mutex::new(vault)),
         vault_dir,
@@ -136,6 +153,7 @@ fn try_run(opts: &Options) -> Result<i32, String> {
         paused: None,
         power,
         last_status: Some(initial_status),
+        signer,
     }));
     let stop = Arc::new(AtomicBool::new(false));
     // The listener: a Unix socket on macOS/Linux, a named pipe on
@@ -700,13 +718,13 @@ fn consolidate_merge(
 /// Status shows the run and its progress. Returns whether the
 /// snapshot succeeded.
 fn run_source_snapshot(shared: &Arc<Mutex<Shared>>, source: &Source) -> bool {
+    let signer = shared.lock().ok().and_then(|state| state.signer.clone());
     run_source_snapshot_with(shared, source, |vault, on_progress| {
-        vault.snapshot_with_progress(
-            &source.path,
-            &source.tag,
-            &SnapshotOptions::default(),
-            on_progress,
-        )
+        let opts = SnapshotOptions {
+            signing: signer.clone(),
+            ..SnapshotOptions::default()
+        };
+        vault.snapshot_with_progress(&source.path, &source.tag, &opts, on_progress)
     })
 }
 
@@ -1101,6 +1119,7 @@ mod tests {
             paused: None,
             power: crate::power::PowerState::default(),
             last_status: Some(status),
+            signer: None,
         }))
     }
 

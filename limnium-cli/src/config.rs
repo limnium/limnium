@@ -38,6 +38,10 @@ pub struct DaemonConfig {
     /// unconditionally. Unknown values act as `"always"`.
     #[serde(default = "default_power_policy")]
     pub power_policy: String,
+    /// Ed25519 PKCS#8 PEM identity used to sign snapshot manifests
+    /// (#5); `None` leaves daemon snapshots unsigned.
+    #[serde(default)]
+    pub signing_key: Option<PathBuf>,
 }
 
 fn default_rpo() -> u64 {
@@ -55,6 +59,7 @@ impl Default for DaemonConfig {
             rpo_secs: default_rpo(),
             retention: None,
             power_policy: default_power_policy(),
+            signing_key: None,
         }
     }
 }
@@ -95,6 +100,12 @@ impl DaemonConfig {
     /// #56), returning the previous value.
     pub fn set_power_policy(&mut self, policy: impl Into<String>) -> String {
         std::mem::replace(&mut self.power_policy, policy.into())
+    }
+
+    /// Set or replace the manifest-signing identity path (#5),
+    /// returning the previous value.
+    pub fn set_signing_key(&mut self, path: Option<PathBuf>) -> Option<PathBuf> {
+        std::mem::replace(&mut self.signing_key, path)
     }
 }
 

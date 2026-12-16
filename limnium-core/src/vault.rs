@@ -83,6 +83,10 @@ pub struct SnapshotEntry {
     pub logical_bytes: u64,
     pub regular_files: u64,
     pub duration_ms: u64,
+    /// Manifest signature sidecar name under `snapshots/`
+    /// (`<manifest>.sig`); `None` for unsigned snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 impl SnapshotEntry {
@@ -139,6 +143,9 @@ pub struct SnapshotOptions {
     /// unhinted/hot). Drives per-tier cost accounting and cold-restore
     /// hints (#2, #59).
     pub slab_storage_class: Option<u8>,
+    /// Ed25519 signing identity for the thin manifest; `None` leaves
+    /// snapshots unsigned (legacy-compatible).
+    pub signing: Option<crate::vaultkeys::SigningIdentity>,
 }
 
 impl Default for SnapshotOptions {
@@ -149,6 +156,7 @@ impl Default for SnapshotOptions {
             avg_chunk_size: None,
             profile: None,
             slab_storage_class: None,
+            signing: None,
         }
     }
 }
@@ -620,6 +628,18 @@ impl Vault {
             &self.dir.join(SNAPSHOTS_DIR).join(&manifest_name),
             &thin_manifest,
         )?;
+        let signature = if let Some(identity) = &opts.signing {
+            let bundle = crate::vaultkeys::sign_manifest(identity, &thin_manifest)?;
+            let sig_name = format!("{manifest_name}.sig");
+            atomic_write(
+                &self.dir.join(SNAPSHOTS_DIR).join(&sig_name),
+                &bundle.to_limsig(),
+            )?;
+            crate::vaultkeys::register_signer(self.dir(), &identity.public_key())?;
+            Some(sig_name)
+        } else {
+            None
+        };
 
         let (blob, root_inode) = parse_manifest(&thin_manifest)?;
         let summary = query::size_summary(&blob, root_inode)?;
@@ -636,6 +656,7 @@ impl Vault {
             logical_bytes: summary.logical_bytes,
             regular_files: summary.regular_files,
             duration_ms: self.clock_ms().saturating_sub(started),
+            signature,
         };
         self.catalog.snapshots.push(entry.clone());
         self.write_catalog()?;
@@ -731,12 +752,24 @@ impl Vault {
         Ok((new_slabs, new_drops))
     }
 
-    /// Thin manifest bytes for a snapshot.
+    /// Thin manifest bytes for a snapshot. Signed snapshots are
+    /// verified (Ed25519 over the manifest digest, pinned signer)
+    /// before the bytes are returned, so restore/verify/prune all
+    /// fail loudly on a tampered manifest or signature.
     pub fn manifest_bytes(&self, seq: u64) -> Result<Vec<u8>> {
         let entry = self.entry(seq)?;
-        Ok(fs::read(
-            self.dir.join(SNAPSHOTS_DIR).join(&entry.manifest),
-        )?)
+        let manifest_dir = self.dir.join(SNAPSHOTS_DIR);
+        let bytes = fs::read(manifest_dir.join(&entry.manifest))?;
+        if let Some(sig_name) = &entry.signature {
+            let sig_bytes = fs::read(manifest_dir.join(sig_name)).map_err(|e| {
+                VaultError::Corrupt(format!(
+                    "snapshot {seq}: unreadable manifest signature sidecar {sig_name}: {e}"
+                ))
+            })?;
+            let trusted = crate::vaultkeys::trusted_signers(&self.dir)?;
+            crate::vaultkeys::verify_manifest_signature(&bytes, &sig_bytes, &trusted)?;
+        }
+        Ok(bytes)
     }
 
     fn entry(&self, seq: u64) -> Result<&SnapshotEntry> {
@@ -2009,6 +2042,9 @@ impl Vault {
         for entry in &dead {
             if fs::remove_file(self.dir.join(SNAPSHOTS_DIR).join(&entry.manifest)).is_ok() {
                 pruned_manifests += 1;
+            }
+            if let Some(sig_name) = &entry.signature {
+                let _ = fs::remove_file(self.dir.join(SNAPSHOTS_DIR).join(sig_name));
             }
         }
         self.catalog.snapshots.retain(|e| keep.contains(&e.seq));
