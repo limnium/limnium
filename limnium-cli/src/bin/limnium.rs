@@ -585,6 +585,12 @@ fn agent_cmd(vault_dir: &Path, json: bool, args: &AgentCliArgs) -> CmdResult {
     serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
 }
 
+fn cancel_cmd() -> CmdResult {
+    Err(limnium_core::VaultError::Unavailable(
+        "cancel drives the running daemon — rerun with --daemon".to_string(),
+    ))
+}
+
 fn snapshots_cmd(vault_dir: &Path) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
         serde_json::to_value(vault.snapshots())
@@ -652,9 +658,7 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
         } => backup_cmd(vault_dir, &source, &tag, chunk_kb, profile),
         Cmd::Snapshots => snapshots_cmd(vault_dir),
         Cmd::Status => status_cmd(vault_dir),
-        Cmd::Cancel => Err(limnium_core::VaultError::Unavailable(
-            "cancel drives the running daemon — rerun with --daemon".to_string(),
-        )),
+        Cmd::Cancel => cancel_cmd(),
         Cmd::Restore {
             seq,
             manifest,
