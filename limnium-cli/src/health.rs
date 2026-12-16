@@ -24,6 +24,9 @@ pub struct HealthRecord {
     /// run. `serde(default)` keeps older `health.json` readable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_verify: Option<FrameVerifyHealth>,
+    /// Scrub mode of the most recent run (`full` / `sample` / `hashes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrub_mode: Option<String>,
 }
 
 /// Last frame-level audit outcome persisted in `health.json`.
@@ -99,6 +102,22 @@ pub fn save_drop_verify(
     record
 }
 
+/// Persist a scrub/verify outcome together with its mode, preserving
+/// any frame-audit summary from a previous `verify --frames` run.
+pub fn save_scrub_verify(
+    vault_dir: &Path,
+    verified: usize,
+    failed: usize,
+    sampled: bool,
+    plaintext_bytes: u64,
+    mode: &str,
+) -> HealthRecord {
+    let mut record = save_drop_verify(vault_dir, verified, failed, sampled, plaintext_bytes);
+    record.scrub_mode = Some(mode.to_string());
+    save(vault_dir, &record);
+    record
+}
+
 /// Fold a frame-level audit into `health.json`, preserving the
 /// drop-verify fields.
 pub fn record_frame_verify(vault_dir: &Path, report: &VerifyFramesReport) {
@@ -160,8 +179,20 @@ pub fn record_verify(
     outcome: &VerifyOutcome,
     universe: &BTreeSet<u64>,
 ) -> CoverageLedger {
+    record_verified(vault_dir, &outcome.drops, universe)
+}
+
+/// Fold a list of verified drop prefixes into the ledger and recompute
+/// coverage against `universe` (shared by legacy `verify` and the
+/// cost-aware scrub modes).
+#[must_use]
+pub fn record_verified(
+    vault_dir: &Path,
+    drops: &[u64],
+    universe: &BTreeSet<u64>,
+) -> CoverageLedger {
     let mut ledger = load_coverage(vault_dir).unwrap_or_default();
-    for prefix in &outcome.drops {
+    for prefix in drops {
         ledger.verified.insert(*prefix);
     }
     let covered = universe

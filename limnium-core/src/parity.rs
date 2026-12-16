@@ -146,7 +146,6 @@ pub fn regenerate_from_parity(vault_dir: &Path) -> Result<RepairReport> {
 /// corrupt or missing shards. Rewrites the slab and sidecar atomically
 /// only when something was reconstructed.
 pub fn repair(vault_dir: &Path) -> Result<RepairReport> {
-    let mut report = RepairReport::default();
     let mut sidecars: Vec<PathBuf> = fs::read_dir(vault_dir)?
         .filter_map(std::result::Result::ok)
         .map(|e| e.path())
@@ -157,42 +156,72 @@ pub fn repair(vault_dir: &Path) -> Result<RepairReport> {
         })
         .collect();
     sidecars.sort();
+    let mut report = RepairReport::default();
+    for sidecar in &sidecars {
+        repair_sidecar(sidecar, &mut report)?;
+    }
+    Ok(report)
+}
 
-    for sidecar in sidecars {
-        report.sidecars += 1;
+/// Repair only the given slab paths (used by scrub `--repair`: the
+/// failing slabs from the sampled findings, without a full-vault
+/// parity pass). A slab without a sidecar is reported, never silently
+/// skipped.
+pub fn repair_slab_paths(slab_paths: &[PathBuf]) -> RepairReport {
+    let mut report = RepairReport::default();
+    let mut sidecars: Vec<PathBuf> = slab_paths.iter().map(|p| sidecar_path(p)).collect();
+    sidecars.sort();
+    sidecars.dedup();
+    for sidecar in &sidecars {
         let label = sidecar
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let Ok(sidecar_bytes) = fs::read(&sidecar) else {
-            report.failed.push(format!("{label}: unreadable"));
+        if !sidecar.exists() {
+            report.failed.push(format!("{label}: no parity sidecar"));
             continue;
-        };
-        let parity = match SlabParitySet::deserialize(&sidecar_bytes) {
-            Ok(p) => p,
-            Err(e) => {
-                report.failed.push(format!("{label}: {e}"));
-                continue;
-            }
-        };
-        // The slab file is the sidecar name minus the `.ec` suffix.
-        let slab_path = sidecar.with_extension("");
-        let slab_bytes = fs::read(&slab_path).ok();
-        match repair_slab_bytes(slab_bytes.as_deref(), &parity) {
-            Ok(outcome) => {
-                if outcome.reconstructed.is_empty() {
-                    report.healthy += 1;
-                } else {
-                    write_atomic(&slab_path, &outcome.slab_bytes)?;
-                    write_atomic(&sidecar, &outcome.parity.serialize())?;
-                    report.repaired += 1;
-                    report.shards_reconstructed += outcome.reconstructed.len();
-                }
-            }
-            Err(e) => report.failed.push(format!("{label}: {e}")),
+        }
+        if let Err(e) = repair_sidecar(sidecar, &mut report) {
+            report.failed.push(format!("{label}: {e}"));
         }
     }
-    Ok(report)
+    report
+}
+
+fn repair_sidecar(sidecar: &Path, report: &mut RepairReport) -> Result<()> {
+    report.sidecars += 1;
+    let label = sidecar
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let Ok(sidecar_bytes) = fs::read(sidecar) else {
+        report.failed.push(format!("{label}: unreadable"));
+        return Ok(());
+    };
+    let parity = match SlabParitySet::deserialize(&sidecar_bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            report.failed.push(format!("{label}: {e}"));
+            return Ok(());
+        }
+    };
+    // The slab file is the sidecar name minus the `.ec` suffix.
+    let slab_path = sidecar.with_extension("");
+    let slab_bytes = fs::read(&slab_path).ok();
+    match repair_slab_bytes(slab_bytes.as_deref(), &parity) {
+        Ok(outcome) => {
+            if outcome.reconstructed.is_empty() {
+                report.healthy += 1;
+            } else {
+                write_atomic(&slab_path, &outcome.slab_bytes)?;
+                write_atomic(sidecar, &outcome.parity.serialize())?;
+                report.repaired += 1;
+                report.shards_reconstructed += outcome.reconstructed.len();
+            }
+        }
+        Err(e) => report.failed.push(format!("{label}: {e}")),
+    }
+    Ok(())
 }
 
 #[cfg(test)]

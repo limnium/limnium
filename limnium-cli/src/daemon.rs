@@ -21,7 +21,8 @@ use crate::config::{DaemonConfig, Source};
 use crate::ipc;
 use crate::ipc::{Reply, Request};
 use limnium_core::{
-    ChangeJournal, SnapshotEntry, SnapshotOptions, SnapshotProgress, Vault, VaultError,
+    ChangeJournal, ScrubMode, ScrubOptions, SnapshotEntry, SnapshotOptions, SnapshotProgress,
+    Vault, VaultError,
 };
 
 /// Daemon runtime options.
@@ -431,17 +432,9 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
         Request::ConsolidateMerge { policy, to } => {
             with_vault_json(shared, |vault| consolidate_merge(vault, policy, to))
         }
-        Request::Verify {
-            sample,
-            seed,
-            frames,
-        } => with_vault_json(shared, |vault| {
-            if *frames {
-                verify_frames_value(vault, *sample, *seed)
-            } else {
-                verify_value(vault, *sample, *seed)
-            }
-        }),
+        Request::Verify { .. } => {
+            with_vault_json(shared, |vault| verify_request_value(vault, request))
+        }
         Request::Shutdown => {
             let Ok(mut state) = shared.lock() else {
                 return Reply::err("daemon state poisoned");
@@ -555,12 +548,13 @@ fn verify_value(
         .drop_prefix_universe(Some(outcome.snapshot))
         .unwrap_or_default();
     let coverage = crate::health::record_verify(vault.dir(), &outcome, &universe);
-    let record = crate::health::save_drop_verify(
+    let record = crate::health::save_scrub_verify(
         vault.dir(),
         outcome.verified,
         outcome.failed.len(),
         sample.is_some(),
         outcome.plaintext_bytes,
+        if sample.is_some() { "sample" } else { "full" },
     );
     Ok(serde_json::json!({
         "last_verify_ms": record.last_verify_ms,
@@ -582,6 +576,104 @@ fn verify_frames_value(
         .map_err(|e| e.to_string())?;
     crate::health::record_frame_verify(vault.dir(), &report);
     serde_json::to_value(&report).map_err(|e| e.to_string())
+}
+
+fn verify_request_value(vault: &mut Vault, request: &Request) -> Result<serde_json::Value, String> {
+    let Request::Verify {
+        sample,
+        seed,
+        frames,
+        scrub,
+        percent,
+        max_retrieval_gb,
+        dry_run,
+        repair,
+    } = request
+    else {
+        return Err("internal: expected a verify request".to_string());
+    };
+    if *frames {
+        return verify_frames_value(vault, *sample, *seed);
+    }
+    let use_scrub =
+        scrub.is_some() || percent.is_some() || max_retrieval_gb.is_some() || *dry_run || *repair;
+    if !use_scrub {
+        return verify_value(vault, *sample, *seed);
+    }
+    let mode = match scrub.as_deref() {
+        Some("full") => ScrubMode::Full,
+        Some("hashes") => ScrubMode::Hashes,
+        Some("sample") => ScrubMode::Sample,
+        Some(other) => {
+            return Err(format!(
+                "unknown scrub mode `{other}` (full | sample | hashes)"
+            ));
+        }
+        None if percent.is_some() || sample.is_some() => ScrubMode::Sample,
+        None => ScrubMode::Full,
+    };
+    if mode != ScrubMode::Sample && (sample.is_some() || percent.is_some()) {
+        return Err("--scrub full/hashes ignores sample/percent; remove them".to_string());
+    }
+    if mode == ScrubMode::Hashes && max_retrieval_gb.is_some() {
+        return Err("--scrub hashes reads the manifest only; remove max_retrieval_gb".to_string());
+    }
+    let (sample_count, pct) = match mode {
+        ScrubMode::Sample => (
+            *sample,
+            if sample.is_some() {
+                None
+            } else {
+                Some(percent.unwrap_or(1.0))
+            },
+        ),
+        _ => (None, None),
+    };
+    let opts = ScrubOptions {
+        seq: None,
+        seed: *seed,
+        mode,
+        sample_count,
+        percent: pct,
+        max_retrieval_gb: *max_retrieval_gb,
+        pricing: None,
+        dry_run: *dry_run,
+        repair: *repair,
+    };
+    scrub_value(vault, &opts)
+}
+
+fn scrub_value(vault: &mut Vault, opts: &ScrubOptions) -> Result<serde_json::Value, String> {
+    let report = vault.scrub(opts).map_err(|e| e.to_string())?;
+    if !opts.dry_run {
+        crate::health::save_scrub_verify(
+            vault.dir(),
+            report.verified,
+            report.failed.len(),
+            report.sampled,
+            report.plaintext_bytes,
+            &report.mode,
+        );
+    }
+    // Hash-only mode verified no drops: leave the coverage ledger
+    // untouched (and never re-parse a manifest it already reported as
+    // corrupt).
+    let coverage = if opts.dry_run || report.mode == "hashes" {
+        crate::health::load_coverage(vault.dir())
+            .map_or(serde_json::Value::Null, |l| serde_json::json!(l.coverage))
+    } else {
+        let universe = vault
+            .drop_prefix_universe(Some(report.snapshot))
+            .map_err(|e| e.to_string())?;
+        serde_json::json!(
+            crate::health::record_verified(vault.dir(), &report.drops, &universe).coverage
+        )
+    };
+    let mut value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("coverage".to_string(), coverage);
+    }
+    Ok(value)
 }
 
 fn consolidate_merge(
@@ -789,17 +881,29 @@ fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
     let Ok(mut vault) = vault.lock() else {
         return;
     };
-    if let Ok(outcome) = vault.verify(None, Some((cycle, AUDIT_SAMPLE_DROPS))) {
+    let opts = ScrubOptions {
+        seq: None,
+        seed: cycle,
+        mode: ScrubMode::Sample,
+        sample_count: Some(AUDIT_SAMPLE_DROPS),
+        percent: None,
+        max_retrieval_gb: None,
+        pricing: None,
+        dry_run: false,
+        repair: false,
+    };
+    if let Ok(report) = vault.scrub(&opts) {
         let universe = vault
-            .drop_prefix_universe(Some(outcome.snapshot))
+            .drop_prefix_universe(Some(report.snapshot))
             .unwrap_or_default();
-        let coverage = crate::health::record_verify(vault.dir(), &outcome, &universe);
-        let record = crate::health::save_drop_verify(
+        let coverage = crate::health::record_verified(vault.dir(), &report.drops, &universe);
+        let record = crate::health::save_scrub_verify(
             vault.dir(),
-            outcome.verified,
-            outcome.failed.len(),
+            report.verified,
+            report.failed.len(),
             true,
-            outcome.plaintext_bytes,
+            report.plaintext_bytes,
+            &report.mode,
         );
         telemetry(
             "verify",
@@ -808,6 +912,8 @@ fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
                 "failed": record.failed,
                 "plaintext_bytes": record.plaintext_bytes,
                 "coverage": coverage.coverage,
+                "mode": report.mode,
+                "retrieval_gb": report.retrieval_gb,
             }),
         );
     }

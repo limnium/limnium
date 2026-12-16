@@ -10,8 +10,8 @@ use limnium_cli::config::{self, DaemonConfig, Source};
 use limnium_cli::fmtutil::fmt_bytes;
 use limnium_cli::ipc::{self, Request};
 use limnium_core::{
-    FidelityMode, PathRule, RestoreOptions, RetentionPolicy, RetrievalTier, SnapshotOptions,
-    TierConfig, Vault, VaultConfig, WarmBackSelect,
+    FidelityMode, PathRule, RestoreOptions, RetentionPolicy, RetrievalTier, ScrubMode,
+    ScrubOptions, SnapshotOptions, TierConfig, Vault, VaultConfig, WarmBackSelect,
 };
 
 #[derive(Parser)]
@@ -409,6 +409,21 @@ enum Cmd {
         /// ceiling (`hot` | `warm` | `cold` | `deep`).
         #[arg(long)]
         max_retrieval_tier: Option<String>,
+        /// Scrub mode: `full` drops, seeded `sample`, or manifest `hashes` only (#6).
+        #[arg(long, value_enum)]
+        scrub: Option<ScrubArg>,
+        /// Sample percentage of the snapshot's drop universe (`--scrub sample`).
+        #[arg(long)]
+        percent: Option<f64>,
+        /// Hard cap on bytes retrieved by this scrub, in GB (#6).
+        #[arg(long)]
+        max_retrieval_gb: Option<f64>,
+        /// Print the projected retrieval bill without reading slabs or updating state.
+        #[arg(long)]
+        dry_run: bool,
+        /// Repair failing slabs from their `.ec` parity sidecars (#6).
+        #[arg(long)]
+        repair: bool,
     },
     /// Estimate monthly provider costs for a vault size (#24).
     Providers(ProvidersArgs),
@@ -456,6 +471,37 @@ enum Cmd {
         #[arg(long)]
         list: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum ScrubArg {
+    Full,
+    Sample,
+    Hashes,
+}
+
+impl ScrubArg {
+    fn mode(self) -> ScrubMode {
+        match self {
+            Self::Full => ScrubMode::Full,
+            Self::Sample => ScrubMode::Sample,
+            Self::Hashes => ScrubMode::Hashes,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct VerifyArgs {
+    seq: Option<u64>,
+    sample: Option<usize>,
+    seed: u64,
+    frames: bool,
+    max_retrieval_tier: Option<String>,
+    scrub: Option<ScrubArg>,
+    percent: Option<f64>,
+    max_retrieval_gb: Option<f64>,
+    dry_run: bool,
+    repair: bool,
 }
 
 #[derive(clap::Args, Clone, Debug, Default)]
@@ -726,20 +772,105 @@ fn snapshots_cmd(vault_dir: &Path) -> CmdResult {
     })
 }
 
-fn verify_dispatch(
-    vault_dir: &Path,
-    seq: Option<u64>,
-    sample: Option<usize>,
-    seed: u64,
-    frames: bool,
-    max_retrieval_tier: Option<&str>,
-) -> CmdResult {
-    let ceiling = parse_ceiling(max_retrieval_tier)?;
-    if frames {
-        verify_frames_cmd(vault_dir, seq, sample, seed, ceiling)
-    } else {
-        verify_cmd(vault_dir, seq, sample, seed, ceiling)
+fn verify_dispatch(vault_dir: &Path, args: &VerifyArgs) -> CmdResult {
+    let ceiling = parse_ceiling(args.max_retrieval_tier.as_deref())?;
+    if args.frames {
+        if args.scrub.is_some() {
+            return Err(limnium_core::VaultError::Corrupt(
+                "--frames cannot be combined with --scrub".to_string(),
+            ));
+        }
+        return verify_frames_cmd(vault_dir, args.seq, args.sample, args.seed, ceiling);
     }
+    let use_scrub = args.scrub.is_some()
+        || args.percent.is_some()
+        || args.max_retrieval_gb.is_some()
+        || args.dry_run
+        || args.repair;
+    if !use_scrub {
+        return verify_cmd(vault_dir, args.seq, args.sample, args.seed, ceiling);
+    }
+    let (mode, sample_count, percent) = match args.scrub {
+        Some(ScrubArg::Full) => {
+            if args.sample.is_some() || args.percent.is_some() {
+                return Err(limnium_core::VaultError::Corrupt(
+                    "--scrub full verifies every drop; remove --sample/--percent".to_string(),
+                ));
+            }
+            (ScrubMode::Full, None, None)
+        }
+        Some(ScrubArg::Hashes) => {
+            if args.sample.is_some() || args.percent.is_some() || args.max_retrieval_gb.is_some() {
+                return Err(limnium_core::VaultError::Corrupt(
+                    "--scrub hashes reads the manifest only; remove --sample/--percent/--max-retrieval-gb"
+                        .to_string(),
+                ));
+            }
+            (ScrubMode::Hashes, None, None)
+        }
+        Some(ScrubArg::Sample) => {
+            let percent = if args.sample.is_some() {
+                args.percent
+            } else {
+                Some(args.percent.unwrap_or(1.0))
+            };
+            (ScrubMode::Sample, args.sample, percent)
+        }
+        None => {
+            if args.percent.is_some() || args.sample.is_some() {
+                (ScrubMode::Sample, args.sample, args.percent)
+            } else {
+                (ScrubMode::Full, None, None)
+            }
+        }
+    };
+    let opts = ScrubOptions {
+        seq: args.seq,
+        seed: args.seed,
+        mode,
+        sample_count,
+        percent,
+        max_retrieval_gb: args.max_retrieval_gb,
+        pricing: None,
+        dry_run: args.dry_run,
+        repair: args.repair,
+    };
+    scrub_cmd(vault_dir, &opts, ceiling)
+}
+
+fn verify_cmd_args(vault_dir: &Path, cmd: &Cmd) -> CmdResult {
+    let Cmd::Verify {
+        seq,
+        sample,
+        seed,
+        frames,
+        max_retrieval_tier,
+        scrub,
+        percent,
+        max_retrieval_gb,
+        dry_run,
+        repair,
+    } = cmd
+    else {
+        return Err(limnium_core::VaultError::Corrupt(
+            "internal: not a verify command".to_string(),
+        ));
+    };
+    verify_dispatch(
+        vault_dir,
+        &VerifyArgs {
+            seq: *seq,
+            sample: *sample,
+            seed: *seed,
+            frames: *frames,
+            max_retrieval_tier: max_retrieval_tier.clone(),
+            scrub: *scrub,
+            percent: *percent,
+            max_retrieval_gb: *max_retrieval_gb,
+            dry_run: *dry_run,
+            repair: *repair,
+        },
+    )
 }
 
 fn parity_cmd(vault_dir: &Path, action: ParityAction) -> CmdResult {
@@ -851,20 +982,7 @@ fn run_direct(vault_dir: &Path, json: bool, cmd: Cmd) -> CmdResult {
         Cmd::Tier { action } => tier_cmd(vault_dir, action),
         Cmd::WarmBack { all, slabs } => warm_back_cmd(vault_dir, all, slabs),
         Cmd::Export { action } => export_cmd(vault_dir, action),
-        Cmd::Verify {
-            seq,
-            sample,
-            seed,
-            frames,
-            max_retrieval_tier,
-        } => verify_dispatch(
-            vault_dir,
-            seq,
-            sample,
-            seed,
-            frames,
-            max_retrieval_tier.as_deref(),
-        ),
+        command @ Cmd::Verify { .. } => verify_cmd_args(vault_dir, &command),
         Cmd::Providers(args) => providers_cmd(&args),
         Cmd::Costs => costs_cmd(vault_dir),
         Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action),
@@ -894,11 +1012,21 @@ fn run_via_daemon(
             sample,
             seed,
             frames,
+            scrub,
+            percent,
+            max_retrieval_gb,
+            dry_run,
+            repair,
             ..
         } => Request::Verify {
             sample: *sample,
             seed: *seed,
             frames: *frames,
+            scrub: scrub.map(|s| s.mode().as_str().to_string()),
+            percent: *percent,
+            max_retrieval_gb: *max_retrieval_gb,
+            dry_run: *dry_run,
+            repair: *repair,
         },
         Cmd::Restore { .. } | Cmd::Ls { .. } | Cmd::Diff { .. } | Cmd::Sync { .. } => {
             match pit_daemon_request(cmd) {
@@ -1453,12 +1581,13 @@ fn verify_cmd(
         let outcome = vault.verify(seq, sample.map(|c| (seed, c)))?;
         let universe = vault.drop_prefix_universe(Some(outcome.snapshot))?;
         let coverage = limnium_cli::health::record_verify(vault.dir(), &outcome, &universe);
-        limnium_cli::health::save_drop_verify(
+        limnium_cli::health::save_scrub_verify(
             vault.dir(),
             outcome.verified,
             outcome.failed.len(),
             sample.is_some(),
             outcome.plaintext_bytes,
+            if sample.is_some() { "sample" } else { "full" },
         );
         Ok(serde_json::json!({
             "snapshot": seq,
@@ -1483,6 +1612,44 @@ fn status_cmd(vault_dir: &Path) -> CmdResult {
                 "non_compliant": audit.non_compliant.len(),
                 "object_lock": audit.object_lock.mode,
             });
+        }
+        Ok(value)
+    })
+}
+
+fn scrub_cmd(vault_dir: &Path, opts: &ScrubOptions, ceiling: Option<RetrievalTier>) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        if let Some(tier) = ceiling {
+            vault.set_max_retrieval_tier(Some(tier));
+        }
+        let report = vault.scrub(opts)?;
+        if !opts.dry_run {
+            limnium_cli::health::save_scrub_verify(
+                vault.dir(),
+                report.verified,
+                report.failed.len(),
+                report.sampled,
+                report.plaintext_bytes,
+                &report.mode,
+            );
+        }
+        // Hash-only mode verified no drops: leave the coverage ledger
+        // untouched (and never re-parse a manifest it already reported
+        // as corrupt).
+        let coverage = if opts.dry_run || report.mode == "hashes" {
+            limnium_cli::health::load_coverage(vault.dir())
+                .map_or(serde_json::Value::Null, |l| serde_json::json!(l.coverage))
+        } else {
+            let universe = vault.drop_prefix_universe(Some(report.snapshot))?;
+            serde_json::json!(
+                limnium_cli::health::record_verified(vault.dir(), &report.drops, &universe)
+                    .coverage
+            )
+        };
+        let mut value = serde_json::to_value(&report)
+            .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("coverage".to_string(), coverage);
         }
         Ok(value)
     })
@@ -2483,6 +2650,36 @@ fn print_verify(value: &serde_json::Value) {
         || usize::try_from(value["failed"].as_u64().unwrap_or(0)).unwrap_or(0),
         Vec::len,
     );
+    if let Some(mode) = value["mode"].as_str() {
+        if mode == "hashes" {
+            println!(
+                "scrub hashes: checked manifest chain for snapshot #{} · {} failed",
+                value["snapshot"], failed
+            );
+            return;
+        }
+        let planned = value["drops"].as_array().map_or(0, Vec::len);
+        if value["dry_run"].as_bool().unwrap_or(false) {
+            println!("dry-run scrub {mode}: would verify {planned} drop(s) · {failed} failed");
+        } else {
+            println!(
+                "verified {} drops ({}) · {} failed · scrub {mode}",
+                value["verified"],
+                fmt_bytes(value["plaintext_bytes"].as_u64().unwrap_or(0)),
+                failed,
+            );
+        }
+        let gb = value["retrieval_gb"].as_f64().unwrap_or(0.0);
+        let usd = value["projected_cost_usd"].as_f64().unwrap_or(0.0);
+        let deferred = value["deferred_budget"].as_u64().unwrap_or(0);
+        let cap = value["max_retrieval_gb"]
+            .as_f64()
+            .map_or_else(String::new, |c| format!(" · cap {c:.4} GB"));
+        println!(
+            "  retrieval {gb:.4} GB · projected ${usd:.2} · {deferred} deferred by budget{cap}"
+        );
+        return;
+    }
     println!(
         "verified {} drops ({}) · {} failed",
         value["verified"],

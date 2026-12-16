@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use limnifs_core::cursor::ManifestCursor;
-use limnifs_core::drop_registry::DropRegistry as _;
+use limnifs_core::drop_registry::DropRegistry;
 use limnifs_core::locator::LocatorEntry;
 use limnifs_core::metadata::MetadataBlob;
 use limnifs_core::query;
@@ -1174,6 +1174,31 @@ impl Vault {
         Ok(report)
     }
 
+    /// Repair only the listed slabs against their `.ec` parity
+    /// sidecars (used by `scrub --repair`: the failing slabs from the
+    /// sampled findings, without a full-vault parity pass).
+    pub fn repair_slabs(
+        &self,
+        slabs: &std::collections::BTreeSet<SlabId>,
+    ) -> Result<crate::parity::RepairReport> {
+        let paths: Vec<PathBuf> = self
+            .slab_paths()?
+            .into_iter()
+            .filter(|(id, _)| slabs.contains(id))
+            .map(|(_, path)| path)
+            .collect();
+        Ok(crate::parity::repair_slab_paths(&paths))
+    }
+
+    fn slab_sizes(&self) -> Result<std::collections::BTreeMap<SlabId, u64>> {
+        let mut sizes = std::collections::BTreeMap::new();
+        for (id, path) in self.slab_paths()? {
+            let bytes = fs::metadata(&path).map_or(0, |m| m.len());
+            sizes.insert(id, bytes);
+        }
+        Ok(sizes)
+    }
+
     /// Frame-level (sub-drop, LMSK v2) audit (#58, #22): deterministic
     /// sample over a snapshot's drops, verifying sampled frames
     /// against the per-frame BLAKE3 commitments in each seekable
@@ -1285,7 +1310,8 @@ impl Vault {
     /// Verify a snapshot's drops (all, or a deterministic sample).
     /// Returns the verified count, failed drop ids, plaintext bytes
     /// hashed, and the ids actually verified (the sample) — the raw
-    /// material for the accumulated coverage ledger (#54).
+    /// material for the accumulated coverage ledger (#54). Every run
+    /// also stamps the verified-at journal (`verified.json`, #6).
     pub fn verify(
         &mut self,
         seq: Option<u64>,
@@ -1313,23 +1339,220 @@ impl Vault {
             None => ids.clone(),
         };
         self.ensure_drop_ceiling(&selected)?;
-        self.with_slab_source(|source| {
-            let report = verify::verify_drops(source, &selected);
-            let mut drops: Vec<u64> = match &plan {
-                Some(indices) => indices.iter().map(|&i| drop_prefix(&ids[i])).collect(),
-                None => ids.iter().map(drop_prefix).collect(),
-            };
-            drops.sort_unstable();
-            drops.dedup();
-            let failed = report.failed.iter().map(|d| d.to_text()).collect();
-            Ok(VerifyOutcome {
+        let report = self.with_slab_source(|source| Ok(verify::verify_drops(source, &selected)))?;
+        let mut drops: Vec<u64> = match &plan {
+            Some(indices) => indices.iter().map(|&i| drop_prefix(&ids[i])).collect(),
+            None => ids.iter().map(drop_prefix).collect(),
+        };
+        drops.sort_unstable();
+        drops.dedup();
+        crate::scrub::record_journal(
+            &self.dir,
+            &self.store.index,
+            &selected,
+            &report.failed,
+            now_ms(),
+        );
+        let failed = report.failed.iter().map(|d| d.to_text()).collect();
+        Ok(VerifyOutcome {
+            snapshot: seq,
+            verified: report.verified,
+            failed,
+            plaintext_bytes: report.plaintext_bytes,
+            drops,
+            universe,
+        })
+    }
+
+    /// Cost-aware scrub/verify (#6): tier-aware modes, deterministic
+    /// seeded sampling that prefers never-/least-recently-verified
+    /// drops, a hard retrieval budget, dry-run projection, and an
+    /// optional EC-parity repair hook.
+    pub fn scrub(
+        &mut self,
+        opts: &crate::scrub::ScrubOptions,
+    ) -> Result<crate::scrub::ScrubReport> {
+        use crate::scrub::ScrubMode;
+        let seq = opts
+            .seq
+            .or_else(|| self.latest().map(|e| e.seq))
+            .unwrap_or(0);
+        let root = self.entry(seq)?.root.clone();
+        let manifest = self.manifest_bytes(seq)?;
+        if opts.mode == ScrubMode::Hashes {
+            let check =
+                crate::scrub::check_manifest_chain(&manifest, &root, seq, &self.store.index);
+            return Ok(crate::scrub::ScrubReport {
                 snapshot: seq,
-                verified: report.verified,
-                failed,
-                plaintext_bytes: report.plaintext_bytes,
-                drops,
-                universe,
-            })
+                mode: ScrubMode::Hashes.as_str().to_string(),
+                verified: 0,
+                failed: check.failed,
+                plaintext_bytes: 0,
+                drops: Vec::new(),
+                universe: check.universe.len(),
+                sampled: false,
+                dry_run: opts.dry_run,
+                retrieval_bytes: 0,
+                retrieval_gb: 0.0,
+                max_retrieval_gb: opts.max_retrieval_gb,
+                deferred_budget: 0,
+                projected_cost_usd: 0.0,
+                local_only: true,
+                slabs_read: 0,
+                journal_updated: 0,
+                repaired: None,
+                manifests_checked: 1,
+                manifest_root: check.manifest_root,
+            });
+        }
+        self.scrub_drops(seq, &manifest, opts)
+    }
+
+    fn scrub_drops(
+        &mut self,
+        seq: u64,
+        manifest: &[u8],
+        opts: &crate::scrub::ScrubOptions,
+    ) -> Result<crate::scrub::ScrubReport> {
+        use crate::scrub::ScrubMode;
+        let (blob, root_inode) = parse_manifest(manifest)?;
+        let mut ids = crate::restore::drop_universe(&blob, root_inode)?;
+        ids.sort_unstable();
+        ids.dedup();
+        let universe = ids.len();
+        let journal = crate::scrub::load_journal(&self.dir);
+        let selected = match opts.mode {
+            ScrubMode::Full => crate::scrub::preference_order(&ids, &journal),
+            ScrubMode::Sample => {
+                let count =
+                    crate::scrub::resolve_sample_count(universe, opts.sample_count, opts.percent)?;
+                crate::scrub::select_sample(&ids, count, opts.seed, &journal)
+            }
+            ScrubMode::Hashes => Vec::new(),
+        };
+        self.ensure_drop_ceiling(&selected)?;
+        let plan = self.plan_budget(&selected, opts.max_retrieval_gb)?;
+        let mut prefixes: Vec<u64> = plan.drops.iter().map(drop_prefix).collect();
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        let mut report = crate::scrub::ScrubReport {
+            snapshot: seq,
+            mode: opts.mode.as_str().to_string(),
+            verified: 0,
+            failed: Vec::new(),
+            plaintext_bytes: 0,
+            drops: prefixes,
+            universe,
+            sampled: opts.mode == ScrubMode::Sample,
+            dry_run: opts.dry_run,
+            retrieval_bytes: plan.retrieval_bytes,
+            retrieval_gb: plan.retrieval_bytes as f64 / crate::cost::BYTES_PER_GB,
+            max_retrieval_gb: opts.max_retrieval_gb,
+            deferred_budget: plan.deferred,
+            projected_cost_usd: plan.volume.cost_usd(
+                &opts
+                    .pricing
+                    .unwrap_or_else(crate::cost::PriceTable::indicative),
+            ),
+            local_only: plan.volume.local_only(),
+            slabs_read: 0,
+            journal_updated: 0,
+            repaired: None,
+            manifests_checked: 0,
+            manifest_root: None,
+        };
+        if opts.dry_run || plan.drops.is_empty() {
+            return Ok(report);
+        }
+        let mut verify_ids = plan.drops;
+        verify_ids.sort_unstable();
+        let slabs_read: std::collections::BTreeSet<SlabId> = verify_ids
+            .iter()
+            .filter_map(|id| DropRegistry::slab_of(&self.store.index, id.as_bytes()))
+            .collect();
+        let verify_report =
+            self.with_slab_source(|source| Ok(verify::verify_drops(source, &verify_ids)))?;
+        report.verified = verify_report.verified;
+        report.plaintext_bytes = verify_report.plaintext_bytes;
+        report.failed = verify_report.failed.iter().map(|d| d.to_text()).collect();
+        report.slabs_read = slabs_read.len();
+        report.journal_updated = crate::scrub::record_journal(
+            &self.dir,
+            &self.store.index,
+            &verify_ids,
+            &verify_report.failed,
+            now_ms(),
+        );
+        if opts.repair && !verify_report.failed.is_empty() {
+            let mut slabs = std::collections::BTreeSet::new();
+            for id in &verify_report.failed {
+                if let Some(slab) = DropRegistry::slab_of(&self.store.index, id.as_bytes()) {
+                    slabs.insert(slab);
+                }
+            }
+            if !slabs.is_empty() {
+                report.repaired = Some(self.repair_slabs(&slabs)?);
+            }
+        }
+        Ok(report)
+    }
+
+    fn plan_budget(&self, ordered: &[DropId], max_retrieval_gb: Option<f64>) -> Result<BudgetPlan> {
+        let cap_bytes = match max_retrieval_gb {
+            Some(gb) => {
+                if !gb.is_finite() || gb < 0.0 {
+                    return Err(VaultError::Corrupt(format!(
+                        "max-retrieval-gb must be a finite non-negative number, got {gb}"
+                    )));
+                }
+                Some((gb * crate::cost::BYTES_PER_GB).floor() as u64)
+            }
+            None => None,
+        };
+        let sizes = self.slab_sizes()?;
+        let mut seen: std::collections::BTreeSet<SlabId> = std::collections::BTreeSet::new();
+        let mut drops = Vec::new();
+        let mut retrieval_bytes = 0u64;
+        let mut volume = crate::scrub::RetrievalVolume::default();
+        let mut deferred = 0usize;
+        for id in ordered {
+            if let Some(slab) = DropRegistry::slab_of(&self.store.index, id.as_bytes()) {
+                if !seen.contains(&slab) {
+                    let size = sizes.get(&slab).copied().unwrap_or(0);
+                    if cap_bytes.is_some_and(|cap| retrieval_bytes.saturating_add(size) > cap) {
+                        deferred += 1;
+                        continue;
+                    }
+                    retrieval_bytes = retrieval_bytes.saturating_add(size);
+                    seen.insert(slab);
+                    let class = self
+                        .store
+                        .index
+                        .slab_record(&slab)
+                        .and_then(|r| r.storage_class);
+                    match class {
+                        Some(limnifs_core::STORAGE_CLASS_WARM) => {
+                            volume.warm_bytes = volume.warm_bytes.saturating_add(size);
+                            volume.warm_requests += 1;
+                        }
+                        Some(limnifs_core::STORAGE_CLASS_COLD) => {
+                            volume.cold_bytes = volume.cold_bytes.saturating_add(size);
+                            volume.cold_requests += 1;
+                        }
+                        _ => {
+                            volume.hot_bytes = volume.hot_bytes.saturating_add(size);
+                            volume.hot_requests += 1;
+                        }
+                    }
+                }
+            }
+            drops.push(*id);
+        }
+        Ok(BudgetPlan {
+            drops,
+            retrieval_bytes,
+            volume,
+            deferred,
         })
     }
 
@@ -1901,6 +2124,14 @@ impl Vault {
         atomic_write(&self.dir.join(CATALOG_FILE), text.as_bytes())?;
         Ok(())
     }
+}
+
+/// Result of applying a retrieval budget to a scrub plan.
+struct BudgetPlan {
+    drops: Vec<DropId>,
+    retrieval_bytes: u64,
+    volume: crate::scrub::RetrievalVolume,
+    deferred: usize,
 }
 
 /// What a retention policy would delete — computed, not executed.

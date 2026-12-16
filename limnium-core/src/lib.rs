@@ -22,6 +22,7 @@ pub mod redundancy;
 pub mod remote;
 pub mod restore;
 pub mod retention;
+pub mod scrub;
 pub mod serve;
 pub mod sparse;
 pub mod tier;
@@ -59,6 +60,9 @@ pub use redundancy::{
 pub use remote::{restore_remote, RemoteRestoreReport};
 pub use restore::{FidelityMode, RestoreOptions, RestoreReport};
 pub use retention::{keep_set, path_matches, PathRule, RetentionPolicy};
+pub use scrub::{
+    select_sample, RetrievalVolume, ScrubMode, ScrubOptions, ScrubReport, VerifiedJournal,
+};
 pub use serve::{HostConfig, ServeConfig, Server};
 pub use sparse::{ExportSlab, SparsebundleReport};
 pub use tier::{

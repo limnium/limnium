@@ -563,6 +563,11 @@ fn assert_gui_verify(vault: &Path) {
             sample: Some(16),
             seed: 42,
             frames: false,
+            scrub: None,
+            percent: None,
+            max_retrieval_gb: None,
+            dry_run: false,
+            repair: false,
         },
     )
     .expect("verify over IPC");
@@ -577,6 +582,11 @@ fn assert_gui_verify(vault: &Path) {
             sample: Some(16),
             seed: 42,
             frames: true,
+            scrub: None,
+            percent: None,
+            max_retrieval_gb: None,
+            dry_run: false,
+            repair: false,
         },
     )
     .expect("frame verify over IPC");
