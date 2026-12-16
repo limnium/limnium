@@ -348,6 +348,40 @@ impl Vault {
         })
     }
 
+    /// On-disk path of every slab in the vault index, resolved through
+    /// the slab record's local locator (#65 parity/repair).
+    pub fn slab_paths(&self) -> Result<Vec<(limnifs_format::SlabId, PathBuf)>> {
+        let mut out = Vec::new();
+        for slab_id in self.store.index.slab_ids() {
+            let Some(record) = self.store.index.slab_record(&slab_id) else {
+                continue;
+            };
+            let Some(uri) = record.locators.first() else {
+                continue;
+            };
+            let name = limnifs_core::locator::local_sidecar_name(uri)
+                .map_err(|e| VaultError::Corrupt(format!("slab locator: {e}")))?;
+            out.push((slab_id, self.dir.join(name)));
+        }
+        Ok(out)
+    }
+
+    /// Create `.ec` Reed-Solomon parity sidecars for every slab (#65).
+    pub fn parity_create(
+        &self,
+        k: u8,
+        m: u8,
+        overwrite: bool,
+    ) -> Result<crate::parity::ParityCreateReport> {
+        crate::parity::parity_create(&self.slab_paths()?, k, m, overwrite)
+    }
+
+    /// Verify every slab against its `.ec` parity sidecar and repair
+    /// up to `m` corrupt or missing shards per slab (#65).
+    pub fn repair(&self) -> Result<crate::parity::RepairReport> {
+        crate::parity::repair(self.dir())
+    }
+
     /// Verify a snapshot's drops (all, or a deterministic sample).
     /// Returns the verified count, failed drop ids, plaintext bytes
     /// hashed, and the ids actually verified (the sample) — the raw
@@ -676,7 +710,7 @@ fn is_vault_metadata(name: &str) -> bool {
     let ext = Path::new(name)
         .extension()
         .map_or(String::new(), |e| e.to_string_lossy().to_lowercase());
-    matches!(ext.as_str(), "json" | "lim" | "log" | "sock" | "tmp")
+    matches!(ext.as_str(), "json" | "lim" | "log" | "sock" | "tmp" | "ec")
 }
 
 fn hex(bytes: &[u8]) -> String {
