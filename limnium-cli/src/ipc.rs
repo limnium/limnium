@@ -133,7 +133,31 @@ pub enum Request {
         #[serde(default)]
         repair: bool,
     },
+    /// Automated restore fire drill (#112): restore sampled files into
+    /// an isolated scratch directory, verify BLAKE3 content and metadata
+    /// against the snapshot manifest, and return the pass/fail report
+    /// with RPO/RTO timing. Never mutates the vault.
+    Drill {
+        #[serde(default)]
+        seq: Option<u64>,
+        #[serde(default = "default_drill_seed")]
+        seed: u64,
+        #[serde(default = "default_drill_sample")]
+        sample: usize,
+        #[serde(default)]
+        rpo_target_ms: Option<u64>,
+        #[serde(default)]
+        rto_target_ms: Option<u64>,
+    },
     Shutdown,
+}
+
+fn default_drill_seed() -> u64 {
+    42
+}
+
+fn default_drill_sample() -> usize {
+    8
 }
 
 /// One daemon reply.

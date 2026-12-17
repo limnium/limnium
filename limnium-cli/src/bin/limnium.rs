@@ -564,6 +564,49 @@ enum Cmd {
         #[command(flatten)]
         args: AuditCmdArgs,
     },
+    /// Automated restore fire drill (#112): restore sampled files into
+    /// an isolated scratch directory, verify BLAKE3 content and
+    /// metadata against the snapshot manifest, report pass/fail with
+    /// RPO/RTO timing, and clean up.
+    Drill {
+        /// Snapshot sequence number (default: latest).
+        seq: Option<u64>,
+        /// Deterministic selection seed (same seed selects the same files).
+        #[arg(long, default_value_t = limnium_core::DEFAULT_DRILL_SEED)]
+        seed: u64,
+        /// Number of regular files to sample.
+        #[arg(long, default_value_t = limnium_core::DEFAULT_DRILL_SAMPLE)]
+        sample: usize,
+        /// Parent directory for the isolated scratch restore (default:
+        /// the system temp directory; must be outside the vault).
+        #[arg(long = "scratch-dir")]
+        scratch_dir: Option<PathBuf>,
+        /// Keep the scratch restore directory for inspection (default:
+        /// removed on every exit path).
+        #[arg(long)]
+        keep_scratch: bool,
+        /// Optional RPO target literal (`90`, `5m`, `1h`, `1d`): fails
+        /// the drill when the tested snapshot is older.
+        #[arg(long = "rpo-target")]
+        rpo_target: Option<String>,
+        /// Optional RTO target literal (`90`, `5m`, `1h`): fails the
+        /// drill when restore + verify takes longer.
+        #[arg(long = "rto-target")]
+        rto_target: Option<String>,
+    },
+    /// Export a redacted diagnostics bundle (#107): versions, daemon /
+    /// service status, schedule/journal summary, vault health, config /
+    /// cost summary, and recent logs/errors. Secrets, key paths, source
+    /// paths, and file contents are redacted.
+    Diagnostics {
+        /// Write the JSON bundle to this file or directory (default:
+        /// print it). A directory receives `diagnostics.json`.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Number of recent daemon log lines to include.
+        #[arg(long = "log-lines", default_value_t = 50)]
+        log_lines: usize,
+    },
     /// Install, remove, or inspect the daemon's system service.
     Daemon {
         #[command(subcommand)]
@@ -738,6 +781,7 @@ fn main() -> ExitCode {
                 | Cmd::Agent { .. }
                 | Cmd::Gc { .. }
                 | Cmd::Placement { .. }
+                | Cmd::Diagnostics { .. }
                 | Cmd::Restore { from: Some(_), .. }
         )
     {
@@ -753,7 +797,13 @@ fn main() -> ExitCode {
             } else {
                 print_human(cmd_kind, &value);
             }
-            ExitCode::SUCCESS
+            if cmd_kind == "drill"
+                && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false)
+            {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(e) => {
             if json {
@@ -1201,6 +1251,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Repair => repair_cmd(vault_dir),
         Cmd::Redundancy { action } => redundancy_cmd(vault_dir, &action),
         Cmd::Audit { args } => audit_cmd(vault_dir, &args),
+        cmd @ Cmd::Drill { .. } => drill_cmd_args(vault_dir, identity, &cmd),
+        cmd @ Cmd::Diagnostics { .. } => diagnostics_cmd_args(vault_dir, identity, &cmd),
         Cmd::Schedule {
             source,
             remove_source,
@@ -1251,6 +1303,31 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             dry_run: *dry_run,
             repair: *repair,
         }),
+        Cmd::Drill {
+            seq,
+            seed,
+            sample,
+            scratch_dir,
+            keep_scratch,
+            rpo_target,
+            rto_target,
+        } => {
+            if scratch_dir.is_some() || *keep_scratch {
+                return Err(
+                    "error: --scratch-dir/--keep-scratch are not supported with --daemon"
+                        .to_string(),
+                );
+            }
+            Ok(Request::Drill {
+                seq: *seq,
+                seed: *seed,
+                sample: *sample,
+                rpo_target_ms: parse_target_ms("rpo-target", rpo_target.as_deref())
+                    .map_err(|e| format!("error: {e}"))?,
+                rto_target_ms: parse_target_ms("rto-target", rto_target.as_deref())
+                    .map_err(|e| format!("error: {e}"))?,
+            })
+        }
         Cmd::Restore { .. } | Cmd::Ls { .. } | Cmd::Diff { .. } | Cmd::Sync { .. } => {
             pit_daemon_request(cmd).map_err(|message| format!("error: {message}"))
         }
@@ -1319,7 +1396,13 @@ fn run_via_daemon(
             } else {
                 print_human(cmd_kind, &value);
             }
-            std::process::ExitCode::SUCCESS
+            if cmd_kind == "drill"
+                && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false)
+            {
+                std::process::ExitCode::FAILURE
+            } else {
+                std::process::ExitCode::SUCCESS
+            }
         }
         Ok(reply) => {
             eprintln!("daemon error: {}", reply.error.unwrap_or_default());
@@ -2484,6 +2567,105 @@ fn audit_cmd(vault_dir: &Path, args: &AuditCmdArgs) -> CmdResult {
     Ok(value)
 }
 
+struct DrillCliArgs {
+    seq: Option<u64>,
+    seed: u64,
+    sample: usize,
+    scratch_dir: Option<PathBuf>,
+    keep_scratch: bool,
+    rpo_target: Option<String>,
+    rto_target: Option<String>,
+}
+
+fn parse_target_ms(
+    label: &str,
+    value: Option<&str>,
+) -> Result<Option<u64>, limnium_core::VaultError> {
+    match value {
+        None => Ok(None),
+        Some(text) => config::parse_rpo(text)
+            .map(|secs| Some(secs.saturating_mul(1_000)))
+            .map_err(|e| limnium_core::VaultError::Corrupt(format!("{label}: {e}"))),
+    }
+}
+
+fn drill_cmd_args(vault_dir: &Path, identity: Option<&Path>, cmd: &Cmd) -> CmdResult {
+    let Cmd::Drill {
+        seq,
+        seed,
+        sample,
+        scratch_dir,
+        keep_scratch,
+        rpo_target,
+        rto_target,
+    } = cmd
+    else {
+        return Err(limnium_core::VaultError::Corrupt(
+            "internal: not a drill command".to_string(),
+        ));
+    };
+    drill_cmd(
+        vault_dir,
+        identity,
+        &DrillCliArgs {
+            seq: *seq,
+            seed: *seed,
+            sample: *sample,
+            scratch_dir: scratch_dir.clone(),
+            keep_scratch: *keep_scratch,
+            rpo_target: rpo_target.clone(),
+            rto_target: rto_target.clone(),
+        },
+    )
+}
+
+fn diagnostics_cmd_args(vault_dir: &Path, identity: Option<&Path>, cmd: &Cmd) -> CmdResult {
+    let Cmd::Diagnostics { out, log_lines } = cmd else {
+        return Err(limnium_core::VaultError::Corrupt(
+            "internal: not a diagnostics command".to_string(),
+        ));
+    };
+    diagnostics_cmd(vault_dir, identity, out.as_deref(), *log_lines)
+}
+
+fn drill_cmd(vault_dir: &Path, identity: Option<&Path>, args: &DrillCliArgs) -> CmdResult {
+    let opts = limnium_core::DrillOptions {
+        seq: args.seq,
+        seed: args.seed,
+        sample_count: args.sample,
+        scratch_parent: args.scratch_dir.clone(),
+        keep_scratch: args.keep_scratch,
+        rpo_target_ms: parse_target_ms("rpo-target", args.rpo_target.as_deref())?,
+        rto_target_ms: parse_target_ms("rto-target", args.rto_target.as_deref())?,
+    };
+    // Read-only: no vault checkpoint is issued after the drill.
+    let mut vault = Vault::open(vault_dir)?;
+    unlock_vault(&mut vault, identity)?;
+    let report = limnium_core::run_drill(&mut vault, &opts)?;
+    serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+}
+
+fn diagnostics_cmd(
+    vault_dir: &Path,
+    identity: Option<&Path>,
+    out: Option<&Path>,
+    log_lines: usize,
+) -> CmdResult {
+    let bundle = limnium_cli::diagnostics::collect_bundle(vault_dir, identity, log_lines)?;
+    let mut value = serde_json::to_value(&bundle)
+        .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+    if let Some(out) = out {
+        let written = limnium_core::write_bundle(out, &bundle)?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "out_path".to_string(),
+                serde_json::json!(written.to_string_lossy()),
+            );
+        }
+    }
+    Ok(value)
+}
+
 fn consolidate_cmd(vault_dir: &Path, action: ConsolidateAction) -> CmdResult {
     match action {
         ConsolidateAction::Analyze { seqs, min_jaccard } => {
@@ -3061,6 +3243,8 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "cancel" => print_cancel(value),
         "verify" => print_verify(value),
         "consolidate" => print_consolidate(value),
+        "drill" => print_drill(value),
+        "diagnostics" => print_diagnostics(value),
         "parity" => {
             println!(
                 "parity: {} slab(s) protected (k={} m={}) · {} sidecar(s) written · {} up to date",
@@ -3087,6 +3271,110 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "agent" => print_agent_report(value),
         "schedule" => print_schedule(value),
         _ => {}
+    }
+}
+
+fn print_drill(value: &serde_json::Value) {
+    let passed = value["passed"].as_bool().unwrap_or(false);
+    println!(
+        "restore drill: {} · snapshot #{} · {}/{} file(s) verified · {} restored · {}",
+        if passed { "PASS" } else { "FAIL" },
+        value["snapshot"],
+        value["files_passed"].as_u64().unwrap_or(0),
+        value["files_selected"].as_u64().unwrap_or(0),
+        fmt_bytes(value["bytes_verified"].as_u64().unwrap_or(0)),
+        if value["rpo_compliant"].as_bool().unwrap_or(true) {
+            "RPO ok"
+        } else {
+            "RPO breach"
+        },
+    );
+    println!(
+        "  rto {} ms{} · rpo age {} ms · seed {} · scratch {}",
+        value["rto_ms"].as_u64().unwrap_or(0),
+        value["rto_target_ms"]
+            .as_u64()
+            .map_or_else(String::new, |target| format!(" (target {target} ms)")),
+        value["rpo_age_ms"].as_u64().unwrap_or(0),
+        value["seed"],
+        if value["scratch_cleaned"].as_bool().unwrap_or(false) {
+            "cleaned"
+        } else {
+            "retained"
+        },
+    );
+    if let Some(files) = value["files"].as_array() {
+        for file in files {
+            if file["passed"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let errors = file["errors"].as_array().map_or_else(String::new, |list| {
+                list.iter()
+                    .filter_map(|entry| entry.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            });
+            println!(
+                "  FAIL {}: {}",
+                file["path"].as_str().unwrap_or("?"),
+                errors
+            );
+        }
+    }
+    if let Some(error) = value["error"].as_str() {
+        println!("  error: {error}");
+    }
+    if let Some(path) = value["scratch_path"].as_str() {
+        println!("  scratch kept at {path}");
+    }
+}
+
+fn print_diagnostics(value: &serde_json::Value) {
+    let versions = &value["versions"];
+    println!(
+        "diagnostics bundle (schema {}) · app {} · engine {} · {} {}",
+        value["schema"],
+        versions["app"].as_str().unwrap_or("?"),
+        versions["engine"].as_str().unwrap_or("?"),
+        versions["os"].as_str().unwrap_or("?"),
+        versions["arch"].as_str().unwrap_or("?"),
+    );
+    let vault = &value["vault"];
+    println!(
+        "  vault: {} snapshot(s) · {} slab(s) · {} · last verify: {} failed drop(s)",
+        vault["snapshots"],
+        vault["slabs"],
+        fmt_bytes(vault["slab_bytes"].as_u64().unwrap_or(0)),
+        vault["health"]["failed"].as_u64().unwrap_or(0),
+    );
+    let daemon = &value["daemon"];
+    println!(
+        "  daemon: {} · service {}",
+        if daemon["reachable"].as_bool().unwrap_or(false) {
+            "reachable"
+        } else {
+            "not reachable"
+        },
+        daemon["service_state"].as_str().unwrap_or("unknown"),
+    );
+    println!(
+        "  schedule: {} source(s) · rpo {}s · journal {} pending entr{}",
+        value["schedule"]["sources"],
+        value["schedule"]["rpo_secs"],
+        value["journal"]["pending_entries"],
+        if value["journal"]["pending_entries"].as_u64() == Some(1) {
+            "y"
+        } else {
+            "ies"
+        },
+    );
+    if let Some(out) = value["out_path"].as_str() {
+        println!("  written to {out}");
+    }
+    if let Some(warnings) = value["warnings"].as_array() {
+        for warning in warnings.iter().filter_map(|entry| entry.as_str()) {
+            println!("  warning: {warning}");
+        }
     }
 }
 
@@ -3529,6 +3817,8 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Repair => "repair",
         Cmd::Redundancy { .. } => "redundancy",
         Cmd::Audit { .. } => "audit",
+        Cmd::Drill { .. } => "drill",
+        Cmd::Diagnostics { .. } => "diagnostics",
         Cmd::Schedule { .. } => "schedule",
         Cmd::Daemon { .. } => "daemon",
         Cmd::Tier { .. } => "tier",
