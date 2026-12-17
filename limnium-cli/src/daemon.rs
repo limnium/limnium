@@ -582,6 +582,105 @@ fn run_scheduled_cloud_sync(shared: &Arc<Mutex<Shared>>, schedule: &CloudSyncSch
     }
 }
 
+fn space_scan_options(
+    summary_depth: Option<usize>,
+    top: usize,
+    max_depth: Option<usize>,
+    max_entries: Option<usize>,
+) -> limnium_core::space::ScanOptions {
+    limnium_core::space::ScanOptions {
+        max_depth,
+        max_entries,
+        summary_depth: summary_depth.unwrap_or(limnium_core::space::DEFAULT_SUMMARY_DEPTH),
+        top,
+    }
+}
+
+fn handle_duplicates_scan_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
+    let Request::DuplicatesScan {
+        paths,
+        from_snapshots,
+        include_snapshots,
+        seqs,
+        min_jaccard,
+        chunk_kb,
+        min_file_size,
+        max_file_size,
+        extensions,
+        perceptual,
+        perceptual_max_distance,
+        max_files,
+        only_exact,
+        top_clusters,
+    } = request
+    else {
+        return Reply::err("internal: not a duplicates scan request");
+    };
+    let chunk_sizes = match chunk_kb {
+        Some(kb) => {
+            let Some(avg) = usize::try_from(*kb)
+                .ok()
+                .and_then(|kb| kb.checked_mul(1024))
+            else {
+                return Reply::err(format!("--chunk-kb {kb} overflows"));
+            };
+            match limnium_core::duplicates::ChunkSizes::from_avg(avg) {
+                Ok(sizes) => sizes,
+                Err(error) => return Reply::err(error.to_string()),
+            }
+        }
+        None => limnium_core::duplicates::ChunkSizes::default(),
+    };
+    let opts = limnium_core::duplicates::DuplicateOptions {
+        min_jaccard: *min_jaccard,
+        chunk_sizes,
+        min_file_size: *min_file_size,
+        max_file_size: *max_file_size,
+        extensions: extensions.clone(),
+        perceptual: *perceptual,
+        perceptual_max_distance: *perceptual_max_distance,
+        max_files: *max_files,
+        ..limnium_core::duplicates::DuplicateOptions::default()
+    };
+    let live_paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let scan_vault = *from_snapshots || *include_snapshots || !seqs.is_empty();
+    if *from_snapshots && !*include_snapshots && !live_paths.is_empty() {
+        return Reply::err(
+            "--from-snapshots scans snapshots instead of live paths; drop --path or add --include-snapshots",
+        );
+    }
+    if live_paths.is_empty() && !scan_vault {
+        return Reply::err("pass at least one --path or --from-snapshots");
+    }
+    let mut report = if scan_vault {
+        match with_vault(shared, |vault| {
+            limnium_core::duplicates::scan_duplicates(Some(&*vault), &live_paths, seqs, &opts)
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(report) => report,
+            Err(reply) => return reply,
+        }
+    } else {
+        match limnium_core::duplicates::scan_duplicates(None, &live_paths, &[], &opts) {
+            Ok(report) => report,
+            Err(error) => return Reply::err(error.to_string()),
+        }
+    };
+    if *only_exact {
+        report.near_clusters.clear();
+        report.perceptual_clusters.clear();
+    }
+    if let Some(top) = top_clusters {
+        report.exact_clusters.truncate(*top);
+        report.near_clusters.truncate(*top);
+        report.perceptual_clusters.truncate(*top);
+    }
+    match serde_json::to_value(&report) {
+        Ok(value) => Reply::ok(value),
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
 #[allow(clippy::too_many_lines)] // single IPC dispatcher over every Request
 fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
     match request {
@@ -725,6 +824,51 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             rpo_target_ms,
             rto_target_ms,
         } => handle_drill_request(shared, *seq, *seed, *sample, *rpo_target_ms, *rto_target_ms),
+        Request::SpaceScan {
+            path,
+            summary_depth,
+            top,
+            max_depth,
+            max_entries,
+        } => {
+            let opts = space_scan_options(*summary_depth, *top, *max_depth, *max_entries);
+            match limnium_core::space::scan_directory(Path::new(path), &opts) {
+                Ok(report) => match serde_json::to_value(&report) {
+                    Ok(value) => Reply::ok(value),
+                    Err(error) => Reply::err(error.to_string()),
+                },
+                Err(error) => Reply::err(error.to_string()),
+            }
+        }
+        Request::SpaceHistory { source, limit } => with_vault_json(shared, |vault| {
+            limnium_core::space::snapshot_history(vault, source.as_deref(), *limit)
+                .map_err(|error| error.to_string())
+        }),
+        Request::SpaceDiff {
+            from,
+            to,
+            path,
+            top,
+        } => with_vault_json(shared, |vault| {
+            limnium_core::space::time_travel_diff(vault, *from, *to, path.as_deref(), *top)
+                .map_err(|error| error.to_string())
+        }),
+        Request::SpaceSnapshot {
+            seq,
+            summary_depth,
+            top,
+        } => with_vault_json(shared, |vault| {
+            let seq = match seq {
+                Some(seq) => *seq,
+                None => vault
+                    .latest()
+                    .map(|entry| entry.seq)
+                    .ok_or_else(|| "no snapshots in vault".to_string())?,
+            };
+            let opts = space_scan_options(*summary_depth, *top, None, None);
+            limnium_core::space::scan_snapshot(vault, seq, &opts).map_err(|error| error.to_string())
+        }),
+        Request::DuplicatesScan { .. } => handle_duplicates_scan_request(shared, request),
         Request::Shutdown => handle_shutdown_request(shared),
     }
 }

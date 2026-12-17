@@ -9,6 +9,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use limnium_cli::config::{self, DaemonConfig, Source};
 use limnium_cli::fmtutil::fmt_bytes;
 use limnium_cli::ipc::{self, Request};
+use limnium_core::duplicates::{ChunkSizes, DuplicateOptions, DuplicatePolicy, DuplicateReport};
+use limnium_core::space::{CleanupCandidate, CleanupPlan, ReclaimOptions, ScanOptions};
 use limnium_core::vaultkeys::{
     parse_public_key, RecipientIdentity, SigningIdentity, VaultKeyStore,
 };
@@ -500,6 +502,266 @@ struct AnomaliesArgs {
     overwrite: bool,
 }
 
+#[derive(Clone, Subcommand)]
+enum SpaceAction {
+    /// Scan a live directory or volume (symlinks are never followed;
+    /// hardlinks are accounted once).
+    Scan {
+        /// Directory or volume root to scan.
+        path: PathBuf,
+        /// Tree nesting depth in the report (0 = root aggregates only).
+        #[arg(long)]
+        summary_depth: Option<usize>,
+        /// Size of the largest-files and top-directory rollups.
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// Maximum directory depth to descend.
+        #[arg(long)]
+        max_depth: Option<usize>,
+        /// Maximum filesystem entries to visit (bounded scan).
+        #[arg(long)]
+        max_entries: Option<usize>,
+    },
+    /// Snapshot history from the vault: per-snapshot growth and
+    /// per-source totals.
+    History {
+        /// Only snapshots whose source path contains this substring.
+        #[arg(long)]
+        source: Option<String>,
+        /// Show only the newest N matching rows.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Time-travel diff between two snapshots: what grew, what
+    /// disappeared, folder deltas, and the largest files.
+    Diff {
+        /// Older snapshot.
+        from: u64,
+        /// Newer snapshot.
+        to: u64,
+        /// Restrict to this subtree.
+        #[arg(long)]
+        path: Option<String>,
+        /// Size of the top growth/removal/folder rollups.
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
+    /// Scan a snapshot's manifest tree into the same usage-report shape
+    /// as a live scan (manifest-only, zero slab reads).
+    Snapshot {
+        /// Snapshot sequence number (default: latest).
+        #[arg(long)]
+        seq: Option<u64>,
+        #[arg(long)]
+        summary_depth: Option<usize>,
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
+    /// Unified view: live scan (optional) + vault sizes + snapshot
+    /// history + dedup savings.
+    Overview {
+        /// Live directory to include in the unified view.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        summary_depth: Option<usize>,
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum ReclaimAction {
+    /// Simulate reclaim: preview the retention policy, cleanup
+    /// candidates, tier schedule, cost delta, and disk-fill forecast.
+    /// Always read-only.
+    Simulate {
+        #[command(flatten)]
+        policy: PolicyArgs,
+        /// Tier policy hot horizon in days (default: vault config). Must
+        /// be paired with --warm-days.
+        #[arg(long)]
+        hot_days: Option<u32>,
+        /// Tier policy warm horizon in days (default: vault config).
+        #[arg(long)]
+        warm_days: Option<u32>,
+        /// Root that candidate paths are relative to and must stay inside.
+        #[arg(long)]
+        source: Option<PathBuf>,
+        /// Candidate file to include in the cleanup projection (repeatable).
+        #[arg(long = "candidate")]
+        candidates: Vec<String>,
+        /// File listing candidate paths (one per line; `#` comments).
+        #[arg(long)]
+        candidates_file: Option<PathBuf>,
+        /// Free bytes on the volume for the "disk fills in N days"
+        /// forecast (e.g. `50GB`).
+        #[arg(long)]
+        free: Option<String>,
+        /// Volume capacity, reported alongside the forecast.
+        #[arg(long)]
+        capacity: Option<String>,
+        /// Most recent snapshots per source used for the growth rate.
+        #[arg(long)]
+        growth_window: Option<usize>,
+        /// Override the clock (unix ms) for deterministic projections.
+        #[arg(long)]
+        now_ms: Option<u64>,
+        /// Accepted for explicitness; simulation is always a dry run and
+        /// never applies changes.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Build a safe cleanup plan from explicit candidates; optionally
+    /// snapshot the source into the vault first. Never deletes or moves
+    /// files.
+    Cleanup {
+        /// Directory that contains (and confines) every candidate.
+        #[arg(long)]
+        source: PathBuf,
+        /// Candidate file to plan for Trash (absolute or source-relative;
+        /// repeatable).
+        #[arg(long = "candidate")]
+        candidates: Vec<String>,
+        /// File listing candidate paths (one per line; `#` comments).
+        #[arg(long)]
+        candidates_file: Option<PathBuf>,
+        /// Reason recorded for every candidate (default: selected cleanup
+        /// candidate).
+        #[arg(long)]
+        reason: Option<String>,
+        /// Snapshot the source into the vault before listing files.
+        #[arg(long)]
+        backup: bool,
+        /// Tag for the pre-cleanup snapshot.
+        #[arg(long, default_value = "pre-cleanup")]
+        tag: String,
+        /// Write the cleanup plan JSON to this file.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Build the plan without creating the backup snapshot.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Execute a reviewed cleanup plan by moving the listed files to
+    /// Trash. Requires --confirm <plan-id>; nothing is deleted.
+    Execute {
+        /// Cleanup plan JSON written by `reclaim cleanup` / `duplicates
+        /// cleanup`.
+        #[arg(long)]
+        plan: PathBuf,
+        /// Must equal the plan's `plan_id`.
+        #[arg(long)]
+        confirm: Option<String>,
+        /// Trash directory (default: platform Trash).
+        #[arg(long)]
+        trash_dir: Option<PathBuf>,
+        /// Validate and report the moves without touching files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Restore a plan's vault backup snapshot into a directory
+    /// (vault-backed undo).
+    Undo {
+        /// Cleanup plan JSON carrying a `backup_seq`.
+        #[arg(long)]
+        plan: PathBuf,
+        /// Destination directory for the restored backup.
+        #[arg(long)]
+        to: PathBuf,
+        /// Restore only this subtree or file.
+        #[arg(long)]
+        path: Option<String>,
+        /// Replace existing files at the destination.
+        #[arg(long)]
+        overwrite: bool,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum DuplicatesAction {
+    /// Scan live directories and/or vault snapshots for exact, near,
+    /// and perceptual duplicates.
+    Scan {
+        #[command(flatten)]
+        args: DuplicatesScanArgs,
+    },
+    /// Build a safe cleanup plan from exact-duplicate losers. Similar
+    /// clusters stay review-only; never deletes or moves files.
+    Cleanup {
+        #[command(flatten)]
+        scan: DuplicatesScanArgs,
+        /// Which live copy to keep in each exact cluster.
+        #[arg(long, default_value = "newest-wins")]
+        policy: String,
+        /// Snapshot the source directory into the vault before listing
+        /// files (requires exactly one --path).
+        #[arg(long)]
+        backup: bool,
+        /// Tag for the pre-cleanup snapshot.
+        #[arg(long, default_value = "pre-cleanup")]
+        tag: String,
+        /// Write the cleanup plan JSON here.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Build the plan without creating the backup snapshot.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(clap::Args, Clone, Debug)]
+struct DuplicatesScanArgs {
+    /// Live directories to scan (repeatable; symlinks are never followed).
+    #[arg(long = "path", value_name = "DIR")]
+    paths: Vec<PathBuf>,
+    /// Analyze vault snapshots (all, or the --seq set) instead of live paths.
+    #[arg(long)]
+    from_snapshots: bool,
+    /// Also include vault snapshot files (cross live + snapshot clusters).
+    #[arg(long)]
+    include_snapshots: bool,
+    /// Snapshot sequence numbers (default: all snapshots when snapshots
+    /// are scanned).
+    #[arg(long = "seq")]
+    seqs: Vec<u64>,
+    /// Minimum Jaccard chunk overlap for near-duplicate clusters.
+    #[arg(long, default_value_t = 0.25)]
+    min_jaccard: f64,
+    /// `FastCDC` average chunk size in KiB (default 256; min=avg/4, max=avg*4).
+    #[arg(long)]
+    chunk_kb: Option<u32>,
+    /// Ignore files below this size (e.g. `4KB`).
+    #[arg(long)]
+    min_size: Option<String>,
+    /// Ignore files above this size (e.g. `2GB`).
+    #[arg(long)]
+    max_size: Option<String>,
+    /// Only include these extensions (repeatable or comma-separated).
+    #[arg(long = "extension", value_delimiter = ',')]
+    extensions: Vec<String>,
+    /// Disable pure-Rust perceptual image clustering (BMP/PPM/PGM).
+    #[arg(long)]
+    no_perceptual: bool,
+    /// Maximum combined aHash+dHash Hamming distance (of 128 bits).
+    #[arg(long, default_value_t = 24)]
+    perceptual_distance: u32,
+    /// Stop after this many files (bounded scan).
+    #[arg(long)]
+    max_files: Option<usize>,
+    /// Open the vault in shared multi-host mode when reading snapshots.
+    #[arg(long)]
+    multi_host: bool,
+    /// Show only exact-duplicate clusters (similar clusters stay in the
+    /// summary counts but are omitted from the arrays).
+    #[arg(long)]
+    only_exact: bool,
+    /// Truncate each cluster list in output JSON to this many clusters.
+    #[arg(long)]
+    top_clusters: Option<usize>,
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
@@ -876,6 +1138,24 @@ enum Cmd {
     Consolidate {
         #[command(subcommand)]
         action: ConsolidateAction,
+    },
+    /// Space explorer: live scan, snapshot history, time-travel diff,
+    /// snapshot tree, unified vault+live overview (#95, #110).
+    Space {
+        #[command(subcommand)]
+        action: SpaceAction,
+    },
+    /// Reclaim simulator and safe cleanup: simulate, cleanup plan,
+    /// confirmed Trash move, vault-backed undo (#110).
+    Reclaim {
+        #[command(subcommand)]
+        action: ReclaimAction,
+    },
+    /// Duplicate and similarity discovery across live folders and vault
+    /// snapshots (#96, #111).
+    Duplicates {
+        #[command(subcommand)]
+        action: DuplicatesAction,
     },
     /// Reed-Solomon slab parity: create or regenerate `.ec` sidecars (#65, #21).
     Parity {
@@ -1911,6 +2191,9 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Provider { action } => provider_cmd(vault_dir, action, json),
         Cmd::Costs => costs_cmd(vault_dir),
         Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action),
+        Cmd::Space { action } => space_cmd(vault_dir, action, identity),
+        Cmd::Reclaim { action } => reclaim_cmd(vault_dir, action, identity),
+        Cmd::Duplicates { action } => duplicates_cmd(vault_dir, action, identity),
         Cmd::Parity { action } => parity_cmd(vault_dir, action),
         Cmd::Repair => repair_cmd(vault_dir),
         Cmd::Redundancy { action } => redundancy_cmd(vault_dir, &action),
@@ -2149,6 +2432,95 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 to: to.to_string_lossy().to_string(),
             })
         }
+        Cmd::Space { action } => match action {
+            SpaceAction::Scan {
+                path,
+                summary_depth,
+                top,
+                max_depth,
+                max_entries,
+            } => Ok(Request::SpaceScan {
+                path: path.to_string_lossy().to_string(),
+                summary_depth: *summary_depth,
+                top: *top,
+                max_depth: *max_depth,
+                max_entries: *max_entries,
+            }),
+            SpaceAction::History { source, limit } => Ok(Request::SpaceHistory {
+                source: source.clone(),
+                limit: *limit,
+            }),
+            SpaceAction::Diff {
+                from,
+                to,
+                path,
+                top,
+            } => Ok(Request::SpaceDiff {
+                from: *from,
+                to: *to,
+                path: path.clone(),
+                top: *top,
+            }),
+            SpaceAction::Snapshot {
+                seq,
+                summary_depth,
+                top,
+            } => Ok(Request::SpaceSnapshot {
+                seq: *seq,
+                summary_depth: *summary_depth,
+                top: *top,
+            }),
+            SpaceAction::Overview { .. } => Err(
+                "error: space overview has no daemon endpoint — run it without --daemon"
+                    .to_string(),
+            ),
+        },
+        Cmd::Duplicates {
+            action: DuplicatesAction::Scan { args },
+        } => {
+            let min_file_size = match args.min_size.as_deref() {
+                Some(text) => limnium_core::parse_size(text)
+                    .map_err(|error| format!("error: --min-size: {error}"))?,
+                None => 0,
+            };
+            let max_file_size = match args.max_size.as_deref() {
+                Some(text) => Some(
+                    limnium_core::parse_size(text)
+                        .map_err(|error| format!("error: --max-size: {error}"))?,
+                ),
+                None => None,
+            };
+            Ok(Request::DuplicatesScan {
+                paths: args
+                    .paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .collect(),
+                from_snapshots: args.from_snapshots,
+                include_snapshots: args.include_snapshots,
+                seqs: args.seqs.clone(),
+                min_jaccard: args.min_jaccard,
+                chunk_kb: args.chunk_kb,
+                min_file_size,
+                max_file_size,
+                extensions: args.extensions.clone(),
+                perceptual: !args.no_perceptual,
+                perceptual_max_distance: args.perceptual_distance,
+                max_files: args.max_files,
+                only_exact: args.only_exact,
+                top_clusters: args.top_clusters,
+            })
+        }
+        Cmd::Duplicates {
+            action: DuplicatesAction::Cleanup { .. },
+        } => Err(
+            "error: duplicates cleanup has no daemon endpoint — run it without --daemon (it may create a vault snapshot)"
+                .to_string(),
+        ),
+        Cmd::Reclaim { .. } => Err(
+            "error: reclaim has no daemon endpoint — run it without --daemon (simulate is read-only; cleanup/execute touch files or the vault)"
+                .to_string(),
+        ),
         _ => Err(
             "error: this command has no daemon endpoint — run it without --daemon (stop limniumd first if the vault is locked)"
                 .to_string(),
@@ -3914,6 +4286,511 @@ fn print_consolidate(value: &serde_json::Value) {
     }
 }
 
+fn parse_size_option(text: &str, what: &str) -> Result<u64, limnium_core::VaultError> {
+    limnium_core::parse_size(text)
+        .map_err(|error| limnium_core::VaultError::InvalidInput(format!("{what}: {error}")))
+}
+
+fn with_existing_vault<T>(
+    vault_dir: &Path,
+    multi_host: bool,
+    identity: Option<&Path>,
+    f: impl FnOnce(&mut Vault) -> Result<T, limnium_core::VaultError>,
+) -> Result<T, limnium_core::VaultError> {
+    ensure_vault_dir(vault_dir)?;
+    let mut vault = if multi_host {
+        Vault::open_multi_host(vault_dir)?
+    } else {
+        Vault::open(vault_dir)?
+    };
+    unlock_vault(&mut vault, identity)?;
+    let value = f(&mut vault)?;
+    vault.checkpoint()?;
+    Ok(value)
+}
+
+fn read_candidate_list(
+    candidates_file: Option<&Path>,
+    inline: &[String],
+    reason: Option<&str>,
+) -> Result<Vec<CleanupCandidate>, limnium_core::VaultError> {
+    let mut candidates = Vec::new();
+    if let Some(path) = candidates_file {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            limnium_core::VaultError::InvalidInput(format!(
+                "candidates file {}: {error}",
+                path.display()
+            ))
+        })?;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            candidates.push(CleanupCandidate::new(trimmed, reason.unwrap_or("")));
+        }
+    }
+    for path in inline {
+        candidates.push(CleanupCandidate::new(path.clone(), reason.unwrap_or("")));
+    }
+    Ok(candidates)
+}
+
+fn write_plan_file(
+    path: &Path,
+    plan_value: &serde_json::Value,
+) -> Result<(), limnium_core::VaultError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let text = serde_json::to_string_pretty(plan_value)
+        .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+    std::fs::write(path, text)?;
+    Ok(())
+}
+
+fn load_cleanup_plan(path: &Path) -> Result<CleanupPlan, limnium_core::VaultError> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        limnium_core::VaultError::InvalidInput(format!("cleanup plan {}: {error}", path.display()))
+    })?;
+    serde_json::from_str::<CleanupPlan>(&text).map_err(|error| {
+        limnium_core::VaultError::InvalidInput(format!(
+            "cleanup plan {} is not valid JSON: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn scan_opts_from(
+    summary_depth: Option<usize>,
+    top: usize,
+    max_depth: Option<usize>,
+    max_entries: Option<usize>,
+) -> ScanOptions {
+    ScanOptions {
+        max_depth,
+        max_entries,
+        summary_depth: summary_depth.unwrap_or(limnium_core::space::DEFAULT_SUMMARY_DEPTH),
+        top,
+    }
+}
+
+fn space_cmd(vault_dir: &Path, action: SpaceAction, identity: Option<&Path>) -> CmdResult {
+    match action {
+        SpaceAction::Scan {
+            path,
+            summary_depth,
+            top,
+            max_depth,
+            max_entries,
+        } => {
+            let opts = scan_opts_from(summary_depth, top, max_depth, max_entries);
+            to_json(limnium_core::space::scan_directory(&path, &opts)?)
+        }
+        SpaceAction::History { source, limit } => {
+            with_existing_vault(vault_dir, false, identity, |vault| {
+                to_json(limnium_core::space::snapshot_history(
+                    vault,
+                    source.as_deref(),
+                    limit,
+                )?)
+            })
+        }
+        SpaceAction::Diff {
+            from,
+            to,
+            path,
+            top,
+        } => with_existing_vault(vault_dir, false, identity, |vault| {
+            to_json(limnium_core::space::time_travel_diff(
+                vault,
+                from,
+                to,
+                path.as_deref(),
+                top,
+            )?)
+        }),
+        SpaceAction::Snapshot {
+            seq,
+            summary_depth,
+            top,
+        } => with_existing_vault(vault_dir, false, identity, |vault| {
+            let seq = match seq {
+                Some(seq) => seq,
+                None => vault.latest().map(|entry| entry.seq).ok_or_else(|| {
+                    limnium_core::VaultError::InvalidInput(
+                        "no snapshots in vault; run `limnium backup` first".to_string(),
+                    )
+                })?,
+            };
+            let opts = scan_opts_from(summary_depth, top, None, None);
+            to_json(limnium_core::space::scan_snapshot(vault, seq, &opts)?)
+        }),
+        SpaceAction::Overview {
+            path,
+            summary_depth,
+            top,
+        } => with_existing_vault(vault_dir, false, identity, |vault| {
+            let opts = scan_opts_from(summary_depth, top, None, None);
+            let live = match path.as_deref() {
+                Some(path) => Some(limnium_core::space::scan_directory(path, &opts)?),
+                None => None,
+            };
+            let history = limnium_core::space::snapshot_history(vault, None, None)?;
+            let status = vault.status()?;
+            let snapshot = match vault.latest() {
+                Some(entry) => Some(limnium_core::space::scan_snapshot(vault, entry.seq, &opts)?),
+                None => None,
+            };
+            let latest = vault.latest().cloned();
+            let latest_logical_bytes = history.sources.iter().fold(0u64, |sum, source| {
+                sum.saturating_add(source.latest_logical_bytes)
+            });
+            let stored_bytes = status.slab_bytes;
+            let dedup_savings_bytes = latest_logical_bytes.saturating_sub(stored_bytes);
+            let logical_to_stored_ratio = if stored_bytes > 0 {
+                latest_logical_bytes as f64 / stored_bytes as f64
+            } else {
+                0.0
+            };
+            Ok(serde_json::json!({
+                "vault": {
+                    "dir": status.dir,
+                    "snapshots": status.snapshots,
+                    "slabs": status.slabs,
+                    "slab_bytes": stored_bytes,
+                    "hot_bytes": status.hot_bytes,
+                    "warm_bytes": status.warm_bytes,
+                    "cold_bytes": status.cold_bytes,
+                    "pending_reclaim_bytes": status.pending_reclaim_bytes,
+                    "logical_bytes": latest_logical_bytes,
+                    "dedup_savings_bytes": dedup_savings_bytes,
+                    "logical_to_stored_ratio": logical_to_stored_ratio,
+                    "latest": latest,
+                },
+                "history": history,
+                "snapshot": snapshot,
+                "live": live,
+            }))
+        }),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn reclaim_cmd(vault_dir: &Path, action: ReclaimAction, identity: Option<&Path>) -> CmdResult {
+    match action {
+        ReclaimAction::Simulate {
+            policy,
+            hot_days,
+            warm_days,
+            source,
+            candidates,
+            candidates_file,
+            free,
+            capacity,
+            growth_window,
+            now_ms,
+            dry_run,
+        } => {
+            let _ = dry_run;
+            let retention = policy.into_policy();
+            let candidates = read_candidate_list(candidates_file.as_deref(), &candidates, None)?;
+            let free_bytes = free
+                .as_deref()
+                .map(|text| parse_size_option(text, "--free"))
+                .transpose()?;
+            let capacity_bytes = capacity
+                .as_deref()
+                .map(|text| parse_size_option(text, "--capacity"))
+                .transpose()?;
+            with_existing_vault(vault_dir, false, identity, |vault| {
+                let tier_policy = match (hot_days, warm_days) {
+                    (None, None) => Some(VaultConfig::load_or_default(vault.dir())?.tiers),
+                    (Some(hot_days), Some(warm_days)) => {
+                        let policy = limnium_core::tierpolicy::TierPolicy {
+                            hot_days,
+                            warm_days,
+                        };
+                        policy.validate()?;
+                        Some(policy)
+                    }
+                    _ => {
+                        return Err(limnium_core::VaultError::InvalidInput(
+                            "--hot-days and --warm-days must be given together".to_string(),
+                        ));
+                    }
+                };
+                let opts = ReclaimOptions {
+                    retention,
+                    cleanup_source: source,
+                    cleanup_candidates: candidates,
+                    tier_policy,
+                    now_ms: now_ms.unwrap_or_else(limnium_core::now_ms),
+                    free_bytes,
+                    capacity_bytes,
+                    growth_window,
+                };
+                to_json(limnium_core::space::simulate_reclaim(vault, &opts)?)
+            })
+        }
+        ReclaimAction::Cleanup {
+            source,
+            candidates,
+            candidates_file,
+            reason,
+            backup,
+            tag,
+            out,
+            dry_run,
+        } => {
+            let candidates =
+                read_candidate_list(candidates_file.as_deref(), &candidates, reason.as_deref())?;
+            let plan = if backup && !dry_run {
+                with_existing_vault(vault_dir, false, identity, |vault| {
+                    limnium_core::space::plan_cleanup_with_backup(
+                        Some(vault),
+                        &source,
+                        &candidates,
+                        "manual",
+                        Some(&tag),
+                    )
+                })?
+            } else {
+                let mut plan = limnium_core::space::build_cleanup_plan(
+                    &source,
+                    &candidates,
+                    "manual",
+                    None,
+                    None,
+                )?;
+                if backup && dry_run {
+                    plan.notes
+                        .push("dry run: no vault backup snapshot was created".to_string());
+                }
+                plan
+            };
+            let value = to_json(plan)?;
+            if let Some(out) = out.as_deref() {
+                write_plan_file(out, &value)?;
+            }
+            Ok(value)
+        }
+        ReclaimAction::Execute {
+            plan,
+            confirm,
+            trash_dir,
+            dry_run,
+        } => {
+            let plan = load_cleanup_plan(&plan)?;
+            let report = limnium_core::space::execute_cleanup_plan(
+                &plan,
+                confirm.as_deref(),
+                trash_dir.as_deref(),
+                dry_run,
+            )?;
+            to_json(report)
+        }
+        ReclaimAction::Undo {
+            plan,
+            to,
+            path,
+            overwrite,
+        } => {
+            let plan = load_cleanup_plan(&plan)?;
+            with_existing_vault(vault_dir, false, identity, |vault| {
+                let report = limnium_core::space::restore_cleanup_backup(
+                    vault,
+                    &plan,
+                    &to,
+                    path.as_deref(),
+                    overwrite,
+                )?;
+                let mut value = to_json(report)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "plan_id".to_string(),
+                        serde_json::Value::String(plan.plan_id.clone()),
+                    );
+                    if let Some(seq) = plan.backup_seq {
+                        object.insert("backup_seq".to_string(), serde_json::json!(seq));
+                    }
+                }
+                Ok(value)
+            })
+        }
+    }
+}
+
+fn duplicate_options_from_args(
+    args: &DuplicatesScanArgs,
+) -> Result<DuplicateOptions, limnium_core::VaultError> {
+    let chunk_sizes = match args.chunk_kb {
+        Some(kb) => {
+            let avg = (kb as usize).checked_mul(1024).ok_or_else(|| {
+                limnium_core::VaultError::InvalidInput(format!("--chunk-kb {kb} overflows"))
+            })?;
+            ChunkSizes::from_avg(avg)?
+        }
+        None => ChunkSizes::default(),
+    };
+    let min_file_size = args
+        .min_size
+        .as_deref()
+        .map(|text| parse_size_option(text, "--min-size"))
+        .transpose()?
+        .unwrap_or(0);
+    let max_file_size = args
+        .max_size
+        .as_deref()
+        .map(|text| parse_size_option(text, "--max-size"))
+        .transpose()?;
+    Ok(DuplicateOptions {
+        min_jaccard: args.min_jaccard,
+        chunk_sizes,
+        min_file_size,
+        max_file_size,
+        extensions: args.extensions.clone(),
+        perceptual: !args.no_perceptual,
+        perceptual_max_distance: args.perceptual_distance,
+        max_files: args.max_files,
+        ..DuplicateOptions::default()
+    })
+}
+
+fn run_duplicate_scan(
+    vault_dir: &Path,
+    args: &DuplicatesScanArgs,
+    identity: Option<&Path>,
+) -> Result<DuplicateReport, limnium_core::VaultError> {
+    let opts = duplicate_options_from_args(args)?;
+    let live_paths: Vec<PathBuf> = if args.from_snapshots && !args.include_snapshots {
+        Vec::new()
+    } else {
+        args.paths.clone()
+    };
+    let scan_vault = args.from_snapshots || args.include_snapshots || !args.seqs.is_empty();
+    if args.from_snapshots && !args.include_snapshots && !args.paths.is_empty() {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "--from-snapshots scans snapshots instead of live paths; drop --path or add --include-snapshots"
+                .to_string(),
+        ));
+    }
+    if live_paths.is_empty() && !scan_vault {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "pass at least one --path or --from-snapshots".to_string(),
+        ));
+    }
+    if scan_vault {
+        with_existing_vault(vault_dir, args.multi_host, identity, |vault| {
+            limnium_core::duplicates::scan_duplicates(Some(&*vault), &live_paths, &args.seqs, &opts)
+        })
+    } else {
+        limnium_core::duplicates::scan_duplicates(None, &live_paths, &[], &opts)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn duplicates_cmd(
+    vault_dir: &Path,
+    action: DuplicatesAction,
+    identity: Option<&Path>,
+) -> CmdResult {
+    match action {
+        DuplicatesAction::Scan { args } => {
+            let mut report = run_duplicate_scan(vault_dir, &args, identity)?;
+            if args.only_exact {
+                report.near_clusters.clear();
+                report.perceptual_clusters.clear();
+            }
+            if let Some(top) = args.top_clusters {
+                report.exact_clusters.truncate(top);
+                report.near_clusters.truncate(top);
+                report.perceptual_clusters.truncate(top);
+            }
+            to_json(report)
+        }
+        DuplicatesAction::Cleanup {
+            scan,
+            policy,
+            backup,
+            tag,
+            out,
+            dry_run,
+        } => {
+            if scan.from_snapshots || scan.include_snapshots || !scan.seqs.is_empty() {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "duplicates cleanup scans live --path directories only; snapshot flags are not supported"
+                        .to_string(),
+                ));
+            }
+            if scan.paths.len() != 1 {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "duplicates cleanup requires exactly one --path".to_string(),
+                ));
+            }
+            let policy = DuplicatePolicy::parse(&policy).ok_or_else(|| {
+                limnium_core::VaultError::InvalidInput(format!(
+                    "unknown duplicate policy `{policy}` (newest-wins | largest-wins | keep-all | decide-later)"
+                ))
+            })?;
+            let opts = duplicate_options_from_args(&scan)?;
+            let report = limnium_core::duplicates::scan_live_duplicates(&scan.paths, &opts)?;
+            let selection = limnium_core::duplicates::select_exact_cleanup(&report, policy);
+            let source = scan.paths[0].clone();
+            let selector = format!("duplicates:exact:{}", policy.as_str());
+            let plan = if backup && !dry_run {
+                let snapshot_options = SnapshotOptions {
+                    avg_chunk_size: Some(u32::try_from(opts.chunk_sizes.avg).unwrap_or(u32::MAX)),
+                    ..SnapshotOptions::default()
+                };
+                with_existing_vault(vault_dir, false, identity, |vault| {
+                    limnium_core::space::plan_cleanup_with_backup_options(
+                        Some(vault),
+                        &source,
+                        &selection.candidates,
+                        &selector,
+                        Some(&tag),
+                        &snapshot_options,
+                    )
+                })?
+            } else {
+                let mut plan = limnium_core::space::build_cleanup_plan(
+                    &source,
+                    &selection.candidates,
+                    &selector,
+                    None,
+                    None,
+                )?;
+                if backup && dry_run {
+                    plan.notes
+                        .push("dry run: no vault backup snapshot was created".to_string());
+                }
+                plan
+            };
+            let plan_value = serde_json::to_value(&plan)
+                .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+            if let Some(out) = out.as_deref() {
+                write_plan_file(out, &plan_value)?;
+            }
+            Ok(serde_json::json!({
+                "plan": plan_value,
+                "selected": selection,
+                "summary": {
+                    "files_scanned": report.files_scanned,
+                    "bytes_scanned": report.bytes_scanned,
+                    "exact_clusters": report.exact_clusters.len(),
+                    "near_clusters": report.near_clusters.len(),
+                    "perceptual_clusters": report.perceptual_clusters.len(),
+                    "exact_reclaimable_bytes": report.exact_reclaimable_bytes,
+                    "similar_potential_bytes": report.similar_potential_bytes,
+                }
+            }))
+        }
+    }
+}
+
 fn daemon_service(vault_dir: &Path, action: DaemonAction) -> CmdResult {
     let service = limnium_cli::service::Service::detect();
     let message = match action {
@@ -4396,6 +5273,597 @@ fn print_gc_report(value: &serde_json::Value) {
     }
 }
 
+fn print_signed_bytes(delta: i64) -> String {
+    if delta >= 0 {
+        format!("+{}", fmt_bytes(delta.unsigned_abs()))
+    } else {
+        format!("-{}", fmt_bytes(delta.unsigned_abs()))
+    }
+}
+
+fn print_space_scan(value: &serde_json::Value) {
+    let root = value["root"].as_str().unwrap_or("?");
+    if let Some(seq) = value["snapshot_seq"].as_u64() {
+        println!("snapshot #{seq} tree · {root}");
+    } else {
+        println!("space scan · {root}");
+    }
+    println!(
+        "  {} logical · {} unique (hardlink-aware) · {} allocated · {} files · {} dirs · {} symlinks",
+        fmt_bytes(value["logical_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["unique_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["allocated_bytes"].as_u64().unwrap_or(0)),
+        value["files"].as_u64().unwrap_or(0),
+        value["dirs"].as_u64().unwrap_or(0),
+        value["symlinks"].as_u64().unwrap_or(0),
+    );
+    let hardlinks = value["hardlink_duplicates"].as_u64().unwrap_or(0);
+    if hardlinks > 0 {
+        println!(
+            "  hardlinks: {hardlinks} duplicate path(s) · {} not double-counted",
+            fmt_bytes(value["hardlink_saved_bytes"].as_u64().unwrap_or(0))
+        );
+    }
+    if value["truncated"].as_bool().unwrap_or(false) {
+        println!("  (truncated: entry limit reached)");
+    }
+    if value["depth_limited"].as_bool().unwrap_or(false) {
+        println!("  (depth limited: subdirectories beyond --max-depth were skipped)");
+    }
+    if let Some(dirs) = value["top_directories"].as_array() {
+        if !dirs.is_empty() {
+            println!("top directories:");
+            for dir in dirs {
+                println!(
+                    "  {:>10}  {}",
+                    fmt_bytes(dir["logical_bytes"].as_u64().unwrap_or(0)),
+                    dir["path"].as_str().unwrap_or("?")
+                );
+            }
+        }
+    }
+    if let Some(files) = value["largest_files"].as_array() {
+        if !files.is_empty() {
+            println!("largest files:");
+            for file in files {
+                let hardlink = if file["hardlink_duplicate"].as_bool().unwrap_or(false) {
+                    " (hardlink duplicate)"
+                } else {
+                    ""
+                };
+                println!(
+                    "  {:>10}  {}{}",
+                    fmt_bytes(file["size"].as_u64().unwrap_or(0)),
+                    file["path"].as_str().unwrap_or("?"),
+                    hardlink
+                );
+            }
+        }
+    }
+    if let Some(errors) = value["errors"].as_array() {
+        if !errors.is_empty() {
+            println!("{} unreadable path(s):", errors.len());
+            for issue in errors.iter().take(5) {
+                println!(
+                    "  · {}: {}",
+                    issue["path"].as_str().unwrap_or("?"),
+                    issue["error"].as_str().unwrap_or("?")
+                );
+            }
+        }
+    }
+}
+
+fn print_space_history(value: &serde_json::Value) {
+    let rows = value["snapshots"].as_array().map_or(&[][..], Vec::as_slice);
+    println!("snapshot history ({} row(s)):", rows.len());
+    println!(
+        "{:<4} {:<20} {:<12} {:>12} {:>12}  source",
+        "#", "created", "tag", "logical", "delta"
+    );
+    for row in rows {
+        println!(
+            "{:<4} {:<20} {:<12} {:>12} {:>12}  {}",
+            row["seq"].as_u64().unwrap_or(0),
+            limnium_cli::fmtutil::fmt_time(row["created_ms"].as_u64().unwrap_or(0)),
+            row["tag"].as_str().unwrap_or("?"),
+            fmt_bytes(row["logical_bytes"].as_u64().unwrap_or(0)),
+            print_signed_bytes(row["delta_logical_bytes"].as_i64().unwrap_or(0)),
+            row["source"].as_str().unwrap_or("?"),
+        );
+    }
+    if let Some(sources) = value["sources"].as_array() {
+        if !sources.is_empty() {
+            println!("sources:");
+            for source in sources {
+                println!(
+                    "  {} · {} snapshot(s) · {} → {} ({})",
+                    source["source"].as_str().unwrap_or("?"),
+                    source["snapshots"].as_u64().unwrap_or(0),
+                    fmt_bytes(source["first_logical_bytes"].as_u64().unwrap_or(0)),
+                    fmt_bytes(source["latest_logical_bytes"].as_u64().unwrap_or(0)),
+                    print_signed_bytes(source["growth_bytes"].as_i64().unwrap_or(0)),
+                );
+            }
+        }
+    }
+}
+
+fn print_space_diff(value: &serde_json::Value) {
+    println!(
+        "time travel: #{} → #{} · {} bytes · +{} added · -{} removed · ~{} changed",
+        value["from"].as_u64().unwrap_or(0),
+        value["to"].as_u64().unwrap_or(0),
+        print_signed_bytes(value["delta_bytes"].as_i64().unwrap_or(0)),
+        value["added"].as_u64().unwrap_or(0),
+        value["removed"].as_u64().unwrap_or(0),
+        value["changed"].as_u64().unwrap_or(0),
+    );
+    println!(
+        "  added {} · removed {} · grown {} · shrunk {}",
+        fmt_bytes(value["added_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["removed_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["grown_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["shrunk_bytes"].as_u64().unwrap_or(0)),
+    );
+    if let Some(entries) = value["top_growth"].as_array() {
+        if !entries.is_empty() {
+            println!("top growth:");
+            for entry in entries {
+                println!(
+                    "  {:>12}  {} ({})",
+                    print_signed_bytes(entry["delta_bytes"].as_i64().unwrap_or(0)),
+                    entry["path"].as_str().unwrap_or("?"),
+                    entry["change"].as_str().unwrap_or("?"),
+                );
+            }
+        }
+    }
+    if let Some(entries) = value["top_removed"].as_array() {
+        if !entries.is_empty() {
+            println!("top removed:");
+            for entry in entries {
+                println!(
+                    "  {:>12}  {}",
+                    fmt_bytes(entry["old_size"].as_u64().unwrap_or(0)),
+                    entry["path"].as_str().unwrap_or("?"),
+                );
+            }
+        }
+    }
+    if let Some(folders) = value["top_folders"].as_array() {
+        if !folders.is_empty() {
+            println!("top folders:");
+            for folder in folders {
+                println!(
+                    "  {:>12}  {} ({} changed entr{})",
+                    print_signed_bytes(folder["delta_bytes"].as_i64().unwrap_or(0)),
+                    folder["path"].as_str().unwrap_or("?"),
+                    folder["changed_entries"].as_u64().unwrap_or(0),
+                    if folder["changed_entries"].as_u64().unwrap_or(0) == 1 {
+                        "y"
+                    } else {
+                        "ies"
+                    },
+                );
+            }
+        }
+    }
+    if let Some(files) = value["largest_files"].as_array() {
+        if !files.is_empty() {
+            println!("largest files in #{}:", value["to"].as_u64().unwrap_or(0));
+            for file in files {
+                println!(
+                    "  {:>10}  {}",
+                    fmt_bytes(file["size"].as_u64().unwrap_or(0)),
+                    file["path"].as_str().unwrap_or("?"),
+                );
+            }
+        }
+    }
+}
+
+fn print_space_overview(value: &serde_json::Value) {
+    let vault = &value["vault"];
+    println!(
+        "vault {} · {} snapshots · {} slabs · {} on disk · {} latest logical",
+        vault["dir"].as_str().unwrap_or("?"),
+        vault["snapshots"].as_u64().unwrap_or(0),
+        vault["slabs"].as_u64().unwrap_or(0),
+        fmt_bytes(vault["slab_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(vault["logical_bytes"].as_u64().unwrap_or(0)),
+    );
+    println!(
+        "  dedup+compression savings: {} · {:.1}× logical/stored",
+        fmt_bytes(vault["dedup_savings_bytes"].as_u64().unwrap_or(0)),
+        vault["logical_to_stored_ratio"].as_f64().unwrap_or(0.0),
+    );
+    if value["live"].is_object() {
+        println!();
+        print_space_scan(&value["live"]);
+    }
+    if value["snapshot"].is_object() {
+        println!();
+        print_space_scan(&value["snapshot"]);
+    }
+    if value["history"].is_object() {
+        println!();
+        print_space_history(&value["history"]);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn print_reclaim_simulate(value: &serde_json::Value) {
+    println!(
+        "reclaim simulation (read-only) · now {} ms",
+        value["now_ms"].as_u64().unwrap_or(0)
+    );
+    let retention = &value["retention"];
+    println!(
+        "retention: {} · keep {} / delete {} snapshot(s) · {} reclaimable now · {} deferred ({} tombstoned slab(s))",
+        if retention["policy_applied"].as_bool().unwrap_or(false) {
+            "applied"
+        } else {
+            "not applied (empty policy)"
+        },
+        retention["snapshots_kept"].as_u64().unwrap_or(0),
+        retention["snapshots_deleted"].as_u64().unwrap_or(0),
+        fmt_bytes(retention["reclaimed_bytes_now"].as_u64().unwrap_or(0)),
+        fmt_bytes(retention["pending_reclaim_bytes"].as_u64().unwrap_or(0)),
+        retention["tombstoned_slabs"].as_u64().unwrap_or(0),
+    );
+    if let Some(seqs) = retention["deleted_seqs"].as_array() {
+        if !seqs.is_empty() {
+            let text = seqs
+                .iter()
+                .map(|seq| seq.as_u64().unwrap_or(0).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("  would prune snapshots: {text}");
+        }
+    }
+    println!(
+        "restore epochs: {} affected · {} remaining",
+        value["restore_epochs_affected"].as_u64().unwrap_or(0),
+        value["restore_epochs_remaining"].as_u64().unwrap_or(0),
+    );
+    let cleanup = &value["cleanup"];
+    println!(
+        "cleanup candidates: {} eligible ({}), {} rejected, {} missing",
+        cleanup["eligible_count"].as_u64().unwrap_or(0),
+        fmt_bytes(cleanup["eligible_bytes"].as_u64().unwrap_or(0)),
+        cleanup["rejected_count"].as_u64().unwrap_or(0),
+        cleanup["missing_count"].as_u64().unwrap_or(0),
+    );
+    if let Some(candidates) = cleanup["candidates"].as_array() {
+        for candidate in candidates.iter().filter(|c| c["status"] == "eligible") {
+            println!(
+                "  · {} ({})",
+                candidate["path"].as_str().unwrap_or("?"),
+                fmt_bytes(candidate["reclaimable_bytes"].as_u64().unwrap_or(0))
+            );
+        }
+    }
+    if value["tier"].is_object() {
+        let tier = &value["tier"];
+        println!(
+            "tier projection: {} transition(s), {} moved · ${:.4} → ${:.4}/mo (Δ ${:+.4})",
+            tier["transitions"].as_u64().unwrap_or(0),
+            fmt_bytes(tier["moved_bytes"].as_u64().unwrap_or(0)),
+            tier["before_monthly_usd"].as_f64().unwrap_or(0.0),
+            tier["after_monthly_usd"].as_f64().unwrap_or(0.0),
+            tier["monthly_delta_usd"].as_f64().unwrap_or(0.0),
+        );
+    }
+    let costs = &value["costs"];
+    println!(
+        "monthly cost: ${:.4} → ${:.4} (save ${:.4}) · {} stored bytes · {} reclaimed slab bytes",
+        costs["current_monthly_usd"].as_f64().unwrap_or(0.0),
+        costs["projected_monthly_usd"].as_f64().unwrap_or(0.0),
+        costs["monthly_savings_usd"].as_f64().unwrap_or(0.0),
+        fmt_bytes(costs["stored_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(costs["vault_bytes_reclaimed"].as_u64().unwrap_or(0)),
+    );
+    println!(
+        "reclaimable now: live {} + vault {} = {} · deferred vault {}",
+        fmt_bytes(value["live_bytes_reclaimable_now"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["vault_bytes_reclaimable_now"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["total_bytes_reclaimable_now"].as_u64().unwrap_or(0)),
+        fmt_bytes(
+            value["vault_bytes_reclaimable_deferred"]
+                .as_u64()
+                .unwrap_or(0)
+        ),
+    );
+    if let Some(growth) = value["growth"].as_array() {
+        for row in growth {
+            println!(
+                "  growth {} · {} snapshot(s) · {} over {} ms · {:.0} bytes/day",
+                row["source"].as_str().unwrap_or("?"),
+                row["snapshots"].as_u64().unwrap_or(0),
+                print_signed_bytes(row["bytes_grown"].as_i64().unwrap_or(0)),
+                row["elapsed_ms"].as_u64().unwrap_or(0),
+                row["bytes_per_day"].as_f64().unwrap_or(0.0),
+            );
+        }
+    }
+    let fill = &value["fill"];
+    match fill["days_to_full"].as_f64() {
+        Some(days) => println!(
+            "disk fill forecast: {:.1} day(s) to full ({} free · {:.0} bytes/day)",
+            days,
+            fmt_bytes(fill["free_bytes"].as_u64().unwrap_or(0)),
+            fill["observed_bytes_per_day"].as_f64().unwrap_or(0.0),
+        ),
+        None => println!(
+            "disk fill forecast: unavailable ({} free · {:.0} bytes/day)",
+            fill["free_bytes"]
+                .as_u64()
+                .map_or_else(|| "unknown".to_string(), fmt_bytes),
+            fill["observed_bytes_per_day"].as_f64().unwrap_or(0.0),
+        ),
+    }
+    if let Some(notes) = value["notes"].as_array() {
+        for note in notes {
+            println!("  note: {}", note.as_str().unwrap_or("?"));
+        }
+    }
+}
+
+fn print_cleanup_plan(value: &serde_json::Value) {
+    let plan_id = value["plan_id"].as_str().unwrap_or("?");
+    let files = value["files"].as_array().map_or(&[][..], Vec::as_slice);
+    println!(
+        "cleanup plan {plan_id} · {} file(s) · {} · source {}",
+        files.len(),
+        fmt_bytes(value["total_bytes"].as_u64().unwrap_or(0)),
+        value["source"].as_str().unwrap_or("?"),
+    );
+    if let Some(seq) = value["backup_seq"].as_u64() {
+        println!(
+            "  vault backup: snapshot #{seq} ({})",
+            value["backup_tag"].as_str().unwrap_or("?")
+        );
+    }
+    for file in files {
+        println!(
+            "  {:>10}  {}  [{}] {}",
+            fmt_bytes(file["size"].as_u64().unwrap_or(0)),
+            file["path"].as_str().unwrap_or("?"),
+            file["fingerprint"]
+                .as_str()
+                .unwrap_or("?")
+                .chars()
+                .take(12)
+                .collect::<String>(),
+            file["reason"].as_str().unwrap_or(""),
+        );
+    }
+    if let Some(notes) = value["notes"].as_array() {
+        for note in notes {
+            println!("  note: {}", note.as_str().unwrap_or("?"));
+        }
+    }
+}
+
+fn print_reclaim_cleanup(value: &serde_json::Value) {
+    print_cleanup_plan(value);
+    if let Some(plan_id) = value["plan_id"].as_str() {
+        println!(
+            "review the plan, then run `limnium reclaim execute --plan <file> --confirm {plan_id}` to move these files to Trash (nothing is deleted automatically)"
+        );
+    }
+}
+
+fn print_reclaim_execute(value: &serde_json::Value) {
+    let moved = value["moved"].as_array().map_or(&[][..], Vec::as_slice);
+    let state = if value["executed"].as_bool().unwrap_or(false) {
+        "executed"
+    } else if value["dry_run"].as_bool().unwrap_or(false) {
+        "dry run"
+    } else {
+        "not executed"
+    };
+    println!(
+        "cleanup execute ({state}) · plan {} · {} file(s) · {}",
+        value["plan_id"].as_str().unwrap_or("?"),
+        moved.len(),
+        fmt_bytes(value["total_bytes"].as_u64().unwrap_or(0)),
+    );
+    for item in moved {
+        println!(
+            "  {} → {} ({})",
+            item["from"].as_str().unwrap_or("?"),
+            item["to"].as_str().unwrap_or("?"),
+            fmt_bytes(item["size"].as_u64().unwrap_or(0)),
+        );
+    }
+    if let Some(notes) = value["notes"].as_array() {
+        for note in notes {
+            println!("  note: {}", note.as_str().unwrap_or("?"));
+        }
+    }
+}
+
+fn print_reclaim_undo(value: &serde_json::Value) {
+    println!(
+        "cleanup undo · plan {} · restored snapshot #{} to {} file(s), {} directories, {}",
+        value["plan_id"].as_str().unwrap_or("?"),
+        value["backup_seq"].as_u64().unwrap_or(0),
+        value["files"].as_u64().unwrap_or(0),
+        value["directories"].as_u64().unwrap_or(0),
+        fmt_bytes(value["bytes"].as_u64().unwrap_or(0)),
+    );
+    if let Some(skipped) = value["skipped"].as_array() {
+        if !skipped.is_empty() {
+            println!(
+                "  {} path(s) skipped (pass --overwrite to replace)",
+                skipped.len()
+            );
+        }
+    }
+}
+
+fn print_duplicate_clusters(value: &serde_json::Value, key: &str, label: &str) {
+    let Some(clusters) = value[key].as_array() else {
+        return;
+    };
+    if clusters.is_empty() {
+        return;
+    }
+    println!("{label} ({}):", clusters.len());
+    for cluster in clusters {
+        println!(
+            "  {} · {} member(s) · {} potential · suggested {} — {}",
+            cluster["id"].as_str().unwrap_or("?"),
+            cluster["members"].as_array().map_or(0, Vec::len),
+            fmt_bytes(cluster["reclaimable_bytes"].as_u64().unwrap_or(0)),
+            cluster["suggested_policy"].as_str().unwrap_or("?"),
+            cluster["policy_reason"].as_str().unwrap_or(""),
+        );
+        if let Some(evidence) = cluster["evidence"].as_array() {
+            for item in evidence {
+                println!(
+                    "    evidence [{}]: {}",
+                    item["kind"].as_str().unwrap_or("?"),
+                    item["detail"].as_str().unwrap_or("?"),
+                );
+            }
+        }
+        if let Some(keep) = cluster["suggested_keep"].as_array() {
+            if !keep.is_empty() {
+                let text = keep
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("    suggested keep: {text}");
+            }
+        }
+        if let Some(members) = cluster["members"].as_array() {
+            for member in members.iter().take(8) {
+                let scope = match member["origin"]["kind"].as_str().unwrap_or("?") {
+                    "snapshot" => format!(
+                        "snapshot #{} ({})",
+                        member["origin"]["seq"].as_u64().unwrap_or(0),
+                        member["origin"]["tag"].as_str().unwrap_or("?")
+                    ),
+                    _ => "live".to_string(),
+                };
+                println!(
+                    "    {:>10}  {} · {} · {}",
+                    fmt_bytes(member["size"].as_u64().unwrap_or(0)),
+                    member["path"].as_str().unwrap_or("?"),
+                    scope,
+                    limnium_cli::fmtutil::fmt_time(member["modified_ms"].as_u64().unwrap_or(0)),
+                );
+            }
+            if members.len() > 8 {
+                println!("    … {} more", members.len() - 8);
+            }
+        }
+    }
+}
+
+fn print_duplicates_scan(value: &serde_json::Value) {
+    println!(
+        "duplicates: {} file(s) scanned · {} bytes · {} exact cluster(s) ({} reclaimable) · {} near · {} perceptual ({} potential, review required)",
+        value["files_scanned"].as_u64().unwrap_or(0),
+        fmt_bytes(value["bytes_scanned"].as_u64().unwrap_or(0)),
+        value["exact_clusters"].as_array().map_or(0, Vec::len),
+        fmt_bytes(value["exact_reclaimable_bytes"].as_u64().unwrap_or(0)),
+        value["near_clusters"].as_array().map_or(0, Vec::len),
+        value["perceptual_clusters"].as_array().map_or(0, Vec::len),
+        fmt_bytes(value["similar_potential_bytes"].as_u64().unwrap_or(0)),
+    );
+    if value["truncated"].as_bool().unwrap_or(false) {
+        println!("  (truncated: scan or candidate-pair limit reached)");
+    }
+    let skipped = format!(
+        "skipped: {} symlink(s), {} hardlink alias(es), {} oversized, {} filtered",
+        value["skipped_symlinks"].as_u64().unwrap_or(0),
+        value["skipped_hardlinks"].as_u64().unwrap_or(0),
+        value["skipped_oversized"].as_u64().unwrap_or(0),
+        value["skipped_filtered"].as_u64().unwrap_or(0),
+    );
+    println!("  {skipped}");
+    if let Some(roots) = value["roots"].as_array() {
+        if !roots.is_empty() {
+            let text = roots
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("  roots: {text}");
+        }
+    }
+    if let Some(seqs) = value["snapshots_scanned"].as_array() {
+        if !seqs.is_empty() {
+            let text = seqs
+                .iter()
+                .map(|seq| seq.as_u64().unwrap_or(0).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("  snapshots: {text}");
+        }
+    }
+    if let Some(errors) = value["errors"].as_array() {
+        if !errors.is_empty() {
+            println!("  {} scan issue(s):", errors.len());
+            for issue in errors.iter().take(5) {
+                println!(
+                    "    · {}: {}",
+                    issue["path"].as_str().unwrap_or("?"),
+                    issue["error"].as_str().unwrap_or("?")
+                );
+            }
+        }
+    }
+    print_duplicate_clusters(
+        value,
+        "exact_clusters",
+        "exact duplicates (auto-selectable)",
+    );
+    print_duplicate_clusters(value, "near_clusters", "near duplicates (review required)");
+    print_duplicate_clusters(
+        value,
+        "perceptual_clusters",
+        "perceptually similar images (review required)",
+    );
+}
+
+fn print_duplicates_cleanup(value: &serde_json::Value) {
+    let selected = &value["selected"];
+    let summary = &value["summary"];
+    println!(
+        "duplicates cleanup · policy {} · {} cluster(s) selected · {} review-only cluster(s) · {} selected bytes",
+        selected["policy"].as_str().unwrap_or("?"),
+        selected["clusters_selected"].as_u64().unwrap_or(0),
+        selected["review_only_clusters"].as_u64().unwrap_or(0),
+        fmt_bytes(selected["bytes_selected"].as_u64().unwrap_or(0)),
+    );
+    println!(
+        "  scanned {} file(s) · exact {} · near {} · perceptual {}",
+        summary["files_scanned"].as_u64().unwrap_or(0),
+        summary["exact_clusters"].as_u64().unwrap_or(0),
+        summary["near_clusters"].as_u64().unwrap_or(0),
+        summary["perceptual_clusters"].as_u64().unwrap_or(0),
+    );
+    if let Some(notes) = selected["notes"].as_array() {
+        for note in notes {
+            println!("  note: {}", note.as_str().unwrap_or("?"));
+        }
+    }
+    if value["plan"].is_object() {
+        print_cleanup_plan(&value["plan"]);
+        if let Some(plan_id) = value["plan"]["plan_id"].as_str() {
+            println!(
+                "review the plan, then run `limnium reclaim execute --plan <file> --confirm {plan_id}` to move these files to Trash (nothing is deleted automatically)"
+            );
+        }
+    }
+}
+
 fn print_report(cmd: &str, value: &serde_json::Value) {
     match cmd {
         "restore" => print_restore(value),
@@ -4429,6 +5897,16 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "consolidate" => print_consolidate(value),
         "drill" => print_drill(value),
         "diagnostics" => print_diagnostics(value),
+        "space-scan" | "space-snapshot" => print_space_scan(value),
+        "space-history" => print_space_history(value),
+        "space-diff" => print_space_diff(value),
+        "space-overview" => print_space_overview(value),
+        "reclaim-simulate" => print_reclaim_simulate(value),
+        "reclaim-cleanup" => print_reclaim_cleanup(value),
+        "reclaim-execute" => print_reclaim_execute(value),
+        "reclaim-undo" => print_reclaim_undo(value),
+        "duplicates-scan" => print_duplicates_scan(value),
+        "duplicates-cleanup" => print_duplicates_cleanup(value),
         "parity" => {
             println!(
                 "parity: {} slab(s) protected (k={} m={}) · {} sidecar(s) written · {} up to date",
@@ -5460,6 +6938,23 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Provider { .. } => "provider",
         Cmd::Costs => "costs",
         Cmd::Consolidate { .. } => "consolidate",
+        Cmd::Space { action } => match action {
+            SpaceAction::Scan { .. } => "space-scan",
+            SpaceAction::History { .. } => "space-history",
+            SpaceAction::Diff { .. } => "space-diff",
+            SpaceAction::Snapshot { .. } => "space-snapshot",
+            SpaceAction::Overview { .. } => "space-overview",
+        },
+        Cmd::Reclaim { action } => match action {
+            ReclaimAction::Simulate { .. } => "reclaim-simulate",
+            ReclaimAction::Cleanup { .. } => "reclaim-cleanup",
+            ReclaimAction::Execute { .. } => "reclaim-execute",
+            ReclaimAction::Undo { .. } => "reclaim-undo",
+        },
+        Cmd::Duplicates { action } => match action {
+            DuplicatesAction::Scan { .. } => "duplicates-scan",
+            DuplicatesAction::Cleanup { .. } => "duplicates-cleanup",
+        },
         Cmd::Parity { action } => match action {
             ParityAction::Create { .. } => "parity",
             ParityAction::Regenerate { .. } => "parity-regenerate",
