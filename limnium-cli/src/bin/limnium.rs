@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use limnium_cli::config::{self, DaemonConfig, Source};
+use limnium_cli::config::{self, DaemonConfig};
 use limnium_cli::fmtutil::fmt_bytes;
 use limnium_cli::ipc::{self, Request};
 use limnium_core::duplicates::{ChunkSizes, DuplicateOptions, DuplicatePolicy, DuplicateReport};
@@ -1219,6 +1219,34 @@ enum Cmd {
         #[arg(long = "log-lines", default_value_t = 50)]
         log_lines: usize,
     },
+    /// Configure alert webhooks and send a test alert (#91). Webhooks
+    /// are opt-in: nothing is sent over the network until one is set.
+    Notify {
+        /// List the configured webhooks and recent alerts.
+        #[arg(long)]
+        list: bool,
+        /// Add/replace a webhook URL (`http://` only; terminate TLS at a
+        /// local relay or reverse proxy).
+        #[arg(long)]
+        webhook: Option<String>,
+        /// Comma-separated alert events for --webhook:
+        /// `snapshot_success`, `snapshot_failure`, `at_risk`, `low_space`,
+        /// `audit_anomaly` (default: all events).
+        #[arg(long)]
+        events: Option<String>,
+        /// Remove a webhook URL.
+        #[arg(long = "remove-webhook")]
+        remove_webhook: Option<String>,
+        /// Remove every configured webhook.
+        #[arg(long)]
+        clear: bool,
+        /// Send a test alert through the configured webhooks.
+        #[arg(long)]
+        test: bool,
+        /// Alert event kind to simulate with --test (default: test).
+        #[arg(long)]
+        event: Option<String>,
+    },
     /// Install, remove, or inspect the daemon's system service.
     Daemon {
         #[command(subcommand)]
@@ -2200,6 +2228,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Audit { args } => audit_cmd(vault_dir, &args),
         cmd @ Cmd::Drill { .. } => drill_cmd_args(vault_dir, identity, &cmd),
         cmd @ Cmd::Diagnostics { .. } => diagnostics_cmd_args(vault_dir, identity, &cmd),
+        cmd @ Cmd::Notify { .. } => notify_cmd(vault_dir, &cmd),
         Cmd::Schedule {
             source,
             remove_source,
@@ -2234,10 +2263,10 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             };
             schedule(
                 vault_dir,
-                source,
-                remove_source,
-                rpo,
-                signing_key,
+                source.as_deref(),
+                remove_source.as_deref(),
+                rpo.as_deref(),
+                signing_key.as_deref(),
                 identity,
                 list,
                 limits,
@@ -2521,6 +2550,23 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             "error: reclaim has no daemon endpoint — run it without --daemon (simulate is read-only; cleanup/execute touch files or the vault)"
                 .to_string(),
         ),
+        Cmd::Notify {
+            list: _,
+            webhook,
+            events,
+            remove_webhook,
+            clear,
+            test,
+            event,
+        } => notify_daemon_request(
+            webhook.as_deref(),
+            events.as_deref(),
+            remove_webhook.as_deref(),
+            *clear,
+            *test,
+            event.as_deref(),
+        )
+        .map_err(|message| format!("error: {message}")),
         _ => Err(
             "error: this command has no daemon endpoint — run it without --daemon (stop limniumd first if the vault is locked)"
                 .to_string(),
@@ -2546,6 +2592,11 @@ fn run_via_daemon(
             let value = reply
                 .result
                 .unwrap_or_else(|| serde_json::json!({"ok": true}));
+            let value = if cmd_kind == "notify" {
+                sanitize_notify_reply(value)
+            } else {
+                value
+            };
             if json {
                 println!("{value}");
             } else {
@@ -2802,26 +2853,7 @@ fn ensure_vault_dir(vault_dir: &Path) -> Result<(), limnium_core::VaultError> {
 }
 
 fn init_vault(vault_dir: &Path, recipients: &[String]) -> CmdResult {
-    let vault = Vault::open(vault_dir)?;
-    // #4: write the default sparse-container config when absent;
-    // existing vaults without `vault.toml` get one; an existing valid
-    // file is left untouched (idempotent), a malformed one errors.
-    let config = VaultConfig::init_if_missing(vault_dir)?;
-    let mut report = serde_json::json!({
-        "dir": vault.dir().to_string_lossy(),
-        "snapshots": vault.snapshots().len(),
-        "config": config,
-    });
-    if !recipients.is_empty() {
-        let mut public_keys = Vec::with_capacity(recipients.len());
-        for recipient in recipients {
-            public_keys.push(parse_public_key(recipient)?);
-        }
-        let init = VaultKeyStore::new(vault.dir()).init(&public_keys, limnium_core::now_ms())?;
-        report["key_recipients"] = serde_json::json!(init.recipients.len());
-        report["generation"] = serde_json::json!(init.generation);
-    }
-    Ok(report)
+    limnium_cli::setup::init_vault(vault_dir, recipients)
 }
 
 fn generate_identity_cmd(out: Option<PathBuf>) -> CmdResult {
@@ -2936,9 +2968,194 @@ fn rewrap_cmd(vault_dir: &Path, identity: Option<&Path>) -> CmdResult {
     to_json(report)
 }
 
-/// Map `limnium schedule` onto the daemon IPC requests: a bare/list
-/// invocation reads the config; any change sends a partial
-/// `ScheduleSet` and prints the updated config.
+/// Map `limnium notify` onto its daemon IPC requests (#91).
+fn notify_daemon_request(
+    webhook: Option<&str>,
+    events: Option<&str>,
+    remove_webhook: Option<&str>,
+    clear: bool,
+    test: bool,
+    event: Option<&str>,
+) -> Result<Request, String> {
+    let actions = usize::from(webhook.is_some())
+        + usize::from(remove_webhook.is_some())
+        + usize::from(clear)
+        + usize::from(test);
+    if actions > 1 {
+        return Err(
+            "choose one notify action (--webhook, --remove-webhook, --clear, --test)".to_string(),
+        );
+    }
+    if test {
+        if webhook.is_some() || remove_webhook.is_some() || clear || events.is_some() {
+            return Err(
+                "--test cannot be combined with webhook edits or --events (use --event)"
+                    .to_string(),
+            );
+        }
+        return Ok(Request::NotifyTest {
+            kind: event.map(str::to_string),
+        });
+    }
+    if event.is_some() {
+        return Err("--event requires --test".to_string());
+    }
+    if events.is_some() && webhook.is_none() {
+        return Err("--events requires --webhook".to_string());
+    }
+    if actions == 0 {
+        return Ok(Request::Notifications);
+    }
+    let add_webhook = match webhook {
+        Some(url) => {
+            let event_list = match events {
+                Some(raw_events) => limnium_core::notify::AlertKind::parse_list(raw_events)
+                    .map_err(|error| error.to_string())?,
+                None => Vec::new(),
+            };
+            Some(limnium_core::notify::WebhookConfig::new(url, event_list))
+        }
+        None => None,
+    };
+    Ok(Request::NotificationsSet {
+        add_webhook,
+        remove_webhook: remove_webhook.map(str::to_string),
+        clear_webhooks: if clear { Some(true) } else { None },
+    })
+}
+
+fn notify_list_value(
+    cfg: &DaemonConfig,
+    alerts: &[limnium_core::notify::AlertRecord],
+) -> serde_json::Value {
+    serde_json::json!({
+        "webhooks": limnium_core::notify::summarize_webhooks(&cfg.notifications),
+        "alerts": alerts,
+    })
+}
+
+/// `limnium notify`: configure webhooks or send a test alert. Config
+/// edits take the vault lock like `limnium schedule`; `--test` and
+/// `--list` are read-only.
+#[allow(clippy::too_many_lines)]
+fn notify_cmd(vault_dir: &Path, cmd: &Cmd) -> CmdResult {
+    let Cmd::Notify {
+        list: _,
+        webhook,
+        events,
+        remove_webhook,
+        clear,
+        test,
+        event,
+    } = cmd
+    else {
+        return Err(limnium_core::VaultError::Corrupt(
+            "internal: not a notify command".to_string(),
+        ));
+    };
+    let actions = usize::from(webhook.is_some())
+        + usize::from(remove_webhook.is_some())
+        + usize::from(*clear)
+        + usize::from(*test);
+    if actions > 1 {
+        return Err(limnium_core::VaultError::Corrupt(
+            "choose one notify action (--webhook, --remove-webhook, --clear, --test)".to_string(),
+        ));
+    }
+    if *test {
+        if webhook.is_some() || remove_webhook.is_some() || *clear || events.is_some() {
+            return Err(limnium_core::VaultError::Corrupt(
+                "--test cannot be combined with webhook edits or --events (use --event)"
+                    .to_string(),
+            ));
+        }
+        let kind = match event.as_deref() {
+            Some(text) => limnium_core::notify::AlertKind::parse(text).ok_or_else(|| {
+                limnium_core::VaultError::Corrupt(format!(
+                    "unknown alert event `{text}` (expected one of: {})",
+                    limnium_core::notify::AlertKind::ALL
+                        .iter()
+                        .map(|kind| kind.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            })?,
+            None => limnium_core::notify::AlertKind::Test,
+        };
+        let cfg = DaemonConfig::load(vault_dir)?;
+        let message = if kind == limnium_core::notify::AlertKind::Test {
+            "This is a Limnium test alert — webhook delivery is working.".to_string()
+        } else {
+            format!("This is a Limnium test alert for `{}`.", kind.as_str())
+        };
+        let record = limnium_core::notify::AlertEvent::new(kind, message)
+            .with_detail("test", true)
+            .to_record(limnium_core::now_ms());
+        let outcomes = limnium_core::notify::deliver_record(
+            &cfg.notifications,
+            &record,
+            &limnium_core::notify::HttpWebhookTransport,
+        );
+        let delivered = outcomes.iter().filter(|outcome| outcome.ok).count();
+        let failed = outcomes.len() - delivered;
+        return Ok(serde_json::json!({
+            "event": kind.as_str(),
+            "matched": outcomes.len(),
+            "delivered": delivered,
+            "failed": failed,
+            "results": outcomes,
+        }));
+    }
+    if event.is_some() {
+        return Err(limnium_core::VaultError::Corrupt(
+            "--event requires --test".to_string(),
+        ));
+    }
+    if events.is_some() && webhook.is_none() {
+        return Err(limnium_core::VaultError::Corrupt(
+            "--events requires --webhook".to_string(),
+        ));
+    }
+    if actions == 0 {
+        let cfg = DaemonConfig::load(vault_dir)?;
+        return Ok(notify_list_value(
+            &cfg,
+            &limnium_core::notify::load_alerts(vault_dir),
+        ));
+    }
+    // Take the same exclusive vault lock as `limnium schedule` direct
+    // edits so a running daemon cannot race the config write.
+    Vault::open(vault_dir)?;
+    let mut cfg = DaemonConfig::load(vault_dir)?;
+    if let Some(url) = webhook {
+        let event_list = match events {
+            Some(raw_events) => limnium_core::notify::AlertKind::parse_list(raw_events)?,
+            None => Vec::new(),
+        };
+        cfg.notifications
+            .add_webhook(limnium_core::notify::WebhookConfig::new(
+                url.trim(),
+                event_list,
+            ))?;
+    }
+    if let Some(url) = remove_webhook {
+        if !cfg.notifications.remove_webhook(url) {
+            return Err(limnium_core::VaultError::Corrupt(format!(
+                "webhook not configured: {}",
+                limnium_core::redact_webhook_url(url)
+            )));
+        }
+    }
+    if *clear {
+        cfg.notifications.clear_webhooks();
+    }
+    cfg.save(vault_dir)?;
+    Ok(notify_list_value(
+        &cfg,
+        &limnium_core::notify::load_alerts(vault_dir),
+    ))
+}
+
 fn schedule_daemon_request(
     source: Option<&Path>,
     remove_source: Option<&Path>,
@@ -2992,78 +3209,46 @@ impl ScheduleCloudArgs {
 #[allow(clippy::too_many_arguments)]
 fn schedule(
     vault_dir: &Path,
-    source: Option<PathBuf>,
-    remove_source: Option<PathBuf>,
-    rpo: Option<String>,
-    signing_key: Option<PathBuf>,
+    source: Option<&Path>,
+    remove_source: Option<&Path>,
+    rpo: Option<&str>,
+    signing_key: Option<&Path>,
     identity: Option<&Path>,
     list: bool,
     limits: Option<limnium_core::RateLimitConfig>,
     cloud: &ScheduleCloudArgs,
 ) -> CmdResult {
     Vault::open(vault_dir)?;
-    let mut cfg = DaemonConfig::load(vault_dir)?;
-    let show = list
-        || (source.is_none()
-            && remove_source.is_none()
-            && rpo.is_none()
-            && signing_key.is_none()
-            && identity.is_none()
-            && limits.is_none()
-            && !cloud.touched());
+    let changed = source.is_some()
+        || remove_source.is_some()
+        || rpo.is_some()
+        || signing_key.is_some()
+        || identity.is_some();
+    let limits_changed = limits.is_some();
+    let cloud_changed = cloud.touched();
+    let show = list || (!changed && !limits_changed && !cloud_changed);
+    let mut cfg = if changed {
+        let rpo_secs = rpo.map(config::parse_rpo).transpose()?;
+        limnium_cli::setup::apply_schedule_update(
+            vault_dir,
+            &limnium_cli::setup::ScheduleUpdate {
+                rpo_secs,
+                source,
+                remove_source,
+                signing_key,
+                identity_key: identity,
+            },
+        )?
+    } else {
+        DaemonConfig::load(vault_dir)?
+    };
     if let Some(limits) = limits {
         limits.validate()?;
         cfg.set_limits(limits);
     }
-    if let Some(path) = signing_key {
-        // Validate the identity before persisting its path.
-        SigningIdentity::load(&path)?;
-        cfg.set_signing_key(Some(path));
-    }
-    if let Some(path) = identity {
-        // Validate the recipient identity before persisting its path.
-        RecipientIdentity::load(path)?;
-        cfg.set_identity_key(Some(path.to_path_buf()));
-    }
-    let had_remove = remove_source.is_some();
-    if let Some(remove) = remove_source {
-        let canonical = std::fs::canonicalize(&remove).unwrap_or_else(|_| remove.clone());
-        let before = cfg.sources.len();
-        cfg.sources
-            .retain(|s| s.path != canonical && s.path != remove);
-        if cfg.sources.len() == before {
-            return Err(limnium_core::VaultError::Corrupt(format!(
-                "source not configured: {}",
-                remove.display()
-            )));
-        }
-    }
-    if let Some(src) = source {
-        let canonical = std::fs::canonicalize(&src).unwrap_or(src);
-        let tag = canonical
-            .file_name()
-            .map_or_else(|| "auto".to_string(), |n| n.to_string_lossy().to_string());
-        let entry = Source {
-            path: canonical,
-            tag,
-        };
-        if let Some(existing) = cfg.sources.iter_mut().find(|s| s.path == entry.path) {
-            existing.tag = entry.tag;
-        } else {
-            cfg.sources.push(entry);
-        }
-    }
-    if had_remove && cfg.sources.is_empty() {
-        return Err(limnium_core::VaultError::Corrupt(
-            "cannot remove the last configured source".to_string(),
-        ));
-    }
-    if let Some(rpo_text) = rpo {
-        cfg.set_rpo(config::parse_rpo(&rpo_text)?);
-    }
     if cloud.clear {
         cfg.set_cloud_sync(None);
-    } else if cloud.touched() {
+    } else if cloud_changed {
         let mut next = cfg.cloud_sync.clone().unwrap_or_default();
         if !cloud.providers.is_empty() {
             let provider_config = limnium_core::provider_route::ProviderConfig::load(vault_dir)?;
@@ -3097,7 +3282,9 @@ fn schedule(
         }
         cfg.set_cloud_sync(Some(next));
     }
-    cfg.save(vault_dir)?;
+    if limits_changed || cloud_changed {
+        cfg.save(vault_dir)?;
+    }
     if show {
         let value = serde_json::to_value(&cfg)
             .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
@@ -5907,6 +6094,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "reclaim-undo" => print_reclaim_undo(value),
         "duplicates-scan" => print_duplicates_scan(value),
         "duplicates-cleanup" => print_duplicates_cleanup(value),
+        "notify" => print_notify(value),
         "parity" => {
             println!(
                 "parity: {} slab(s) protected (k={} m={}) · {} sidecar(s) written · {} up to date",
@@ -5989,6 +6177,85 @@ fn print_drill(value: &serde_json::Value) {
     if let Some(path) = value["scratch_path"].as_str() {
         println!("  scratch kept at {path}");
     }
+}
+
+fn print_notify(value: &serde_json::Value) {
+    if let Some(results) = value["results"].as_array() {
+        let event = value["event"].as_str().unwrap_or("test");
+        let delivered = value["delivered"].as_u64().unwrap_or(0);
+        let failed = value["failed"].as_u64().unwrap_or(0);
+        if results.is_empty() {
+            println!("notify test ({event}): no enabled webhooks matched");
+        } else {
+            println!("notify test ({event}): {delivered} delivered, {failed} failed");
+        }
+        for result in results {
+            let label = result["webhook"].as_str().unwrap_or("?");
+            if result["ok"].as_bool().unwrap_or(false) {
+                println!(
+                    "  ok {label} · HTTP {}",
+                    result["status"].as_u64().unwrap_or(0)
+                );
+            } else {
+                println!(
+                    "  FAIL {label}: {}",
+                    result["error"].as_str().unwrap_or("unknown error")
+                );
+            }
+        }
+        return;
+    }
+    let webhooks = value["webhooks"].as_array().cloned().unwrap_or_default();
+    if webhooks.is_empty() {
+        println!("no webhooks configured (alerts stay local)");
+    }
+    for webhook in &webhooks {
+        let events = if webhook["all_events"].as_bool().unwrap_or(false) {
+            "all events".to_string()
+        } else {
+            webhook["events"]
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default()
+        };
+        println!(
+            "webhook {} · events: {} · {}",
+            webhook["webhook"].as_str().unwrap_or("?"),
+            events,
+            if webhook["enabled"].as_bool().unwrap_or(true) {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        );
+    }
+    let alerts = value["alerts"].as_array().cloned().unwrap_or_default();
+    if !alerts.is_empty() {
+        println!("recent alerts:");
+        for alert in alerts.iter().rev().take(5) {
+            println!(
+                "  {} · {} · {}",
+                alert["title"].as_str().unwrap_or("?"),
+                alert["message"].as_str().unwrap_or(""),
+                limnium_cli::fmtutil::fmt_time(alert["ts_ms"].as_u64().unwrap_or(0))
+            );
+        }
+    }
+}
+
+/// Drop the raw webhook config (URLs may carry secrets) from a daemon
+/// `notify` reply before the CLI prints it; the redacted `webhooks`
+/// summaries and `alerts` stay.
+fn sanitize_notify_reply(mut value: serde_json::Value) -> serde_json::Value {
+    if let Some(object) = value.as_object_mut() {
+        object.remove("config");
+    }
+    value
 }
 
 fn print_diagnostics(value: &serde_json::Value) {
@@ -6964,6 +7231,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Audit { .. } => "audit",
         Cmd::Drill { .. } => "drill",
         Cmd::Diagnostics { .. } => "diagnostics",
+        Cmd::Notify { .. } => "notify",
         Cmd::Schedule { .. } => "schedule",
         Cmd::Daemon { .. } => "daemon",
         Cmd::Tier { .. } => "tier",

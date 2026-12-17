@@ -299,6 +299,18 @@ impl HttpClient {
         self.request(method, path, headers, body)
     }
 
+    /// POST a JSON body to the endpoint's own path (the base path
+    /// carried by the URL, or `/`). Webhook delivery uses this because
+    /// the full destination path is part of the configured URL (#91).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError`] on connection, protocol, or I/O failure.
+    pub fn post_json_endpoint(&self, body: &[u8]) -> Result<HttpResponse> {
+        let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        self.request("POST", "", &headers, Some(body))
+    }
+
     /// Value sent in the `Host` header for this endpoint.
     #[must_use]
     pub fn host_header(&self) -> &str {
@@ -328,10 +340,13 @@ impl HttpClient {
         stream.set_read_timeout(Some(HTTP_TIMEOUT))?;
         stream.set_write_timeout(Some(HTTP_TIMEOUT))?;
 
+        let mut target_path = self.endpoint.path(path);
+        if target_path.is_empty() {
+            target_path.push('/');
+        }
         let mut head = format!(
-            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: limnium/{}\r\n\
+            "{method} {target_path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: limnium/{}\r\n\
              Connection: close\r\nAccept: */*\r\n",
-            self.endpoint.path(path),
             self.endpoint.host_header,
             env!("CARGO_PKG_VERSION"),
         );

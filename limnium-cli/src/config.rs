@@ -100,6 +100,10 @@ pub struct DaemonConfig {
     /// transfers (#97); serde-defaulted so older configs load.
     #[serde(default)]
     pub limits: RateLimitConfig,
+    /// Alert webhooks (#91). Empty by default: an air-gapped vault with
+    /// no configured webhook sends nothing over the network.
+    #[serde(default)]
+    pub notifications: limnium_core::notify::NotificationConfig,
 }
 
 fn default_rpo() -> u64 {
@@ -121,6 +125,7 @@ impl Default for DaemonConfig {
             identity_key: None,
             cloud_sync: None,
             limits: RateLimitConfig::default(),
+            notifications: limnium_core::notify::NotificationConfig::default(),
         }
     }
 }

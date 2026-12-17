@@ -318,6 +318,93 @@ pub struct ScheduleInfo {
     pub signing_key: Option<String>,
 }
 
+/// RPO choices offered by Settings and the onboarding wizard:
+/// (label, seconds).
+pub const RPO_CHOICES: [(&str, u64); 4] = [
+    ("5 m", 300),
+    ("15 m", 900),
+    ("1 h", 3_600),
+    ("Daily", 86_400),
+];
+
+/// One configured alert webhook as the app shows it. `label` is the
+/// redacted display form; `url` is kept only so the Remove button can
+/// address the exact entry over local IPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookView {
+    pub url: String,
+    pub label: String,
+    pub events: Vec<String>,
+    pub all_events: bool,
+    pub enabled: bool,
+}
+
+/// Notification settings + recent alert-center records from the daemon.
+#[derive(Debug, Clone, Default)]
+pub struct NotificationView {
+    pub webhooks: Vec<WebhookView>,
+    pub alerts: Vec<limnium_core::notify::AlertRecord>,
+}
+
+/// Parse a daemon `Notifications` reply
+/// (`{config, webhooks, alerts}`) into the app view-model. The raw
+/// config URL is kept only in `WebhookView::url`; everything meant for
+/// display uses the redacted label.
+#[must_use]
+pub fn notification_view_from_value(value: &serde_json::Value) -> NotificationView {
+    let mut view = NotificationView::default();
+    let configs = value
+        .pointer("/config/webhooks")
+        .and_then(serde_json::Value::as_array);
+    let summaries = value.get("webhooks").and_then(serde_json::Value::as_array);
+    if let Some(configs) = configs {
+        for (index, webhook) in configs.iter().enumerate() {
+            let url = webhook
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let summary = summaries.and_then(|list| list.get(index));
+            let label = summary
+                .and_then(|entry| entry.get("webhook"))
+                .and_then(serde_json::Value::as_str)
+                .map_or_else(
+                    || limnium_core::notify::redact_webhook_url(&url),
+                    str::to_string,
+                );
+            let events: Vec<String> = webhook
+                .get("events")
+                .and_then(serde_json::Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|entry| entry.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let enabled = webhook
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            view.webhooks.push(WebhookView {
+                url,
+                label,
+                all_events: events.is_empty(),
+                events,
+                enabled,
+            });
+        }
+    }
+    if let Some(alerts) = value.get("alerts").and_then(serde_json::Value::as_array) {
+        view.alerts = alerts
+            .iter()
+            .filter_map(|alert| {
+                serde_json::from_value::<limnium_core::notify::AlertRecord>(alert.clone()).ok()
+            })
+            .collect();
+    }
+    view
+}
+
 /// Real config values for the Settings screen (no fixtures when the
 /// daemon is reachable; the offline sample client labels its own).
 #[derive(Debug, Clone, Default)]
@@ -487,6 +574,24 @@ pub trait VaultClient {
     /// Cancel the daemon's in-flight snapshot (#57); `None` when this
     /// client cannot cancel (mock-only backends).
     fn cancel_backup(&self) -> Option<String> {
+        None
+    }
+    /// Notification config + recent alert-center records (#91).
+    fn notifications(&self) -> NotificationView {
+        NotificationView::default()
+    }
+    /// Add or replace an alert webhook URL through the daemon.
+    fn add_webhook(&self, url: &str) -> Option<Outcome> {
+        let _ = url;
+        None
+    }
+    /// Remove an alert webhook URL through the daemon.
+    fn remove_webhook(&self, url: &str) -> Option<Outcome> {
+        let _ = url;
+        None
+    }
+    /// Send a test alert through the configured webhooks.
+    fn test_notification(&self) -> Option<Outcome> {
         None
     }
     /// True when this client serves sample data (daemon unreachable).
@@ -872,6 +977,61 @@ fn ev(kind: &str, detail: &str) -> Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_view_uses_redacted_labels_and_keeps_alert_history() {
+        let reply = serde_json::json!({
+            "config": {
+                "webhooks": [
+                    {
+                        "url": "http://127.0.0.1:9000/hook?token=SECRET",
+                        "events": ["snapshot_failure", "at_risk"],
+                        "enabled": true
+                    },
+                    {
+                        "url": "http://127.0.0.1:9001/all",
+                        "events": [],
+                        "enabled": false
+                    }
+                ]
+            },
+            "webhooks": [
+                {"webhook": "http://127.0.0.1:9000/…", "events": ["snapshot_failure", "at_risk"], "all_events": false, "enabled": true},
+                {"webhook": "http://127.0.0.1:9001/…", "events": [], "all_events": true, "enabled": false}
+            ],
+            "alerts": [
+                {
+                    "ts_ms": 1_700_000_000_000u64,
+                    "kind": "snapshot_failure",
+                    "title": "Snapshot failed",
+                    "message": "Snapshot of docs failed: permission denied",
+                    "details": {"tag": "docs"}
+                }
+            ]
+        });
+        let view = notification_view_from_value(&reply);
+        assert_eq!(view.webhooks.len(), 2);
+        assert_eq!(view.webhooks[0].label, "http://127.0.0.1:9000/…");
+        assert!(!view.webhooks[0].label.contains("SECRET"));
+        assert_eq!(
+            view.webhooks[0].url,
+            "http://127.0.0.1:9000/hook?token=SECRET"
+        );
+        assert!(!view.webhooks[0].all_events);
+        assert_eq!(view.webhooks[0].events.len(), 2);
+        assert!(view.webhooks[1].all_events);
+        assert!(!view.webhooks[1].enabled);
+        assert_eq!(view.alerts.len(), 1);
+        assert_eq!(
+            view.alerts[0].kind,
+            limnium_core::notify::AlertKind::SnapshotFailure
+        );
+        assert_eq!(view.alerts[0].title, "Snapshot failed");
+        // Empty reply degrades to an empty view.
+        let empty = notification_view_from_value(&serde_json::json!({}));
+        assert!(empty.webhooks.is_empty());
+        assert!(empty.alerts.is_empty());
+    }
 
     #[test]
     fn mock_client_is_labelled_offline_sample() {

@@ -20,6 +20,10 @@ use crate::config::{CloudSyncSchedule, DaemonConfig, Source};
 #[cfg(unix)]
 use crate::ipc;
 use crate::ipc::{Reply, Request};
+use limnium_core::notify::{
+    deliver_record, is_low_space_error, load_alerts, push_alert, save_alerts, AlertEvent,
+    AlertKind, AlertRecord, HttpWebhookTransport, WebhookConfig,
+};
 use limnium_core::{
     ChangeJournal, ScrubMode, ScrubOptions, SnapshotEntry, SnapshotOptions, SnapshotProgress,
     Vault, VaultError,
@@ -66,6 +70,7 @@ pub fn run(opts: &Options) -> i32 {
     1
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct Shared {
     /// The vault sits behind its own lock: a snapshot holds it for the
     /// whole run while `Status` and `CancelBackup` stay responsive through
@@ -96,6 +101,15 @@ struct Shared {
     /// Ed25519 manifest-signing identity when `daemon.json` configures
     /// one (#5); `None` leaves snapshots unsigned.
     signer: Option<limnium_core::vaultkeys::SigningIdentity>,
+    /// Recent alert-center records, newest last (#91), persisted to
+    /// `<vault>/alerts.json`.
+    alerts: Vec<AlertRecord>,
+    /// Completion time (unix ms) of the last successful snapshot, for
+    /// the at-risk RPO alert.
+    last_snapshot_ms: u64,
+    /// Set once the current at-risk episode has raised its alert so it
+    /// fires once per episode, not every loop tick.
+    at_risk_notified: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -187,6 +201,11 @@ fn try_run(opts: &Options) -> Result<i32, String> {
     };
 
     let signer = load_signer(&config)?;
+    let alerts = load_alerts(&vault_dir);
+    let last_snapshot_ms = initial_status
+        .latest
+        .as_ref()
+        .map_or_else(now_ms, |entry| entry.created_ms);
 
     let shared = Arc::new(Mutex::new(Shared {
         vault: Arc::new(Mutex::new(vault)),
@@ -202,6 +221,9 @@ fn try_run(opts: &Options) -> Result<i32, String> {
         power,
         last_status: Some(initial_status),
         signer,
+        alerts,
+        last_snapshot_ms,
+        at_risk_notified: false,
     }));
     let stop = Arc::new(AtomicBool::new(false));
     // The listener: a Unix socket on macOS/Linux, a named pipe on
@@ -869,6 +891,18 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             limnium_core::space::scan_snapshot(vault, seq, &opts).map_err(|error| error.to_string())
         }),
         Request::DuplicatesScan { .. } => handle_duplicates_scan_request(shared, request),
+        Request::Notifications => handle_notifications(shared),
+        Request::NotificationsSet {
+            add_webhook,
+            remove_webhook,
+            clear_webhooks,
+        } => handle_notifications_set(
+            shared,
+            add_webhook.as_ref(),
+            remove_webhook.as_deref(),
+            *clear_webhooks,
+        ),
+        Request::NotifyTest { kind } => handle_notify_test(shared, kind.as_deref()),
         Request::Shutdown => handle_shutdown_request(shared),
     }
 }
@@ -1093,6 +1127,184 @@ fn handle_cancel_backup(shared: &Arc<Mutex<Shared>>) -> Reply {
     }
 }
 
+/// Notification config + redacted webhook summaries + alert-center
+/// history (#91).
+fn notifications_reply(state: &Shared) -> Reply {
+    Reply::ok(serde_json::json!({
+        "config": state.config.notifications,
+        "webhooks": limnium_core::notify::summarize_webhooks(&state.config.notifications),
+        "alerts": state.alerts,
+    }))
+}
+
+fn handle_notifications(shared: &Arc<Mutex<Shared>>) -> Reply {
+    let Ok(state) = shared.lock() else {
+        return Reply::err("daemon state poisoned");
+    };
+    notifications_reply(&state)
+}
+
+/// Apply a webhook config change, persist `daemon.json`, and return the
+/// new config + summaries + alert history.
+fn handle_notifications_set(
+    shared: &Arc<Mutex<Shared>>,
+    add_webhook: Option<&WebhookConfig>,
+    remove_webhook: Option<&str>,
+    clear_webhooks: Option<bool>,
+) -> Reply {
+    let Ok(mut state) = shared.lock() else {
+        return Reply::err("daemon state poisoned");
+    };
+    let mut next = state.config.clone();
+    if clear_webhooks == Some(true) {
+        next.notifications.clear_webhooks();
+    }
+    if let Some(webhook) = add_webhook {
+        if let Err(error) = next.notifications.add_webhook(webhook.clone()) {
+            return Reply::err(error.to_string());
+        }
+    }
+    if let Some(url) = remove_webhook {
+        if !next.notifications.remove_webhook(url) {
+            return Reply::err(format!(
+                "webhook not configured: {}",
+                limnium_core::redact_webhook_url(url)
+            ));
+        }
+    }
+    if let Err(error) = next.save(&state.vault_dir) {
+        return Reply::err(format!("save daemon config: {error}"));
+    }
+    state.config = next;
+    notifications_reply(&state)
+}
+
+/// Send a test alert through the configured webhooks and return the
+/// per-webhook outcomes (labels/errors redacted). Never records an
+/// alert-center entry: test deliveries are not real events.
+fn handle_notify_test(shared: &Arc<Mutex<Shared>>, kind: Option<&str>) -> Reply {
+    let kind = match kind {
+        Some(text) => match AlertKind::parse(text) {
+            Some(kind) => kind,
+            None => {
+                return Reply::err(format!(
+                    "unknown alert event `{text}` (expected one of: {})",
+                    AlertKind::ALL
+                        .iter()
+                        .map(|kind| kind.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        },
+        None => AlertKind::Test,
+    };
+    let config = match shared.lock() {
+        Ok(state) => state.config.notifications.clone(),
+        Err(_) => return Reply::err("daemon state poisoned"),
+    };
+    let message = if kind == AlertKind::Test {
+        "This is a Limnium test alert — webhook delivery is working.".to_string()
+    } else {
+        format!("This is a Limnium test alert for `{}`.", kind.as_str())
+    };
+    let record = AlertEvent::new(kind, message)
+        .with_detail("test", true)
+        .to_record(now_ms());
+    let outcomes = deliver_record(&config, &record, &HttpWebhookTransport);
+    let delivered = outcomes.iter().filter(|outcome| outcome.ok).count();
+    let failed = outcomes.len() - delivered;
+    Reply::ok(serde_json::json!({
+        "event": kind.as_str(),
+        "matched": outcomes.len(),
+        "delivered": delivered,
+        "failed": failed,
+        "results": outcomes,
+    }))
+}
+
+/// Record an alert in the alert center, emit it in the daemon log, and
+/// deliver it to matching webhooks on a background thread so a slow
+/// webhook never stalls the RPO schedule. An unconfigured vault sends
+/// nothing over the network.
+fn raise_alert(shared: &Arc<Mutex<Shared>>, event: &AlertEvent) {
+    let record = event.to_record(now_ms());
+    let (config, alerts_snapshot, vault_dir) = {
+        let Ok(mut state) = shared.lock() else {
+            return;
+        };
+        push_alert(&mut state.alerts, record.clone());
+        let snapshot = state.alerts.clone();
+        (
+            state.config.notifications.clone(),
+            snapshot,
+            state.vault_dir.clone(),
+        )
+    };
+    let _ = save_alerts(&vault_dir, &alerts_snapshot);
+    telemetry(
+        "alert",
+        serde_json::json!({
+            "kind": record.kind.as_str(),
+            "title": record.title,
+            "message": record.message,
+        }),
+    );
+    if config.webhooks.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("limnium-notify".to_string())
+        .spawn(move || {
+            let outcomes = deliver_record(&config, &record, &HttpWebhookTransport);
+            let failed = outcomes.iter().filter(|outcome| !outcome.ok).count();
+            if failed > 0 {
+                telemetry(
+                    "webhook-error",
+                    serde_json::json!({"failed": failed, "results": outcomes}),
+                );
+            }
+        });
+}
+
+/// Raise one `at_risk` alert when the time since the last successful
+/// snapshot exceeds twice the configured RPO; re-arms after the next
+/// successful snapshot.
+fn check_at_risk(shared: &Arc<Mutex<Shared>>) {
+    let (rpo_secs, last_ms, notified) = match shared.lock() {
+        Ok(state) => (
+            state.config.rpo_secs,
+            state.last_snapshot_ms,
+            state.at_risk_notified,
+        ),
+        Err(_) => return,
+    };
+    if rpo_secs == 0 {
+        return;
+    }
+    let age_secs = now_ms().saturating_sub(last_ms) / 1_000;
+    let at_risk = age_secs > rpo_secs.saturating_mul(2);
+    if at_risk && !notified {
+        if let Ok(mut state) = shared.lock() {
+            state.at_risk_notified = true;
+        }
+        raise_alert(
+            shared,
+            &AlertEvent::new(
+                AlertKind::AtRisk,
+                format!("No successful snapshot for {age_secs} s (RPO {rpo_secs} s)"),
+            )
+            .with_detail("age_secs", age_secs)
+            .with_detail("rpo_secs", rpo_secs)
+            .with_detail("last_snapshot_ms", last_ms),
+        );
+    } else if !at_risk && notified {
+        if let Ok(mut state) = shared.lock() {
+            state.at_risk_notified = false;
+        }
+    }
+}
+
 fn verify_value(
     vault: &mut Vault,
     sample: Option<usize>,
@@ -1270,6 +1482,7 @@ fn run_source_snapshot(shared: &Arc<Mutex<Shared>>, source: &Source) -> bool {
 /// [`run_source_snapshot`] with an injectable snapshot call: the
 /// default is the engine-backed `snapshot_with_progress`; tests drive
 /// a slow deterministic callback to observe live Status + cancel.
+#[allow(clippy::too_many_lines)]
 fn run_source_snapshot_with<F>(shared: &Arc<Mutex<Shared>>, source: &Source, snapshot: F) -> bool
 where
     F: FnOnce(
@@ -1361,6 +1574,34 @@ where
             if let Some(schedule) = cloud_sync {
                 run_scheduled_cloud_sync(shared, &schedule);
             }
+            // A successful snapshot resets the at-risk timer.
+            if let Ok(mut state) = shared.lock() {
+                state.last_snapshot_ms = now_ms();
+                state.at_risk_notified = false;
+            }
+            let mut event = AlertEvent::new(
+                AlertKind::SnapshotSuccess,
+                format!(
+                    "Snapshot #{} ({}) completed: {} new drop(s), {} new slab(s), \
+                     {} logical bytes in {} ms",
+                    entry.seq,
+                    entry.tag,
+                    entry.new_drops,
+                    entry.new_slabs,
+                    entry.logical_bytes,
+                    entry.duration_ms
+                ),
+            )
+            .with_detail("seq", entry.seq)
+            .with_detail("tag", entry.tag.clone())
+            .with_detail("new_drops", entry.new_drops)
+            .with_detail("new_slabs", entry.new_slabs)
+            .with_detail("logical_bytes", entry.logical_bytes)
+            .with_detail("duration_ms", entry.duration_ms);
+            if let Some(pruned) = pruned {
+                event = event.with_detail("pruned_snapshots", pruned);
+            }
+            raise_alert(shared, &event);
             true
         }
         Err(VaultError::Cancelled) => {
@@ -1374,12 +1615,35 @@ where
             false
         }
         Err(error) => {
+            let error_text = error.to_string();
             telemetry(
                 "error",
                 serde_json::json!({
                     "message": format!("snapshot of {} failed: {error}", source.path.display()),
                 }),
             );
+            raise_alert(
+                shared,
+                &AlertEvent::new(
+                    AlertKind::SnapshotFailure,
+                    format!("Snapshot of {} failed: {error_text}", source.tag),
+                )
+                .with_detail("tag", source.tag.clone())
+                .with_detail("error", error_text.clone()),
+            );
+            if is_low_space_error(&error_text) {
+                raise_alert(
+                    shared,
+                    &AlertEvent::new(
+                        AlertKind::LowSpace,
+                        format!(
+                            "Storage is full while snapshotting {}: {error_text}",
+                            source.tag
+                        ),
+                    )
+                    .with_detail("tag", source.tag.clone()),
+                );
+            }
             false
         }
     }
@@ -1440,6 +1704,7 @@ fn hold_reason(shared: &Arc<Mutex<Shared>>, first_cycle: &mut bool) -> Option<&'
 
 /// Sample-verify the vault between RPO cycles and record the health
 /// fact the audit produced.
+#[allow(clippy::too_many_lines)]
 fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
     const AUDIT_SAMPLE_DROPS: usize = 64;
     let Ok(vault) = shared.lock().map(|state| Arc::clone(&state.vault)) else {
@@ -1459,30 +1724,59 @@ fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
         dry_run: false,
         repair: false,
     };
-    if let Ok(report) = vault.scrub(&opts) {
-        let universe = vault
-            .drop_prefix_universe(Some(report.snapshot))
-            .unwrap_or_default();
-        let coverage = crate::health::record_verified(vault.dir(), &report.drops, &universe);
-        let record = crate::health::save_scrub_verify(
-            vault.dir(),
-            report.verified,
-            report.failed.len(),
-            true,
-            report.plaintext_bytes,
-            &report.mode,
-        );
-        telemetry(
-            "verify",
-            serde_json::json!({
-                "verified": record.verified,
-                "failed": record.failed,
-                "plaintext_bytes": record.plaintext_bytes,
-                "coverage": coverage.coverage,
-                "mode": report.mode,
-                "retrieval_gb": report.retrieval_gb,
-            }),
-        );
+    match vault.scrub(&opts) {
+        Ok(report) => {
+            let universe = vault
+                .drop_prefix_universe(Some(report.snapshot))
+                .unwrap_or_default();
+            let coverage = crate::health::record_verified(vault.dir(), &report.drops, &universe);
+            let record = crate::health::save_scrub_verify(
+                vault.dir(),
+                report.verified,
+                report.failed.len(),
+                true,
+                report.plaintext_bytes,
+                &report.mode,
+            );
+            telemetry(
+                "verify",
+                serde_json::json!({
+                    "verified": record.verified,
+                    "failed": record.failed,
+                    "plaintext_bytes": record.plaintext_bytes,
+                    "coverage": coverage.coverage,
+                    "mode": report.mode,
+                    "retrieval_gb": report.retrieval_gb,
+                }),
+            );
+            if !report.failed.is_empty() {
+                raise_alert(
+                    shared,
+                    &AlertEvent::new(
+                        AlertKind::AuditAnomaly,
+                        format!(
+                            "Scheduled audit found {} failed drop(s) out of {} verified",
+                            report.failed.len(),
+                            report.verified
+                        ),
+                    )
+                    .with_detail("phase", "scrub")
+                    .with_detail("failed", report.failed.len())
+                    .with_detail("verified", report.verified)
+                    .with_detail("mode", report.mode.clone()),
+                );
+            }
+        }
+        Err(error) => {
+            raise_alert(
+                shared,
+                &AlertEvent::new(
+                    AlertKind::AuditAnomaly,
+                    format!("Scheduled audit failed: {error}"),
+                )
+                .with_detail("phase", "scrub"),
+            );
+        }
     }
     // Scheduled restore fire drill (#112): restore a sample of files into
     // an isolated scratch directory, verify content + metadata, and emit
@@ -1497,27 +1791,56 @@ fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
         rto_target_ms: None,
     };
     match limnium_core::run_drill(&mut vault, &drill_opts) {
-        Ok(report) => telemetry(
-            "drill",
-            serde_json::json!({
-                "passed": report.passed,
-                "snapshot": report.snapshot,
-                "files_selected": report.files_selected,
-                "files_passed": report.files_passed,
-                "files_failed": report.files_failed,
-                "drops_verified": report.drops_verified,
-                "rto_ms": report.rto_ms,
-                "rpo_age_ms": report.rpo_age_ms,
-                "rpo_compliant": report.rpo_compliant,
-                "scratch_cleaned": report.scratch_cleaned,
-            }),
-        ),
-        Err(error) => telemetry(
-            "error",
-            serde_json::json!({
-                "message": format!("scheduled restore drill failed: {error}"),
-            }),
-        ),
+        Ok(report) => {
+            telemetry(
+                "drill",
+                serde_json::json!({
+                    "passed": report.passed,
+                    "snapshot": report.snapshot,
+                    "files_selected": report.files_selected,
+                    "files_passed": report.files_passed,
+                    "files_failed": report.files_failed,
+                    "drops_verified": report.drops_verified,
+                    "rto_ms": report.rto_ms,
+                    "rpo_age_ms": report.rpo_age_ms,
+                    "rpo_compliant": report.rpo_compliant,
+                    "scratch_cleaned": report.scratch_cleaned,
+                }),
+            );
+            if !report.passed {
+                raise_alert(
+                    shared,
+                    &AlertEvent::new(
+                        AlertKind::AuditAnomaly,
+                        format!(
+                            "Scheduled restore drill failed: {} of {} sampled file(s) failed",
+                            report.files_failed, report.files_selected
+                        ),
+                    )
+                    .with_detail("phase", "drill")
+                    .with_detail("snapshot", report.snapshot)
+                    .with_detail("files_selected", report.files_selected)
+                    .with_detail("files_passed", report.files_passed)
+                    .with_detail("files_failed", report.files_failed),
+                );
+            }
+        }
+        Err(error) => {
+            telemetry(
+                "error",
+                serde_json::json!({
+                    "message": format!("scheduled restore drill failed: {error}"),
+                }),
+            );
+            raise_alert(
+                shared,
+                &AlertEvent::new(
+                    AlertKind::AuditAnomaly,
+                    format!("Scheduled restore drill failed: {error}"),
+                )
+                .with_detail("phase", "drill"),
+            );
+        }
     }
 }
 
@@ -1595,6 +1918,7 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
                 next_due = now_ms() + rpo * 1_000;
             }
         }
+        check_at_risk(shared);
         std::thread::sleep(Duration::from_millis(500));
     }
 }
@@ -1708,6 +2032,9 @@ mod tests {
             power: crate::power::PowerState::default(),
             last_status: Some(status),
             signer: None,
+            alerts: Vec::new(),
+            last_snapshot_ms: now_ms(),
+            at_risk_notified: false,
         }))
     }
 
@@ -1792,6 +2119,120 @@ mod tests {
             .result
             .expect("cancel result");
         assert_eq!(cancel["cancelled"], false, "{cancel}");
+
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alerts_are_recorded_redacted_and_at_risk_fires_once() {
+        let dir = temp_dir("alerts");
+        let shared = test_shared(&dir.join("vault"));
+
+        // Default: no webhooks configured, so a test alert matches none.
+        let reply = handle_request(&Request::NotifyTest { kind: None }, &shared);
+        assert!(reply.ok, "{reply:?}");
+        let value = reply.result.expect("result");
+        assert_eq!(value["matched"], 0, "{value}");
+        assert_eq!(value["delivered"], 0, "{value}");
+
+        // Invalid https webhooks are refused without echoing the URL.
+        let secret_url = "https://hooks.example.com/secret-token-xyz";
+        let reply = handle_request(
+            &Request::NotificationsSet {
+                add_webhook: Some(WebhookConfig::new(secret_url, Vec::new())),
+                remove_webhook: None,
+                clear_webhooks: None,
+            },
+            &shared,
+        );
+        assert!(!reply.ok, "{reply:?}");
+        let error = reply.error.expect("error");
+        assert!(error.contains("https"), "{error}");
+        assert!(!error.contains("secret-token-xyz"), "{error}");
+
+        // Add a valid webhook; the reply summary never exposes the token.
+        let url = "http://127.0.0.1:9/hook?token=DAEMON-SECRET";
+        let reply = handle_request(
+            &Request::NotificationsSet {
+                add_webhook: Some(WebhookConfig::new(url, vec![AlertKind::SnapshotFailure])),
+                remove_webhook: None,
+                clear_webhooks: None,
+            },
+            &shared,
+        );
+        assert!(reply.ok, "{reply:?}");
+        let value = reply.result.expect("result");
+        let summary = serde_json::to_string(&value["webhooks"]).expect("summary");
+        assert!(!summary.contains("DAEMON-SECRET"), "{summary}");
+        assert!(summary.contains("http://127.0.0.1:9/…"), "{summary}");
+        assert_eq!(
+            value["config"]["webhooks"][0]["url"].as_str(),
+            Some(url),
+            "config keeps the raw URL for removal"
+        );
+
+        // Removing an unknown webhook errors with a redacted label.
+        let reply = handle_request(
+            &Request::NotificationsSet {
+                add_webhook: None,
+                remove_webhook: Some("http://127.0.0.1:9/missing?token=MISSING-SECRET".to_string()),
+                clear_webhooks: None,
+            },
+            &shared,
+        );
+        assert!(!reply.ok, "{reply:?}");
+        let error = reply.error.expect("error");
+        assert!(!error.contains("MISSING-SECRET"), "{error}");
+        assert!(error.contains("webhook not configured"), "{error}");
+
+        // Clearing removes every webhook.
+        let reply = handle_request(
+            &Request::NotificationsSet {
+                add_webhook: None,
+                remove_webhook: None,
+                clear_webhooks: Some(true),
+            },
+            &shared,
+        );
+        assert!(reply.ok, "{reply:?}");
+        let value = reply.result.expect("result");
+        assert_eq!(
+            value["config"]["webhooks"].as_array().map(Vec::len),
+            Some(0)
+        );
+
+        // The at-risk alert fires once per episode, is recorded in the
+        // alert center, persisted, and re-arms once the vault recovers.
+        {
+            let mut state = shared.lock().expect("lock");
+            state.config.rpo_secs = 300;
+            state.last_snapshot_ms = now_ms().saturating_sub(700_000);
+        }
+        check_at_risk(&shared);
+        check_at_risk(&shared);
+        let alerts = shared.lock().expect("lock").alerts.clone();
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].kind, AlertKind::AtRisk);
+        assert!(
+            alerts[0].message.contains("RPO 300 s"),
+            "{}",
+            alerts[0].message
+        );
+        let persisted = limnium_core::notify::load_alerts(&dir.join("vault"));
+        assert_eq!(persisted, alerts, "alert history persisted to alerts.json");
+
+        {
+            let mut state = shared.lock().expect("lock");
+            state.last_snapshot_ms = now_ms();
+        }
+        check_at_risk(&shared);
+        assert!(!shared.lock().expect("lock").at_risk_notified);
+        // The alert center reply carries the recorded alert.
+        let reply = handle_request(&Request::Notifications, &shared);
+        let value = reply.result.expect("result");
+        assert_eq!(value["alerts"].as_array().map(Vec::len), Some(1), "{value}");
+        assert_eq!(value["alerts"][0]["kind"], "at_risk", "{value}");
 
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);

@@ -9,9 +9,9 @@ use limnium_cli::ipc::{self, Request};
 use limnium_core::{AnalyzeReport, FileNode, FileVersion, SnapshotEntry};
 
 use crate::model::{
-    schedule_info, Costs, Evidence, MockClient, Outcome, Policy, Provenance, RestoreListing,
-    ReviewCluster, ReviewSummary, ScheduleInfo, Settings, SpendRow, Variant, VaultClient,
-    VaultStatus,
+    schedule_info, Costs, Evidence, MockClient, NotificationView, Outcome, Policy, Provenance,
+    RestoreListing, ReviewCluster, ReviewSummary, ScheduleInfo, Settings, SpendRow, Variant,
+    VaultClient, VaultStatus,
 };
 
 /// Client backed by a running `limniumd`. Every screen is served over
@@ -53,6 +53,22 @@ impl DaemonClient {
             min_jaccard: 0.25,
         })?;
         serde_json::from_value(value).ok()
+    }
+
+    /// Fetch a notification-config reply, distinguishing a transport
+    /// failure (`None`) from a daemon error (`Some(Err)`).
+    #[cfg(unix)]
+    fn notifications_request(
+        &self,
+        request: &Request,
+    ) -> Option<Result<serde_json::Value, String>> {
+        let reply = ipc::call(&self.vault, request).ok()?;
+        if !reply.ok {
+            return Some(Err(reply
+                .error
+                .unwrap_or_else(|| "unknown daemon error".to_string())));
+        }
+        Some(Ok(reply.result.unwrap_or_default()))
     }
 
     /// Fetch and decode the daemon schedule config, distinguishing a
@@ -544,6 +560,110 @@ impl VaultClient for DaemonClient {
         false
     }
 
+    fn notifications(&self) -> NotificationView {
+        #[cfg(unix)]
+        if let Some(value) = self.call(&Request::Notifications) {
+            return crate::model::notification_view_from_value(&value);
+        }
+        NotificationView::default()
+    }
+
+    fn add_webhook(&self, url: &str) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let request = Request::NotificationsSet {
+                add_webhook: Some(limnium_core::notify::WebhookConfig::new(
+                    url.trim(),
+                    Vec::new(),
+                )),
+                remove_webhook: None,
+                clear_webhooks: None,
+            };
+            match self.notifications_request(&request) {
+                Some(Ok(value)) => {
+                    let count = value
+                        .pointer("/config/webhooks")
+                        .and_then(serde_json::Value::as_array)
+                        .map_or(0, Vec::len);
+                    Some(Outcome::done(format!(
+                        "Webhook added — {count} webhook(s) configured"
+                    )))
+                }
+                Some(Err(error)) => Some(Outcome::failed(format!("add webhook failed: {error}"))),
+                None => None,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = url;
+            None
+        }
+    }
+
+    fn remove_webhook(&self, url: &str) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let request = Request::NotificationsSet {
+                add_webhook: None,
+                remove_webhook: Some(url.trim().to_string()),
+                clear_webhooks: None,
+            };
+            match self.notifications_request(&request) {
+                Some(Ok(value)) => {
+                    let count = value
+                        .pointer("/config/webhooks")
+                        .and_then(serde_json::Value::as_array)
+                        .map_or(0, Vec::len);
+                    Some(Outcome::done(format!(
+                        "Webhook removed — {count} webhook(s) configured"
+                    )))
+                }
+                Some(Err(error)) => {
+                    Some(Outcome::failed(format!("remove webhook failed: {error}")))
+                }
+                None => None,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = url;
+            None
+        }
+    }
+
+    fn test_notification(&self) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let request = Request::NotifyTest { kind: None };
+            match self.notifications_request(&request) {
+                Some(Ok(value)) => {
+                    let matched = value["matched"].as_u64().unwrap_or(0);
+                    let delivered = value["delivered"].as_u64().unwrap_or(0);
+                    let failed = value["failed"].as_u64().unwrap_or(0);
+                    if matched == 0 {
+                        Some(Outcome::failed(
+                            "No webhooks configured — add one to receive alerts".to_string(),
+                        ))
+                    } else if failed == 0 {
+                        Some(Outcome::done(format!(
+                            "Test alert sent: {delivered} delivered, 0 failed"
+                        )))
+                    } else {
+                        Some(Outcome::failed(format!(
+                            "Test alert: {delivered} delivered, {failed} failed"
+                        )))
+                    }
+                }
+                Some(Err(error)) => Some(Outcome::failed(format!("test alert failed: {error}"))),
+                None => None,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     fn cancel_backup(&self) -> Option<String> {
         #[cfg(unix)]
         {
@@ -582,6 +702,16 @@ pub fn default_vault_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("limnium.vault"))
 }
 
+/// Prefer the daemon for `vault`; fall back to the labelled sample
+/// client when unreachable.
+#[must_use]
+pub fn connect_vault(vault: &Path) -> Box<dyn VaultClient> {
+    if let Some(client) = DaemonClient::connect(vault) {
+        return Box::new(client);
+    }
+    Box::new(MockClient)
+}
+
 /// Prefer the daemon; fall back to sample data when it is unreachable.
 #[must_use]
 pub fn pick() -> (Box<dyn VaultClient>, bool) {
@@ -590,6 +720,19 @@ pub fn pick() -> (Box<dyn VaultClient>, bool) {
         return (Box::new(client), false);
     }
     (Box::new(MockClient), true)
+}
+
+/// Resolve the active vault directory: `$LIMNIUM_VAULT` wins (env
+/// override for tests/scripts), then the persisted app preference,
+/// then the default vault dir.
+#[must_use]
+pub fn resolve_vault_dir(prefs_vault: Option<&str>) -> PathBuf {
+    if let Some(env_vault) = std::env::var_os("LIMNIUM_VAULT") {
+        return PathBuf::from(env_vault);
+    }
+    prefs_vault
+        .filter(|path| !path.trim().is_empty())
+        .map_or_else(default_vault_dir, PathBuf::from)
 }
 
 /// Map the daemon's cost report onto the Costs screen view-model:

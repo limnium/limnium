@@ -22,6 +22,7 @@ mod journal;
 pub mod locator;
 mod lock;
 mod multihost;
+pub mod notify;
 pub mod parity;
 pub mod pit;
 pub mod policy;
@@ -80,6 +81,13 @@ pub use locator::{
     HttpRangeLocator, LocalFileLocator, LocateError, LocatorRegistry, LocatorSlabSource,
     LocatorStatsSnapshot, MockDeepArchiveLocator, MockDeepArchiveStats, RestoreJobState,
     RestoreJournal, RestoreJournalEntry, TieredLocator,
+};
+pub use notify::{
+    deliver_record, is_low_space_error, load_alerts, push_alert, redact_webhook_url, save_alerts,
+    summarize_webhooks, validate_webhook_url, webhook_body, webhook_payload, AlertEvent, AlertKind,
+    AlertRecord, DeliveryOutcome, HttpWebhookTransport, NotificationConfig, WebhookConfig,
+    WebhookSummary, WebhookTransport, ALERTS_FILE, ALERTS_SCHEMA, MAX_ALERT_HISTORY,
+    WEBHOOK_SCHEMA,
 };
 pub use parity::{ParityCreateReport, RepairReport};
 pub use pit::{DiffChange, DiffEntry, DiffReport, LsReport, SyncReport};

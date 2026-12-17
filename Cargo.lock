@@ -3323,6 +3323,7 @@ dependencies = [
  "gpui",
  "limnium-cli",
  "limnium-core",
+ "serde",
  "serde_json",
 ]
 
