@@ -8,7 +8,8 @@
 use std::collections::BTreeMap;
 
 use limnium_cli::config::DaemonConfig;
-use limnium_core::RetentionPolicy;
+use limnium_core::search::{PathHistoryReport, SearchQuery, SearchReport};
+use limnium_core::{DiffReport, DrillReport, RetentionPolicy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -692,6 +693,43 @@ pub fn home_dir() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+/// One GUI restore-drill request (`Request::Drill`, #112). `Default`
+/// mirrors the CLI defaults (latest snapshot, the core seed/sample
+/// constants, no RPO/RTO target).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrillRequest {
+    pub seq: Option<u64>,
+    pub seed: u64,
+    pub sample: usize,
+    pub rpo_target_ms: Option<u64>,
+    pub rto_target_ms: Option<u64>,
+}
+
+impl Default for DrillRequest {
+    fn default() -> Self {
+        Self {
+            seq: None,
+            seed: limnium_core::DEFAULT_DRILL_SEED,
+            sample: limnium_core::DEFAULT_DRILL_SAMPLE,
+            rpo_target_ms: None,
+            rto_target_ms: None,
+        }
+    }
+}
+
+impl DrillRequest {
+    /// "Run Drill Now": latest snapshot, CLI defaults, and the daemon's
+    /// configured RPO as the compliance target (no target when RPO is
+    /// manual / zero).
+    #[must_use]
+    pub fn for_schedule(rpo_secs: u64) -> Self {
+        Self {
+            rpo_target_ms: (rpo_secs > 0).then(|| rpo_secs.saturating_mul(1_000)),
+            ..Self::default()
+        }
+    }
+}
+
 /// The client seam: live daemon IPC or the labelled offline sample.
 pub trait VaultClient {
     fn status(&self) -> VaultStatus;
@@ -771,6 +809,49 @@ pub trait VaultClient {
     }
     /// Send a test alert through the configured webhooks.
     fn test_notification(&self) -> Option<Outcome> {
+        None
+    }
+    /// Snapshot-wide search (#113, IPC `Request::Search`). `None` when
+    /// this client cannot search (offline sample data); `Some(Err)` is
+    /// the daemon's error text, `Some(Ok)` the ranked report.
+    fn search(&self, query: &SearchQuery) -> Option<Result<SearchReport, String>> {
+        let _ = query;
+        None
+    }
+    /// Content-aware version history of one path (#113, IPC
+    /// `Request::PathHistory`). `source`/`tag` narrow the snapshot set.
+    fn path_history(
+        &self,
+        path: &str,
+        source: Option<&str>,
+        tag: Option<&str>,
+    ) -> Option<Result<PathHistoryReport, String>> {
+        let _ = (path, source, tag);
+        None
+    }
+    /// Manifest diff between two snapshots, optionally under `path`
+    /// (#19/#113, IPC `Request::Diff`).
+    fn diff(&self, from: u64, to: u64, path: Option<&str>) -> Option<Result<DiffReport, String>> {
+        let _ = (from, to, path);
+        None
+    }
+    /// Single-path restore that distinguishes success from failure, used
+    /// for search preview copies (reveal/open) (#113, `Request::Restore`).
+    fn restore_version(
+        &self,
+        seq: u64,
+        path: &str,
+        to: &Path,
+        overwrite: bool,
+    ) -> Option<Result<String, String>> {
+        let _ = (seq, path, to, overwrite);
+        None
+    }
+    /// Automated restore drill (#112, IPC `Request::Drill`). `None` when
+    /// this client cannot run one (offline sample data); `Some(Err)` is
+    /// the daemon's error text, `Some(Ok)` the core report.
+    fn run_drill(&self, request: &DrillRequest) -> Option<Result<DrillReport, String>> {
+        let _ = request;
         None
     }
     /// True when this client serves sample data (daemon unreachable).
@@ -1497,5 +1578,39 @@ mod tests {
         assert!(!info.sections.is_empty());
         assert!(client.apply_policy().is_none());
         assert!(client.reload_policy().is_none());
+    }
+
+    #[test]
+    fn drill_request_defaults_match_core_and_use_schedule_rpo() {
+        let default = DrillRequest::default();
+        assert_eq!(default.seq, None);
+        assert_eq!(default.seed, limnium_core::DEFAULT_DRILL_SEED);
+        assert_eq!(default.sample, limnium_core::DEFAULT_DRILL_SAMPLE);
+        assert_eq!(default.rpo_target_ms, None);
+        assert_eq!(default.rto_target_ms, None);
+        let scheduled = DrillRequest::for_schedule(300);
+        assert_eq!(scheduled.rpo_target_ms, Some(300_000));
+        assert_eq!(scheduled.sample, limnium_core::DEFAULT_DRILL_SAMPLE);
+        assert_eq!(DrillRequest::for_schedule(0).rpo_target_ms, None);
+        assert_eq!(
+            DrillRequest::for_schedule(86_400).rpo_target_ms,
+            Some(86_400_000)
+        );
+    }
+
+    #[test]
+    fn mock_client_cannot_search_diff_or_drill_offline() {
+        let client = MockClient;
+        let query = SearchQuery {
+            query: "thesis".to_string(),
+            ..SearchQuery::default()
+        };
+        assert!(client.search(&query).is_none());
+        assert!(client.path_history("docs/thesis.ch", None, None).is_none());
+        assert!(client.diff(1, 2, Some("docs/thesis.ch")).is_none());
+        assert!(client
+            .restore_version(1, "docs/thesis.ch", Path::new("/tmp/preview"), true)
+            .is_none());
+        assert!(client.run_drill(&DrillRequest::default()).is_none());
     }
 }

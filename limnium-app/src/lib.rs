@@ -3,12 +3,14 @@
 
 pub mod client;
 pub mod diagnostics_ui;
+pub mod drill_ui;
 pub mod geometry;
 pub mod model;
 pub mod onboarding;
 pub mod plan;
 pub mod prefs;
 pub mod screens;
+pub mod search_ui;
 pub mod self_test;
 pub mod shortcuts;
 pub mod theme;

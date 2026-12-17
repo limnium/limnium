@@ -101,6 +101,25 @@ The screen you never have to open — glanceable protection status.
 CLI parity: `limnium status`, `limnium --daemon backup`,
 `limnium --daemon cancel`.
 
+**Restore fire drill (#112).** The Overview also carries the restore-drill
+panel: **Run Drill Now** sends `Request::Drill` (latest snapshot, the core
+default seed/sample, the daemon's configured RPO as the compliance target;
+CLI twin `limnium drill`). The last result is saved app-locally per vault
+(`app-drill.json`, a sibling of the app prefs file) and shows the PASS/FAIL
+verdict, snapshot, RPO age/target compliance, RTO duration/target, drops
+verified, bytes, scratch cleanup, and per-file PASS/FAIL rows with errors.
+**Export Report…** opens the native save panel
+(`App::prompt_for_new_path`) with JSON / HTML / Text chosen by the format
+pills — JSON is the exact core `DrillReport` shape (`limnium drill --json`
+parity), HTML is self-contained with every untrusted string escaped, and
+Text is the human compliance summary. Recent drill alerts from the alert
+center (scheduled drills raise an `audit_anomaly` with `phase: drill` on
+failure) are listed in the same panel. Drills are read-only: the vault is
+never mutated and the scratch restore is removed. The export is the
+unsigned core `DrillReport` evidence (measured daemon timestamps); no
+signature or PDF rendering is fabricated — signing/anchoring is a separate
+feature.
+
 ### 3.2 Timeline
 
 The Time-Machine star-field, done as data (#26).
@@ -129,6 +148,25 @@ The Time-Machine star-field, done as data (#26).
   keyboard arrows step snapshot-by-snapshot.
 
 CLI parity: `limnium snapshots` (all files), `limnium versions <path>` (this file).
+
+**Snapshot-wide search & time travel (shipped, #113).** The Timeline
+carries the search panel above the chart: a query box, `Metadata` and
+`Content` opt-in toggles (filename + path always match; `Include secrets`
+appears with Content as an explicit opt-in), and filters for source, tag,
+extension, inclusive snapshot sequence range, and limit. Results show the
+ranked hit path, matched fields, change type, size/delta, source, and the
+snapshot ids/times holding each version run. Selecting a result loads its
+content-aware version history (`Request::PathHistory`, CLI `limnium
+versions <path> --history`) with per-version **Restore…** (jumps to the
+Restore browser with snapshot and row preselected), **Compare previous**
+(`Request::Diff`, CLI `limnium diff`), **Reveal in Finder**
+(`cx.reveal_path`), and **Open** (`cx.open_with_system`); the last two
+first restore that single version to a deterministic preview copy under
+`~/Limnium Restore/preview/snapshot-<seq>/…` (never a write into the
+vault). **Show in Timeline** preselects the path for the per-file chart.
+`⌘F`/`Ctrl+F` focuses the search box, `Enter` runs the search, and `Esc`
+clears the form, results, and detail. Offline sample data never fabricates
+search results or history — the panel states that `limniumd` is needed.
 
 ### 3.3 Storage explorer
 
@@ -390,10 +428,11 @@ cross-fades ≤ 100 ms.
 | Keys | Action |
 |---|---|
 | `⌘1…7` (macOS; `Ctrl+1…7` fallback) | Jump to Overview, Timeline, Explore, Restore, Review, Costs, Settings |
+| `⌘F` (macOS; `Ctrl+F` fallback) | Focus the Timeline search box (#113) |
 | `Tab` / `Shift+Tab` | Move focus to the next / previous focus stop (paint order: sidebar, then content) |
-| `Enter` / `Space` | Activate the focused control or row (GPUI keyboard click) |
-| `Esc` | Close the restore sheet; when no sheet is open, clear the toast |
-| unmodified keys in a path field | edit the field (chords are ignored by the field and handled by the shell) |
+| `Enter` / `Space` | Activate the focused control or row (GPUI keyboard click); `Enter` in the search box or a filter runs the search |
+| `Esc` | Close the restore sheet; when no sheet is open, clear the toast; then clear the search form/results/detail (#113) |
+| unmodified keys in a path or search field | edit the field (chords are ignored by the field and handled by the shell) |
 
 - Shell shortcuts are handled on the focused shell root (`on_key_down` on
   the `app-root` with a root `FocusHandle`), so they work whether focus is
@@ -423,9 +462,34 @@ element role/label API). Mitigations applied in the app:
 - The explorer list is the linear, text-labelled twin of the sunburst map.
 - Native folder pickers use the platform dialog (VoiceOver-native) with a
   prompt label.
+- Search hits, version rows, and drill per-file rows are text-labelled and
+  never encode state by color alone (matched fields, `added`/`changed`,
+  `PASS`/`FAIL`, `RPO breach`, `RTO ok` are all words).
 
 True AX-tree/VoiceOver exposure remains an upstream GPUI gap; re-check
 when the pinned GPUI version is upgraded.
+
+### 6.7 Platform integration limits (Finder / Spotlight / Quick Look, #113)
+
+GPUI 0.2.2 exposes `App::reveal_path` and `App::open_with_system`; it has
+no Finder File Provider API, no Spotlight importer API, and no Quick Look
+panel API. The app therefore:
+
+- reveals a **restored preview copy** (never the vault itself) in Finder
+  via `cx.reveal_path`, and opens it with the system default app via
+  `cx.open_with_system` — labelled as preview copies under
+  `~/Limnium Restore/preview/snapshot-<seq>/…`. The restore is a single
+  `Request::Restore { path }` over daemon IPC (CLI twin: `limnium restore
+  <seq> --path <path> --to <dir>`), so cold-tier retrieval rules and cost
+  ceilings still apply.
+- does not claim Quick Look panel support: no `qlmanage` subprocess is
+  spawned (no-subprocess product rule) and no Objective-C FFI is added
+  (`unsafe` denied); **Open** hands the file to the platform handler.
+- does not ship a Finder File Provider extension or Spotlight importer —
+  those require a separately entitled, sandboxed, notarized extension
+  bundle and remain the documented platform roadmap item (strictly
+  read-only, local-only, content indexing off unless explicitly enabled
+  with the same secret exclusions as `limnium find --content`).
 
 ### 6.3 Contrast (WCAG AA ≥ 4.5:1 for text)
 
@@ -477,6 +541,15 @@ and the sunburst centre control is 76 pt.
 - [x] Unit tests: shortcut mapping (`shortcuts`), restore
   conflict/destination resolution (`plan`), mock restore signature
   (`model`), contrast (`theme`).
+- [x] Timeline search panel (#113): `⌘F`/`Ctrl+F` focus, `Enter` run,
+  `Esc` clear, focus rings, 28 pt hit targets; results → version history →
+  diff / Restore / Timeline preselect; preview-copy Reveal/Open; honest
+  offline errors; pure helpers tested in `search_ui`.
+- [x] Overview restore-drill panel (#112): last drill report persisted
+  app-locally per vault, RPO/RTO compliance, per-file pass/fail, Run Drill
+  Now over IPC, JSON/HTML/Text compliance export via the native save
+  panel, recent drill alerts from the alert center; pure helpers and
+  store tested in `drill_ui`.
 
 ## 7. CLI parity table (feature-parity law)
 
@@ -497,6 +570,13 @@ and the sunburst centre control is 76 pt.
 | Settings — retention (read-only) | `limnium retention`, `limnium prune --dry-run` |
 | Settings — providers / costs | `limnium costs` |
 | Settings — vault / daemon | `limnium status`, `limnium daemon status` |
+| Timeline search (query, metadata/content, filters) | `limnium find` / `limnium search` (same `SearchQuery`: `--metadata`, `--content`, `--include-secrets`, `--source`, `--tag`, `--extension`, `--from`/`--to`, `--limit`), or `--daemon find …` for the daemon IPC path (`Request::Search`) |
+| Search result version history | `limnium versions <path> --history [--source P] [--tag T]` (`Request::PathHistory`) |
+| Compare previous version | `limnium diff <from> <to> --path <path>` (`Request::Diff`) |
+| Reveal in Finder / Open preview copy | `limnium restore <seq> --path <path> --to <preview dir>` (restores one version to `~/Limnium Restore/preview/snapshot-<seq>/…`; reveal/open is OS-only) |
+| Restore drill panel | `limnium drill [--sample N] [--rpo-target 5m] [--rto-target 1m] [--json]` (`Request::Drill`; `--daemon drill` over IPC) |
+| Drill compliance export | `limnium drill --json` (exact core `DrillReport`); HTML/Text are app-local renderings of the same report |
+| Search / drill offline states | same CLI commands against the vault directly; the app never fabricates results from sample data |
 | First-run onboarding — vault init/open | `limnium init [--recipient <hex>]` |
 | First-run onboarding — sources / RPO | `limnium schedule --source <dir> --rpo <literal>` (or `--daemon schedule …` when connected) |
 | First-run onboarding — encryption identity / signing key | `limnium key generate [--out]`, `limnium key generate-signing [--out]`, `limnium key add <pub> --identity <file>`, `limnium schedule --signing-key <pem>` |
@@ -539,8 +619,14 @@ labelled everywhere. Issue #92 added the native folder pickers, the
 restore destination / Skip–Overwrite conflict controls, `⌘1…7` (and
 Ctrl fallback) screen navigation, Tab focus order, visible focus states,
 Esc dismissal, the 28 pt hit-target floor and the contrast audit (§6).
-Human visual/pixel review is issue #60; GPUI
-Windows/Linux maturity remains a platform follow-up.
+Issue #113 added the Timeline snapshot search / time-travel panel over
+`Request::Search` / `Request::PathHistory` / `Request::Diff` and
+`Request::Restore` preview copies; issue #112 added the Overview restore
+drill panel over `Request::Drill` with app-local last-drill persistence and
+JSON/HTML/Text compliance export. Finder File Provider / Spotlight and a
+Quick Look panel API remain GPUI/platform gaps (§6.7). Human visual/pixel
+review is issue #60; GPUI Windows/Linux maturity remains a platform
+follow-up.
 
 **Onboarding, alerting, diagnostics wiring** (#91, #107): the GPUI app
 opens a first-run **onboarding wizard** (vault init/open → sources →

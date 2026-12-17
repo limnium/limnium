@@ -10,11 +10,12 @@ use gpui::{
     Window,
 };
 
+use crate::drill_ui::ReportFormat;
 use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout};
 use crate::model::{
-    expand_home, rpo_literal, Decisions, Health, NodeKind, Outcome, Policy, PolicyInfo, Provenance,
-    RestoreListing, ReviewCluster, ReviewSummary, Screen, Settings, SnapshotInfo, TreeNode,
-    Variant, VaultClient, VaultStatus, RPO_CHOICES,
+    expand_home, rpo_literal, Decisions, DrillRequest, Health, NodeKind, Outcome, Policy,
+    PolicyInfo, Provenance, RestoreListing, ReviewCluster, ReviewSummary, Screen, Settings,
+    SnapshotInfo, TreeNode, Variant, VaultClient, VaultStatus, RPO_CHOICES,
 };
 use crate::onboarding::{
     finish_onboarding, probe_vault, reopen_onboarding, should_show_onboarding, skip_onboarding,
@@ -25,6 +26,7 @@ use crate::plan::{
     PathInputEdit, RestoreConflict, RestoreSelection,
 };
 use crate::prefs::AppPrefs;
+use crate::search_ui::{SearchField, SearchForm};
 use crate::shortcuts::{shortcut_for, KeyChord, Shortcut};
 use crate::theme::{
     accent_gradient, backdrop, card_bg, dim, hero_bg, ACCENT, BG, BORDER, BORDER_HI, CARD, DANGER,
@@ -41,9 +43,9 @@ const PICK_IDENTITY_PROMPT: &str = "Choose Identity File";
 
 /// Keyboard hint shown in the status bar (macOS shows ⌘, elsewhere Ctrl).
 const KEYBOARD_HINT: &str = if cfg!(target_os = "macos") {
-    "⌘1…8 screens · Tab focus · Esc close"
+    "⌘1…8 screens · ⌘F search · Tab focus · Esc close"
 } else {
-    "Ctrl+1…8 screens · Tab focus · Esc close"
+    "Ctrl+1…8 screens · Ctrl+F search · Tab focus · Esc close"
 };
 
 /// Mutable state of the first-run onboarding wizard (#91).
@@ -115,6 +117,22 @@ pub struct LimniumApp {
     /// when the previously focused control disappears on navigation.
     root_focus: FocusHandle,
     nav_focus: [FocusHandle; 8],
+    /// Snapshot-wide search / time-travel state (#113).
+    search_form: SearchForm,
+    search_focus: FocusHandle,
+    search_filter_focus: [FocusHandle; 6],
+    search_report: Option<limnium_core::SearchReport>,
+    search_error: Option<String>,
+    search_selected: Option<usize>,
+    history_report: Option<limnium_core::PathHistoryReport>,
+    history_error: Option<String>,
+    diff_report: Option<limnium_core::DiffReport>,
+    diff_error: Option<String>,
+    preview_result: Option<String>,
+    /// Last restore-drill report (app-local store) + export format (#112).
+    drill_report: Option<limnium_core::DrillReport>,
+    drill_error: Option<String>,
+    drill_format: ReportFormat,
     decisions: Decisions,
     /// Policy screen: confirmation step before applying the resolved policy.
     policy_confirm: bool,
@@ -125,6 +143,13 @@ pub struct LimniumApp {
 enum ModePane {
     Timeline,
     Explorer,
+}
+
+/// What a search-result preview copy is handed to (#113).
+#[derive(Clone, Copy)]
+enum PreviewAction {
+    Reveal,
+    Open,
 }
 
 impl LimniumApp {
@@ -144,6 +169,10 @@ impl LimniumApp {
         let webhook_focus = cx.focus_handle().tab_stop(true);
         let wizard_focus = cx.focus_handle().tab_stop(true);
         let restore_dest_focus = cx.focus_handle().tab_stop(true);
+        let search_focus = cx.focus_handle().tab_stop(true);
+        let search_filter_focus: [FocusHandle; 6] =
+            std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let drill_report = crate::drill_ui::load_last_drill(&vault_dir);
         let onboarding = show_onboarding.then(|| OnboardingUi::new(&vault_dir));
         Self {
             client,
@@ -173,6 +202,20 @@ impl LimniumApp {
             diag_attempted: false,
             root_focus,
             nav_focus,
+            search_form: SearchForm::default(),
+            search_focus,
+            search_filter_focus,
+            search_report: None,
+            search_error: None,
+            search_selected: None,
+            history_report: None,
+            history_error: None,
+            diff_report: None,
+            diff_error: None,
+            preview_result: None,
+            drill_report,
+            drill_error: None,
+            drill_format: ReportFormat::Json,
             decisions: BTreeMap::new(),
             policy_confirm: false,
             toast: None,
@@ -183,15 +226,15 @@ impl LimniumApp {
 
     fn button(
         cx: &Context<Self>,
-        id: &'static str,
-        label: &'static str,
+        id: impl Into<SharedString>,
+        label: impl Into<String>,
         bg: Rgba,
         _fg: Rgba,
         on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
         let primary = bg == ACCENT;
         let base = div()
-            .id(id)
+            .id(id.into())
             .focusable()
             .tab_index(0)
             .cursor_pointer()
@@ -206,7 +249,7 @@ impl LimniumApp {
             .text_size(px(13.))
             .font_weight(FontWeight::SEMIBOLD)
             .on_click(cx.listener(move |this, ev, win, cx| on_click(this, ev, win, cx)))
-            .child(label.to_string());
+            .child(label.into());
         if primary {
             base.bg(accent_gradient())
                 .text_color(BG)
@@ -336,6 +379,37 @@ impl LimniumApp {
         col
     }
 
+    /// Generic selectable pill (search mode toggles, drill report format).
+    fn toggle_pill(
+        cx: &Context<Self>,
+        id: impl Into<SharedString>,
+        label: impl Into<String>,
+        selected: bool,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id.into())
+            .focusable()
+            .tab_index(0)
+            .cursor_pointer()
+            .rounded_full()
+            .px_3()
+            .py(px(6.))
+            .min_h(px(MIN_HIT))
+            .flex()
+            .items_center()
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+            .border_1()
+            .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
+            .text_color(if selected { FG } else { FG_MUTED })
+            .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
+            .focus(|s| s.border_color(ACCENT).text_color(FG).bg(dim(ACCENT, 0.2)))
+            .on_click(cx.listener(move |this, ev, win, cx| on_click(this, ev, win, cx)))
+            .child(label.into())
+    }
+
     fn mode_button(
         cx: &mut Context<Self>,
         id: &'static str,
@@ -393,18 +467,27 @@ impl LimniumApp {
     }
 
     /// Close the topmost dismissible layer: the restore sheet first, then
-    /// a toast. Returns `true` when something was dismissed.
+    /// a toast, then the search form/results (#113). Returns `true` when
+    /// something was dismissed.
     fn dismiss_top_layer(&mut self) -> bool {
         if self.restore_sheet {
             self.restore_sheet = false;
             return true;
         }
-        self.toast.take().is_some()
+        if self.toast.take().is_some() {
+            return true;
+        }
+        if self.search_has_state() {
+            self.reset_search();
+            return true;
+        }
+        false
     }
 
     /// App-level key handling: `⌘1…8` (Ctrl fallback) screen navigation,
-    /// `Esc` dismisses the sheet then the toast, `Tab`/`Shift+Tab` move
-    /// through the focus stops. Path inputs keep their own editing handler
+    /// `⌘F`/`Ctrl+F` focus the Timeline search box (#113), `Esc` dismisses
+    /// the sheet then toast then search, `Tab`/`Shift+Tab` move through
+    /// the focus stops. Path inputs keep their own editing handler
     /// (unmodified keys bubble here untouched and are ignored).
     fn on_app_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // The onboarding wizard owns the window while it is open.
@@ -425,6 +508,12 @@ impl LimniumApp {
                 cx.notify();
                 cx.stop_propagation();
             }
+            Some(Shortcut::FocusSearch) => {
+                self.navigate(Screen::Timeline, window);
+                window.focus(&self.search_focus);
+                cx.notify();
+                cx.stop_propagation();
+            }
             Some(Shortcut::Dismiss) => {
                 if self.dismiss_top_layer() {
                     cx.notify();
@@ -440,6 +529,276 @@ impl LimniumApp {
                 cx.stop_propagation();
             }
             None => {}
+        }
+    }
+
+    // ----- snapshot search & time travel (#113) ------------------------
+
+    fn reset_search(&mut self) {
+        self.search_form = SearchForm::default();
+        self.search_report = None;
+        self.search_error = None;
+        self.search_selected = None;
+        self.clear_search_detail();
+    }
+
+    fn clear_search_detail(&mut self) {
+        self.history_report = None;
+        self.history_error = None;
+        self.diff_report = None;
+        self.diff_error = None;
+        self.preview_result = None;
+    }
+
+    fn search_has_state(&self) -> bool {
+        let result_state = self.search_report.is_some()
+            || self.search_error.is_some()
+            || self.search_selected.is_some()
+            || self.history_report.is_some()
+            || self.history_error.is_some()
+            || self.diff_report.is_some()
+            || self.diff_error.is_some()
+            || self.preview_result.is_some();
+        self.search_form.has_state(result_state)
+    }
+
+    fn submit_search(&mut self) {
+        let query = match self.search_form.build_query() {
+            Ok(query) => query,
+            Err(error) => {
+                self.search_report = None;
+                self.search_error = Some(error);
+                self.search_selected = None;
+                self.clear_search_detail();
+                return;
+            }
+        };
+        match self.client.search(&query) {
+            Some(Ok(report)) => {
+                self.search_report = Some(report);
+                self.search_error = None;
+                self.search_selected = None;
+                self.clear_search_detail();
+            }
+            Some(Err(error)) => {
+                self.search_report = None;
+                self.search_selected = None;
+                self.search_error = Some(error);
+                self.clear_search_detail();
+            }
+            None => {
+                self.search_report = None;
+                self.search_selected = None;
+                let message = crate::search_ui::unavailable_message(
+                    self.client.offline(),
+                    "search snapshots",
+                );
+                self.search_error = Some(message);
+                self.clear_search_detail();
+            }
+        }
+    }
+
+    fn select_search_hit(&mut self, index: usize) {
+        let Some(path) = self
+            .search_report
+            .as_ref()
+            .and_then(|report| report.hits.get(index))
+            .map(|hit| hit.path.clone())
+        else {
+            return;
+        };
+        self.search_selected = Some(index);
+        self.clear_search_detail();
+        let source = self.search_form.source.trim().to_string();
+        let tag = self.search_form.tag.trim().to_string();
+        let outcome = self.client.path_history(
+            &path,
+            (!source.is_empty()).then_some(source.as_str()),
+            (!tag.is_empty()).then_some(tag.as_str()),
+        );
+        match outcome {
+            Some(Ok(report)) => {
+                self.history_report = Some(report);
+                self.history_error = None;
+            }
+            Some(Err(error)) => {
+                self.history_report = None;
+                self.history_error = Some(error);
+            }
+            None => {
+                self.history_report = None;
+                self.history_error = Some(crate::search_ui::unavailable_message(
+                    self.client.offline(),
+                    "load version history",
+                ));
+            }
+        }
+    }
+
+    fn compare_version(&mut self, index: usize) {
+        let pair = self.history_report.as_ref().and_then(|history| {
+            crate::search_ui::diff_pair(history, index)
+                .map(|(from, to)| (from, to, history.path.clone()))
+        });
+        let Some((from, to, path)) = pair else {
+            self.diff_report = None;
+            self.diff_error = Some("No previous version of this path to compare".to_string());
+            return;
+        };
+        match self.client.diff(from, to, Some(&path)) {
+            Some(Ok(report)) => {
+                self.diff_report = Some(report);
+                self.diff_error = None;
+            }
+            Some(Err(error)) => {
+                self.diff_report = None;
+                self.diff_error = Some(error);
+            }
+            None => {
+                self.diff_report = None;
+                self.diff_error = Some(crate::search_ui::unavailable_message(
+                    self.client.offline(),
+                    "diff snapshots",
+                ));
+            }
+        }
+    }
+
+    /// Select `path` in snapshot `seq` in the Restore browser.
+    fn preselect_restore_path(&mut self, seq: u64, path: &str) -> bool {
+        let listing = self.client.restore_listing(seq);
+        let Some(index) = listing.rows.iter().position(|row| row.name == path) else {
+            return false;
+        };
+        self.restore_snapshot = Some(seq);
+        self.restore_selected.clear();
+        self.restore_selected.insert(index);
+        self.restore_sheet = false;
+        self.restore_conflict = RestoreConflict::Skip;
+        true
+    }
+
+    fn jump_to_timeline_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.tl_path = Some(path.to_string());
+        self.tl_file_mode = true;
+        self.tl_selected = None;
+        self.navigate(Screen::Timeline, window);
+        cx.notify();
+    }
+
+    /// Restore a single version to a deterministic preview copy and hand
+    /// it to Finder (`reveal_path`) or the system default app
+    /// (`open_with_system`). GPUI 0.2.2 exposes no Quick Look panel API,
+    /// so "Open" uses the platform's default handler.
+    fn preview_version(
+        &mut self,
+        action: PreviewAction,
+        seq: u64,
+        path: &str,
+        kind: NodeKind,
+        cx: &mut Context<Self>,
+    ) {
+        let home = crate::model::home_dir().unwrap_or_else(std::env::temp_dir);
+        let preview_root = crate::search_ui::preview_root(&home);
+        let local = crate::search_ui::preview_local_path(&preview_root, seq, path);
+        let dest = crate::search_ui::preview_dest_dir(&preview_root, seq, path, kind);
+        match self.client.restore_version(seq, path, &dest, true) {
+            Some(Ok(message)) => {
+                if !local.exists() {
+                    let text = format!(
+                        "Preview restore reported success but {} was not created",
+                        local.display()
+                    );
+                    self.preview_result = Some(text.clone());
+                    self.toast = Some(text.into());
+                    return;
+                }
+                match action {
+                    PreviewAction::Reveal => {
+                        cx.reveal_path(&local);
+                        self.preview_result = Some(format!(
+                            "Revealed preview copy of {path} from snapshot #{seq} at {} ({message})",
+                            local.display()
+                        ));
+                    }
+                    PreviewAction::Open => {
+                        cx.open_with_system(&local);
+                        self.preview_result = Some(format!(
+                            "Opened preview copy of {path} from snapshot #{seq} with the system default app ({message})"
+                        ));
+                    }
+                }
+                self.toast = Some(format!("Preview copy at {}", local.display()).into());
+            }
+            Some(Err(error)) => {
+                self.preview_result = Some(format!("Preview restore failed: {error}"));
+                self.toast = Some(format!("Preview restore failed: {error}").into());
+            }
+            None => {
+                let text = crate::search_ui::unavailable_message(
+                    self.client.offline(),
+                    "restore a preview copy",
+                );
+                self.preview_result = Some(text.clone());
+                self.toast = Some(text.into());
+            }
+        }
+    }
+
+    fn on_search_query_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        match edit_path_input(
+            &self.search_form.query,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                self.search_form.query = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                self.submit_search();
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
+        }
+    }
+
+    fn on_search_field_key(
+        &mut self,
+        field: SearchField,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        let current = field.get(&self.search_form).to_string();
+        match edit_path_input(
+            &current,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                *field.get_mut(&mut self.search_form) = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                self.submit_search();
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
         }
     }
 
@@ -476,6 +835,9 @@ impl LimniumApp {
         let _ = self.prefs.save();
         self.diag_panel = None;
         self.diag_attempted = false;
+        self.drill_report = crate::drill_ui::load_last_drill(&self.vault_dir);
+        self.drill_error = None;
+        self.reset_search();
     }
 
     fn wizard_initialize_vault(&mut self) {
@@ -1811,6 +2173,1007 @@ impl LimniumApp {
         }
     }
 
+    // ----- restore fire drill (#112) ----------------------------------
+
+    fn run_drill_now(&mut self, rpo_secs: u64) {
+        let request = DrillRequest::for_schedule(rpo_secs);
+        match self.client.run_drill(&request) {
+            Some(Ok(report)) => {
+                let saved = crate::drill_ui::save_last_drill(&self.vault_dir, &report);
+                let headline = crate::drill_ui::drill_headline(&report);
+                let verdict = if report.passed { "passed" } else { "failed" };
+                self.drill_error = None;
+                self.drill_report = Some(report);
+                let message = match saved {
+                    Ok(()) => format!("Restore drill {verdict} — {headline}"),
+                    Err(error) => format!(
+                        "Restore drill {verdict} — {headline} (last-drill store failed: {error})"
+                    ),
+                };
+                self.toast = Some(message.into());
+            }
+            Some(Err(error)) => {
+                self.drill_error = Some(error.clone());
+                self.toast = Some(format!("Restore drill failed to run: {error}").into());
+            }
+            None => {
+                let message = crate::search_ui::unavailable_message(
+                    self.client.offline(),
+                    "run a restore drill",
+                );
+                self.drill_error = Some(message.clone());
+                self.toast = Some(message.into());
+            }
+        }
+    }
+
+    /// Export the last drill report via the native save panel
+    /// (`prompt_for_new_path`) in the selected format (#112).
+    fn export_drill_report(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = self.drill_report.clone() else {
+            self.toast = Some("Run a drill first — no report to export".into());
+            return;
+        };
+        let format = self.drill_format;
+        let contents = format.render(&report);
+        let suggested = format.suggested_filename();
+        let directory = crate::model::home_dir().unwrap_or_else(std::env::temp_dir);
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(path))) => {
+                let result = std::fs::write(&path, contents).map(|()| path);
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(path) => {
+                            this.toast =
+                                Some(format!("Drill report written to {}", path.display()).into());
+                        }
+                        Err(error) => {
+                            this.toast =
+                                Some(format!("Export drill report failed: {error}").into());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.toast = Some(format!("Save panel failed: {error}").into());
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) | Err(_) => {}
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_drill_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let offline = self.client.offline();
+        let alerts = crate::drill_ui::drill_alerts(&self.client.notifications().alerts);
+        let rpo_secs = self.client.status().rpo_secs;
+        let mut panel = Self::panel("Restore fire drill");
+        panel = panel.child(Self::hint(
+            "Restores a deterministic sample of files into an isolated scratch directory outside the vault, verifies BLAKE3 content and metadata against the snapshot manifest, reports RPO/RTO timing, and removes the scratch copy. The drill never mutates the vault.".to_string(),
+        ));
+        if offline {
+            panel = panel.child(Self::hint(
+                "Sample data — connect limniumd to run a restore drill and export compliance evidence.".to_string(),
+            ));
+        }
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Self::button(
+                cx,
+                "drill-run",
+                "Run Drill Now",
+                ACCENT,
+                BG,
+                move |this, _, _, cx| {
+                    this.run_drill_now(rpo_secs);
+                    cx.notify();
+                },
+            ));
+        for format in ReportFormat::ALL {
+            actions = actions.child(Self::toggle_pill(
+                cx,
+                SharedString::from(format!("drill-fmt-{}", format.extension())),
+                format.label(),
+                self.drill_format == format,
+                move |this, _, _, cx| {
+                    this.drill_format = format;
+                    cx.notify();
+                },
+            ));
+        }
+        actions = actions.child(Self::button(
+            cx,
+            "drill-export",
+            "Export Report…",
+            MUTED,
+            FG,
+            |this, _, _, cx| {
+                this.export_drill_report(cx);
+            },
+        ));
+        panel = panel.child(actions);
+        if let Some(error) = self.drill_error.clone() {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("Restore drill: {error}")),
+            );
+        }
+        if let Some(report) = self.drill_report.clone() {
+            panel = panel.child(Self::hint(format!(
+                "Last drill saved app-locally for this vault · export format {}",
+                self.drill_format.label()
+            )));
+            panel = panel.child(Self::render_drill_report(&report));
+        } else if !offline {
+            panel = panel.child(Self::hint(
+                "No restore drill has been run from this app yet — run one now, or let limniumd's scheduled drill raise an alert on failure.".to_string(),
+            ));
+        }
+        if alerts.is_empty() {
+            panel = panel.child(Self::hint(
+                "No drill alerts recorded — scheduled drills raise an audit_anomaly alert only when they fail.".to_string(),
+            ));
+        } else {
+            panel = panel.child(Self::section_label("RECENT DRILL ALERTS"));
+            for alert in alerts.iter().take(5) {
+                let tone = match alert.kind {
+                    limnium_core::AlertKind::SnapshotSuccess => OK,
+                    limnium_core::AlertKind::SnapshotFailure => DANGER,
+                    limnium_core::AlertKind::AtRisk | limnium_core::AlertKind::LowSpace => WARN,
+                    limnium_core::AlertKind::AuditAnomaly => SIMILAR,
+                    limnium_core::AlertKind::Test => ACCENT,
+                };
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .rounded_lg()
+                        .px_4()
+                        .py_2()
+                        .bg(dim(BG, 0.35))
+                        .border_1()
+                        .border_color(BORDER)
+                        .child(Self::chip(alert.kind.title(), tone))
+                        .child(
+                            div()
+                                .flex_grow()
+                                .text_size(px(12.))
+                                .text_color(FG_SOFT)
+                                .child(alert.message.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(FG_FAINT)
+                                .child(limnium_cli::fmtutil::fmt_time(alert.ts_ms)),
+                        ),
+                );
+            }
+        }
+        panel.child(Self::hint(
+            "CLI parity: limnium drill [--sample N] [--rpo-target 5m] [--rto-target 1m] [--json]"
+                .to_string(),
+        ))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_drill_report(report: &limnium_core::DrillReport) -> Div {
+        let (verdict, tone) = if report.passed {
+            ("PASS", OK)
+        } else {
+            ("FAIL", DANGER)
+        };
+        let mut col = div().flex().flex_col().gap_3();
+        col = col.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Self::chip(verdict, tone))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(FG)
+                        .child(crate::drill_ui::drill_headline(report)),
+                )
+                .child(div().text_size(px(11.)).text_color(FG_FAINT).child(format!(
+                    "ran {} → {}",
+                    limnium_cli::fmtutil::fmt_time(report.started_ms),
+                    limnium_cli::fmtutil::fmt_time(report.finished_ms),
+                ))),
+        );
+        col = col.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .child(Self::detail_stat(
+                    "SNAPSHOT",
+                    format!(
+                        "#{} · {}",
+                        report.snapshot,
+                        limnium_cli::fmtutil::fmt_time(report.snapshot_created_ms)
+                    ),
+                    FG,
+                ))
+                .child(Self::detail_stat(
+                    "RPO",
+                    crate::drill_ui::rpo_summary(report),
+                    if report.rpo_compliant { OK } else { DANGER },
+                ))
+                .child(Self::detail_stat(
+                    "RTO",
+                    crate::drill_ui::rto_summary(report),
+                    if report.rto_ok { OK } else { DANGER },
+                ))
+                .child(Self::detail_stat(
+                    "DROPS",
+                    format!("{} / {}", report.drops_verified, report.drops_total),
+                    if report.drops_verified == report.drops_total {
+                        OK
+                    } else {
+                        DANGER
+                    },
+                ))
+                .child(Self::detail_stat(
+                    "BYTES",
+                    format!(
+                        "{} restored · {} verified",
+                        fmt_bytes(report.bytes_restored),
+                        fmt_bytes(report.bytes_verified)
+                    ),
+                    FG,
+                ))
+                .child(Self::detail_stat(
+                    "SAMPLE",
+                    format!(
+                        "seed {} · {} of {} regular file(s)",
+                        report.seed, report.files_selected, report.files_total
+                    ),
+                    FG_SOFT,
+                )),
+        );
+        col = col.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Self::chip(
+                    if report.scratch_cleaned {
+                        "scratch cleaned"
+                    } else {
+                        "scratch retained"
+                    },
+                    if report.scratch_cleaned { OK } else { WARN },
+                ))
+                .child(Self::chip(
+                    if report.rpo_compliant {
+                        "RPO compliant"
+                    } else {
+                        "RPO breach"
+                    },
+                    if report.rpo_compliant { OK } else { DANGER },
+                ))
+                .child(Self::chip(
+                    if report.rto_ok {
+                        "RTO ok"
+                    } else {
+                        "RTO breach"
+                    },
+                    if report.rto_ok { OK } else { DANGER },
+                )),
+        );
+        if let Some(error) = &report.error {
+            col = col.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(DANGER)
+                    .child(format!("Error: {error}")),
+            );
+        }
+        col = col.child(Self::section_label("PER-FILE RESULTS"));
+        if report.files.is_empty() {
+            col = col.child(Self::hint(
+                "No files were sampled — the snapshot has no regular files.".to_string(),
+            ));
+        }
+        for file in &report.files {
+            let tone = if file.passed { OK } else { DANGER };
+            let mut row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .rounded_lg()
+                .px_4()
+                .py_2()
+                .min_h(px(MIN_HIT))
+                .bg(dim(BG, 0.35))
+                .border_1()
+                .border_color(BORDER)
+                .child(Self::chip(if file.passed { "PASS" } else { "FAIL" }, tone))
+                .child(
+                    div()
+                        .flex_grow()
+                        .text_size(px(12.))
+                        .text_color(FG_SOFT)
+                        .child(file.path.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(FG_MUTED)
+                        .child(crate::drill_ui::drill_file_meta(file)),
+                );
+            if !file.errors.is_empty() {
+                row = row.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(DANGER)
+                        .child(file.errors.join("; ")),
+                );
+            }
+            col = col.child(row);
+        }
+        if let Some(scratch) = &report.scratch_path {
+            col = col.child(Self::hint(format!("Scratch copy kept at {scratch}")));
+        }
+        col
+    }
+
+    // ----- snapshot search & time travel rendering (#113) --------------
+
+    fn search_filter_field(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        label: &'static str,
+        field: SearchField,
+        placeholder: &'static str,
+        width: f32,
+    ) -> Div {
+        let focus = self.search_filter_focus[field.index()].clone();
+        let focus_click = focus.clone();
+        let raw = field.get(&self.search_form);
+        let empty = raw.trim().is_empty();
+        let text = if empty {
+            placeholder.to_string()
+        } else {
+            raw.to_string()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(FG_MUTED)
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .track_focus(&focus)
+                    .cursor(CursorStyle::IBeam)
+                    .w(px(width))
+                    .min_h(px(MIN_HIT))
+                    .rounded_lg()
+                    .px_3()
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .bg(BG)
+                    .border_1()
+                    .border_color(BORDER_HI)
+                    .text_color(if empty { FG_FAINT } else { FG })
+                    .focus(|s| s.border_color(ACCENT))
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.focus(&focus_click);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.on_search_field_key(field, event, window, cx);
+                    }))
+                    .child(text),
+            )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_search_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let offline = self.client.offline();
+        let mut panel = Self::panel("Search snapshots & time travel");
+        panel = panel.child(Self::hint(
+            "Search filenames and paths across every snapshot; enable Metadata or Content to widen the match. Hits show every snapshot and version run that contains a match.".to_string(),
+        ));
+        if offline {
+            panel = panel.child(Self::hint(
+                "Sample data — connect limniumd to search snapshots, load version history, and restore preview copies.".to_string(),
+            ));
+        }
+        let focus = self.search_focus.clone();
+        let focus_click = focus.clone();
+        let query_empty = self.search_form.query.is_empty();
+        let query_text = if query_empty {
+            "Search filenames and paths — or metadata/content when enabled".to_string()
+        } else {
+            self.search_form.query.clone()
+        };
+        let box_field = div()
+            .id("search-input")
+            .track_focus(&focus)
+            .cursor(CursorStyle::IBeam)
+            .flex_grow()
+            .min_h(px(MIN_HIT))
+            .rounded_lg()
+            .px_3()
+            .py(px(8.))
+            .text_size(px(13.))
+            .bg(BG)
+            .border_1()
+            .border_color(BORDER_HI)
+            .text_color(if query_empty { FG_FAINT } else { FG })
+            .focus(|s| s.border_color(ACCENT))
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.focus(&focus_click);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(Self::on_search_query_key))
+            .child(query_text);
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(box_field)
+                .child(Self::button(
+                    cx,
+                    "search-run",
+                    "Search",
+                    ACCENT,
+                    BG,
+                    |this, _, _, cx| {
+                        this.submit_search();
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "search-clear",
+                    "Clear",
+                    MUTED,
+                    FG,
+                    |this, _, _, cx| {
+                        this.reset_search();
+                        cx.notify();
+                    },
+                )),
+        );
+        let mut modes = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Self::chip("filename + path", ACCENT))
+            .child(Self::toggle_pill(
+                cx,
+                "search-meta",
+                "Metadata",
+                self.search_form.metadata,
+                |this, _, _, cx| {
+                    this.search_form.metadata = !this.search_form.metadata;
+                    cx.notify();
+                },
+            ))
+            .child(Self::toggle_pill(
+                cx,
+                "search-content",
+                "Content",
+                self.search_form.content,
+                |this, _, _, cx| {
+                    this.search_form.content = !this.search_form.content;
+                    cx.notify();
+                },
+            ));
+        if self.search_form.content {
+            modes = modes.child(Self::toggle_pill(
+                cx,
+                "search-secrets",
+                "Include secrets",
+                self.search_form.include_secrets,
+                |this, _, _, cx| {
+                    this.search_form.include_secrets = !this.search_form.include_secrets;
+                    cx.notify();
+                },
+            ));
+        }
+        panel = panel.child(modes);
+        if self.search_form.content {
+            panel = panel.child(Self::hint(if self.search_form.include_secrets {
+                "Content search reads bounded file prefixes locally and includes key/.env/credential paths (explicit opt-in). Nothing is uploaded and content is never cached.".to_string()
+            } else {
+                "Content search reads bounded file prefixes locally; key, .env, and credential paths are skipped unless Include secrets is on. Nothing is uploaded and content is never cached.".to_string()
+            }));
+        }
+        let mut filters = div().flex().flex_wrap().items_end().gap_3();
+        for (field, id, label, placeholder, width) in [
+            (
+                SearchField::Source,
+                "search-source",
+                "SOURCE",
+                "path prefix or glob",
+                190.0,
+            ),
+            (SearchField::Tag, "search-tag", "TAG", "exact tag", 130.0),
+            (
+                SearchField::Extension,
+                "search-ext",
+                "EXTENSION",
+                "e.g. md",
+                100.0,
+            ),
+            (
+                SearchField::SeqFrom,
+                "search-from",
+                "SNAPSHOT FROM",
+                "first seq",
+                110.0,
+            ),
+            (
+                SearchField::SeqTo,
+                "search-to",
+                "SNAPSHOT TO",
+                "last seq",
+                110.0,
+            ),
+            (SearchField::Limit, "search-limit", "LIMIT", "100", 80.0),
+        ] {
+            filters =
+                filters.child(self.search_filter_field(cx, id, label, field, placeholder, width));
+        }
+        panel = panel.child(filters);
+        panel = panel.child(Self::hint(
+            "Source is a path prefix or glob · tag is exact · snapshot range is inclusive sequence numbers · limit defaults to 100 · Enter runs the search · Esc clears · ⌘F focuses (Ctrl+F elsewhere).".to_string(),
+        ));
+        if let Some(error) = self.search_error.clone() {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("Search failed: {error}")),
+            );
+        }
+        if let Some(report) = self.search_report.clone() {
+            panel = panel.child(self.render_search_results(&report, cx));
+            panel = panel.child(self.render_search_detail(cx));
+        }
+        panel
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_search_results(
+        &mut self,
+        report: &limnium_core::SearchReport,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut col = div().flex().flex_col().gap_2();
+        col = col.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Self::section_label("Results"))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(FG_MUTED)
+                        .child(crate::search_ui::search_report_summary(report)),
+                ),
+        );
+        if let Some(content) = crate::search_ui::content_stats_line(report) {
+            col = col.child(Self::hint(content));
+        }
+        if report.hits.is_empty() {
+            col = col.child(Self::hint(format!(
+                "No matches for \"{}\" — try fewer filters or enable Metadata/Content.",
+                report.query
+            )));
+            return col;
+        }
+        for (index, hit) in report.hits.iter().enumerate() {
+            let selected = self.search_selected == Some(index);
+            let change_tone = match hit.change {
+                limnium_core::SearchChange::Added => OK,
+                limnium_core::SearchChange::Changed => SIMILAR,
+            };
+            let mut row = div()
+                .id(("search-hit", index))
+                .focusable()
+                .tab_index(0)
+                .cursor_pointer()
+                .rounded_lg()
+                .border_1()
+                .border_color(if selected { dim(ACCENT, 0.6) } else { BORDER })
+                .px_4()
+                .py_3()
+                .min_h(px(MIN_HIT))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .bg(if selected {
+                    dim(ACCENT, 0.10)
+                } else {
+                    dim(BG, 0.35)
+                })
+                .hover(|s| s.bg(MUTED))
+                .focus(|s| s.border_color(ACCENT).bg(dim(ACCENT, 0.12)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_search_hit(index);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(FG)
+                                .child(hit.path.clone()),
+                        )
+                        .child(Self::chip(
+                            crate::search_ui::change_text(hit.change),
+                            change_tone,
+                        ))
+                        .child(Self::chip(
+                            &crate::search_ui::matched_fields_text(&hit.matched),
+                            FG_MUTED,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .text_size(px(11.5))
+                        .text_color(FG_MUTED)
+                        .child(crate::search_ui::hit_snapshot_line(hit))
+                        .child(crate::search_ui::hit_change_line(hit))
+                        .child(format!("source {}", hit.source))
+                        .child(format!("score {}", hit.score)),
+                );
+            if let Some(snippet) = crate::search_ui::hit_snippet_line(hit) {
+                row = row.child(div().text_size(px(12.)).text_color(FG_SOFT).child(snippet));
+            }
+            col = col.child(row);
+        }
+        col
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_search_detail(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(hit) = self.search_selected.and_then(|index| {
+            self.search_report
+                .as_ref()
+                .and_then(|report| report.hits.get(index))
+                .cloned()
+        }) else {
+            return div();
+        };
+        let mut panel = Self::panel("Selected result");
+        panel = panel
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FG)
+                            .child(hit.path.clone()),
+                    )
+                    .child(div().text_size(px(11.)).text_color(FG_FAINT).child(format!(
+                        "{} · {} · source {}",
+                        crate::search_ui::kind_label(hit.kind),
+                        fmt_bytes(hit.size),
+                        hit.source
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(Self::detail_stat("SIZE", fmt_bytes(hit.size), FG))
+                    .child(Self::detail_stat(
+                        "CHANGE",
+                        crate::search_ui::change_text(hit.change).to_string(),
+                        if hit.change == limnium_core::SearchChange::Changed {
+                            SIMILAR
+                        } else {
+                            OK
+                        },
+                    ))
+                    .child(Self::detail_stat(
+                        "SNAPSHOTS",
+                        hit.snapshot_count.to_string(),
+                        ACCENT,
+                    ))
+                    .child(Self::detail_stat(
+                        "FIRST SEEN",
+                        limnium_cli::fmtutil::fmt_time(hit.first_seen_ms),
+                        FG_SOFT,
+                    ))
+                    .child(Self::detail_stat(
+                        "LAST SEEN",
+                        limnium_cli::fmtutil::fmt_time(hit.last_seen_ms),
+                        FG_SOFT,
+                    )),
+            )
+            .child(Self::hint(format!(
+                "snapshots: {} · matched: {}",
+                crate::search_ui::hit_snapshots_list(&hit),
+                crate::search_ui::matched_fields_text(&hit.matched),
+            )));
+        let timeline_path = hit.path.clone();
+        let restore_path = hit.path.clone();
+        let last_seq = hit.last_seq;
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Self::button(
+                    cx,
+                    "search-show-timeline",
+                    "Show in Timeline",
+                    MUTED,
+                    FG,
+                    move |this, _, window, cx| {
+                        this.jump_to_timeline_path(&timeline_path, window, cx);
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "search-restore-latest",
+                    "Restore…",
+                    ACCENT,
+                    BG,
+                    move |this, _, window, cx| {
+                        if this.preselect_restore_path(last_seq, &restore_path) {
+                            this.navigate(Screen::Restore, window);
+                        } else {
+                            this.toast = Some(
+                                format!("{restore_path} was not found in snapshot #{last_seq}")
+                                    .into(),
+                            );
+                        }
+                        cx.notify();
+                    },
+                )),
+        );
+        panel = panel.child(Self::section_label("VERSION HISTORY"));
+        panel = panel.child(Self::hint(
+            "Reveal in Finder / Open restore that version to a preview copy under ~/Limnium Restore/preview/snapshot-<seq>/… and hand it to Finder or the system default app (GPUI 0.2.2 exposes no Quick Look panel API).".to_string(),
+        ));
+        if let Some(error) = self.history_error.clone() {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(DANGER)
+                    .child(format!("Version history unavailable: {error}")),
+            );
+        }
+        if let Some(history) = self.history_report.clone() {
+            panel = panel.child(Self::hint(crate::search_ui::history_summary(&history)));
+            for (index, version) in history.versions.iter().enumerate() {
+                panel = panel.child(Self::search_version_row(&history.path, index, version, cx));
+            }
+        }
+        if let Some(diff) = self.diff_report.clone() {
+            panel = panel.child(Self::render_diff_report(&diff));
+        }
+        if let Some(error) = self.diff_error.clone() {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(DANGER)
+                    .child(format!("Diff unavailable: {error}")),
+            );
+        }
+        if let Some(preview) = self.preview_result.clone() {
+            panel = panel.child(Self::hint(preview));
+        }
+        panel
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn search_version_row(
+        path: &str,
+        index: usize,
+        version: &limnium_core::PathVersion,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tone = match version.change {
+            limnium_core::SearchChange::Added => OK,
+            limnium_core::SearchChange::Changed => SIMILAR,
+        };
+        let seq = version.last_seq;
+        let kind = version.kind;
+        let path_restore = path.to_string();
+        let path_reveal = path.to_string();
+        let path_open = path.to_string();
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Self::button(
+                cx,
+                SharedString::from(format!("search-restore-{index}")),
+                "Restore…",
+                ACCENT,
+                BG,
+                move |this, _, window, cx| {
+                    if this.preselect_restore_path(seq, &path_restore) {
+                        this.navigate(Screen::Restore, window);
+                    } else {
+                        this.toast =
+                            Some(format!("{path_restore} was not found in snapshot #{seq}").into());
+                    }
+                    cx.notify();
+                },
+            ))
+            .child(Self::button(
+                cx,
+                SharedString::from(format!("search-reveal-{index}")),
+                "Reveal in Finder",
+                MUTED,
+                FG,
+                move |this, _, _, cx| {
+                    this.preview_version(PreviewAction::Reveal, seq, &path_reveal, kind, cx);
+                    cx.notify();
+                },
+            ))
+            .child(Self::button(
+                cx,
+                SharedString::from(format!("search-open-{index}")),
+                "Open",
+                MUTED,
+                FG,
+                move |this, _, _, cx| {
+                    this.preview_version(PreviewAction::Open, seq, &path_open, kind, cx);
+                    cx.notify();
+                },
+            ));
+        if index > 0 {
+            actions = actions.child(Self::button(
+                cx,
+                SharedString::from(format!("search-diff-{index}")),
+                "Compare previous",
+                MUTED,
+                FG,
+                move |this, _, _, cx| {
+                    this.compare_version(index);
+                    cx.notify();
+                },
+            ));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(BORDER)
+            .px_4()
+            .py_3()
+            .bg(dim(BG, 0.3))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FG)
+                            .child(format!("v{} · seq #{seq}", index + 1)),
+                    )
+                    .child(Self::chip(
+                        crate::search_ui::change_text(version.change),
+                        tone,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(FG_SOFT)
+                            .child(crate::search_ui::version_change_line(version)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(FG_MUTED)
+                    .child(format!(
+                        "source {} · {} · in snapshots: {}",
+                        version.source,
+                        crate::search_ui::version_range_line(version),
+                        crate::search_ui::version_snapshots_text(version),
+                    )),
+            )
+            .child(actions)
+    }
+
+    fn render_diff_report(report: &limnium_core::DiffReport) -> Div {
+        let mut col = Self::panel("Manifest diff");
+        col = col.child(Self::hint(crate::search_ui::diff_summary(report)));
+        if report.entries.is_empty() {
+            col = col.child(Self::hint(
+                "No manifest differences in this range".to_string(),
+            ));
+            return col;
+        }
+        for entry in report.entries.iter().take(20) {
+            let tone = match entry.change {
+                limnium_core::DiffChange::Added => OK,
+                limnium_core::DiffChange::Removed => DANGER,
+                limnium_core::DiffChange::Changed => SIMILAR,
+            };
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(11.5))
+                    .text_color(FG_SOFT)
+                    .child(Self::chip(
+                        crate::search_ui::diff_change_text(entry.change),
+                        tone,
+                    ))
+                    .child(entry.path.clone())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(FG_MUTED)
+                            .child(crate::search_ui::diff_entry_meta(entry)),
+                    ),
+            );
+        }
+        if report.entries.len() > 20 {
+            col = col.child(Self::hint(format!(
+                "… and {} more entries",
+                report.entries.len() - 20
+            )));
+        }
+        col
+    }
+
     // ----- overview ----------------------------------------------------
 
     #[allow(clippy::too_many_lines)]
@@ -1975,7 +3338,8 @@ impl LimniumApp {
             root = root.child(Self::backup_progress_panel(&status, cx));
         }
 
-        root.child(Self::overview_actions(cx, status.backup_in_progress))
+        root = root.child(Self::overview_actions(cx, status.backup_in_progress));
+        root.child(self.render_drill_panel(cx))
     }
 
     fn stat_card(title: &str, icon_kind: Glyph, tone: Rgba, value: String, sub: String) -> Div {
@@ -2175,6 +3539,7 @@ impl LimniumApp {
         };
 
         let mut root = div().flex().flex_col().gap_4();
+        root = root.child(self.render_search_panel(cx));
         root = root.child(
             div()
                 .flex()

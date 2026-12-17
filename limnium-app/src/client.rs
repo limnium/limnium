@@ -9,9 +9,9 @@ use limnium_cli::ipc::{self, Request};
 use limnium_core::{AnalyzeReport, FileNode, FileVersion, SnapshotEntry};
 
 use crate::model::{
-    policy_info_from_value, schedule_info, Costs, Evidence, MockClient, NotificationView, Outcome,
-    Policy, PolicyInfo, Provenance, RestoreListing, ReviewCluster, ReviewSummary, ScheduleInfo,
-    Settings, SpendRow, Variant, VaultClient, VaultStatus,
+    policy_info_from_value, schedule_info, Costs, DrillRequest, Evidence, MockClient,
+    NotificationView, Outcome, Policy, PolicyInfo, Provenance, RestoreListing, ReviewCluster,
+    ReviewSummary, ScheduleInfo, Settings, SpendRow, Variant, VaultClient, VaultStatus,
 };
 
 /// Client backed by a running `limniumd`. Every screen is served over
@@ -126,6 +126,20 @@ impl DaemonClient {
             .iter()
             .filter(|e| e.provenance != limnium_core::Provenance::Untrusted)
             .count() as u64
+    }
+
+    /// Send one request and return the daemon's result value, keeping a
+    /// transport failure (`None`) distinct from a daemon error
+    /// (`Some(Err)`) (#113, #112).
+    #[cfg(unix)]
+    fn request_value(&self, request: &Request) -> Option<Result<serde_json::Value, String>> {
+        let reply = ipc::call(&self.vault, request).ok()?;
+        if !reply.ok {
+            return Some(Err(reply
+                .error
+                .unwrap_or_else(|| "unknown daemon error".to_string())));
+        }
+        Some(Ok(reply.result.unwrap_or_default()))
     }
 }
 
@@ -552,6 +566,134 @@ impl VaultClient for DaemonClient {
         #[cfg(not(unix))]
         {
             let _ = path;
+            None
+        }
+    }
+
+    fn search(
+        &self,
+        query: &limnium_core::search::SearchQuery,
+    ) -> Option<Result<limnium_core::search::SearchReport, String>> {
+        #[cfg(unix)]
+        {
+            let value = self.request_value(&Request::Search {
+                query: Box::new(query.clone()),
+            })?;
+            Some(value.and_then(|value| {
+                serde_json::from_value::<limnium_core::search::SearchReport>(value)
+                    .map_err(|error| format!("malformed search reply: {error}"))
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = query;
+            None
+        }
+    }
+
+    fn path_history(
+        &self,
+        path: &str,
+        source: Option<&str>,
+        tag: Option<&str>,
+    ) -> Option<Result<limnium_core::search::PathHistoryReport, String>> {
+        #[cfg(unix)]
+        {
+            let value = self.request_value(&Request::PathHistory {
+                path: path.to_string(),
+                source: source.map(str::to_string),
+                tag: tag.map(str::to_string),
+            })?;
+            Some(value.and_then(|value| {
+                serde_json::from_value::<limnium_core::search::PathHistoryReport>(value)
+                    .map_err(|error| format!("malformed path history reply: {error}"))
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, source, tag);
+            None
+        }
+    }
+
+    fn diff(
+        &self,
+        from: u64,
+        to: u64,
+        path: Option<&str>,
+    ) -> Option<Result<limnium_core::DiffReport, String>> {
+        #[cfg(unix)]
+        {
+            let value = self.request_value(&Request::Diff {
+                from,
+                to,
+                path: path.map(str::to_string),
+            })?;
+            Some(value.and_then(|value| {
+                serde_json::from_value::<limnium_core::DiffReport>(value)
+                    .map_err(|error| format!("malformed diff reply: {error}"))
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (from, to, path);
+            None
+        }
+    }
+
+    fn restore_version(
+        &self,
+        seq: u64,
+        path: &str,
+        to: &Path,
+        overwrite: bool,
+    ) -> Option<Result<String, String>> {
+        #[cfg(unix)]
+        {
+            let request = Request::Restore {
+                seq,
+                path: Some(path.to_string()),
+                to: to.to_string_lossy().to_string(),
+                overwrite,
+                fidelity: None,
+            };
+            let value = self.request_value(&request)?;
+            Some(match value {
+                Ok(value) => {
+                    let files = value["files"].as_u64().unwrap_or(0);
+                    Ok(format!("restored {files} files to {}", to.display()))
+                }
+                Err(error) => Err(format!("restore failed: {error}")),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq, path, to, overwrite);
+            None
+        }
+    }
+
+    fn run_drill(
+        &self,
+        request: &DrillRequest,
+    ) -> Option<Result<limnium_core::DrillReport, String>> {
+        #[cfg(unix)]
+        {
+            let value = self.request_value(&Request::Drill {
+                seq: request.seq,
+                seed: request.seed,
+                sample: request.sample,
+                rpo_target_ms: request.rpo_target_ms,
+                rto_target_ms: request.rto_target_ms,
+            })?;
+            Some(value.and_then(|value| {
+                serde_json::from_value::<limnium_core::DrillReport>(value)
+                    .map_err(|error| format!("malformed drill reply: {error}"))
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = request;
             None
         }
     }
