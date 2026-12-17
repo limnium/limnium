@@ -53,17 +53,19 @@ limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 # platform metadata capture (macOS ACLs, Linux POSIX ACLs + capabilities,
 # Windows ADS + security descriptors; #23) and meets the max-ratio archive
 # create budget via deferred solid-group compression + xz preset 1 metadata
-# (#10).
+# (#10); 0.3.71 tunes the incompressible-classifier threshold for
+# model-weight corpora, and 0.3.72 adds lazy live-tree chunk batch
+# iteration for extract/create throughput (#380-#386).
 # `http` enables the engine's range-streaming HttpLocator (#2 tiered
 # locator); it is pure std TCP, no new dependency.
 # `key-wrap` + `signing` are the product-side vault encryption
 # primitives for issue #5 (HPKE X25519 envelopes, Ed25519 manifests).
-limnifs-core = { version = "0.3.70", features = ["http", "key-wrap", "signing"] }
+limnifs-core = { version = "0.3.72", features = ["http", "key-wrap", "signing"] }
 # `xattr` turns on host extended-attribute capture (macOS com.apple.*
 # resource forks/FinderInfo, user.* xattrs) during snapshot surveys
 # (#19, #23). The crate is MIT/Apache-2.0 and pure Rust.
-limnifs-write = { version = "0.3.70", features = ["xattr"] }
-limnifs-format = "0.3.70"
+limnifs-write = { version = "0.3.72", features = ["xattr"] }
+limnifs-format = "0.3.72"
 clap = { version = "4.5", features = ["derive", "string", "env"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
