@@ -209,21 +209,41 @@ The CLI is the parity surface for every time-travel operation:
   and `limnium --daemon versions <path> --history` (IPC
   `Request::PathHistory`) run against the resident `limniumd` vault lock.
 
-### Follow-up roadmap decision: GUI and Finder/Spotlight
+### GUI and Finder/Spotlight (#113 follow-up status)
 
-The GPUI time-travel browser and macOS Finder/Spotlight integration are
-documented follow-ups, not part of this pass:
+The GPUI time-travel browser shipped on the **Timeline** screen as a thin
+IPC client of the same reports (IPC-first law — no vault logic moves into
+the GUI):
 
-* **GUI** — the daemon already exposes `Request::Search` and
-  `Request::PathHistory`; a later GUI pass can render the same report
-  (ranked results, version timeline, breadcrumbs, preview) as a thin IPC
-  client. No vault logic moves into the GUI (IPC-first law).
-* **Finder / Spotlight (macOS-first)** — a read-only File Provider or
-  Spotlight importer would expose snapshot paths and metadata for
-  browsing/search. Security scope: strictly **read-only** (no writes into
-  snapshots or the vault), local-only (no network), driven by the
-  daemon's IPC or a sandboxed extension with user-granted vault access,
-  and content indexing off unless explicitly enabled with the same
-  secret exclusions as `--content`. Implementing it needs its own
-  sandbox, entitlements, and notarization pass and is tracked as a
-  separate issue.
+* **Search panel** — query box, `Metadata` / `Content` toggles (plus an
+  explicit `Include secrets` opt-in with Content), and filters for source,
+  tag, extension, inclusive snapshot sequence range, and limit; it sends
+  `Request::Search` with the same `SearchQuery` the CLI builds and shows
+  the ranked hits with matched fields, change/size/delta, source, and the
+  snapshot ids/times holding each version run. `⌘F`/`Ctrl+F` focuses the
+  box, `Enter` runs the search, `Esc` clears the form/results/detail.
+* **Version history & diff** — selecting a hit calls
+  `Request::PathHistory` (equivalent to `limnium versions <path>
+  --history`), lists every version run, and `Compare previous` calls
+  `Request::Diff` between the previous same-source version and the current
+  one.
+* **Time travel actions** — `Restore…` jumps to the Restore browser with
+  the snapshot and row preselected; `Show in Timeline` preselects the path
+  for the per-file chart; `Reveal in Finder` (`cx.reveal_path`) and `Open`
+  (`cx.open_with_system`) restore that single version to a deterministic
+  preview copy under `~/Limnium Restore/preview/snapshot-<seq>/…` first.
+  The preview copy is outside the vault, and the single-path
+  `Request::Restore` keeps the normal tier/cost ceilings.
+* **Offline** — sample data never fabricates search results, history, or
+  diffs; every action reports that `limniumd` is needed.
+
+**Finder / Spotlight (macOS-first)** — still a roadmap decision, not part
+of the app build: a read-only File Provider or Spotlight importer would
+expose snapshot paths and metadata for browsing/search. GPUI 0.2.2 has no
+Finder/Spotlight/Quick Look extension API, so no subprocess or FFI shim is
+faked. Security scope when built: strictly **read-only** (no writes into
+snapshots or the vault), local-only (no network), driven by the daemon's
+IPC or a sandboxed extension with user-granted vault access, and content
+indexing off unless explicitly enabled with the same secret exclusions as
+`--content`. Implementing it needs its own sandbox, entitlements, and
+notarization pass and is tracked as a separate issue.

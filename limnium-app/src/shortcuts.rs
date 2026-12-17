@@ -2,8 +2,9 @@
 //! so it is unit-testable without a window.
 //!
 //! `⌘1…⌘8` (`platform` modifier on macOS) — with `Ctrl+1…8` as a
-//! fallback on every platform — select the eight screens. `Esc`
-//! dismisses the topmost layer (restore sheet, then toast). `Tab` /
+//! fallback on every platform — select the eight screens. `⌘F` / `Ctrl+F`
+//! focuses the Timeline search box (#113). `Esc` dismisses the topmost
+//! layer (restore sheet, toast, then the search form). `Tab` /
 //! `Shift+Tab` move through the focus stops in paint order.
 
 use crate::model::Screen;
@@ -13,6 +14,8 @@ use crate::model::Screen;
 pub enum Shortcut {
     /// Jump to a screen (`⌘1` = Overview … `⌘8` = Settings).
     Screen(Screen),
+    /// Focus the Timeline search box (`⌘F` / `Ctrl+F`, #113).
+    FocusSearch,
     /// Close the topmost dismissible layer (Escape).
     Dismiss,
     /// Move focus to the next tab stop (Tab).
@@ -65,6 +68,15 @@ pub fn shortcut_for(key: &str, chord: KeyChord) -> Option<Shortcut> {
         } else {
             Shortcut::FocusNext
         });
+    }
+    // Search focus: ⌘F / Ctrl+F (#113).
+    if (chord.platform || chord.control)
+        && !chord.alt
+        && !chord.shift
+        && !chord.function
+        && key.eq_ignore_ascii_case("f")
+    {
+        return Some(Shortcut::FocusSearch);
     }
     // Screen navigation: ⌘1…8, plus Ctrl+1…8 as a fallback.
     if (chord.platform || chord.control) && !chord.alt && !chord.shift && !chord.function {
@@ -179,6 +191,31 @@ mod tests {
             shortcut_for("3", with_both),
             Some(Shortcut::Screen(Screen::Explorer))
         );
+    }
+
+    #[test]
+    fn find_chord_focuses_search_on_platform_or_control() {
+        assert_eq!(shortcut_for("f", cmd()), Some(Shortcut::FocusSearch));
+        assert_eq!(shortcut_for("f", ctrl()), Some(Shortcut::FocusSearch));
+        assert_eq!(shortcut_for("F", cmd()), Some(Shortcut::FocusSearch));
+        for chord in [
+            KeyChord::NONE,
+            KeyChord {
+                shift: true,
+                ..cmd()
+            },
+            KeyChord { alt: true, ..cmd() },
+            KeyChord {
+                function: true,
+                ..cmd()
+            },
+            KeyChord {
+                shift: true,
+                ..KeyChord::NONE
+            },
+        ] {
+            assert_eq!(shortcut_for("f", chord), None, "{chord:?}");
+        }
     }
 
     #[test]
