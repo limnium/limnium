@@ -1,7 +1,7 @@
 # Multi-host dedup registry + concurrent snapshots (#7)
 
 One vault can be shared by several hosts that snapshot concurrently.
-The engine (`limnifs-*` 0.3.72) supplies the shared content-addressed
+The engine (`limnifs-*` 0.3.73) supplies the shared content-addressed
 slab namespace, the flat drop registry, and the CAS-protected index
 oplog; Limnium supplies the writer-lock mode and the snapshot catalog.
 

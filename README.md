@@ -44,7 +44,7 @@ the two-Mac recovery workflow (`consolidate analyze` / `reconstruct` /
 applies the configured retention policy after each one, and serves the
 CLI and GUI over local IPC — the GUI's timeline, explorer, restore
 browser, duplicate-review, and policy screens are live over IPC. Builds on
-engine v0.3.72 (crates.io), whose 0.3.70–0.3.72 releases add platform
+engine v0.3.73 (crates.io), whose 0.3.70–0.3.73 releases add platform
 metadata capture (macOS ACLs, Linux POSIX ACLs + capabilities + inode
 flags, Windows ADS + security descriptors), the max-ratio archive create
 budget (deferred solid-group compression + xz preset 1 metadata), model
@@ -189,7 +189,7 @@ while the vault keeps them intact for a lossless restore on the source
 OS. `--fidelity strict` refuses a restore when any entry would be
 lossy: predicted cross-OS/product-gap losses fail before materializing,
 and apply-time refusals (e.g. a filesystem rejecting an ACL xattr) fail
-the restore with a strict loss error too. Engine 0.3.72 captures
+the restore with a strict loss error too. Engine 0.3.73 captures
 birthtime, macOS BSD flags, host xattrs, macOS extended ACLs
 (`limnifs.meta.acl` Darwin text form), Linux POSIX access/default ACLs
 + file capabilities (`security.capability`) + inode flags
@@ -201,7 +201,7 @@ xattrs and Linux inode flags via `FS_IOC_SETFLAGS` (a kernel permission
 refusal is an explicit fidelity loss), Windows ADS via alternate-stream
 writes and `SetFileSecurityW` for owner/group/DACL. NFSv4 ACL records
 (`limnifs.meta.acl` kind `0x04`, RFC 7530 XDR payload) are not captured
-by engine 0.3.72 on the current OSes, but a manifest carrying one
+by engine 0.3.73 on the current OSes, but a manifest carrying one
 restores on Linux through the
 kernel's `system.nfs4_acl` xattr (the NFSv4 client interface: an
 NFSv4-mounted target accepts it, while local filesystems without NFSv4
