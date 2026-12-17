@@ -7,7 +7,9 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 fn workdir(name: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -53,6 +55,7 @@ fn json(out: &Output) -> serde_json::Value {
     serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim()).expect("json")
 }
 
+#[cfg(unix)]
 fn payload(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| ((i * 31 + seed as usize * 7 + 3) % 251) as u8)

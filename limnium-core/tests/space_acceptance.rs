@@ -556,7 +556,7 @@ fn cleanup_plan_is_safe_and_requires_confirmed_execution() {
     assert!(plan.files.iter().all(|file| !file.fingerprint.is_empty()));
 
     // Unsafe candidates are refused at plan-build time.
-    let _symlink_error = build_cleanup_plan(
+    let symlink_error = build_cleanup_plan(
         &source,
         &[CleanupCandidate::new("escape.link", "escape")],
         "manual",
@@ -564,7 +564,9 @@ fn cleanup_plan_is_safe_and_requires_confirmed_execution() {
         None,
     );
     #[cfg(unix)]
-    assert!(matches!(_symlink_error, Err(VaultError::InvalidInput(_))));
+    assert!(matches!(symlink_error, Err(VaultError::InvalidInput(_))));
+    #[cfg(not(unix))]
+    let _ = symlink_error;
     assert!(matches!(
         build_cleanup_plan(
             &source,
