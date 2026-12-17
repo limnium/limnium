@@ -481,7 +481,17 @@ mod tests {
     #[cfg(unix)]
     fn current_ids() -> (u32, u32) {
         use std::os::unix::fs::MetadataExt as _;
-        let meta = std::fs::metadata(std::env::temp_dir()).expect("temp dir metadata");
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let probe = std::env::temp_dir().join(format!(
+            "limnium-current-ids-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = File::create(&probe).expect("probe file");
+        let meta = file.metadata().expect("probe metadata");
+        drop(file);
+        let _ = std::fs::remove_file(&probe);
         (meta.uid(), meta.gid())
     }
 
