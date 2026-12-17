@@ -204,6 +204,14 @@ Browse any snapshot like Finder (#26 screen 4).
   Deep Archive — ~$0.04, 3–5 h; 40 MB hot — free, instant"), with
   options (restore all / skip cold / thaw only). No restore executes
   before this sheet.
+- **Destination and conflicts are explicit**: the default destination is
+  `~/Limnium Restore/snapshot-<seq>`; **Choose Folder…** opens the native
+  folder picker, and a **Manual path** field accepts a typed destination
+  (`~/` expanded) with **Reset to default** restoring the deterministic
+  root. The sheet's **IF A FILE ALREADY EXISTS** control defaults to
+  *Skip existing files* and offers *Overwrite existing files*; the choice
+  is forwarded as `VaultClient::restore(.., overwrite)` / `Request::Restore
+  { overwrite }` (CLI twin: `limnium restore --to <dest> [--overwrite]`).
 - Progress (P6): per-slab fetch + BLAKE3 verify counts; failures
   surface with the slab id and a repair suggestion (#6 EC).
 
@@ -292,8 +300,9 @@ Grouped, Disk-Utility-class, no hidden pref panes:
 1. **Schedule** — RPO as plain language (every 5 m / 15 m / hourly /
    daily + custom), battery/thermal behavior (pause on battery ≤ 20%,
    resume on power — surfaced, not buried), "snapshot on wake".
-2. **Sources & exclusions** — add/remove paths, per-source tags,
-   exclusion patterns with test-as-you-type ("these 143 files would
+2. **Sources & exclusions** — add/remove paths (native **Choose Folder…**
+   picker, with the manual path field kept as the fallback), per-source
+   tags, exclusion patterns with test-as-you-type ("these 143 files would
    be excluded").
 3. **Retention** — plain-language tiers ("keep hourly 7 d, daily 30 d,
    weekly 1 y, monthly forever") **with the projected vault-size
@@ -376,17 +385,98 @@ cross-fades ≤ 100 ms.
 
 ## 6. Accessibility
 
-- Full keyboard: `⌘1…7` navigation, arrow/enter through the sunburst
-  (the sidebar list is the accessible twin of the map — exactly
-  DaisyDisk's structure), space = preview, `esc` = back.
-- VoiceOver: the sunburst exposes the sidebar list as its AX tree;
-  every status dot announces its sentence ("Protected, last snapshot 4
-  minutes ago").
-- Contrast ≥ 4.5:1 for text in both modes (tokens above checked);
-  status colors never alone (sentence + icon).
-- Hit targets ≥ 28 pt (macOS menubar extra items 22 pt min per HIG,
-  else 28).
-- Reduced motion honored; nothing flashes; no auto-playing animation.
+### 6.1 Keyboard
+
+| Keys | Action |
+|---|---|
+| `⌘1…7` (macOS; `Ctrl+1…7` fallback) | Jump to Overview, Timeline, Explore, Restore, Review, Costs, Settings |
+| `Tab` / `Shift+Tab` | Move focus to the next / previous focus stop (paint order: sidebar, then content) |
+| `Enter` / `Space` | Activate the focused control or row (GPUI keyboard click) |
+| `Esc` | Close the restore sheet; when no sheet is open, clear the toast |
+| unmodified keys in a path field | edit the field (chords are ignored by the field and handled by the shell) |
+
+- Shell shortcuts are handled on the focused shell root (`on_key_down` on
+  the `app-root` with a root `FocusHandle`), so they work whether focus is
+  on the root, a button, a row, or a path input. Navigation moves focus
+  back to the shell root when the previous screen's focused control
+  disappears (e.g. the Settings source path input).
+- Every interactive control — sidebar nav items, buttons, mode pills,
+  snapshot picker chips, RPO choices, restore rows, version links, policy
+  pills, explorer rows, conflict pills, and path inputs — is focusable and
+  in the tab order. Focused controls show an accent border / background
+  ring via `Div::focus(...)`. GPUI 0.2.2 has no `:focus-visible`
+  distinction, so the ring is also shown after pointer focus.
+- All focus stops carry minimum 28 pt hit targets (`theme::MIN_HIT`).
+
+### 6.2 VoiceOver / semantics (GPUI 0.2.2 limits)
+
+GPUI 0.2.2 exposes no accessibility-tree, role, label or announcement API
+(audited against the pinned `gpui-0.2.2` source: no `NSAccessibility`, no
+element role/label API). Mitigations applied in the app:
+
+- No icon-only controls: every action carries a visible text label;
+  glyphs and status dots are always adjacent to a plain sentence
+  (`Protected · last snapshot … m ago`, tier labels, provenance chips).
+- State is never encoded by color alone: RPO health has a sentence,
+  provenance uses a text chip, carried-forward rows carry the `carried`
+  chip, restore selection uses a checkbox glyph.
+- The explorer list is the linear, text-labelled twin of the sunburst map.
+- Native folder pickers use the platform dialog (VoiceOver-native) with a
+  prompt label.
+
+True AX-tree/VoiceOver exposure remains an upstream GPUI gap; re-check
+when the pinned GPUI version is upgraded.
+
+### 6.3 Contrast (WCAG AA ≥ 4.5:1 for text)
+
+The token audit is enforced by `theme::tests::text_tokens_meet_wcag_aa_contrast`:
+`fg`, `fg-soft`, `fg-muted`, `fg-faint`, `accent`, `ok`, `warn`, `danger`,
+`similar` and `exact` all clear 4.5:1 on `bg`, `sidebar`, `card`,
+`card-top`, `card-bottom` and `muted`; primary-button text (`bg`) clears
+both accent gradient stops. `fg-faint` was raised from `#5E708D`
+(3.0–3.8:1) to `#8294B0` (4.9:1 on `muted`, 5.6:1 on `card`) to clear
+the floor. Status colors never appear alone (sentence + dot/icon).
+
+### 6.4 Motion
+
+The app renders static GPUI pages with no animations or transitions (no
+`with_animation` usage), so reduced-motion is honored by construction.
+GPUI 0.2.2 exposes no OS reduced-motion query; any motion added later
+must gate on the system setting (or stay within the spec's ≤ 100 ms
+cross-fade).
+
+### 6.5 Hit targets
+
+All interactive controls meet the ≥ 28 pt minimum: `theme::MIN_HIT` is
+applied as `min_h` on buttons, pills/chips, nav and list rows, links and
+text inputs; sidebar rows and buttons are ~34 pt tall by padding alone,
+and the sunburst centre control is 76 pt.
+
+### 6.6 Checklist (issue #92 acceptance)
+
+- [x] Native folder picker (`App::prompt_for_paths`) for Settings
+  add-source and Restore destination; manual path inputs remain.
+- [x] Async picker results: a oneshot receiver awaited in `cx.spawn`
+  updates the view entity and calls `cx.notify()`; cancel is a no-op,
+  platform errors toast.
+- [x] Restore destination feeds target destinations (`restore_selection`
+  targets), `execute_restore`, and the cost-preview sheet; default stays
+  `<home>/Limnium Restore/snapshot-<seq>`.
+- [x] Explicit Skip (default) / Overwrite conflict control in the restore
+  sheet wired to `VaultClient::restore(..., overwrite)`; the mock client
+  stays offline (`None`).
+- [x] `⌘1…7` (and Ctrl+1…7 fallback) screen shortcuts; Tab/Shift+Tab focus
+  order; Esc closes sheet then toast; Enter/Space activates focused
+  controls.
+- [x] Visible focus states and 28 pt minimum hit targets on all
+  interactive controls.
+- [x] VoiceOver/roles: GPUI 0.2.2 limitation documented; all controls are
+  text-labelled, no icon-only controls, no color-only state.
+- [x] Contrast ≥ 4.5:1 audited by unit test (`fg-faint` token raised).
+- [x] Reduced motion honored by construction (no animations).
+- [x] Unit tests: shortcut mapping (`shortcuts`), restore
+  conflict/destination resolution (`plan`), mock restore signature
+  (`model`), contrast (`theme`).
 
 ## 7. CLI parity table (feature-parity law)
 
@@ -398,7 +488,7 @@ cross-fades ≤ 100 ms.
 | Timeline (all/file) | `limnium snapshots`, `limnium versions <path>` |
 | Explorer logical/physical | `limnium vault usage`, `limnium vault slabs` |
 | Restore browser rows | `limnium ls <seq> [--path P]` (same `RestoreListing` data) |
-| Restore selected rows + cost preview | `limnium restore <seq> --path <P> --to <dest>` (prints the projected retrieval cost before restoring; GUI destination is `~/Limnium Restore/snapshot-<seq>`; multiple selected rows = one `--path` restore each into the same root) |
+| Restore selected rows + cost preview | `limnium restore <seq> --path <P> --to <dest>` (prints the projected retrieval cost before restoring; GUI destination defaults to `~/Limnium Restore/snapshot-<seq>` and is selectable via the native picker or manual path; Skip/Overwrite maps to `--overwrite`; multiple selected rows = one `--path` restore each into the same root) |
 | Consolidate stages | `limnium consolidate init/import/--analyze/--reconstruct/--merge` |
 | Apply / undo | `limnium sync`, restore of the pre-apply snapshot |
 | Costs & audit | `limnium vault cost`, `limnium audit history` |
@@ -433,5 +523,9 @@ wired over IPC — Back Up Now (`Request::Backup`), Stop
 with a result card, and Settings reads live `Status`, `Schedule`, and
 `Costs` data with RPO and source edits via `Request::ScheduleSet`
 (mirrored by `limnium --daemon schedule`). The offline sample client is
-labelled everywhere. Human visual/pixel review is issue #60; GPUI
+labelled everywhere. Issue #92 added the native folder pickers, the
+restore destination / Skip–Overwrite conflict controls, `⌘1…7` (and
+Ctrl fallback) screen navigation, Tab focus order, visible focus states,
+Esc dismissal, the 28 pt hit-target floor and the contrast audit (§6).
+Human visual/pixel review is issue #60; GPUI
 Windows/Linux maturity remains a platform follow-up.

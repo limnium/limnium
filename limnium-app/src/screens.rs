@@ -2,10 +2,11 @@
 //! docs/design/app-ux.md, fed by a `VaultClient` (`MockClient` today).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use gpui::{
     div, point, prelude::*, px, ClickEvent, Context, CursorStyle, Div, FocusHandle, FontWeight,
-    IntoElement, KeyDownEvent, PathBuilder, Rgba, SharedString, Window,
+    IntoElement, KeyDownEvent, PathBuilder, PathPromptOptions, Rgba, SharedString, Window,
 };
 
 use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout};
@@ -15,11 +16,13 @@ use crate::model::{
     Variant, VaultClient, VaultStatus,
 };
 use crate::plan::{
-    default_restore_root, edit_path_input, restore_selection, PathInputEdit, RestoreSelection,
+    edit_path_input, normalize_restore_destination, resolve_restore_root, restore_selection,
+    PathInputEdit, RestoreConflict, RestoreSelection,
 };
+use crate::shortcuts::{shortcut_for, KeyChord, Shortcut};
 use crate::theme::{
     accent_gradient, backdrop, card_bg, dim, hero_bg, ACCENT, BG, BORDER, BORDER_HI, CARD, DANGER,
-    FG, FG_FAINT, FG_MUTED, FG_SOFT, MUTED, MUTED_HI, OK, PALETTE, SIDEBAR, SIMILAR, WARN,
+    FG, FG_FAINT, FG_MUTED, FG_SOFT, MIN_HIT, MUTED, MUTED_HI, OK, PALETTE, SIDEBAR, SIMILAR, WARN,
 };
 use crate::widgets::{
     dot, glyph, logo, paint, partition_segments, progress_bar, ring, Glyph, SUN_SIZE,
@@ -31,6 +34,16 @@ const RPO_CHOICES: [(&str, u64); 4] = [
     ("1 h", 3_600),
     ("Daily", 86_400),
 ];
+
+const PICK_SOURCE_PROMPT: &str = "Choose Folder";
+const PICK_RESTORE_PROMPT: &str = "Choose Destination";
+
+/// Keyboard hint shown in the status bar (macOS shows ⌘, elsewhere Ctrl).
+const KEYBOARD_HINT: &str = if cfg!(target_os = "macos") {
+    "⌘1…7 screens · Tab focus · Esc close"
+} else {
+    "Ctrl+1…7 screens · Tab focus · Esc close"
+};
 
 pub struct LimniumApp {
     client: Box<dyn VaultClient>,
@@ -44,8 +57,19 @@ pub struct LimniumApp {
     restore_selected: BTreeSet<usize>,
     restore_sheet: bool,
     restore_result: Option<String>,
+    /// User-chosen restore destination (`None` = deterministic default
+    /// `<home>/Limnium Restore/snapshot-<seq>`).
+    restore_dest: Option<PathBuf>,
+    restore_dest_input: String,
+    restore_dest_focus: FocusHandle,
+    /// Conflict handling forwarded as `VaultClient::restore(.., overwrite)`.
+    restore_conflict: RestoreConflict,
     source_input: String,
     source_focus: FocusHandle,
+    /// Shell-level focus fallback so app shortcuts keep working even
+    /// when the previously focused control disappears on navigation.
+    root_focus: FocusHandle,
+    nav_focus: [FocusHandle; 7],
     decisions: Decisions,
     toast: Option<SharedString>,
 }
@@ -63,6 +87,10 @@ impl LimniumApp {
             .ok()
             .and_then(|key| Screen::from_key(&key))
             .unwrap_or(Screen::Overview);
+        let root_focus = cx.focus_handle();
+        let nav_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let source_focus = cx.focus_handle().tab_stop(true);
+        let restore_dest_focus = cx.focus_handle().tab_stop(true);
         Self {
             client,
             screen,
@@ -75,8 +103,14 @@ impl LimniumApp {
             restore_selected: BTreeSet::new(),
             restore_sheet: false,
             restore_result: None,
+            restore_dest: None,
+            restore_dest_input: String::new(),
+            restore_dest_focus,
+            restore_conflict: RestoreConflict::default(),
             source_input: String::new(),
-            source_focus: cx.focus_handle(),
+            source_focus,
+            root_focus,
+            nav_focus,
             decisions: BTreeMap::new(),
             toast: None,
         }
@@ -95,10 +129,13 @@ impl LimniumApp {
         let primary = bg == ACCENT;
         let base = div()
             .id(id)
+            .focusable()
+            .tab_index(0)
             .cursor_pointer()
             .rounded_lg()
             .px_4()
             .py(px(8.))
+            .min_h(px(MIN_HIT))
             .flex()
             .items_center()
             .justify_center()
@@ -114,18 +151,21 @@ impl LimniumApp {
                 .border_color(dim(FG, 0.18))
                 .shadow_md()
                 .hover(|s| s.opacity(0.92))
+                .focus(|s| s.border_color(FG))
         } else if bg == DANGER {
             base.bg(dim(DANGER, 0.14))
                 .text_color(DANGER)
                 .border_1()
                 .border_color(dim(DANGER, 0.42))
                 .hover(|s| s.bg(dim(DANGER, 0.22)))
+                .focus(|s| s.border_color(ACCENT))
         } else {
             base.bg(MUTED)
                 .text_color(FG_SOFT)
                 .border_1()
                 .border_color(BORDER_HI)
                 .hover(|s| s.bg(MUTED_HI).text_color(FG))
+                .focus(|s| s.border_color(ACCENT).text_color(FG))
         }
     }
 
@@ -243,10 +283,15 @@ impl LimniumApp {
     ) -> impl IntoElement {
         div()
             .id(id)
+            .focusable()
+            .tab_index(0)
             .cursor_pointer()
             .rounded_full()
             .px_3()
             .py(px(6.))
+            .min_h(px(MIN_HIT))
+            .flex()
+            .items_center()
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
             .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
@@ -254,6 +299,7 @@ impl LimniumApp {
             .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
             .text_color(if selected { FG } else { FG_MUTED })
             .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
+            .focus(|s| s.border_color(ACCENT).text_color(FG).bg(dim(ACCENT, 0.2)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 match pane {
                     ModePane::Timeline => this.tl_file_mode = value,
@@ -263,6 +309,71 @@ impl LimniumApp {
                 cx.notify();
             }))
             .child(label.to_string())
+    }
+
+    /// Switch screens from a click or keyboard shortcut. Sidebar rows stay
+    /// mounted, so focus on them is kept; any other focused control (source
+    /// path input, screen button) may disappear with the old screen, so
+    /// focus falls back to the shell root and shortcuts keep working.
+    fn navigate(&mut self, screen: Screen, window: &mut Window) {
+        if self.screen != screen {
+            self.screen = screen;
+            self.restore_sheet = false;
+            let nav_has_focus = self
+                .nav_focus
+                .iter()
+                .any(|handle| handle.is_focused(window));
+            if !nav_has_focus {
+                window.focus(&self.root_focus);
+            }
+        }
+    }
+
+    /// Close the topmost dismissible layer: the restore sheet first, then
+    /// a toast. Returns `true` when something was dismissed.
+    fn dismiss_top_layer(&mut self) -> bool {
+        if self.restore_sheet {
+            self.restore_sheet = false;
+            return true;
+        }
+        self.toast.take().is_some()
+    }
+
+    /// App-level key handling: `⌘1…7` (Ctrl fallback) screen navigation,
+    /// `Esc` dismisses the sheet then the toast, `Tab`/`Shift+Tab` move
+    /// through the focus stops. Path inputs keep their own editing handler
+    /// (unmodified keys bubble here untouched and are ignored).
+    fn on_app_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = &event.keystroke.modifiers;
+        let chord = KeyChord {
+            platform: m.platform,
+            control: m.control,
+            alt: m.alt,
+            shift: m.shift,
+            function: m.function,
+        };
+        match shortcut_for(&event.keystroke.key, chord) {
+            Some(Shortcut::Screen(screen)) => {
+                self.navigate(screen, window);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            Some(Shortcut::Dismiss) => {
+                if self.dismiss_top_layer() {
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            Some(Shortcut::FocusNext) => {
+                window.focus_next();
+                cx.stop_propagation();
+            }
+            Some(Shortcut::FocusPrev) => {
+                window.focus_prev();
+                cx.stop_propagation();
+            }
+            None => {}
+        }
     }
 
     // ----- navigation --------------------------------------------------
@@ -280,15 +391,21 @@ impl LimniumApp {
         };
 
         let mut nav = div().flex().flex_col().gap_1();
-        for screen in Screen::ALL {
+        for i in 0..Screen::ALL.len() {
+            let screen = Screen::ALL[i];
             let selected = self.screen == screen;
+            let focus = self.nav_focus[i].clone();
             let mut row = div()
                 .id(nav_id(screen))
+                .track_focus(&focus)
                 .relative()
                 .cursor_pointer()
                 .rounded_lg()
+                .border_1()
+                .border_color(dim(ACCENT, 0.0))
                 .px_3()
                 .py(px(8.))
+                .min_h(px(MIN_HIT))
                 .flex()
                 .items_center()
                 .gap_3()
@@ -301,8 +418,9 @@ impl LimniumApp {
                 .text_color(if selected { FG } else { FG_MUTED })
                 .bg(if selected { dim(ACCENT, 0.13) } else { SIDEBAR })
                 .hover(|s| s.bg(if selected { dim(ACCENT, 0.18) } else { MUTED }))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.screen = screen;
+                .focus(|s| s.border_color(ACCENT).text_color(FG))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.navigate(screen, window);
                     cx.notify();
                 }))
                 .child(glyph(
@@ -467,7 +585,13 @@ impl LimniumApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(FG_FAINT)
+                            .child(KEYBOARD_HINT),
+                    )
                     .child(dot(if self.client.offline() { WARN } else { OK }, 6.))
                     .child(div().text_size(px(11.)).text_color(FG_FAINT).child(
                         if self.client.offline() {
@@ -1231,11 +1355,11 @@ impl LimniumApp {
                         "Restore this snapshot",
                         ACCENT,
                         BG,
-                        move |this, _, _, cx| {
+                        move |this, _, window, cx| {
                             this.restore_snapshot = selected_seq;
                             this.restore_selected.clear();
                             this.restore_sheet = false;
-                            this.screen = Screen::Restore;
+                            this.navigate(Screen::Restore, window);
                             cx.notify();
                         },
                     ))
@@ -1245,8 +1369,8 @@ impl LimniumApp {
                         "Browse →",
                         MUTED,
                         FG,
-                        |this, _, _, cx| {
-                            this.screen = Screen::Explorer;
+                        |this, _, window, cx| {
+                            this.navigate(Screen::Explorer, window);
                             cx.notify();
                         },
                     )),
@@ -1486,10 +1610,15 @@ impl LimniumApp {
             list = list.child(
                 div()
                     .id("sb-parent")
+                    .focusable()
+                    .tab_index(0)
                     .cursor_pointer()
                     .rounded_lg()
+                    .border_1()
+                    .border_color(dim(ACCENT, 0.0))
                     .px_3()
                     .py_2()
+                    .min_h(px(MIN_HIT))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1497,6 +1626,7 @@ impl LimniumApp {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ACCENT)
                     .hover(|s| s.bg(MUTED))
+                    .focus(|s| s.border_color(ACCENT).text_color(FG))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.explorer_path.pop();
                         cx.notify();
@@ -1518,14 +1648,20 @@ impl LimniumApp {
             };
             let mut row = div()
                 .id(("sb-row", i))
+                .focusable()
+                .tab_index(0)
                 .cursor_pointer()
                 .rounded_lg()
+                .border_1()
+                .border_color(dim(ACCENT, 0.0))
                 .px_3()
                 .py(px(8.))
+                .min_h(px(MIN_HIT))
                 .flex()
                 .items_center()
                 .gap_3()
                 .hover(|s| s.bg(MUTED))
+                .focus(|s| s.border_color(ACCENT))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.explorer_path.push(i);
                     cx.notify();
@@ -1693,7 +1829,7 @@ impl LimniumApp {
             .unwrap_or_else(|| snapshots.iter().map(|s| s.seq).max().unwrap_or(0));
         let listing = self.client.restore_listing(snap_id);
         let plan = restore_selection(&listing, &self.restore_selected);
-        let dest_root = default_restore_root(snap_id);
+        let dest_root = self.restore_root(snap_id);
 
         let mut root = div().flex().flex_col().gap_4();
         root = root.child(
@@ -1735,6 +1871,7 @@ impl LimniumApp {
                 ),
         );
         let rows = self.restore_rows(&listing, cx);
+        root = root.child(self.restore_destination_panel(&dest_root, cx));
         let table = div()
             .flex()
             .flex_col()
@@ -1817,6 +1954,7 @@ impl LimniumApp {
                 |this, _, _, cx| {
                     if !this.restore_selected.is_empty() {
                         this.restore_sheet = true;
+                        this.restore_conflict = RestoreConflict::Skip;
                     }
                     cx.notify();
                 },
@@ -1831,9 +1969,11 @@ impl LimniumApp {
         }
         if self.restore_sheet {
             let costs = self.client.costs();
+            let conflict = self.restore_conflict;
             root = root.child(Self::render_cost_sheet(
                 &plan,
                 &dest_root,
+                conflict,
                 costs.cold_restore_per_tb_usd,
                 &costs.cold_restore_time,
                 snap_id,
@@ -1841,6 +1981,207 @@ impl LimniumApp {
             ));
         }
         root
+    }
+
+    /// Effective restore root for snapshot `seq`: the user-chosen folder
+    /// when set, otherwise the deterministic default for that snapshot.
+    fn restore_root(&self, seq: u64) -> PathBuf {
+        let home = crate::model::home_dir().unwrap_or_else(std::env::temp_dir);
+        resolve_restore_root(self.restore_dest.as_deref(), &home, seq)
+    }
+
+    /// Restore destination bar: shows the effective root, offers the native
+    /// folder picker (GPUI `prompt_for_paths`), a reset to the deterministic
+    /// default, and a manual path fallback that stays fully typable.
+    #[allow(clippy::too_many_lines)]
+    fn restore_destination_panel(&mut self, dest_root: &Path, cx: &mut Context<Self>) -> Div {
+        let custom = self.restore_dest.is_some();
+        let focus = self.restore_dest_focus.clone();
+        let focus_click = focus.clone();
+        let field_text = if self.restore_dest_input.is_empty() {
+            "or type a destination folder path — e.g. ~/Restore".to_string()
+        } else {
+            self.restore_dest_input.clone()
+        };
+        let field = div()
+            .id("restore-dest-input")
+            .track_focus(&focus)
+            .cursor(CursorStyle::IBeam)
+            .flex_grow()
+            .min_h(px(MIN_HIT))
+            .rounded_lg()
+            .px_3()
+            .py(px(8.))
+            .text_size(px(12.5))
+            .bg(BG)
+            .border_1()
+            .border_color(BORDER_HI)
+            .text_color(if self.restore_dest_input.is_empty() {
+                FG_FAINT
+            } else {
+                FG
+            })
+            .focus(|s| s.border_color(ACCENT))
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.focus(&focus_click);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(Self::on_restore_dest_key))
+            .child(field_text);
+        let mut actions = div().flex().items_center().gap_2().child(Self::button(
+            cx,
+            "restore-dest-pick",
+            "Choose Folder…",
+            MUTED,
+            FG,
+            |_this, _, _, cx| {
+                Self::pick_restore_destination(cx);
+            },
+        ));
+        if custom {
+            actions = actions.child(Self::button(
+                cx,
+                "restore-dest-reset",
+                "Reset to default",
+                MUTED,
+                FG,
+                |this, _, _, cx| {
+                    this.restore_dest = None;
+                    cx.notify();
+                },
+            ));
+        }
+        let top = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_grow()
+                    .child(Self::section_label("Restore destination"))
+                    .child(glyph(Glyph::Folder, ACCENT, 14.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(FG_SOFT)
+                            .child(dest_root.display().to_string()),
+                    )
+                    .child(if custom {
+                        Self::chip("custom", ACCENT)
+                    } else {
+                        Self::chip("default", FG_MUTED)
+                    }),
+            )
+            .child(actions);
+        let manual = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(FG_MUTED)
+                    .child("Manual path"),
+            )
+            .child(field)
+            .child(Self::button(
+                cx,
+                "restore-dest-use",
+                "Use path",
+                MUTED,
+                FG,
+                |this, _, _, cx| {
+                    this.submit_restore_dest();
+                    cx.notify();
+                },
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded_xl()
+            .px_5()
+            .py_4()
+            .bg(card_bg())
+            .border_1()
+            .border_color(BORDER)
+            .shadow_sm()
+            .child(top)
+            .child(manual)
+    }
+
+    /// Native folder picker for the restore destination. The GPUI modal
+    /// relays its result asynchronously through a oneshot channel; the
+    /// spawned future updates the view on the entity and notifies.
+    fn pick_restore_destination(cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(PICK_RESTORE_PROMPT.into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.restore_dest = Some(path);
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.toast = Some(format!("Folder picker failed: {error}").into());
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) | Err(_) => {}
+        })
+        .detach();
+    }
+
+    /// Manual fallback for the restore destination: expand `~/`, reject
+    /// blank input, and adopt the path as the custom root.
+    fn submit_restore_dest(&mut self) {
+        let home = crate::model::home_dir();
+        let Some(path) = normalize_restore_destination(&self.restore_dest_input, home.as_deref())
+        else {
+            self.toast = Some("Enter a destination folder path first".into());
+            return;
+        };
+        self.restore_dest = Some(path);
+        self.restore_dest_input.clear();
+    }
+
+    fn on_restore_dest_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        match edit_path_input(
+            &self.restore_dest_input,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                self.restore_dest_input = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                self.submit_restore_dest();
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
+        }
     }
 
     fn restore_picker(snapshots: &[SnapshotInfo], current: u64, cx: &mut Context<Self>) -> Div {
@@ -1859,10 +2200,15 @@ impl LimniumApp {
             picker = picker.child(
                 div()
                     .id(SharedString::from(format!("snap-{seq}")))
+                    .focusable()
+                    .tab_index(0)
                     .cursor_pointer()
                     .rounded_full()
                     .px_3()
                     .py(px(6.))
+                    .min_h(px(MIN_HIT))
+                    .flex()
+                    .items_center()
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
@@ -1870,6 +2216,7 @@ impl LimniumApp {
                     .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
                     .text_color(if selected { FG } else { FG_MUTED })
                     .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
+                    .focus(|s| s.border_color(ACCENT).text_color(FG))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.restore_snapshot = Some(seq);
                         this.restore_selected.clear();
@@ -1938,10 +2285,15 @@ impl LimniumApp {
             rows = rows.child(
                 div()
                     .id(("rs-row", i))
+                    .focusable()
+                    .tab_index(0)
                     .cursor_pointer()
                     .rounded_lg()
+                    .border_1()
+                    .border_color(dim(ACCENT, 0.0))
                     .px_3()
                     .py(px(9.))
+                    .min_h(px(MIN_HIT))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1952,6 +2304,7 @@ impl LimniumApp {
                         dim(CARD, 0.0)
                     })
                     .hover(|s| s.bg(MUTED))
+                    .focus(|s| s.border_color(ACCENT).bg(dim(ACCENT, 0.1)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.restore_selected.contains(&i) {
                             this.restore_selected.remove(&i);
@@ -2006,9 +2359,13 @@ impl LimniumApp {
             meta = meta.child(
                 div()
                     .id(SharedString::from(format!("rs-versions-{index}")))
+                    .focusable()
+                    .tab_index(0)
                     .cursor_pointer()
                     .w(px(70.))
+                    .min_h(px(MIN_HIT))
                     .flex()
+                    .items_center()
                     .justify_end()
                     .rounded_md()
                     .px_2()
@@ -2017,11 +2374,12 @@ impl LimniumApp {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ACCENT)
                     .hover(|s| s.bg(dim(ACCENT, 0.14)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .focus(|s| s.bg(dim(ACCENT, 0.22)).text_color(FG))
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.tl_path = Some(path.clone());
                         this.tl_file_mode = true;
                         this.tl_selected = None;
-                        this.screen = Screen::Timeline;
+                        this.navigate(Screen::Timeline, window);
                         cx.notify();
                     }))
                     .child("versions →"),
@@ -2035,7 +2393,8 @@ impl LimniumApp {
     #[allow(clippy::too_many_lines)]
     fn render_cost_sheet(
         plan: &RestoreSelection,
-        dest_root: &std::path::Path,
+        dest_root: &Path,
+        conflict: RestoreConflict,
         cold_restore_per_tb_usd: f64,
         cold_restore_time: &str,
         seq: u64,
@@ -2046,6 +2405,8 @@ impl LimniumApp {
         let cold_line = cold_preview_line(cold_bytes, cold_restore_per_tb_usd, cold_restore_time);
         let targets = plan.targets.clone();
         let dest = dest_root.to_path_buf();
+        let landing = plan.destinations(dest_root);
+        let overwrite = conflict.overwrite();
         div()
             .absolute()
             .inset_0()
@@ -2174,6 +2535,32 @@ impl LimniumApp {
                             .border_color(BORDER)
                             .flex()
                             .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(FG_FAINT)
+                                    .child("IF A FILE ALREADY EXISTS"),
+                            )
+                            .child(Self::restore_conflict_choices(conflict, cx))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(FG_MUTED)
+                                    .child(conflict.detail()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .rounded_lg()
+                            .px_4()
+                            .py_3()
+                            .bg(MUTED)
+                            .border_1()
+                            .border_color(BORDER)
+                            .flex()
+                            .flex_col()
                             .gap_1()
                             .child(
                                 div()
@@ -2187,7 +2574,26 @@ impl LimniumApp {
                                     .text_size(px(12.5))
                                     .text_color(FG_SOFT)
                                     .child(dest.display().to_string()),
-                            ),
+                            )
+                            .child({
+                                let mut paths = div().flex().flex_col().gap_1();
+                                for path in landing.iter().take(3) {
+                                    paths = paths.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(FG_MUTED)
+                                            .child(format!("→ {}", path.display())),
+                                    );
+                                }
+                                if landing.len() > 3 {
+                                    paths = paths.child(
+                                        div().text_size(px(11.)).text_color(FG_MUTED).child(
+                                            format!("+{} more target(s)", landing.len() - 3),
+                                        ),
+                                    );
+                                }
+                                paths
+                            }),
                     )
                     .child(
                         div()
@@ -2227,7 +2633,8 @@ impl LimniumApp {
                                 BG,
                                 move |this, _, _, cx| {
                                     this.restore_sheet = false;
-                                    let result = this.execute_restore(seq, &targets, &dest);
+                                    let result =
+                                        this.execute_restore(seq, &targets, &dest, overwrite);
                                     this.toast = Some(result.clone().into());
                                     this.restore_result = Some(result);
                                     cx.notify();
@@ -2237,13 +2644,54 @@ impl LimniumApp {
             )
     }
 
+    /// Skip / Overwrite choice rendered in the restore cost sheet. The
+    /// choice maps onto `VaultClient::restore(.., overwrite)` (the CLI's
+    /// `limnium restore --overwrite` flag).
+    fn restore_conflict_choices(current: RestoreConflict, cx: &mut Context<Self>) -> Div {
+        let mut row = div().flex().items_center().gap_2();
+        for (id, option) in [
+            ("restore-conflict-skip", RestoreConflict::Skip),
+            ("restore-conflict-overwrite", RestoreConflict::Overwrite),
+        ] {
+            let selected = current == option;
+            row = row.child(
+                div()
+                    .id(id)
+                    .focusable()
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .rounded_full()
+                    .px_3()
+                    .py(px(6.))
+                    .min_h(px(MIN_HIT))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+                    .border_1()
+                    .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
+                    .text_color(if selected { FG } else { FG_MUTED })
+                    .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED_HI }))
+                    .focus(|s| s.border_color(ACCENT).text_color(FG))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.restore_conflict = option;
+                        cx.notify();
+                    }))
+                    .child(option.label().to_string()),
+            );
+        }
+        row
+    }
+
     /// Run the selected restore targets through the client, one IPC
     /// `Restore` per target (each lands under `root/<snapshot path>`).
     fn execute_restore(
         &mut self,
         seq: u64,
         targets: &[crate::plan::RestoreTarget],
-        dest_root: &std::path::Path,
+        dest_root: &Path,
+        overwrite: bool,
     ) -> String {
         if targets.is_empty() {
             return "Nothing selected to restore".to_string();
@@ -2251,7 +2699,7 @@ impl LimniumApp {
         let mut messages = Vec::new();
         for target in targets {
             let to = target.destination(dest_root);
-            match self.client.restore(seq, Some(&target.path), &to, false) {
+            match self.client.restore(seq, Some(&target.path), &to, overwrite) {
                 Some(message) => messages.push(message),
                 None => {
                     return "Restore unavailable offline — sample data only; connect limniumd"
@@ -2557,10 +3005,15 @@ impl LimniumApp {
             policies = policies.child(
                 div()
                     .id(id)
+                    .focusable()
+                    .tab_index(0)
                     .cursor_pointer()
                     .rounded_full()
                     .px_3()
                     .py(px(5.))
+                    .min_h(px(MIN_HIT))
+                    .flex()
+                    .items_center()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .bg(if active { dim(OK, 0.18) } else { CARD })
@@ -2568,6 +3021,7 @@ impl LimniumApp {
                     .border_color(if active { dim(OK, 0.55) } else { BORDER })
                     .text_color(if active { OK } else { FG_MUTED })
                     .hover(|s| s.bg(if active { dim(OK, 0.24) } else { MUTED_HI }))
+                    .focus(|s| s.border_color(ACCENT).text_color(FG))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.decisions.insert(cluster_id, policy);
                         cx.notify();
@@ -3045,10 +3499,15 @@ impl LimniumApp {
             choices_row = choices_row.child(
                 div()
                     .id(SharedString::from(format!("rpo-{secs}")))
+                    .focusable()
+                    .tab_index(0)
                     .cursor_pointer()
                     .rounded_full()
                     .px_3()
                     .py(px(6.))
+                    .min_h(px(MIN_HIT))
+                    .flex()
+                    .items_center()
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
@@ -3056,6 +3515,7 @@ impl LimniumApp {
                     .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
                     .text_color(if selected { FG } else { FG_MUTED })
                     .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
+                    .focus(|s| s.border_color(ACCENT).text_color(FG))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let outcome = this.client.set_rpo(secs);
                         this.toast = Some(
@@ -3135,10 +3595,15 @@ impl LimniumApp {
                     .child(
                         div()
                             .id(SharedString::from(format!("remove-src-{path}")))
+                            .focusable()
+                            .tab_index(0)
                             .cursor_pointer()
                             .rounded_lg()
                             .px_3()
                             .py(px(5.))
+                            .min_h(px(MIN_HIT))
+                            .flex()
+                            .items_center()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(FG_MUTED)
@@ -3149,6 +3614,7 @@ impl LimniumApp {
                                     .text_color(DANGER)
                                     .border_color(dim(DANGER, 0.45))
                             })
+                            .focus(|s| s.bg(dim(ACCENT, 0.14)).text_color(FG).border_color(ACCENT))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let outcome = this.client.remove_source(&path);
                                 this.toast = Some(
@@ -3176,6 +3642,7 @@ impl LimniumApp {
             .track_focus(&focus)
             .cursor(CursorStyle::IBeam)
             .flex_grow()
+            .min_h(px(MIN_HIT))
             .rounded_lg()
             .px_3()
             .py(px(8.))
@@ -3188,23 +3655,39 @@ impl LimniumApp {
             } else {
                 FG
             })
+            .focus(|s| s.border_color(ACCENT))
             .on_click(cx.listener(move |_this, _, window, cx| {
                 window.focus(&focus_click);
                 cx.notify();
             }))
             .on_key_down(cx.listener(Self::on_source_key))
             .child(field_text);
-        let add_row = div().flex().gap_2().mt_2().child(field).child(Self::button(
-            cx,
-            "source-add",
-            "Add",
-            ACCENT,
-            BG,
-            |this, _, _, cx| {
-                this.submit_source();
-                cx.notify();
-            },
-        ));
+        let add_row = div()
+            .flex()
+            .gap_2()
+            .mt_2()
+            .child(field)
+            .child(Self::button(
+                cx,
+                "source-add",
+                "Add",
+                ACCENT,
+                BG,
+                |this, _, _, cx| {
+                    this.submit_source();
+                    cx.notify();
+                },
+            ))
+            .child(Self::button(
+                cx,
+                "source-pick",
+                "Choose Folder…",
+                MUTED,
+                FG,
+                |_this, _, _, cx| {
+                    Self::pick_source_folder(cx);
+                },
+            ));
         card.child(add_row).child(Self::hint(
             "CLI: limnium --daemon schedule --source <dir> · --remove-source <dir>".to_string(),
         ))
@@ -3363,6 +3846,45 @@ impl LimniumApp {
             .child(Self::hint("CLI: limnium daemon status".to_string()))
     }
 
+    /// Native folder picker for Settings → Add source. GPUI relays the
+    /// modal result asynchronously over a oneshot channel; the spawned
+    /// future updates the view on the entity and notifies. Cancelling the
+    /// modal is a silent no-op; platform errors surface as a toast.
+    fn pick_source_folder(cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(PICK_SOURCE_PROMPT.into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_picked_source(&path);
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.toast = Some(format!("Folder picker failed: {error}").into());
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) | Err(_) => {}
+        })
+        .detach();
+    }
+
+    /// Apply a folder chosen in the native picker to the add-source flow:
+    /// put it in the manual path field and submit it (the manual text
+    /// input remains the fallback when the daemon is offline).
+    fn apply_picked_source(&mut self, path: &Path) {
+        self.source_input = path.display().to_string();
+        self.submit_source();
+    }
+
     /// Settings → Add source: send the typed path to the daemon.
     fn submit_source(&mut self) {
         let raw = self.source_input.trim().to_string();
@@ -3500,7 +4022,12 @@ impl LimniumApp {
 }
 
 impl Render for LimniumApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The shell root is the keyboard-focus fallback: make sure some
+        // live element owns focus so app shortcuts always dispatch.
+        if window.focused(cx).is_none() {
+            window.focus(&self.root_focus);
+        }
         let screen = div()
             .id("screen-scroll")
             .flex_grow()
@@ -3510,6 +4037,9 @@ impl Render for LimniumApp {
             .py_6()
             .child(self.render_screen(cx));
         div()
+            .id("app-root")
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(Self::on_app_key))
             .relative()
             .flex()
             .size_full()

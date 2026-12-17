@@ -34,7 +34,14 @@ pub const MUTED_HI: Rgba = c(0x22_32_50);
 pub const FG: Rgba = c(0xF4_F7_FB);
 pub const FG_SOFT: Rgba = c(0xC5_D0_E1);
 pub const FG_MUTED: Rgba = c(0x8A_9B_B6);
-pub const FG_FAINT: Rgba = c(0x5E_70_8D);
+/// Caption text — raised from `#5E708D` to meet WCAG AA (>= 4.5:1) on
+/// every dark surface token (including `MUTED`); audited by the
+/// `text_tokens_meet_wcag_aa_contrast` test below.
+pub const FG_FAINT: Rgba = c(0x82_94_B0);
+
+/// Minimum hit-target height/width for interactive controls (spec §6:
+/// 28 pt on macOS).
+pub const MIN_HIT: f32 = 28.0;
 
 // --- lines & state --------------------------------------------------
 pub const BORDER: Rgba = c(0x1E_2C_47);
@@ -110,4 +117,90 @@ pub fn hero_bg() -> Background {
 #[must_use]
 pub fn tint(color: Rgba, alpha: f32) -> Rgba {
     dim(color, alpha)
+}
+
+// --- contrast audit -------------------------------------------------
+
+/// WCAG 2.x relative luminance of an sRGB colour (0.0 black … 1.0 white).
+#[must_use]
+pub fn relative_luminance(color: Rgba) -> f64 {
+    fn channel(v: f32) -> f64 {
+        let v = f64::from(v.clamp(0.0, 1.0));
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126_f64.mul_add(
+        channel(color.r),
+        0.7152_f64.mul_add(channel(color.g), 0.0722_f64 * channel(color.b)),
+    )
+}
+
+/// WCAG 2.x contrast ratio between two opaque colours (1.0 … 21.0).
+#[must_use]
+pub fn contrast_ratio(a: Rgba, b: Rgba) -> f64 {
+    let first = relative_luminance(a);
+    let second = relative_luminance(b);
+    let high = first.max(second);
+    let low = first.min(second);
+    (high + 0.05) / (low + 0.05)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_aa(foreground: Rgba, background: Rgba, label: &str) {
+        let ratio = contrast_ratio(foreground, background);
+        assert!(
+            ratio >= 4.5,
+            "{label}: contrast {ratio:.2}:1 is below the 4.5:1 AA floor"
+        );
+    }
+
+    #[test]
+    fn text_tokens_meet_wcag_aa_contrast() {
+        let surfaces = [
+            ("bg", BG),
+            ("sidebar", SIDEBAR),
+            ("card", CARD),
+            ("card-top", CARD_TOP),
+            ("card-bottom", CARD_BOTTOM),
+            ("muted", MUTED),
+        ];
+        for (surface, background) in surfaces {
+            for (token, foreground) in [
+                ("fg", FG),
+                ("fg-soft", FG_SOFT),
+                ("fg-muted", FG_MUTED),
+                ("fg-faint", FG_FAINT),
+                ("accent", ACCENT),
+                ("ok", OK),
+                ("warn", WARN),
+                ("danger", DANGER),
+                ("similar", SIMILAR),
+                ("exact", EXACT),
+            ] {
+                assert_aa(foreground, background, &format!("{token} on {surface}"));
+            }
+        }
+        // Primary button text (BG) over both gradient stops.
+        assert_aa(BG, ACCENT, "primary button text on accent");
+        assert_aa(BG, ACCENT_2, "primary button text on accent-2");
+        // Secondary button text on MUTED_HI (hover) and MUTED.
+        assert_aa(FG, MUTED_HI, "fg on muted-hi");
+        assert_aa(FG_SOFT, MUTED, "fg-soft on muted");
+        assert_aa(FG_MUTED, MUTED_HI, "fg-muted on muted-hi");
+    }
+
+    #[test]
+    fn contrast_ratio_bounds_and_symmetry() {
+        let black = c(0x00_00_00);
+        let white = c(0xFF_FF_FF);
+        assert!((contrast_ratio(white, black) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(black, white) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(FG, FG) - 1.0).abs() < 0.001);
+    }
 }

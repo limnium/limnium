@@ -7,6 +7,7 @@ pub mod model;
 pub mod plan;
 pub mod screens;
 pub mod self_test;
+pub mod shortcuts;
 pub mod theme;
 pub mod updater;
 pub mod widgets;
