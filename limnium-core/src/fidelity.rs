@@ -274,6 +274,11 @@ impl FidelityAccum {
         if let Some(flags) = ext.bsd_flags {
             self.attempt(rel, "bsd_flags", predicted, || set_bsd_flags(out, flags));
         }
+        if let Some(flags) = ext.linux_flags {
+            self.attempt(rel, "linux_flags", predicted, || {
+                set_linux_flags(out, flags)
+            });
+        }
         if let Some(attrs) = ext.win_attrs {
             self.attempt(rel, "win_attrs", predicted, || {
                 set_windows_attrs(out, attrs)
@@ -662,6 +667,18 @@ fn apply_ads(path: &Path, stream: &str, data: &[u8]) -> std::io::Result<()> {
     }
 }
 
+fn set_linux_flags(path: &Path, flags: u32) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        limnifs_core::metadata_ext::restore_linux_flags(path, flags)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, flags);
+        Err(unsupported("Linux inode flags are Linux-specific"))
+    }
+}
+
 #[allow(unsafe_code)]
 fn set_bsd_flags(path: &Path, flags: u32) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
@@ -781,6 +798,7 @@ mod tests {
         let ext = ExtendedMetadata {
             birthtime_ns: Some(1_600_000_000_000_000_000),
             bsd_flags: Some(0x8000),
+            linux_flags: None,
             win_attrs: None,
             win_security_descriptor: None,
             acls: vec![limnifs_core::metadata_ext::AclRecord {

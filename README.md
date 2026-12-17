@@ -44,10 +44,11 @@ the two-Mac recovery workflow (`consolidate analyze` / `reconstruct` /
 applies the configured retention policy after each one, and serves the
 CLI and GUI over local IPC — the GUI's timeline, explorer, restore
 browser, duplicate-review, and policy screens are live over IPC. Builds on
-engine v0.3.70 (crates.io), whose 0.3.70 release closes platform
-metadata capture (macOS ACLs, Linux POSIX ACLs + capabilities, Windows
-ADS + security descriptors) and the max-ratio archive create budget
-(deferred solid-group compression + xz preset 1 metadata); a nightly
+engine v0.3.72 (crates.io), whose 0.3.70–0.3.72 releases add platform
+metadata capture (macOS ACLs, Linux POSIX ACLs + capabilities + inode
+flags, Windows ADS + security descriptors), the max-ratio archive create
+budget (deferred solid-group compression + xz preset 1 metadata), model
+weight classifier tuning, and lazy live-tree chunk batch iteration; a nightly
 10k-snapshot soak workflow pins the product-scale contract. The full
 vault feature set is in place: tiered storage locators (#2), tombstone
 prune GC (#3), sparse containers (#4), client-side encryption + key
@@ -188,18 +189,20 @@ while the vault keeps them intact for a lossless restore on the source
 OS. `--fidelity strict` refuses a restore when any entry would be
 lossy: predicted cross-OS/product-gap losses fail before materializing,
 and apply-time refusals (e.g. a filesystem rejecting an ACL xattr) fail
-the restore with a strict loss error too. Engine 0.3.70 captures
+the restore with a strict loss error too. Engine 0.3.72 captures
 birthtime, macOS BSD flags, host xattrs, macOS extended ACLs
 (`limnifs.meta.acl` Darwin text form), Linux POSIX access/default ACLs
-+ file capabilities (`security.capability`), Windows attributes, NTFS
-ADS, and self-relative security descriptors. Restore materializes those
-fields on their native target: macOS ACLs via the ACL API, Linux POSIX
-ACLs via `system.posix_acl_*` xattrs, Windows ADS via alternate-stream
-writes and `SetFileSecurityW` for owner/group/DACL. Linux immutable
-flags (`chattr +i/+a`) await a reserved spec key and remain
-preserved-but-unsupported. NFSv4 ACL records (`limnifs.meta.acl` kind
-`0x04`, RFC 7530 XDR payload) are not captured by engine 0.3.70 on the
-current OSes, but a manifest carrying one restores on Linux through the
++ file capabilities (`security.capability`) + inode flags
+(`limnifs.meta.linux_flags`, `FS_IOC_GETFLAGS`: immutable/append/nodump/
+noatime), Windows attributes, NTFS ADS, and self-relative security
+descriptors. Restore materializes those fields on their native target:
+macOS ACLs via the ACL API, Linux POSIX ACLs via `system.posix_acl_*`
+xattrs and Linux inode flags via `FS_IOC_SETFLAGS` (a kernel permission
+refusal is an explicit fidelity loss), Windows ADS via alternate-stream
+writes and `SetFileSecurityW` for owner/group/DACL. NFSv4 ACL records
+(`limnifs.meta.acl` kind `0x04`, RFC 7530 XDR payload) are not captured
+by engine 0.3.72 on the current OSes, but a manifest carrying one
+restores on Linux through the
 kernel's `system.nfs4_acl` xattr (the NFSv4 client interface: an
 NFSv4-mounted target accepts it, while local filesystems without NFSv4
 ACL support refuse the xattr and the restore records a fidelity loss).
