@@ -305,6 +305,56 @@ polling before ranged GETs. `https://` endpoints require TLS
 termination in a local proxy/gateway in this pass (documented gap).
 Details and examples: [`docs/providers.md`](docs/providers.md).
 
+### Read-only WebDAV snapshot mount and transfer limits (#97)
+
+`limnium serve --webdav` exposes every snapshot and every recorded file
+version as a read-only WebDAV tree under `/dav/` — no FUSE, no C
+dependencies, pure Rust. Probe/list with `PROPFIND` (Depth 0/1), read
+with `GET`/`HEAD` (single byte ranges honored and decoded through the
+vault), browse from Finder (*Go → Connect to Server…* →
+`http://host:port/dav/`) or `curl`. All mutating methods (`PUT`,
+`DELETE`, `MKCOL`, `MOVE`, …) are refused with `405`; nothing is ever
+written to snapshots.
+
+```sh
+# Serve a vault read-only with bearer auth (or Basic: password = token).
+limnium --vault /srv/vault serve --bind 127.0.0.1:7878 \
+  --token laptop=tok-laptop --webdav
+
+curl -u dav:tok-laptop -X PROPFIND -H 'Depth: 1' \
+  http://127.0.0.1:7878/dav/snapshots/
+curl -u dav:tok-laptop -r 100-199 \
+  http://127.0.0.1:7878/dav/snapshots/00000001/big.bin   # 206 partial content
+curl -u dav:tok-laptop \
+  http://127.0.0.1:7878/dav/versions/notes.txt/00000001   # historical bytes
+```
+
+With no tokens configured, `--webdav` is allowed on a loopback bind only
+(anonymous read-only); a non-loopback anonymous bind is refused. TLS is
+still terminated by a reverse proxy or kept on loopback/private
+networks. Mapping: `/dav/snapshots/<seq>/<path>`,
+`/dav/latest/<path>`, `/dav/versions/<path>/<seq>`.
+
+Bandwidth limits and UTC pause windows apply to `serve` (request bodies
+and response bodies, including WebDAV GETs), `agent` pushes, routed
+provider transfers, and the daemon config (`schedule --upload-bps …
+--download-bps … --burst-bytes … --pause-window HH:MM-HH:MM`, persisted
+in `daemon.json` / `serve.json` / `providers.json`'s `limits` object,
+exposed over daemon IPC as `ScheduleSet.limits`):
+
+```sh
+limnium serve --webdav --token laptop=tok --download-bps 524288 \
+  --upload-bps 131072 --burst-bytes 65536 --pause-window 22:00-06:00
+limnium --vault http://lake:7878 agent --source ~/Documents --token tok \
+  --upload-bps 262144 --burst-bytes 32768
+```
+
+The limiter is a shared token bucket: concurrent streams reserve fair
+waits, burst capacity defaults to one second of the rate, and pause
+windows (UTC, wrapping past midnight) pause between transfer chunks.
+Details, security boundary, macOS File Provider plan and the
+NAS/SMB/WebDAV pairing evaluation: [`docs/webdav-bandwidth.md`](docs/webdav-bandwidth.md).
+
 ### Guarantees
 
 - **Crash-safe by construction.** Slabs and their WAL registration are

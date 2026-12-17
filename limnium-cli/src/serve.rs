@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use limnium_core::agent::{run_agent, AgentOptions, AgentReport};
 use limnium_core::serve::{parse_token_spec, ServeConfig, Server, DEFAULT_BIND};
-use limnium_core::{SnapshotOptions, VaultError};
+use limnium_core::{parse_pause_window, RateLimitConfig, SnapshotOptions, VaultError};
 
 /// Inputs for `limnium serve`.
 pub struct ServeCli<'a> {
@@ -17,6 +17,65 @@ pub struct ServeCli<'a> {
     pub tokens: &'a [String],
     pub config: Option<&'a Path>,
     pub json: bool,
+    /// Enable the read-only `WebDAV` snapshot bridge at `/dav/` (#97).
+    pub webdav: bool,
+    /// Bandwidth limit flags (#97); `None` leaves the config value.
+    pub upload_bps: Option<u64>,
+    pub download_bps: Option<u64>,
+    pub burst_bytes: Option<u64>,
+    /// `HH:MM-HH:MM` UTC pause windows (replaces config windows).
+    pub pause_windows: &'a [String],
+}
+
+/// Build a [`RateLimitConfig`] from CLI bandwidth flags, layered over
+/// `base` (config-file limits). `None` flags keep the base value;
+/// non-empty `pause_windows` replaces the base windows.
+///
+/// # Errors
+///
+/// Returns [`VaultError::Corrupt`] for zero rates/burst or malformed
+/// pause-window literals.
+pub fn merge_limit_flags(
+    base: &RateLimitConfig,
+    upload_bps: Option<u64>,
+    download_bps: Option<u64>,
+    burst_bytes: Option<u64>,
+    pause_windows: &[String],
+) -> Result<RateLimitConfig, VaultError> {
+    let mut limits = base.clone();
+    if let Some(rate) = upload_bps {
+        limits.upload_bps = Some(rate);
+    }
+    if let Some(rate) = download_bps {
+        limits.download_bps = Some(rate);
+    }
+    if let Some(burst) = burst_bytes {
+        limits.burst_bytes = Some(burst);
+    }
+    if !pause_windows.is_empty() {
+        let mut windows = Vec::with_capacity(pause_windows.len());
+        for text in pause_windows {
+            windows.push(parse_pause_window(text)?);
+        }
+        limits.pause_windows = windows;
+    }
+    limits.validate()?;
+    Ok(limits)
+}
+
+fn is_loopback_bind(bind: &str) -> bool {
+    if let Ok(addr) = bind.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    let host = bind
+        .rsplit_once(':')
+        .map_or(bind, |(host, _port)| host)
+        .trim_matches(['[', ']']);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Load config, bind the server, print its address, and block until
@@ -34,19 +93,39 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
         let (name, host) = parse_token_spec(spec)?;
         config.hosts.insert(name, host);
     }
-    if config.hosts.is_empty() {
-        return Err(VaultError::Corrupt(format!(
-            "no client tokens configured: add hosts to {}/serve.json \
-             or pass --token name=token[:quota_bytes]",
-            args.vault_dir.display()
-        )));
+    if args.webdav {
+        config.webdav = true;
     }
+    config.limits = merge_limit_flags(
+        &config.limits,
+        args.upload_bps,
+        args.download_bps,
+        args.burst_bytes,
+        args.pause_windows,
+    )?;
     let bind = args
         .bind
         .map(str::to_string)
         .or_else(|| config.bind.clone())
         .unwrap_or_else(|| DEFAULT_BIND.to_string());
-    let mut server = Server::start(args.vault_dir, &bind, config)?;
+    if config.hosts.is_empty() {
+        if !config.webdav {
+            return Err(VaultError::Corrupt(format!(
+                "no client tokens configured: add hosts to {}/serve.json \
+                 or pass --token name=token[:quota_bytes]",
+                args.vault_dir.display()
+            )));
+        }
+        // Anonymous WebDAV is read-only, but still requires a loopback
+        // bind: an unauthenticated network listener is not a boundary.
+        if !is_loopback_bind(&bind) {
+            return Err(VaultError::Corrupt(format!(
+                "WebDAV without client tokens requires a loopback --bind (got {bind}); \
+                 add --token name=token to serve on a network interface"
+            )));
+        }
+    }
+    let mut server = Server::start(args.vault_dir, &bind, config.clone())?;
     if args.json {
         println!(
             "{}",
@@ -54,10 +133,19 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
                 "serving": args.vault_dir.to_string_lossy(),
                 "url": server.url(),
                 "addr": server.local_addr().to_string(),
+                "webdav": config.webdav,
+                "dav_url": if config.webdav { Some(format!("{}/dav/", server.url())) } else { None },
+                "limits": config.limits,
             })
         );
     } else {
         println!("serving {} on {}", args.vault_dir.display(), server.url());
+        if config.webdav {
+            println!("webdav (read-only): {}/dav/", server.url());
+        }
+        if !config.limits.is_unlimited() {
+            println!("limits: {}", config.limits.render());
+        }
     }
     let _ = std::io::stdout().flush();
     server.wait();
@@ -87,6 +175,7 @@ pub fn agent_once(
     token: Option<&str>,
     tag: &str,
     staging: Option<&Path>,
+    limits: &RateLimitConfig,
 ) -> Result<AgentReport, VaultError> {
     let staging = staging.map_or_else(default_staging_dir, Path::to_path_buf);
     run_agent(&AgentOptions {
@@ -96,6 +185,7 @@ pub fn agent_once(
         token: token.map(str::to_string),
         tag: tag.to_string(),
         snapshot_options: SnapshotOptions::default(),
+        limits: limits.clone(),
     })
 }
 

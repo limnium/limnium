@@ -1,0 +1,253 @@
+# Read-only WebDAV snapshot mount & transfer limits (#97)
+
+Limnium serves any vault's snapshots as a **read-only WebDAV tree**
+through `limnium serve --webdav`, and enforces configurable bandwidth
+limits and UTC pause windows on `serve`, `agent`, provider and daemon
+transfers. Everything is pure Rust (std only, no new C dependencies, no
+subprocesses in product paths).
+
+## Why WebDAV, not FUSE
+
+FUSE is not implemented. FUSE bindings for macOS (macFUSE / FSKit) and
+Linux (libfuse) require linking a C library or an out-of-process helper
+and, on macOS, a kernel extension or Apple-only FSKit framework. That
+violates Limnium's no-C / `unsafe`-denied / no-subprocess product law,
+and would not build on Windows. The supported filesystem bridge is
+**WebDAV over the existing HTTP endpoint**:
+
+- Finder (macOS), Windows Explorer and Linux `davfs2` all mount WebDAV
+  natively or with a standard OS client.
+- The server is the same std-only HTTP/1.1 listener as `limnium serve`:
+  no TLS in-process (terminate TLS at a reverse proxy or stay on
+  loopback/private networks).
+- Every file byte is read through the vault's slab source with
+  BLAKE3-verified decodes; only the drops intersecting a ranged read
+  are decoded.
+
+### macOS File Provider / Finder integration plan
+
+- **Today — Finder WebDAV.** In Finder: *Go → Connect to Server…* →
+  `http://<host>:<port>/dav/` (or `mount_webdav` from a terminal, which
+  is an OS client tool, not part of Limnium). Use a bearer token via
+  `Authorization: Bearer …`, or Basic auth with the host token as the
+  password (`curl --user dav:<token>`; Finder prompts for user/password
+  — any user name works, password is the token).
+- **Planned — native File Provider extension.** A macOS
+  `NSFileProviderReplicatedExtension` would live in the `limnium-app`
+  host (Swift/ObjC + Apple SDK) and expose `snapshots/<seq>/`,
+  `latest/` and `versions/` as domains through XPC/IPC. It is not part
+  of the pure-Rust core and is not implemented here; the WebDAV bridge
+  is the required deliverable and gives the same browsing/version
+  semantics today.
+
+## Quickstart
+
+```sh
+# Serve a vault read-only over WebDAV with bearer auth.
+limnium --vault /srv/vault serve --bind 127.0.0.1:7878 \
+  --token laptop=tok-laptop --webdav
+
+# Read-only, no tokens: allowed on loopback only (anonymous mode).
+limnium --vault /srv/vault serve --bind 127.0.0.1:7878 --webdav
+
+# Browse from a terminal.
+curl -u dav:tok-laptop -X PROPFIND -H 'Depth: 1' \
+  http://127.0.0.1:7878/dav/snapshots/
+curl -u dav:tok-laptop http://127.0.0.1:7878/dav/snapshots/00000001/notes.txt
+curl -u dav:tok-laptop -r 100-199 \
+  http://127.0.0.1:7878/dav/snapshots/00000001/big.bin
+curl -u dav:tok-laptop http://127.0.0.1:7878/dav/versions/notes.txt/00000001
+```
+
+## Path mapping
+
+| Path | Resource |
+|---|---|
+| `/dav/` | Root collection: `snapshots/`, `latest/`, `versions/` |
+| `/dav/snapshots/` | Collection of snapshots: `00000001/`, `00000002/`, … |
+| `/dav/snapshots/<seq>/<path…>` | The snapshot's tree (directories and files) |
+| `/dav/latest/<path…>` | Alias for the newest snapshot's tree |
+| `/dav/versions/` | Path-namespace tree of every recorded file path |
+| `/dav/versions/<path>/` | Collection of `<seq>` files (each version's bytes) |
+| `/dav/versions/<path>/<seq>` | The bytes of `<path>` at snapshot `<seq>` |
+
+Snapshots are the `NNNNNNNN-<root>.lim` manifests in `snapshots/`
+(zero-padded to 8 digits, parsed from the manifest name); if several
+manifests share a sequence number the lexicographically last wins
+(matching remote restore).
+
+### Protocol support
+
+- `OPTIONS` → `DAV: 1`, `Allow: OPTIONS, GET, HEAD, PROPFIND`,
+  `MS-Author-Via: DAV`, `Accept-Ranges: bytes`.
+- `PROPFIND` with `Depth: 0` or `Depth: 1` (absent `Depth` is treated
+  as 1; `Depth: infinity` is refused with `403` and a
+  `DAV:propfind-finite-depth` error). Empty body or `<allprop/>`
+  returns the default property set; a `<prop>` request returns the
+  requested known properties (`displayname`, `resourcetype`,
+  `getcontentlength`, `getlastmodified`, `getcontenttype`, `getetag`,
+  `supportedlock`, `creationdate`) and reports unknown properties in a
+  `404` `propstat`.
+- `GET` / `HEAD` for files: full `200`, single-range `206` (e.g.
+  `Range: bytes=a-b`, `bytes=a-`, `bytes=-n`) or `416` with
+  `Content-Range: bytes */<total>`. `HEAD` reports the length without a
+  body. `ETag`, `Last-Modified`, `Accept-Ranges: bytes` and a
+  by-extension content type are included.
+- `GET` / `HEAD` for collections returns a small HTML directory
+  listing.
+- Every mutating method (`PUT`, `DELETE`, `MKCOL`, `MOVE`, `COPY`,
+  `PROPPATCH`, `LOCK`, `UNLOCK`, `POST`, `PATCH`) is refused with
+  `405 Method Not Allowed`, `Allow: OPTIONS, GET, HEAD, PROPFIND`, and
+  a body naming the read-only boundary. Nothing is ever written to
+  snapshots, manifests, the index, or slabs.
+
+### Ranged reads through the vault
+
+File bytes resolve from the parsed manifest (`path → inode`) through
+the vault's locator registry (`LocatorSlabSource` over `vault.idx`).
+A ranged `GET` walks the inode's slice map and calls `plaintext_for`
+only for the drops intersecting the requested range; inline data is
+sliced directly. Manifests and `vault.idx` are read locally (hot) and
+cached by file stamp (size + mtime), so newly pushed snapshots/slabs
+appear on the next request without restarting the server.
+
+## Security boundary
+
+- **Read-only only.** No write path exists in the bridge; all mutating
+  HTTP methods are refused with `405`. There is no `PUT`/`DELETE`
+  handler to reach snapshots.
+- **Path validation.** Request paths are percent-decoded
+  segment-by-segment; empty interior segments, `.`, `..`, NUL,
+  backslash and embedded separators are rejected with `400`. Lookups
+  go through the in-memory manifest path map — no request-derived
+  filesystem path is ever opened, so traversal cannot escape the
+  snapshot tree.
+- **Authentication.** The serve token layer applies to `/dav/`: a
+  configured host bearer token works via `Authorization: Bearer` or
+  `Authorization: Basic` (password = host token). With **no tokens
+  configured**, `--webdav` starts only if `--bind` is loopback
+  (`127.0.0.1`, `::1`, `localhost`); a non-loopback anonymous bind is
+  refused at startup. Anonymous mode opens only the read-only `/dav`
+  tree — the rest of the serve API still requires a token, and
+  `/health` stays unauthenticated as before.
+- **Transport.** No in-process TLS. Terminate TLS at a reverse proxy
+  (ACME/Let's Encrypt, nginx, Tailscale) and/or bind to loopback or a
+  private interface; the same rule as the rest of `limnium serve`.
+- **Encryption.** `limnium serve` carries no vault identity, so sealed
+  (encrypted) drops fail closed with an explicit error; do not expose
+  an encrypted vault via WebDAV without a key-carrying reader.
+- **Snapshot visibility.** All snapshots in the vault directory are
+  visible to an authenticated WebDAV client; the token is the access
+  boundary. Vault metadata (`serve.json`, `serve-stats.json`,
+  `vault.idx`, `catalog.json`, …) is never exposed.
+
+## Bandwidth limits and pause windows
+
+A shared token bucket enforces per-direction byte rates and UTC
+time-of-day pause windows. The pure-Rust module lives in
+`limnium-core::ratelimit`.
+
+### Semantics
+
+- `upload_bps` / `download_bps`: bytes per second; absent = unlimited.
+- `burst_bytes`: token-bucket capacity; default = one second of the
+  configured rate (minimum 1 byte). Buckets start full.
+- **Concurrent streams** reserve against the same bucket; reservations
+  may drive the bucket negative so later callers receive distinct,
+  fair wait durations instead of stampeding after one sleep.
+- Transfers are moved in chunks (streaming I/O uses 16 KiB chunks;
+  the limiter also splits at ≤ 64 KiB / burst) and sleeps between
+  chunks. A transfer that crosses into a pause window pauses at the
+  next chunk boundary.
+- `pause_windows`: `HH:MM-HH:MM` ranges in **UTC**, start inclusive,
+  end exclusive; `start > end` wraps past midnight (e.g.
+  `22:00-06:00`); `24:00` is accepted as end-of-day.
+- Zero rates/burst and empty/window-malformed literals are rejected at
+  config load, daemon IPC, and CLI parse time.
+
+### CLI flags
+
+```sh
+# Serve: throttle served downloads and accepted uploads + nightly pause.
+limnium serve --webdav --bind 127.0.0.1:7878 --token laptop=tok \
+  --download-bps 524288 --upload-bps 131072 --burst-bytes 65536 \
+  --pause-window 22:00-06:00
+
+# Agent: pace pushes to the serve endpoint.
+limnium --vault http://lake:7878 agent --source ~/Documents --token tok \
+  --upload-bps 262144 --download-bps 1048576 --burst-bytes 32768
+
+# Daemon: persist limits in daemon.json (direct or --daemon IPC).
+limnium schedule --upload-bps 1048576 --download-bps 262144 \
+  --burst-bytes 65536 --pause-window 22:00-06:00
+```
+
+Flags override the corresponding config-file value; `--pause-window`
+(repeatable) replaces the configured window list.
+
+### Config files
+
+- `serve.json` (`limnium serve`):
+  `{"webdav": true, "limits": {"upload_bps": 131072, "download_bps": 524288, "burst_bytes": 65536, "pause_windows": [{"start_minute": 1320, "end_minute": 360}]}}`
+  (pause windows are stored as UTC `start_minute`/`end_minute`,
+  minutes since midnight; the CLI `--pause-window HH:MM-HH:MM` flag
+  parses the clock form and converts).
+- `daemon.json` (`limniumd`): top-level `limits` object with the same
+  fields. Applied to the vault's provider router at daemon startup and
+  live when updated via IPC.
+- `providers.json` (routed provider transfers):
+  top-level `limits` object; `ProviderRouter::from_config` builds a
+  shared limiter used by `write_object` (upload) and `fetch`
+  (download).
+
+### IPC
+
+`Request::ScheduleSet` carries an optional `limits` field (serde
+defaulted; omitted leaves the daemon's current limits untouched). The
+reply is the full updated config including `limits`. Invalid limits
+(zero rate, malformed windows) are refused with an error and do not
+change the saved config.
+
+### Where limits apply
+
+| Path | Upload | Download |
+|---|---|---|
+| `limnium serve` | request bodies (chunked requests after read) | response bodies (all routes, including WebDAV GET) |
+| `limnium agent` (`HttpClient`) | request body chunks | response body chunks |
+| Provider router (`Vault::set_rate_limits` / `providers.json`) | `write_object` | routed `fetch` |
+| `limniumd` | `daemon.json` `limits` applied to provider transfers | same |
+| Local `restore`/`cat` | not throttled | not throttled |
+
+## NAS / SMB / WebDAV target pairing
+
+Evaluated setups and their status:
+
+| Setup | Status | Notes |
+|---|---|---|
+| WebDAV **read bridge** (`serve --webdav`) | **Supported + tested** | Read-only snapshot/version browsing, ranges, Finder/curl; refused writes. No WebDAV *client* push target is implemented. |
+| Remote agent → `limnium serve` over HTTP | **Supported + tested** | The existing append-only serve protocol (`/slabs`, `/manifests`, `/catalog`, `/locate`) is the writable target; agents push idempotently. A TLS-terminating reverse proxy in front of it is the "bring your own WebDAV-ish endpoint" story. |
+| NAS/local share mounted as a filesystem | **Supported via OS mount** | Put the vault directory on the mounted share; slab/snapshot files are ordinary immutable files and `file:` locators read them. Advisory single-writer locking (`limnium.lock` / `vault.lock`) depends on the share honoring POSIX/Windows advisory locks; SMB/NFS lock semantics vary, so run one writer (daemon) per share and avoid concurrent writers across hosts. Not covered by an automated SMB/NFS test harness in this repo. |
+| SMB provider transport | **Not implemented** | No SMB client in-tree; use an OS-mounted SMB share as a vault/provider `LocalDir` root. |
+| SFTP/SSH target | **Not implemented** | Out of scope for #97; no subprocesses in product paths means no `ssh`/`sftp` CLI shim. |
+| macOS File Provider native extension | **Planned / documented** | See the File Provider plan above; requires the Swift/Apple-SDK app extension, not pure-Rust core. |
+
+## Tests
+
+- `limnium-core` unit tests (`ratelimit.rs`, `webdav.rs`): pause window
+  parse/wrap, token-bucket reservation queues, concurrent stream
+  fairness, simulated-clock throttle/pause timing (no real sleeps),
+  path decoding/traversal rejection, href encoding, range parsing,
+  PROPFIND property parsing, HTTP/ISO date formatting.
+- `limnium-cli/tests/webdav.rs` (local HTTP/WebDAV integration):
+  `OPTIONS`, `PROPFIND` depth 0/1 and `infinity` refusal, `GET`/`HEAD`
+  full + ranged + suffix + `416`, auth (bearer, basic, anonymous
+  loopback, non-loopback refusal, `/dav` disabled without `--webdav`),
+  read-only refusal for every mutating method with a vault-unchanged
+  assertion, snapshot/latest/versions path mapping, traversal
+  rejection, and measured download/upload/agent throttling (short,
+  deterministic lower-bound assertions).
+- `limnium-core/tests/provider_routing.rs`: `providers.json` `limits`
+  load + measured provider upload throttle.
+- `limnium-cli/tests/cli.rs`: daemon `ScheduleSet` limits round-trip
+  over IPC, persistence to `daemon.json`, invalid-limit rejection and
+  the CLI `schedule --upload-bps …` twin.

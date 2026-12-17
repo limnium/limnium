@@ -28,6 +28,7 @@ use crate::cost::{
 };
 use crate::error::{Result, VaultError};
 use crate::locator::{LocateError, RestoreJobState, RestoreJournal};
+use crate::ratelimit::{RateLimitConfig, RateLimiter, TransferDirection};
 use crate::s3::{RestoreProgress, S3Client, S3Error, S3ObjectInfo, S3Transport};
 use crate::tier::RetrievalTier;
 use crate::vault::Vault;
@@ -83,6 +84,10 @@ pub struct ProviderConfig {
     /// never archive unless asked).
     #[serde(default)]
     pub allow_archive: bool,
+    /// Bandwidth limits and pause windows for provider transfers
+    /// (#97); serde-defaulted so existing `providers.json` files load.
+    #[serde(default)]
+    pub limits: RateLimitConfig,
 }
 
 impl ProviderConfig {
@@ -585,6 +590,7 @@ pub struct ProviderRouter {
     book: Arc<PriceBook>,
     allow_archive: bool,
     state: Arc<Mutex<RouterState>>,
+    limits: Option<Arc<RateLimiter>>,
 }
 
 impl ProviderRouter {
@@ -595,7 +601,13 @@ impl ProviderRouter {
             book: Arc::new(book),
             allow_archive: false,
             state: Arc::new(Mutex::new(RouterState::default())),
+            limits: None,
         }
+    }
+
+    /// Attach shared transfer bandwidth limits / pause windows (#97).
+    pub fn set_limiter(&mut self, limiter: Arc<RateLimiter>) {
+        self.limits = Some(limiter);
     }
 
     /// Build from `<vault>/providers.json`; relative local-dir roots
@@ -640,6 +652,11 @@ impl ProviderRouter {
                 ledger: EgressLedger::default(),
                 stats: BTreeMap::new(),
             })),
+            limits: if config.limits.is_unlimited() {
+                None
+            } else {
+                Some(Arc::new(RateLimiter::from_config(&config.limits)?))
+            },
         })
     }
 
@@ -699,6 +716,10 @@ impl ProviderRouter {
         bytes: &[u8],
     ) -> std::result::Result<(), LocateError> {
         let runtime = self.runtime(provider_id)?;
+        // Provider uploads respect the configured upload limit (#97).
+        if let Some(limits) = &self.limits {
+            limits.throttle(TransferDirection::Upload, bytes.len() as u64);
+        }
         let outcome = runtime
             .backend
             .write(name, bytes)
@@ -950,6 +971,12 @@ impl ProviderRouter {
             match outcome {
                 Ok(bytes) => {
                     let fetched = bytes.len() as u64;
+                    // Downloaded provider bytes respect the configured
+                    // download limit (#97); pacing happens before the
+                    // bytes are returned to the restore path.
+                    if let Some(limits) = &self.limits {
+                        limits.throttle(TransferDirection::Download, fetched);
+                    }
                     if let Ok(mut state) = self.state.lock() {
                         let usage = state.stats.entry(candidate.provider.clone()).or_default();
                         usage.requests = usage.requests.saturating_add(1);

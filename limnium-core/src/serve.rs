@@ -57,7 +57,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
 use crate::http::read_chunked_body;
+use crate::ratelimit::{RateLimitConfig, RateLimiter, TransferDirection};
 use crate::vault::{now_ms, parse_manifest, SnapshotEntry};
+use crate::webdav::{DavResponse, WebDavBridge};
 
 /// Config file inside the vault directory.
 pub const SERVE_CONFIG_FILE: &str = "serve.json";
@@ -85,6 +87,12 @@ pub struct ServeConfig {
     /// Per-client hosts keyed by host name.
     #[serde(default)]
     pub hosts: BTreeMap<String, HostConfig>,
+    /// Enable the read-only `WebDAV` snapshot bridge at `/dav/` (#97).
+    #[serde(default)]
+    pub webdav: bool,
+    /// Bandwidth limits and pause windows for served transfers (#97).
+    #[serde(default)]
+    pub limits: RateLimitConfig,
 }
 
 /// One client host: bearer token plus optional byte quota.
@@ -345,6 +353,8 @@ struct ServerCtx {
     manifests_dir: PathBuf,
     config: ServeConfig,
     state: Mutex<State>,
+    limiter: Arc<RateLimiter>,
+    webdav: Option<WebDavBridge>,
 }
 
 struct State {
@@ -400,6 +410,10 @@ impl ServerCtx {
         }
         let index = load_index(vault_dir);
         let catalog = load_local_catalog(&manifests_dir)?;
+        let limiter = Arc::new(RateLimiter::from_config(&config.limits)?);
+        let webdav = config
+            .webdav
+            .then(|| WebDavBridge::new(vault_dir.to_path_buf()));
         let ctx = Self {
             vault_dir: vault_dir.to_path_buf(),
             manifests_dir,
@@ -409,6 +423,8 @@ impl ServerCtx {
                 index,
                 catalog,
             }),
+            limiter,
+            webdav,
         };
         {
             let guard = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -735,21 +751,22 @@ fn handle_connection(stream: TcpStream, ctx: &Arc<ServerCtx>) -> std::io::Result
     stream.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
-    let req = match read_request(&mut reader, &mut writer) {
+    let req = match read_request(&mut reader, &mut writer, &ctx.limiter) {
         Ok(req) => req,
         Err(e) => {
             let resp = Response::text(400, "Bad Request", format!("malformed request: {e}"));
-            let _ = write_response(&mut writer, &resp);
+            let _ = write_response(&mut writer, &resp, &ctx.limiter);
             return Ok(());
         }
     };
     let resp = process(&req, ctx);
-    write_response(&mut writer, &resp)
+    write_response(&mut writer, &resp, &ctx.limiter)
 }
 
 fn read_request(
     reader: &mut BufReader<TcpStream>,
     writer: &mut TcpStream,
+    limiter: &RateLimiter,
 ) -> std::io::Result<ParsedRequest> {
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
@@ -815,6 +832,7 @@ fn read_request(
                 "request body too large",
             ));
         }
+        limiter.throttle(TransferDirection::Upload, body.len() as u64);
         body
     } else if let Some(len_text) = headers.get("content-length") {
         let len = len_text.parse::<usize>().map_err(|_| {
@@ -827,7 +845,14 @@ fn read_request(
             ));
         }
         let mut body = vec![0u8; len];
-        reader.read_exact(&mut body)?;
+        let mut filled = 0;
+        let step_cap = limiter.io_chunk_bytes();
+        while filled < len {
+            let step = (len - filled).min(step_cap);
+            limiter.throttle(TransferDirection::Upload, step as u64);
+            reader.read_exact(&mut body[filled..filled + step])?;
+            filled += step;
+        }
         body
     } else {
         Vec::new()
@@ -878,7 +903,11 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn write_response(stream: &mut TcpStream, resp: &Response) -> std::io::Result<()> {
+fn write_response(
+    stream: &mut TcpStream,
+    resp: &Response,
+    limiter: &RateLimiter,
+) -> std::io::Result<()> {
     let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
     let mut has_length = false;
     for (name, value) in &resp.headers {
@@ -892,7 +921,10 @@ fn write_response(stream: &mut TcpStream, resp: &Response) -> std::io::Result<()
     }
     head.push_str("Connection: close\r\n\r\n");
     stream.write_all(head.as_bytes())?;
-    stream.write_all(&resp.body)?;
+    for chunk in resp.body.chunks(limiter.io_chunk_bytes()) {
+        limiter.throttle(TransferDirection::Download, chunk.len() as u64);
+        stream.write_all(chunk)?;
+    }
     stream.flush()
 }
 
@@ -908,26 +940,104 @@ fn process(req: &ParsedRequest, ctx: &Arc<ServerCtx>) -> Response {
             &serde_json::json!({"ok": true, "service": "limnium-serve"}),
         );
     }
-    let Some(host) = authenticate(req, &ctx.config) else {
-        return Response::text(401, "Unauthorized", "authentication required")
-            .header("WWW-Authenticate", "Bearer realm=\"limnium\"");
+    let is_dav = req.path == "/dav" || req.path.starts_with("/dav/");
+    let host = if is_dav && ctx.config.webdav && ctx.config.hosts.is_empty() {
+        // Anonymous read-only WebDAV mode (the CLI enforces a loopback
+        // bind for it; write routes are never reachable anonymously).
+        "anonymous".to_string()
+    } else {
+        match authenticate(req, &ctx.config) {
+            Some(host) => host,
+            None => {
+                return Response::text(401, "Unauthorized", "authentication required")
+                    .header("WWW-Authenticate", "Bearer realm=\"limnium\"")
+                    .header("WWW-Authenticate", "Basic realm=\"limnium\"");
+            }
+        }
     };
+    if is_dav {
+        let resp = match &ctx.webdav {
+            Some(bridge) => {
+                let dav = bridge.handle(&req.method, &req.path, &req.headers, &req.body);
+                dav_to_response(dav)
+            }
+            None => Response::text(404, "Not Found", "no such endpoint"),
+        };
+        record_request(ctx, &host, &resp);
+        return resp;
+    }
     let resp = route(req, ctx, &host);
     record_request(ctx, &host, &resp);
     resp
 }
 
+fn dav_to_response(dav: DavResponse) -> Response {
+    Response {
+        status: dav.status,
+        reason: dav.reason,
+        headers: dav.headers,
+        body: dav.body,
+    }
+}
+
 fn authenticate(req: &ParsedRequest, config: &ServeConfig) -> Option<String> {
     let header = req.headers.get("authorization")?;
-    let (scheme, token) = header.trim().split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("bearer") {
+    let (scheme, value) = header.trim().split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        return config.host_for_token(value.trim());
+    }
+    if scheme.eq_ignore_ascii_case("basic") {
+        // WebDAV clients (Finder, curl --user) send Basic auth: the
+        // password is a configured host token, the user name is free.
+        let decoded = decode_base64(value.trim())?;
+        let text = String::from_utf8(decoded).ok()?;
+        let (_, password) = text.split_once(':')?;
+        return config.host_for_token(password);
+    }
+    None
+}
+
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() % 4 != 0 {
         return None;
     }
-    let token = token.trim();
-    if token.is_empty() {
-        return None;
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let a = value(chunk[0])?;
+        let b = value(chunk[1])?;
+        let c = if chunk[2] == b'=' {
+            None
+        } else {
+            Some(value(chunk[2])?)
+        };
+        let d = if chunk[3] == b'=' {
+            None
+        } else {
+            Some(value(chunk[3])?)
+        };
+        out.push((a << 2) | (b >> 4));
+        match (c, d) {
+            (Some(c), Some(d)) => {
+                out.push(((b & 0x0F) << 4) | (c >> 2));
+                out.push(((c & 0x03) << 6) | d);
+            }
+            (Some(c), None) => out.push(((b & 0x0F) << 4) | (c >> 2)),
+            (None, None) => {}
+            _ => return None,
+        }
     }
-    config.host_for_token(token)
+    Some(out)
 }
 
 /// Length-checked constant-time byte comparison for bearer tokens: no

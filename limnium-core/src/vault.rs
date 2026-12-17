@@ -613,6 +613,15 @@ impl Vault {
         self.sync_provider_ledger();
     }
 
+    /// Apply transfer bandwidth limits and pause windows to routed
+    /// provider transfers (#97). The limiter is shared by every
+    /// provider read/write through this vault.
+    pub fn set_rate_limits(&mut self, limits: &crate::ratelimit::RateLimitConfig) -> Result<()> {
+        let limiter = std::sync::Arc::new(crate::ratelimit::RateLimiter::from_config(limits)?);
+        self.registry.set_provider_limiter(limiter);
+        Ok(())
+    }
+
     /// Per-provider routed-read counters since the vault opened.
     #[must_use]
     pub fn provider_stats(

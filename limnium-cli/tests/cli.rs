@@ -1765,6 +1765,7 @@ fn assert_schedule_validation_errors(vault: &Path, last_source: &Path) {
             rpo_secs: Some(0),
             add_source: None,
             remove_source: None,
+            limits: None,
         },
     )
     .expect("zero rpo request");
@@ -1775,6 +1776,7 @@ fn assert_schedule_validation_errors(vault: &Path, last_source: &Path) {
             rpo_secs: None,
             add_source: None,
             remove_source: Some("/no/such/source".to_string()),
+            limits: None,
         },
     )
     .expect("missing source request");
@@ -1905,6 +1907,7 @@ fn daemon_schedule_add_source_drives_scheduler() {
             rpo_secs: None,
             add_source: Some(src_b.to_str().expect("utf8").to_string()),
             remove_source: None,
+            limits: None,
         },
     )
     .expect("add source request");
@@ -1926,6 +1929,108 @@ fn daemon_schedule_add_source_drives_scheduler() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+    shutdown_daemon(&vault, &socket, child);
+}
+
+/// Transfer bandwidth limits + pause windows (#97) round-trip over
+/// daemon IPC (`ScheduleSet`), persist to daemon.json, and the CLI twin
+/// (`--daemon schedule --upload-bps ...`) drives the same path.
+#[cfg(unix)]
+#[test]
+fn daemon_limits_roundtrip_over_ipc() {
+    let work = workdir("dlimits");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("a.bin"), payload(20_000, 3)).expect("write");
+    let (child, socket) = spawn_daemon_with_source(&vault, &src, "3600");
+
+    let limits = limnium_core::RateLimitConfig {
+        upload_bps: Some(524_288),
+        download_bps: Some(131_072),
+        burst_bytes: Some(32_768),
+        pause_windows: vec![limnium_core::parse_pause_window("22:00-06:00").unwrap()],
+    };
+    let reply = limnium_cli::ipc::call(
+        &vault,
+        &limnium_cli::ipc::Request::ScheduleSet {
+            rpo_secs: None,
+            add_source: None,
+            remove_source: None,
+            limits: Some(limits),
+        },
+    )
+    .expect("set limits");
+    assert!(reply.ok, "{reply:?}");
+    let result = reply.result.expect("limits result");
+    assert_eq!(result["limits"]["upload_bps"], 524_288);
+    assert_eq!(result["limits"]["download_bps"], 131_072);
+    assert_eq!(
+        result["limits"]["pause_windows"][0]["start_minute"],
+        22 * 60
+    );
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vault.join("daemon.json")).unwrap())
+            .expect("daemon.json json");
+    assert_eq!(on_disk["limits"]["download_bps"], 131_072);
+    let schedule = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Schedule)
+        .expect("schedule request");
+    assert!(schedule.ok, "{schedule:?}");
+    assert_eq!(
+        schedule.result.expect("schedule")["limits"]["upload_bps"],
+        524_288
+    );
+
+    // Invalid limits (zero rate) are refused and leave the config as-is.
+    let bad = limnium_cli::ipc::call(
+        &vault,
+        &limnium_cli::ipc::Request::ScheduleSet {
+            rpo_secs: None,
+            add_source: None,
+            remove_source: None,
+            limits: Some(limnium_core::RateLimitConfig {
+                upload_bps: Some(0),
+                ..limnium_core::RateLimitConfig::default()
+            }),
+        },
+    )
+    .expect("bad limits request");
+    assert!(!bad.ok, "{bad:?}");
+    assert!(
+        bad.error.unwrap_or_default().contains("upload_bps"),
+        "limit error"
+    );
+
+    // CLI twin through the daemon IPC path.
+    let out = Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args([
+            "--daemon",
+            "schedule",
+            "--upload-bps",
+            "1000000",
+            "--download-bps",
+            "2000000",
+            "--burst-bytes",
+            "65536",
+            "--pause-window",
+            "01:00-02:00",
+            "--json",
+        ])
+        .env("LIMNIUM_VAULT", &vault)
+        .output()
+        .expect("spawn limnium");
+    assert!(
+        out.status.success(),
+        "schedule limits failed: {}",
+        String::from_utf8_lossy(out.stderr.as_slice())
+    );
+    let updated = json_output(&out);
+    assert_eq!(updated["limits"]["upload_bps"], 1_000_000);
+    assert_eq!(updated["limits"]["download_bps"], 2_000_000);
+    assert_eq!(updated["limits"]["burst_bytes"], 65_536);
+    assert_eq!(updated["limits"]["pause_windows"][0]["start_minute"], 60);
+
     shutdown_daemon(&vault, &socket, child);
 }
 

@@ -39,6 +39,10 @@ pub enum Request {
         add_source: Option<String>,
         #[serde(default)]
         remove_source: Option<String>,
+        /// Transfer bandwidth limits + pause windows (#97); omitted
+        /// leaves the daemon's current limits untouched.
+        #[serde(default)]
+        limits: Option<limnium_core::RateLimitConfig>,
     },
     Snapshots,
     /// The nested file tree of a snapshot (GUI explorer).
@@ -488,10 +492,12 @@ mod tests {
                 rpo_secs,
                 add_source,
                 remove_source,
+                limits,
             } => {
                 assert_eq!(rpo_secs, Some(900));
                 assert!(add_source.is_none(), "add_source defaults to None");
                 assert!(remove_source.is_none(), "remove_source defaults to None");
+                assert!(limits.is_none(), "limits defaults to None");
             }
             other => panic!("expected ScheduleSet, got {other:?}"),
         }
@@ -499,10 +505,27 @@ mod tests {
             rpo_secs: None,
             add_source: Some("/data".to_string()),
             remove_source: Some("/old".to_string()),
+            limits: Some(limnium_core::RateLimitConfig {
+                upload_bps: Some(4096),
+                download_bps: None,
+                burst_bytes: Some(1024),
+                pause_windows: vec![limnium_core::parse_pause_window("22:00-06:00").unwrap()],
+            }),
         };
         let line = serde_json::to_string(&full).expect("serialize");
         assert!(line.contains(r#""cmd":"schedule-set""#), "{line}");
         assert!(line.contains(r#""add_source":"/data""#), "{line}");
+        assert!(line.contains(r#""upload_bps":4096"#), "{line}");
+        let back: Request = serde_json::from_str(&line).expect("roundtrip");
+        match back {
+            Request::ScheduleSet {
+                limits: Some(l), ..
+            } => {
+                assert_eq!(l.upload_bps, Some(4096));
+                assert_eq!(l.pause_windows.len(), 1);
+            }
+            other => panic!("expected ScheduleSet with limits, got {other:?}"),
+        }
     }
 
     #[test]

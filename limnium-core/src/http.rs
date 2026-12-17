@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{Result, VaultError};
+use crate::ratelimit::{RateLimiter, TransferDirection};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HEADER_LINE: usize = 64 * 1024;
@@ -178,6 +179,7 @@ pub struct HttpClient {
     token: Option<String>,
     bytes_in: Arc<AtomicU64>,
     requests: Arc<AtomicU64>,
+    limiter: Option<Arc<RateLimiter>>,
 }
 
 impl HttpClient {
@@ -193,7 +195,17 @@ impl HttpClient {
             token,
             bytes_in: Arc::new(AtomicU64::new(0)),
             requests: Arc::new(AtomicU64::new(0)),
+            limiter: None,
         })
+    }
+
+    /// Attach shared upload/download rate limits and pause windows
+    /// (#97); request bodies and response bodies are throttled in
+    /// streaming chunks against the same limiter.
+    #[must_use]
+    pub fn with_limiter(mut self, limiter: Arc<RateLimiter>) -> Self {
+        self.limiter = Some(limiter);
+        self
     }
 
     /// Total response body bytes received so far.
@@ -267,6 +279,23 @@ impl HttpClient {
         headers: &[(String, String)],
         body: Option<&[u8]>,
     ) -> Result<HttpResponse> {
+        self.request_raw(method, path, headers, body)
+    }
+
+    /// Send an arbitrary HTTP method (`PROPFIND`, `OPTIONS`, …) with
+    /// optional headers and body. Used by the `WebDAV` integration tests
+    /// and read-only clients.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError`] on connection, protocol, or I/O failure.
+    pub fn request_raw(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse> {
         self.request(method, path, headers, body)
     }
 
@@ -318,20 +347,35 @@ impl HttpClient {
         head.push_str("\r\n");
         stream.write_all(head.as_bytes())?;
         if let Some(body) = body {
-            stream.write_all(body)?;
+            if let Some(limiter) = &self.limiter {
+                for chunk in body.chunks(limiter.io_chunk_bytes()) {
+                    limiter.throttle(TransferDirection::Upload, chunk.len() as u64);
+                    stream.write_all(chunk)?;
+                }
+            } else {
+                stream.write_all(body)?;
+            }
         }
         stream.flush()?;
 
         self.requests.fetch_add(1, Ordering::Relaxed);
         let mut reader = BufReader::new(stream);
-        let response = read_response(&mut reader, method != "HEAD")?;
+        let response = read_response(
+            &mut reader,
+            self.limiter.as_deref(),
+            method.eq_ignore_ascii_case("HEAD"),
+        )?;
         self.bytes_in
             .fetch_add(response.body.len() as u64, Ordering::Relaxed);
         Ok(response)
     }
 }
 
-fn read_response(reader: &mut impl BufRead, expect_body: bool) -> Result<HttpResponse> {
+fn read_response(
+    reader: &mut impl BufRead,
+    limiter: Option<&RateLimiter>,
+    head_only: bool,
+) -> Result<HttpResponse> {
     let mut status_line = String::new();
     if reader.read_line(&mut status_line)? == 0 {
         return Err(VaultError::Corrupt(
@@ -374,14 +418,45 @@ fn read_response(reader: &mut impl BufRead, expect_body: bool) -> Result<HttpRes
     };
     let chunked =
         header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let body = if !expect_body {
-        // HEAD responses advertise Content-Length but carry no body.
+    let body = if head_only {
+        // HEAD responses carry Content-Length but never a body.
         Vec::new()
     } else if chunked {
-        read_chunked_body(reader)?
+        if let Some(limiter) = limiter {
+            read_chunked_body_with(reader, &mut |size| {
+                limiter.throttle(TransferDirection::Download, size as u64);
+            })?
+        } else {
+            read_chunked_body(reader)?
+        }
     } else if let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok()) {
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf)?;
+        if let Some(limiter) = limiter {
+            let mut buf = vec![0u8; len];
+            let mut filled = 0;
+            let step_cap = limiter.io_chunk_bytes();
+            while filled < len {
+                let step = (len - filled).min(step_cap);
+                limiter.throttle(TransferDirection::Download, step as u64);
+                reader.read_exact(&mut buf[filled..filled + step])?;
+                filled += step;
+            }
+            buf
+        } else {
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf)?;
+            buf
+        }
+    } else if let Some(limiter) = limiter {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let read = reader.read(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            limiter.throttle(TransferDirection::Download, read as u64);
+            buf.extend_from_slice(&chunk[..read]);
+        }
         buf
     } else {
         let mut buf = Vec::new();
@@ -402,6 +477,13 @@ fn read_response(reader: &mut impl BufRead, expect_body: bool) -> Result<HttpRes
 ///
 /// Propagates I/O errors and rejects malformed chunk sizes.
 pub(crate) fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<Vec<u8>> {
+    read_chunked_body_with(reader, &mut |_| {})
+}
+
+fn read_chunked_body_with<R: BufRead>(
+    reader: &mut R,
+    on_chunk: &mut dyn FnMut(usize),
+) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let mut line = String::new();
@@ -430,6 +512,7 @@ pub(crate) fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<V
             return Ok(out);
         }
         let mut chunk = vec![0u8; size];
+        on_chunk(size);
         reader.read_exact(&mut chunk)?;
         out.extend_from_slice(&chunk);
         let mut crlf = [0u8; 2];
