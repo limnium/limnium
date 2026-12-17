@@ -213,7 +213,7 @@ fn filename_path_and_version_runs_are_ranked_and_deterministic() {
     // No matches is a successful empty report.
     let none = fixture.vault.search(&query("zzz-nothing")).expect("none");
     assert_eq!(none.total_hits, 0);
-    assert!(none.hits.is_empty());
+    assert!(none.hits.is_empty(), "expected empty");
 }
 
 #[test]
@@ -248,7 +248,7 @@ fn filters_narrow_results() {
             ..SearchQuery::default()
         })
         .expect("other glob");
-    assert!(other_glob.hits.is_empty());
+    assert!(other_glob.hits.is_empty(), "expected empty");
 
     // Extension filter is case-insensitive and normalizes a leading dot.
     let ch = fixture
@@ -268,7 +268,7 @@ fn filters_narrow_results() {
             ..SearchQuery::default()
         })
         .expect("extension mismatch");
-    assert!(md_only.hits.is_empty());
+    assert!(md_only.hits.is_empty(), "expected empty");
 
     // Kind filter.
     let dirs = fixture
@@ -279,7 +279,7 @@ fn filters_narrow_results() {
             ..SearchQuery::default()
         })
         .expect("dirs");
-    assert!(!dirs.hits.is_empty());
+    assert!(!dirs.hits.is_empty(), "expected empty");
     assert!(dirs.hits.iter().all(|hit| hit.kind == NodeKind::Dir));
     let notes_dir = fixture
         .vault
@@ -289,7 +289,7 @@ fn filters_narrow_results() {
             ..SearchQuery::default()
         })
         .expect("notes dir");
-    assert!(notes_dir.hits.is_empty());
+    assert!(notes_dir.hits.is_empty(), "expected empty");
     let note_files = fixture
         .vault
         .search(&SearchQuery {
@@ -406,7 +406,7 @@ fn filters_narrow_results() {
             ..SearchQuery::default()
         })
         .expect("other source");
-    assert!(other_source.hits.is_empty());
+    assert!(other_source.hits.is_empty(), "expected empty");
     assert_eq!(other_source.snapshots_scanned, 0);
 
     // Exclude patterns remove matching paths from results.
@@ -421,15 +421,18 @@ fn filters_narrow_results() {
             ..SearchQuery::default()
         })
         .expect("exclude");
-    assert!(excluded.hits.is_empty());
+    assert!(excluded.hits.is_empty(), "expected empty");
 
     // Metadata search is opt-in: the tag "manual" matches only with it.
-    assert!(fixture
-        .vault
-        .search(&query("manual"))
-        .expect("no meta")
-        .hits
-        .is_empty());
+    assert!(
+        fixture
+            .vault
+            .search(&query("manual"))
+            .expect("no meta")
+            .hits
+            .is_empty(),
+        "expected empty"
+    );
     let meta = fixture
         .vault
         .search(&SearchQuery {
@@ -438,7 +441,7 @@ fn filters_narrow_results() {
             ..SearchQuery::default()
         })
         .expect("metadata");
-    assert!(!meta.hits.is_empty());
+    assert!(!meta.hits.is_empty(), "expected empty");
     assert!(meta
         .hits
         .iter()
@@ -458,7 +461,7 @@ fn content_search_is_opt_in_bounded_and_redacts_secrets() {
 
     // Default search (no --content): payload text is not matched.
     let off = fixture.vault.search(&query("needle")).expect("off");
-    assert!(off.hits.is_empty());
+    assert!(off.hits.is_empty(), "expected empty");
     assert!(!off.content_enabled);
     assert_eq!(off.content_scanned_files, 0);
     assert_eq!(off.content_scanned_bytes, 0);
@@ -544,7 +547,7 @@ fn content_search_is_opt_in_bounded_and_redacts_secrets() {
             ..SearchQuery::default()
         })
         .expect("redacted default");
-    assert!(redacted.hits.is_empty());
+    assert!(redacted.hits.is_empty(), "expected empty");
     assert_eq!(redacted.content_redacted_files, 1);
 
     // Content larger than the inline ceiling (slice-backed payload).
@@ -572,7 +575,7 @@ fn content_search_is_opt_in_bounded_and_redacts_secrets() {
             ..SearchQuery::default()
         })
         .expect("short prefix");
-    assert!(hidden_short.hits.is_empty());
+    assert!(hidden_short.hits.is_empty(), "expected empty");
     let hidden_truncated = fixture
         .vault
         .search(&SearchQuery {
@@ -608,7 +611,7 @@ fn content_search_is_opt_in_bounded_and_redacts_secrets() {
         })
         .expect("budget");
     assert!(budget.content_truncated);
-    assert!(budget.hits.is_empty());
+    assert!(budget.hits.is_empty(), "expected empty");
     assert!(budget.content_scanned_bytes <= 8);
     assert!(budget.content_scanned_files >= 1);
 }
@@ -760,14 +763,14 @@ fn path_history_groups_unchanged_snapshots_into_versions() {
         )
         .expect("history other source");
     assert_eq!(other_source.snapshots_scanned, 0);
-    assert!(other_source.versions.is_empty());
+    assert!(other_source.versions.is_empty(), "expected empty");
 
     // Missing path: empty history, not an error.
     let missing = fixture
         .vault
         .path_history("docs/missing.txt")
         .expect("missing");
-    assert!(missing.versions.is_empty());
+    assert!(missing.versions.is_empty(), "expected empty");
 
     // Empty path and empty filters are rejected loudly.
     assert!(matches!(
