@@ -740,3 +740,173 @@ fn legacy_json_envelopes_are_readable_and_migrate_to_vault_key() {
         master
     );
 }
+
+#[test]
+fn corrupted_vault_key_envelope_fails_closed() {
+    let work = workdir("corrupt-envelope");
+    let vault_dir = work.join("vault");
+    let _vault = Vault::open(&vault_dir).expect("open vault");
+    let store = VaultKeyStore::new(&vault_dir);
+    let alice = RecipientIdentity::generate().expect("alice");
+    store.init(&[alice.public_key()], 1_000).expect("init");
+    let path = store.vault_key_path();
+    let good = std::fs::read(&path).expect("vault.key");
+
+    // A single flipped byte anywhere fails the envelope-file checksum
+    // before any unwrap is attempted.
+    let mut flipped = good.clone();
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 0xFF;
+    std::fs::write(&path, &flipped).expect("write tampered envelope");
+    let err = store
+        .unwrap(&alice)
+        .expect_err("checksum mismatch fails closed");
+    assert!(err.to_string().contains("checksum"), "{err}");
+    assert!(store.load_vault_key(&alice).is_err());
+    assert!(store.list().is_err());
+
+    // Truncation fails the header check cleanly.
+    std::fs::write(&path, &good[..8]).expect("write truncated envelope");
+    let err = store
+        .unwrap(&alice)
+        .expect_err("truncated envelope fails closed");
+    assert!(
+        err.to_string().contains("truncated") || err.to_string().contains("magic"),
+        "{err}"
+    );
+
+    // Rewrite the trailing checksum over a tampered ciphertext: the
+    // file checksum passes, but the HPKE AEAD tag rejects the envelope.
+    let mut sealed = good.clone();
+    let ciphertext_at = 4 + 1 + 1 + 4 + 32 + 32 + 4;
+    sealed[ciphertext_at] ^= 0xFF;
+    let body_len = sealed.len() - 32;
+    let checksum = limnifs_core::hash_section(&sealed[..body_len]);
+    sealed[body_len..].copy_from_slice(&checksum);
+    std::fs::write(&path, &sealed).expect("write forged envelope");
+    let err = store
+        .unwrap(&alice)
+        .expect_err("tampered ciphertext fails AEAD");
+    assert!(err.to_string().contains("unwrap failed"), "{err}");
+    assert!(store.load_vault_key(&alice).is_err());
+
+    // Restoring the original bytes makes the vault readable again.
+    std::fs::write(&path, &good).expect("restore envelope");
+    assert!(store.unwrap(&alice).is_ok());
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn identity_file_rejects_mismatched_key_and_malformed_fields() {
+    let work = workdir("bad-identity");
+    let alice = RecipientIdentity::generate().expect("alice");
+    let bob = RecipientIdentity::generate().expect("bob");
+    let path = work.join("alice.id");
+    alice.save(&path).expect("save");
+    let original: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+
+    let mut mismatched = original.clone();
+    mismatched["public_key"] = serde_json::Value::String(bob.public_key_hex());
+    std::fs::write(&path, serde_json::to_string(&mismatched).expect("json")).expect("write");
+    let err = RecipientIdentity::load(&path).expect_err("mismatched public key");
+    assert!(
+        err.to_string().contains("public key does not match"),
+        "{err}"
+    );
+
+    let mut short_secret = original.clone();
+    short_secret["secret_key"] = serde_json::Value::String("0000".to_string());
+    std::fs::write(&path, serde_json::to_string(&short_secret).expect("json")).expect("write");
+    let err = RecipientIdentity::load(&path).expect_err("short secret");
+    assert!(err.to_string().contains("32 bytes"), "{err}");
+
+    let mut wrong_algorithm = original.clone();
+    wrong_algorithm["algorithm"] = serde_json::Value::String("ed25519".to_string());
+    std::fs::write(
+        &path,
+        serde_json::to_string(&wrong_algorithm).expect("json"),
+    )
+    .expect("write");
+    let err = RecipientIdentity::load(&path).expect_err("wrong algorithm");
+    assert!(err.to_string().contains("not an x25519 identity"), "{err}");
+
+    // The genuine document still loads.
+    std::fs::write(&path, serde_json::to_string(&original).expect("json")).expect("write");
+    assert_eq!(
+        RecipientIdentity::load(&path).expect("load").public_key(),
+        alice.public_key()
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn unsupported_or_malformed_key_state_fails_closed() {
+    let work = workdir("bad-state");
+    let vault_dir = work.join("vault");
+    let _vault = Vault::open(&vault_dir).expect("open vault");
+    let store = VaultKeyStore::new(&vault_dir);
+    let alice = RecipientIdentity::generate().expect("alice");
+    store.init(&[alice.public_key()], 1_000).expect("init");
+    let state_path = store.state_path();
+    let original = std::fs::read_to_string(&state_path).expect("state");
+
+    // A future/unknown schema version is refused rather than guessed.
+    let mut state: serde_json::Value = serde_json::from_str(&original).expect("state json");
+    state["version"] = serde_json::Value::from(99u64);
+    std::fs::write(&state_path, serde_json::to_string(&state).expect("json")).expect("write");
+    let err = store.state().expect_err("unknown version").to_string();
+    assert!(err.contains("unsupported key state version"), "{err}");
+    assert!(store.list().is_err());
+    assert!(store.unwrap(&alice).is_err());
+
+    // Malformed JSON is an error, not a panic or an unencrypted vault.
+    std::fs::write(&state_path, b"{not json").expect("write");
+    assert!(store.state().is_err());
+    assert!(store.list().is_err());
+    assert!(store.unwrap(&alice).is_err());
+
+    // Restoring the state makes the vault readable again.
+    std::fs::write(&state_path, &original).expect("restore state");
+    assert!(store.state().expect("state").is_some());
+    assert!(store.unwrap(&alice).is_ok());
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[cfg(unix)]
+#[test]
+fn key_material_files_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let work = workdir("perms");
+    let vault_dir = work.join("vault");
+    let _vault = Vault::open(&vault_dir).expect("open vault");
+    let store = VaultKeyStore::new(&vault_dir);
+    let alice = RecipientIdentity::generate().expect("alice");
+    store.init(&[alice.public_key()], 1_000).expect("init");
+    let mode = |path: &Path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode(&store.keys_dir()), 0o700, "keys dir private");
+    assert_eq!(mode(&store.vault_key_path()), 0o600, "vault.key owner-only");
+    assert_eq!(mode(&store.state_path()), 0o600, "state.json owner-only");
+    let identity_path = work.join("alice.id");
+    alice.save(&identity_path).expect("save identity");
+    assert_eq!(mode(&identity_path), 0o600, "identity file owner-only");
+    let signer = SigningIdentity::generate().expect("signer");
+    let signer_path = work.join("signer.pem");
+    signer.save_pem(&signer_path).expect("save signer");
+    assert_eq!(mode(&signer_path), 0o600, "signing key owner-only");
+    // Rotation rewrites vault.key via the engine; permissions stay 0600.
+    store.rewrap(&alice, 2_000).expect("rewrap");
+    assert_eq!(
+        mode(&store.vault_key_path()),
+        0o600,
+        "vault.key after rewrap"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}

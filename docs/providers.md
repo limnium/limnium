@@ -1,5 +1,10 @@
 # Providers — bring your own bucket (#20, #24)
 
+Provider endpoint credentials and transport trust boundaries are
+covered in the threat model
+([`docs/security/threat-model.md`](security/threat-model.md#6-provider-credentials-and-remote-endpoints));
+Limnium stores no cloud credentials itself.
+
 The engine is open source (Apache-2.0/MIT), you pay only your storage
 bill, and the format outlives any provider. This guide publishes what
 that bill is *before* you upload a byte, and how to move between

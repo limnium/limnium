@@ -188,18 +188,122 @@ fn base_config() -> ServeConfig {
     config
 }
 
-fn check_auth(url: &str) -> HttpClient {
+fn check_auth(server: &ServerProc, vault: &Path) -> HttpClient {
+    let url = server.url.clone();
+    let addr = server.addr().to_string();
+    // Fresh stats: every configured host is seeded at zero requests.
+    let initial_stats = read_stats(vault);
+    assert_eq!(
+        initial_stats.hosts.len(),
+        3,
+        "configured hosts are seeded: {initial_stats:?}"
+    );
+    assert!(initial_stats.hosts.values().all(|host| host.requests == 0));
     // Unauthenticated / unknown-token requests are refused.
-    let anon = HttpClient::new(url, None).unwrap();
+    let anon = HttpClient::new(&url, None).unwrap();
     assert_eq!(anon.get("/catalog").unwrap().status, 401);
     assert_eq!(
         anon.get("/health").unwrap().status,
         200,
         "health probe is unauthenticated"
     );
-    let bad = HttpClient::new(url, Some("not-a-token".to_string())).unwrap();
+    let bad = HttpClient::new(&url, Some("not-a-token".to_string())).unwrap();
     assert_eq!(bad.get("/catalog").unwrap().status, 401);
-    HttpClient::new(url, Some("tok-laptop".to_string())).unwrap()
+
+    // Wrong schemes, near-miss tokens, and tokens in the query string
+    // never authenticate; 401 bodies never echo the credential.
+    for header in [
+        "Authorization: Basic tok-laptop",
+        "Authorization: Bearer not-a-token",
+        "Authorization: Bearer tok-laptop-extra",
+        "Authorization: Bearer TOK-LAPTOP",
+        "Authorization: tok-laptop",
+    ] {
+        let request = format!(
+            "GET /catalog HTTP/1.1\r\nHost: {addr}\r\n{header}\r\nConnection: close\r\n\r\n"
+        );
+        let (status, body) = raw_http(&addr, &request, &[]);
+        assert_eq!(status, 401, "header {header:?}");
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains("tok-"),
+            "401 must not echo credentials: {text}"
+        );
+    }
+    let query_token = format!(
+        "GET /catalog?token=tok-laptop HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    );
+    let (status, _) = raw_http(&addr, &query_token, &[]);
+    assert_eq!(status, 401, "query-string tokens must not authenticate");
+
+    // Every protected route requires auth, including read, write, and
+    // DELETE (auth is checked before routing, so DELETE is 401 not 405).
+    for (line, body) in [
+        ("GET /index", &b""[..]),
+        ("GET /locate?drop=abc", &b""[..]),
+        ("POST /locate", &b"{}"[..]),
+        ("PUT /slabs/slab-0-auth.bin", &b"x"[..]),
+        ("DELETE /slabs/slab-0-auth.bin", &b""[..]),
+    ] {
+        let headers = if body.is_empty() {
+            String::new()
+        } else {
+            format!("Content-Length: {}\r\n", body.len())
+        };
+        let request =
+            format!("{line} HTTP/1.1\r\nHost: {addr}\r\n{headers}Connection: close\r\n\r\n");
+        let (status, _) = raw_http(&addr, &request, body);
+        assert_eq!(status, 401, "{line} must require authentication");
+    }
+
+    // Refused credentials never reach routing or host stats: before any
+    // authenticated request, every host's request count is still zero
+    // and no unknown-token host exists.
+    let rejected_stats = read_stats(vault);
+    assert!(
+        rejected_stats.hosts.values().all(|host| host.requests == 0),
+        "rejected credentials must not be recorded: {rejected_stats:?}"
+    );
+    assert!(!rejected_stats.hosts.contains_key("not-a-token"));
+
+    // The scheme is case-insensitive for a valid token; traversal and
+    // reserved names stay unreachable even when authenticated.
+    let lower_scheme = format!(
+        "GET /index HTTP/1.1\r\nHost: {addr}\r\nAuthorization: bearer tok-laptop\r\n\
+         Connection: close\r\n\r\n"
+    );
+    let (status, _) = raw_http(&addr, &lower_scheme, &[]);
+    assert_eq!(status, 200, "bearer scheme is case-insensitive");
+    for target in [
+        "/slabs/..%2Fserve.json",
+        "/slabs/serve.json",
+        "/slabs/.hidden",
+    ] {
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer tok-laptop\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let (status, _) = raw_http(&addr, &request, &[]);
+        assert_eq!(status, 404, "{target} must not be served");
+    }
+
+    // Authenticated requests are recorded against the resolved host,
+    // and no other host appears.
+    let host_stats = read_stats(vault);
+    assert_eq!(
+        host_stats.hosts.len(),
+        3,
+        "only configured hosts appear: {host_stats:?}"
+    );
+    assert!(
+        host_stats
+            .hosts
+            .get("laptop")
+            .is_some_and(|host| host.requests >= 1),
+        "authenticated requests are counted: {host_stats:?}"
+    );
+
+    HttpClient::new(&url, Some("tok-laptop".to_string())).unwrap()
 }
 
 fn check_slab_api(server: &ServerProc, client: &HttpClient, url: &str) {
@@ -342,7 +446,7 @@ fn serve_auth_append_only_range_and_persistence() {
     let config = base_config();
     let server = start_server(&vault, &config);
     let url = server.url.clone();
-    let client = check_auth(&url);
+    let client = check_auth(&server, &vault);
     check_slab_api(&server, &client, &url);
     check_manifest_cas_and_delete(&server, &client);
     drop(server);

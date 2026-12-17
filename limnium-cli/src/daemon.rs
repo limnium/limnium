@@ -240,6 +240,17 @@ fn start_ipc(
     let _ = std::fs::remove_file(&socket);
     let listener = std::os::unix::net::UnixListener::bind(&socket)
         .map_err(|e| format!("bind {}: {e}", socket.display()))?;
+    // The daemon IPC has no application-level auth: the trust boundary
+    // is filesystem permissions. Restrict the socket to the owner
+    // (0600) independently of the process umask so other local users
+    // cannot connect and drive the daemon.
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(e) = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)) {
+            let _ = std::fs::remove_file(&socket);
+            return Err(format!("restrict {}: {e}", socket.display()));
+        }
+    }
     let ipc_shared = Arc::clone(shared);
     let ipc_stop = Arc::clone(stop);
     std::thread::spawn(move || {

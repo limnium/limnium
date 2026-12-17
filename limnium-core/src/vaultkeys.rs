@@ -238,6 +238,11 @@ pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
             options.mode(0o600);
         }
         let mut file = options.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
     }
@@ -767,6 +772,20 @@ impl VaultKeyStore {
         self.vault_dir.join(vault_crypto::VAULT_KEY_FILE)
     }
 
+    /// The engine writes `vault.key` with default file permissions;
+    /// tighten it to owner-only on Unix. The file carries only wrapped
+    /// envelope ciphertext, but it is key material and should not be
+    /// world-readable.
+    #[cfg(unix)]
+    fn restrict_envelope_file(&self) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = self.vault_key_path();
+        if path.exists() {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+
     /// Legacy per-recipient JSON envelope path (`keys/<hex>.json`).
     #[must_use]
     pub fn envelope_path(&self, recipient: &[u8; 32]) -> PathBuf {
@@ -988,6 +1007,8 @@ impl VaultKeyStore {
         let key = generate_vault_key()?;
         let envelope_len =
             vault_crypto::write_vault_key_envelopes(&self.vault_dir, &key, &unique)? as u64;
+        #[cfg(unix)]
+        self.restrict_envelope_file()?;
         let state = KeyState {
             version: KEY_SCHEMA_VERSION,
             aead: AEAD_ALGORITHM.to_string(),
@@ -1068,6 +1089,8 @@ impl VaultKeyStore {
         recipients.dedup();
         let envelope_len =
             vault_crypto::write_vault_key_envelopes(&self.vault_dir, &key, &recipients)? as u64;
+        #[cfg(unix)]
+        self.restrict_envelope_file()?;
         if legacy {
             self.remove_legacy_envelopes()?;
         }
@@ -1231,6 +1254,8 @@ impl VaultKeyStore {
             )? as u64;
             (recipients, len)
         };
+        #[cfg(unix)]
+        self.restrict_envelope_file()?;
         self.finish_rotation(&state, &recipients, now_ms, None, envelope_len)
     }
 
@@ -1294,6 +1319,8 @@ impl VaultKeyStore {
                 &remaining,
             )? as u64
         };
+        #[cfg(unix)]
+        self.restrict_envelope_file()?;
         self.finish_rotation(&state, &remaining, now_ms, Some(target), envelope_len)
     }
 

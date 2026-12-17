@@ -434,3 +434,248 @@ pub fn selected_drops(
     }
     Ok(ids.into_iter().collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use limnifs_core::directory_node::{
+        entry_type, DirEntry, DirectoryNode, DIRECTORY_NODE_VERSION,
+    };
+    use limnifs_core::inode::{S_IFDIR, S_IFREG};
+    use limnifs_core::metadata_ext::{AclKind, AclRecord, ExtendedMetadata};
+    use limnifs_core::CoreError;
+
+    /// The synthetic tree carries only inline file data, so no drop is
+    /// ever requested from the source.
+    struct NoDrops;
+
+    impl SlabSource for NoDrops {
+        fn plaintext_for(
+            &self,
+            _drop_id: &[u8; 32],
+        ) -> Option<std::result::Result<Vec<u8>, CoreError>> {
+            None
+        }
+
+        fn slab_count(&self) -> usize {
+            0
+        }
+
+        fn drop_count(&self) -> usize {
+            0
+        }
+    }
+
+    fn workdir(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-restore-test-{}-{name}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("workdir");
+        dir
+    }
+
+    #[cfg(unix)]
+    fn current_ids() -> (u32, u32) {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(std::env::temp_dir()).expect("temp dir metadata");
+        (meta.uid(), meta.gid())
+    }
+
+    #[cfg(not(unix))]
+    fn current_ids() -> (u32, u32) {
+        (0, 0)
+    }
+
+    /// A well-formed `NFSv4` ACL in the Linux `system.nfs4_acl` xattr
+    /// form: XDR `nfsace4<>` with one ALLOW ACE for `OWNER@`
+    /// (`READ_DATA`).
+    fn nfsv4_acl_xdr() -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1u32.to_be_bytes()); // naces
+        raw.extend_from_slice(&0u32.to_be_bytes()); // type: access allowed
+        raw.extend_from_slice(&0u32.to_be_bytes()); // flags
+        raw.extend_from_slice(&0x0000_0001u32.to_be_bytes()); // READ_DATA
+        raw.extend_from_slice(&6u32.to_be_bytes()); // who length
+        raw.extend_from_slice(b"OWNER@");
+        raw.extend_from_slice(&[0, 0]); // pad to a 4-byte boundary
+        raw
+    }
+
+    /// Minimal in-memory blob: root directory + one inline file whose
+    /// extended metadata carries an `AclKind::NfsV4` record.
+    fn nfsv4_blob() -> (MetadataBlob, u64) {
+        let entries = vec![DirEntry {
+            name: "nfs4.txt".to_string(),
+            inode_number: 2,
+            entry_type: entry_type::FILE,
+        }];
+        let dir_hash = limnifs_core::metadata::dir_node_hash(&entries);
+        let (uid, gid) = current_ids();
+        let file = Inode {
+            number: 2,
+            mode: S_IFREG | 0o644,
+            uid,
+            gid,
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: 1_700_000_000_000_000_000,
+            nlink: 1,
+            atime_ns: None,
+            xattrs: ExtendedMetadata {
+                acls: vec![AclRecord {
+                    kind: AclKind::NfsV4,
+                    raw: nfsv4_acl_xdr(),
+                }],
+                ..ExtendedMetadata::default()
+            }
+            .to_xattrs(),
+            content_handle: ContentHandle::InlineData(b"payload".to_vec()),
+        };
+        let root = Inode {
+            number: 1,
+            mode: S_IFDIR | 0o755,
+            uid,
+            gid,
+            mtime_ns: 1_700_000_000_000_000_000,
+            ctime_ns: 1_700_000_000_000_000_000,
+            nlink: 1,
+            atime_ns: None,
+            xattrs: Vec::new(),
+            content_handle: ContentHandle::Directory(dir_hash),
+        };
+        let tree = DirectoryNode {
+            version: DIRECTORY_NODE_VERSION,
+            entries,
+        };
+        (
+            MetadataBlob {
+                inodes: vec![root, file],
+                dir_nodes: vec![tree],
+            },
+            1,
+        )
+    }
+
+    fn materialize_nfsv4(
+        blob: &MetadataBlob,
+        paths: &BTreeMap<PathBuf, PathEntry>,
+        dest: &Path,
+        fidelity: FidelityMode,
+    ) -> Result<RestoreReport> {
+        let opts = RestoreOptions {
+            overwrite: false,
+            fidelity,
+        };
+        materialize(blob, paths, Path::new(""), &NoDrops, dest, &opts, |_, _| {})
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_linux_nfsv4(
+        blob: &MetadataBlob,
+        paths: &BTreeMap<PathBuf, PathEntry>,
+        work: &Path,
+        restored: &Path,
+        fidelity: &FidelityReport,
+    ) {
+        if fidelity.preserved.contains_key("acl:NfsV4") {
+            // The destination filesystem accepts `system.nfs4_acl`
+            // (e.g. an NFSv4 mount): the ACL is readable back and
+            // strict mode is lossless.
+            assert!(
+                fidelity.lossless,
+                "preserved NFSv4 ACL must be lossless: {:?}",
+                fidelity.losses
+            );
+            let stored = xattr::get(restored, "system.nfs4_acl").expect("get xattr");
+            assert!(
+                stored.is_some_and(|bytes| !bytes.is_empty()),
+                "NFSv4 ACL must be readable through system.nfs4_acl"
+            );
+            let strict_dest = work.join("strict");
+            materialize_nfsv4(blob, paths, &strict_dest, FidelityMode::Strict)
+                .expect("strict restore succeeds where system.nfs4_acl is accepted");
+        } else {
+            // Local filesystems without native NFSv4 ACLs refuse the
+            // xattr: the loss is explicit and strict refuses.
+            assert_eq!(
+                fidelity.unsupported.get("acl:NfsV4"),
+                Some(&1),
+                "{fidelity:?}"
+            );
+            assert!(!fidelity.lossless);
+            let loss = fidelity
+                .losses
+                .iter()
+                .find(|loss| loss.attribute == "acl:NfsV4")
+                .expect("loss entry for the refused xattr");
+            assert_eq!(loss.path, "nfs4.txt");
+            assert!(!loss.reason.is_empty(), "loss names the kernel error");
+            let strict_dest = work.join("strict");
+            let err = materialize_nfsv4(blob, paths, &strict_dest, FidelityMode::Strict)
+                .expect_err("strict refuses a lossy NFSv4 ACL restore");
+            assert!(matches!(err, VaultError::FidelityStrict(_)), "{err:?}");
+            assert!(err.to_string().contains("acl:NfsV4"), "{err}");
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn assert_non_linux_nfsv4(
+        blob: &MetadataBlob,
+        paths: &BTreeMap<PathBuf, PathEntry>,
+        work: &Path,
+        fidelity: &FidelityReport,
+    ) {
+        // macOS (engine model: lossless -> product gap) and Windows
+        // (engine loss): the record is never silently dropped, and
+        // strict mode refuses at pre-flight.
+        assert_eq!(
+            fidelity.unsupported.get("acl:NfsV4"),
+            Some(&1),
+            "{fidelity:?}"
+        );
+        assert!(!fidelity.preserved.contains_key("acl:NfsV4"));
+        assert!(!fidelity.lossless);
+        let loss = fidelity
+            .losses
+            .iter()
+            .find(|loss| loss.attribute == "acl:NfsV4")
+            .expect("loss entry for the NFSv4 ACL");
+        assert_eq!(loss.path, "nfs4.txt");
+        assert!(!loss.reason.is_empty());
+
+        let strict_dest = work.join("strict");
+        let err = materialize_nfsv4(blob, paths, &strict_dest, FidelityMode::Strict)
+            .expect_err("strict refuses the NFSv4 product gap");
+        assert!(matches!(err, VaultError::FidelityStrict(_)), "{err:?}");
+        assert!(err.to_string().contains("acl:NfsV4"), "{err}");
+        assert!(
+            !strict_dest.join("nfs4.txt").exists(),
+            "strict pre-flight must not materialize the entry"
+        );
+    }
+
+    #[test]
+    fn nfsv4_acl_report_and_strict_modes_are_explicit() {
+        let work = workdir("nfsv4-fidelity");
+        let (blob, root) = nfsv4_blob();
+        let paths = query::path_map(&blob, root).expect("path map");
+        let dest = work.join("report");
+        let report = materialize_nfsv4(&blob, &paths, &dest, FidelityMode::Report)
+            .expect("report mode must not fail on a recorded loss");
+        assert_eq!(
+            std::fs::read(dest.join("nfs4.txt")).expect("restored content"),
+            b"payload"
+        );
+        let fidelity = report.fidelity.as_ref().expect("fidelity report");
+
+        #[cfg(target_os = "linux")]
+        assert_linux_nfsv4(&blob, &paths, &work, &dest.join("nfs4.txt"), fidelity);
+        #[cfg(not(target_os = "linux"))]
+        assert_non_linux_nfsv4(&blob, &paths, &work, fidelity);
+
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}
