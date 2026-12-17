@@ -428,6 +428,7 @@ fn handle_sync_request(
     })
 }
 
+#[allow(clippy::too_many_lines)] // single IPC dispatcher over every Request
 fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
     match request {
         Request::Ping => Reply::ok(serde_json::json!({
@@ -462,6 +463,20 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
         }),
         Request::FileVersions { path } => with_vault_json(shared, |vault| {
             vault.file_versions(path).map_err(|e| e.to_string())
+        }),
+        Request::Search { query } => with_vault_json(shared, |vault| {
+            vault.search(query).map_err(|e| e.to_string())
+        }),
+        Request::PathHistory { path, source, tag } => with_vault_json(shared, |vault| {
+            limnium_core::path_history(
+                vault,
+                path,
+                &limnium_core::HistoryOptions {
+                    source: source.clone(),
+                    tag: tag.clone(),
+                },
+            )
+            .map_err(|e| e.to_string())
         }),
         Request::Restore {
             seq,

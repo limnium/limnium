@@ -746,7 +746,7 @@ impl Vault {
     }
 
     /// Fail closed when the vault is encrypted but no key is attached.
-    fn require_key_for_encrypted(&self, action: &str) -> Result<()> {
+    pub(crate) fn require_key_for_encrypted(&self, action: &str) -> Result<()> {
         if self.master_key.is_none() && self.has_encryption_keys() {
             return Err(VaultError::Corrupt(format!(
                 "vault is encrypted: provide a recipient identity (--identity or $LIMNIUM_IDENTITY) to {action}"
@@ -3125,6 +3125,34 @@ impl Vault {
         // Sum directory sizes bottom-up.
         sum_sizes(&mut tree_root);
         Ok(tree_root)
+    }
+
+    /// Snapshot-wide search (#113): filenames, paths, metadata, and
+    /// opt-in file content across snapshots. See [`crate::search`] for
+    /// filters, ranking, bounds, redaction, and the (stateless) index
+    /// lifecycle.
+    pub fn search(
+        &mut self,
+        query: &crate::search::SearchQuery,
+    ) -> Result<crate::search::SearchReport> {
+        crate::search::search_vault(self, query)
+    }
+
+    /// Content-aware version history of `path` (#113): consecutive
+    /// unchanged snapshots are grouped into one version run. See
+    /// [`crate::search::path_history`].
+    pub fn path_history(&self, path: &str) -> Result<crate::search::PathHistoryReport> {
+        crate::search::path_history(self, path, &crate::search::HistoryOptions::default())
+    }
+
+    /// [`Vault::path_history`] restricted by source prefix/glob and/or
+    /// exact snapshot tag (#113).
+    pub fn path_history_with(
+        &self,
+        path: &str,
+        options: &crate::search::HistoryOptions,
+    ) -> Result<crate::search::PathHistoryReport> {
+        crate::search::path_history(self, path, options)
     }
 
     /// Every revision of `path` across all snapshots, oldest first.
