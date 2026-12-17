@@ -203,6 +203,75 @@ pub enum Request {
         #[serde(default)]
         rto_target_ms: Option<u64>,
     },
+    /// Live-directory space scan (`limnium space scan`; #95, #110).
+    SpaceScan {
+        path: String,
+        #[serde(default)]
+        summary_depth: Option<usize>,
+        #[serde(default = "default_space_top")]
+        top: usize,
+        #[serde(default)]
+        max_depth: Option<usize>,
+        #[serde(default)]
+        max_entries: Option<usize>,
+    },
+    /// Snapshot history view (`limnium space history`).
+    SpaceHistory {
+        #[serde(default)]
+        source: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Time-travel diff between two snapshots (`limnium space diff`).
+    SpaceDiff {
+        from: u64,
+        to: u64,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default = "default_space_top")]
+        top: usize,
+    },
+    /// Snapshot tree scan (`limnium space snapshot`).
+    SpaceSnapshot {
+        #[serde(default)]
+        seq: Option<u64>,
+        #[serde(default)]
+        summary_depth: Option<usize>,
+        #[serde(default = "default_space_top")]
+        top: usize,
+    },
+    /// Duplicate/similarity scan over live paths and/or vault snapshots
+    /// (`limnium duplicates scan`; #96, #111).
+    DuplicatesScan {
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        from_snapshots: bool,
+        #[serde(default)]
+        include_snapshots: bool,
+        #[serde(default)]
+        seqs: Vec<u64>,
+        #[serde(default = "default_min_jaccard")]
+        min_jaccard: f64,
+        #[serde(default)]
+        chunk_kb: Option<u32>,
+        #[serde(default)]
+        min_file_size: u64,
+        #[serde(default)]
+        max_file_size: Option<u64>,
+        #[serde(default)]
+        extensions: Vec<String>,
+        #[serde(default = "default_perceptual_enabled")]
+        perceptual: bool,
+        #[serde(default = "default_perceptual_distance")]
+        perceptual_max_distance: u32,
+        #[serde(default)]
+        max_files: Option<usize>,
+        #[serde(default)]
+        only_exact: bool,
+        #[serde(default)]
+        top_clusters: Option<usize>,
+    },
     Shutdown,
 }
 
@@ -212,6 +281,22 @@ fn default_drill_seed() -> u64 {
 
 fn default_drill_sample() -> usize {
     8
+}
+
+fn default_space_top() -> usize {
+    limnium_core::space::DEFAULT_TOP
+}
+
+fn default_min_jaccard() -> f64 {
+    limnium_core::duplicates::DEFAULT_MIN_JACCARD
+}
+
+fn default_perceptual_enabled() -> bool {
+    true
+}
+
+fn default_perceptual_distance() -> u32 {
+    limnium_core::duplicates::DEFAULT_PERCEPTUAL_DISTANCE
 }
 
 /// One daemon reply.
@@ -578,6 +663,71 @@ mod tests {
             }
             other => panic!("expected CloudSyncSchedule, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn space_and_duplicates_requests_roundtrip_with_defaults() {
+        let scan: Request = serde_json::from_str(r#"{"cmd":"space-scan","path":"/tmp/x"}"#)
+            .expect("minimal space-scan");
+        match scan {
+            Request::SpaceScan {
+                path,
+                summary_depth,
+                top,
+                max_depth,
+                max_entries,
+            } => {
+                assert_eq!(path, "/tmp/x");
+                assert_eq!(summary_depth, None);
+                assert_eq!(top, limnium_core::space::DEFAULT_TOP);
+                assert_eq!(max_depth, None);
+                assert_eq!(max_entries, None);
+            }
+            other => panic!("expected SpaceScan, got {other:?}"),
+        }
+        let diff: Request = serde_json::from_str(r#"{"cmd":"space-diff","from":1,"to":2}"#)
+            .expect("space-diff defaults");
+        match diff {
+            Request::SpaceDiff {
+                from,
+                to,
+                path,
+                top,
+            } => {
+                assert_eq!((from, to), (1, 2));
+                assert!(path.is_none());
+                assert_eq!(top, limnium_core::space::DEFAULT_TOP);
+            }
+            other => panic!("expected SpaceDiff, got {other:?}"),
+        }
+        let dups: Request = serde_json::from_str(r#"{"cmd":"duplicates-scan","paths":["/tmp/x"]}"#)
+            .expect("duplicates-scan defaults");
+        match dups {
+            Request::DuplicatesScan {
+                paths,
+                perceptual,
+                min_jaccard,
+                perceptual_max_distance,
+                only_exact,
+                ..
+            } => {
+                assert_eq!(paths, vec!["/tmp/x".to_string()]);
+                assert!(perceptual, "perceptual defaults to enabled");
+                assert!((min_jaccard - 0.25).abs() < 1e-12);
+                assert_eq!(perceptual_max_distance, 24);
+                assert!(!only_exact);
+            }
+            other => panic!("expected DuplicatesScan, got {other:?}"),
+        }
+        let encoded = serde_json::to_string(&Request::SpaceHistory {
+            source: Some("/x".to_string()),
+            limit: Some(3),
+        })
+        .expect("serialize space-history");
+        assert!(encoded.contains(r#""cmd":"space-history""#), "{encoded}");
+        let snapshot: Request =
+            serde_json::from_str(r#"{"cmd":"space-snapshot"}"#).expect("space-snapshot defaults");
+        assert!(matches!(snapshot, Request::SpaceSnapshot { seq: None, .. }));
     }
 
     #[cfg(windows)]

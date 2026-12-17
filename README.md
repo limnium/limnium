@@ -236,6 +236,36 @@ limnium consolidate merge --policy largest-wins --to ~/staging
                                                # losers stay in the vault
 ```
 
+### Space explorer, reclaim simulator, and duplicates (#95, #96, #110, #111)
+
+```sh
+limnium space scan ~/Downloads                 # live tree/usage summary (symlink-safe, hardlink-aware)
+limnium space history                          # per-snapshot growth + per-source totals
+limnium space diff 1 2                         # time-travel: grew / disappeared / folder deltas
+limnium space snapshot --seq 2                 # snapshot tree in the same report shape
+limnium space overview --path ~/Downloads      # live + vault sizes + dedup/compression savings
+limnium reclaim simulate --keep-latest 1 --source ~/Downloads --free 50GB
+                                               # read-only: retention + cleanup + tier + cost + fill forecast
+limnium reclaim cleanup --source ~/Downloads --candidate scratch.log   --backup --out ~/cleanup-plan.json           # optional vault snapshot before listing files for Trash
+limnium reclaim execute --plan ~/cleanup-plan.json --confirm <plan_id>
+                                               # explicit confirm: moves listed files to Trash (never deletes)
+limnium reclaim undo --plan ~/cleanup-plan.json --to ~/restored
+limnium duplicates scan --path ~/Pictures --chunk-kb 256
+                                               # exact + near (chunk overlap) + perceptual images, JSON/text
+limnium duplicates cleanup --path ~/Pictures --policy newest-wins --out ~/dups-plan.json
+                                               # exact-duplicate losers only; similar stays review-only
+```
+
+Safety boundary: simulations are read-only; plans never touch files;
+the only file-moving command is the explicitly confirmed `reclaim
+execute` (Trash via same-volume rename, full plan/file revalidation,
+rollback on failure), and the vault snapshot created with `--backup` is
+the undo point. Symlinks are never followed; hardlinks are accounted
+once; snapshots are immutable and never cleanup candidates. Full
+reference, clustering/evidence details, honest limits (BMP/PNM
+perceptual only; no GUI/Finder hooks yet) and tests:
+[`docs/space-duplicates.md`](docs/space-duplicates.md).
+
 ### The daemon
 
 ```sh

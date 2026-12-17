@@ -1,0 +1,1214 @@
+//! End-to-end CLI coverage for `limnium space`, `limnium reclaim`, and
+//! `limnium duplicates` (#95, #96, #110, #111). Every test uses its own
+//! unique temp directory (removed on drop) and only touches files it
+//! creates there.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+struct Work {
+    path: PathBuf,
+}
+
+impl Work {
+    fn new(name: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "limnium-cli-space-{}-{name}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("workdir");
+        Self { path }
+    }
+
+    fn join(&self, rel: &str) -> PathBuf {
+        self.path.join(rel)
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn doc_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+fn write(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("mkdir");
+    }
+    fs::write(path, bytes).expect("write");
+}
+
+fn run_bin(vault: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args(args)
+        .env("LIMNIUM_VAULT", vault)
+        .output()
+        .expect("spawn limnium")
+}
+
+fn assert_ok(out: &Output, what: &str) {
+    assert!(
+        out.status.success(),
+        "{what} failed ({}): stderr: {}\nstdout: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+fn ok_json(vault: &Path, args: &[&str], what: &str) -> serde_json::Value {
+    let out = run_bin(vault, args);
+    assert_ok(&out, what);
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+        panic!(
+            "{what}: invalid JSON: {error}\nstdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    })
+}
+
+fn ok_text(vault: &Path, args: &[&str], what: &str) -> String {
+    let out = run_bin(vault, args);
+    assert_ok(&out, what);
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn path_str(path: &Path) -> &str {
+    path.to_str().expect("utf-8 path")
+}
+
+#[cfg(unix)]
+struct DaemonGuard(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_space_scan_and_duplicates_scan_json_and_text() {
+    let work = Work::new("scan");
+    let vault = work.join("vault");
+    let root = work.join("live");
+    let big = doc_bytes(1, 120_000);
+    write(&root.join("big.bin"), &big);
+    write(&root.join("dir/copy.bin"), &big);
+    write(&root.join("unique.bin"), &doc_bytes(2, 50_000));
+    write(&root.join("docs/a.txt"), b"same txt");
+    write(&root.join("docs/b.txt"), b"same txt");
+    write(&work.join("outside.bin"), &doc_bytes(3, 200_000));
+    #[cfg(unix)]
+    {
+        fs::hard_link(root.join("big.bin"), root.join("hard.bin")).expect("hardlink");
+        std::os::unix::fs::symlink(work.join("outside.bin"), root.join("link.out"))
+            .expect("symlink");
+    }
+
+    let root_s = path_str(&root);
+    let scan = ok_json(
+        &vault,
+        &[
+            "--json",
+            "space",
+            "scan",
+            root_s,
+            "--summary-depth",
+            "2",
+            "--top",
+            "5",
+        ],
+        "space scan",
+    );
+    assert_eq!(scan["root"].as_str(), Some(root_s));
+    assert_eq!(scan["files"].as_u64(), Some(6));
+    assert_eq!(scan["dirs"].as_u64(), Some(2));
+    let expected_logical = 120_000 * 3 + 50_000 + 8 * 2;
+    assert_eq!(scan["logical_bytes"].as_u64(), Some(expected_logical));
+    assert_eq!(
+        scan["unique_bytes"].as_u64(),
+        Some(expected_logical - 120_000)
+    );
+    if cfg!(unix) {
+        assert_eq!(scan["symlinks"].as_u64(), Some(1));
+        assert_eq!(scan["hardlink_duplicates"].as_u64(), Some(1));
+        assert_eq!(scan["hardlink_saved_bytes"].as_u64(), Some(120_000));
+    }
+    assert_eq!(scan["errors"].as_array().map(Vec::len), Some(0));
+    assert_eq!(scan["largest_files"][0]["path"].as_str(), Some("big.bin"));
+    assert_eq!(scan["largest_files"][0]["size"].as_u64(), Some(120_000));
+    let hard = scan["largest_files"]
+        .as_array()
+        .expect("largest")
+        .iter()
+        .find(|file| file["path"] == "hard.bin");
+    if cfg!(unix) {
+        assert_eq!(
+            hard.and_then(|file| file["hardlink_duplicate"].as_bool()),
+            Some(true)
+        );
+    }
+    assert!(scan["largest_files"]
+        .as_array()
+        .expect("largest")
+        .iter()
+        .all(|file| file["path"] != "link.out"));
+    let top_dirs: Vec<&str> = scan["top_directories"]
+        .as_array()
+        .expect("top dirs")
+        .iter()
+        .filter_map(|dir| dir["path"].as_str())
+        .collect();
+    assert_eq!(top_dirs, vec!["dir", "docs"]);
+
+    let scan_text = ok_text(&vault, &["space", "scan", root_s], "space scan text");
+    assert!(scan_text.contains("space scan"), "text: {scan_text}");
+    assert!(scan_text.contains("largest files:"), "text: {scan_text}");
+    assert!(scan_text.contains("big.bin"), "text: {scan_text}");
+
+    let scan_again = ok_json(
+        &vault,
+        &[
+            "--json",
+            "space",
+            "scan",
+            root_s,
+            "--summary-depth",
+            "2",
+            "--top",
+            "5",
+        ],
+        "space scan again",
+    );
+    assert_eq!(scan, scan_again, "deterministic JSON output");
+
+    let dups = ok_json(
+        &vault,
+        &[
+            "--json",
+            "duplicates",
+            "scan",
+            "--path",
+            root_s,
+            "--chunk-kb",
+            "16",
+            "--no-perceptual",
+        ],
+        "duplicates scan",
+    );
+    assert_eq!(dups["files_scanned"].as_u64(), Some(5));
+    assert_eq!(
+        dups["skipped_symlinks"].as_u64(),
+        Some(u64::from(cfg!(unix)))
+    );
+    assert_eq!(
+        dups["skipped_hardlinks"].as_u64(),
+        Some(u64::from(cfg!(unix)))
+    );
+    assert_eq!(dups["roots"].as_array().map(Vec::len), Some(1));
+    let exact = dups["exact_clusters"].as_array().expect("exact clusters");
+    assert_eq!(exact.len(), 2, "big copy pair + txt pair: {dups}");
+    let big_cluster = exact
+        .iter()
+        .find(|cluster| cluster["reclaimable_bytes"] == 120_000)
+        .expect("big exact cluster");
+    assert_eq!(big_cluster["kind"].as_str(), Some("exact"));
+    assert_eq!(big_cluster["auto_selectable"].as_bool(), Some(true));
+    assert_eq!(
+        big_cluster["suggested_policy"].as_str(),
+        Some("newest-wins")
+    );
+    assert!(big_cluster["evidence"][0]["detail"]
+        .as_str()
+        .unwrap_or("")
+        .contains("byte-identical"));
+    let member_paths: Vec<&str> = big_cluster["members"]
+        .as_array()
+        .expect("members")
+        .iter()
+        .filter_map(|member| member["path"].as_str())
+        .collect();
+    assert_eq!(member_paths.len(), 2);
+    assert!(member_paths[0].ends_with("big.bin"));
+    assert!(member_paths[1].ends_with("dir/copy.bin"));
+    assert_eq!(dups["near_clusters"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        dups["perceptual_clusters"].as_array().map(Vec::len),
+        Some(0)
+    );
+
+    let dups_text = ok_text(
+        &vault,
+        &[
+            "duplicates",
+            "scan",
+            "--path",
+            root_s,
+            "--chunk-kb",
+            "16",
+            "--no-perceptual",
+        ],
+        "duplicates scan text",
+    );
+    assert!(dups_text.contains("duplicates:"), "text: {dups_text}");
+    assert!(
+        dups_text.contains("exact duplicates (auto-selectable)"),
+        "text: {dups_text}"
+    );
+    assert!(
+        dups_text.contains("suggested newest-wins"),
+        "text: {dups_text}"
+    );
+
+    let dups_again = ok_json(
+        &vault,
+        &[
+            "--json",
+            "duplicates",
+            "scan",
+            "--path",
+            root_s,
+            "--chunk-kb",
+            "16",
+            "--no-perceptual",
+        ],
+        "duplicates scan again",
+    );
+    assert_eq!(dups, dups_again, "deterministic duplicate scan");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_space_history_diff_snapshot_and_overview() {
+    let work = Work::new("history");
+    let vault = work.join("vault");
+    let src = work.join("src");
+    write(&src.join("docs/keep.txt"), b"keep me");
+    write(&src.join("docs/grow.bin"), &doc_bytes(5, 30_000));
+    write(&src.join("gone.txt"), b"temporary file");
+    let src_s = path_str(&src);
+
+    assert_ok(&run_bin(&vault, &["init"]), "init");
+    assert_ok(
+        &run_bin(
+            &vault,
+            &["backup", src_s, "--tag", "t1", "--chunk-kb", "16"],
+        ),
+        "backup t1",
+    );
+    let mut grown = doc_bytes(5, 30_000);
+    grown.extend_from_slice(&doc_bytes(6, 10_000));
+    write(&src.join("docs/grow.bin"), &grown);
+    fs::remove_file(src.join("gone.txt")).expect("remove gone");
+    write(&src.join("new/added.txt"), b"a brand new file");
+    write(&src.join("docs/sub/nested.bin"), &doc_bytes(7, 20_000));
+    assert_ok(
+        &run_bin(
+            &vault,
+            &["backup", src_s, "--tag", "t2", "--chunk-kb", "16"],
+        ),
+        "backup t2",
+    );
+
+    let history = ok_json(&vault, &["--json", "space", "history"], "space history");
+    assert!(history["snapshots"].as_array().map_or(0, Vec::len) >= 2);
+    assert_eq!(history["snapshots"][0]["seq"].as_u64(), Some(1));
+    assert_eq!(
+        history["snapshots"][0]["logical_bytes"].as_u64(),
+        Some(30_021)
+    );
+    assert_eq!(
+        history["snapshots"][0]["delta_logical_bytes"].as_i64(),
+        Some(30_021)
+    );
+    assert_eq!(history["snapshots"][0]["delta_files"].as_i64(), Some(3));
+    assert_eq!(history["snapshots"][1]["seq"].as_u64(), Some(2));
+    assert_eq!(
+        history["snapshots"][1]["logical_bytes"].as_u64(),
+        Some(60_023)
+    );
+    assert_eq!(
+        history["snapshots"][1]["delta_logical_bytes"].as_i64(),
+        Some(30_002)
+    );
+    assert_eq!(history["snapshots"][1]["delta_files"].as_i64(), Some(1));
+    assert_eq!(history["sources"].as_array().map(Vec::len), Some(1));
+    assert_eq!(history["sources"][0]["snapshots"].as_u64(), Some(2));
+    assert_eq!(history["sources"][0]["growth_bytes"].as_i64(), Some(30_002));
+
+    let limited = ok_json(
+        &vault,
+        &["--json", "space", "history", "--limit", "1"],
+        "space history limited",
+    );
+    assert_eq!(limited["snapshots"].as_array().map(Vec::len), Some(1));
+    assert_eq!(limited["snapshots"][0]["seq"].as_u64(), Some(2));
+    let filtered = ok_json(
+        &vault,
+        &["--json", "space", "history", "--source", "no-match"],
+        "space history filtered",
+    );
+    assert_eq!(filtered["snapshots"].as_array().map(Vec::len), Some(0));
+
+    let snapshot = ok_json(
+        &vault,
+        &["--json", "space", "snapshot", "--seq", "1"],
+        "space snapshot",
+    );
+    assert_eq!(snapshot["snapshot_seq"].as_u64(), Some(1));
+    assert_eq!(snapshot["logical_bytes"].as_u64(), Some(30_021));
+    assert_eq!(snapshot["files"].as_u64(), Some(3));
+    assert_eq!(snapshot["allocated_bytes"].as_u64(), Some(0));
+    let latest = ok_json(
+        &vault,
+        &["--json", "space", "snapshot"],
+        "space snapshot latest",
+    );
+    assert_eq!(latest["snapshot_seq"].as_u64(), Some(2));
+    assert_eq!(latest["logical_bytes"].as_u64(), Some(60_023));
+
+    let diff = ok_json(&vault, &["--json", "space", "diff", "1", "2"], "space diff");
+    assert_eq!(diff["from"].as_u64(), Some(1));
+    assert_eq!(diff["to"].as_u64(), Some(2));
+    assert_eq!(diff["removed"].as_u64(), Some(1));
+    assert_eq!(diff["top_removed"][0]["path"].as_str(), Some("gone.txt"));
+    assert_eq!(diff["top_removed"][0]["old_size"].as_u64(), Some(14));
+    let grow = diff["top_growth"]
+        .as_array()
+        .expect("top growth")
+        .iter()
+        .find(|entry| entry["path"] == "docs/grow.bin")
+        .expect("grow bin delta");
+    assert_eq!(grow["delta_bytes"].as_i64(), Some(10_000));
+    let nested = diff["top_growth"]
+        .as_array()
+        .expect("top growth")
+        .iter()
+        .find(|entry| entry["path"] == "docs/sub/nested.bin")
+        .expect("nested added");
+    assert_eq!(nested["delta_bytes"].as_i64(), Some(20_000));
+    let docs = diff["top_folders"]
+        .as_array()
+        .expect("top folders")
+        .iter()
+        .find(|folder| folder["path"] == "docs")
+        .expect("docs folder");
+    assert_eq!(docs["delta_bytes"].as_i64(), Some(30_000));
+    assert_eq!(
+        diff["largest_files"][0]["path"].as_str(),
+        Some("docs/grow.bin")
+    );
+    assert_eq!(diff["largest_files"][0]["size"].as_u64(), Some(40_000));
+
+    let overview = ok_json(
+        &vault,
+        &["--json", "space", "overview", "--path", src_s],
+        "space overview",
+    );
+    assert_eq!(overview["vault"]["snapshots"].as_u64(), Some(2));
+    assert_eq!(overview["vault"]["logical_bytes"].as_u64(), Some(60_023));
+    assert_eq!(overview["live"]["files"].as_u64(), Some(4));
+    assert_eq!(overview["snapshot"]["snapshot_seq"].as_u64(), Some(2));
+    assert_eq!(
+        overview["history"]["snapshots"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert!(overview["vault"]["dedup_savings_bytes"].is_u64());
+
+    let history_text = ok_text(&vault, &["space", "history"], "history text");
+    assert!(
+        history_text.contains("snapshot history"),
+        "text: {history_text}"
+    );
+    assert!(history_text.contains("sources:"), "text: {history_text}");
+    let diff_text = ok_text(&vault, &["space", "diff", "1", "2"], "diff text");
+    assert!(diff_text.contains("time travel:"), "text: {diff_text}");
+    assert!(diff_text.contains("top removed:"), "text: {diff_text}");
+    let snapshot_text = ok_text(
+        &vault,
+        &["space", "snapshot", "--seq", "2"],
+        "snapshot text",
+    );
+    assert!(
+        snapshot_text.contains("snapshot #2 tree"),
+        "text: {snapshot_text}"
+    );
+    let overview_text = ok_text(
+        &vault,
+        &["space", "overview", "--path", src_s],
+        "overview text",
+    );
+    assert!(
+        overview_text.contains("dedup+compression savings:"),
+        "text: {overview_text}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_reclaim_simulate_safe_cleanup_execute_and_undo() {
+    let work = Work::new("reclaim");
+    let vault = work.join("vault");
+    let src = work.join("src");
+    let src_s = path_str(&src);
+    write(&src.join("data.bin"), &doc_bytes(30, 60_000));
+    assert_ok(&run_bin(&vault, &["init"]), "init");
+    assert_ok(
+        &run_bin(
+            &vault,
+            &["backup", src_s, "--tag", "t1", "--chunk-kb", "16"],
+        ),
+        "backup t1",
+    );
+    write(&src.join("data.bin"), &doc_bytes(31, 120_000));
+    assert_ok(
+        &run_bin(
+            &vault,
+            &["backup", src_s, "--tag", "t2", "--chunk-kb", "16"],
+        ),
+        "backup t2",
+    );
+    write(&src.join("victim.txt"), b"victim bytes");
+    write(&src.join("sub/nested.txt"), b"nested victim bytes");
+    let victim_path = work.join("src/victim.txt");
+    let nested_path = work.join("src/sub/nested.txt");
+    let plan_path = work.join("plan.json");
+    let trash = work.join("trash");
+    let restored = work.join("restored");
+
+    let simulated = ok_json(
+        &vault,
+        &[
+            "--json",
+            "reclaim",
+            "simulate",
+            "--keep-latest",
+            "1",
+            "--free",
+            "1GB",
+            "--capacity",
+            "10GB",
+            "--source",
+            src_s,
+            "--candidate",
+            "victim.txt",
+            "--candidate",
+            "sub/nested.txt",
+            "--dry-run",
+        ],
+        "reclaim simulate",
+    );
+    assert_eq!(
+        simulated["retention"]["policy_applied"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(simulated["retention"]["snapshots_kept"].as_u64(), Some(1));
+    assert_eq!(
+        simulated["retention"]["snapshots_deleted"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        simulated["retention"]["deleted_seqs"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(simulated["restore_epochs_affected"].as_u64(), Some(1));
+    assert_eq!(simulated["restore_epochs_remaining"].as_u64(), Some(1));
+    assert_eq!(simulated["cleanup"]["eligible_count"].as_u64(), Some(2));
+    assert_eq!(simulated["cleanup"]["eligible_bytes"].as_u64(), Some(31));
+    assert_eq!(simulated["live_bytes_reclaimable_now"].as_u64(), Some(31));
+    assert!(simulated["tier"].is_object());
+    assert!(simulated["costs"]["current_monthly_usd"].is_number());
+    assert_eq!(
+        simulated["fill"]["free_bytes"].as_u64(),
+        Some(1_000_000_000)
+    );
+    assert_eq!(
+        simulated["fill"]["capacity_bytes"].as_u64(),
+        Some(10_000_000_000)
+    );
+    assert!(simulated["fill"]["observed_bytes_per_day"].is_number());
+    assert_eq!(simulated["growth"].as_array().map(Vec::len), Some(1));
+    assert_eq!(simulated["growth"][0]["bytes_grown"].as_i64(), Some(60_000));
+    assert!(simulated["notes"]
+        .as_array()
+        .expect("notes")
+        .iter()
+        .any(|note| note.as_str().unwrap_or("").contains("simulation only")));
+    // Simulation never mutates: files and snapshots unchanged.
+    assert!(victim_path.is_file());
+    assert!(nested_path.is_file());
+    let snaps_after_sim = ok_json(&vault, &["--json", "snapshots"], "snapshots after sim");
+    assert_eq!(snaps_after_sim.as_array().map(Vec::len), Some(2));
+
+    let sim_text = ok_text(
+        &vault,
+        &[
+            "reclaim",
+            "simulate",
+            "--keep-latest",
+            "1",
+            "--source",
+            src_s,
+            "--candidate",
+            "victim.txt",
+        ],
+        "simulate text",
+    );
+    assert!(
+        sim_text.contains("reclaim simulation (read-only)"),
+        "text: {sim_text}"
+    );
+    assert!(sim_text.contains("cleanup candidates:"), "text: {sim_text}");
+
+    let cleanup = ok_json(
+        &vault,
+        &[
+            "--json",
+            "reclaim",
+            "cleanup",
+            "--source",
+            src_s,
+            "--candidate",
+            "victim.txt",
+            "--candidate",
+            "sub/nested.txt",
+            "--backup",
+            "--tag",
+            "pre-cleanup",
+            "--out",
+            path_str(&plan_path),
+        ],
+        "reclaim cleanup",
+    );
+    let plan_id = cleanup["plan_id"].as_str().expect("plan id").to_string();
+    assert_eq!(cleanup["backup_seq"].as_u64(), Some(3));
+    assert_eq!(cleanup["backup_tag"].as_str(), Some("pre-cleanup"));
+    assert_eq!(cleanup["total_bytes"].as_u64(), Some(31));
+    let plan_files: Vec<&str> = cleanup["files"]
+        .as_array()
+        .expect("plan files")
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .collect();
+    assert_eq!(plan_files, vec!["sub/nested.txt", "victim.txt"]);
+    assert!(victim_path.is_file(), "building the plan touches nothing");
+    assert!(nested_path.is_file());
+    let snaps_after_backup = ok_json(&vault, &["--json", "snapshots"], "snapshots after backup");
+    assert_eq!(snaps_after_backup.as_array().map(Vec::len), Some(3));
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&plan_path).expect("read plan"))
+            .expect("plan json");
+    assert_eq!(on_disk, cleanup, "written plan matches printed plan");
+
+    // Execute without confirmation is refused; files stay put.
+    let no_confirm = run_bin(
+        &vault,
+        &[
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--trash-dir",
+            path_str(&trash),
+        ],
+    );
+    assert!(!no_confirm.status.success(), "missing confirm must fail");
+    let error_json: serde_json::Value =
+        serde_json::from_slice(&no_confirm.stdout).expect("error json");
+    assert_eq!(error_json["ok"].as_bool(), Some(false));
+    assert!(error_json["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("confirmation"));
+    assert!(victim_path.is_file());
+    assert!(!trash.exists());
+    // Wrong confirmation is also refused.
+    let wrong_confirm = run_bin(
+        &vault,
+        &[
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            "not-the-plan-id",
+            "--trash-dir",
+            path_str(&trash),
+        ],
+    );
+    assert!(!wrong_confirm.status.success());
+    assert!(victim_path.is_file());
+
+    let dry = ok_json(
+        &vault,
+        &[
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--trash-dir",
+            path_str(&trash),
+            "--dry-run",
+        ],
+        "execute dry run",
+    );
+    assert_eq!(dry["dry_run"].as_bool(), Some(true));
+    assert_eq!(dry["executed"].as_bool(), Some(false));
+    assert_eq!(dry["moved"].as_array().map(Vec::len), Some(2));
+    assert!(victim_path.is_file());
+    assert!(nested_path.is_file());
+    assert!(!trash.exists());
+    let dry_text = ok_text(
+        &vault,
+        &[
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--trash-dir",
+            path_str(&trash),
+            "--dry-run",
+        ],
+        "execute dry run text",
+    );
+    assert!(
+        dry_text.contains("cleanup execute (dry run)"),
+        "text: {dry_text}"
+    );
+
+    let executed = ok_json(
+        &vault,
+        &[
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            &plan_id,
+            "--trash-dir",
+            path_str(&trash),
+        ],
+        "execute confirmed",
+    );
+    assert_eq!(executed["executed"].as_bool(), Some(true));
+    assert_eq!(executed["dry_run"].as_bool(), Some(false));
+    assert_eq!(executed["moved"].as_array().map(Vec::len), Some(2));
+    assert_eq!(executed["total_bytes"].as_u64(), Some(31));
+    assert_eq!(executed["backup_seq"].as_u64(), Some(3));
+    assert!(!victim_path.exists());
+    assert!(!nested_path.exists());
+    assert_eq!(
+        fs::read(trash.join("victim.txt")).expect("trashed victim"),
+        b"victim bytes"
+    );
+    assert_eq!(
+        fs::read(trash.join("nested.txt")).expect("trashed nested"),
+        b"nested victim bytes"
+    );
+    assert!(
+        src.join("data.bin").is_file(),
+        "non-candidate file untouched"
+    );
+
+    let undo = ok_json(
+        &vault,
+        &[
+            "--json",
+            "reclaim",
+            "undo",
+            "--plan",
+            path_str(&plan_path),
+            "--to",
+            path_str(&restored),
+        ],
+        "reclaim undo",
+    );
+    assert_eq!(undo["plan_id"].as_str(), Some(plan_id.as_str()));
+    assert_eq!(undo["backup_seq"].as_u64(), Some(3));
+    assert_eq!(
+        fs::read(restored.join("victim.txt")).expect("restored victim"),
+        b"victim bytes"
+    );
+    assert_eq!(
+        fs::read(restored.join("sub/nested.txt")).expect("restored nested"),
+        b"nested victim bytes"
+    );
+    assert_eq!(
+        fs::read(restored.join("data.bin")).expect("restored data"),
+        doc_bytes(31, 120_000)
+    );
+    let undo_text = ok_text(
+        &vault,
+        &[
+            "reclaim",
+            "undo",
+            "--plan",
+            path_str(&plan_path),
+            "--to",
+            path_str(&work.join("restored2")),
+        ],
+        "undo text",
+    );
+    assert!(undo_text.contains("cleanup undo"), "text: {undo_text}");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_duplicates_cleanup_trust_law_and_cross_snapshot() {
+    let work = Work::new("dups-cleanup");
+    let vault = work.join("vault");
+    let src = work.join("src");
+    let src_s = path_str(&src);
+    let exact = doc_bytes(1, 40_000);
+    write(&src.join("exact_a.bin"), &exact);
+    write(&src.join("dir/exact_b.bin"), &exact);
+    let base = doc_bytes(2, 200_000);
+    write(&src.join("near_orig.bin"), &base);
+    let mut variant = Vec::with_capacity(196_000);
+    variant.extend_from_slice(&base[..98_000]);
+    variant.extend_from_slice(&base[102_000..]);
+    write(&src.join("near_edit.bin"), &variant);
+
+    assert_ok(&run_bin(&vault, &["init"]), "init");
+    assert_ok(
+        &run_bin(
+            &vault,
+            &["backup", src_s, "--tag", "base", "--chunk-kb", "4"],
+        ),
+        "base backup",
+    );
+
+    let scan = ok_json(
+        &vault,
+        &[
+            "--json",
+            "duplicates",
+            "scan",
+            "--path",
+            src_s,
+            "--chunk-kb",
+            "4",
+            "--min-jaccard",
+            "0.2",
+        ],
+        "duplicates scan",
+    );
+    let exact_clusters = scan["exact_clusters"].as_array().expect("exact");
+    assert_eq!(exact_clusters.len(), 1, "exact pair: {scan}");
+    assert_eq!(
+        exact_clusters[0]["reclaimable_bytes"].as_u64(),
+        Some(40_000)
+    );
+    assert_eq!(exact_clusters[0]["auto_selectable"].as_bool(), Some(true));
+    let near_clusters = scan["near_clusters"].as_array().expect("near");
+    assert_eq!(near_clusters.len(), 1, "near pair: {scan}");
+    assert_eq!(near_clusters[0]["kind"].as_str(), Some("near"));
+    assert_eq!(near_clusters[0]["auto_selectable"].as_bool(), Some(false));
+    assert_eq!(
+        near_clusters[0]["suggested_policy"].as_str(),
+        Some("largest-wins")
+    );
+    assert!(near_clusters[0]["suggested_keep"][0]
+        .as_str()
+        .unwrap_or("")
+        .ends_with("near_orig.bin"));
+    assert!(near_clusters[0]["evidence"][0]["detail"]
+        .as_str()
+        .unwrap_or("")
+        .contains("shared content-defined chunks"));
+    assert!(scan["similar_potential_bytes"].as_u64().unwrap_or(0) > 0);
+
+    let only_exact = ok_json(
+        &vault,
+        &[
+            "--json",
+            "duplicates",
+            "scan",
+            "--path",
+            src_s,
+            "--chunk-kb",
+            "4",
+            "--min-jaccard",
+            "0.2",
+            "--only-exact",
+        ],
+        "duplicates only-exact",
+    );
+    assert_eq!(
+        only_exact["exact_clusters"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        only_exact["near_clusters"].as_array().map(Vec::len),
+        Some(0)
+    );
+    assert_eq!(
+        only_exact["perceptual_clusters"].as_array().map(Vec::len),
+        Some(0)
+    );
+
+    let scan_text = ok_text(
+        &vault,
+        &[
+            "duplicates",
+            "scan",
+            "--path",
+            src_s,
+            "--chunk-kb",
+            "4",
+            "--min-jaccard",
+            "0.2",
+        ],
+        "duplicates scan text",
+    );
+    assert!(
+        scan_text.contains("exact duplicates (auto-selectable)"),
+        "text: {scan_text}"
+    );
+    assert!(
+        scan_text.contains("near duplicates (review required)"),
+        "text: {scan_text}"
+    );
+
+    let plan_path = work.join("dplan.json");
+    let cleanup = ok_json(
+        &vault,
+        &[
+            "--json",
+            "duplicates",
+            "cleanup",
+            "--path",
+            src_s,
+            "--policy",
+            "newest-wins",
+            "--chunk-kb",
+            "4",
+            "--min-jaccard",
+            "0.2",
+            "--backup",
+            "--tag",
+            "pre-cleanup",
+            "--out",
+            path_str(&plan_path),
+        ],
+        "duplicates cleanup",
+    );
+    assert_eq!(cleanup["selected"]["policy"].as_str(), Some("newest-wins"));
+    assert_eq!(cleanup["selected"]["clusters_selected"].as_u64(), Some(1));
+    assert_eq!(
+        cleanup["selected"]["review_only_clusters"].as_u64(),
+        Some(1),
+        "near cluster is never auto-selected"
+    );
+    assert_eq!(
+        cleanup["selected"]["candidates"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let candidate = cleanup["selected"]["candidates"][0]["path"]
+        .as_str()
+        .expect("candidate path");
+    assert!(candidate.ends_with("exact_a.bin") || candidate.ends_with("exact_b.bin"));
+    let plan_id = cleanup["plan"]["plan_id"]
+        .as_str()
+        .expect("plan id")
+        .to_string();
+    assert_eq!(cleanup["plan"]["backup_seq"].as_u64(), Some(2));
+    let plan_files: Vec<&str> = cleanup["plan"]["files"]
+        .as_array()
+        .expect("plan files")
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .collect();
+    assert_eq!(plan_files.len(), 1);
+    assert!(
+        !plan_files[0].contains("near_"),
+        "similar files not selected"
+    );
+    // Both exact copies and both near files still exist after planning.
+    assert!(src.join("exact_a.bin").is_file());
+    assert!(src.join("dir/exact_b.bin").is_file());
+    assert!(src.join("near_orig.bin").is_file());
+    assert!(src.join("near_edit.bin").is_file());
+
+    let cleanup_text = ok_text(
+        &vault,
+        &[
+            "duplicates",
+            "cleanup",
+            "--path",
+            src_s,
+            "--policy",
+            "keep-all",
+            "--chunk-kb",
+            "4",
+            "--min-jaccard",
+            "0.2",
+        ],
+        "duplicates cleanup keep-all text",
+    );
+    assert!(
+        cleanup_text.contains("duplicates cleanup"),
+        "text: {cleanup_text}"
+    );
+    assert!(
+        cleanup_text.contains("cleanup plan"),
+        "text: {cleanup_text}"
+    );
+
+    let trash = work.join("trash");
+    let executed = ok_json(
+        &vault,
+        &[
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            &plan_id,
+            "--trash-dir",
+            path_str(&trash),
+        ],
+        "execute duplicate cleanup",
+    );
+    assert_eq!(executed["executed"].as_bool(), Some(true));
+    assert_eq!(executed["moved"].as_array().map(Vec::len), Some(1));
+    // Exactly one of the exact copies moved to trash; similar remain.
+    let remaining_exact = usize::from(src.join("exact_a.bin").exists())
+        + usize::from(src.join("dir/exact_b.bin").exists());
+    assert_eq!(remaining_exact, 1, "one exact copy kept");
+    assert!(src.join("near_orig.bin").is_file());
+    assert!(src.join("near_edit.bin").is_file());
+    assert_eq!(fs::read_dir(&trash).expect("trash").count(), 1);
+    let trashed = fs::read_dir(&trash)
+        .expect("trash")
+        .next()
+        .expect("one entry")
+        .expect("entry")
+        .path();
+    assert_eq!(fs::read(&trashed).expect("trashed bytes"), exact);
+
+    // Cross-snapshot scan: both snapshots (base + pre-cleanup backup) hold
+    // the same exact and near content; members are snapshot members only.
+    let cross = ok_json(
+        &vault,
+        &[
+            "--json",
+            "duplicates",
+            "scan",
+            "--from-snapshots",
+            "--chunk-kb",
+            "4",
+            "--min-jaccard",
+            "0.2",
+        ],
+        "duplicates from snapshots",
+    );
+    assert_eq!(
+        cross["snapshots_scanned"].as_array().map(Vec::len),
+        Some(2),
+        "two snapshots: {cross}"
+    );
+    assert_eq!(cross["roots"].as_array().map(Vec::len), Some(0));
+    let cross_exact = cross["exact_clusters"].as_array().expect("exact");
+    assert!(
+        cross_exact.iter().any(|cluster| cluster["members"]
+            .as_array()
+            .is_some_and(|members| members.len() == 4)),
+        "exact pair in both snapshots: {cross_exact:?}"
+    );
+    for cluster in cross_exact {
+        for member in cluster["members"].as_array().expect("members") {
+            assert_eq!(member["origin"]["kind"].as_str(), Some("snapshot"));
+            assert!(member["origin"]["seq"].as_u64().is_some());
+        }
+    }
+    let cross_near = cross["near_clusters"].as_array().expect("near");
+    assert!(!cross_near.is_empty(), "near cluster across snapshots");
+    for cluster in cross_near {
+        for member in cluster["members"].as_array().expect("members") {
+            assert_eq!(member["origin"]["kind"].as_str(), Some("snapshot"));
+        }
+    }
+
+    // Filtering works end to end.
+    let txt_only = ok_json(
+        &vault,
+        &[
+            "--json",
+            "duplicates",
+            "scan",
+            "--path",
+            src_s,
+            "--extension",
+            "txt",
+        ],
+        "extension filter",
+    );
+    assert_eq!(txt_only["files_scanned"].as_u64(), Some(0));
+    assert!(txt_only["skipped_filtered"].as_u64().unwrap_or(0) > 0);
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_daemon_space_and_duplicates_ipc() {
+    use std::time::{Duration, Instant};
+
+    let work = Work::new("ipc");
+    let vault = work.join("vault");
+    let src = work.join("src");
+    let src_s = path_str(&src);
+    write(&src.join("data.bin"), &doc_bytes(1, 80_000));
+    assert_ok(&run_bin(&vault, &["init"]), "init");
+    assert_ok(
+        &run_bin(
+            &vault,
+            &["backup", src_s, "--tag", "t1", "--chunk-kb", "16"],
+        ),
+        "backup t1",
+    );
+    let mut grown = doc_bytes(1, 80_000);
+    grown.extend_from_slice(&doc_bytes(2, 4_000));
+    write(&src.join("data.bin"), &grown);
+    assert_ok(
+        &run_bin(
+            &vault,
+            &["backup", src_s, "--tag", "t2", "--chunk-kb", "16"],
+        ),
+        "backup t2",
+    );
+
+    let mut child = DaemonGuard(
+        Command::new(env!("CARGO_BIN_EXE_limniumd"))
+            .args([
+                "--vault",
+                path_str(&vault),
+                "--source",
+                src_s,
+                "--rpo",
+                "3600",
+            ])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn limniumd"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let socket = limnium_cli::ipc::socket_path(&vault);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "daemon never opened its socket");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let scan = ok_json(
+        &vault,
+        &["--daemon", "--json", "space", "scan", src_s],
+        "daemon space scan",
+    );
+    assert_eq!(scan["files"].as_u64(), Some(1));
+    assert!(scan["logical_bytes"].as_u64().unwrap_or(0) > 0);
+
+    let history = ok_json(
+        &vault,
+        &["--daemon", "--json", "space", "history"],
+        "daemon space history",
+    );
+    assert!(history["snapshots"].as_array().map_or(0, Vec::len) >= 2);
+
+    let diff = ok_json(
+        &vault,
+        &["--daemon", "--json", "space", "diff", "1", "2"],
+        "daemon space diff",
+    );
+    assert_eq!(diff["from"].as_u64(), Some(1));
+    assert!(diff["top_growth"]
+        .as_array()
+        .is_some_and(|entries| entries.iter().any(|entry| entry["path"] == "data.bin")));
+
+    let snapshot = ok_json(
+        &vault,
+        &["--daemon", "--json", "space", "snapshot", "--seq", "1"],
+        "daemon space snapshot",
+    );
+    assert_eq!(snapshot["snapshot_seq"].as_u64(), Some(1));
+
+    let snap_dups = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "duplicates",
+            "scan",
+            "--from-snapshots",
+            "--chunk-kb",
+            "16",
+        ],
+        "daemon duplicates snapshots",
+    );
+    assert!(
+        snap_dups["snapshots_scanned"]
+            .as_array()
+            .map_or(0, Vec::len)
+            >= 2
+    );
+    let live_dups = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "duplicates",
+            "scan",
+            "--path",
+            src_s,
+            "--chunk-kb",
+            "16",
+            "--only-exact",
+        ],
+        "daemon duplicates live",
+    );
+    assert_eq!(live_dups["files_scanned"].as_u64(), Some(1));
+    assert!(live_dups["near_clusters"]
+        .as_array()
+        .is_some_and(Vec::is_empty));
+
+    // Unsupported daemon commands fail loudly, never silently fall back.
+    let bad = run_bin(
+        &vault,
+        &["--daemon", "reclaim", "simulate", "--keep-latest", "1"],
+    );
+    assert!(!bad.status.success(), "--daemon reclaim must fail loudly");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("no daemon endpoint"),
+        "error must explain the fallback: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
+    let _ = child.0.wait();
+}

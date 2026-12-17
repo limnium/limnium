@@ -1,0 +1,579 @@
+//! Deterministic synthetic fixtures for the duplicate/similarity
+//! foundation (#96, #111). Every test builds its own unique temp
+//! directory and cleans only that directory.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use limnium_core::duplicates::{
+    scan_duplicates, scan_duplicates_with_progress, scan_live_duplicates, scan_vault_duplicates,
+    select_exact_cleanup, ChunkSizes, DuplicateKind, DuplicateMember, DuplicateOptions,
+    DuplicatePolicy, MemberOrigin,
+};
+use limnium_core::{SnapshotOptions, Vault, VaultError};
+
+fn workdir(name: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "limnium-duplicates-test-{}-{name}-{n}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("workdir");
+    dir
+}
+
+fn doc_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+fn write(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("mkdir");
+    }
+    fs::write(path, bytes).expect("write");
+}
+
+fn options(perceptual: bool) -> DuplicateOptions {
+    DuplicateOptions {
+        min_jaccard: 0.25,
+        chunk_sizes: ChunkSizes::from_avg(16_384).expect("chunk sizes"),
+        perceptual,
+        ..DuplicateOptions::default()
+    }
+}
+
+fn snapshot_options() -> SnapshotOptions {
+    SnapshotOptions {
+        avg_chunk_size: Some(16_384),
+        ..SnapshotOptions::default()
+    }
+}
+
+fn member_paths(cluster: &limnium_core::duplicates::DuplicateCluster) -> Vec<&str> {
+    cluster
+        .members
+        .iter()
+        .map(|member| member.path.as_str())
+        .collect()
+}
+
+fn rel_member_paths(
+    cluster: &limnium_core::duplicates::DuplicateCluster,
+    root_canon: &Path,
+) -> Vec<String> {
+    let prefix = format!("{}/", root_canon.display());
+    cluster
+        .members
+        .iter()
+        .map(|member| {
+            member
+                .path
+                .strip_prefix(&prefix)
+                .unwrap_or(&member.path)
+                .to_string()
+        })
+        .collect()
+}
+
+fn is_snapshot_member(member: &DuplicateMember) -> bool {
+    matches!(member.origin, MemberOrigin::Snapshot { .. })
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn exact_near_empty_symlink_and_hardlink_clusters_are_deterministic() {
+    let work = workdir("live-clusters");
+    let root = work.join("live");
+    let exact = doc_bytes(1, 300_000);
+    write(&root.join("exact_a.bin"), &exact);
+    write(&root.join("dir/exact_b.bin"), &exact);
+    let base = doc_bytes(2, 600_000);
+    write(&root.join("near_orig.bin"), &base);
+    // A 5 KB deletion near the middle: chunk boundaries resynchronise, so
+    // the variant shares almost every chunk with the larger original.
+    let mut variant = Vec::with_capacity(595_000);
+    variant.extend_from_slice(&base[..280_000]);
+    variant.extend_from_slice(&base[285_000..]);
+    write(&root.join("near_edit.bin"), &variant);
+    write(&root.join("unique.bin"), &doc_bytes(3, 150_000));
+    write(&root.join("empty1.dat"), b"");
+    write(&root.join("empty2.dat"), b"");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("exact_a.bin"), root.join("link.bin"))
+            .expect("symlink");
+        fs::hard_link(root.join("exact_a.bin"), root.join("hard_alias.bin")).expect("hardlink");
+    }
+
+    let root_canon = fs::canonicalize(&root).expect("canonical root");
+    let report = scan_live_duplicates(std::slice::from_ref(&root), &options(false)).expect("scan");
+    assert_eq!(report.files_scanned, 7, "regular files only: {report:?}");
+    assert_eq!(report.exact_clusters.len(), 2, "exact pair + empty pair");
+    assert_eq!(report.exact_reclaimable_bytes, 300_000);
+    assert_eq!(report.near_clusters.len(), 1, "near variant cluster");
+    assert!(
+        report.perceptual_clusters.is_empty(),
+        "no images in this fixture"
+    );
+    assert_eq!(report.skipped_symlinks, u64::from(cfg!(unix)));
+    assert_eq!(report.skipped_hardlinks, u64::from(cfg!(unix)));
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+    assert!(!report.truncated);
+
+    let exact_cluster = report
+        .exact_clusters
+        .iter()
+        .find(|cluster| cluster.reclaimable_bytes == 300_000)
+        .expect("exact cluster");
+    assert_eq!(exact_cluster.kind, DuplicateKind::Exact);
+    assert!(exact_cluster.auto_selectable, "trust law: exact is safe");
+    assert_eq!(
+        rel_member_paths(exact_cluster, &root_canon),
+        vec!["dir/exact_b.bin".to_string(), "exact_a.bin".to_string()],
+        "members sorted deterministically by path"
+    );
+    assert_eq!(exact_cluster.suggested_policy, DuplicatePolicy::NewestWins);
+    assert_eq!(exact_cluster.suggested_keep.len(), 1);
+    assert_eq!(exact_cluster.evidence.len(), 2);
+    assert!(exact_cluster.evidence[0].detail.contains("byte-identical"));
+    assert!(exact_cluster.members.iter().all(|m| m.chunks > 1));
+
+    let empty_cluster = report
+        .exact_clusters
+        .iter()
+        .find(|cluster| cluster.reclaimable_bytes == 0)
+        .expect("empty exact cluster");
+    assert_eq!(
+        rel_member_paths(empty_cluster, &root_canon),
+        vec!["empty1.dat".to_string(), "empty2.dat".to_string()]
+    );
+    assert!(empty_cluster
+        .members
+        .iter()
+        .all(|m| m.size == 0 && m.chunks == 0));
+
+    let near = &report.near_clusters[0];
+    assert_eq!(near.kind, DuplicateKind::Near);
+    assert!(!near.auto_selectable, "trust law: similar requires review");
+    assert_eq!(
+        rel_member_paths(near, &root_canon),
+        vec!["near_edit.bin".to_string(), "near_orig.bin".to_string()]
+    );
+    assert!(near.min_jaccard.unwrap_or(0.0) <= near.max_jaccard.unwrap_or(1.0));
+    assert!(near.max_jaccard.unwrap_or(0.0) >= 0.25);
+    assert!(near.shared_chunks.unwrap_or(0) > 0);
+    assert!(near.max_jaccard.unwrap_or(0.0) < 1.0, "not byte-identical");
+    assert_eq!(
+        near.reclaimable_bytes, 595_000,
+        "keep the largest (600000); the smaller copy is the potential saving"
+    );
+    assert_eq!(
+        near.suggested_policy,
+        DuplicatePolicy::LargestWins,
+        "sizes differ; largest is the likely original"
+    );
+    assert_eq!(near.suggested_keep.len(), 1);
+    assert!(near.suggested_keep[0].ends_with("near_orig.bin"));
+    assert!(
+        near.evidence
+            .iter()
+            .any(|item| item.kind == "chunks"
+                && item.detail.contains("shared content-defined chunks"))
+    );
+    assert!(
+        report.similar_potential_bytes >= near.reclaimable_bytes,
+        "similar potential includes near clusters"
+    );
+
+    // Deterministic: identical inputs give an identical report (ids,
+    // ordering, evidence).
+    let again = scan_live_duplicates(std::slice::from_ref(&root), &options(false)).expect("rescan");
+    assert_eq!(report, again);
+    assert_eq!(
+        report
+            .exact_clusters
+            .iter()
+            .map(|cluster| cluster.id.as_str())
+            .collect::<Vec<_>>(),
+        again
+            .exact_clusters
+            .iter()
+            .map(|cluster| cluster.id.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // Trust law selection: exact duplicates only, never similar.
+    let selection = select_exact_cleanup(&report, DuplicatePolicy::NewestWins);
+    assert_eq!(selection.clusters_selected, 2, "both exact clusters");
+    assert_eq!(selection.review_only_clusters, 1);
+    assert_eq!(selection.candidates.len(), 2, "one loser per exact cluster");
+    assert_eq!(selection.kept.len(), 2);
+    let exact_paths: Vec<&str> = report
+        .exact_clusters
+        .iter()
+        .flat_map(|cluster| cluster.members.iter())
+        .map(|member| member.path.as_str())
+        .collect();
+    for candidate in &selection.candidates {
+        assert!(
+            exact_paths.contains(&candidate.path.as_str()),
+            "selected loser must belong to an exact cluster: {}",
+            candidate.path
+        );
+        assert!(!candidate.path.contains("near_"));
+    }
+    for policy in [DuplicatePolicy::KeepAll, DuplicatePolicy::DecideLater] {
+        let none = select_exact_cleanup(&report, policy);
+        assert!(none.candidates.is_empty(), "{policy:?} selects nobody");
+        assert_eq!(none.clusters_selected, 0);
+    }
+    let largest = select_exact_cleanup(&report, DuplicatePolicy::LargestWins);
+    assert_eq!(largest.candidates.len(), 2);
+    assert_eq!(largest.review_only_clusters, 1);
+}
+
+fn ppm(width: usize, height: usize, inverted: bool) -> Vec<u8> {
+    let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+    for y in 0..height {
+        for x in 0..width {
+            let r = ((x * 200) / width.max(1) + 20) as u8;
+            let g = ((y * 180) / height.max(1) + 30) as u8;
+            let b = (((x + y) * 120) / (width + height).max(1) + 40) as u8;
+            if inverted {
+                out.extend_from_slice(&[255 - r, 255 - g, 255 - b]);
+            } else {
+                out.extend_from_slice(&[r, g, b]);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn perceptual_clusters_ppm_images_and_respects_filters_and_bounds() {
+    let work = workdir("perceptual");
+    let root = work.join("live");
+    write(&root.join("photo1.ppm"), &ppm(64, 64, false));
+    write(&root.join("photo2.ppm"), &ppm(32, 32, false));
+    write(&root.join("other.ppm"), &ppm(64, 64, true));
+    write(&root.join("a.txt"), b"same text");
+    write(&root.join("b.txt"), b"same text");
+    write(&root.join("c.bin"), &doc_bytes(7, 20_000));
+
+    let root_canon = fs::canonicalize(&root).expect("canonical root");
+    let report = scan_live_duplicates(std::slice::from_ref(&root), &options(true)).expect("scan");
+    assert_eq!(report.perceptual_clusters.len(), 1, "{report:?}");
+    let images = &report.perceptual_clusters[0];
+    assert_eq!(images.kind, DuplicateKind::Perceptual);
+    assert!(!images.auto_selectable, "perceptual is review-only");
+    assert_eq!(
+        rel_member_paths(images, &root_canon),
+        vec!["photo1.ppm".to_string(), "photo2.ppm".to_string()],
+        "resized photo clusters; the inverted image does not"
+    );
+    assert!(images.max_hamming.unwrap_or(99) <= 24);
+    assert!(images
+        .evidence
+        .iter()
+        .any(|item| item.kind == "perceptual" && item.detail.contains("Hamming")));
+    assert_eq!(images.suggested_policy, DuplicatePolicy::LargestWins);
+    assert_eq!(images.suggested_keep.len(), 1);
+    assert!(images.suggested_keep[0].ends_with("photo1.ppm"));
+    assert_eq!(
+        report.exact_clusters.len(),
+        1,
+        "a.txt + b.txt are exact duplicates"
+    );
+
+    // Disabling perceptual clustering removes only perceptual clusters.
+    let mut no_perceptual = options(false);
+    no_perceptual.min_file_size = 0;
+    let plain = scan_live_duplicates(std::slice::from_ref(&root), &no_perceptual).expect("plain");
+    assert!(plain.perceptual_clusters.is_empty());
+    assert_eq!(plain.exact_clusters.len(), 1);
+
+    // Extension filter: only .txt files scanned and clustered.
+    let mut txt_only = options(true);
+    txt_only.extensions = vec![".TXT".to_string()];
+    let txt = scan_live_duplicates(std::slice::from_ref(&root), &txt_only).expect("txt");
+    assert_eq!(txt.files_scanned, 2);
+    assert!(txt.perceptual_clusters.is_empty());
+    assert_eq!(txt.exact_clusters.len(), 1);
+    assert_eq!(
+        rel_member_paths(&txt.exact_clusters[0], &root_canon),
+        vec!["a.txt".to_string(), "b.txt".to_string()]
+    );
+    assert!(txt.skipped_filtered >= 3);
+
+    // Size filters.
+    let mut min_big = options(true);
+    min_big.min_file_size = 10_000;
+    min_big.extensions = vec!["bin".to_string()];
+    let big = scan_live_duplicates(std::slice::from_ref(&root), &min_big).expect("min size");
+    assert_eq!(big.files_scanned, 1, "c.bin only");
+    assert!(big.exact_clusters.is_empty());
+    let mut max_small = options(true);
+    max_small.max_file_size = Some(1_000);
+    let small = scan_live_duplicates(std::slice::from_ref(&root), &max_small).expect("max size");
+    assert_eq!(small.files_scanned, 2, "a.txt and b.txt only");
+    assert_eq!(small.skipped_oversized, 4);
+
+    // max_files bounds the scan and marks it truncated.
+    let mut bounded = options(false);
+    bounded.max_files = Some(2);
+    let capped = scan_live_duplicates(std::slice::from_ref(&root), &bounded).expect("bounded");
+    assert!(capped.truncated);
+    assert_eq!(capped.files_scanned, 2);
+
+    // Progress callback: totals converge and cancellation aborts cleanly.
+    let mut progress = Vec::new();
+    let with_progress = scan_duplicates_with_progress(
+        None,
+        std::slice::from_ref(&root),
+        &[],
+        &options(true),
+        &mut |update| {
+            progress.push(update);
+            true
+        },
+    )
+    .expect("progress scan");
+    assert!(!progress.is_empty());
+    let last = progress.last().copied().expect("progress updates");
+    assert_eq!(last.files_done, last.files_total);
+    assert_eq!(last.bytes_done, last.bytes_total);
+    assert_eq!(last.files_total, with_progress.files_scanned as u64);
+    let mut calls = 0usize;
+    let cancelled = scan_duplicates_with_progress(
+        None,
+        std::slice::from_ref(&root),
+        &[],
+        &options(true),
+        &mut |_update| {
+            calls += 1;
+            false
+        },
+    );
+    assert!(matches!(cancelled, Err(VaultError::Cancelled)));
+    assert_eq!(calls, 1, "cancelled on the first progress report");
+
+    // Symlink roots are refused; missing roots surface a clear error.
+    #[cfg(unix)]
+    {
+        let alias = work.join("alias-root");
+        std::os::unix::fs::symlink(&root, &alias).expect("symlink root");
+        let error = scan_live_duplicates(&[alias], &options(false)).expect_err("symlink root");
+        assert!(matches!(error, VaultError::InvalidInput(_)));
+    }
+    let missing = work.join("does-not-exist");
+    let error = scan_live_duplicates(&[missing], &options(false)).expect_err("missing root");
+    assert!(matches!(error, VaultError::InvalidInput(_)));
+
+    let _ = DuplicateKind::Perceptual;
+    let _ = is_snapshot_member;
+}
+
+fn build_cross_snapshot_vault(work: &Path) -> (Vault, PathBuf, PathBuf, Vec<u8>, Vec<u8>) {
+    let vault_dir = work.join("vault");
+    let src_a = work.join("host-a");
+    let src_b = work.join("host-b");
+    let shared = doc_bytes(50, 250_000);
+    let near_base = doc_bytes(51, 300_000);
+    let mut near_variant = Vec::with_capacity(303_000);
+    near_variant.extend_from_slice(&near_base[..150_000]);
+    near_variant.extend_from_slice(&doc_bytes(52, 3_000));
+    near_variant.extend_from_slice(&near_base[150_000..]);
+    write(&src_a.join("shared.bin"), &shared);
+    write(&src_b.join("shared.bin"), &shared);
+    write(&src_a.join("near.bin"), &near_base);
+    write(&src_b.join("near.bin"), &near_variant);
+    write(&src_a.join("only-a.bin"), &doc_bytes(53, 80_000));
+    write(&src_b.join("only-b.bin"), &doc_bytes(54, 90_000));
+
+    let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let mut vault = Vault::open(&vault_dir).expect("open vault");
+    let captured = Arc::clone(&clock);
+    vault.set_clock(move || captured.load(Ordering::SeqCst));
+    let opts = snapshot_options();
+    vault.snapshot(&src_a, "host-a", &opts).expect("snapshot a");
+    clock.fetch_add(1_000, Ordering::SeqCst);
+    vault.snapshot(&src_b, "host-b", &opts).expect("snapshot b");
+    (vault, src_a, src_b, shared, near_base)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cross_snapshot_and_live_vault_duplicates_with_trust_law() {
+    let work = workdir("cross-snapshot");
+    let (vault, src_a, src_b, shared, _near_base) = build_cross_snapshot_vault(&work);
+
+    // Vault-only scan across snapshots from two sources.
+    let report = scan_vault_duplicates(&vault, &[], &options(false)).expect("vault scan");
+    assert_eq!(report.snapshots_scanned, vec![1, 2]);
+    assert_eq!(report.files_scanned, 6, "3 files per snapshot");
+    assert_eq!(report.roots.len(), 0);
+    assert_eq!(
+        report.exact_clusters.len(),
+        1,
+        "only shared.bin is exact across snapshots: {:?}",
+        report.exact_clusters
+    );
+    let exact = &report.exact_clusters[0];
+    assert_eq!(exact.kind, DuplicateKind::Exact);
+    assert!(exact.auto_selectable);
+    assert_eq!(exact.members.len(), 2);
+    assert!(exact.members.iter().all(is_snapshot_member));
+    assert_eq!(
+        member_paths(exact),
+        vec!["shared.bin", "shared.bin"],
+        "sorted by path then source/seq"
+    );
+    let seqs: Vec<u64> = exact
+        .members
+        .iter()
+        .filter_map(|member| match member.origin {
+            MemberOrigin::Snapshot { seq, .. } => Some(seq),
+            MemberOrigin::Live { .. } => None,
+        })
+        .collect();
+    assert_eq!(seqs, vec![1, 2]);
+    assert_eq!(
+        exact.reclaimable_bytes,
+        shared.len() as u64,
+        "one duplicate copy is reclaimable"
+    );
+    assert!(exact.evidence[1].detail.contains("2 source(s)"));
+
+    assert_eq!(
+        report.near_clusters.len(),
+        1,
+        "near variants across snapshots"
+    );
+    let near = &report.near_clusters[0];
+    assert_eq!(near.kind, DuplicateKind::Near);
+    assert!(!near.auto_selectable);
+    assert_eq!(near.members.len(), 2);
+    assert!(near.members.iter().all(is_snapshot_member));
+    assert_eq!(near.suggested_policy, DuplicatePolicy::LargestWins);
+    assert_eq!(near.suggested_keep, vec!["near.bin".to_string()]);
+    assert!(near.max_jaccard.unwrap_or(0.0) >= 0.25);
+
+    // Snapshot members are never cleanup candidates (immutable history).
+    let snapshot_selection = select_exact_cleanup(&report, DuplicatePolicy::NewestWins);
+    assert!(snapshot_selection.candidates.is_empty());
+    assert_eq!(snapshot_selection.clusters_selected, 0);
+    assert_eq!(snapshot_selection.review_only_clusters, 1);
+    assert!(snapshot_selection.kept.is_empty());
+
+    // Deterministic snapshot scan.
+    assert_eq!(
+        report,
+        scan_vault_duplicates(&vault, &[1, 2], &options(false)).expect("repeat scan")
+    );
+    assert!(matches!(
+        scan_vault_duplicates(&vault, &[99], &options(false)),
+        Err(VaultError::SnapshotNotFound(99))
+    ));
+
+    // Cross live + snapshot: add two live copies of the snapshot content.
+    let live = work.join("live");
+    write(&live.join("live_copy1.bin"), &shared);
+    write(&live.join("live_copy2.bin"), &shared);
+    let combined = scan_duplicates(
+        Some(&vault),
+        std::slice::from_ref(&live),
+        &[],
+        &options(false),
+    )
+    .expect("cross scan");
+    assert_eq!(combined.roots.len(), 1);
+    assert_eq!(combined.snapshots_scanned, vec![1, 2]);
+    let cross = combined
+        .exact_clusters
+        .iter()
+        .find(|cluster| cluster.members.len() == 4)
+        .unwrap_or_else(|| panic!("cross cluster missing: {:?}", combined.exact_clusters));
+    let live_members = cross
+        .members
+        .iter()
+        .filter(|member| matches!(member.origin, MemberOrigin::Live { .. }))
+        .count();
+    let snapshot_members = cross
+        .members
+        .iter()
+        .filter(|member| is_snapshot_member(member))
+        .count();
+    assert_eq!((live_members, snapshot_members), (2, 2));
+    assert!(cross.auto_selectable);
+    let selection = select_exact_cleanup(&combined, DuplicatePolicy::NewestWins);
+    assert_eq!(selection.candidates.len(), 1, "one live loser selected");
+    assert!(selection.candidates[0].path.contains("live_copy"));
+    assert!(
+        !selection
+            .candidates
+            .iter()
+            .any(|candidate| candidate.path.ends_with("shared.bin")),
+        "snapshot paths are never selected: {:?}",
+        selection.candidates
+    );
+    assert_eq!(selection.review_only_clusters, combined.near_clusters.len());
+
+    // Multi-host shared vault mode reads the same catalog and clusters.
+    drop(vault);
+    let shared_vault = Vault::open_multi_host(&work.join("vault")).expect("open multi-host");
+    let multi = scan_vault_duplicates(&shared_vault, &[], &options(false)).expect("multi scan");
+    assert_eq!(multi.exact_clusters.len(), 1);
+    assert_eq!(multi.snapshots_scanned, vec![1, 2]);
+    let _ = (src_a, src_b);
+}
+
+#[test]
+fn filters_and_bounds_apply_to_vault_snapshots_too() {
+    let work = workdir("vault-filters");
+    let (vault, _src_a, _src_b, _shared, _near) = build_cross_snapshot_vault(&work);
+    let mut txt_only = options(false);
+    txt_only.extensions = vec!["txt".to_string()];
+    let report = scan_vault_duplicates(&vault, &[], &txt_only).expect("filtered vault");
+    assert_eq!(report.files_scanned, 0);
+    assert!(report.exact_clusters.is_empty());
+    assert!(report.skipped_filtered >= 6);
+
+    let mut capped_opts = options(false);
+    capped_opts.max_files = Some(2);
+    let capped = scan_vault_duplicates(&vault, &[], &capped_opts).expect("capped vault");
+    assert!(capped.truncated);
+    assert_eq!(capped.files_scanned, 2);
+
+    let mut max_small = options(false);
+    max_small.max_file_size = Some(100_000);
+    let small = scan_vault_duplicates(&vault, &[], &max_small).expect("small vault");
+    assert_eq!(small.files_scanned, 2, "only-a.bin and only-b.bin");
+    assert!(small.skipped_oversized >= 4);
+
+    let mut invalid = options(false);
+    invalid.min_jaccard = 0.0;
+    assert!(matches!(
+        scan_vault_duplicates(&vault, &[], &invalid),
+        Err(VaultError::InvalidInput(_))
+    ));
+    let mut bad_perceptual = options(true);
+    bad_perceptual.perceptual_max_distance = 200;
+    assert!(matches!(
+        scan_vault_duplicates(&vault, &[], &bad_perceptual),
+        Err(VaultError::InvalidInput(_))
+    ));
+}

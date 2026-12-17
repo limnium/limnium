@@ -25,6 +25,10 @@ pub enum VaultError {
     NotADirectory(String),
     #[error("not a Limnium vault (run `limnium init` first): {0}")]
     NotAVault(String),
+    /// A caller-supplied argument, path, or plan is invalid or unsafe
+    /// (e.g. a cleanup candidate outside its source root).
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
     #[error("snapshot carry-forward base is unreadable: seq {0}")]
     BaseUnreadable(u64),
     #[error("vault data is corrupt: {0}")]

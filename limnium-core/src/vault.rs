@@ -61,8 +61,8 @@ use crate::restore::{materialize, RestoreOptions, RestoreReport};
 use crate::retention::{keep_set, RetentionPolicy};
 use crate::tier::{effective_class, CostEstimate, RetrievalTier, TierConfig};
 use crate::tierpolicy::{
-    self, TierApplyReport, TierClass, TierPlan, TierSlab, TierState, TierSummary, WarmBackReport,
-    WarmBackSelect,
+    self, TierApplyReport, TierClass, TierPlan, TierPolicy, TierSlab, TierState, TierSummary,
+    WarmBackReport, WarmBackSelect,
 };
 use crate::tombstone::{encode_slab_id, Tombstone, TombstoneManifest};
 use crate::vault_config::VaultConfig;
@@ -1414,13 +1414,21 @@ impl Vault {
     /// monthly cost projection, evaluated at `now_ms`.
     pub fn tier_plan_at(&self, now_ms: u64) -> Result<TierPlan> {
         let config = VaultConfig::load_or_default(&self.dir)?;
+        self.tier_plan_policy_at(&config.tiers, now_ms)
+    }
+
+    /// The tier transition schedule under an explicit [`TierPolicy`] at
+    /// `now_ms` (reclaim simulator: project a policy without saving it
+    /// or changing `<vault>/tiers.json`).
+    pub fn tier_plan_policy_at(&self, policy: &TierPolicy, now_ms: u64) -> Result<TierPlan> {
+        policy.validate()?;
         let state = TierState::load(&self.dir)?;
         let births = self.slab_births()?;
         let slabs = self.tier_slabs(Some(&births), now_ms);
         Ok(tierpolicy::plan_tiering(
             &slabs,
             &state,
-            &config.tiers,
+            policy,
             &PriceTable::indicative(),
             now_ms,
         ))
