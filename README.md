@@ -43,7 +43,7 @@ the two-Mac recovery workflow (`consolidate analyze` / `reconstruct` /
 `merge` with a full decision report). `limniumd` schedules snapshots,
 applies the configured retention policy after each one, and serves the
 CLI and GUI over local IPC — the GUI's timeline, explorer, restore
-browser, and duplicate-review screens are live over IPC. Builds on
+browser, duplicate-review, and policy screens are live over IPC. Builds on
 engine v0.3.70 (crates.io), whose 0.3.70 release closes platform
 metadata capture (macOS ACLs, Linux POSIX ACLs + capabilities, Windows
 ADS + security descriptors) and the max-ratio archive create budget
@@ -54,7 +54,8 @@ prune GC (#3), sparse containers (#4), client-side encryption + key
 envelopes (#5), scrub/verify (#6), multi-host dedup (#7), GFS
 retention + per-path rules + tier schedules (#18), point-in-time access
 + metadata fidelity (#19/#23), snapshot-wide search + time travel
-(#113), provider cost model/routing (#20/#24),
+(#113), declarative policy engine + scheduled orchestration (#114),
+provider cost model/routing (#20/#24),
 redundancy + PoR audits (#21/#22), consolidation (#28), serve/agent
 (#30) and the GPUI desktop app (#26).
 
@@ -82,6 +83,11 @@ limnium tier plan                              # hot -> warm -> cold schedule + 
 limnium tier apply                             # record tier transitions (tiers.json)
 limnium warm-back --all                        # restore previous classes + retrieval estimate
 limnium export sparsebundle --out lake.sparsebundle   # sparsebundle-shaped slab bands
+limnium policy show                            # resolved policy + guardrails + forecast + maintenance
+limnium policy plan --years 3 --growth 100GB   # deterministic what-if projection
+limnium policy apply --dry-run                 # preview mapped daemon/tier/cost/vault config changes
+limnium policy apply                           # validate guardrails + persist and map policy.json
+limnium policy run --dry-run --force           # preview due tier/cloud/retention/scrub/drill checks
 ```
 
 ### Sparse container & sync (#4)
@@ -282,6 +288,43 @@ limniumd --once                                 # cron/launchd mode: one pass, e
 journal (FSEvents / inotify / USN) between snapshots. A lost journal
 only costs speed — every snapshot stays correct through the stat
 pre-filter.
+
+### Declarative policy engine and scheduled orchestration (#114)
+
+One versioned `<vault>/policy.json` defines sources, RPO schedule, GFS
+retention/legal holds, tier horizons, provider placement/redundancy,
+cloud-sync settings, bandwidth limits, scrub/audit/drill cadences,
+alerting, anomaly thresholds, WORM, and hard guardrails. `limnium policy
+show|validate|explain|plan|apply|reload|run` (and their `--daemon` IPC
+twins) drive it:
+
+```sh
+limnium policy show --json                     # resolved policy + guardrails + 3-year forecast
+limnium policy plan --years 3 --growth 100GB --enforce   # refuse guardrail breaches
+limnium policy apply --dry-run --json          # complete mapped config diff, no writes
+limnium policy apply --json                    # validate guardrails + persist policy.json + map legacy configs
+limnium --daemon policy apply --file policy.json
+limnium --daemon policy run --dry-run --force  # preview due maintenance actions
+```
+
+Apply validates guardrails first (cost caps/restore approval, retrieval
+ceiling vs tier providers, manifests hot-only, WORM/provider eligibility)
+and refuses clearly without touching files on a violation. It maps the
+policy onto `daemon.json`, `vault.toml`, `tier.json`, `cost.json`, and
+`redundancy.json` atomically while preserving legal holds, existing
+sources, and webhook config that the policy does not describe.
+
+When `policy.json` exists, the daemon's maintenance cycle automatically
+executes due actions — tier transitions, cloud sync, retention/prune,
+scrub, PoR audit, restore drills, provider health checks, and anomaly
+scanning with legal-hold pinning — with cadence state in
+`<vault>/maintenance.json`, idempotency, `dry_run_destructive` protection
+on destructive actions, cost-cap enforcement, status/telemetry, and alert
+reporting (IPC `PolicyRun`, CLI `limnium --daemon policy run`). The GPUI
+app's **Policy** screen shows the resolved policy, guardrails, forecast,
+and maintenance results, with reload and confirmed apply actions. Details
+and policy examples (personal, 3-2-1, cold archive):
+[`docs/policy.md`](docs/policy.md).
 
 ### Retention policies, per-path rules, and tier transitions (#18)
 

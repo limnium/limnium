@@ -3011,7 +3011,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 /// Atomic file replace: write a unique sibling temp file, fsync, rename.
 /// The unique temp name makes concurrent multi-host writers safe (they
 /// never share a temp path; the rename is atomic).
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = unique_temp_sibling(path);
     {
         let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;

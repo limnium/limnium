@@ -8,8 +8,10 @@ pub mod diagnostics;
 pub mod fmtutil;
 pub mod health;
 pub mod ipc;
+pub mod maintenance;
 #[cfg(windows)]
 pub mod pipe;
+pub mod policy_apply;
 pub mod power;
 pub mod serve;
 pub mod service;

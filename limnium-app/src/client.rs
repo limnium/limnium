@@ -9,9 +9,9 @@ use limnium_cli::ipc::{self, Request};
 use limnium_core::{AnalyzeReport, FileNode, FileVersion, SnapshotEntry};
 
 use crate::model::{
-    schedule_info, Costs, Evidence, MockClient, NotificationView, Outcome, Policy, Provenance,
-    RestoreListing, ReviewCluster, ReviewSummary, ScheduleInfo, Settings, SpendRow, Variant,
-    VaultClient, VaultStatus,
+    policy_info_from_value, schedule_info, Costs, Evidence, MockClient, NotificationView, Outcome,
+    Policy, PolicyInfo, Provenance, RestoreListing, ReviewCluster, ReviewSummary, ScheduleInfo,
+    Settings, SpendRow, Variant, VaultClient, VaultStatus,
 };
 
 /// Client backed by a running `limniumd`. Every screen is served over
@@ -683,6 +683,77 @@ impl VaultClient for DaemonClient {
             } else {
                 Some("Nothing in flight — no snapshot to cancel".to_string())
             }
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    fn policy(&self) -> PolicyInfo {
+        #[cfg(unix)]
+        if let Some(value) = self.call(&Request::Policy {
+            years: 3,
+            growth_bytes: 0,
+            restore_bytes: 0,
+        }) {
+            return policy_info_from_value(&value);
+        }
+        PolicyInfo::default()
+    }
+
+    fn apply_policy(&self) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let reply = ipc::call(
+                &self.vault,
+                &Request::PolicyApply {
+                    policy: None,
+                    dry_run: false,
+                },
+            )
+            .ok()?;
+            Some(if reply.ok {
+                let value = reply.result.unwrap_or_default();
+                let files = value["written_files"].as_array().map_or(0, Vec::len);
+                let warnings = value["warnings"].as_array().map_or(0, Vec::len);
+                let suffix = if warnings == 0 {
+                    String::new()
+                } else {
+                    format!(" · {warnings} warning(s)")
+                };
+                Outcome::done(format!(
+                    "Policy applied — {files} config file(s) updated{suffix}"
+                ))
+            } else {
+                Outcome::failed(format!(
+                    "policy apply failed: {}",
+                    reply.error.unwrap_or_else(|| "unknown".to_string())
+                ))
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    fn reload_policy(&self) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let reply = ipc::call(&self.vault, &Request::PolicyReload).ok()?;
+            Some(if reply.ok {
+                let value = reply.result.unwrap_or_default();
+                Outcome::done(format!(
+                    "Policy reloaded (source: {})",
+                    value["source"].as_str().unwrap_or("?")
+                ))
+            } else {
+                Outcome::failed(format!(
+                    "policy reload failed: {}",
+                    reply.error.unwrap_or_else(|| "unknown".to_string())
+                ))
+            })
         }
         #[cfg(not(unix))]
         {

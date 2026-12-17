@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use limnium_core::error::{Result, VaultError};
 use limnium_core::{RateLimitConfig, RetentionPolicy};
 
-const CONFIG_FILE: &str = "daemon.json";
+pub const CONFIG_FILE: &str = "daemon.json";
 
 /// Scheduled cloud sync policy (#90): uploads new slabs to the listed
 /// providers after each successful snapshot/prune.
@@ -35,6 +35,11 @@ pub struct CloudSyncSchedule {
     /// Allow scheduled sync to retrieval-class (cold) providers.
     #[serde(default)]
     pub allow_archive: bool,
+    /// Optional sync cadence override in seconds (#114 policy). `None`
+    /// follows the snapshot schedule (`after_snapshot`); `Some(secs)`
+    /// runs from the policy maintenance cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_secs: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -51,6 +56,7 @@ impl Default for CloudSyncSchedule {
             bytes_per_second: None,
             resume: true,
             allow_archive: false,
+            every_secs: None,
         }
     }
 }
@@ -146,13 +152,11 @@ impl DaemonConfig {
         Ok(serde_json::from_str(&text)?)
     }
 
-    /// Persist atomically (temp + rename).
+    /// Persist atomically (temp + fsync + rename).
     pub fn save(&self, vault_dir: &Path) -> Result<()> {
         let path = Self::path(vault_dir);
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
+        let bytes = serde_json::to_string_pretty(self)?;
+        limnium_core::vault::atomic_write(&path, bytes.as_bytes())
     }
 
     /// Set or replace the config's RPO, returning the previous value.

@@ -291,7 +291,73 @@ pub enum Request {
         #[serde(default)]
         kind: Option<String>,
     },
+    /// Resolved declarative policy view (#114): source, sections,
+    /// what-if projection, guardrail status, and maintenance state. All
+    /// fields are serde-defaulted for forward/backward compatibility.
+    Policy {
+        #[serde(default = "default_policy_years")]
+        years: u32,
+        #[serde(default)]
+        growth_bytes: u64,
+        #[serde(default)]
+        restore_bytes: u64,
+    },
+    /// Validate the resolved policy and report its guardrail status (#114).
+    PolicyValidate,
+    /// Explain the resolved policy and project its effects (#114).
+    PolicyExplain {
+        #[serde(default = "default_policy_years")]
+        years: u32,
+        #[serde(default)]
+        growth_bytes: u64,
+        #[serde(default)]
+        restore_bytes: u64,
+    },
+    /// Dry-run what-if plan (#114); `enforce` refuses on guardrail breach.
+    PolicyPlan {
+        #[serde(default = "default_policy_years")]
+        years: u32,
+        #[serde(default)]
+        growth_bytes: u64,
+        #[serde(default)]
+        restore_bytes: u64,
+        #[serde(default)]
+        enforce: bool,
+    },
+    /// Apply a policy document (or the resolved policy when omitted) to
+    /// the vault configs after guardrail validation (#114). `dry_run`
+    /// returns the plan without writing any file.
+    PolicyApply {
+        #[serde(default)]
+        policy: Option<Box<limnium_core::policy::Policy>>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// Reload `<vault>/policy.json` from disk into the daemon (#114).
+    PolicyReload,
+    /// Run due policy maintenance actions now (#114). `now_ms` injects a
+    /// clock for tests/forecasts; `force` ignores cadence;
+    /// `confirm_destructive` overrides `guardrails.dry_run_destructive`.
+    PolicyRun {
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        confirm_destructive: bool,
+        #[serde(default)]
+        now_ms: Option<u64>,
+    },
+    /// Migrate legacy configs into `<vault>/policy.json` (#114).
+    PolicyMigrate {
+        #[serde(default)]
+        write: bool,
+    },
     Shutdown,
+}
+
+fn default_policy_years() -> u32 {
+    3
 }
 
 fn default_drill_seed() -> u64 {
@@ -807,6 +873,97 @@ mod tests {
             }
             other => panic!("expected NotifyTest, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn policy_requests_serialize_kebab_case_and_default_fields() {
+        let get: Request = serde_json::from_str(r#"{"cmd":"policy"}"#).expect("minimal policy get");
+        match get {
+            Request::Policy {
+                years,
+                growth_bytes,
+                restore_bytes,
+            } => {
+                assert_eq!(years, 3);
+                assert_eq!(growth_bytes, 0);
+                assert_eq!(restore_bytes, 0);
+            }
+            other => panic!("expected Policy, got {other:?}"),
+        }
+        let validate: Request =
+            serde_json::from_str(r#"{"cmd":"policy-validate"}"#).expect("policy validate");
+        assert!(matches!(validate, Request::PolicyValidate));
+        let explain: Request =
+            serde_json::from_str(r#"{"cmd":"policy-explain","years":2,"growth_bytes":1000}"#)
+                .expect("policy explain defaults");
+        match explain {
+            Request::PolicyExplain {
+                years,
+                growth_bytes,
+                restore_bytes,
+            } => {
+                assert_eq!(years, 2);
+                assert_eq!(growth_bytes, 1_000);
+                assert_eq!(restore_bytes, 0);
+            }
+            other => panic!("expected PolicyExplain, got {other:?}"),
+        }
+        let plan: Request =
+            serde_json::from_str(r#"{"cmd":"policy-plan"}"#).expect("policy plan defaults");
+        match plan {
+            Request::PolicyPlan { years, enforce, .. } => {
+                assert_eq!(years, 3);
+                assert!(!enforce);
+            }
+            other => panic!("expected PolicyPlan, got {other:?}"),
+        }
+        let apply: Request = serde_json::from_str(r#"{"cmd":"policy-apply","dry_run":true}"#)
+            .expect("policy apply defaults");
+        match apply {
+            Request::PolicyApply { policy, dry_run } => {
+                assert!(policy.is_none());
+                assert!(dry_run);
+            }
+            other => panic!("expected PolicyApply, got {other:?}"),
+        }
+        let reload: Request =
+            serde_json::from_str(r#"{"cmd":"policy-reload"}"#).expect("policy reload");
+        assert!(matches!(reload, Request::PolicyReload));
+        let run: Request =
+            serde_json::from_str(r#"{"cmd":"policy-run","force":true}"#).expect("policy run");
+        match run {
+            Request::PolicyRun {
+                dry_run,
+                force,
+                confirm_destructive,
+                now_ms,
+            } => {
+                assert!(!dry_run);
+                assert!(force);
+                assert!(!confirm_destructive);
+                assert!(now_ms.is_none());
+            }
+            other => panic!("expected PolicyRun, got {other:?}"),
+        }
+        let migrate: Request = serde_json::from_str(r#"{"cmd":"policy-migrate","write":true}"#)
+            .expect("policy migrate");
+        match migrate {
+            Request::PolicyMigrate { write } => assert!(write),
+            other => panic!("expected PolicyMigrate, got {other:?}"),
+        }
+        let encoded = serde_json::to_string(&Request::PolicyRun {
+            dry_run: true,
+            force: false,
+            confirm_destructive: true,
+            now_ms: Some(42),
+        })
+        .expect("serialize policy-run");
+        assert!(encoded.contains(r#""cmd":"policy-run""#), "{encoded}");
+        assert!(
+            encoded.contains(r#""confirm_destructive":true"#),
+            "{encoded}"
+        );
+        assert!(encoded.contains(r#""now_ms":42"#), "{encoded}");
     }
 
     #[cfg(windows)]

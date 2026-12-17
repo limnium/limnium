@@ -12,7 +12,7 @@ use gpui::{
 
 use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout};
 use crate::model::{
-    expand_home, rpo_literal, Decisions, Health, NodeKind, Outcome, Policy, Provenance,
+    expand_home, rpo_literal, Decisions, Health, NodeKind, Outcome, Policy, PolicyInfo, Provenance,
     RestoreListing, ReviewCluster, ReviewSummary, Screen, Settings, SnapshotInfo, TreeNode,
     Variant, VaultClient, VaultStatus, RPO_CHOICES,
 };
@@ -41,9 +41,9 @@ const PICK_IDENTITY_PROMPT: &str = "Choose Identity File";
 
 /// Keyboard hint shown in the status bar (macOS shows ⌘, elsewhere Ctrl).
 const KEYBOARD_HINT: &str = if cfg!(target_os = "macos") {
-    "⌘1…7 screens · Tab focus · Esc close"
+    "⌘1…8 screens · Tab focus · Esc close"
 } else {
-    "Ctrl+1…7 screens · Tab focus · Esc close"
+    "Ctrl+1…8 screens · Tab focus · Esc close"
 };
 
 /// Mutable state of the first-run onboarding wizard (#91).
@@ -114,8 +114,10 @@ pub struct LimniumApp {
     /// Shell-level focus fallback so app shortcuts keep working even
     /// when the previously focused control disappears on navigation.
     root_focus: FocusHandle,
-    nav_focus: [FocusHandle; 7],
+    nav_focus: [FocusHandle; 8],
     decisions: Decisions,
+    /// Policy screen: confirmation step before applying the resolved policy.
+    policy_confirm: bool,
     toast: Option<SharedString>,
 }
 
@@ -172,6 +174,7 @@ impl LimniumApp {
             root_focus,
             nav_focus,
             decisions: BTreeMap::new(),
+            policy_confirm: false,
             toast: None,
         }
     }
@@ -399,7 +402,7 @@ impl LimniumApp {
         self.toast.take().is_some()
     }
 
-    /// App-level key handling: `⌘1…7` (Ctrl fallback) screen navigation,
+    /// App-level key handling: `⌘1…8` (Ctrl fallback) screen navigation,
     /// `Esc` dismisses the sheet then the toast, `Tab`/`Shift+Tab` move
     /// through the focus stops. Path inputs keep their own editing handler
     /// (unmodified keys bubble here untouched and are ignored).
@@ -4564,6 +4567,312 @@ impl LimniumApp {
         div().text_size(px(11.)).text_color(FG_MUTED).child(text)
     }
 
+    // ----- policy ------------------------------------------------------
+
+    fn policy_sections_card(info: &PolicyInfo) -> Div {
+        let mut card = Self::panel("Resolved policy").child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Self::chip(&format!("source: {}", info.source), ACCENT))
+                .child(Self::chip(
+                    if info.policy_file {
+                        "policy.json present"
+                    } else {
+                        "policy.json absent"
+                    },
+                    if info.policy_file { OK } else { WARN },
+                ))
+                .child(Self::chip(
+                    info.name.as_deref().unwrap_or("unnamed"),
+                    FG_MUTED,
+                )),
+        );
+        if info.sections.is_empty() {
+            card = card.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(FG_MUTED)
+                    .child("no policy sections available"),
+            );
+        }
+        for section in &info.sections {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FG_FAINT)
+                            .child(section.section.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(FG_SOFT)
+                            .child(section.summary.clone()),
+                    ),
+            );
+        }
+        card.child(Self::hint("CLI: limnium policy show".to_string()))
+    }
+
+    fn policy_guardrails_card(info: &PolicyInfo) -> Div {
+        let tone = if info.guardrails_ok { OK } else { DANGER };
+        let mut card = Self::panel("Guardrails")
+            .flex_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(dot(tone, 8.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tone)
+                            .child(if info.guardrails_ok {
+                                "All guardrails pass"
+                            } else {
+                                "Guardrail refusal"
+                            }),
+                    ),
+            )
+            .child(Self::kv_row(
+                "Projected peak monthly",
+                format!("${:.2}/mo", info.peak_monthly_usd),
+            ));
+        for violation in &info.violations {
+            card = card.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(DANGER)
+                    .child(violation.clone()),
+            );
+        }
+        card.child(Self::hint("CLI: limnium policy plan --enforce".to_string()))
+    }
+
+    fn policy_projection_card(info: &PolicyInfo) -> Div {
+        let mut card = Self::panel("What-if projection (3 years)")
+            .flex_1()
+            .child(Self::kv_row(
+                "Final stored",
+                fmt_bytes(info.final_stored_bytes),
+            ))
+            .child(Self::kv_row(
+                "Final monthly",
+                format!("${:.2}/mo", info.final_monthly_usd),
+            ))
+            .child(Self::kv_row(
+                "Average monthly",
+                format!("${:.2}/mo", info.average_monthly_usd),
+            ))
+            .child(Self::kv_row(
+                "Full restore",
+                format!("${:.2}", info.full_restore_usd),
+            ))
+            .child(Self::kv_row(
+                "Worst RTO",
+                if info.rto_worst_case.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    info.rto_worst_case.clone()
+                },
+            ));
+        if let (Some(kept), Some(pruned)) = (info.retention_kept, info.retention_pruned) {
+            card = card.child(Self::kv_row(
+                "Retention",
+                format!("{kept} kept · {pruned} pruned"),
+            ));
+        }
+        card.child(Self::hint(
+            "CLI: limnium policy explain --years 3".to_string(),
+        ))
+    }
+
+    fn policy_maintenance_card(info: &PolicyInfo) -> Div {
+        let mut card = Self::panel("Maintenance").flex_1();
+        if let Some(last) = info.maintenance_last_ms {
+            let (label, tone) = match info.maintenance_ok {
+                Some(true) => ("last run ok", OK),
+                Some(false) => ("last run has failures", DANGER),
+                None => ("last run", FG_MUTED),
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(dot(tone, 8.))
+                    .child(div().text_size(px(12.5)).text_color(FG_SOFT).child(format!(
+                        "{label} · {}",
+                        limnium_cli::fmtutil::fmt_time(last)
+                    ))),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(FG_MUTED)
+                    .child("no maintenance run yet"),
+            );
+        }
+        for action in &info.maintenance_actions {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(dot(if action.ok { OK } else { DANGER }, 7.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FG_SOFT)
+                            .child(action.action.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(FG_MUTED)
+                            .child(action.summary.clone()),
+                    ),
+            );
+        }
+        card.child(Self::hint("CLI: limnium policy run --force".to_string()))
+    }
+
+    fn policy_actions_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut card = Self::panel("Apply & reload");
+        if self.policy_confirm {
+            card = card.child(div().text_size(px(12.5)).text_color(FG_SOFT).child(
+                "Apply the resolved policy to daemon schedule/sources/retention, tier, \
+                         cost, cloud sync, limits, and alert configs? Legal holds are preserved.",
+            ));
+            card = card.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(Self::button(
+                        cx,
+                        "policy-apply-confirm",
+                        "Confirm apply",
+                        ACCENT,
+                        BG,
+                        |this, _, _, cx| {
+                            let outcome = this.client.apply_policy();
+                            this.toast = Some(
+                                outcome_message(
+                                    outcome,
+                                    "Sample data — connect limniumd to apply the policy",
+                                )
+                                .into(),
+                            );
+                            this.policy_confirm = false;
+                            cx.notify();
+                        },
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "policy-apply-cancel",
+                        "Cancel",
+                        MUTED,
+                        FG,
+                        |this, _, _, cx| {
+                            this.policy_confirm = false;
+                            cx.notify();
+                        },
+                    )),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(Self::button(
+                        cx,
+                        "policy-apply-open",
+                        "Apply policy…",
+                        ACCENT,
+                        BG,
+                        |this, _, _, cx| {
+                            this.policy_confirm = true;
+                            cx.notify();
+                        },
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "policy-reload",
+                        "Reload",
+                        MUTED,
+                        FG,
+                        |this, _, _, cx| {
+                            let outcome = this.client.reload_policy();
+                            this.toast = Some(
+                                outcome_message(
+                                    outcome,
+                                    "Sample data — connect limniumd to reload the policy",
+                                )
+                                .into(),
+                            );
+                            cx.notify();
+                        },
+                    )),
+            );
+        }
+        card.child(Self::hint(
+            "CLI: limnium policy apply · limnium --daemon policy run".to_string(),
+        ))
+    }
+
+    fn render_policy(&mut self, cx: &mut Context<Self>) -> Div {
+        let info = self.client.policy();
+        let offline = self.client.offline();
+        let mut root = div().flex().flex_col().gap_4();
+        if offline {
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .rounded_lg()
+                    .px_4()
+                    .py_3()
+                    .bg(dim(WARN, 0.10))
+                    .border_1()
+                    .border_color(dim(WARN, 0.35))
+                    .child(dot(WARN, 8.))
+                    .child(div().text_size(px(12.5)).text_color(WARN).child(
+                        "Sample data — daemon offline; policy changes need a running limniumd",
+                    )),
+            );
+        }
+        root.child(
+            div()
+                .flex()
+                .items_start()
+                .gap_4()
+                .child(Self::policy_sections_card(&info))
+                .child(Self::policy_guardrails_card(&info)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap_4()
+                .child(Self::policy_projection_card(&info))
+                .child(Self::policy_maintenance_card(&info)),
+        )
+        .child(self.policy_actions_card(cx))
+    }
+
     fn render_settings(&mut self, cx: &mut Context<Self>) -> Div {
         self.ensure_diagnostics_loaded();
         let settings = self.client.settings();
@@ -5695,6 +6004,7 @@ impl LimniumApp {
             Screen::Restore => self.render_restore(cx),
             Screen::Review => self.render_review(cx),
             Screen::Costs => self.render_costs(),
+            Screen::Policy => self.render_policy(cx),
             Screen::Settings => self.render_settings(cx),
         };
         div()
@@ -5922,6 +6232,7 @@ fn nav_glyph(screen: Screen) -> Glyph {
         Screen::Restore => Glyph::Restore,
         Screen::Review => Glyph::Review,
         Screen::Costs => Glyph::Costs,
+        Screen::Policy => Glyph::Shield,
         Screen::Settings => Glyph::Settings,
     }
 }
@@ -5934,6 +6245,40 @@ fn nav_id(screen: Screen) -> &'static str {
         Screen::Restore => "nav-restore",
         Screen::Review => "nav-review",
         Screen::Costs => "nav-costs",
+        Screen::Policy => "nav-policy",
         Screen::Settings => "nav-settings",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_screen_mapping_is_complete_and_unique() {
+        assert_eq!(Screen::Policy.label(), "Policy");
+        assert_eq!(Screen::from_key("policy"), Some(Screen::Policy));
+        assert!(!Screen::Policy.subtitle().is_empty());
+        assert!(matches!(nav_glyph(Screen::Policy), Glyph::Shield));
+        assert_eq!(nav_id(Screen::Policy), "nav-policy");
+        let ids: std::collections::BTreeSet<&str> =
+            Screen::ALL.iter().map(|s| nav_id(*s)).collect();
+        assert_eq!(ids.len(), Screen::ALL.len());
+        let glyphs: Vec<&'static str> = Screen::ALL
+            .iter()
+            .map(|screen| match nav_glyph(*screen) {
+                Glyph::Overview => "overview",
+                Glyph::Timeline => "timeline",
+                Glyph::Explorer => "explorer",
+                Glyph::Restore => "restore",
+                Glyph::Review => "review",
+                Glyph::Costs => "costs",
+                Glyph::Settings => "settings",
+                Glyph::Shield => "shield",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(glyphs.len(), Screen::ALL.len());
+        assert!(glyphs.contains(&"shield"));
     }
 }

@@ -1,0 +1,958 @@
+//! Policy apply (#114): validate the declarative policy's guardrails and
+//! map it onto the vault's existing configuration files.
+//!
+//! `policy.json` stays the authoritative document; applying it also
+//! projects the policy onto the legacy readers (`daemon.json`,
+//! `vault.toml`, `tier.json`, `cost.json`, `redundancy.json`) so every
+//! existing command and the daemon's own schedule keep working. Every
+//! write is atomic (temp + fsync + rename); a dry run computes the
+//! complete plan without touching a single file.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use limnium_core::cost::{CostConfig, CONFIG_FILE as COST_CONFIG_FILE};
+use limnium_core::notify::{AlertKind, NotificationConfig, WebhookConfig};
+use limnium_core::policy::{
+    redundancy_config_from_policy, GuardrailEvaluation, Policy, PolicyProjection, TierBytes,
+    POLICY_FILE,
+};
+use limnium_core::redundancy::{RedundancyConfig, REDUNDANCY_FILE};
+use limnium_core::tier::{TierConfig, TIER_CONFIG_FILE};
+use limnium_core::vault_config::{VaultConfig, VAULT_CONFIG_FILE};
+use limnium_core::{RateLimitConfig, RetentionPolicy, VaultError};
+
+use crate::config::{CloudSyncSchedule, DaemonConfig, Source};
+
+/// One mapped config file in an apply plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyConfigChange {
+    /// Config file name inside the vault directory.
+    pub file: String,
+    /// `write` when the mapped bytes differ from the file on disk,
+    /// `unchanged` otherwise.
+    pub action: String,
+    /// Deterministic one-line summary of the mapped values.
+    pub summary: String,
+}
+
+/// Result of applying (or dry-run applying) a policy.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PolicyApplyReport {
+    /// True only when the plan was persisted.
+    pub applied: bool,
+    pub dry_run: bool,
+    pub policy: Policy,
+    /// Every mapped config file with its change action and summary.
+    pub changes: Vec<PolicyConfigChange>,
+    /// Files actually written (empty on a dry run).
+    pub written_files: Vec<String>,
+    pub warnings: Vec<String>,
+    pub projection: PolicyProjection,
+    pub guardrails: GuardrailEvaluation,
+}
+
+/// One mapped file target (name + exact bytes to write).
+#[derive(Clone, Debug)]
+pub struct PolicyTarget {
+    pub file: String,
+    pub bytes: Vec<u8>,
+    pub summary: String,
+    pub changed: bool,
+}
+
+/// The complete, validated apply plan.
+#[derive(Clone, Debug)]
+pub struct PolicyApplyPlan {
+    pub policy: Policy,
+    pub daemon: DaemonConfig,
+    pub tier_config: TierConfig,
+    pub vault_config: VaultConfig,
+    pub cost_config: CostConfig,
+    pub redundancy: Option<RedundancyConfig>,
+    pub targets: Vec<PolicyTarget>,
+    pub warnings: Vec<String>,
+    pub projection: PolicyProjection,
+}
+
+impl PolicyApplyPlan {
+    /// Turn the plan into a serializable report.
+    #[must_use]
+    pub fn report(&self, dry_run: bool) -> PolicyApplyReport {
+        let changes: Vec<PolicyConfigChange> = self
+            .targets
+            .iter()
+            .map(|target| PolicyConfigChange {
+                file: target.file.clone(),
+                action: if target.changed {
+                    "write".to_string()
+                } else {
+                    "unchanged".to_string()
+                },
+                summary: target.summary.clone(),
+            })
+            .collect();
+        let written_files = if dry_run {
+            Vec::new()
+        } else {
+            self.targets
+                .iter()
+                .filter(|target| target.changed)
+                .map(|target| target.file.clone())
+                .collect()
+        };
+        PolicyApplyReport {
+            applied: !dry_run,
+            dry_run,
+            policy: self.policy.clone(),
+            changes,
+            written_files,
+            warnings: self.warnings.clone(),
+            projection: self.projection.clone(),
+            guardrails: self.projection.guardrails.clone(),
+        }
+    }
+}
+
+/// Validate the policy and build every mapped config target without
+/// writing anything. `current` is the vault's present tier footprint
+/// (for the guardrail cost projection).
+///
+/// # Errors
+///
+/// Returns [`VaultError::PolicyRefused`] on a guardrail breach,
+/// [`VaultError::Corrupt`] on invalid policy/config content or an
+/// unresolvable secret reference, and I/O errors from reading the
+/// existing config files.
+#[allow(clippy::too_many_lines)] // linear per-target mapping + summary table
+pub fn prepare_policy_apply(
+    vault_dir: &Path,
+    policy: &Policy,
+    existing_daemon: &DaemonConfig,
+    current: &TierBytes,
+    now_ms: u64,
+) -> limnium_core::Result<PolicyApplyPlan> {
+    let projection = policy.validate_for_apply(current, now_ms)?;
+    let mut warnings = Vec::new();
+    let daemon = map_daemon_config(policy, existing_daemon, vault_dir, &mut warnings)?;
+    let tier_config = policy.tier_config();
+    tier_config.validate()?;
+    let vault_config = map_vault_config(vault_dir, policy)?;
+    let cost_config = CostConfig {
+        providers: policy.placement.price_overrides.clone(),
+        tier_providers: policy.placement.tier_providers.clone(),
+    };
+    let redundancy = redundancy_config_from_policy(policy);
+    if redundancy.is_none() && !policy.placement.providers.is_empty() {
+        warnings.push(
+            "placement.providers are configured without a topology; redundancy.json was not \
+             rewritten"
+                .to_string(),
+        );
+    }
+
+    let mut targets = Vec::new();
+    push_target(
+        vault_dir,
+        &mut targets,
+        VAULT_CONFIG_FILE,
+        vault_config.render().into_bytes(),
+        format!(
+            "tiers hot_days={} warm_days={}",
+            vault_config.tiers.hot_days, vault_config.tiers.warm_days
+        ),
+    );
+    push_target(
+        vault_dir,
+        &mut targets,
+        TIER_CONFIG_FILE,
+        serde_json::to_string_pretty(&tier_config)?.into_bytes(),
+        format!(
+            "hot_slabs={} cold_class={} warm_days={} cold_days={} max_retrieval_tier={}",
+            tier_config
+                .hot_slabs
+                .map_or_else(|| "none".to_string(), |value| value.to_string()),
+            tier_config.cold_class,
+            tier_config.horizons.warm_days,
+            tier_config.horizons.cold_days,
+            tier_config
+                .max_retrieval_tier
+                .map_or_else(|| "none".to_string(), |tier| tier.as_str().to_string()),
+        ),
+    );
+    push_target(
+        vault_dir,
+        &mut targets,
+        COST_CONFIG_FILE,
+        serde_json::to_string_pretty(&cost_config)?.into_bytes(),
+        format!(
+            "tier_providers={} price_overrides={}",
+            cost_config.tier_providers.len(),
+            cost_config.providers.len()
+        ),
+    );
+    if let Some(config) = &redundancy {
+        push_target(
+            vault_dir,
+            &mut targets,
+            REDUNDANCY_FILE,
+            serde_json::to_string_pretty(config)?.into_bytes(),
+            format!(
+                "providers={} object_lock={}",
+                config.providers.len(),
+                match config.object_lock.mode {
+                    limnium_core::redundancy::ObjectLockMode::None => "none",
+                    limnium_core::redundancy::ObjectLockMode::Governance => "governance",
+                    limnium_core::redundancy::ObjectLockMode::Compliance => "compliance",
+                }
+            ),
+        );
+    }
+    let cloud_summary = daemon.cloud_sync.as_ref().map_or_else(
+        || "disabled".to_string(),
+        |schedule| {
+            format!(
+                "enabled providers={} every_secs={}",
+                schedule.providers.join(","),
+                schedule
+                    .every_secs
+                    .map_or_else(|| "snapshot".to_string(), |secs| format!("{secs}s"))
+            )
+        },
+    );
+    push_target(
+        vault_dir,
+        &mut targets,
+        crate::config::CONFIG_FILE,
+        serde_json::to_string_pretty(&daemon)?.into_bytes(),
+        format!(
+            "sources={} rpo_secs={} power_policy={} retention={} cloud_sync={} limits={} notifications={}",
+            daemon.sources.len(),
+            daemon.rpo_secs,
+            daemon.power_policy,
+            daemon
+                .retention
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |policy| format!("{policy:?}")),
+            cloud_summary,
+            if daemon.limits.is_unlimited() {
+                "unlimited"
+            } else {
+                "configured"
+            },
+            daemon.notifications.webhooks.len(),
+        ),
+    );
+    push_target(
+        vault_dir,
+        &mut targets,
+        POLICY_FILE,
+        policy.to_json()?.into_bytes(),
+        format!(
+            "version={} name={}",
+            policy.version,
+            policy.name.as_deref().unwrap_or("unnamed")
+        ),
+    );
+
+    Ok(PolicyApplyPlan {
+        policy: policy.clone(),
+        daemon,
+        tier_config,
+        vault_config,
+        cost_config,
+        redundancy,
+        targets,
+        warnings,
+        projection,
+    })
+}
+
+fn push_target(
+    vault_dir: &Path,
+    targets: &mut Vec<PolicyTarget>,
+    file: &str,
+    bytes: Vec<u8>,
+    summary: String,
+) {
+    let path = vault_dir.join(file);
+    let changed = match std::fs::read(&path) {
+        Ok(existing) => existing != bytes,
+        Err(_) => true,
+    };
+    targets.push(PolicyTarget {
+        file: file.to_string(),
+        bytes,
+        summary,
+        changed,
+    });
+}
+
+/// Persist every changed target atomically. If a write fails, previously
+/// replaced files are restored to their previous bytes (best effort) and
+/// the error is returned.
+///
+/// # Errors
+///
+/// Propagates I/O errors from [`limnium_core::vault::atomic_write`].
+pub fn persist_policy_apply(
+    vault_dir: &Path,
+    plan: &PolicyApplyPlan,
+) -> limnium_core::Result<Vec<String>> {
+    let mut written: Vec<(std::path::PathBuf, Option<Vec<u8>>, String)> = Vec::new();
+    for target in plan.targets.iter().filter(|target| target.changed) {
+        let path = vault_dir.join(&target.file);
+        let previous = std::fs::read(&path).ok();
+        if let Err(error) = limnium_core::vault::atomic_write(&path, &target.bytes) {
+            for (old_path, old_bytes, _) in written.iter().rev() {
+                if let Some(bytes) = old_bytes {
+                    let _ = limnium_core::vault::atomic_write(old_path, bytes);
+                }
+            }
+            return Err(error);
+        }
+        written.push((path, previous, target.file.clone()));
+    }
+    Ok(written.into_iter().map(|(_, _, file)| file).collect())
+}
+
+/// Map the policy onto `daemon.json` fields, preserving legacy values the
+/// policy does not describe (existing sources when the policy lists none,
+/// existing legal holds, existing webhook config when `alerting.webhook_ref`
+/// is unset, and existing cloud-sync tuning knobs).
+///
+/// # Errors
+///
+/// Returns [`VaultError::Corrupt`] when a secret reference cannot be
+/// resolved or produces an invalid webhook URL, or a mapped limit fails
+/// validation.
+pub fn map_daemon_config(
+    policy: &Policy,
+    existing: &DaemonConfig,
+    vault_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> limnium_core::Result<DaemonConfig> {
+    let mut next = existing.clone();
+    if policy.sources.is_empty() {
+        if !existing.sources.is_empty() {
+            warnings.push(
+                "policy has no sources; keeping the existing daemon.json sources".to_string(),
+            );
+        }
+    } else {
+        next.sources = policy
+            .sources
+            .iter()
+            .filter(|source| source.enabled)
+            .map(|source| Source {
+                path: source.path.clone(),
+                tag: source.tag.clone(),
+            })
+            .collect();
+        let disabled = policy.sources.iter().filter(|s| !s.enabled).count();
+        if disabled > 0 {
+            warnings.push(format!(
+                "{disabled} disabled policy source(s) omitted from daemon.json sources"
+            ));
+        }
+    }
+    next.set_rpo(policy.schedule.rpo_secs);
+    next.set_power_policy(policy.schedule.power_policy.clone());
+
+    // Retention: policy is authoritative, but legal holds already pinned in
+    // daemon.json (e.g. by the anomaly scanner) are never dropped silently.
+    let retention = merged_retention(&policy.retention, existing.retention.as_ref());
+    if retention.is_empty() && retention.hold.is_empty() {
+        next.retention = None;
+    } else {
+        next.retention = Some(retention);
+    }
+
+    if let Some(signing_key) = &policy.encryption.signing_key {
+        next.signing_key = Some(signing_key.clone());
+    }
+    if let Some(identity_key) = &policy.encryption.identity_key {
+        next.identity_key = Some(identity_key.clone());
+    }
+
+    next.set_limits(map_limits(policy, existing, warnings)?);
+    next.cloud_sync = map_cloud_sync(policy, existing, vault_dir, warnings);
+    next.notifications = map_notifications(policy, existing, warnings)?;
+    Ok(next)
+}
+
+fn map_vault_config(vault_dir: &Path, policy: &Policy) -> limnium_core::Result<VaultConfig> {
+    let mut config = VaultConfig::load_or_default(vault_dir)?;
+    config.tiers.hot_days = policy.tiers.hot_days;
+    config.tiers.warm_days = policy.tiers.warm_days;
+    config.validate()?;
+    Ok(config)
+}
+
+fn map_limits(
+    policy: &Policy,
+    existing: &DaemonConfig,
+    warnings: &mut Vec<String>,
+) -> limnium_core::Result<RateLimitConfig> {
+    let mut pause_windows = Vec::new();
+    for (index, window) in policy.bandwidth.windows.iter().enumerate() {
+        if window.upload_kbps.is_some() || window.download_kbps.is_some() {
+            warnings.push(format!(
+                "bandwidth.windows[{index}] per-window rate overrides are not mapped to daemon \
+                 limits (daemon limits are global)"
+            ));
+        }
+        if bandwidth_window_is_daily(&window.days) {
+            let parsed =
+                limnium_core::parse_pause_window(&format!("{}-{}", window.start, window.end))
+                    .map_err(|error| {
+                        VaultError::Corrupt(format!("bandwidth.windows[{index}]: {error}"))
+                    })?;
+            pause_windows.push(parsed);
+        } else {
+            warnings.push(format!(
+                "bandwidth.windows[{index}] is day-scoped ({}); daemon limits use daily UTC \
+                 windows — this window was not mapped",
+                window.days.join(",")
+            ));
+        }
+    }
+    let limits = RateLimitConfig {
+        upload_bps: policy
+            .bandwidth
+            .upload_kbps
+            .map(|kbps| kbps.saturating_mul(1_000)),
+        download_bps: policy
+            .bandwidth
+            .download_kbps
+            .map(|kbps| kbps.saturating_mul(1_000)),
+        burst_bytes: existing.limits.burst_bytes,
+        pause_windows,
+    };
+    limits.validate()?;
+    Ok(limits)
+}
+
+fn bandwidth_window_is_daily(days: &[String]) -> bool {
+    let normalized: Vec<String> = days
+        .iter()
+        .map(|day| day.trim().to_ascii_lowercase())
+        .collect();
+    if normalized.iter().any(|day| day == "daily") {
+        return true;
+    }
+    let required = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    required
+        .iter()
+        .all(|day| normalized.iter().any(|value| value == day))
+}
+
+fn map_cloud_sync(
+    policy: &Policy,
+    existing: &DaemonConfig,
+    vault_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> Option<CloudSyncSchedule> {
+    if !policy.cloud_sync.enabled {
+        return None;
+    }
+    let endpoint = policy.cloud_sync.endpoint.as_deref().unwrap_or_default();
+    let configured = limnium_core::provider_route::ProviderConfig::load(vault_dir)
+        .map(|config| config.providers)
+        .unwrap_or_default();
+    let configured_ids: Vec<String> = configured.iter().map(|e| e.id.clone()).collect();
+    let providers = if configured_ids.iter().any(|id| id == endpoint) {
+        vec![endpoint.to_string()]
+    } else if let Some(existing_schedule) = &existing.cloud_sync {
+        if !existing_schedule.providers.is_empty() {
+            existing_schedule.providers.clone()
+        } else if !configured_ids.is_empty() {
+            configured_ids
+        } else {
+            warnings.push(format!(
+                "cloud_sync.endpoint `{endpoint}` is not a provider id in providers.json; \
+                 scheduled sync will report the missing provider"
+            ));
+            vec![endpoint.to_string()]
+        }
+    } else if !configured_ids.is_empty() {
+        configured_ids
+    } else {
+        warnings.push(format!(
+            "cloud_sync.endpoint `{endpoint}` is not a provider id in providers.json; \
+             scheduled sync will report the missing provider"
+        ));
+        vec![endpoint.to_string()]
+    };
+    let base = existing.cloud_sync.clone().unwrap_or_default();
+    let after_snapshot = policy.cloud_sync.every_secs.is_none();
+    Some(CloudSyncSchedule {
+        enabled: true,
+        providers,
+        after_snapshot,
+        max_objects_per_run: base.max_objects_per_run,
+        bytes_per_second: policy
+            .bandwidth
+            .upload_kbps
+            .map(|kbps| kbps.saturating_mul(1_000))
+            .or(base.bytes_per_second),
+        resume: base.resume,
+        allow_archive: base.allow_archive,
+        every_secs: policy.cloud_sync.every_secs,
+    })
+}
+
+fn map_notifications(
+    policy: &Policy,
+    existing: &DaemonConfig,
+    warnings: &mut Vec<String>,
+) -> limnium_core::Result<NotificationConfig> {
+    let Some(reference) = &policy.alerting.webhook_ref else {
+        let all_on = policy.alerting.on_snapshot_failure
+            && policy.alerting.on_anomaly
+            && policy.alerting.on_cost_cap
+            && policy.alerting.on_scrub_failure;
+        if !all_on && !existing.notifications.webhooks.is_empty() {
+            warnings.push(
+                "alerting toggles are enforced by policy maintenance, not by daemon.json \
+                 webhook event filters"
+                    .to_string(),
+            );
+        }
+        return Ok(existing.notifications.clone());
+    };
+    let url = resolve_secret_ref(reference)?;
+    let all = policy.alerting.on_snapshot_failure
+        && policy.alerting.on_anomaly
+        && policy.alerting.on_cost_cap
+        && policy.alerting.on_scrub_failure;
+    let mut events = Vec::new();
+    if !all {
+        if policy.alerting.on_snapshot_failure {
+            events.push(AlertKind::SnapshotFailure);
+        }
+        if policy.alerting.on_anomaly
+            || policy.alerting.on_cost_cap
+            || policy.alerting.on_scrub_failure
+        {
+            events.push(AlertKind::AuditAnomaly);
+        }
+    }
+    let mut notifications = NotificationConfig::default();
+    notifications
+        .add_webhook(WebhookConfig::new(url, events))
+        .map_err(|error| VaultError::Corrupt(format!("alerting.webhook_ref: {error}")))?;
+    Ok(notifications)
+}
+
+fn resolve_secret_ref(reference: &str) -> limnium_core::Result<String> {
+    if let Some(var) = reference.strip_prefix("env:") {
+        return std::env::var(var).map_err(|_| {
+            VaultError::Corrupt(format!(
+                "alerting.webhook_ref: environment variable `{var}` is not set"
+            ))
+        });
+    }
+    if let Some(path) = reference.strip_prefix("file:") {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            VaultError::Corrupt(format!(
+                "alerting.webhook_ref: cannot read `{path}`: {error}"
+            ))
+        })?;
+        let url = text.trim().to_string();
+        if url.is_empty() {
+            return Err(VaultError::Corrupt(format!(
+                "alerting.webhook_ref: `{path}` is empty"
+            )));
+        }
+        return Ok(url);
+    }
+    Err(VaultError::Corrupt(
+        "alerting.webhook_ref must be a reference (env:VAR or file:PATH)".to_string(),
+    ))
+}
+
+/// Apply a policy directly to a vault directory (CLI without a running
+/// daemon). Reads the existing `daemon.json`, the current tier footprint
+/// when a vault exists, then prepares and (unless `dry_run`) persists
+/// the mapped configs.
+///
+/// # Errors
+///
+/// Propagates policy validation/guardrail refusals and config I/O errors.
+pub fn apply_policy_direct(
+    vault_dir: &Path,
+    policy: &Policy,
+    now_ms: u64,
+    dry_run: bool,
+) -> limnium_core::Result<PolicyApplyReport> {
+    let existing_daemon = DaemonConfig::load(vault_dir)?;
+    let current = current_tier_bytes(vault_dir)?;
+    let plan = prepare_policy_apply(vault_dir, policy, &existing_daemon, &current, now_ms)?;
+    if !dry_run {
+        persist_policy_apply(vault_dir, &plan)?;
+    }
+    Ok(plan.report(dry_run))
+}
+
+fn current_tier_bytes(vault_dir: &Path) -> limnium_core::Result<TierBytes> {
+    if vault_dir.join("vault.idx").exists() || vault_dir.join("catalog.json").exists() {
+        let vault = limnium_core::Vault::open(vault_dir)?;
+        let status = vault.status()?;
+        Ok(TierBytes {
+            hot: status.hot_bytes,
+            warm: status.warm_bytes,
+            cold: status.cold_bytes,
+        })
+    } else {
+        Ok(TierBytes::default())
+    }
+}
+
+/// Union of the policy's retention rules with existing legal holds.
+#[must_use]
+pub fn merged_retention(
+    policy: &RetentionPolicy,
+    existing: Option<&RetentionPolicy>,
+) -> RetentionPolicy {
+    let mut merged = policy.clone();
+    if let Some(existing) = existing {
+        for seq in &existing.hold {
+            if !merged.hold.contains(seq) {
+                merged.hold.push(*seq);
+            }
+        }
+        merged.hold.sort_unstable();
+        merged.hold.dedup();
+    }
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use limnium_core::policy::{
+        BandwidthWindow, CloudSyncPolicy, PlacementPolicy, PolicySource, SchedulePolicy,
+        TierHorizonPolicy,
+    };
+    use limnium_core::redundancy::{ObjectLockMode, Provider};
+    use limnium_core::tier::{Horizons, RetrievalTier};
+    use limnium_core::worm::WormPolicy;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-policy-apply-{}-{name}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn sample_policy() -> Policy {
+        let mut policy = Policy {
+            name: Some("test-policy".to_string()),
+            sources: vec![
+                PolicySource {
+                    path: std::path::PathBuf::from("/data/docs"),
+                    tag: "docs".to_string(),
+                    enabled: true,
+                },
+                PolicySource {
+                    path: std::path::PathBuf::from("/data/old"),
+                    tag: "old".to_string(),
+                    enabled: false,
+                },
+            ],
+            schedule: SchedulePolicy {
+                rpo_secs: 900,
+                power_policy: "always".to_string(),
+                enabled: true,
+            },
+            ..Policy::default()
+        };
+        policy.retention.daily = Some(3);
+        policy.retention.hold = vec![7];
+        policy.tiers = TierHorizonPolicy {
+            hot_days: 2,
+            warm_days: 9,
+            hot_slabs: Some(4),
+            cold_class: 1,
+            billable_horizons: Horizons {
+                warm_days: 30,
+                cold_days: 90,
+            },
+        };
+        policy.placement = PlacementPolicy {
+            providers: vec![
+                Provider {
+                    name: "b2".to_string(),
+                    failure_domain: "b2".to_string(),
+                    media: "object".to_string(),
+                    local: false,
+                    object_lock: true,
+                },
+                Provider {
+                    name: "glacier-deep".to_string(),
+                    failure_domain: "aws".to_string(),
+                    media: "cold-archive".to_string(),
+                    local: false,
+                    object_lock: true,
+                },
+            ],
+            topology: Some(limnium_core::redundancy::Topology::Mirror { replicas: 2 }),
+            tier_providers: [
+                ("hot".to_string(), "b2".to_string()),
+                ("cold".to_string(), "glacier-deep".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            price_overrides: Vec::new(),
+        };
+        policy.cloud_sync = CloudSyncPolicy {
+            enabled: true,
+            endpoint: Some("b2".to_string()),
+            token_ref: Some("env:LIMNIUM_TOKEN".to_string()),
+            every_secs: Some(120),
+        };
+        policy.bandwidth.upload_kbps = Some(64);
+        policy.bandwidth.download_kbps = Some(32);
+        policy.bandwidth.windows = vec![
+            BandwidthWindow {
+                days: vec!["daily".to_string()],
+                start: "22:00".to_string(),
+                end: "06:00".to_string(),
+                upload_kbps: None,
+                download_kbps: None,
+            },
+            BandwidthWindow {
+                days: vec!["mon".to_string()],
+                start: "09:00".to_string(),
+                end: "17:00".to_string(),
+                upload_kbps: None,
+                download_kbps: None,
+            },
+        ];
+        policy.guardrails.monthly_cost_cap_usd = Some(100.0);
+        policy.guardrails.max_retrieval_tier = Some(RetrievalTier::Cold);
+        policy.worm = WormPolicy {
+            mode: ObjectLockMode::Compliance,
+            retention_days: 14,
+            providers: vec!["b2".to_string(), "glacier-deep".to_string()],
+            ..WormPolicy::default()
+        };
+        policy
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // full mapping assertion matrix
+    fn prepare_maps_every_config_and_persists_atomically() {
+        let dir = temp_dir("map");
+        let mut existing = DaemonConfig::default();
+        existing.sources.push(Source {
+            path: std::path::PathBuf::from("/old/src"),
+            tag: "old".to_string(),
+        });
+        existing.retention = Some(RetentionPolicy {
+            daily: Some(1),
+            hold: vec![5],
+            ..RetentionPolicy::default()
+        });
+        existing.limits = RateLimitConfig {
+            upload_bps: Some(10_000),
+            ..RateLimitConfig::default()
+        };
+        existing.cloud_sync = Some(CloudSyncSchedule {
+            enabled: true,
+            providers: vec!["b2".to_string()],
+            after_snapshot: true,
+            max_objects_per_run: Some(10),
+            bytes_per_second: Some(5_000),
+            resume: true,
+            allow_archive: false,
+            every_secs: None,
+        });
+        let mut notifications = NotificationConfig::default();
+        notifications
+            .add_webhook(WebhookConfig::new(
+                "http://127.0.0.1:9/hook",
+                vec![AlertKind::SnapshotFailure],
+            ))
+            .expect("webhook");
+        existing.notifications = notifications.clone();
+
+        let policy = sample_policy();
+        let plan = prepare_policy_apply(&dir, &policy, &existing, &TierBytes::default(), 0)
+            .expect("prepare plan");
+        assert_eq!(plan.daemon.sources.len(), 1, "disabled source omitted");
+        assert_eq!(plan.daemon.sources[0].tag, "docs");
+        assert_eq!(plan.daemon.rpo_secs, 900);
+        assert_eq!(plan.daemon.power_policy, "always");
+        let retention = plan.daemon.retention.as_ref().expect("retention");
+        assert_eq!(retention.daily, Some(3));
+        assert_eq!(retention.hold, vec![5, 7], "existing holds preserved");
+        let limits = &plan.daemon.limits;
+        assert_eq!(limits.upload_bps, Some(64_000));
+        assert_eq!(limits.download_bps, Some(32_000));
+        assert_eq!(limits.pause_windows.len(), 1);
+        let cloud = plan.daemon.cloud_sync.as_ref().expect("cloud sync");
+        assert_eq!(cloud.providers, vec!["b2".to_string()]);
+        assert_eq!(cloud.every_secs, Some(120));
+        assert!(!cloud.after_snapshot, "cadence override owns scheduling");
+        assert_eq!(cloud.max_objects_per_run, Some(10), "tuning preserved");
+        assert_eq!(
+            plan.daemon.notifications, notifications,
+            "webhooks preserved"
+        );
+        assert_eq!(plan.tier_config.hot_slabs, Some(4));
+        assert_eq!(plan.tier_config.cold_class, 1);
+        assert_eq!(plan.tier_config.horizons.warm_days, 30);
+        assert_eq!(
+            plan.tier_config.max_retrieval_tier,
+            Some(RetrievalTier::Cold)
+        );
+        assert_eq!(plan.vault_config.tiers.hot_days, 2);
+        assert_eq!(plan.vault_config.tiers.warm_days, 9);
+        assert_eq!(
+            plan.cost_config
+                .tier_providers
+                .get("cold")
+                .map(String::as_str),
+            Some("glacier-deep")
+        );
+        let redundancy = plan.redundancy.as_ref().expect("redundancy");
+        assert_eq!(redundancy.object_lock.mode, ObjectLockMode::Compliance);
+        assert_eq!(redundancy.providers.len(), 2);
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning.contains("day-scoped")),
+            "{:?}",
+            plan.warnings
+        );
+        let report = plan.report(true);
+        assert!(!report.applied);
+        assert!(report.dry_run);
+        assert!(report.written_files.is_empty());
+        assert!(report.guardrails.ok);
+        assert!(report
+            .changes
+            .iter()
+            .any(|change| change.file == POLICY_FILE && change.action == "write"));
+
+        // Dry-run report must not have created any file.
+        assert!(!dir.join(POLICY_FILE).exists());
+        assert!(!dir.join(crate::config::CONFIG_FILE).exists());
+
+        let written = persist_policy_apply(&dir, &plan).expect("persist");
+        assert!(written.contains(&POLICY_FILE.to_string()));
+        let daemon_on_disk: DaemonConfig =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("daemon.json")).unwrap())
+                .expect("daemon json");
+        assert_eq!(daemon_on_disk.rpo_secs, 900);
+        assert_eq!(daemon_on_disk.limits.upload_bps, Some(64_000));
+        let tier_on_disk: limnium_core::tier::TierConfig =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("tier.json")).unwrap())
+                .expect("tier json");
+        assert_eq!(tier_on_disk.hot_slabs, Some(4));
+        let policy_on_disk = Policy::load(&dir).expect("load policy").expect("present");
+        assert_eq!(policy_on_disk, policy);
+        let vault_toml = std::fs::read_to_string(dir.join("vault.toml")).expect("vault.toml");
+        assert!(vault_toml.contains("hot_days = 2"), "{vault_toml}");
+        assert!(vault_toml.contains("warm_days = 9"), "{vault_toml}");
+
+        // Idempotent second pass: nothing changes.
+        let again = prepare_policy_apply(&dir, &policy, &plan.daemon, &TierBytes::default(), 0)
+            .expect("second plan");
+        let report = again.report(true);
+        assert!(
+            report
+                .changes
+                .iter()
+                .all(|change| change.action == "unchanged"),
+            "{:?}",
+            report.changes
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_refuses_guardrail_breaches_and_bad_references() {
+        let dir = temp_dir("refuse");
+        let existing = DaemonConfig::default();
+
+        // Retrieval ceiling below a mapped cold provider.
+        let mut ceiling = Policy::default();
+        ceiling
+            .placement
+            .tier_providers
+            .insert("cold".to_string(), "glacier-deep".to_string());
+        ceiling.guardrails.max_retrieval_tier = Some(RetrievalTier::Hot);
+        let error = prepare_policy_apply(&dir, &ceiling, &existing, &TierBytes::default(), 0)
+            .expect_err("max retrieval tier");
+        assert!(error.to_string().contains("max-retrieval-tier"), "{error}");
+
+        // Cost cap breach against the current footprint.
+        let mut capped = sample_policy();
+        capped.guardrails.monthly_cost_cap_usd = Some(0.01);
+        let error = prepare_policy_apply(
+            &dir,
+            &capped,
+            &existing,
+            &TierBytes {
+                hot: 100_000_000_000,
+                ..TierBytes::default()
+            },
+            0,
+        )
+        .expect_err("cost cap");
+        assert!(error.to_string().contains("monthly-cost-cap"), "{error}");
+
+        // Manifests hot-only invariant.
+        let mut hot_only = Policy::default();
+        hot_only.guardrails.manifests_hot_only = false;
+        let error = prepare_policy_apply(&dir, &hot_only, &existing, &TierBytes::default(), 0)
+            .expect_err("manifests_hot_only");
+        assert!(error.to_string().contains("manifests"), "{error}");
+
+        // WORM requires an object-lock capable provider.
+        let mut worm = Policy::default();
+        worm.worm.mode = ObjectLockMode::Compliance;
+        worm.worm.retention_days = 30;
+        worm.placement.providers.push(Provider {
+            name: "b2".to_string(),
+            failure_domain: "b2".to_string(),
+            media: "object".to_string(),
+            local: false,
+            object_lock: false,
+        });
+        let error = prepare_policy_apply(&dir, &worm, &existing, &TierBytes::default(), 0)
+            .expect_err("worm eligibility");
+        assert!(error.to_string().contains("object-lock"), "{error}");
+
+        // Unresolvable secret reference.
+        let mut reference = Policy::default();
+        reference.alerting.webhook_ref = Some("env:LIMNIUM_APPLY_TEST_MISSING_WEBHOOK".to_string());
+        std::env::remove_var("LIMNIUM_APPLY_TEST_MISSING_WEBHOOK");
+        let error = prepare_policy_apply(&dir, &reference, &existing, &TierBytes::default(), 0)
+            .expect_err("missing env reference");
+        assert!(error.to_string().contains("not set"), "{error}");
+
+        // File reference resolves into the notification config.
+        let hook_file = dir.join("hook.txt");
+        std::fs::write(&hook_file, "http://127.0.0.1:9/policy-hook\n").expect("hook file");
+        reference.alerting.webhook_ref = Some(format!("file:{}", hook_file.display()));
+        let plan = prepare_policy_apply(&dir, &reference, &existing, &TierBytes::default(), 0)
+            .expect("file reference");
+        assert_eq!(plan.daemon.notifications.webhooks.len(), 1);
+        assert_eq!(
+            plan.daemon.notifications.webhooks[0].url,
+            "http://127.0.0.1:9/policy-hook"
+        );
+        assert!(plan.daemon.notifications.webhooks[0].events.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

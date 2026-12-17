@@ -1,8 +1,8 @@
 //! Pure keyboard-shortcut mapping for the app shell — no GPUI types,
 //! so it is unit-testable without a window.
 //!
-//! `⌘1…⌘7` (`platform` modifier on macOS) — with `Ctrl+1…7` as a
-//! fallback on every platform — select the seven screens. `Esc`
+//! `⌘1…⌘8` (`platform` modifier on macOS) — with `Ctrl+1…8` as a
+//! fallback on every platform — select the eight screens. `Esc`
 //! dismisses the topmost layer (restore sheet, then toast). `Tab` /
 //! `Shift+Tab` move through the focus stops in paint order.
 
@@ -11,7 +11,7 @@ use crate::model::Screen;
 /// What an app-level key press resolves to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
-    /// Jump to a screen (`⌘1` = Overview … `⌘7` = Settings).
+    /// Jump to a screen (`⌘1` = Overview … `⌘8` = Settings).
     Screen(Screen),
     /// Close the topmost dismissible layer (Escape).
     Dismiss,
@@ -51,7 +51,7 @@ impl KeyChord {
 
 /// Map a keystroke (`key` + modifiers) onto an app shell shortcut.
 ///
-/// `key` is the printed key name GPUI reports (`"1"`…`"7"`, `"escape"`,
+/// `key` is the printed key name GPUI reports (`"1"`…`"8"`, `"escape"`,
 /// `"tab"`), independent of `key_char`, so the mapping behaves the same
 /// on non-US layouts.
 #[must_use]
@@ -66,7 +66,7 @@ pub fn shortcut_for(key: &str, chord: KeyChord) -> Option<Shortcut> {
             Shortcut::FocusNext
         });
     }
-    // Screen navigation: ⌘1…7, plus Ctrl+1…7 as a fallback.
+    // Screen navigation: ⌘1…8, plus Ctrl+1…8 as a fallback.
     if (chord.platform || chord.control) && !chord.alt && !chord.shift && !chord.function {
         if let Some(screen) = digit_screen(key) {
             return Some(Shortcut::Screen(screen));
@@ -107,8 +107,9 @@ mod tests {
     }
 
     #[test]
-    fn cmd_digits_map_to_all_seven_screens_in_order() {
-        for (digit, screen) in (1..=7).zip(Screen::ALL) {
+    fn cmd_digits_map_to_all_eight_screens_in_order() {
+        let count = u8::try_from(Screen::ALL.len()).expect("screen count");
+        for (digit, screen) in (1..=count).zip(Screen::ALL) {
             assert_eq!(
                 shortcut_for(&digit.to_string(), cmd()),
                 Some(Shortcut::Screen(screen)),
@@ -126,13 +127,18 @@ mod tests {
         );
         assert_eq!(
             shortcut_for("7", cmd()),
+            Some(Shortcut::Screen(Screen::Policy))
+        );
+        assert_eq!(
+            shortcut_for("8", cmd()),
             Some(Shortcut::Screen(Screen::Settings))
         );
     }
 
     #[test]
     fn ctrl_digits_are_the_fallback_navigation_chord() {
-        for (digit, screen) in (1..=7).zip(Screen::ALL) {
+        let count = u8::try_from(Screen::ALL.len()).expect("screen count");
+        for (digit, screen) in (1..=count).zip(Screen::ALL) {
             assert_eq!(
                 shortcut_for(&digit.to_string(), ctrl()),
                 Some(Shortcut::Screen(screen))
@@ -145,7 +151,7 @@ mod tests {
         assert_eq!(shortcut_for("1", KeyChord::NONE), None);
         assert_eq!(shortcut_for("7", KeyChord::NONE), None);
         assert_eq!(shortcut_for("0", cmd()), None);
-        assert_eq!(shortcut_for("8", cmd()), None);
+        assert_eq!(shortcut_for("9", cmd()), None);
         assert_eq!(shortcut_for("9", ctrl()), None);
         assert_eq!(shortcut_for("q", cmd()), None);
     }

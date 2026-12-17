@@ -6,19 +6,27 @@ backup posture and can be validated, explained, and simulated before any
 change is applied:
 
 ```sh
-limnium policy validate            # validate policy.json (or migrated legacy config)
-limnium policy explain --years 3   # resolved policy + section summary + projection
+limnium policy show                                # resolved policy + guardrails + forecast + maintenance
+limnium policy validate                            # validate policy.json (or migrated legacy config)
+limnium policy explain --years 3                   # resolved policy + section summary + projection
 limnium policy plan --years 3 --growth 100GB
 limnium policy plan --years 3 --growth 100GB --enforce   # fail on guardrail breach
-limnium policy migrate --write     # write policy.json from existing configs
+limnium policy apply --dry-run                     # show mapped config changes without writing
+limnium policy apply                               # validate guardrails + map to vault/daemon configs
+limnium policy reload                              # re-resolve policy.json
+limnium policy run --dry-run --force               # preview due maintenance actions
+limnium policy run --force --confirm-destructive   # execute maintenance now
+limnium policy migrate --write                     # write policy.json from existing configs
 ```
 
-Every command supports `--json`. `policy.json` is optional: when it is
-absent the effective policy is **migrated in memory** from the existing
-`daemon.json`, `vault.toml`, `tier.json`, `cost.json`, `redundancy.json`,
-and `providers.json` (no legacy file is modified or removed). Once
-`policy.json` exists it is authoritative; an existing policy is never
-silently overwritten (`policy migrate --write` refuses).
+Every command supports `--json` and has a daemon IPC twin
+(`limnium --daemon policy ...`; see [Daemon IPC](#daemon-ipc)). `policy.json`
+is optional: when it is absent the effective policy is **migrated in
+memory** from the existing `daemon.json`, `vault.toml`, `tier.json`,
+`cost.json`, `redundancy.json`, and `providers.json` (no legacy file is
+modified or removed). Once `policy.json` exists it is authoritative; an
+existing policy is never silently overwritten (`policy migrate --write`
+refuses).
 
 ## Document shape
 
@@ -208,16 +216,122 @@ replication is required.)
 cheap cold storage line against the $112/TB Glacier Deep Archive full
 restore cost and the worst-case 12–48 h RTO before anything is changed.
 
+## Applying a policy
+
+`limnium policy apply` (direct or `--daemon policy apply`, or IPC
+`policy-apply`) first validates every hard guardrail against the vault's
+current tier footprint:
+
+* structural validation, including the `manifests_hot_only` invariant
+  and WORM/provider object-lock eligibility;
+* `max_retrieval_tier` against every mapped `tier_providers` row (for
+  example a cold provider mapped while the ceiling is `hot` is refused
+  with `max-retrieval-tier`);
+* the one-year cost projection against `monthly_cost_cap_usd` and
+  `restore_cost_approval_usd` (`PolicyRefused` names the violation codes).
+
+A refusal is clear and leaves every config file untouched. A dry run
+(`--dry-run`, `Request::PolicyApply { dry_run: true }`) returns the
+complete mapped plan and diff summaries without writing anything.
+
+On success the policy is persisted to `policy.json` (so `policy.json`
+becomes authoritative) and mapped onto the existing configs, each written
+atomically (temp + fsync + rename) with best-effort rollback on failure:
+
+| Target | Mapping |
+|---|---|
+| `policy.json` | canonical policy document (`Policy::to_json`) |
+| `daemon.json` | `sources` (enabled policy sources; existing sources kept when the policy lists none), `rpo_secs`, `power_policy`, `retention` (existing legal holds are unioned, never dropped), `cloud_sync` (`endpoint` → provider id(s), `every_secs` → schedule cadence), `limits` (`bandwidth.upload_kbps` / `download_kbps` → bytes/s `*_bps`, daily windows → UTC pause windows), `notifications` (`alerting.webhook_ref` resolved from `env:` / `file:` into a webhook; existing webhooks kept when the reference is unset), `encryption.signing_key` / `identity_key` (when set) |
+| `vault.toml` | `[tiers] hot_days`, `warm_days` (other vault fields preserved) |
+| `tier.json` | `hot_slabs`, `cold_class`, `billable_horizons`, `max_retrieval_tier` |
+| `cost.json` | `placement.tier_providers`, `placement.price_overrides` |
+| `redundancy.json` | `placement.providers`, `placement.topology`, WORM object lock (written when a topology is configured) |
+
+Scrub/anomaly thresholds and maintenance cadences live in `policy.json`
+itself; the daemon reads them directly. Existing `daemon.json` behavior
+is backward compatible: a legacy-only vault never has its configs
+rewritten until the owner runs `policy apply` or writes `policy.json`.
+`cloud_sync` and `bandwidth` fields that cannot be represented by the
+legacy config (per-window rate overrides, day-scoped bandwidth windows,
+`limits.burst_bytes`, multi-provider cloud sync lists) are reported as
+deterministic warnings in the apply report.
+
+## Daemon IPC
+
+`limniumd` resolves `policy.json` (or the in-memory legacy migration) at
+startup, before every maintenance pass, and on reload. Requests:
+
+| Request | CLI twin | Purpose |
+|---|---|---|
+| `Policy { years, growth_bytes, restore_bytes }` | `limnium --daemon policy show` | resolved policy, sections, projection, guardrails, maintenance state |
+| `PolicyValidate` | `--daemon policy validate` | structural + apply-guardrail validation (`apply_safe` / refusal) |
+| `PolicyExplain { years, growth_bytes, restore_bytes }` | `--daemon policy explain` | explanation + what-if projection |
+| `PolicyPlan { ..., enforce }` | `--daemon policy plan [--enforce]` | dry-run plan; `enforce` refuses on a guardrail breach |
+| `PolicyApply { policy?, dry_run }` | `--daemon policy apply [--dry-run] [--file FILE]` | validate guardrails, map configs, persist, update live daemon state |
+| `PolicyReload` | `--daemon policy reload` | re-resolve `policy.json` from disk (invalid edits are refused, last good policy kept) |
+| `PolicyRun { dry_run, force, confirm_destructive, now_ms }` | `--daemon policy run [--dry-run] [--force] [--confirm-destructive]` | run due maintenance actions now (`now_ms` injects a clock) |
+| `PolicyMigrate { write }` | `--daemon policy migrate [--write]` | migrate legacy configs into `policy.json` |
+
+`Request::Status` also carries `policy` (`source`, `policy_file`) and
+`maintenance` (`cycle`, `last_run_ms`, per-action last outcomes, and the
+last full report), so status/GUI/telemetry always show what the policy
+engine did.
+
+## Scheduled orchestration
+
+When `<vault>/policy.json` exists, the daemon's RPO schedule loop runs a
+maintenance pass after every due snapshot cycle (and `--once` runs one
+pass before exiting). Legacy vaults without `policy.json` keep the old
+`schedules only` behavior until a policy is applied. Each pass records a
+structured report; cadence and last outcomes persist in
+`<vault>/maintenance.json` (atomic write), so restarts do not repeat
+already-run actions. `force` (`policy run --force`) ignores cadence; an
+injected `now_ms` makes cadence tests instant.
+
+| Action | Policy cadence | What it does / guardrails |
+|---|---|---|
+| `retention` | due daily | GFS prune under `policy.retention`; legal holds (including daemon.json holds) are always kept. `guardrails.dry_run_destructive` (default `true`) previews via `prune_preview` unless `confirm_destructive` is passed explicitly |
+| `tier` | every pass (idempotent) | `tier_plan_at` / `tier_apply_at`; no-op when there are no transitions; manifests stay hot by validation |
+| `cloud-sync` | `cloud_sync.every_secs` (or RPO when forced) | scheduled sync to the configured provider ids; a `monthly_cost_cap_usd` guardrail (and the projected upload-cost preview) blocks the sync before any upload; `allow_archive` stays off unless configured; existing after-snapshot sync is unchanged when `every_secs` is unset |
+| `scrub` | `maintenance.scrub_every_days` (`0` disables) | sampled/full/hashes scrub with the policy mode/percent; failures update health, raise an alert, and mark the action failed |
+| `audit` | `maintenance.audit_every_days` (`0` disables) | PoR-lite frame audit over a fresh commitment manifest with persisted history |
+| `drill` | `maintenance.restore_drill_every_days` (`0` disables) | restore fire drill with the policy RPO target; failures alert |
+| `health` | `maintenance.health_check_every_secs` (`0` disables) | provider endpoint connectivity checks for every entry in `providers.json`; per-provider results are reported |
+| `anomaly` | `maintenance.audit_every_days` (`0` disables) | anomaly scan with `policy.anomaly` thresholds; pre-incident snapshots are pinned as legal holds in `daemon.json` (and merged into the live daemon config); alerts honour `alerting.on_anomaly` / `min_severity` |
+
+Each action reports `due`, `ran`, `dry_run`, `ok`, `summary`, `detail`,
+`error`, `skipped_reason`; failures also emit `error` telemetry, raise
+alert-center/webhook alerts (honouring the `alerting` toggles), and make
+the pass report `ok = false`. A `maintenance` telemetry line carries the
+action summary list. `policy apply` resets per-action cadence so the new
+policy's actions are due on the next pass.
+
+## GUI Policy screen
+
+The GPUI app adds a **Policy** screen (`Screen::Policy`, sidebar key
+`policy`, `⌘7` / `Ctrl+7`; Settings remains `⌘8`). It reads the daemon's
+`Request::Policy` view-model over IPC and shows:
+
+* the resolved policy (source, whether `policy.json` is present, name,
+  every section summary),
+* guardrail status (pass/refusal chip, peak monthly cost, violations),
+* the three-year what-if projection (stored bytes, final/average monthly
+  cost, full restore cost, worst RTO, retention kept/pruned),
+* the last maintenance report's actions and status,
+* **Apply policy…** (with an explicit confirmation step before
+  `Request::PolicyApply`) and **Reload** (`Request::PolicyReload`).
+
 ## Scope notes / residual work
 
-* The core engine and CLI (`validate`, `explain`, `plan`, `migrate`) are
-  implemented and tested. Automatic daemon orchestration (executing
-  tiering transitions, cloud syncs, prunes, scrubs, drills, health
-  checks from `policy.json`) and IPC/GUI Policy screens are not part of
-  this change: `limniumd` continues to use `daemon.json` and the
-  existing commands unchanged, so legacy configs are not broken.
-* `cloud_sync` and `bandwidth` are modelled and validated here; the
-  transport/daemon executor lands separately.
 * `limnium-core`'s policy simulation starts from current tier bytes and
   a net growth input; deduplication-aware reclamation is not modelled
   (prune effects are reported as snapshot counts).
+* `guardrails.min_free_space_bytes` is carried in the policy and shown in
+  the projection warnings, but is not yet enforced as a pre-snapshot
+  volume check.
+* Day-scoped `bandwidth.windows` entries and per-window rate overrides
+  are validated in the policy but the legacy daemon `limits` only
+  supports daily UTC pause windows; apply reports a warning instead of
+  silently dropping them.
+* The anomaly maintenance cadence reuses `maintenance.audit_every_days`
+  (there is no separate anomaly interval field yet).

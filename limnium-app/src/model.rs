@@ -18,6 +18,7 @@ pub enum Screen {
     Restore,
     Review,
     Costs,
+    Policy,
     Settings,
 }
 
@@ -30,22 +31,25 @@ impl Screen {
             Screen::Restore => "Restore",
             Screen::Review => "Review",
             Screen::Costs => "Costs",
+            Screen::Policy => "Policy",
             Screen::Settings => "Settings",
         }
     }
 
-    pub const ALL: [Screen; 7] = [
+    pub const ALL: [Screen; 8] = [
         Screen::Overview,
         Screen::Timeline,
         Screen::Explorer,
         Screen::Restore,
         Screen::Review,
         Screen::Costs,
+        Screen::Policy,
         Screen::Settings,
     ];
 
     /// Parse a screen key (`overview`, `timeline`, `explore`, `restore`,
-    /// `review`, `costs`, `settings`) — used by the launch screen env hint.
+    /// `review`, `costs`, `policy`, `settings`) — used by the launch
+    /// screen env hint.
     #[must_use]
     pub fn from_key(key: &str) -> Option<Self> {
         match key.trim().to_ascii_lowercase().as_str() {
@@ -55,6 +59,7 @@ impl Screen {
             "restore" => Some(Screen::Restore),
             "review" => Some(Screen::Review),
             "costs" => Some(Screen::Costs),
+            "policy" => Some(Screen::Policy),
             "settings" => Some(Screen::Settings),
             _ => None,
         }
@@ -69,6 +74,7 @@ impl Screen {
             Screen::Restore => "Browse and restore any snapshot",
             Screen::Review => "Consolidate duplicates and near-duplicates",
             Screen::Costs => "Spend, audit coverage, and retrieval cost",
+            Screen::Policy => "Declarative policy, guardrails, and forecast",
             Screen::Settings => "Schedule, sources, retention, providers",
         }
     }
@@ -405,6 +411,166 @@ pub fn notification_view_from_value(value: &serde_json::Value) -> NotificationVi
     view
 }
 
+/// One explained policy section (Policy screen).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicySection {
+    pub section: String,
+    pub summary: String,
+}
+
+/// One maintenance action from the last policy maintenance pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyMaintenanceAction {
+    pub action: String,
+    pub ok: bool,
+    pub summary: String,
+}
+
+/// Policy view-model parsed from the daemon's `Policy` reply (#114).
+#[derive(Debug, Clone)]
+pub struct PolicyInfo {
+    pub source: String,
+    pub name: Option<String>,
+    pub policy_file: bool,
+    pub guardrails_ok: bool,
+    pub violations: Vec<String>,
+    pub peak_monthly_usd: f64,
+    pub final_monthly_usd: f64,
+    pub average_monthly_usd: f64,
+    pub final_stored_bytes: u64,
+    pub full_restore_usd: f64,
+    pub rto_worst_case: String,
+    pub retention_kept: Option<u64>,
+    pub retention_pruned: Option<u64>,
+    pub sections: Vec<PolicySection>,
+    pub maintenance_last_ms: Option<u64>,
+    pub maintenance_ok: Option<bool>,
+    pub maintenance_actions: Vec<PolicyMaintenanceAction>,
+}
+
+impl Default for PolicyInfo {
+    fn default() -> Self {
+        Self {
+            source: "unavailable".to_string(),
+            name: None,
+            policy_file: false,
+            guardrails_ok: false,
+            violations: Vec::new(),
+            peak_monthly_usd: 0.0,
+            final_monthly_usd: 0.0,
+            average_monthly_usd: 0.0,
+            final_stored_bytes: 0,
+            full_restore_usd: 0.0,
+            rto_worst_case: String::new(),
+            retention_kept: None,
+            retention_pruned: None,
+            sections: Vec::new(),
+            maintenance_last_ms: None,
+            maintenance_ok: None,
+            maintenance_actions: Vec::new(),
+        }
+    }
+}
+
+/// Parse a daemon `Request::Policy` reply into the Policy screen view.
+#[must_use]
+pub fn policy_info_from_value(value: &serde_json::Value) -> PolicyInfo {
+    let guardrails = value
+        .get("guardrails")
+        .or_else(|| value.pointer("/projection/guardrails"))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let violations = guardrails["violations"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|violation| {
+                    format!(
+                        "{}: {}",
+                        violation["code"].as_str().unwrap_or("?"),
+                        violation["message"].as_str().unwrap_or("?")
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let sections = value["sections"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|section| PolicySection {
+                    section: section["section"].as_str().unwrap_or("?").to_string(),
+                    summary: section["summary"].as_str().unwrap_or("?").to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let maintenance = value
+        .get("maintenance")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let last_report = maintenance
+        .get("last_report")
+        .unwrap_or(&serde_json::Value::Null);
+    let maintenance_actions = last_report["actions"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter(|action| action["due"].as_bool() != Some(false))
+                .map(|action| PolicyMaintenanceAction {
+                    action: action["action"].as_str().unwrap_or("?").to_string(),
+                    ok: action["ok"].as_bool().unwrap_or(true),
+                    summary: action["summary"].as_str().unwrap_or("").to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    PolicyInfo {
+        source: value["source"].as_str().unwrap_or("unknown").to_string(),
+        name: value
+            .pointer("/policy/name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        policy_file: value["policy_file"].as_bool().unwrap_or(false),
+        guardrails_ok: guardrails["ok"].as_bool().unwrap_or(false),
+        violations,
+        peak_monthly_usd: guardrails["projected_peak_monthly_cost_usd"]
+            .as_f64()
+            .unwrap_or(0.0),
+        final_monthly_usd: value
+            .pointer("/projection/final_monthly_cost_usd")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0),
+        average_monthly_usd: value
+            .pointer("/projection/average_monthly_cost_usd")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0),
+        final_stored_bytes: value
+            .pointer("/projection/final_stored_bytes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        full_restore_usd: value
+            .pointer("/projection/restore/full_restore_usd")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0),
+        rto_worst_case: value
+            .pointer("/projection/restore/rto_worst_case")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        retention_kept: value
+            .pointer("/projection/retention/snapshots_kept")
+            .and_then(serde_json::Value::as_u64),
+        retention_pruned: value
+            .pointer("/projection/retention/snapshots_pruned")
+            .and_then(serde_json::Value::as_u64),
+        sections,
+        maintenance_last_ms: maintenance["last_run_ms"].as_u64(),
+        maintenance_ok: last_report["ok"].as_bool(),
+        maintenance_actions,
+    }
+}
+
 /// Real config values for the Settings screen (no fixtures when the
 /// daemon is reachable; the offline sample client labels its own).
 #[derive(Debug, Clone, Default)]
@@ -539,6 +705,19 @@ pub trait VaultClient {
     /// Settings view-model: vault path, schedule/sources, retention,
     /// providers/costs. Live from the daemon when connected.
     fn settings(&self) -> Settings;
+    /// Policy view-model: resolved policy, guardrail status, what-if
+    /// projection, and maintenance status (`Request::Policy`, #114).
+    fn policy(&self) -> PolicyInfo {
+        PolicyInfo::default()
+    }
+    /// Apply the resolved policy through the daemon (`Request::PolicyApply`).
+    fn apply_policy(&self) -> Option<Outcome> {
+        None
+    }
+    /// Reload `<vault>/policy.json` in the daemon (`Request::PolicyReload`).
+    fn reload_policy(&self) -> Option<Outcome> {
+        None
+    }
     /// Ask the daemon to snapshot now (`Request::Backup`); `None` when
     /// this client cannot trigger backups.
     fn trigger_backup(&self) -> Option<Outcome> {
@@ -952,6 +1131,52 @@ impl VaultClient for MockClient {
     fn offline(&self) -> bool {
         true
     }
+
+    fn policy(&self) -> PolicyInfo {
+        PolicyInfo {
+            source: "sample".to_string(),
+            name: Some("sample-policy".to_string()),
+            policy_file: true,
+            guardrails_ok: true,
+            violations: Vec::new(),
+            peak_monthly_usd: 5.30,
+            final_monthly_usd: 5.30,
+            average_monthly_usd: 4.80,
+            final_stored_bytes: 1_800_000_000_000,
+            full_restore_usd: 112.0,
+            rto_worst_case: "12-48 h".to_string(),
+            retention_kept: Some(48),
+            retention_pruned: Some(317),
+            sections: vec![
+                PolicySection {
+                    section: "sources".to_string(),
+                    summary: "3 source(s): ~/Desktop, ~/Documents, ~/Photos".to_string(),
+                },
+                PolicySection {
+                    section: "schedule".to_string(),
+                    summary: "rpo 300s · power ac-only · enabled".to_string(),
+                },
+                PolicySection {
+                    section: "guardrails".to_string(),
+                    summary: "monthly_cost_cap_usd=$25.0000 · dry_run_destructive=true".to_string(),
+                },
+            ],
+            maintenance_last_ms: Some(1_765_500_000_000),
+            maintenance_ok: Some(true),
+            maintenance_actions: vec![
+                PolicyMaintenanceAction {
+                    action: "scrub".to_string(),
+                    ok: true,
+                    summary: "sample: 64 verified, 0 failed".to_string(),
+                },
+                PolicyMaintenanceAction {
+                    action: "drill".to_string(),
+                    ok: true,
+                    summary: "restore drill PASS: 4/4 file(s) verified".to_string(),
+                },
+            ],
+        }
+    }
 }
 
 /// Convenience: ordered map type for decided clusters in UI state.
@@ -1181,5 +1406,96 @@ mod tests {
             status.backup_sentence(),
             "Backing up now · snapshot running"
         );
+    }
+
+    #[test]
+    fn policy_info_parses_daemon_reply() {
+        let reply = serde_json::json!({
+            "source": "file",
+            "policy_file": true,
+            "policy": { "name": "laptop-policy" },
+            "sections": [
+                { "section": "guardrails", "summary": "cap $25" }
+            ],
+            "projection": {
+                "final_stored_bytes": 2048,
+                "final_monthly_cost_usd": 1.25,
+                "average_monthly_cost_usd": 1.1,
+                "restore": {
+                    "full_restore_usd": 3.5,
+                    "rto_worst_case": "12-48 h"
+                },
+                "retention": { "snapshots_kept": 12, "snapshots_pruned": 31 }
+            },
+            "guardrails": {
+                "ok": false,
+                "projected_peak_monthly_cost_usd": 2.5,
+                "violations": [
+                    { "code": "monthly-cost-cap", "message": "exceeds cap" }
+                ]
+            },
+            "maintenance": {
+                "last_run_ms": 1000,
+                "last_report": {
+                    "ok": true,
+                    "actions": [
+                        { "action": "scrub", "due": true, "ok": true, "summary": "64 verified" },
+                        { "action": "drill", "due": false, "ok": true, "summary": "not due" }
+                    ]
+                }
+            }
+        });
+        let info = policy_info_from_value(&reply);
+        assert_eq!(info.source, "file");
+        assert!(info.policy_file);
+        assert_eq!(info.name.as_deref(), Some("laptop-policy"));
+        assert!(!info.guardrails_ok);
+        assert_eq!(info.violations, vec!["monthly-cost-cap: exceeds cap"]);
+        assert!((info.peak_monthly_usd - 2.5).abs() < 1e-12);
+        assert!((info.final_monthly_usd - 1.25).abs() < 1e-12);
+        assert_eq!(info.final_stored_bytes, 2048);
+        assert!((info.full_restore_usd - 3.5).abs() < 1e-12);
+        assert_eq!(info.rto_worst_case, "12-48 h");
+        assert_eq!(info.retention_kept, Some(12));
+        assert_eq!(info.retention_pruned, Some(31));
+        assert_eq!(info.sections.len(), 1);
+        assert_eq!(info.sections[0].section, "guardrails");
+        assert_eq!(info.maintenance_last_ms, Some(1000));
+        assert_eq!(info.maintenance_ok, Some(true));
+        assert_eq!(info.maintenance_actions.len(), 1);
+        assert_eq!(info.maintenance_actions[0].action, "scrub");
+    }
+
+    #[test]
+    fn screen_mapping_includes_policy_in_all_metadata() {
+        assert_eq!(Screen::ALL.len(), 8);
+        assert_eq!(Screen::Policy.label(), "Policy");
+        assert_eq!(Screen::from_key("policy"), Some(Screen::Policy));
+        assert_eq!(Screen::from_key("  POLICY "), Some(Screen::Policy));
+        assert!(!Screen::Policy.subtitle().is_empty());
+        let mut labels: Vec<&str> = Screen::ALL.iter().map(|screen| screen.label()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), Screen::ALL.len());
+        for screen in Screen::ALL {
+            let key = screen.label().to_ascii_lowercase();
+            let expected = if key == "explore" {
+                Some(Screen::Explorer)
+            } else {
+                Screen::from_key(&key)
+            };
+            assert_eq!(expected, Some(screen));
+        }
+    }
+
+    #[test]
+    fn mock_policy_view_is_labelled_sample() {
+        let client = MockClient;
+        let info = client.policy();
+        assert_eq!(info.source, "sample");
+        assert!(info.guardrails_ok);
+        assert!(!info.sections.is_empty());
+        assert!(client.apply_policy().is_none());
+        assert!(client.reload_policy().is_none());
     }
 }
