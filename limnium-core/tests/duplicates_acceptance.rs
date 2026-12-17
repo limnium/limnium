@@ -74,16 +74,14 @@ fn rel_member_paths(
     cluster: &limnium_core::duplicates::DuplicateCluster,
     root_canon: &Path,
 ) -> Vec<String> {
-    let prefix = format!("{}/", root_canon.display());
+    let root = root_canon.display().to_string().replace('\\', "/");
+    let prefix = format!("{root}/");
     cluster
         .members
         .iter()
         .map(|member| {
-            member
-                .path
-                .strip_prefix(&prefix)
-                .unwrap_or(&member.path)
-                .to_string()
+            let path = member.path.replace('\\', "/");
+            path.strip_prefix(&prefix).unwrap_or(&path).to_string()
         })
         .collect()
 }
