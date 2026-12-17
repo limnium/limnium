@@ -291,18 +291,7 @@ pub(crate) fn hardlink_key(meta: &fs::Metadata) -> Option<(u64, u64)> {
     }
 }
 
-#[cfg(windows)]
-pub(crate) fn hardlink_key(meta: &fs::Metadata) -> Option<(u64, u64)> {
-    use std::os::windows::fs::MetadataExt;
-    let links = meta.number_of_links()?;
-    if links > 1 {
-        Some((u64::from(meta.volume_serial_number()?), meta.file_index()?))
-    } else {
-        None
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 pub(crate) fn hardlink_key(_meta: &fs::Metadata) -> Option<(u64, u64)> {
     None
 }

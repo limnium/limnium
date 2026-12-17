@@ -63,6 +63,7 @@ fn build_live_fixture(name: &str) -> Fixture {
     write(&root.join("notes/keep.txt"), b"nested keep");
     write(&root.join("notes/deep/inner.bin"), &doc_bytes(2, 1_000));
     fs::create_dir_all(root.join("links")).expect("links dir");
+    #[cfg(unix)]
     fs::hard_link(root.join("big.bin"), root.join("links/hard_big.bin")).expect("hardlink");
     let outside = work.join("outside.bin");
     write(&outside, &doc_bytes(3, 500_000));
@@ -91,20 +92,26 @@ fn live_scan_accounts_hardlinks_skips_symlinks_and_is_deterministic() {
     let report = scan_directory(&fixture.root, &opts).expect("scan");
     // Regular files: big.bin, empty.dat, small.txt, notes/keep.txt,
     // notes/deep/inner.bin, links/hard_big.bin.
+    let expected_files = if cfg!(unix) { 6 } else { 5 };
     assert_eq!(
-        report.files, 6,
+        report.files, expected_files,
         "regular-file occurrences: {}",
         report.files
     );
     assert_eq!(report.dirs, 3, "notes, notes/deep, links");
-    assert_eq!(report.hardlink_duplicates, 1);
-    assert_eq!(report.hardlink_saved_bytes, fixture.big_size);
-    let expected_logical = fixture.big_size * 2 + 11 + 11 + 1_000;
+    #[cfg(unix)]
+    {
+        assert_eq!(report.hardlink_duplicates, 1);
+        assert_eq!(report.hardlink_saved_bytes, fixture.big_size);
+    }
+    let big_links = if cfg!(unix) { 2 } else { 1 };
+    let expected_logical = fixture.big_size * big_links + 11 + 11 + 1_000;
     assert_eq!(report.logical_bytes, expected_logical);
+    let hardlink_saved = if cfg!(unix) { fixture.big_size } else { 0 };
     assert_eq!(
         report.unique_bytes,
-        expected_logical - fixture.big_size,
-        "unique bytes attribute the hardlinked inode once"
+        expected_logical - hardlink_saved,
+        "unique bytes attribute the hardlinked inode once where supported"
     );
     #[cfg(unix)]
     {
@@ -136,13 +143,16 @@ fn live_scan_accounts_hardlinks_skips_symlinks_and_is_deterministic() {
     assert_eq!(top_dirs, vec!["links", "notes"]);
     assert_eq!(report.largest_files[0].path, "big.bin");
     assert!(!report.largest_files[0].hardlink_duplicate);
-    let hardlink_entry = report
-        .largest_files
-        .iter()
-        .find(|file| file.path == "links/hard_big.bin")
-        .expect("hardlink entry in largest files");
-    assert!(hardlink_entry.hardlink_duplicate);
-    assert_eq!(hardlink_entry.allocated_bytes, 0);
+    #[cfg(unix)]
+    {
+        let hardlink_entry = report
+            .largest_files
+            .iter()
+            .find(|file| file.path == "links/hard_big.bin")
+            .expect("hardlink entry in largest files");
+        assert!(hardlink_entry.hardlink_duplicate);
+        assert_eq!(hardlink_entry.allocated_bytes, 0);
+    }
 
     // Identical inputs produce an identical report (deterministic ordering).
     let again = scan_directory(&fixture.root, &opts).expect("rescan");
@@ -354,6 +364,7 @@ fn reclaim_simulator_projects_retention_cleanup_tier_cost_and_fill() {
     let outside = work.join("outside.txt");
     write(&cleanup_root.join("one.bin"), &doc_bytes(20, 100));
     write(&cleanup_root.join("two.bin"), &doc_bytes(21, 200));
+    #[cfg(unix)]
     fs::hard_link(cleanup_root.join("one.bin"), cleanup_root.join("alias.bin")).expect("hardlink");
     write(&outside, &doc_bytes(22, 400));
     #[cfg(unix)]
@@ -383,12 +394,14 @@ fn reclaim_simulator_projects_retention_cleanup_tier_cost_and_fill() {
     let mut candidates = vec![
         CleanupCandidate::new("one.bin", "candidate"),
         CleanupCandidate::new("two.bin", "candidate"),
-        CleanupCandidate::new("alias.bin", "hardlink alias"),
         CleanupCandidate::new("missing.bin", "gone"),
         CleanupCandidate::new(outside.display().to_string(), "outside"),
     ];
     #[cfg(unix)]
-    candidates.push(CleanupCandidate::new("link.out", "symlink"));
+    {
+        candidates.push(CleanupCandidate::new("alias.bin", "hardlink alias"));
+        candidates.push(CleanupCandidate::new("link.out", "symlink"));
+    }
     let options = ReclaimOptions {
         retention: RetentionPolicy {
             keep_latest: Some(1),
@@ -420,23 +433,29 @@ fn reclaim_simulator_projects_retention_cleanup_tier_cost_and_fill() {
 
     assert_eq!(
         report.cleanup.total_candidates,
-        if cfg!(unix) { 6 } else { 5 }
+        if cfg!(unix) { 6 } else { 4 }
     );
-    assert_eq!(report.cleanup.eligible_count, 3);
+    assert_eq!(
+        report.cleanup.eligible_count,
+        if cfg!(unix) { 3 } else { 2 }
+    );
     assert_eq!(report.cleanup.eligible_bytes, 300, "hardlink alias adds 0");
     assert_eq!(report.cleanup.missing_count, 1);
     assert_eq!(
         report.cleanup.rejected_count,
         if cfg!(unix) { 2 } else { 1 }
     );
-    let alias = report
-        .cleanup
-        .candidates
-        .iter()
-        .find(|candidate| candidate.path == "alias.bin")
-        .expect("alias candidate");
-    assert!(alias.hardlink_duplicate);
-    assert_eq!(alias.reclaimable_bytes, 0);
+    #[cfg(unix)]
+    {
+        let alias = report
+            .cleanup
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path == "alias.bin")
+            .expect("alias candidate");
+        assert!(alias.hardlink_duplicate);
+        assert_eq!(alias.reclaimable_bytes, 0);
+    }
     assert!(report
         .cleanup
         .candidates
