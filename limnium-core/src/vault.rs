@@ -629,7 +629,7 @@ impl Vault {
 
     /// Refresh the router's stored-bytes ledger from the vault's slab
     /// replicas (the free-egress allowance base for read routing).
-    fn sync_provider_ledger(&self) {
+    pub(crate) fn sync_provider_ledger(&self) {
         let mut stored: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
         for slab_id in self.store.index.slab_ids() {
             let Some(record) = self.store.index.slab_record(&slab_id) else {

@@ -1,0 +1,713 @@
+//! Local mock S3-compatible server for tests (std TCP only).
+//!
+//! Speaks enough of the S3 REST API for the Limnium S3 transport:
+//! `ListObjectsV2`, `CreateBucket`, `PutObject`, `GetObject` (ranged),
+//! `HeadObject`, `DeleteObject`, multipart uploads, and
+//! `RestoreObject`/`x-amz-restore` polling. Records every request
+//! (method, path, query, headers, body length) so tests can assert
+//! `SigV4` shape and request counts. Failure injection returns a chosen
+//! status for the next N requests to exercise retries.
+
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+/// One request observed by the mock server.
+#[derive(Clone, Debug)]
+pub struct RecordedRequest {
+    pub method: String,
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub body_len: usize,
+    pub authorization: Option<String>,
+    pub content_sha256: Option<String>,
+    pub amz_date: Option<String>,
+    pub range: Option<String>,
+}
+
+impl RecordedRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub fn query(&self, name: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+struct MultipartUpload {
+    bucket: String,
+    key: String,
+    object_class: Option<String>,
+    parts: BTreeMap<u32, Vec<u8>>,
+}
+
+#[derive(Default)]
+struct RestoreState {
+    polls_remaining: u32,
+}
+
+struct MockState {
+    buckets: BTreeSet<String>,
+    objects: BTreeMap<(String, String), Vec<u8>>,
+    object_classes: BTreeMap<(String, String), String>,
+    uploads: BTreeMap<String, MultipartUpload>,
+    restores: BTreeMap<(String, String), RestoreState>,
+    restore_requests: u64,
+    restore_polls_required: u32,
+    next_upload_id: u64,
+    requests: Vec<RecordedRequest>,
+    fail_next: VecDeque<u16>,
+}
+
+/// Handle to a running mock S3 server.
+#[derive(Clone)]
+pub struct MockS3 {
+    endpoint: String,
+    state: Arc<Mutex<MockState>>,
+}
+
+impl MockS3 {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock s3");
+        let addr = listener.local_addr().expect("mock s3 addr");
+        let state = Arc::new(Mutex::new(MockState {
+            buckets: BTreeSet::new(),
+            objects: BTreeMap::new(),
+            object_classes: BTreeMap::new(),
+            uploads: BTreeMap::new(),
+            restores: BTreeMap::new(),
+            restore_requests: 0,
+            restore_polls_required: 1,
+            next_upload_id: 0,
+            requests: Vec::new(),
+            fail_next: VecDeque::new(),
+        }));
+        let thread_state = Arc::clone(&state);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let state = Arc::clone(&thread_state);
+                thread::spawn(move || {
+                    let _ = handle_connection(stream, &state);
+                });
+            }
+        });
+        Self {
+            endpoint: format!("http://{addr}"),
+            state,
+        }
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    pub fn create_bucket(&self, bucket: &str) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .buckets
+            .insert(bucket.to_string());
+    }
+
+    pub fn put_object(&self, bucket: &str, key: &str, bytes: &[u8]) {
+        let mut state = self.state.lock().expect("mock state");
+        state.buckets.insert(bucket.to_string());
+        state
+            .objects
+            .insert((bucket.to_string(), key.to_string()), bytes.to_vec());
+    }
+
+    pub fn put_object_with_class(&self, bucket: &str, key: &str, bytes: &[u8], class: &str) {
+        self.put_object(bucket, key, bytes);
+        self.state
+            .lock()
+            .expect("mock state")
+            .object_classes
+            .insert((bucket.to_string(), key.to_string()), class.to_string());
+    }
+
+    pub fn get_object(&self, bucket: &str, key: &str) -> Option<Vec<u8>> {
+        self.state
+            .lock()
+            .expect("mock state")
+            .objects
+            .get(&(bucket.to_string(), key.to_string()))
+            .cloned()
+    }
+
+    pub fn object_keys(&self, bucket: &str) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("mock state")
+            .objects
+            .keys()
+            .filter(|(b, _)| b == bucket)
+            .map(|(_, k)| k.clone())
+            .collect()
+    }
+
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.state.lock().expect("mock state").requests.clone()
+    }
+
+    pub fn request_count(&self, method: &str) -> usize {
+        self.state
+            .lock()
+            .expect("mock state")
+            .requests
+            .iter()
+            .filter(|request| request.method.eq_ignore_ascii_case(method))
+            .count()
+    }
+
+    pub fn reset_requests(&self) {
+        self.state.lock().expect("mock state").requests.clear();
+    }
+
+    pub fn restore_requests(&self) -> u64 {
+        self.state.lock().expect("mock state").restore_requests
+    }
+
+    pub fn set_restore_polls(&self, polls: u32) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .restore_polls_required = polls;
+    }
+
+    /// Return `status` for the next `count` requests (retry tests).
+    pub fn fail_next(&self, status: u16, count: usize) {
+        let mut state = self.state.lock().expect("mock state");
+        for _ in 0..count {
+            state.fail_next.push_back(status);
+        }
+    }
+
+    /// Remove an object (test setup/breakage).
+    pub fn remove_object(&self, bucket: &str, key: &str) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .objects
+            .remove(&(bucket.to_string(), key.to_string()));
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<MockState>>) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let request = read_request(&mut stream)?;
+    let Some(request) = request else {
+        return Ok(());
+    };
+    let mut state = state.lock().expect("mock state");
+    state.requests.push(request.clone());
+    if let Some(status) = state.fail_next.pop_front() {
+        let body = error_xml(
+            if status == 503 {
+                "SlowDown"
+            } else {
+                "InternalError"
+            },
+            "injected failure",
+        );
+        return respond(&mut stream, status, vec![], &body);
+    }
+    dispatch(&mut stream, &mut state, &request)
+}
+
+fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<RecordedRequest>> {
+    let mut reader = BufReader::new(&mut *stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(None);
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    let content_length = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body)?;
+    }
+    let (path_raw, query_raw) = match target.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (target.as_str(), ""),
+    };
+    let query = query_raw
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((key, value)) => (percent_decode(key), percent_decode(value)),
+            None => (percent_decode(pair), String::new()),
+        })
+        .collect();
+    let header = |name: &str| -> Option<String> {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    Ok(Some(RecordedRequest {
+        method,
+        path: percent_decode(path_raw),
+        query,
+        authorization: header("authorization"),
+        content_sha256: header("x-amz-content-sha256"),
+        amz_date: header("x-amz-date"),
+        range: header("range"),
+        body_len: content_length,
+        body,
+        headers,
+    }))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(value) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+            {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[allow(clippy::too_many_lines)]
+fn dispatch(
+    stream: &mut TcpStream,
+    state: &mut MockState,
+    request: &RecordedRequest,
+) -> std::io::Result<()> {
+    let trimmed = request.path.trim_start_matches('/');
+    let (bucket_raw, key_raw) = match trimmed.split_once('/') {
+        Some((bucket, key)) => (bucket, Some(key)),
+        None => (trimmed, None),
+    };
+    let bucket = percent_decode(bucket_raw);
+    let Some(key_raw) = key_raw else {
+        return dispatch_bucket(stream, state, request, &bucket);
+    };
+    let key = percent_decode(key_raw);
+    let has_uploads = request.query.iter().any(|(name, _)| name == "uploads");
+    let upload_id = request
+        .query
+        .iter()
+        .find(|(name, _)| name == "uploadId")
+        .map(|(_, value)| value.clone());
+    let has_restore = request.query.iter().any(|(name, _)| name == "restore");
+
+    match request.method.as_str() {
+        "POST" if has_uploads => {
+            state.next_upload_id += 1;
+            let id = format!("upload-{}", state.next_upload_id);
+            state.uploads.insert(
+                id.clone(),
+                MultipartUpload {
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                    object_class: request.header("x-amz-storage-class").map(str::to_string),
+                    parts: BTreeMap::new(),
+                },
+            );
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <InitiateMultipartUploadResult><Bucket>{}</Bucket><Key>{}</Key>\
+                 <UploadId>{id}</UploadId></InitiateMultipartUploadResult>",
+                xml_escape(&bucket),
+                xml_escape(&key)
+            );
+            respond(stream, 200, vec![], body.as_bytes())
+        }
+        "PUT" if upload_id.is_some() => {
+            let id = upload_id.expect("checked");
+            let part_number = request
+                .query
+                .iter()
+                .find(|(name, _)| name == "partNumber")
+                .and_then(|(_, value)| value.parse::<u32>().ok())
+                .unwrap_or(0);
+            let Some(upload) = state.uploads.get_mut(&id) else {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml("NoSuchUpload", "unknown upload id"),
+                );
+            };
+            upload.parts.insert(part_number, request.body.clone());
+            let etag = format!("\"part-{part_number}-{}\"", request.body.len());
+            respond(stream, 200, vec![("ETag".to_string(), etag)], &[])
+        }
+        "POST" if upload_id.is_some() => {
+            let id = upload_id.expect("checked");
+            let Some(upload) = state.uploads.remove(&id) else {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml("NoSuchUpload", "unknown upload id"),
+                );
+            };
+            if upload.parts.is_empty() {
+                return respond(
+                    stream,
+                    400,
+                    vec![],
+                    &error_xml("InvalidPart", "no parts supplied"),
+                );
+            }
+            let mut assembled = Vec::new();
+            for bytes in upload.parts.values() {
+                assembled.extend_from_slice(bytes);
+            }
+            state.buckets.insert(upload.bucket.clone());
+            state
+                .objects
+                .insert((upload.bucket.clone(), upload.key.clone()), assembled);
+            if let Some(class) = upload.object_class {
+                state
+                    .object_classes
+                    .insert((upload.bucket.clone(), upload.key.clone()), class);
+            }
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <CompleteMultipartUploadResult><Bucket>{}</Bucket><Key>{}</Key>\
+                 <ETag>\"complete\"</ETag></CompleteMultipartUploadResult>",
+                xml_escape(&upload.bucket),
+                xml_escape(&upload.key)
+            );
+            respond(stream, 200, vec![], body.as_bytes())
+        }
+        "DELETE" if upload_id.is_some() => {
+            let id = upload_id.expect("checked");
+            state.uploads.remove(&id);
+            respond(stream, 204, vec![], &[])
+        }
+        "POST" if has_restore => {
+            if !state.objects.contains_key(&(bucket.clone(), key.clone())) {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml("NoSuchKey", "The specified key does not exist."),
+                );
+            }
+            state.restore_requests += 1;
+            state.restores.insert(
+                (bucket.clone(), key.clone()),
+                RestoreState {
+                    polls_remaining: state.restore_polls_required,
+                },
+            );
+            let mut headers = Vec::new();
+            if state.restore_polls_required == 0 {
+                headers.push((
+                    "x-amz-restore".to_string(),
+                    "ongoing-request=\"false\", expiry-date=\"future\"".to_string(),
+                ));
+            }
+            respond(stream, 202, headers, &[])
+        }
+        "PUT" => {
+            state.buckets.insert(bucket.clone());
+            state
+                .objects
+                .insert((bucket.clone(), key.clone()), request.body.clone());
+            if let Some(class) = request.header("x-amz-storage-class") {
+                state
+                    .object_classes
+                    .insert((bucket.clone(), key.clone()), class.to_string());
+            } else {
+                state.object_classes.remove(&(bucket.clone(), key.clone()));
+            }
+            let etag = format!("\"object-{}\"", request.body.len());
+            respond(stream, 200, vec![("ETag".to_string(), etag)], &[])
+        }
+        "GET" => {
+            if !state.objects.contains_key(&(bucket.clone(), key.clone())) {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml("NoSuchKey", "The specified key does not exist."),
+                );
+            }
+            if is_archive_state(state, &bucket, &key) {
+                return respond(
+                    stream,
+                    403,
+                    vec![],
+                    &error_xml("InvalidObjectState", "object is in an archive tier"),
+                );
+            }
+            let object = state
+                .objects
+                .get(&(bucket.clone(), key.clone()))
+                .cloned()
+                .unwrap_or_default();
+            if let Some(range) = &request.range {
+                let Some((start, end)) = parse_range(range, object.len() as u64) else {
+                    return respond(stream, 416, vec![], &[]);
+                };
+                let start_us = usize::try_from(start).unwrap_or(object.len());
+                let stop_us = usize::try_from(end + 1)
+                    .unwrap_or(object.len())
+                    .min(object.len());
+                if start_us >= object.len() || start_us > stop_us {
+                    return respond(stream, 416, vec![], &[]);
+                }
+                let slice = &object[start_us..stop_us];
+                let content_range = format!(
+                    "bytes {start}-{}/{total}",
+                    stop_us.saturating_sub(1),
+                    total = object.len()
+                );
+                return respond(
+                    stream,
+                    206,
+                    vec![("Content-Range".to_string(), content_range)],
+                    slice,
+                );
+            }
+            respond(stream, 200, vec![], &object)
+        }
+        "HEAD" => {
+            let Some(object) = state.objects.get(&(bucket.clone(), key.clone())).cloned() else {
+                return respond_head(stream, 404, 0, vec![]);
+            };
+            let mut headers = Vec::new();
+            if let Some(restore) = state.restores.get_mut(&(bucket.clone(), key.clone())) {
+                if restore.polls_remaining > 0 {
+                    restore.polls_remaining -= 1;
+                }
+                let value = if restore.polls_remaining > 0 {
+                    "ongoing-request=\"true\"".to_string()
+                } else {
+                    "ongoing-request=\"false\", expiry-date=\"Fri, 21 Dec 2099 00:00:00 GMT\""
+                        .to_string()
+                };
+                headers.push(("x-amz-restore".to_string(), value));
+            }
+            respond_head(stream, 200, object.len(), headers)
+        }
+        "DELETE" => {
+            state.objects.remove(&(bucket.clone(), key.clone()));
+            state.object_classes.remove(&(bucket.clone(), key.clone()));
+            state.restores.remove(&(bucket.clone(), key.clone()));
+            respond(stream, 204, vec![], &[])
+        }
+        _ => respond(
+            stream,
+            400,
+            vec![],
+            &error_xml("InvalidRequest", "unsupported method"),
+        ),
+    }
+}
+
+fn is_archive_state(state: &MockState, bucket: &str, key: &str) -> bool {
+    let class = state
+        .object_classes
+        .get(&(bucket.to_string(), key.to_string()))
+        .map(|class| class.to_ascii_uppercase());
+    let archive = matches!(class.as_deref(), Some("GLACIER" | "DEEP_ARCHIVE"));
+    if !archive {
+        return false;
+    }
+    // Blocked until a restore job has completed (polls_remaining == 0).
+    state
+        .restores
+        .get(&(bucket.to_string(), key.to_string()))
+        .is_none_or(|restore| restore.polls_remaining != 0)
+}
+
+fn dispatch_bucket(
+    stream: &mut TcpStream,
+    state: &mut MockState,
+    request: &RecordedRequest,
+    bucket: &str,
+) -> std::io::Result<()> {
+    match request.method.as_str() {
+        "PUT" => {
+            state.buckets.insert(bucket.to_string());
+            respond(stream, 200, vec![], &[])
+        }
+        "GET" => {
+            if !state.buckets.contains(bucket) {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml("NoSuchBucket", "The specified bucket does not exist."),
+                );
+            }
+            let prefix = request.query("prefix").unwrap_or("");
+            let mut contents = String::new();
+            let mut count = 0usize;
+            for ((obj_bucket, key), bytes) in &state.objects {
+                if obj_bucket != bucket || !key.starts_with(prefix) {
+                    continue;
+                }
+                count += 1;
+                let _ = write!(
+                    contents,
+                    "<Contents><Key>{}</Key><Size>{}</Size></Contents>",
+                    xml_escape(key),
+                    bytes.len()
+                );
+            }
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                 <Name>{}</Name><Prefix>{}</Prefix><KeyCount>{count}</KeyCount>\
+                 <IsTruncated>false</IsTruncated>{contents}</ListBucketResult>",
+                xml_escape(bucket),
+                xml_escape(prefix)
+            );
+            respond(stream, 200, vec![], body.as_bytes())
+        }
+        "HEAD" => {
+            if state.buckets.contains(bucket) {
+                respond_head(stream, 200, 0, vec![])
+            } else {
+                respond_head(stream, 404, 0, vec![])
+            }
+        }
+        _ => respond(
+            stream,
+            400,
+            vec![],
+            &error_xml("InvalidRequest", "unsupported bucket method"),
+        ),
+    }
+}
+
+fn parse_range(value: &str, total: u64) -> Option<(u64, u64)> {
+    let spec = value.trim().strip_prefix("bytes=")?;
+    let (start, end) = spec.split_once('-')?;
+    let start: u64 = start.parse().ok()?;
+    let end: u64 = end.parse().ok()?;
+    if start >= total || start > end {
+        return None;
+    }
+    Some((start, end.min(total.saturating_sub(1))))
+}
+
+fn error_xml(code: &str, message: &str) -> Vec<u8> {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <Error><Code>{}</Code><Message>{}</Message></Error>",
+        xml_escape(code),
+        xml_escape(message)
+    )
+    .into_bytes()
+}
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        416 => "Range Not Satisfiable",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: u16,
+    mut headers: Vec<(String, String)>,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        reason(status),
+        body.len()
+    );
+    for (name, value) in headers.drain(..) {
+        let _ = write!(head, "{name}: {value}\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
+fn respond_head(
+    stream: &mut TcpStream,
+    status: u16,
+    content_length: usize,
+    mut headers: Vec<(String, String)>,
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Length: {content_length}\r\nConnection: close\r\n",
+        reason(status)
+    );
+    for (name, value) in headers.drain(..) {
+        let _ = write!(head, "{name}: {value}\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.flush()
+}

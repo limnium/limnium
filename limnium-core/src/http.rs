@@ -83,6 +83,18 @@ impl Endpoint {
             format!("{}{}", self.base_path, path)
         }
     }
+
+    /// Value sent in the `Host` header (signed by S3 `SigV4`).
+    #[must_use]
+    pub fn host_header(&self) -> &str {
+        &self.host_header
+    }
+
+    /// Whether the endpoint URL carried a path prefix.
+    #[must_use]
+    pub fn has_base_path(&self) -> bool {
+        !self.base_path.is_empty()
+    }
 }
 
 fn parse_authority(authority: &str) -> Result<(String, u16)> {
@@ -242,6 +254,34 @@ impl HttpClient {
         self.request("POST", path, &headers, Some(body))
     }
 
+    /// Generic request with explicit method, headers, and optional body
+    /// (used by the S3 transport for signed DELETE/HEAD/POST calls).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError`] on connection, protocol, or I/O failure.
+    pub fn send(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse> {
+        self.request(method, path, headers, body)
+    }
+
+    /// Value sent in the `Host` header for this endpoint.
+    #[must_use]
+    pub fn host_header(&self) -> &str {
+        self.endpoint.host_header()
+    }
+
+    /// Whether the endpoint URL carried a path prefix.
+    #[must_use]
+    pub fn has_base_path(&self) -> bool {
+        self.endpoint.has_base_path()
+    }
+
     fn request(
         &self,
         method: &str,
@@ -284,14 +324,14 @@ impl HttpClient {
 
         self.requests.fetch_add(1, Ordering::Relaxed);
         let mut reader = BufReader::new(stream);
-        let response = read_response(&mut reader)?;
+        let response = read_response(&mut reader, method != "HEAD")?;
         self.bytes_in
             .fetch_add(response.body.len() as u64, Ordering::Relaxed);
         Ok(response)
     }
 }
 
-fn read_response(reader: &mut impl BufRead) -> Result<HttpResponse> {
+fn read_response(reader: &mut impl BufRead, expect_body: bool) -> Result<HttpResponse> {
     let mut status_line = String::new();
     if reader.read_line(&mut status_line)? == 0 {
         return Err(VaultError::Corrupt(
@@ -334,7 +374,10 @@ fn read_response(reader: &mut impl BufRead) -> Result<HttpResponse> {
     };
     let chunked =
         header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let body = if chunked {
+    let body = if !expect_body {
+        // HEAD responses advertise Content-Length but carry no body.
+        Vec::new()
+    } else if chunked {
         read_chunked_body(reader)?
     } else if let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok()) {
         let mut buf = vec![0u8; len];

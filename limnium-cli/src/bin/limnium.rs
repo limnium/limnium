@@ -163,6 +163,64 @@ enum RedundancyAction {
     },
 }
 
+/// S3-compatible transport options shared by `provider add`, `provider
+/// setup` (#89).
+#[derive(Clone, Debug, Default, clap::Args)]
+struct S3AddArgs {
+    /// S3-compatible endpoint URL (`http://host:port`: AWS S3, B2, R2,
+    /// `MinIO`, Ceph RGW, Garage). HTTPS terminates at a local proxy.
+    #[arg(long = "s3-endpoint")]
+    endpoint: Option<String>,
+    /// Bucket name (required with `--s3-endpoint`).
+    #[arg(long)]
+    bucket: Option<String>,
+    /// Signing region (default `us-east-1`).
+    #[arg(long)]
+    region: Option<String>,
+    /// Key prefix inside the bucket (e.g. `limnium/slabs/`).
+    #[arg(long)]
+    prefix: Option<String>,
+    /// Environment variable holding the access key id
+    /// (default `AWS_ACCESS_KEY_ID`).
+    #[arg(long = "access-key-env")]
+    access_key_env: Option<String>,
+    /// Environment variable holding the secret access key
+    /// (default `AWS_SECRET_ACCESS_KEY`).
+    #[arg(long = "secret-key-env")]
+    secret_key_env: Option<String>,
+    /// Environment variable holding a session token.
+    #[arg(long = "session-token-env")]
+    session_token_env: Option<String>,
+    /// AWS-style INI credentials file (only the path is stored).
+    #[arg(long = "credentials-file")]
+    credentials_file: Option<PathBuf>,
+    /// Profile inside `--credentials-file` (default `default`/`AWS_PROFILE`).
+    #[arg(long = "credentials-profile")]
+    credentials_profile: Option<String>,
+    /// S3 storage class for PUTs (`STANDARD`, `GLACIER_IR`, `GLACIER`,
+    /// `DEEP_ARCHIVE`).
+    #[arg(long = "s3-object-class")]
+    object_class: Option<String>,
+    /// Attempts per request for retryable failures (default 3).
+    #[arg(long = "max-attempts")]
+    max_attempts: Option<u32>,
+    /// Base retry delay in milliseconds (default 200).
+    #[arg(long = "retry-delay-ms")]
+    retry_delay_ms: Option<u64>,
+    /// Objects at or above this size use multipart upload.
+    #[arg(long = "multipart-threshold")]
+    multipart_threshold: Option<u64>,
+    /// Multipart part size in bytes.
+    #[arg(long = "part-size")]
+    part_size: Option<u64>,
+    /// `HeadObject` restore polls per read for archive classes (default 1).
+    #[arg(long = "restore-poll-attempts")]
+    restore_poll_attempts: Option<u32>,
+    /// Delay between archive restore polls in milliseconds.
+    #[arg(long = "restore-poll-interval-ms")]
+    restore_poll_interval_ms: Option<u64>,
+}
+
 #[derive(Clone, Subcommand)]
 enum ProviderAction {
     /// Add or replace a provider endpoint in `<vault>/providers.json`.
@@ -185,6 +243,8 @@ enum ProviderAction {
         /// Allow cold/archive replicas in routed reads.
         #[arg(long)]
         allow_archive: bool,
+        #[command(flatten)]
+        s3: S3AddArgs,
     },
     /// List configured providers, read counters, and the egress ledger.
     List,
@@ -194,6 +254,98 @@ enum ProviderAction {
         /// Provider ids to place replicas on (repeatable or comma-separated).
         #[arg(long = "providers", value_delimiter = ',')]
         providers: Vec<String>,
+    },
+    /// Test connectivity and credentials for a configured provider (#90).
+    Test {
+        /// Provider id from providers.json.
+        #[arg(long)]
+        id: String,
+        /// Round-trip a tiny probe object (PUT + HEAD + DELETE).
+        #[arg(long)]
+        write_probe: bool,
+    },
+    /// Validate the bucket/key layout, optionally creating the bucket (#90).
+    Bootstrap {
+        /// Provider id from providers.json.
+        #[arg(long)]
+        id: String,
+        /// Create the bucket/directory when it does not exist.
+        #[arg(long)]
+        create_bucket: bool,
+    },
+    /// Upload/sync missing slabs with cost preview, dry-run, progress,
+    /// resume, and a failure report (#90).
+    Sync {
+        /// Provider ids to sync to (repeatable or comma-separated;
+        /// default: every configured provider).
+        #[arg(long = "providers", value_delimiter = ',')]
+        providers: Vec<String>,
+        /// Preview planned uploads and projected cost; upload nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Disable remote listing/resume (force upload of unrecorded slabs).
+        #[arg(long = "no-resume")]
+        no_resume: bool,
+        /// Allow syncing slabs to a retrieval-class (cold) provider.
+        #[arg(long)]
+        allow_archive: bool,
+        /// Cap uploads for this run (rerun to continue).
+        #[arg(long)]
+        max_objects: Option<usize>,
+        /// Optional upload rate limit in bytes per second.
+        #[arg(long = "bytes-per-second")]
+        bytes_per_second: Option<u64>,
+    },
+    /// One-command onboarding: add endpoint, test connection, bootstrap
+    /// bucket/layout, initial sync, optional schedule (#90).
+    Setup {
+        /// Provider id matching a price-book row (`b2`, `r2`, custom).
+        #[arg(long)]
+        id: String,
+        /// Local directory object-store root.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Plain-HTTP range endpoint base URL.
+        #[arg(long)]
+        url: Option<String>,
+        /// Tie-break latency in milliseconds (default 0).
+        #[arg(long)]
+        latency_ms: Option<u32>,
+        /// Routing storage-class override (`hot` | `warm` | `cold`).
+        #[arg(long)]
+        storage_class: Option<String>,
+        #[command(flatten)]
+        s3: S3AddArgs,
+        /// Create the bucket if it does not exist.
+        #[arg(long)]
+        create_bucket: bool,
+        /// Skip the connection test.
+        #[arg(long)]
+        no_test: bool,
+        /// Skip the initial sync.
+        #[arg(long)]
+        no_sync: bool,
+        /// Round-trip a probe object during the connection test.
+        #[arg(long)]
+        write_probe: bool,
+        /// Preview only: perform no uploads.
+        #[arg(long)]
+        dry_run: bool,
+        /// Disable remote listing/resume during the initial sync.
+        #[arg(long = "no-resume")]
+        no_resume: bool,
+        /// Enable scheduled cloud sync in daemon.json for this provider.
+        #[arg(long)]
+        schedule: bool,
+        /// Allow syncing slabs to a retrieval-class (cold) provider.
+        #[arg(long)]
+        allow_archive: bool,
+        /// Cap uploads for the initial sync.
+        #[arg(long)]
+        max_objects: Option<usize>,
+        /// Optional upload rate limit in bytes per second.
+        #[arg(long = "bytes-per-second")]
+        bytes_per_second: Option<u64>,
     },
 }
 
@@ -349,6 +501,7 @@ struct AnomaliesArgs {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// Create the vault if it does not exist.
     Init {
@@ -774,6 +927,25 @@ enum Cmd {
         /// Ed25519 signing identity (PKCS#8 PEM) for daemon snapshots.
         #[arg(long)]
         signing_key: Option<PathBuf>,
+        /// Sync slabs to these provider ids after each snapshot/prune
+        /// (repeatable or comma-separated) (#90).
+        #[arg(long = "cloud-sync-providers", value_delimiter = ',')]
+        cloud_sync_providers: Vec<String>,
+        /// Disable scheduled cloud sync.
+        #[arg(long = "clear-cloud-sync")]
+        clear_cloud_sync: bool,
+        /// Cap uploads per scheduled cloud sync run.
+        #[arg(long = "cloud-sync-max-objects")]
+        cloud_sync_max_objects: Option<usize>,
+        /// Rate limit scheduled cloud sync in bytes per second.
+        #[arg(long = "cloud-sync-bytes-per-second")]
+        cloud_sync_bytes_per_second: Option<u64>,
+        /// Disable remote listing/resume for scheduled cloud sync.
+        #[arg(long = "cloud-sync-no-resume")]
+        cloud_sync_no_resume: bool,
+        /// Allow scheduled sync to retrieval-class (cold) providers.
+        #[arg(long = "cloud-sync-allow-archive")]
+        cloud_sync_allow_archive: bool,
         /// Show the current schedule.
         #[arg(long)]
         list: bool,
@@ -1669,7 +1841,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Export { action } => export_cmd(vault_dir, action),
         command @ Cmd::Verify { .. } => verify_cmd_args(vault_dir, &command, identity),
         Cmd::Providers(args) => providers_cmd(&args),
-        Cmd::Provider { action } => provider_cmd(vault_dir, action),
+        Cmd::Provider { action } => provider_cmd(vault_dir, action, json),
         Cmd::Costs => costs_cmd(vault_dir),
         Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action),
         Cmd::Parity { action } => parity_cmd(vault_dir, action),
@@ -1683,6 +1855,12 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             remove_source,
             rpo,
             signing_key,
+            cloud_sync_providers,
+            clear_cloud_sync,
+            cloud_sync_max_objects,
+            cloud_sync_bytes_per_second,
+            cloud_sync_no_resume,
+            cloud_sync_allow_archive,
             list,
         } => schedule(
             vault_dir,
@@ -1692,6 +1870,14 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             signing_key,
             identity,
             list,
+            &ScheduleCloudArgs {
+                providers: cloud_sync_providers,
+                clear: clear_cloud_sync,
+                max_objects: cloud_sync_max_objects,
+                bytes_per_second: cloud_sync_bytes_per_second,
+                no_resume: cloud_sync_no_resume,
+                allow_archive: cloud_sync_allow_archive,
+            },
         ),
         Cmd::Daemon { action } => daemon_service(vault_dir, action),
         Cmd::Policy { action } => policy_cmd(vault_dir, &action),
@@ -1786,14 +1972,49 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             remove_source,
             rpo,
             signing_key,
+            cloud_sync_providers,
+            clear_cloud_sync,
+            cloud_sync_max_objects,
+            cloud_sync_bytes_per_second,
+            cloud_sync_no_resume,
+            cloud_sync_allow_archive,
             ..
-        } => schedule_daemon_request(
-            source.as_deref(),
-            remove_source.as_deref(),
-            rpo.as_deref(),
-            signing_key.as_deref(),
-        )
-        .map_err(|message| format!("error: {message}")),
+        } => {
+            let cloud_touched = !cloud_sync_providers.is_empty()
+                || *clear_cloud_sync
+                || cloud_sync_max_objects.is_some()
+                || cloud_sync_bytes_per_second.is_some()
+                || *cloud_sync_no_resume
+                || *cloud_sync_allow_archive;
+            if cloud_touched {
+                if source.is_some()
+                    || remove_source.is_some()
+                    || rpo.is_some()
+                    || signing_key.is_some()
+                {
+                    return Err(
+                        "error: cloud sync schedule options cannot be combined with \
+                         --source/--remove-source/--rpo/--signing-key over daemon IPC"
+                            .to_string(),
+                    );
+                }
+                return Ok(Request::CloudSyncSchedule {
+                    enabled: !clear_cloud_sync,
+                    providers: cloud_sync_providers.clone(),
+                    max_objects_per_run: *cloud_sync_max_objects,
+                    bytes_per_second: *cloud_sync_bytes_per_second,
+                    resume: Some(!cloud_sync_no_resume),
+                    allow_archive: Some(*cloud_sync_allow_archive),
+                });
+            }
+            schedule_daemon_request(
+                source.as_deref(),
+                remove_source.as_deref(),
+                rpo.as_deref(),
+                signing_key.as_deref(),
+            )
+            .map_err(|message| format!("error: {message}"))
+        }
         Cmd::Consolidate {
             action: ConsolidateAction::Analyze { seqs, min_jaccard },
         } => Ok(Request::Analyze {
@@ -2260,6 +2481,28 @@ fn schedule_daemon_request(
     })
 }
 
+/// Cloud sync fields for `limnium schedule` (#90).
+struct ScheduleCloudArgs {
+    providers: Vec<String>,
+    clear: bool,
+    max_objects: Option<usize>,
+    bytes_per_second: Option<u64>,
+    no_resume: bool,
+    allow_archive: bool,
+}
+
+impl ScheduleCloudArgs {
+    fn touched(&self) -> bool {
+        !self.providers.is_empty()
+            || self.clear
+            || self.max_objects.is_some()
+            || self.bytes_per_second.is_some()
+            || self.no_resume
+            || self.allow_archive
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn schedule(
     vault_dir: &Path,
     source: Option<PathBuf>,
@@ -2268,6 +2511,7 @@ fn schedule(
     signing_key: Option<PathBuf>,
     identity: Option<&Path>,
     list: bool,
+    cloud: &ScheduleCloudArgs,
 ) -> CmdResult {
     Vault::open(vault_dir)?;
     let mut cfg = DaemonConfig::load(vault_dir)?;
@@ -2276,7 +2520,8 @@ fn schedule(
             && remove_source.is_none()
             && rpo.is_none()
             && signing_key.is_none()
-            && identity.is_none());
+            && identity.is_none()
+            && !cloud.touched());
     if let Some(path) = signing_key {
         // Validate the identity before persisting its path.
         SigningIdentity::load(&path)?;
@@ -2323,6 +2568,42 @@ fn schedule(
     if let Some(rpo_text) = rpo {
         cfg.set_rpo(config::parse_rpo(&rpo_text)?);
     }
+    if cloud.clear {
+        cfg.set_cloud_sync(None);
+    } else if cloud.touched() {
+        let mut next = cfg.cloud_sync.clone().unwrap_or_default();
+        if !cloud.providers.is_empty() {
+            let provider_config = limnium_core::provider_route::ProviderConfig::load(vault_dir)?;
+            for provider in &cloud.providers {
+                if provider_config.endpoint(provider).is_none() {
+                    return Err(limnium_core::VaultError::Corrupt(format!(
+                        "provider `{provider}` is not configured in providers.json"
+                    )));
+                }
+            }
+            next.providers.clone_from(&cloud.providers);
+        }
+        if next.providers.is_empty() {
+            return Err(limnium_core::VaultError::Corrupt(
+                "--cloud-sync-providers is required to enable scheduled cloud sync".to_string(),
+            ));
+        }
+        next.enabled = true;
+        next.after_snapshot = true;
+        if let Some(max_objects) = cloud.max_objects {
+            next.max_objects_per_run = Some(max_objects);
+        }
+        if let Some(rate) = cloud.bytes_per_second {
+            next.bytes_per_second = Some(rate);
+        }
+        if cloud.no_resume {
+            next.resume = false;
+        }
+        if cloud.allow_archive {
+            next.allow_archive = true;
+        }
+        cfg.set_cloud_sync(Some(next));
+    }
     cfg.save(vault_dir)?;
     if show {
         let value = serde_json::to_value(&cfg)
@@ -2332,6 +2613,7 @@ fn schedule(
     Ok(serde_json::json!({
         "sources": cfg.sources.len(),
         "rpo_secs": cfg.rpo_secs,
+        "cloud_sync": cfg.cloud_sync,
     }))
 }
 
@@ -2486,7 +2768,8 @@ fn providers_cmd(args: &ProvidersArgs) -> CmdResult {
     serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
 }
 
-fn provider_cmd(vault_dir: &Path, action: ProviderAction) -> CmdResult {
+#[allow(clippy::too_many_lines)]
+fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResult {
     match action {
         ProviderAction::Add {
             id,
@@ -2495,11 +2778,13 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction) -> CmdResult {
             latency_ms,
             storage_class,
             allow_archive,
+            s3,
         } => provider_add_cmd(
             vault_dir,
             &id,
             dir.as_deref(),
             url.as_deref(),
+            &s3,
             latency_ms.unwrap_or(0),
             storage_class.as_deref(),
             allow_archive,
@@ -2527,18 +2812,314 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction) -> CmdResult {
                     .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
             })
         }
+        ProviderAction::Test { id, write_probe } => {
+            let config = limnium_core::provider_route::ProviderConfig::load(vault_dir)?;
+            config.validate()?;
+            let endpoint = config.endpoint(&id).cloned().ok_or_else(|| {
+                limnium_core::VaultError::Corrupt(format!(
+                    "provider `{id}` is not configured in providers.json"
+                ))
+            })?;
+            let report =
+                limnium_core::cloud::test_provider_endpoint(vault_dir, &endpoint, write_probe)?;
+            to_json(report)
+        }
+        ProviderAction::Bootstrap { id, create_bucket } => {
+            let config = limnium_core::provider_route::ProviderConfig::load(vault_dir)?;
+            config.validate()?;
+            let endpoint = config.endpoint(&id).cloned().ok_or_else(|| {
+                limnium_core::VaultError::Corrupt(format!(
+                    "provider `{id}` is not configured in providers.json"
+                ))
+            })?;
+            let report =
+                limnium_core::cloud::bootstrap_provider(vault_dir, &endpoint, create_bucket)?;
+            if !report.layout_ok {
+                return Err(limnium_core::VaultError::Corrupt(format!(
+                    "layout validation failed for provider `{id}`: {}",
+                    report.warnings.join("; ")
+                )));
+            }
+            to_json(report)
+        }
+        ProviderAction::Sync {
+            providers,
+            dry_run,
+            no_resume,
+            allow_archive,
+            max_objects,
+            bytes_per_second,
+        } => {
+            let options = limnium_core::cloud::CloudSyncOptions {
+                providers,
+                dry_run,
+                resume: !no_resume,
+                allow_archive,
+                max_objects,
+                bytes_per_second,
+            };
+            with_vault(vault_dir, |vault| -> CmdResult {
+                if !json && !options.dry_run {
+                    let preview_options = limnium_core::cloud::CloudSyncOptions {
+                        dry_run: true,
+                        ..options.clone()
+                    };
+                    if let Ok(preview) =
+                        limnium_core::cloud::cloud_sync(vault, &preview_options, &mut |_| {})
+                    {
+                        print_sync_preview_stderr(&preview);
+                    }
+                }
+                let mut progress = |event: &limnium_core::cloud::CloudSyncProgress| {
+                    if !json {
+                        eprintln!(
+                            "  ↑ {} {} ({}) [{}/{}]",
+                            event.provider,
+                            event.object,
+                            fmt_bytes(event.bytes),
+                            event.index,
+                            event.total
+                        );
+                    }
+                };
+                let report = limnium_core::cloud::cloud_sync(vault, &options, &mut progress)?;
+                to_json(report)
+            })
+        }
+        ProviderAction::Setup {
+            id,
+            dir,
+            url,
+            latency_ms,
+            storage_class,
+            s3,
+            create_bucket,
+            no_test,
+            no_sync,
+            write_probe,
+            dry_run,
+            no_resume,
+            schedule,
+            allow_archive,
+            max_objects,
+            bytes_per_second,
+        } => {
+            let transport = build_provider_transport(&id, dir.as_deref(), url.as_deref(), &s3)?;
+            let latency = latency_ms.unwrap_or(0);
+            with_vault(vault_dir, |vault| -> CmdResult {
+                let config = apply_provider_endpoint(
+                    vault,
+                    &id,
+                    transport,
+                    latency,
+                    storage_class.as_deref(),
+                    allow_archive,
+                )?;
+                let endpoint = config.endpoint(&id).cloned().ok_or_else(|| {
+                    limnium_core::VaultError::Corrupt(format!("provider `{id}` missing after add"))
+                })?;
+                let bootstrap = if matches!(
+                    endpoint.transport,
+                    limnium_core::provider_route::ProviderTransport::Http { .. }
+                ) {
+                    None
+                } else {
+                    let report = limnium_core::cloud::bootstrap_provider(
+                        vault.dir(),
+                        &endpoint,
+                        create_bucket,
+                    )?;
+                    if !report.layout_ok {
+                        return Err(limnium_core::VaultError::Corrupt(format!(
+                            "layout validation failed for provider `{id}`: {}",
+                            report.warnings.join("; ")
+                        )));
+                    }
+                    Some(report)
+                };
+                let test = if no_test {
+                    None
+                } else {
+                    Some(limnium_core::cloud::test_provider_endpoint(
+                        vault.dir(),
+                        &endpoint,
+                        write_probe,
+                    )?)
+                };
+                let mut sync_report = None;
+                if !no_sync {
+                    let options = limnium_core::cloud::CloudSyncOptions {
+                        providers: vec![id.clone()],
+                        dry_run,
+                        resume: !no_resume,
+                        allow_archive,
+                        max_objects,
+                        bytes_per_second,
+                    };
+                    if !json && !options.dry_run {
+                        let preview_options = limnium_core::cloud::CloudSyncOptions {
+                            dry_run: true,
+                            ..options.clone()
+                        };
+                        if let Ok(preview) =
+                            limnium_core::cloud::cloud_sync(vault, &preview_options, &mut |_| {})
+                        {
+                            print_sync_preview_stderr(&preview);
+                        }
+                    }
+                    let mut progress = |event: &limnium_core::cloud::CloudSyncProgress| {
+                        if !json {
+                            eprintln!(
+                                "  ↑ {} {} ({}) [{}/{}]",
+                                event.provider,
+                                event.object,
+                                fmt_bytes(event.bytes),
+                                event.index,
+                                event.total
+                            );
+                        }
+                    };
+                    let report = limnium_core::cloud::cloud_sync(vault, &options, &mut progress)?;
+                    sync_report = Some(report);
+                }
+                let mut scheduled = false;
+                if schedule {
+                    let mut daemon = DaemonConfig::load(vault.dir())?;
+                    let mut next = daemon.cloud_sync.clone().unwrap_or_default();
+                    if !next.providers.contains(&id) {
+                        next.providers.push(id.clone());
+                    }
+                    next.enabled = true;
+                    next.after_snapshot = true;
+                    next.resume = !no_resume;
+                    if allow_archive {
+                        next.allow_archive = true;
+                    }
+                    if max_objects.is_some() {
+                        next.max_objects_per_run = max_objects;
+                    }
+                    if bytes_per_second.is_some() {
+                        next.bytes_per_second = bytes_per_second;
+                    }
+                    daemon.set_cloud_sync(Some(next));
+                    daemon.save(vault.dir())?;
+                    scheduled = true;
+                }
+                Ok(serde_json::json!({
+                    "provider": endpoint,
+                    "test": test,
+                    "bootstrap": bootstrap,
+                    "sync": sync_report,
+                    "scheduled": scheduled,
+                    "config": config,
+                }))
+            })
+        }
     }
 }
 
-fn provider_add_cmd(
-    vault_dir: &Path,
-    id: &str,
+fn build_s3_transport(
+    s3: &S3AddArgs,
+) -> Result<Option<limnium_core::provider_route::ProviderTransport>, limnium_core::VaultError> {
+    use limnium_core::s3::{
+        S3CredentialRef, S3RestoreConfig, S3Transport, DEFAULT_MAX_ATTEMPTS,
+        DEFAULT_MULTIPART_THRESHOLD, DEFAULT_PART_SIZE, DEFAULT_REGION, DEFAULT_RETRY_DELAY_MS,
+    };
+    let Some(endpoint) = &s3.endpoint else {
+        return Ok(None);
+    };
+    let bucket = s3.bucket.clone().ok_or_else(|| {
+        limnium_core::VaultError::Corrupt("--bucket is required with --s3-endpoint".to_string())
+    })?;
+    let mut credentials = S3CredentialRef::default();
+    if let Some(env) = &s3.access_key_env {
+        credentials.access_key_env.clone_from(env);
+    }
+    if let Some(env) = &s3.secret_key_env {
+        credentials.secret_key_env.clone_from(env);
+    }
+    if let Some(env) = &s3.session_token_env {
+        credentials.session_token_env = Some(env.clone());
+    }
+    credentials
+        .credentials_file
+        .clone_from(&s3.credentials_file);
+    credentials.profile.clone_from(&s3.credentials_profile);
+    let restore = if s3.restore_poll_attempts.is_some() || s3.restore_poll_interval_ms.is_some() {
+        let mut restore = S3RestoreConfig::default();
+        if let Some(attempts) = s3.restore_poll_attempts {
+            restore.poll_attempts = attempts;
+        }
+        if let Some(interval) = s3.restore_poll_interval_ms {
+            restore.poll_interval_ms = interval;
+        }
+        Some(restore)
+    } else {
+        None
+    };
+    let transport = S3Transport {
+        endpoint: endpoint.clone(),
+        bucket,
+        region: s3
+            .region
+            .clone()
+            .unwrap_or_else(|| DEFAULT_REGION.to_string()),
+        prefix: s3.prefix.clone().unwrap_or_default(),
+        path_style: true,
+        object_class: s3.object_class.clone(),
+        credentials,
+        max_attempts: s3.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS),
+        retry_delay_ms: s3.retry_delay_ms.unwrap_or(DEFAULT_RETRY_DELAY_MS),
+        multipart_threshold: s3
+            .multipart_threshold
+            .unwrap_or(DEFAULT_MULTIPART_THRESHOLD),
+        part_size: s3.part_size.unwrap_or(DEFAULT_PART_SIZE),
+        restore,
+    };
+    transport.validate().map_err(|error| {
+        limnium_core::VaultError::Corrupt(format!("invalid S3 transport: {error}"))
+    })?;
+    Ok(Some(limnium_core::provider_route::ProviderTransport::S3(
+        transport,
+    )))
+}
+
+fn build_provider_transport(
+    _id: &str,
     dir: Option<&Path>,
     url: Option<&str>,
+    s3: &S3AddArgs,
+) -> Result<limnium_core::provider_route::ProviderTransport, limnium_core::VaultError> {
+    let s3_transport = build_s3_transport(s3)?;
+    match (dir, url, s3_transport) {
+        (Some(root), None, None) => Ok(limnium_core::provider_route::ProviderTransport::LocalDir {
+            root: root.to_path_buf(),
+        }),
+        (None, Some(base_url), None) => {
+            if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+                return Err(limnium_core::VaultError::Corrupt(format!(
+                    "provider URL must start with http://: {base_url}"
+                )));
+            }
+            Ok(limnium_core::provider_route::ProviderTransport::Http {
+                base_url: base_url.to_string(),
+            })
+        }
+        (None, None, Some(transport)) => Ok(transport),
+        _ => Err(limnium_core::VaultError::Corrupt(
+            "provider needs exactly one of --dir, --url, or --s3-endpoint/--bucket".to_string(),
+        )),
+    }
+}
+
+fn apply_provider_endpoint(
+    vault: &mut Vault,
+    id: &str,
+    transport: limnium_core::provider_route::ProviderTransport,
     latency_ms: u32,
     storage_class: Option<&str>,
     allow_archive: bool,
-) -> CmdResult {
+) -> Result<limnium_core::provider_route::ProviderConfig, limnium_core::VaultError> {
     let class = storage_class
         .map(|text| {
             limnium_core::cost::StorageClass::parse(text).ok_or_else(|| {
@@ -2548,51 +3129,71 @@ fn provider_add_cmd(
             })
         })
         .transpose()?;
-    let transport = match (dir, url) {
-        (Some(root), None) => limnium_core::provider_route::ProviderTransport::LocalDir {
-            root: root.to_path_buf(),
-        },
-        (None, Some(base_url)) => {
-            if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-                return Err(limnium_core::VaultError::Corrupt(format!(
-                    "provider URL must start with http://: {base_url}"
-                )));
-            }
-            limnium_core::provider_route::ProviderTransport::Http {
-                base_url: base_url.to_string(),
-            }
-        }
-        _ => {
-            return Err(limnium_core::VaultError::Corrupt(
-                "provider add needs exactly one of --dir or --url".to_string(),
-            ));
-        }
-    };
-    let cost = limnium_core::cost::CostConfig::load(vault_dir)?;
+    let cost = limnium_core::cost::CostConfig::load(vault.dir())?;
     if cost.price_book().provider(id).is_none() {
         return Err(limnium_core::VaultError::Corrupt(format!(
             "unknown provider `{id}`: add a price row to cost.json first"
         )));
     }
+    let mut config = vault.provider_config()?;
+    config.providers.retain(|endpoint| endpoint.id != id);
+    config
+        .providers
+        .push(limnium_core::provider_route::ProviderEndpoint {
+            id: id.to_string(),
+            transport,
+            latency_ms,
+            storage_class: class,
+        });
+    config.providers.sort_by(|a, b| a.id.cmp(&b.id));
+    if allow_archive {
+        config.allow_archive = true;
+    }
+    config.validate()?;
+    vault.set_provider_config(&config)?;
+    Ok(config)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn provider_add_cmd(
+    vault_dir: &Path,
+    id: &str,
+    dir: Option<&Path>,
+    url: Option<&str>,
+    s3: &S3AddArgs,
+    latency_ms: u32,
+    storage_class: Option<&str>,
+    allow_archive: bool,
+) -> CmdResult {
+    let transport = build_provider_transport(id, dir, url, s3)?;
     with_vault(vault_dir, |vault| -> CmdResult {
-        let mut config = vault.provider_config()?;
-        config.providers.retain(|endpoint| endpoint.id != id);
-        config
-            .providers
-            .push(limnium_core::provider_route::ProviderEndpoint {
-                id: id.to_string(),
-                transport,
-                latency_ms,
-                storage_class: class,
-            });
-        config.providers.sort_by(|a, b| a.id.cmp(&b.id));
-        if allow_archive {
-            config.allow_archive = true;
-        }
-        config.validate()?;
-        vault.set_provider_config(&config)?;
-        serde_json::to_value(config).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        let config = apply_provider_endpoint(
+            vault,
+            id,
+            transport,
+            latency_ms,
+            storage_class,
+            allow_archive,
+        )?;
+        to_json(config)
     })
+}
+
+fn print_sync_preview_stderr(report: &limnium_core::cloud::CloudSyncReport) {
+    eprintln!("cost preview (projected first-month upload cost):");
+    for row in &report.cost_preview {
+        eprintln!(
+            "  · {} ({:?} tier): {} object(s), {} → storage ${:.4} + requests ${:.4} = ${:.4}",
+            row.provider,
+            row.tier,
+            row.objects,
+            fmt_bytes(row.bytes),
+            row.storage_usd,
+            row.request_usd,
+            row.total_usd
+        );
+    }
+    eprintln!("  total projected: ${:.4}", report.cost_preview_total_usd);
 }
 
 fn costs_cmd(vault_dir: &Path) -> CmdResult {
@@ -3840,7 +4441,142 @@ fn print_diagnostics(value: &serde_json::Value) {
     }
 }
 
+fn print_cloud_sync_report(value: &serde_json::Value) {
+    if let Some(rows) = value["cost_preview"].as_array() {
+        println!(
+            "cost preview (projected first-month upload cost, total ${:.4}):",
+            value["cost_preview_total_usd"].as_f64().unwrap_or(0.0)
+        );
+        for row in rows {
+            println!(
+                "  · {} [{}] · {} object(s), {} → storage ${:.4} + requests ${:.4} = ${:.4}",
+                row["provider"].as_str().unwrap_or("?"),
+                row["tier"].as_str().unwrap_or("?"),
+                row["objects"].as_u64().unwrap_or(0),
+                fmt_bytes(row["bytes"].as_u64().unwrap_or(0)),
+                row["storage_usd"].as_f64().unwrap_or(0.0),
+                row["request_usd"].as_f64().unwrap_or(0.0),
+                row["total_usd"].as_f64().unwrap_or(0.0),
+            );
+        }
+    }
+    println!(
+        "cloud sync{}: {} slab(s), planned {} replica(s) ({}), written {}, skipped {}, deferred {}, {} uploaded",
+        if value["dry_run"].as_bool().unwrap_or(false) {
+            " (dry run)"
+        } else {
+            ""
+        },
+        value["slabs_total"].as_u64().unwrap_or(0),
+        value["replicas_planned"].as_u64().unwrap_or(0),
+        fmt_bytes(value["bytes_planned"].as_u64().unwrap_or(0)),
+        value["replicas_written"].as_u64().unwrap_or(0),
+        value["replicas_skipped"].as_u64().unwrap_or(0),
+        value["replicas_deferred"].as_u64().unwrap_or(0),
+        fmt_bytes(value["bytes_written"].as_u64().unwrap_or(0)),
+    );
+    println!(
+        "metadata policy: {} (manifests and the vault index stay on the hot vault tier)",
+        value["metadata_policy"].as_str().unwrap_or("slabs-only")
+    );
+    for failure in value["failures"].as_array().into_iter().flatten() {
+        println!(
+            "  ! upload failed: {} @ {}: {}",
+            failure["slab"].as_str().unwrap_or("?"),
+            failure["provider"].as_str().unwrap_or("?"),
+            failure["error"].as_str().unwrap_or("?")
+        );
+    }
+    for warning in value["warnings"].as_array().into_iter().flatten() {
+        if let Some(text) = warning.as_str() {
+            println!("  ! {text}");
+        }
+    }
+    if value["complete"].as_bool().unwrap_or(false) {
+        println!("complete");
+    } else {
+        println!("incomplete — rerun to resume");
+    }
+}
+
+fn print_connection_report(value: &serde_json::Value) {
+    println!(
+        "connection test {}: {} ({}, {} object(s) seen, {} ms) — {}",
+        value["provider"].as_str().unwrap_or("?"),
+        if value["ok"].as_bool().unwrap_or(false) {
+            "ok"
+        } else {
+            "failed"
+        },
+        value["transport"].as_str().unwrap_or("?"),
+        value["objects_seen"].as_u64().unwrap_or(0),
+        value["latency_ms"].as_u64().unwrap_or(0),
+        value["message"].as_str().unwrap_or(""),
+    );
+    for warning in value["warnings"].as_array().into_iter().flatten() {
+        if let Some(text) = warning.as_str() {
+            println!("  ! {text}");
+        }
+    }
+}
+
+fn print_bootstrap_report(value: &serde_json::Value) {
+    println!(
+        "bootstrap {}: {} {}/{} · {} existing object(s) ({}), layout {}",
+        value["provider"].as_str().unwrap_or("?"),
+        value["transport"].as_str().unwrap_or("?"),
+        value["bucket"].as_str().unwrap_or("?"),
+        value["prefix"].as_str().unwrap_or(""),
+        value["existing_objects"].as_u64().unwrap_or(0),
+        fmt_bytes(value["existing_bytes"].as_u64().unwrap_or(0)),
+        if value["layout_ok"].as_bool().unwrap_or(false) {
+            "ok"
+        } else {
+            "INVALID"
+        },
+    );
+    if value["bucket_created"].as_bool().unwrap_or(false) {
+        println!("  bucket created");
+    }
+    for warning in value["warnings"].as_array().into_iter().flatten() {
+        if let Some(text) = warning.as_str() {
+            println!("  ! {text}");        }
+    }
+}
+
 fn print_provider(value: &serde_json::Value) {
+    if value.get("slabs_total").is_some() && value.get("metadata_policy").is_some() {
+        print_cloud_sync_report(value);
+        return;
+    }
+    if value.get("scheduled").is_some() && value.get("provider").is_some() {
+        if let Some(test) = value.get("test").filter(|test| !test.is_null()) {
+            print_connection_report(test);
+        }
+        if let Some(bootstrap) = value.get("bootstrap").filter(|b| !b.is_null()) {
+            print_bootstrap_report(bootstrap);
+        }
+        if let Some(sync) = value.get("sync").filter(|s| !s.is_null()) {
+            print_cloud_sync_report(sync);
+        }
+        println!(
+            "provider setup complete · scheduled cloud sync: {}",
+            if value["scheduled"].as_bool().unwrap_or(false) {
+                "enabled"
+            } else {
+                "not configured"
+            }
+        );
+        return;
+    }
+    if value.get("objects_seen").is_some() && value.get("ok").is_some() {
+        print_connection_report(value);
+        return;
+    }
+    if value.get("layout_ok").is_some() {
+        print_bootstrap_report(value);
+        return;
+    }
     if let Some(list) = value["providers"].as_array() {
         if list.is_empty() {
             println!("no providers configured");
@@ -3864,6 +4600,14 @@ fn print_provider(value: &serde_json::Value) {
                         .and_then(|value| value.as_str())
                     {
                         format!("http {url}")
+                    } else if let Some(s3) = transport.get("s3") {
+                        format!(
+                            "s3 {}/{} (prefix {}, region {})",
+                            s3["endpoint"].as_str().unwrap_or("?"),
+                            s3["bucket"].as_str().unwrap_or("?"),
+                            s3["prefix"].as_str().unwrap_or(""),
+                            s3["region"].as_str().unwrap_or("?"),
+                        )
                     } else {
                         "?".to_string()
                     }
@@ -3871,9 +4615,10 @@ fn print_provider(value: &serde_json::Value) {
             );
             let stats = &value["stats"][id];
             println!(
-                "provider {id} -> {location} · {} read(s), {} fetched, {} failure(s)",
+                "provider {id} -> {location} · {} read(s), {} fetched, {} written, {} failure(s)",
                 stats["requests"].as_u64().unwrap_or(0),
                 fmt_bytes(stats["bytes_fetched"].as_u64().unwrap_or(0)),
+                fmt_bytes(stats["bytes_written"].as_u64().unwrap_or(0)),
                 stats["failures"].as_u64().unwrap_or(0),
             );
         }
@@ -3903,6 +4648,31 @@ fn print_schedule(value: &serde_json::Value) {
     let sources = value["sources"].as_array();
     let count = sources.map_or(value["sources"].as_u64().unwrap_or(0), |a| a.len() as u64);
     println!("schedule: every {} s, {count} source(s)", value["rpo_secs"]);
+    if let Some(cloud) = value.get("cloud_sync").filter(|cloud| !cloud.is_null()) {
+        let providers = cloud["providers"]
+            .as_array()
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        println!(
+            "cloud sync: {} · providers {}{}",
+            if cloud["enabled"].as_bool().unwrap_or(false) {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            providers,
+            if cloud["resume"].as_bool().unwrap_or(true) {
+                ""
+            } else {
+                " · no-resume"
+            },
+        );
+    }
     for source in sources.into_iter().flatten() {
         println!(
             "  · {} (tag {})",

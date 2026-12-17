@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod anomaly;
+pub mod cloud;
 pub mod coldbudget;
 pub mod consolidate;
 pub mod cost;
@@ -29,9 +30,11 @@ pub mod redundancy;
 pub mod remote;
 pub mod restore;
 pub mod retention;
+pub mod s3;
 pub mod scrub;
 pub mod search;
 pub mod serve;
+pub mod sigv4;
 pub mod sparse;
 pub mod tier;
 pub mod tierpolicy;
@@ -83,7 +86,7 @@ pub use policy::{
 pub use por::{audit, AuditHistory, AuditParams, AuditReport, CommitmentManifest, RangedLocator};
 pub use provider_route::{
     parse_provider_locator, provider_locator, ProviderConfig, ProviderEndpoint, ProviderFetch,
-    ProviderPlacementReport, ProviderRouter, ProviderTransport, ProviderUsage,
+    ProviderObject, ProviderPlacementReport, ProviderRouter, ProviderTransport, ProviderUsage,
 };
 pub use redundancy::{
     audit as redundancy_audit, plan_placements, restore_plan, RedundancyAuditReport,
@@ -92,6 +95,10 @@ pub use redundancy::{
 pub use remote::{restore_remote, RemoteRestoreReport};
 pub use restore::{FidelityMode, RestoreOptions, RestoreReport};
 pub use retention::{keep_set, path_matches, PathRule, RetentionPolicy};
+pub use s3::{
+    RestoreProgress, S3Client, S3CredentialRef, S3Credentials, S3Error, S3ObjectInfo,
+    S3RestoreConfig, S3Transport,
+};
 pub use scrub::{
     select_sample, RetrievalVolume, ScrubMode, ScrubOptions, ScrubReport, VerifiedJournal,
 };

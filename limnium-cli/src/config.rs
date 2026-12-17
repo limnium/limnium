@@ -10,6 +10,51 @@ use limnium_core::RetentionPolicy;
 
 const CONFIG_FILE: &str = "daemon.json";
 
+/// Scheduled cloud sync policy (#90): uploads new slabs to the listed
+/// providers after each successful snapshot/prune.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct CloudSyncSchedule {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Provider ids in `providers.json` to sync to.
+    #[serde(default)]
+    pub providers: Vec<String>,
+    /// Run after a successful snapshot (and its retention prune).
+    #[serde(default = "default_true")]
+    pub after_snapshot: bool,
+    /// Cap uploads per scheduled run (bounded work).
+    #[serde(default)]
+    pub max_objects_per_run: Option<usize>,
+    /// Optional upload rate limit in bytes per second.
+    #[serde(default)]
+    pub bytes_per_second: Option<u64>,
+    /// List remote objects and skip already-uploaded slabs.
+    #[serde(default = "default_true")]
+    pub resume: bool,
+    /// Allow scheduled sync to retrieval-class (cold) providers.
+    #[serde(default)]
+    pub allow_archive: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for CloudSyncSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            providers: Vec::new(),
+            after_snapshot: true,
+            max_objects_per_run: None,
+            bytes_per_second: None,
+            resume: true,
+            allow_archive: false,
+        }
+    }
+}
+
 /// One protected tree.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Source {
@@ -47,6 +92,10 @@ pub struct DaemonConfig {
     /// or seal drops in an encrypted vault.
     #[serde(default)]
     pub identity_key: Option<PathBuf>,
+    /// Scheduled cloud sync after snapshot/prune (#90). `None` (the
+    /// default) keeps the daemon fully air-gapped.
+    #[serde(default)]
+    pub cloud_sync: Option<CloudSyncSchedule>,
 }
 
 fn default_rpo() -> u64 {
@@ -66,6 +115,7 @@ impl Default for DaemonConfig {
             power_policy: default_power_policy(),
             signing_key: None,
             identity_key: None,
+            cloud_sync: None,
         }
     }
 }
@@ -118,6 +168,15 @@ impl DaemonConfig {
     /// returning the previous value.
     pub fn set_identity_key(&mut self, path: Option<PathBuf>) -> Option<PathBuf> {
         std::mem::replace(&mut self.identity_key, path)
+    }
+
+    /// Set or replace the scheduled cloud sync policy (#90),
+    /// returning the previous value.
+    pub fn set_cloud_sync(
+        &mut self,
+        schedule: Option<CloudSyncSchedule>,
+    ) -> Option<CloudSyncSchedule> {
+        std::mem::replace(&mut self.cloud_sync, schedule)
     }
 }
 
