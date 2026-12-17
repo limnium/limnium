@@ -43,6 +43,10 @@ pub enum VaultError {
         required: crate::tier::RetrievalTier,
         ceiling: crate::tier::RetrievalTier,
     },
+    /// A policy guardrail or WORM / Object Lock refusal stopped the
+    /// operation (#114, #115).
+    #[error("policy refused: {0}")]
+    PolicyRefused(String),
     /// A locator backend failed to fetch or store bytes.
     #[error("locator error: {0}")]
     Locator(String),

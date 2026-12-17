@@ -6,6 +6,7 @@
 //! GUI consumes the daemon's IPC, never this crate directly.
 
 pub mod agent;
+pub mod anomaly;
 pub mod coldbudget;
 pub mod consolidate;
 pub mod cost;
@@ -21,6 +22,7 @@ mod lock;
 mod multihost;
 pub mod parity;
 pub mod pit;
+pub mod policy;
 pub mod por;
 pub mod provider_route;
 pub mod redundancy;
@@ -37,8 +39,13 @@ pub mod tombstone;
 pub mod vault;
 pub mod vault_config;
 pub mod vaultkeys;
+pub mod worm;
 
 pub use agent::{run_agent, AgentOptions, AgentReport};
+pub use anomaly::{
+    analyze_vault as analyze_anomalies, AnomalyKind, AnomalyReport, AnomalyThresholds,
+    DeltaAssessment, Evidence as AnomalyEvidence, Severity as AnomalySeverity,
+};
 pub use coldbudget::ColdRestoreBudgetRow;
 pub use consolidate::{
     analyze, merge, reconstruct, AnalyzeReport, ClusterDecision, ExactGroup, FileMember,
@@ -69,6 +76,10 @@ pub use locator::{
 };
 pub use parity::{ParityCreateReport, RepairReport};
 pub use pit::{DiffChange, DiffEntry, DiffReport, LsReport, SyncReport};
+pub use policy::{
+    migrate_from_vault, resolve_policy, GuardrailEvaluation, PlanOptions, Policy,
+    PolicyExplanation, PolicyOrigin, PolicyProjection, ResolvedPolicy, TierBytes,
+};
 pub use por::{audit, AuditHistory, AuditParams, AuditReport, CommitmentManifest, RangedLocator};
 pub use provider_route::{
     parse_provider_locator, provider_locator, ProviderConfig, ProviderEndpoint, ProviderFetch,
@@ -108,4 +119,8 @@ pub use vault::{
 };
 pub use vault_config::{
     EncryptionProfile, LocatorClass, VaultConfig, DEFAULT_BAND_TARGET_BYTES, VAULT_CONFIG_FILE,
+};
+pub use worm::{
+    audit_vault as worm_audit, LockedObject, MockWormStore, WormAuditReport, WormLedger,
+    WormObjectKind, WormPolicy, WORM_LEDGER_FILE,
 };
