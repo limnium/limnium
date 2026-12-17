@@ -252,8 +252,10 @@ fn cli_space_scan_and_duplicates_scan_json_and_text() {
         .filter_map(|member| member["path"].as_str())
         .collect();
     assert_eq!(member_paths.len(), 2);
-    assert!(member_paths[0].ends_with("big.bin"));
-    assert!(member_paths[1].ends_with("dir/copy.bin"));
+    assert!(member_paths.iter().any(|path| path.ends_with("big.bin")));
+    assert!(member_paths
+        .iter()
+        .any(|path| path.replace('\\', "/").ends_with("dir/copy.bin")));
     assert_eq!(dups["near_clusters"].as_array().map(Vec::len), Some(0));
     assert_eq!(
         dups["perceptual_clusters"].as_array().map(Vec::len),

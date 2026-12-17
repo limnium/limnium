@@ -138,10 +138,12 @@ fn cli_scrub_hashes_zero_reads_and_catches_corruption() {
             .to_string()
     };
     let manifest_path = vault.join("snapshots").join(snapshot_name);
-    let mut bytes = std::fs::read(&manifest_path).expect("manifest");
-    let mid = bytes.len() / 2;
-    bytes[mid] ^= 0xFF;
-    std::fs::write(&manifest_path, &bytes).expect("corrupt manifest");
+    let bytes = std::fs::read(&manifest_path).expect("manifest");
+    // Truncation corrupts the manifest structure deterministically and
+    // exercises the graceful parse-error path without depending on which
+    // byte a midpoint flip lands on across platforms/encodings.
+    let corrupted = &bytes[..bytes.len() / 2];
+    std::fs::write(&manifest_path, corrupted).expect("corrupt manifest");
     let report = run_json(&["verify", "--scrub", "hashes", "--json"], &vault);
     assert!(
         report["failed"].as_array().is_some_and(|f| !f.is_empty()),
