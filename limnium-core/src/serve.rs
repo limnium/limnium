@@ -130,22 +130,37 @@ impl ServeConfig {
 
     /// Persist to a specific path (atomic temp + rename).
     ///
+    /// `serve.json` holds client bearer tokens, so the file is written
+    /// with owner-only permissions on Unix.
+    ///
     /// # Errors
     ///
     /// Propagates I/O and JSON errors.
     pub fn save_file(&self, path: &Path) -> Result<()> {
         let text = serde_json::to_string_pretty(self)?;
-        atomic_write(path, text.as_bytes())?;
+        atomic_write_private(path, text.as_bytes())?;
         Ok(())
     }
 
     /// Resolve a bearer token to its host name.
+    ///
+    /// Every configured token is compared in full (constant-time per
+    /// comparison, no early exit between hosts) so response timing does
+    /// not reveal a token prefix. Empty tokens never authenticate.
     #[must_use]
     pub fn host_for_token(&self, token: &str) -> Option<String> {
-        self.hosts
-            .iter()
-            .find(|(_, host)| host.token == token)
-            .map(|(name, _)| name.clone())
+        if token.is_empty() {
+            return None;
+        }
+        let candidate = token.as_bytes();
+        let mut matched: Option<&String> = None;
+        for (name, host) in &self.hosts {
+            let is_match = constant_time_eq(host.token.as_bytes(), candidate);
+            if is_match && matched.is_none() {
+                matched = Some(name);
+            }
+        }
+        matched.cloned()
     }
 
     /// Quota for a host, when configured.
@@ -410,9 +425,28 @@ impl ServerCtx {
 // ---------------------------------------------------------------------------
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic(path, bytes, false)
+}
+
+/// Like [`atomic_write`], with owner-only (`0600`) permissions on Unix
+/// for files that carry secrets (`serve.json` bearer tokens).
+fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic(path, bytes, true)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     let tmp = unique_temp_path(path);
     {
-        let mut file = File::create(&tmp)?;
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let mut file = options.open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
@@ -889,7 +923,24 @@ fn authenticate(req: &ParsedRequest, config: &ServeConfig) -> Option<String> {
     if !scheme.eq_ignore_ascii_case("bearer") {
         return None;
     }
-    config.host_for_token(token.trim())
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    config.host_for_token(token)
+}
+
+/// Length-checked constant-time byte comparison for bearer tokens: no
+/// early return on the first mismatching byte.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in a.iter().zip(b) {
+        diff |= left ^ right;
+    }
+    diff == 0
 }
 
 fn record_request(ctx: &ServerCtx, host: &str, resp: &Response) {
@@ -1493,5 +1544,113 @@ mod tests {
         assert_eq!(seq, Some(1));
         assert_eq!(root.as_deref(), Some("deadbeef"));
         assert_eq!(parse_manifest_name("arbitrary.lim"), (None, None));
+    }
+
+    fn request_with_auth(header: Option<&str>) -> ParsedRequest {
+        let mut headers = BTreeMap::new();
+        if let Some(value) = header {
+            headers.insert("authorization".to_string(), value.to_string());
+        }
+        ParsedRequest {
+            method: "GET".to_string(),
+            path: "/catalog".to_string(),
+            query: Vec::new(),
+            headers,
+            body: Vec::new(),
+        }
+    }
+
+    fn auth_config() -> ServeConfig {
+        let mut config = ServeConfig::default();
+        config.hosts.insert(
+            "laptop".to_string(),
+            HostConfig {
+                token: "tok-laptop".to_string(),
+                quota_bytes: None,
+            },
+        );
+        config.hosts.insert(
+            "empty".to_string(),
+            HostConfig {
+                token: String::new(),
+                quota_bytes: None,
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn bearer_auth_accepts_only_exact_bearer_tokens() {
+        let config = auth_config();
+        assert_eq!(
+            authenticate(&request_with_auth(Some("Bearer tok-laptop")), &config).as_deref(),
+            Some("laptop")
+        );
+        assert_eq!(
+            authenticate(&request_with_auth(Some("bEaReR   tok-laptop  ")), &config).as_deref(),
+            Some("laptop"),
+            "scheme is case-insensitive and surrounding whitespace is trimmed"
+        );
+        // Rejections: missing header, other schemes, empty/missing
+        // tokens, near-miss tokens, and non-Bearer forms.
+        for header in [
+            None,
+            Some(""),
+            Some("Bearer"),
+            Some("Bearer "),
+            Some("Basic tok-laptop"),
+            Some("Bearer tok-laptop-extra"),
+            Some("Bearer TOK-LAPTOP"),
+            Some("Bearer tok-lap"),
+            Some("Bearer  "),
+            Some("tok-laptop"),
+        ] {
+            assert_eq!(
+                authenticate(&request_with_auth(header), &config),
+                None,
+                "header {header:?} must not authenticate"
+            );
+        }
+        // A configured empty token never authenticates either.
+        assert!(config.host_for_token("").is_none());
+        // Host resolution is exact and never prefix-based.
+        assert_eq!(
+            config.host_for_token("tok-laptop").as_deref(),
+            Some("laptop")
+        );
+        assert!(config.host_for_token("tok-").is_none());
+        assert!(config.host_for_token("tok-laptop ").is_none());
+    }
+
+    #[test]
+    fn constant_time_eq_matches_only_identical_bytes() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"tok", b"tok"));
+        assert!(!constant_time_eq(b"tok", b"toK"));
+        assert!(!constant_time_eq(b"tok", b"tok "));
+        assert!(!constant_time_eq(b"", b"t"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_config_save_uses_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("limnium-serve-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join(SERVE_CONFIG_FILE);
+        let config = auth_config();
+        config.save_file(&path).expect("save config");
+        let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "serve.json carries bearer tokens and must be owner-only: {mode:o}"
+        );
+        let loaded = ServeConfig::load_file(&path).expect("load config");
+        assert_eq!(
+            loaded.host_for_token("tok-laptop").as_deref(),
+            Some("laptop")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

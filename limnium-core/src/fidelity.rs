@@ -54,12 +54,71 @@ pub struct FidelityReport {
     pub lossless: bool,
 }
 
+/// Linux userspace interface for `NFSv4` ACLs: the kernel `NFSv4` client
+/// exposes the ACL as the `system.nfs4_acl` xattr (raw XDR, RFC 7530
+/// `nfsace4<>`), the same interface `nfs4-acl-tools` reads and
+/// writes. Local Linux filesystems (ext4, XFS, btrfs, tmpfs) have no
+/// native `NFSv4` ACL support and refuse the xattr (`EOPNOTSUPP`/
+/// `EPERM`); writing it on an `NFSv4` mount issues SETACL to the
+/// server. A refusal is recorded as a loss in the fidelity report.
+#[cfg(target_os = "linux")]
+const NFSV4_ACL_XATTR: &str = "system.nfs4_acl";
+/// Defensive ceilings for the XDR validator (no legitimate ACL is near
+/// either bound).
+#[cfg(any(target_os = "linux", test))]
+const NFSV4_ACL_MAX_ACES: usize = 4096;
+#[cfg(any(target_os = "linux", test))]
+const NFSV4_ACL_MAX_WHO_BYTES: usize = 2048;
+
+/// Why macOS cannot materialize an engine `AclKind::NfsV4` record:
+/// the native ACL API accepts only the Darwin `!#acl` text form (with
+/// UUID/user principals) that macOS itself captures as `acl:Darwin`;
+/// it has no entry point for an RFC 7530 XDR `nfsace4<>` payload, and
+/// translating one is not lossless (different principal and ACE models).
+const NFSV4_MACOS_GAP: &str = "NFSv4 ACL records carry an RFC 7530 XDR payload (`system.nfs4_acl` form); \
+macOS's native ACL API (`acl_set_link_np` with `ACL_TYPE_EXTENDED`) accepts only Darwin `!#acl` text \
+with user/group principals, and macOS captures its own ACLs as `acl:Darwin` records";
+
 fn platform_name(platform: Platform) -> &'static str {
     match platform {
         Platform::MacOs => "macos",
         Platform::Linux => "linux",
         Platform::Windows => "windows",
         Platform::Other => "other",
+    }
+}
+
+/// True iff the engine's fidelity model calls `(kind, target)`
+/// lossless (mirrors `assess_inode_fidelity`).
+fn engine_model_acl_supported(kind: AclKind, target: Platform) -> bool {
+    matches!(
+        (kind, target),
+        (
+            AclKind::PosixAccess | AclKind::PosixDefault,
+            Platform::Linux
+        ) | (AclKind::Darwin, Platform::MacOs)
+            | (AclKind::NfsV4, Platform::MacOs | Platform::Linux)
+    )
+}
+
+/// True iff this restore implementation materializes `(kind, target)`.
+/// Linux `NFSv4` records go through the kernel's `system.nfs4_acl`
+/// xattr (whether the destination filesystem accepts it is reported
+/// at apply time); macOS has no native path for the XDR payload.
+fn product_acl_supported(kind: AclKind, target: Platform) -> bool {
+    matches!(
+        (kind, target),
+        (
+            AclKind::PosixAccess | AclKind::PosixDefault | AclKind::NfsV4,
+            Platform::Linux
+        ) | (AclKind::Darwin, Platform::MacOs)
+    )
+}
+
+fn product_gap_reason(kind: AclKind, target: Platform) -> String {
+    match (kind, target) {
+        (AclKind::NfsV4, Platform::MacOs) => NFSV4_MACOS_GAP.to_string(),
+        _ => format!("ACL kind {kind:?} materialization is not supported on this platform"),
     }
 }
 
@@ -71,21 +130,12 @@ fn product_gap_loss(inode: &Inode, rel: &str, target: Platform) -> Option<Fideli
     ext.acls
         .iter()
         .find(|acl| {
-            !matches!(
-                (acl.kind, target),
-                (
-                    AclKind::PosixAccess | AclKind::PosixDefault,
-                    Platform::Linux
-                ) | (AclKind::Darwin, Platform::MacOs)
-            )
+            engine_model_acl_supported(acl.kind, target) && !product_acl_supported(acl.kind, target)
         })
         .map(|acl| FidelityLossEntry {
             path: rel.to_string(),
             attribute: format!("acl:{:?}", acl.kind),
-            reason: format!(
-                "ACL kind {:?} materialization is not supported on this platform",
-                acl.kind
-            ),
+            reason: product_gap_reason(acl.kind, target),
         })
 }
 
@@ -396,27 +446,100 @@ fn apply_host_xattr(path: &Path, key: &str, value: &[u8]) -> std::io::Result<()>
     }
 }
 
+/// Validate an `NFSv4` ACL payload in the Linux `system.nfs4_acl` xattr
+/// form: XDR-encoded `nfsace4<>` (RFC 7530 §6.2.1) — a big-endian ACE
+/// count, then per ACE `type`, `flag`, `access_mask`, and `who` as an
+/// XDR variable-length UTF-8 string padded to a 4-byte boundary.
+///
+/// Structural checks only: a malformed payload is rejected before any
+/// `setxattr`, and a well-formed one is handed to the kernel, whose
+/// own validation (ACE types/masks) decides.
+#[cfg(any(target_os = "linux", test))]
+fn validate_nfsv4_acl_xdr(raw: &[u8]) -> Result<(), String> {
+    fn be_u32(bytes: &[u8], pos: &mut usize, what: &str) -> Result<u32, String> {
+        let end = pos
+            .checked_add(4)
+            .ok_or_else(|| format!("NFSv4 ACL XDR: {what} offset overflow"))?;
+        let slice = bytes
+            .get(*pos..end)
+            .ok_or_else(|| format!("NFSv4 ACL XDR: truncated {what}"))?;
+        *pos = end;
+        Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    let mut pos = 0usize;
+    let count = be_u32(raw, &mut pos, "ACE count")? as usize;
+    if count > NFSV4_ACL_MAX_ACES {
+        return Err(format!(
+            "NFSv4 ACL XDR: ACE count {count} exceeds {NFSV4_ACL_MAX_ACES}"
+        ));
+    }
+    for index in 0..count {
+        for what in ["ACE type", "ACE flags", "ACE access mask"] {
+            be_u32(raw, &mut pos, what).map_err(|e| format!("{e} (ACE {index})"))?;
+        }
+        let who_len = be_u32(raw, &mut pos, "ACE who length")? as usize;
+        if who_len > NFSV4_ACL_MAX_WHO_BYTES {
+            return Err(format!(
+                "NFSv4 ACL XDR: ACE {index} who length {who_len} exceeds {NFSV4_ACL_MAX_WHO_BYTES}"
+            ));
+        }
+        let padded = who_len
+            .checked_add(3)
+            .map(|n| n & !3)
+            .ok_or_else(|| format!("NFSv4 ACL XDR: ACE {index} who length overflow"))?;
+        let end = pos
+            .checked_add(padded)
+            .ok_or_else(|| format!("NFSv4 ACL XDR: ACE {index} who offset overflow"))?;
+        let who_slice = raw
+            .get(pos..end)
+            .ok_or_else(|| format!("NFSv4 ACL XDR: truncated ACE {index} who"))?;
+        std::str::from_utf8(&who_slice[..who_len])
+            .map_err(|_| format!("NFSv4 ACL XDR: ACE {index} who is not UTF-8"))?;
+        if who_slice[who_len..].iter().any(|b| *b != 0) {
+            return Err(format!(
+                "NFSv4 ACL XDR: ACE {index} has non-zero who padding"
+            ));
+        }
+        pos = end;
+    }
+    if pos != raw.len() {
+        return Err(format!(
+            "NFSv4 ACL XDR: {} trailing byte(s) after ACE list",
+            raw.len() - pos
+        ));
+    }
+    Ok(())
+}
+
 fn apply_acl(path: &Path, kind: AclKind, raw: &[u8]) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        if kind == AclKind::Darwin {
-            return set_darwin_acl(path, raw);
+        match kind {
+            AclKind::Darwin => set_darwin_acl(path, raw),
+            AclKind::NfsV4 => Err(unsupported(NFSV4_MACOS_GAP)),
+            other => Err(unsupported(&format!(
+                "ACL kind {other:?} is not supported on macOS"
+            ))),
         }
     }
     #[cfg(target_os = "linux")]
     {
-        let name = match kind {
-            AclKind::PosixAccess => "system.posix_acl_access",
-            AclKind::PosixDefault => "system.posix_acl_default",
-            other => {
-                return Err(unsupported(&format!(
-                    "ACL kind {other:?} is not supported on Linux"
-                )))
+        match kind {
+            AclKind::PosixAccess => xattr::set(path, "system.posix_acl_access", raw),
+            AclKind::PosixDefault => xattr::set(path, "system.posix_acl_default", raw),
+            AclKind::NfsV4 => {
+                validate_nfsv4_acl_xdr(raw).map_err(|reason| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, reason)
+                })?;
+                xattr::set(path, NFSV4_ACL_XATTR, raw)
             }
-        };
-        xattr::set(path, name, raw)
+            other => Err(unsupported(&format!(
+                "ACL kind {other:?} is not supported on Linux"
+            ))),
+        }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (path, raw);
         Err(unsupported(&format!(
@@ -627,6 +750,32 @@ mod tests {
         }
     }
 
+    /// A well-formed `NFSv4` ACL in the Linux `system.nfs4_acl` xattr
+    /// form: XDR `nfsace4<>` with one ALLOW ACE for `OWNER@`
+    /// (`READ_DATA`).
+    fn nfsv4_acl_xdr_sample() -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1u32.to_be_bytes()); // naces
+        raw.extend_from_slice(&0u32.to_be_bytes()); // type: access allowed
+        raw.extend_from_slice(&0u32.to_be_bytes()); // flags
+        raw.extend_from_slice(&0x0000_0001u32.to_be_bytes()); // READ_DATA
+        raw.extend_from_slice(&6u32.to_be_bytes()); // who length
+        raw.extend_from_slice(b"OWNER@");
+        raw.extend_from_slice(&[0, 0]); // pad to a 4-byte boundary
+        raw
+    }
+
+    fn nfsv4_inode(raw: Vec<u8>) -> Inode {
+        let ext = ExtendedMetadata {
+            acls: vec![limnifs_core::metadata_ext::AclRecord {
+                kind: AclKind::NfsV4,
+                raw,
+            }],
+            ..ExtendedMetadata::default()
+        };
+        synthetic_inode(ext.to_xattrs())
+    }
+
     #[test]
     fn cross_os_boundary_is_precise_for_a_macos_snapshot_on_linux() {
         let ext = ExtendedMetadata {
@@ -707,18 +856,144 @@ mod tests {
             "win_sd is materialized on Windows"
         );
 
-        // NFSv4 ACLs are engine-lossless on Linux but not materialized
-        // by this restore implementation yet: report the product gap.
+        // NFSv4 ACLs are materialized natively on Linux through the
+        // kernel's `system.nfs4_acl` xattr (the filesystem decides at
+        // apply time whether it accepts it); macOS's native ACL API
+        // accepts only Darwin text records, so the engine's lossless
+        // NFSv4 model stays an explicit product gap there.
         let nfs = ExtendedMetadata {
             acls: vec![limnifs_core::metadata_ext::AclRecord {
                 kind: AclKind::NfsV4,
-                raw: vec![1, 2, 3],
+                raw: nfsv4_acl_xdr_sample(),
             }],
             ..ExtendedMetadata::default()
         };
         let inode = synthetic_inode(nfs.to_xattrs());
-        let loss = preflight_loss(&inode, "f", Platform::Linux).expect("product gap");
+        assert!(
+            preflight_loss(&inode, "f", Platform::Linux).is_none(),
+            "Linux NFSv4 ACLs go through the system.nfs4_acl xattr"
+        );
+        let loss = preflight_loss(&inode, "f", Platform::MacOs).expect("macOS product gap");
         assert_eq!(loss.attribute, "acl:NfsV4");
+        assert!(loss.reason.contains("XDR"), "{}", loss.reason);
+        assert!(loss.reason.contains("Darwin"), "{}", loss.reason);
+    }
+
+    #[test]
+    fn nfsv4_acl_xdr_validator_accepts_well_formed_payloads() {
+        let one = nfsv4_acl_xdr_sample();
+        assert_eq!(validate_nfsv4_acl_xdr(&one), Ok(()));
+        // Zero ACEs is a valid XDR array (clears the ACL).
+        assert_eq!(validate_nfsv4_acl_xdr(&0u32.to_be_bytes()), Ok(()));
+        // Two ACEs: one whose who string needs padding and one already
+        // 4-byte aligned.
+        let mut two = Vec::new();
+        two.extend_from_slice(&2u32.to_be_bytes());
+        two.extend_from_slice(&0u32.to_be_bytes()); // allow
+        two.extend_from_slice(&0u32.to_be_bytes());
+        two.extend_from_slice(&0x0000_0001u32.to_be_bytes());
+        two.extend_from_slice(&9u32.to_be_bytes());
+        two.extend_from_slice(b"EVERYONE@");
+        two.extend_from_slice(&[0, 0, 0]);
+        two.extend_from_slice(&1u32.to_be_bytes()); // deny
+        two.extend_from_slice(&0u32.to_be_bytes());
+        two.extend_from_slice(&0x0000_0004u32.to_be_bytes());
+        two.extend_from_slice(&4u32.to_be_bytes());
+        two.extend_from_slice(b"1000");
+        assert_eq!(validate_nfsv4_acl_xdr(&two), Ok(()));
+    }
+
+    #[test]
+    fn nfsv4_acl_xdr_validator_rejects_malformed_payloads() {
+        let valid = nfsv4_acl_xdr_sample();
+        assert!(validate_nfsv4_acl_xdr(&[]).is_err(), "empty");
+        assert!(
+            validate_nfsv4_acl_xdr(&[0, 0, 1]).is_err(),
+            "short ACE count"
+        );
+        assert!(
+            validate_nfsv4_acl_xdr(&[0, 0, 0, 1]).is_err(),
+            "missing ACE record"
+        );
+        assert!(
+            validate_nfsv4_acl_xdr(&valid[..valid.len() - 1]).is_err(),
+            "truncated who string"
+        );
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert!(validate_nfsv4_acl_xdr(&trailing).is_err(), "trailing bytes");
+        let mut bad_utf8 = valid.clone();
+        let who_at = 4 + 12 + 4;
+        bad_utf8[who_at..who_at + 6].copy_from_slice(&[0xFF; 6]);
+        assert!(
+            validate_nfsv4_acl_xdr(&bad_utf8).is_err(),
+            "non-UTF-8 who string"
+        );
+        let mut bad_pad = valid.clone();
+        let last = bad_pad.len() - 1;
+        bad_pad[last] = 1;
+        assert!(
+            validate_nfsv4_acl_xdr(&bad_pad).is_err(),
+            "non-zero who padding"
+        );
+        let mut huge_count = Vec::new();
+        huge_count.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(
+            validate_nfsv4_acl_xdr(&huge_count).is_err(),
+            "huge ACE count"
+        );
+        let mut huge_who = Vec::new();
+        huge_who.extend_from_slice(&1u32.to_be_bytes());
+        huge_who.extend_from_slice(&[0u8; 12]);
+        huge_who.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(
+            validate_nfsv4_acl_xdr(&huge_who).is_err(),
+            "huge who length"
+        );
+    }
+
+    #[test]
+    fn nfsv4_acl_lossless_boundary_is_accurate_per_platform() {
+        let inode = nfsv4_inode(nfsv4_acl_xdr_sample());
+        assert!(assess_inode_fidelity(&inode, Platform::Linux).is_lossless());
+        assert!(assess_inode_fidelity(&inode, Platform::MacOs).is_lossless());
+        assert!(preflight_loss(&inode, "f", Platform::Linux).is_none());
+        assert!(preflight_loss(&inode, "f", Platform::MacOs).is_some());
+        let win = preflight_loss(&inode, "f", Platform::Windows).expect("lossy on Windows");
+        assert_eq!(win.attribute, "acl:NfsV4");
+        assert!(win.reason.contains("not native"), "{}", win.reason);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nfsv4_acl_apply_validates_before_setxattr_and_uses_system_xattr() {
+        let dir = std::env::temp_dir().join(format!("limnium-nfsv4-acl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("acl.txt");
+        std::fs::write(&file, b"acl").expect("write");
+        // Malformed raw is rejected before the kernel sees it.
+        let err = apply_acl(&file, AclKind::NfsV4, &[1, 2, 3]).expect_err("malformed payload");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        // A well-formed payload goes to the kernel `system.nfs4_acl`
+        // interface: NFSv4-mounted filesystems accept it, local
+        // filesystems without native NFSv4 ACLs refuse it with an OS
+        // error (recorded as a fidelity loss by the restore path).
+        let raw = nfsv4_acl_xdr_sample();
+        match apply_acl(&file, AclKind::NfsV4, &raw) {
+            Ok(()) => assert!(
+                xattr::get(&file, NFSV4_ACL_XATTR)
+                    .expect("get system.nfs4_acl")
+                    .is_some_and(|bytes| !bytes.is_empty()),
+                "NFSv4 ACL must be readable through system.nfs4_acl"
+            ),
+            Err(e) => assert_ne!(
+                e.kind(),
+                std::io::ErrorKind::InvalidData,
+                "well-formed payload must reach the kernel: {e}"
+            ),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "macos")]

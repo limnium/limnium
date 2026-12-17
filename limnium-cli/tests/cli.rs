@@ -233,6 +233,20 @@ fn daemon_serves_ipc_and_schedules() {
         assert!(Instant::now() < deadline, "daemon never opened its socket");
         std::thread::sleep(Duration::from_millis(100));
     }
+    // IPC access control is filesystem-based: the socket must be
+    // owner-only regardless of the process umask.
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&socket)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "daemon IPC socket must be owner-only: {mode:o}"
+        );
+    }
 
     let ping = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Ping).expect("ping");
     assert!(ping.ok);

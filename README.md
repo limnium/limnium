@@ -133,8 +133,8 @@ engine's reserved `limnifs.meta.*` fields (birthtime, BSD `st_flags`,
 Windows attributes/security descriptors, ACLs, NTFS ADS, unknown future
 keys — preserved opaquely). Restore materializes what the target OS
 supports: mode, ownership, mtime/atime/birthtime, host xattrs, hardlink
-identities, symlinks, macOS BSD flags, Linux POSIX ACLs, Windows
-ADS/attributes.
+identities, symlinks, macOS BSD flags, Linux POSIX ACLs, Linux NFSv4
+ACLs, Windows ADS/attributes.
 
 ```sh
 limnium restore 12 --to /tmp/restored --fidelity report
@@ -147,17 +147,28 @@ limnium restore 12 --to /tmp/restored --fidelity strict
 snapshot on Linux reports `birthtime`, `bsd_flags`, `com.apple.*` xattrs,
 `ads:*`, Windows fields and unknown `limnifs.meta.*` keys as unsupported
 while the vault keeps them intact for a lossless restore on the source
-OS. `--fidelity strict` fails before materializing when any entry would be
-lossy. Engine 0.3.70 captures birthtime, macOS BSD flags, host xattrs,
-macOS extended ACLs (`limnifs.meta.acl` Darwin text form), Linux POSIX
-access/default ACLs + file capabilities (`security.capability`),
-Windows attributes, NTFS ADS, and self-relative security descriptors.
-Restore materializes all of them on their native target: macOS ACLs
-via the ACL API, Linux POSIX ACLs via `system.posix_acl_*` xattrs,
-Windows ADS via alternate-stream writes and `SetFileSecurityW` for
-owner/group/DACL. Linux immutable flags (`chattr +i/+a`) await a
-reserved spec key and remain preserved-but-unsupported; NFSv4 ACLs are
-preserved opaquely and reported as a product gap.
+OS. `--fidelity strict` refuses a restore when any entry would be
+lossy: predicted cross-OS/product-gap losses fail before materializing,
+and apply-time refusals (e.g. a filesystem rejecting an ACL xattr) fail
+the restore with a strict loss error too. Engine 0.3.70 captures
+birthtime, macOS BSD flags, host xattrs, macOS extended ACLs
+(`limnifs.meta.acl` Darwin text form), Linux POSIX access/default ACLs
++ file capabilities (`security.capability`), Windows attributes, NTFS
+ADS, and self-relative security descriptors. Restore materializes those
+fields on their native target: macOS ACLs via the ACL API, Linux POSIX
+ACLs via `system.posix_acl_*` xattrs, Windows ADS via alternate-stream
+writes and `SetFileSecurityW` for owner/group/DACL. Linux immutable
+flags (`chattr +i/+a`) await a reserved spec key and remain
+preserved-but-unsupported. NFSv4 ACL records (`limnifs.meta.acl` kind
+`0x04`, RFC 7530 XDR payload) are not captured by engine 0.3.70 on the
+current OSes, but a manifest carrying one restores on Linux through the
+kernel's `system.nfs4_acl` xattr (the NFSv4 client interface: an
+NFSv4-mounted target accepts it, while local filesystems without NFSv4
+ACL support refuse the xattr and the restore records a fidelity loss).
+macOS has no native path for the RFC 7530 XDR payload (its native ACL
+API accepts only Darwin `!#acl` text, which the engine captures as
+`acl:Darwin`), so on macOS `acl:NfsV4` stays an explicit product gap
+and `--fidelity strict` refuses it at pre-flight.
 
 ### Bare-metal restore (#19)
 
@@ -237,3 +248,14 @@ retrieval cost. Details:
 - **Single writer.** The vault takes an advisory lock; `limniumd` and
   offline CLI commands never write concurrently.
 - **Verified restores.** Every drop is BLAKE3-checked on decode.
+
+## Security
+
+The vulnerability disclosure process, supported versions, and response
+targets are in [SECURITY.md](SECURITY.md). The threat model — vault
+confidentiality and integrity, key management and HPKE envelopes,
+daemon IPC access control, `serve`/agent bearer tokens, provider
+credentials, supply chain (SBOM, signed and reproducible releases),
+backup tampering/ransomware and Object Lock, hardening defaults, and
+the pre-1.0 independent review plan — is in
+[docs/security/threat-model.md](docs/security/threat-model.md).

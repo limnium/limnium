@@ -1,0 +1,577 @@
+# Limnium threat model
+
+Status: living document (open source project, pre-1.0). Scope: the
+product monorepo — `limnium-core`, `limnium-cli` (`limnium`,
+`limniumd`), `limnium serve` / `limnium agent`, and the vault formats
+consumed from the `limnifs-*` engine (version pinned in `Cargo.toml`).
+Companion policy: [SECURITY.md](../../SECURITY.md). Related design
+notes: [encryption model](../design/encryption.md),
+[multi-host](../multi-host.md), [providers](../providers.md),
+[redundancy / Object Lock](../design/redundancy-por.md).
+
+This document states what Limnium protects, against whom, where the
+trust boundaries are, what hardening is on by default, and which gaps
+remain before 1.0.
+
+## 1. System overview, assets, and attackers
+
+### Components and data flow
+
+- **Vault** (`<vault>/`): flat content-addressed slab namespace,
+  `snapshots/*.lim` thin manifests, `catalog.json`, `vault.idx` /
+  `vault.wal`, `keys/`, `vault.key`, `serve.json`, `providers.json`,
+  `daemon.json`, and operational metadata.
+- **`limniumd`** (daemon): owns schedules, snapshots, restore
+  orchestration, scrubs, retention. Clients (`limnium` CLI, GPUI app)
+  talk to it over a local Unix domain socket / Windows named pipe with
+  JSON lines.
+- **`limnium` CLI**: offline vault operations and a daemon client.
+- **`limnium serve`**: append-only HTTP/1.1 endpoint over a vault
+  directory for remote `limnium agent` pushes and ranged restores.
+  No TLS in-process; bearer tokens per client host.
+- **`limnium agent`**: snapshots a source into a local staging vault
+  and pushes new slabs + manifests to a `serve` endpoint.
+- **Providers**: local-directory or HTTP(S) range endpoints declared in
+  `<vault>/providers.json`; redundancy policy in
+  `<vault>/redundancy.json`.
+- **Engine**: `limnifs-core` / `limnifs-write` handle the wire format,
+  content addressing, AEAD drop sealing, signing primitives, and
+  parity/EC repair. It is format-only and air-gapped.
+
+### Assets
+
+1. **Backup data confidentiality** — file contents, paths, metadata.
+2. **Backup integrity and availability** — ability to restore exact
+   bytes and metadata, and to detect tampering/corruption.
+3. **Key material** — vault master key, recipient (X25519) secret keys,
+   manifest signing (Ed25519) secret keys.
+4. **Credentials** — `serve` bearer tokens, any future provider
+   credentials, signing keys.
+5. **Host integrity** — the daemon process and the user's filesystem.
+6. **Release integrity** — source, binaries, and SBOM.
+
+### Attacker capabilities considered
+
+| # | Attacker | Capability |
+|---|---|---|
+| A1 | Unprivileged local user on the same host | Can read world-readable files, connect to world-accessible sockets, run processes as a different UID |
+| A2 | Process running as the vault owner (same UID) | Full filesystem/process access (trusted boundary by definition: equivalent to the user) |
+| A3 | Network attacker between agent/restore client and `serve` | Can read/modify/replay HTTP traffic on the network path |
+| A4 | Malicious or compromised storage provider / synced copy | Can read, alter, delete, or roll back vault objects it stores |
+| A5 | Ransomware / malicious local process with vault write access | Can delete or overwrite vault files, manifests, configuration |
+| A6 | Malicious snapshot content | Crafted manifests/slabs/metadata that target the restore or verify path |
+| A7 | Compromised build/dependency | Malicious crate, build script, or CI artifact |
+
+Out of scope: physical attacks and evil-maid hardware/OS compromise
+(unless a Limnium control is explicitly claimed), kernel/hypervisor
+compromise, side-channel attacks (timing of cryptographic operations
+beyond token comparison, cache/power), and coercion of the key owner.
+Secrets in process memory are not locked or zeroized by the product.
+
+## 2. Vault confidentiality and integrity
+
+### Confidentiality
+
+- **Slabs/drops.** With a vault key attached, the engine seals drop
+  payloads with XChaCha20-Poly1305 under a per-drop key and nonce
+  derived with BLAKE3 `derive_key` from `master_key || drop_id`, bound
+  with AAD `"limnifs/vault-drop/v1" || drop_id` (see
+  [docs/design/encryption.md](../design/encryption.md) and the engine's
+  `vault_crypto` module). The drop id is content-addressed over the
+  plaintext, so ciphertext cannot be transplanted to another drop id
+  without failing the AEAD tag.
+- **No plaintext master key on disk.** Only wrapped envelope
+  ciphertext is stored (`vault.key`, and legacy `keys/<recipient>.json`
+  before migration). Recipient/signing secret keys live in user-held
+  identity files outside the vault.
+- **Unencrypted vaults.** Vault encryption is opt-in: `limnium init`
+  without `--recipient` (or a vault that never had `key add`) stores
+  slabs unencrypted. A vault with keys configured fails closed when no
+  identity is supplied (`require_key_for_encrypted` covers snapshot,
+  restore, verify, cat, sync, scrub, listing); without keys configured,
+  data is plaintext on disk.
+- **Plaintext metadata (known limitation, engine-side).** Thin
+  manifests (`snapshots/*.lim` — paths, sizes, modes, timestamps, drop
+  ids, Merkle root), `catalog.json`, `vault.idx` / `vault.wal`,
+  `keys/state.json`, `serve.json`, `providers.json`, and daemon config
+  are plaintext. Drop ids are hashes of plaintext and leak content
+  equality. Manifest/index encryption and sealed slab-index sections
+  are future engine work; do not claim full zero-knowledge of metadata
+  today.
+- **Metadata preservation is not confidentiality.** Cross-OS restoration
+  keeps unknown `limnifs.meta.*` fields opaquely in the vault so a later
+  restore on the source OS can be lossless; this is an integrity
+  property.
+
+### Integrity
+
+- **Content addressing + verification.** Drops are keyed by BLAKE3
+  `DropId`; every drop is verified on decode. `limnium verify` checks
+  the full snapshot universe; `--frames` audits sampled LMSK v2
+  per-frame commitments without downloading full slabs; scrub records
+  coverage in the health journal. Parity/EC sidecars
+  (`limnium parity create`, `limnium repair`) can reconstruct damaged
+  data/parity shards.
+- **Manifest authenticity.** With a signing identity (`--signing-key`
+  / daemon schedule config), the BLAKE3 digest of the thin manifest is
+  signed with Ed25519 and stored as
+  `snapshots/<manifest>.sig`. Verify/restore re-check the signature and
+  require the signer public key to be pinned in `<vault>/keys/signers.json`;
+  untrusted signers and tampered manifests/signatures are rejected.
+  Unsigned snapshots remain readable for backward compatibility, so
+  pinning signatures is an operator policy: an attacker with vault
+  write access can substitute an unsigned snapshot unless signatures
+  are enforced by the operator's verification workflow.
+- **Catalog/index are not themselves signed.** `catalog.json`, the
+  vault index, and `serve-stats.json` are plaintext mutable state. An
+  attacker with write access can delete or roll back snapshot listings
+  (denial of service / rollback), even if the manifest bytes they point
+  at are signed. Offsite/immutable copies and signed manifests limit
+  the impact; a signed catalog/root anchor is future work.
+- **Restore path safety.** Snapshot entry names are validated before
+  joining a destination path (engine `validate_tree_name` rejects
+  empty/`.`/`..`/separators; `serve` rejects unsafe and reserved names),
+  so a crafted manifest cannot write outside the restore root.
+- **Fidelity honesty.** Restore records every field it cannot
+  materialize in the fidelity report (`--fidelity report`), and
+  `--fidelity strict` refuses lossy restores before materializing (or
+  fails on an apply-time refusal, e.g. a filesystem that rejects an
+  ACL xattr). Metadata is never silently dropped from the vault.
+
+## 3. Key management and HPKE envelopes
+
+### Model
+
+- **Master key**: 32 random bytes from the OS CSPRNG (`getrandom`),
+  generated at `limnium init --recipient <pub>` or the first
+  `limnium key add`. It is never written to disk in plaintext.
+- **Envelope file** `<vault>/vault.key`: engine LVKE v1 container —
+  magic/version/AEAD id/recipient count header, then one record per
+  recipient (`recipient` X25519 public key 32 B, ephemeral public key
+  32 B, length, wrapped key ciphertext 48 B), followed by a BLAKE3
+  checksum over the body. Each wrapped key is the engine's HPKE-style
+  `key_wrap` construction (X25519 + HKDF-SHA256 +
+  XChaCha20-Poly1305).
+- **State** `keys/state.json`: public metadata only (AEAD/key-wrap
+  names, generation, timestamps). **Signers** `keys/signers.json`:
+  pinned Ed25519 public keys (no secrets).
+- **Identity files** (user-held, never in the vault):
+  `limnium key generate --out` writes X25519 secret material with
+  owner-only permissions (`0600`); `key generate-signing --out` writes
+  an Ed25519 PKCS#8 PEM likewise. `key unwrap --out` writes the master
+  key hex to an owner-only file; without `--out` it prints to the
+  terminal (operator hygiene: avoid shell history/pipes to untrusted
+  destinations).
+- **Permissions**: `<vault>/keys/` is created `0700`; `vault.key`,
+  `keys/state.json`, `keys/signers.json`, and identity/signing files
+  are written/restricted `0600` on Unix. The engine writes `vault.key`
+  with default permissions, so the product tightens it after every
+  init/add/rewrap/remove.
+- **Rotation**: `limnium rewrap` and `limnium key remove` rewrite only
+  the tiny envelope files (never slab bytes); the master key is
+  preserved so previously sealed drops stay readable. `remove` deletes
+  the recipient's envelope and increments `generation`; removing the
+  last recipient is refused (the vault would become unrecoverable).
+  Legacy per-recipient JSON envelopes are migrated to `vault.key` and
+  deleted so a removed recipient cannot keep unwrapping.
+
+### Failure modes (covered by tests)
+
+- Wrong/non-recipient identity, missing identity for an encrypted vault,
+  removed recipient, or identity removed from envelopes → fails closed
+  with a clear error; no partial restore/verify.
+- Corrupted or truncated `vault.key` (bad magic, checksum mismatch) →
+  rejected before unwrap.
+- Tampered envelope ciphertext with a recomputed file checksum → HPKE
+  AEAD unwrap fails closed.
+- Unknown/malformed `keys/state.json` version or JSON → rejected, not
+  treated as an unencrypted vault.
+- Identity file with mismatched public key, wrong secret length, or
+  non-X25519 algorithm → rejected on load.
+- Missing key for sealed data → restore/verify/cat/sync/list fail
+  closed rather than returning partial plaintext.
+
+### Residual risks
+
+- **No key escrow/recovery.** Losing all recipient identities and
+  signing keys loses access to sealed data permanently. This is by
+  design; keep identity backups offline and separate.
+- **Envelope/state rollback.** An attacker with vault write access can
+  replace `vault.key` and `keys/state.json` with an older copy. If a
+  removed recipient's old envelope is replayed together with the old
+  state, that recipient can unwrap again. Storage freshness is not
+  authenticated; keep key-state/history copies offline or on immutable
+  storage and rotate if a removal matters adversarially.
+- **File checksum is integrity, not authentication.** Anyone can
+  rewrite `vault.key` with a valid checksum; the result is a denial of
+  service, not key disclosure (AEAD protects the wrapped key).
+- **Same master key for all sealed drops** — per-slab/subkey rotation
+  is future engine work; rewrap is envelope-only today.
+- **Unencrypted metadata** (see §2) and **process memory**: secrets are
+  held in normal process memory (no mlock/zeroize guarantee).
+
+## 4. Daemon IPC authentication and ACLs
+
+### Transport and access control
+
+- `limniumd` listens on `<vault>/limniumd.sock` (Unix domain socket,
+  macOS/Linux) or `\\.\pipe\limnium-<fnv1a64>` (Windows named pipe
+  derived from the canonicalized, lowercased vault path). No network
+  listener.
+- There is **no application-level authentication or per-command
+  authorization**. Every same-UID client that can connect is trusted
+  with the full command set (backup, restore, schedule changes,
+  shutdown, verify, consolidate). This mirrors the local-user trust
+  model of a personal backup agent; it assumes the vault owner's OS
+  account is the security boundary.
+- On Unix, the socket is created **owner-only (`0600`)** immediately
+  after bind, independent of the process umask; failure to restrict it
+  aborts daemon startup. On Windows the named pipe uses the default
+  security descriptor, which restricts connections to the creating
+  user's session.
+- The vault directory should be private to the user (`0700`, e.g.
+  under `~/.limnium`). If the directory is group/world-traversable or
+  shared with other users, permissions on the socket and vault files
+  are the only barrier; do not share a vault directory between OS
+  users.
+- Requests are single JSON-line messages over one connection; unknown
+  commands and malformed JSON return an error reply rather than
+  panicking or executing partial work.
+
+### Threats and mitigations
+
+- **Other local users (A1)** cannot connect to a `0600` socket inside a
+  user-owned directory, and cannot read key/identity files (`0600`).
+  There is a small window between `bind` and `chmod 0600` where a
+  racing local user could attempt to connect; mitigate by keeping the
+  vault directory `0700` (which denies access before the socket mode is
+  applied).
+- **Same-UID malware (A2)** is inside the trust boundary by design: it
+  can issue any IPC command and read the vault/identity files. No
+  product mechanism claims to defend against a compromised user
+  account.
+- **Peer-credential verification** (`SO_PEERCRED` / `getpeereid`) is
+  not performed; filesystem ACLs enforce the boundary. This is a
+  candidate hardening if the daemon is ever run in a shared directory
+  model.
+- **Damage is bounded by validation**: request handlers use the same
+  vault APIs as the CLI; snapshot/restore paths are validated;
+  concurrent writers are serialized by the vault lock.
+
+## 5. `serve` and agent bearer tokens
+
+### Protocol and authentication
+
+- `limnium serve` is a std-only HTTP/1.1 server (default bind
+  `127.0.0.1:7878`). **There is no TLS in-process**; `https://`
+  endpoints are rejected by the client with instructions to terminate
+  TLS in a reverse proxy (ACME/Let's Encrypt, Tailscale, or the
+  platform web server). Tokens and vault bytes travel in cleartext on
+  the wire unless a TLS proxy or private network is used.
+- **Bearer tokens** are configured per client host in
+  `<vault>/serve.json` (`hosts` map: name → `{token, quota_bytes}`) or
+  via `limnium serve --token name=token[:quota]` (repeatable). Every
+  route except `GET /health` requires `Authorization: Bearer <token>`
+  and returns `401 Unauthorized` with
+  `WWW-Authenticate: Bearer realm="limnium"` otherwise.
+- **Token handling.** Scheme match is case-insensitive; tokens are
+  compared exactly (no prefix matching), each configured token is
+  compared in constant time with no early host exit, empty tokens
+  never authenticate, and 401 bodies do not echo the credential.
+  Query-string tokens are not accepted.
+- **Authorization scope.** A token identifies a host, which has a
+  byte quota (`quota_bytes`, enforced on upload with `403`). There is
+  no per-host read/write namespace or per-snapshot ACL: any valid host
+  token can read the served vault's catalog/index/locate data, fetch
+  slabs by name, upload content-addressed objects within quota, and
+  push manifests. Serve is intended for a vault owner's trusted
+  devices, not multi-tenant hosting.
+- **Append-only and CAS.** `DELETE` is refused with `405`; no client
+  route removes data. `PUT` of a slab/manifest is content-addressed
+  append-only: identical bytes return `200`, different bytes for an
+  existing name return `409`. Names are restricted to a safe character
+  set and reserved vault/config names (`serve.json`, `vault.idx`,
+  `catalog.json`, `serve.*`, `vault.*`, …) are refused; path traversal
+  is rejected. `serve.json` is written `0600` on Unix because it
+  carries tokens.
+- **Agent / remote restore clients** send the bearer token from
+  `--token`; it is kept in memory and not written into the vault.
+  Command-line tokens can appear in process listings/shell history on
+  some systems; prefer a `0600` `serve.json` passed with `--config`.
+- **Health probe** `GET /health` is unauthenticated and reveals only
+  that the service is `limnium-serve`.
+- **Request limits**: bounded header line size (64 KiB), body cap
+  (1 GiB), connection read/write timeout (120 s), bounded chunked
+  decoder; each connection is `Connection: close`. No rate limiting or
+  DoS protection is built in.
+
+### Residual risks
+
+- Token compromise grants full vault read/write-within-quota access
+  via the served endpoint, including reading all stored snapshots.
+  Use high-entropy per-host tokens, rotate them, and scope network
+  exposure (loopback/private network or TLS proxy with access
+  controls).
+- No TLS in-process means a network attacker (A3) can steal tokens and
+  read/modify traffic; always terminate TLS in a trusted reverse proxy
+  or use Tailscale/loopback.
+- The HTTP server is a small custom std implementation; fuzzing and
+  external review are planned before 1.0. Do not expose it directly to
+  the public internet without a TLS reverse proxy in front.
+- `serve-stats.json` and upload names leak host activity metadata.
+
+## 6. Provider credentials and remote endpoints
+
+- **Current state**: Limnium ships no cloud provider SDK and stores no
+  cloud credentials. Provider endpoints in `<vault>/providers.json` are
+  either local-directory roots (`LocalDir`) or HTTP(S) range base URLs
+  (`Http`) used for read routing; the engine's HTTP locator issues
+  plain range GETs over TCP with **no in-process TLS** (an `https://`
+  base URL parses but is not encrypted in transit) and Limnium attaches
+  **no authentication headers** to provider requests. There is no
+  token/credential field in `providers.json` by design.
+- **Handling**: put authenticated/encrypted provider access in front
+  of the endpoint (private network/VPN/Tailscale, reverse proxy
+  injecting credentials and TLS, or object-store gateway). Never embed
+  credentials in URLs or `providers.json` — the file is plaintext vault
+  metadata. Credentials for manual object-store uploads (e.g. sync
+  tools) live outside Limnium.
+- **Remote restore / agent**: the only Limnium-managed credential is
+  the `serve` bearer token (§5); it is not persisted in the vault and
+  not logged. TLS for provider HTTP endpoints is the operator's
+  responsibility: neither the product HTTP client (`serve` / agent /
+  remote restore) nor the engine's provider HTTP locator implements TLS
+  in-process, so terminate TLS in a proxy, Tailscale, or a private
+  network (provider `https://` URLs parse but remain plain TCP).
+- **Threats**: `providers.json` is operator-controlled and plaintext;
+  an attacker with vault write access can repoint a provider at a
+  malicious server. Content addressing, BLAKE3 drop verification, AEAD
+  tags, and manifest signatures prevent forged content from being
+  accepted (the malicious endpoint can only cause denial of service or
+  expose plaintext metadata it already had access to). Provider-side
+  credentials should be least-privilege and never allow deleting
+  Object Lock-protected history.
+- **Future requirement**: any future provider credential storage must
+  use the OS keychain or environment references (never vault metadata,
+  manifests, or logs), with least privilege and rotation; document it
+  here before shipping.
+
+## 7. Supply chain, SBOM, and release integrity
+
+### Current controls
+
+- `Cargo.lock` pins the full dependency graph; the engine crates are
+  consumed from crates.io at a pinned version (`limnifs-* = 0.3.70`) and
+  are never modified in this repository.
+- `cargo-deny` enforces the license boundary (permissive licenses only;
+  no GPL anywhere in the tree, with a small documented exception list
+  for the pinned GPUI dependency tree) and denies unknown registries
+  and git sources (`deny.toml`).
+- CI (`.github/workflows/cli.yml`) gates every PR on `cargo fmt`,
+  clippy with `--all-targets --all-features -- -D warnings`, tests on
+  macOS/Linux/Windows with all features, MSRV 1.85, and the license
+  scan. `unsafe_code = deny` at the workspace level; the few platform
+  FFI blocks carry audited allowances and SAFETY comments.
+- The engine is format-only and air-gapped; product paths invoke no
+  subprocesses; deterministic output honors `SOURCE_DATE_EPOCH` in
+  image-producing code.
+
+### Required release-pipeline gates before 1.0
+
+There is **no release workflow in this repository yet**, so signed
+releases, SBOMs, and reproducible-build verification do not exist
+today. Before 1.0 the release pipeline must:
+
+1. **SBOM**: generate and publish a CycloneDX SBOM for the workspace
+   crates, binaries, and the resolved dependency graph (including the
+   `limnifs-*` versions), attached to each release and checksummed.
+2. **Signed releases**: sign release artifacts with verifiable
+   provenance (e.g. Sigstore keyless OIDC attestations or platform
+   code signing), and sign release tags; publish checksums and
+   verification instructions. Consumers must be able to verify that
+   the binary matches the tagged source and SBOM.
+3. **Reproducible builds**: build from a clean tagged tree with the
+   pinned toolchain and `Cargo.lock`, honor `SOURCE_DATE_EPOCH`, and
+   verify artifact hashes across independent builds where feasible.
+4. **Advisory + license scan on release**: run `cargo-deny` (RUSTSEC
+   advisory check + license scan) on the release commit, re-deriving
+   any ignored advisory list (currently limited to the pinned GPUI
+   tree) rather than extending it.
+5. **Least-privilege CI**: minimal `permissions` in workflows, pinned
+   action versions, no long-lived publish credentials in PR-triggered
+   contexts.
+
+Threats covered: typosquat/hijacked dependencies, compromised
+maintainer publish tokens, tampered release binaries, and compromised
+CI runners.
+
+## 8. Backup tampering, ransomware, and Object Lock
+
+### Built-in defenses
+
+- **Append-only history**: snapshot manifests are thin immutable
+  files; prune only removes snapshots/slabs that the configured
+  retention/refcount policy marks unreferenced (with a dry-run plan and
+  legal holds).
+- **Content addressing + verification**: slab names carry content
+  hashes; drop payloads are BLAKE3-verified on read; `verify` and
+  `scrub` detect corruption; parity/EC repair can reconstruct damaged
+  slabs.
+- **Manifest signing**: Ed25519 signatures over the manifest bytes with
+  pinned signer keys detect tampering or substitution of snapshots when
+  signing is configured.
+- **`serve` is append-only**: no `DELETE` route, `PUT` refuses
+  overwriting different bytes with `409`, and clients only hold their
+  own bearer token. Maintenance/prune is a server-side filesystem
+  action, never a client protocol action.
+- **Object Lock policy model** (`limnium` redundancy, #21): the
+  redundancy configuration records provider Object Lock capability and
+  `object_lock { mode: none | governance | compliance, retention_days }`;
+  snapshot manifests on providers flagged `object_lock` are required to
+  be uploaded with the provider's bucket Object Lock (S3/B2 Object
+  Lock), which prevents deletion/rewrite of history even by
+  compromised credentials within the retention window. The flag is
+  policy metadata consumed by the provider/upload layer; the operator
+  (and upload tooling) must actually apply Object Lock and retention on
+  the bucket, and use credentials that cannot bypass it.
+- **Append-only serve endpoint** on a separate always-on machine gives
+  a second failure domain the ransomware-struck laptop cannot reach.
+
+### Threats and residual risks
+
+- **Local vault is mutable by an attacker/ransomware with the user's
+  write access (A5).** Encryption does not stop deletion/encryption of
+  slabs or manifests; an attacker can also delete `catalog.json`,
+  corrupt `vault.key` (denial of service), or replace config files.
+  Mitigations: offsite/immutable replicas, `serve` on another host,
+  multi-provider redundancy, Object Lock buckets, separate credentials
+  (the backup client must not hold delete/overwrite permissions on
+  Object Lock-protected buckets), and periodic offline copies.
+- **Rollback**: an attacker with write access can restore an older
+  catalog/vault state or replay old manifests. Signed manifests prevent
+  content forgery but do not prove freshness; Object Lock + versioned
+  storage and an external audit anchor are the mitigations. A signed
+  catalog/freshness anchor is future work.
+- **Object Lock is policy + provider-side, not enforced by Limnium's
+  local filesystem.** There is no local WORM/immutable file mode;
+  `prune` is a legitimate owner action. The upload integration must
+  pass provider retention headers and the operator must verify bucket
+  configuration.
+- **Malicious snapshot content (A6)** cannot escape the restore root
+  (path validation) and cannot forge hashes/AEAD tags; it can still
+  cause resource exhaustion or lossy metadata application unless
+  `--fidelity strict` is used. Treat snapshots from untrusted sources
+  with scrutiny.
+
+## 9. Hardening defaults and operating recommendations
+
+- **Air-gapped by default.** No network calls during snapshot,
+  restore, verify, prune, or offline CLI use; the engine is format-only.
+  Network features (`serve`, `agent` / remote restore, HTTP provider
+  endpoints) are opt-in and explicit.
+- **Loopback by default.** `serve` binds `127.0.0.1:7878` unless
+  overridden; `limniumd` uses a local socket/pipe only. Bind `serve` to
+  loopback or a private interface, never a public one without a TLS
+  reverse proxy.
+- **Filesystem permissions.**
+  - vault directory: `0700` owned by the running user (e.g.
+    `~/.limnium`);
+  - `vault.key`, `keys/state.json`, `keys/signers.json`, identity and
+    signing key files, `serve.json`: `0600` (enforced by the product
+    on Unix for new writes); `keys/` directory: `0700`;
+  - daemon socket: `0600` (enforced after bind regardless of umask);
+  - never share a vault directory across OS users; run `limniumd` as
+    the logged-in user, never as root.
+- **Secrets hygiene.** Keep recipient/signing identities and their
+  backups offline and outside the vault; rotate identities if a vault
+  is exposed; use high-entropy `serve` tokens and rotate them; prefer
+  `serve.json` (`0600`) over `--token` command-line values; avoid
+  printing key material to shell history.
+- **Integrity workflow.** Enable manifest signing
+  (`--signing-key`), run `limnium verify` / scrub periodically, test
+  restores, use `--fidelity strict` when metadata must be exact, and
+  keep an offsite/immutable copy (append-only `serve`, or Object Lock
+  enabled buckets with retention).
+- **No external telemetry, no subprocesses in product paths, audited
+  `unsafe` only.** The daemon's `telemetry` lines are local stdout
+  events; nothing is sent off-host. `unsafe_code` is denied
+  workspace-wide with targeted, SAFETY-commented platform FFI blocks.
+
+## 10. Known gaps summary
+
+| Area | Gap | Status / mitigation |
+|---|---|---|
+| Metadata confidentiality | Manifests, catalog, index, drop ids plaintext; slab-index encryption future | Engine work (#369 follow-on); claim only data confidentiality, not metadata zero-knowledge |
+| Unencrypted default | `limnium init` without `--recipient` stores unencrypted slabs | Explicit opt-in; document and use `--recipient` for encryption |
+| Key recovery | No escrow; lost identities lose sealed data | By design; offline identity backups |
+| Key freshness | `vault.key`/`state.json` rollback/replay not authenticated | Offline/immutable key-state backups; future signed state |
+| Daemon IPC | No app-level auth or peer-credential check; same-UID trust | Socket `0600` + `0700` vault dir; never share vault dir across users |
+| `serve` transport | No TLS in-process; token/bytes plaintext on wire | TLS reverse proxy / Tailscale / loopback; constant-time token compare |
+| Provider transport | No TLS in-process; provider HTTP range fetches are plain TCP with no auth headers | Private network / TLS-terminating proxy; no secrets in `providers.json` |
+| `serve` authz | Token grants whole served vault within quota; no per-host ACL | Trusted-device model; per-host tokens + quotas; rotate |
+| Provider credentials | No built-in credential store; provider HTTP has no auth headers | Out-of-band credentials/proxy; never put secrets in `providers.json` |
+| Ransomware / local tampering | Local vault mutable; no local WORM | Offsite append-only `serve`, multi-provider redundancy, Object Lock (operator/provider-enforced) |
+| Rollback | Catalog/index unsigned; old state replay possible | Immutable/offsite copies; signed manifests; future signed catalog |
+| Process memory | No mlock/zeroize guarantee for secrets | Accepted pre-1.0; review item |
+| Supply chain | No release workflow, SBOM, signed artifacts, or reproducible-build verification yet | Required before 1.0 (§11) |
+| Independent review | Not yet performed | Required before 1.0 (§11) |
+
+## 11. Pre-1.0 security review and release-integrity gates
+
+Recorded requirement (issue #109): an independent security review or
+penetration test must be completed before declaring 1.0, and the
+release pipeline must produce signed releases and an SBOM.
+
+### Independent review / pen-test plan
+
+- **Status**: planned, not yet performed (as of 2026-12-16).
+- **Scope for the review**:
+  1. Vault confidentiality/integrity model and key management: HPKE
+     envelope format (`vault.key`), `key_wrap`, drop sealing/AAD
+     binding, generation/rotation/removal semantics, identity files,
+     failure modes, rollback risks.
+  2. Daemon IPC boundary: socket/named-pipe permissions, same-UID trust
+     assumptions, request parsing, path validation in restore/sync.
+  3. `serve` / agent: bearer token handling, constant-time compare,
+     HTTP parser and request-smuggling surface, quota enforcement,
+     append-only/CAS invariants, name/traversal checks, TLS-proxy
+     assumptions.
+  4. Restore/metadata path: crafted manifests/slabs, symlink/hardlink
+     handling, path traversal, xattr/ACL application, strict fidelity
+     semantics.
+  5. Provider credentials and remote endpoint design (as shipped; and
+     any credential store added before the review).
+  6. Supply chain and release pipeline: lockfile, license boundary,
+     build reproducibility, SBOM and signing/provenance verification,
+     CI permissions.
+  7. Fuzzing coverage of manifest/slab/HTTP/IPC parsers (or a review of
+     existing fuzz targets and bounds).
+- **Process**: engage an independent external reviewer before the 1.0
+  release candidate; provide this threat model, architecture notes, and
+  source; triage findings by severity; fix critical/high findings with
+  regression tests before 1.0; triage mediums with fixes or accepted,
+  documented risk; re-test fixes; publish a review attestation/summary
+  and record it here and in [SECURITY.md](../../SECURITY.md).
+- **Exit criteria for 1.0**: no open critical or high findings; all
+  medium findings fixed or accepted in writing; review report
+  referenced; release gates below verified.
+
+### Release pipeline gates (required before 1.0)
+
+- [ ] Release workflow builds from a clean tagged tree with the pinned
+      toolchain and `Cargo.lock`, honoring `SOURCE_DATE_EPOCH`.
+- [ ] CycloneDX SBOM generated for workspace crates, binaries, and the
+      full resolved dependency graph, published with the release and
+      checksummed.
+- [ ] Release artifacts and tags are signed with verifiable provenance
+      (Sigstore keyless attestations or platform signing) and checksums
+      are published with verification instructions.
+- [ ] Reproducible-build verification (independent rebuild hash
+      comparison) recorded per release where feasible.
+- [ ] `cargo-deny` advisory + license scan run on the release commit;
+      ignored-advisory list re-derived (currently GPUI-pin-only), not
+      extended.
+- [ ] CI workflow permissions minimized and actions pinned; no
+      long-lived publish credentials in PR-triggered contexts.
+- [ ] Release checklist includes updating this threat model and
+      SECURITY.md supported-versions table.
