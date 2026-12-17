@@ -43,6 +43,20 @@ pub struct RestoreSelection {
     pub cold_bytes: u64,
 }
 
+impl RestoreSelection {
+    /// Effective per-target destination paths under `root`
+    /// (`root/<snapshot path>`), in the same deterministic order as
+    /// [`Self::targets`]. The restore cost preview and `execute_restore`
+    /// both use these destinations.
+    #[must_use]
+    pub fn destinations(&self, root: &Path) -> Vec<PathBuf> {
+        self.targets
+            .iter()
+            .map(|target| target.destination(root))
+            .collect()
+    }
+}
+
 /// Fold selected listing rows into effective targets. Selections
 /// covered by a selected directory are dropped (the directory restore
 /// already brings them), and a directory's bytes are the sum of its
@@ -104,6 +118,68 @@ pub fn restore_root(home: &Path, seq: u64) -> PathBuf {
 pub fn default_restore_root(seq: u64) -> PathBuf {
     let home = crate::model::home_dir().unwrap_or_else(std::env::temp_dir);
     restore_root(&home, seq)
+}
+
+/// What a restore does when a file already exists at the destination —
+/// the `overwrite` flag of `VaultClient::restore` / `Request::Restore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RestoreConflict {
+    /// Leave existing destination files untouched (`overwrite: false`).
+    #[default]
+    Skip,
+    /// Replace existing destination files with the snapshot copy
+    /// (`overwrite: true`).
+    Overwrite,
+}
+
+impl RestoreConflict {
+    /// Every option in display order (safe default first).
+    pub const ALL: [RestoreConflict; 2] = [RestoreConflict::Skip, RestoreConflict::Overwrite];
+
+    /// The flag forwarded to `VaultClient::restore`.
+    #[must_use]
+    pub fn overwrite(self) -> bool {
+        matches!(self, RestoreConflict::Overwrite)
+    }
+
+    /// Pill label in the restore cost sheet.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            RestoreConflict::Skip => "Skip existing files",
+            RestoreConflict::Overwrite => "Overwrite existing files",
+        }
+    }
+
+    /// One-line explanation shown under the conflict choice.
+    #[must_use]
+    pub fn detail(self) -> &'static str {
+        match self {
+            RestoreConflict::Skip => "Existing files at the destination are left untouched.",
+            RestoreConflict::Overwrite => {
+                "Existing files at the destination are replaced by the snapshot copy."
+            }
+        }
+    }
+}
+
+/// Effective restore root for snapshot `seq`: the user's chosen
+/// destination folder when set, otherwise the deterministic
+/// [`restore_root`] default (`<home>/Limnium Restore/snapshot-<seq>`).
+#[must_use]
+pub fn resolve_restore_root(chosen: Option<&Path>, home: &Path, seq: u64) -> PathBuf {
+    chosen.map_or_else(|| restore_root(home, seq), Path::to_path_buf)
+}
+
+/// Parse a manually typed restore destination. Blank input yields
+/// `None`; `~/` is expanded against `home` like source paths.
+#[must_use]
+pub fn normalize_restore_destination(input: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(crate::model::expand_home(trimmed, home)))
 }
 
 /// One edit step of the minimal path text field (Settings → Add
@@ -292,5 +368,82 @@ mod tests {
             edit_path_input("abc", "tab", None, false),
             PathInputEdit::Ignore
         );
+    }
+
+    #[test]
+    fn conflict_mode_defaults_to_skip_and_maps_to_the_overwrite_flag() {
+        assert_eq!(RestoreConflict::default(), RestoreConflict::Skip);
+        assert!(!RestoreConflict::Skip.overwrite());
+        assert!(RestoreConflict::Overwrite.overwrite());
+        assert_eq!(
+            RestoreConflict::ALL,
+            [RestoreConflict::Skip, RestoreConflict::Overwrite]
+        );
+        for mode in RestoreConflict::ALL {
+            assert!(!mode.label().is_empty());
+            assert!(!mode.detail().is_empty());
+        }
+        assert_ne!(
+            RestoreConflict::Skip.label(),
+            RestoreConflict::Overwrite.label()
+        );
+    }
+
+    #[test]
+    fn chosen_restore_root_wins_over_the_snapshot_default() {
+        let home = Path::new("/Users/lake");
+        assert_eq!(resolve_restore_root(None, home, 7), restore_root(home, 7));
+        let custom = Path::new("/Volumes/Scratch/restore-here");
+        assert_eq!(
+            resolve_restore_root(Some(custom), home, 7),
+            custom.to_path_buf()
+        );
+        // The chosen root is stable across snapshots.
+        assert_eq!(
+            resolve_restore_root(Some(custom), home, 99),
+            custom.to_path_buf()
+        );
+    }
+
+    #[test]
+    fn chosen_destination_rebases_every_target() {
+        let listing = listing();
+        let plan = restore_selection(&listing, &select(&[0, 5]));
+        let custom = PathBuf::from("/Volumes/Scratch/restore-here");
+        let root = resolve_restore_root(Some(&custom), Path::new("/Users/lake"), 7);
+        let dests = plan.destinations(&root);
+        assert_eq!(
+            dests,
+            vec![custom.join("Documents"), custom.clone(),],
+            "dirs land in <chosen>/Documents; root-level files land directly in the chosen folder"
+        );
+        // The deterministic default root keeps the same snapshot paths.
+        let default_dests = plan.destinations(&restore_root(Path::new("/Users/lake"), 7));
+        assert_eq!(
+            default_dests,
+            vec![
+                PathBuf::from("/Users/lake/Limnium Restore/snapshot-7/Documents"),
+                PathBuf::from("/Users/lake/Limnium Restore/snapshot-7"),
+            ]
+        );
+    }
+
+    #[test]
+    fn manual_restore_destination_input_is_normalized() {
+        let home = Path::new("/Users/lake");
+        assert_eq!(
+            normalize_restore_destination("  ~/Restore here ", Some(home)),
+            Some(PathBuf::from("/Users/lake/Restore here"))
+        );
+        assert_eq!(
+            normalize_restore_destination("/Volumes/Scratch", Some(home)),
+            Some(PathBuf::from("/Volumes/Scratch"))
+        );
+        assert_eq!(
+            normalize_restore_destination("~/X", None),
+            Some(PathBuf::from("~/X"))
+        );
+        assert_eq!(normalize_restore_destination("", Some(home)), None);
+        assert_eq!(normalize_restore_destination("   \t ", Some(home)), None);
     }
 }

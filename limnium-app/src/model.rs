@@ -882,6 +882,15 @@ mod tests {
         assert!(client.set_rpo(900).is_none());
         assert!(client.add_source("/data").is_none());
         assert!(client.remove_source("/data").is_none());
+        // The mock cannot restore; both conflict modes surface the same
+        // `None` (offline) answer to the caller.
+        let dest = Path::new("/tmp/limnium-restore-test");
+        assert!(client
+            .restore(1, Some("Documents/a.txt"), dest, false)
+            .is_none());
+        assert!(client
+            .restore(1, Some("Documents/a.txt"), dest, true)
+            .is_none());
         let settings = client.settings();
         assert_eq!(settings.schedule.rpo_secs, 300);
         assert_eq!(settings.schedule.sources.len(), 3);
