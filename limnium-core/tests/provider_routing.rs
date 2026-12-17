@@ -112,6 +112,7 @@ fn fixture(name: &str, file_len: usize) -> Fixture {
             },
         ],
         allow_archive: false,
+        limits: limnium_core::RateLimitConfig::default(),
     };
     providers.save(&vault_dir).expect("save providers");
 
@@ -340,4 +341,52 @@ fn two_provider_vault_cost_matches_hand_computed_bill_within_five_percent() {
         assert_eq!(Some(root), map.get(endpoint.id.as_str()));
     }
     assert!(f.slabs >= 1);
+}
+
+/// Provider transfer limits configured in providers.json (`limits`,
+/// #97) are loaded with the config and throttle provider uploads.
+#[test]
+fn provider_limits_throttle_uploads_from_config() {
+    let work = workdir("provider-limits");
+    let root = work.join("provider");
+    std::fs::create_dir_all(&root).expect("provider root");
+    let vault_dir = work.join("vault");
+    std::fs::create_dir_all(&vault_dir).expect("vault dir");
+    let config = ProviderConfig {
+        providers: vec![ProviderEndpoint {
+            id: "prov-a".to_string(),
+            transport: ProviderTransport::LocalDir { root },
+            latency_ms: 0,
+            storage_class: None,
+        }],
+        allow_archive: false,
+        limits: limnium_core::RateLimitConfig {
+            upload_bps: Some(100_000),
+            download_bps: None,
+            burst_bytes: Some(1_000),
+            pause_windows: Vec::new(),
+        },
+    };
+    config.save(&vault_dir).expect("save providers");
+    let loaded = ProviderConfig::load(&vault_dir).expect("load providers");
+    assert_eq!(loaded.limits.upload_bps, Some(100_000));
+    let book = limnium_core::PriceBook::default_2026();
+    let router =
+        limnium_core::provider_route::ProviderRouter::from_config(&vault_dir, &loaded, &book)
+            .expect("router");
+    let payload = vec![0u8; 5_000];
+    let started = std::time::Instant::now();
+    router
+        .write_object("prov-a", "obj.bin", &payload)
+        .expect("write object");
+    let elapsed = started.elapsed();
+    // (5000 - 1000 burst) / 100000 B/s = 40 ms.
+    assert!(
+        elapsed >= std::time::Duration::from_millis(25),
+        "provider upload throttle not applied: {elapsed:?}"
+    );
+    assert_eq!(
+        std::fs::read(work.join("provider/obj.bin")).expect("written object"),
+        payload
+    );
 }

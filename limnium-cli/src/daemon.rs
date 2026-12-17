@@ -164,6 +164,15 @@ fn try_run(opts: &Options) -> Result<i32, String> {
             .unlock_with_identity(&identity)
             .map_err(|e| format!("vault identity: {e}"))?;
     }
+    // Transfer bandwidth limits / pause windows (#97) apply to routed
+    // provider transfers made through the daemon's vault. When the
+    // daemon config leaves transfers unlimited, keep any providers.json
+    // limits the vault's router loaded.
+    if !config.limits.is_unlimited() {
+        vault
+            .set_rate_limits(&config.limits)
+            .map_err(|e| format!("daemon limits: {e}"))?;
+    }
     let journal =
         ChangeJournal::open(&vault.journal_path()).map_err(|e| format!("journal: {e}"))?;
     let initial_status = vault.status().map_err(|e| format!("vault status: {e}"))?;
@@ -594,11 +603,13 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             rpo_secs,
             add_source,
             remove_source,
+            limits,
         } => handle_schedule_set(
             shared,
             *rpo_secs,
             add_source.as_deref(),
             remove_source.as_deref(),
+            limits.as_ref(),
         ),
         Request::Snapshots => with_vault_json(shared, |vault| {
             serde_json::to_value(vault.snapshots()).map_err(|e| e.to_string())
@@ -834,7 +845,13 @@ fn handle_schedule_set(
     rpo_secs: Option<u64>,
     add_source: Option<&str>,
     remove_source: Option<&str>,
+    limits: Option<&limnium_core::RateLimitConfig>,
 ) -> Reply {
+    if let Some(limits) = limits {
+        if let Err(e) = limits.validate() {
+            return Reply::err(format!("invalid limits: {e}"));
+        }
+    }
     let Ok(mut state) = shared.lock() else {
         return Reply::err("daemon state poisoned");
     };
@@ -877,6 +894,9 @@ fn handle_schedule_set(
     if remove_source.is_some() && next.sources.is_empty() {
         return Reply::err("cannot remove the last configured source");
     }
+    if let Some(limits) = limits {
+        next.set_limits(limits.clone());
+    }
     if let Err(e) = next.save(&state.vault_dir) {
         return Reply::err(format!("save daemon config: {e}"));
     }
@@ -884,10 +904,23 @@ fn handle_schedule_set(
         state.reschedule_ms = Some(now_ms());
     }
     state.config = next;
-    match serde_json::to_value(&state.config) {
-        Ok(value) => Reply::ok(value),
-        Err(e) => Reply::err(e.to_string()),
+    let value = match serde_json::to_value(&state.config) {
+        Ok(value) => value,
+        Err(e) => return Reply::err(e.to_string()),
+    };
+    // Apply to the vault's provider router after releasing the outer
+    // Shared lock (lock order: vault -> Shared).
+    let vault = Arc::clone(&state.vault);
+    drop(state);
+    if let Some(limits) = limits {
+        let Ok(mut vault) = vault.lock() else {
+            return Reply::err("vault state poisoned");
+        };
+        if let Err(e) = vault.set_rate_limits(limits) {
+            return Reply::err(format!("apply limits: {e}"));
+        }
     }
+    Reply::ok(value)
 }
 
 /// Cancel the in-flight snapshot (#57): sets the cancel flag the

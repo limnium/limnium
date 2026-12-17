@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
 use crate::http::HttpClient;
+use crate::ratelimit::{RateLimitConfig, RateLimiter};
 use crate::restore::drop_universe;
 use crate::serve::CatalogReply;
 use crate::vault::{parse_manifest, SnapshotEntry, SnapshotOptions, Vault};
@@ -38,6 +39,9 @@ pub struct AgentOptions {
     pub tag: String,
     /// Snapshot knobs (engine defaults otherwise).
     pub snapshot_options: SnapshotOptions,
+    /// Upload/download bandwidth limits and pause windows for the
+    /// pushes (#97); default unlimited.
+    pub limits: RateLimitConfig,
 }
 
 /// What one agent run did.
@@ -77,7 +81,8 @@ pub fn run_agent(opts: &AgentOptions) -> Result<AgentReport> {
     let index_bytes = fs::read(opts.staging.join("vault.idx"))?;
     let index = VaultIndex::deserialize(&index_bytes)?;
 
-    let client = HttpClient::new(&opts.remote, opts.token.clone())?;
+    let limiter = std::sync::Arc::new(RateLimiter::from_config(&opts.limits)?);
+    let client = HttpClient::new(&opts.remote, opts.token.clone())?.with_limiter(limiter);
     let existing = fetch_catalog(&client)?;
 
     let mut report = AgentReport {

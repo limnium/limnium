@@ -719,6 +719,25 @@ enum Cmd {
         /// Serve config path (default: `<vault>/serve.json`).
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Enable the read-only `WebDAV` snapshot bridge at `/dav/` (#97):
+        /// browse snapshots/versions, HEAD/GET ranged reads; writes
+        /// refused. With no `--token`, binds loopback only.
+        #[arg(long)]
+        webdav: bool,
+        /// Upload bandwidth limit in bytes/second (0 rejected; default
+        /// unlimited or the serve.json `limits` value).
+        #[arg(long)]
+        upload_bps: Option<u64>,
+        /// Download bandwidth limit in bytes/second.
+        #[arg(long)]
+        download_bps: Option<u64>,
+        /// Token-bucket burst size in bytes (default: one second of rate).
+        #[arg(long)]
+        burst_bytes: Option<u64>,
+        /// Daily UTC pause window `HH:MM-HH:MM` (repeatable; replaces
+        /// the config windows).
+        #[arg(long = "pause-window")]
+        pause_windows: Vec<String>,
     },
     /// Snapshot a source locally (staging vault = offline queue) and push
     /// new slabs + manifests to a `limnium serve` endpoint (idempotent,
@@ -739,6 +758,18 @@ enum Cmd {
         /// Repeat every N seconds (default: one run, then exit).
         #[arg(long)]
         interval: Option<u64>,
+        /// Upload bandwidth limit in bytes/second (#97).
+        #[arg(long)]
+        upload_bps: Option<u64>,
+        /// Download bandwidth limit in bytes/second (#97).
+        #[arg(long)]
+        download_bps: Option<u64>,
+        /// Token-bucket burst size in bytes (#97).
+        #[arg(long)]
+        burst_bytes: Option<u64>,
+        /// Daily UTC pause window `HH:MM-HH:MM` (repeatable, #97).
+        #[arg(long = "pause-window")]
+        pause_windows: Vec<String>,
     },
     /// Prune old snapshots under a GFS retention policy (or `--keep-latest`).
     Prune {
@@ -946,6 +977,18 @@ enum Cmd {
         /// Allow scheduled sync to retrieval-class (cold) providers.
         #[arg(long = "cloud-sync-allow-archive")]
         cloud_sync_allow_archive: bool,
+        /// Upload bandwidth limit in bytes/second for provider transfers (#97).
+        #[arg(long)]
+        upload_bps: Option<u64>,
+        /// Download bandwidth limit in bytes/second for provider transfers (#97).
+        #[arg(long)]
+        download_bps: Option<u64>,
+        /// Token-bucket burst size in bytes (#97).
+        #[arg(long)]
+        burst_bytes: Option<u64>,
+        /// Daily UTC pause window `HH:MM-HH:MM` (repeatable, #97).
+        #[arg(long = "pause-window")]
+        pause_windows: Vec<String>,
         /// Show the current schedule.
         #[arg(long)]
         list: bool,
@@ -1099,6 +1142,11 @@ fn run_cli() -> ExitCode {
             bind,
             tokens,
             config,
+            webdav,
+            upload_bps,
+            download_bps,
+            burst_bytes,
+            pause_windows,
         } = cli.cmd
         else {
             unreachable!("checked above");
@@ -1109,6 +1157,11 @@ fn run_cli() -> ExitCode {
             tokens: &tokens,
             config: config.as_deref(),
             json,
+            webdav,
+            upload_bps,
+            download_bps,
+            burst_bytes,
+            pause_windows: &pause_windows,
         };
         return match limnium_cli::serve::serve_blocking(&args) {
             Ok(()) => ExitCode::SUCCESS,
@@ -1192,6 +1245,7 @@ struct AgentCliArgs {
     tag: String,
     staging: Option<PathBuf>,
     interval: Option<u64>,
+    limits: limnium_core::RateLimitConfig,
 }
 
 fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult {
@@ -1269,6 +1323,7 @@ fn agent_cmd(vault_dir: &Path, json: bool, args: &AgentCliArgs) -> CmdResult {
                 args.token.as_deref(),
                 &args.tag,
                 args.staging.as_deref(),
+                &args.limits,
             )?;
             print_agent(json, &report);
             std::thread::sleep(std::time::Duration::from_secs(secs));
@@ -1280,6 +1335,7 @@ fn agent_cmd(vault_dir: &Path, json: bool, args: &AgentCliArgs) -> CmdResult {
         args.token.as_deref(),
         &args.tag,
         args.staging.as_deref(),
+        &args.limits,
     )?;
     serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
 }
@@ -1815,6 +1871,10 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             tag,
             staging,
             interval,
+            upload_bps,
+            download_bps,
+            burst_bytes,
+            pause_windows,
         } => agent_cmd(
             vault_dir,
             json,
@@ -1824,6 +1884,13 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 tag,
                 staging,
                 interval,
+                limits: limnium_cli::serve::merge_limit_flags(
+                    &limnium_core::RateLimitConfig::default(),
+                    upload_bps,
+                    download_bps,
+                    burst_bytes,
+                    &pause_windows,
+                )?,
             },
         ),
         Cmd::Prune { policy, dry_run } => prune_cmd(vault_dir, policy.into_policy(), dry_run),
@@ -1861,24 +1928,46 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             cloud_sync_bytes_per_second,
             cloud_sync_no_resume,
             cloud_sync_allow_archive,
+            upload_bps,
+            download_bps,
+            burst_bytes,
+            pause_windows,
             list,
-        } => schedule(
-            vault_dir,
-            source,
-            remove_source,
-            rpo,
-            signing_key,
-            identity,
-            list,
-            &ScheduleCloudArgs {
-                providers: cloud_sync_providers,
-                clear: clear_cloud_sync,
-                max_objects: cloud_sync_max_objects,
-                bytes_per_second: cloud_sync_bytes_per_second,
-                no_resume: cloud_sync_no_resume,
-                allow_archive: cloud_sync_allow_archive,
-            },
-        ),
+        } => {
+            let limits = if upload_bps.is_some()
+                || download_bps.is_some()
+                || burst_bytes.is_some()
+                || !pause_windows.is_empty()
+            {
+                Some(limnium_cli::serve::merge_limit_flags(
+                    &limnium_core::RateLimitConfig::default(),
+                    upload_bps,
+                    download_bps,
+                    burst_bytes,
+                    &pause_windows,
+                )?)
+            } else {
+                None
+            };
+            schedule(
+                vault_dir,
+                source,
+                remove_source,
+                rpo,
+                signing_key,
+                identity,
+                list,
+                limits,
+                &ScheduleCloudArgs {
+                    providers: cloud_sync_providers,
+                    clear: clear_cloud_sync,
+                    max_objects: cloud_sync_max_objects,
+                    bytes_per_second: cloud_sync_bytes_per_second,
+                    no_resume: cloud_sync_no_resume,
+                    allow_archive: cloud_sync_allow_archive,
+                },
+            )
+        }
         Cmd::Daemon { action } => daemon_service(vault_dir, action),
         Cmd::Policy { action } => policy_cmd(vault_dir, &action),
         Cmd::Anomalies(args) => anomalies_cmd(vault_dir, identity, &args),
@@ -1978,8 +2067,30 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             cloud_sync_bytes_per_second,
             cloud_sync_no_resume,
             cloud_sync_allow_archive,
+            upload_bps,
+            download_bps,
+            burst_bytes,
+            pause_windows,
             ..
         } => {
+            let limits = if upload_bps.is_some()
+                || download_bps.is_some()
+                || burst_bytes.is_some()
+                || !pause_windows.is_empty()
+            {
+                Some(
+                    limnium_cli::serve::merge_limit_flags(
+                        &limnium_core::RateLimitConfig::default(),
+                        *upload_bps,
+                        *download_bps,
+                        *burst_bytes,
+                        pause_windows,
+                    )
+                    .map_err(|e| format!("error: {e}"))?,
+                )
+            } else {
+                None
+            };
             let cloud_touched = !cloud_sync_providers.is_empty()
                 || *clear_cloud_sync
                 || cloud_sync_max_objects.is_some()
@@ -1991,10 +2102,10 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     || remove_source.is_some()
                     || rpo.is_some()
                     || signing_key.is_some()
+                    || limits.is_some()
                 {
                     return Err(
-                        "error: cloud sync schedule options cannot be combined with \
-                         --source/--remove-source/--rpo/--signing-key over daemon IPC"
+                        "error: cloud sync schedule options cannot be combined with                          --source/--remove-source/--rpo/--signing-key/rate-limit flags over daemon IPC"
                             .to_string(),
                     );
                 }
@@ -2012,6 +2123,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 remove_source.as_deref(),
                 rpo.as_deref(),
                 signing_key.as_deref(),
+                limits,
             )
             .map_err(|message| format!("error: {message}"))
         }
@@ -2460,6 +2572,7 @@ fn schedule_daemon_request(
     remove_source: Option<&Path>,
     rpo: Option<&str>,
     signing_key: Option<&Path>,
+    limits: Option<limnium_core::RateLimitConfig>,
 ) -> Result<Request, String> {
     if signing_key.is_some() {
         return Err(
@@ -2470,7 +2583,8 @@ fn schedule_daemon_request(
         .map(config::parse_rpo)
         .transpose()
         .map_err(|e| e.to_string())?;
-    let changed = source.is_some() || remove_source.is_some() || rpo_secs.is_some();
+    let changed =
+        source.is_some() || remove_source.is_some() || rpo_secs.is_some() || limits.is_some();
     if !changed {
         return Ok(Request::Schedule);
     }
@@ -2478,6 +2592,7 @@ fn schedule_daemon_request(
         rpo_secs,
         add_source: source.map(|p| p.to_string_lossy().to_string()),
         remove_source: remove_source.map(|p| p.to_string_lossy().to_string()),
+        limits,
     })
 }
 
@@ -2511,6 +2626,7 @@ fn schedule(
     signing_key: Option<PathBuf>,
     identity: Option<&Path>,
     list: bool,
+    limits: Option<limnium_core::RateLimitConfig>,
     cloud: &ScheduleCloudArgs,
 ) -> CmdResult {
     Vault::open(vault_dir)?;
@@ -2521,7 +2637,12 @@ fn schedule(
             && rpo.is_none()
             && signing_key.is_none()
             && identity.is_none()
+            && limits.is_none()
             && !cloud.touched());
+    if let Some(limits) = limits {
+        limits.validate()?;
+        cfg.set_limits(limits);
+    }
     if let Some(path) = signing_key {
         // Validate the identity before persisting its path.
         SigningIdentity::load(&path)?;

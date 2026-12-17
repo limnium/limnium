@@ -111,6 +111,28 @@ impl HydrationCache {
         Ok(cache)
     }
 
+    /// An in-memory, capacity-zero cache that never touches disk.
+    ///
+    /// Used by read-only views (the `WebDAV` snapshot bridge) that must
+    /// not write into the vault directory; local hot-tier reads bypass
+    /// the cache anyway.
+    #[must_use]
+    pub fn ephemeral() -> Self {
+        Self {
+            dir: PathBuf::new(),
+            capacity_bytes: 0,
+            prefetch_neighbors: 0,
+            state: Mutex::new(CacheIndex {
+                version: INDEX_VERSION,
+                clock: 0,
+                entries: Vec::new(),
+            }),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            prefetched: AtomicU64::new(0),
+        }
+    }
+
     /// Configure how many neighbouring slabs each side to prefetch.
     #[must_use]
     pub fn with_prefetch_neighbors(mut self, neighbors: usize) -> Self {
@@ -354,6 +376,9 @@ impl HydrationCache {
     }
 
     fn persist_locked(&self, state: &CacheIndex) -> Result<()> {
+        if self.dir.as_os_str().is_empty() {
+            return Ok(());
+        }
         let mut sorted = state.clone();
         sorted
             .entries

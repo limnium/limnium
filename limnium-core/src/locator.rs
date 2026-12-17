@@ -465,6 +465,12 @@ impl LocatorRegistry {
         self.ceiling = ceiling;
     }
 
+    /// Attach shared transfer bandwidth limits / pause windows to the
+    /// provider router (#97).
+    pub fn set_provider_limiter(&mut self, limiter: Arc<crate::ratelimit::RateLimiter>) {
+        self.provider_route.set_limiter(limiter);
+    }
+
     /// Replace the provider router (after a provider config change).
     pub fn set_provider_router(&mut self, router: ProviderRouter) {
         self.provider_route = router;

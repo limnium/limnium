@@ -26,6 +26,7 @@ pub mod pit;
 pub mod policy;
 pub mod por;
 pub mod provider_route;
+pub mod ratelimit;
 pub mod redundancy;
 pub mod remote;
 pub mod restore;
@@ -42,6 +43,7 @@ pub mod tombstone;
 pub mod vault;
 pub mod vault_config;
 pub mod vaultkeys;
+pub mod webdav;
 pub mod worm;
 
 pub use agent::{run_agent, AgentOptions, AgentReport};
@@ -88,6 +90,9 @@ pub use provider_route::{
     parse_provider_locator, provider_locator, ProviderConfig, ProviderEndpoint, ProviderFetch,
     ProviderObject, ProviderPlacementReport, ProviderRouter, ProviderTransport, ProviderUsage,
 };
+pub use ratelimit::{
+    parse_pause_window, PauseWindow, RateLimitConfig, RateLimiter, TokenBucket, TransferDirection,
+};
 pub use redundancy::{
     audit as redundancy_audit, plan_placements, restore_plan, RedundancyAuditReport,
     RedundancyConfig, RestorePlan, Topology,
@@ -127,6 +132,7 @@ pub use vault::{
 pub use vault_config::{
     EncryptionProfile, LocatorClass, VaultConfig, DEFAULT_BAND_TARGET_BYTES, VAULT_CONFIG_FILE,
 };
+pub use webdav::WebDavBridge;
 pub use worm::{
     audit_vault as worm_audit, LockedObject, MockWormStore, WormAuditReport, WormLedger,
     WormObjectKind, WormPolicy, WORM_LEDGER_FILE,

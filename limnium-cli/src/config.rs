@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use limnium_core::error::{Result, VaultError};
-use limnium_core::RetentionPolicy;
+use limnium_core::{RateLimitConfig, RetentionPolicy};
 
 const CONFIG_FILE: &str = "daemon.json";
 
@@ -96,6 +96,10 @@ pub struct DaemonConfig {
     /// default) keeps the daemon fully air-gapped.
     #[serde(default)]
     pub cloud_sync: Option<CloudSyncSchedule>,
+    /// Bandwidth limits and pause windows for daemon/provider
+    /// transfers (#97); serde-defaulted so older configs load.
+    #[serde(default)]
+    pub limits: RateLimitConfig,
 }
 
 fn default_rpo() -> u64 {
@@ -116,6 +120,7 @@ impl Default for DaemonConfig {
             signing_key: None,
             identity_key: None,
             cloud_sync: None,
+            limits: RateLimitConfig::default(),
         }
     }
 }
@@ -177,6 +182,12 @@ impl DaemonConfig {
         schedule: Option<CloudSyncSchedule>,
     ) -> Option<CloudSyncSchedule> {
         std::mem::replace(&mut self.cloud_sync, schedule)
+    }
+
+    /// Set or replace the transfer rate limits / pause windows (#97),
+    /// returning the previous value.
+    pub fn set_limits(&mut self, limits: RateLimitConfig) -> RateLimitConfig {
+        std::mem::replace(&mut self.limits, limits)
     }
 }
 
@@ -276,5 +287,24 @@ mod tests {
         assert!(json.contains("\"power_policy\":\"always\""));
         let back: DaemonConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.power_policy, "always");
+    }
+
+    #[test]
+    fn limits_default_and_roundtrip() {
+        // Pre-#97 configs without `limits` load unlimited.
+        let legacy: DaemonConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.limits.is_unlimited());
+        let limits = RateLimitConfig {
+            upload_bps: Some(1_000_000),
+            download_bps: Some(500_000),
+            burst_bytes: Some(65_536),
+            pause_windows: vec![limnium_core::parse_pause_window("22:00-06:00").unwrap()],
+        };
+        let mut cfg = DaemonConfig::default();
+        cfg.set_limits(limits.clone());
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: DaemonConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.limits, limits);
+        assert!(json.contains("\"upload_bps\":1000000"), "{json}");
     }
 }

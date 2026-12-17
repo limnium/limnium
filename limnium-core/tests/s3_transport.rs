@@ -314,6 +314,7 @@ fn credentials_are_references_never_secrets_in_config_or_debug() {
     let config = ProviderConfig {
         providers: vec![endpoint],
         allow_archive: false,
+        limits: Default::default(),
     };
     config.validate().expect("valid config");
     let dir = workdir("redact");
@@ -386,6 +387,7 @@ fn glacier_restore_request_poll_and_journal_flow() {
     let config = ProviderConfig {
         providers: vec![endpoint],
         allow_archive: true,
+        limits: Default::default(),
     };
     let vault_dir = workdir("glacier");
     let book = PriceBook::default_2026();
@@ -471,6 +473,7 @@ fn provider_router_places_reads_and_accounts_on_s3() {
             storage_class: None,
         }],
         allow_archive: false,
+        limits: Default::default(),
     };
     config.save(&vault_dir).expect("save providers");
     let mut vault = Vault::open(&vault_dir).expect("open");
@@ -559,6 +562,7 @@ fn cloud_sync_preview_failure_resume_and_slab_only_policy() {
             storage_class: None,
         }],
         allow_archive: false,
+        limits: Default::default(),
     };
     config.save(&vault_dir).expect("save providers");
     let mut vault = Vault::open(&vault_dir).expect("open");
@@ -749,6 +753,7 @@ fn cloud_sync_rejects_cold_provider_without_allow_archive() {
             storage_class: None,
         }],
         allow_archive: false,
+        limits: Default::default(),
     };
     config.save(&vault_dir).expect("save providers");
     let mut vault = Vault::open(&vault_dir).expect("open");
