@@ -315,7 +315,7 @@ fn unencrypted_vault_is_backward_compatible() {
     assert!(store.state().expect("state").is_none());
     let listing = store.list().expect("list");
     assert!(!listing.enabled);
-    assert!(listing.recipients.is_empty());
+    assert!(listing.recipients.is_empty(), "expected empty");
 
     let entry = vault
         .snapshot(&src, "plain", &SnapshotOptions::default())

@@ -644,7 +644,7 @@ mod tests {
             .find(|loss| loss.attribute == "acl:NfsV4")
             .expect("loss entry for the NFSv4 ACL");
         assert_eq!(loss.path, "nfs4.txt");
-        assert!(!loss.reason.is_empty());
+        assert!(!loss.reason.is_empty(), "expected empty");
 
         let strict_dest = work.join("strict");
         let err = materialize_nfsv4(blob, paths, &strict_dest, FidelityMode::Strict)

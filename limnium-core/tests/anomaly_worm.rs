@@ -238,7 +238,7 @@ fn detects_mass_rename_and_delete_and_isolates_clean_recovery_point() {
     let pin = anomaly::apply_recommended_holds(&vault_dir, &report, false).expect("pin");
     assert_eq!(pin.requested, vec![1]);
     assert_eq!(pin.added, vec![1]);
-    assert!(pin.already_held.is_empty());
+    assert!(pin.already_held.is_empty(), "expected empty");
     assert_eq!(pin.holds, vec![1, 99]);
     assert!(pin.written);
     let doc: serde_json::Value = serde_json::from_str(
@@ -253,7 +253,7 @@ fn detects_mass_rename_and_delete_and_isolates_clean_recovery_point() {
     // Idempotent: a second dry-run pin adds nothing and writes nothing.
     let before = std::fs::read_to_string(vault_dir.join("daemon.json")).expect("before");
     let again = anomaly::apply_recommended_holds(&vault_dir, &report, true).expect("pin dry");
-    assert!(again.added.is_empty());
+    assert!(again.added.is_empty(), "expected empty");
     assert_eq!(again.already_held, vec![1]);
     assert_eq!(again.holds, vec![1, 99]);
     assert!(!again.written);
@@ -307,7 +307,7 @@ fn detects_mass_rename_and_delete_and_isolates_clean_recovery_point() {
     assert_eq!(safe.files, 12);
     assert!(safe.target_scan.safe);
     assert_eq!(safe.quarantined_snapshots, vec![2, 3]);
-    assert!(!safe.recovery_evidence.is_empty());
+    assert!(!safe.recovery_evidence.is_empty(), "expected empty");
     assert_eq!(
         std::fs::read(safe_dest.join("doc11.txt")).expect("restored doc11"),
         plaintext(11, 2048)
@@ -379,7 +379,7 @@ fn false_positive_controls_ignore_paths_and_thresholds() {
     };
     let report = anomaly::analyze_vault(&mut vault, &ignored, 1_800_000_000_000).expect("ignored");
     assert!(!report.anomalous);
-    assert!(report.incidents.is_empty());
+    assert!(report.incidents.is_empty(), "expected empty");
     assert_eq!(report.deltas[0].files_before, 0);
     assert_eq!(report.deltas[0].files_after, 0);
 
@@ -391,7 +391,7 @@ fn false_positive_controls_ignore_paths_and_thresholds() {
     };
     let report = anomaly::analyze_vault(&mut vault, &strict, 1_800_000_000_000).expect("strict");
     assert!(!report.anomalous);
-    assert!(report.incidents.is_empty());
+    assert!(report.incidents.is_empty(), "expected empty");
     assert_eq!(report.max_severity, Severity::None);
     let _ = std::fs::remove_dir_all(&work);
 }
@@ -630,7 +630,10 @@ fn worm_refuses_gc_of_locked_tombstoned_slab_until_expiry() {
     clock.store(t0 + 40 * 86_400_000, Ordering::SeqCst);
     let gc = vault.gc_execute().expect("gc after expiry");
     assert_eq!(gc.reclaimed_slabs as usize, due_total);
-    assert!(gc.failed.is_empty());
-    assert!(vault.tombstones().expect("tomb").tombstones.is_empty());
+    assert!(gc.failed.is_empty(), "expected empty");
+    assert!(
+        vault.tombstones().expect("tomb").tombstones.is_empty(),
+        "expected empty"
+    );
     let _ = std::fs::remove_dir_all(&work);
 }

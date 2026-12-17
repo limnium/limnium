@@ -706,7 +706,7 @@ mod tests {
             10,
             "clamped to universe"
         );
-        assert!(select_files(&paths, 7, 0).is_empty());
+        assert!(select_files(&paths, 7, 0).is_empty(), "expected empty");
     }
 
     #[test]

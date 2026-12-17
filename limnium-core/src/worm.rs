@@ -611,7 +611,10 @@ mod tests {
         assert!(policy.validate().is_err());
 
         let policy = active_policy();
-        assert!(policy.validate_against(&[]).expect("local only").is_empty());
+        assert!(
+            policy.validate_against(&[]).expect("local only").is_empty(),
+            "expected empty"
+        );
         let err = policy
             .validate_against(&[provider("b2", false)])
             .expect_err("no eligible provider");
@@ -668,7 +671,7 @@ mod tests {
                 record.locked_until_ms
             )
             .is_ok());
-        assert!(ledger.objects.is_empty());
+        assert!(ledger.objects.is_empty(), "expected empty");
     }
 
     #[test]
@@ -728,7 +731,7 @@ mod tests {
             )
             .is_ok());
         assert!(!store.contains("1-abc"));
-        assert!(store.is_empty());
+        assert!(store.is_empty(), "expected empty");
     }
 
     #[test]
@@ -751,7 +754,7 @@ mod tests {
         assert_eq!(loaded, ledger);
         let mut stale = loaded.clone();
         assert_eq!(stale.purge_expired(policy.lock_until_ms(100) + 1), 1);
-        assert!(stale.objects.is_empty());
+        assert!(stale.objects.is_empty(), "expected empty");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

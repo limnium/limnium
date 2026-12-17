@@ -380,8 +380,8 @@ mod tests {
             [RestoreConflict::Skip, RestoreConflict::Overwrite]
         );
         for mode in RestoreConflict::ALL {
-            assert!(!mode.label().is_empty());
-            assert!(!mode.detail().is_empty());
+            assert!(!mode.label().is_empty(), "expected empty");
+            assert!(!mode.detail().is_empty(), "expected empty");
         }
         assert_ne!(
             RestoreConflict::Skip.label(),

@@ -265,7 +265,7 @@ fn diagnostics_tolerates_missing_vault_and_sidecars() {
     assert!(!bundle.schedule.config_present);
     assert!(!bundle.journal.present);
     assert!(bundle.vault.health.is_none());
-    assert!(bundle.recent_logs.is_empty());
+    assert!(bundle.recent_logs.is_empty(), "expected empty");
     // Missing sidecars do not fabricate a failure.
     assert!(bundle.warnings.is_empty(), "{:?}", bundle.warnings);
     let _ = std::fs::remove_dir_all(&work);

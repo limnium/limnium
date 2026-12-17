@@ -228,13 +228,19 @@ fn drill_detects_corrupted_and_missing_slabs() {
         "corrupted slab must fail the drill: {failed:?}"
     );
     assert!(failed.files_failed >= 1, "{failed:?}");
-    assert!(!failed.files[0].content_verified || !failed.files[0].errors.is_empty());
+    assert!(
+        !failed.files[0].content_verified || !failed.files[0].errors.is_empty(),
+        "expected empty"
+    );
     assert!(
         failed.files.iter().any(|file| !file.errors.is_empty()),
         "failure must name the error: {failed:?}"
     );
     assert!(failed.scratch_cleaned, "scratch cleanup holds on failure");
-    assert!(scratch_entries(&scratch_parent).is_empty());
+    assert!(
+        scratch_entries(&scratch_parent).is_empty(),
+        "expected empty"
+    );
 
     // Snapshot 2's slab was untouched: its drill still passes.
     let still_clean = run_drill(&mut vault, &options(2)).expect("drill 2 after corruption");
@@ -263,7 +269,10 @@ fn drill_detects_corrupted_and_missing_slabs() {
         "missing slab error must be explicit: {missing:?}"
     );
     assert!(missing.scratch_cleaned);
-    assert!(scratch_entries(&scratch_parent).is_empty());
+    assert!(
+        scratch_entries(&scratch_parent).is_empty(),
+        "expected empty"
+    );
 
     let _ = std::fs::remove_dir_all(&work);
 }
