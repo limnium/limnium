@@ -29,6 +29,10 @@ pub enum VaultError {
     BaseUnreadable(u64),
     #[error("vault data is corrupt: {0}")]
     Corrupt(String),
+    /// Invalid search or path-history arguments (#113): empty query,
+    /// inverted range, zero limit, malformed bound, and so on.
+    #[error("invalid search: {0}")]
+    InvalidSearch(String),
     /// A slab lives on a retrieval tier above the configured ceiling
     /// (`--max-retrieval-tier`): never silently pull a paid deep tier.
     #[error(

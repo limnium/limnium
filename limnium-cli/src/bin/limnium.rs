@@ -202,6 +202,12 @@ enum FidelityArg {
     Strict,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum KindArg {
+    File,
+    Dir,
+}
+
 impl FidelityArg {
     fn into_mode(self) -> FidelityMode {
         match self {
@@ -324,6 +330,83 @@ enum Cmd {
     Versions {
         /// Path inside the snapshot (e.g. `Documents/thesis.ch`).
         path: String,
+        /// Group snapshots into content versions with added/changed
+        /// change info and size deltas (#113).
+        #[arg(long)]
+        history: bool,
+        /// Restrict --history to this snapshot source prefix or glob.
+        #[arg(long)]
+        source: Option<String>,
+        /// Restrict --history to snapshots with this exact tag.
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Search filenames, paths, and metadata (and optionally file
+    /// content) across snapshots and versions (#113). Alias: `search`.
+    #[command(alias = "search")]
+    Find {
+        /// Text to match: case-insensitive substring; `*`/`?` globs for
+        /// filenames/paths; literal substring for --metadata/--content.
+        query: String,
+        /// Snapshot source path prefix or glob.
+        #[arg(long)]
+        source: Option<String>,
+        /// Exact snapshot tag.
+        #[arg(long)]
+        tag: Option<String>,
+        /// First snapshot sequence number to include (inclusive).
+        #[arg(long = "from")]
+        from: Option<u64>,
+        /// Last snapshot sequence number to include (inclusive).
+        #[arg(long = "to")]
+        to: Option<u64>,
+        /// Earliest snapshot creation time: unix ms or `YYYY-MM-DD`
+        /// (UTC midnight).
+        #[arg(long)]
+        since: Option<String>,
+        /// Latest snapshot creation time: unix ms or `YYYY-MM-DD`
+        /// (end of day UTC).
+        #[arg(long)]
+        until: Option<String>,
+        /// Minimum entry size (e.g. 1KB, 4MiB).
+        #[arg(long)]
+        min_size: Option<String>,
+        /// Maximum entry size (e.g. 10MB).
+        #[arg(long)]
+        max_size: Option<String>,
+        /// Entry kind: `file` or `dir`.
+        #[arg(long, value_enum)]
+        kind: Option<KindArg>,
+        /// Extension filter without the dot (e.g. `pdf`, `md`).
+        #[arg(long)]
+        extension: Option<String>,
+        /// Snapshot path prefix or glob (e.g. `docs` or `*.rs`).
+        #[arg(long)]
+        path: Option<String>,
+        /// Also match metadata: snapshot tag/source, kind, extension,
+        /// mode, uid/gid, mtime, and size in bytes.
+        #[arg(long)]
+        metadata: bool,
+        /// Opt in to searching file content (reads bounded payload
+        /// prefixes; local only).
+        #[arg(long)]
+        content: bool,
+        /// Include paths matching the default secret exclusions in
+        /// content search (keys, `.env`, credential stores, …).
+        #[arg(long)]
+        include_secrets: bool,
+        /// Exclude paths matching this prefix or glob (repeatable).
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Maximum ranked results to return (default 100).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Maximum payload prefix read per file for --content (default 1MiB).
+        #[arg(long)]
+        content_max_file_bytes: Option<String>,
+        /// Total payload budget for --content (default 64MiB).
+        #[arg(long)]
+        content_budget: Option<String>,
     },
     /// Vault status: counts, bytes on disk, the reduction figure.
     Status,
@@ -942,14 +1025,135 @@ fn serve_handled_before_dispatch() -> CmdResult {
     ))
 }
 
-fn versions_cmd(vault_dir: &Path, path: &str) -> CmdResult {
+fn versions_cmd(
+    vault_dir: &Path,
+    path: &str,
+    history: bool,
+    source: Option<&str>,
+    tag: Option<&str>,
+) -> CmdResult {
+    if !history && (source.is_some() || tag.is_some()) {
+        return Err(limnium_core::VaultError::InvalidSearch(
+            "--source and --tag require --history".to_string(),
+        ));
+    }
     with_vault(vault_dir, |vault| -> CmdResult {
+        if history {
+            let report = vault.path_history_with(
+                path,
+                &limnium_core::search::HistoryOptions {
+                    source: source.map(str::to_string),
+                    tag: tag.map(str::to_string),
+                },
+            )?;
+            return serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()));
+        }
         let versions = vault.file_versions(path)?;
         serde_json::to_value(versions).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
     })
 }
 
+/// Build the core search query from the CLI `find` flags.
+fn find_query(cmd: &Cmd) -> Result<limnium_core::search::SearchQuery, limnium_core::VaultError> {
+    let Cmd::Find {
+        query,
+        source,
+        tag,
+        from,
+        to,
+        since,
+        until,
+        min_size,
+        max_size,
+        kind,
+        extension,
+        path,
+        metadata,
+        content,
+        include_secrets,
+        exclude,
+        limit,
+        content_max_file_bytes,
+        content_budget,
+    } = cmd
+    else {
+        return Err(limnium_core::VaultError::InvalidSearch(
+            "internal: not a find command".to_string(),
+        ));
+    };
+    let min_size = min_size
+        .as_deref()
+        .map(|text| parse_search_size("--min-size", text))
+        .transpose()?;
+    let max_size = max_size
+        .as_deref()
+        .map(|text| parse_search_size("--max-size", text))
+        .transpose()?;
+    let since_ms = since
+        .as_deref()
+        .map(|text| limnium_core::search::parse_time_ms(text, false))
+        .transpose()?;
+    let until_ms = until
+        .as_deref()
+        .map(|text| limnium_core::search::parse_time_ms(text, true))
+        .transpose()?;
+    let content_max_file_bytes = content_max_file_bytes
+        .as_deref()
+        .map(|text| parse_search_size("--content-max-file-bytes", text))
+        .transpose()?;
+    let content_budget_bytes = content_budget
+        .as_deref()
+        .map(|text| parse_search_size("--content-budget", text))
+        .transpose()?;
+    Ok(limnium_core::search::SearchQuery {
+        query: query.clone(),
+        source: source.clone(),
+        tag: tag.clone(),
+        seq_from: *from,
+        seq_to: *to,
+        since_ms,
+        until_ms,
+        min_size,
+        max_size,
+        kind: kind.map(|kind| match kind {
+            KindArg::File => limnium_core::search::SearchKind::File,
+            KindArg::Dir => limnium_core::search::SearchKind::Dir,
+        }),
+        extension: extension.clone(),
+        path: path.clone(),
+        metadata: *metadata,
+        content: *content,
+        include_secrets: *include_secrets,
+        exclude: exclude.clone(),
+        limit: *limit,
+        content_max_file_bytes,
+        content_budget_bytes,
+    })
+}
+
+fn parse_search_size(flag: &str, text: &str) -> Result<u64, limnium_core::VaultError> {
+    limnium_core::parse_size(text)
+        .map_err(|message| limnium_core::VaultError::InvalidSearch(format!("{flag}: {message}")))
+}
+
+fn find_cmd(
+    vault_dir: &Path,
+    query: &limnium_core::search::SearchQuery,
+    identity: Option<&Path>,
+) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
+        let report = vault.search(query)?;
+        serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    })
+}
+
 fn print_versions(value: &serde_json::Value) {
+    if !value.is_array() {
+        print_history(value);
+        return;
+    }
     let Some(list) = value.as_array() else {
         return;
     };
@@ -974,6 +1178,119 @@ fn print_versions(value: &serde_json::Value) {
             limnium_cli::fmtutil::fmt_time(entry["at_ms"].as_u64().unwrap_or(0)),
             fmt_bytes(entry["size"].as_u64().unwrap_or(0)),
             delta_text,
+        );
+    }
+}
+
+fn print_history(value: &serde_json::Value) {
+    let versions = value["versions"].as_array().cloned().unwrap_or_default();
+    println!(
+        "path {}: {} version(s) across {} snapshot(s)",
+        value["path"].as_str().unwrap_or("?"),
+        versions.len(),
+        value["snapshots_scanned"].as_u64().unwrap_or(0),
+    );
+    for (index, version) in versions.iter().enumerate() {
+        let delta = version["delta_bytes"].as_i64().unwrap_or(0);
+        let delta_text = match delta.cmp(&0) {
+            std::cmp::Ordering::Equal => String::new(),
+            std::cmp::Ordering::Greater => format!(", Δ +{}", fmt_bytes(delta.unsigned_abs())),
+            std::cmp::Ordering::Less => format!(", Δ -{}", fmt_bytes(delta.unsigned_abs())),
+        };
+        let seqs: Vec<String> = version["snapshots"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|seq| seq.as_u64().map(|s| format!("#{s}")))
+                    .collect()
+            })
+            .unwrap_or_default();
+        println!(
+            "  v{}  {}  {}  {}  seq #{}-#{} ({} snapshot(s): {})  first {}",
+            index + 1,
+            version["change"].as_str().unwrap_or("?"),
+            fmt_bytes(version["size"].as_u64().unwrap_or(0)),
+            delta_text.trim_start_matches(", "),
+            version["first_seq"],
+            version["last_seq"],
+            version["snapshot_count"],
+            seqs.join(" "),
+            limnium_cli::fmtutil::fmt_time(version["first_seen_ms"].as_u64().unwrap_or(0)),
+        );
+    }
+}
+
+fn print_find(value: &serde_json::Value) {
+    let hits = value["hits"].as_array().cloned().unwrap_or_default();
+    let truncated = value["truncated"].as_bool().unwrap_or(false);
+    if hits.is_empty() {
+        println!(
+            "no matches for \"{}\" across {} snapshot(s)",
+            value["query"].as_str().unwrap_or("?"),
+            value["snapshots_scanned"]
+        );
+    } else {
+        println!(
+            "search \"{}\": {} hit(s) ({} shown, limit {}) across {} snapshot(s){}",
+            value["query"].as_str().unwrap_or("?"),
+            value["total_hits"],
+            value["returned"],
+            value["limit"],
+            value["snapshots_scanned"],
+            if truncated { " · truncated" } else { "" },
+        );
+    }
+    for hit in &hits {
+        let matched: Vec<&str> = hit["matched"]
+            .as_array()
+            .map(|list| list.iter().filter_map(|field| field.as_str()).collect())
+            .unwrap_or_default();
+        let seqs: Vec<String> = hit["snapshots"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|seq| seq.as_u64().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let delta = hit["delta_bytes"].as_i64().unwrap_or(0);
+        let delta_text = if delta == 0 {
+            String::new()
+        } else {
+            format!(", Δ {delta:+} B")
+        };
+        println!(
+            "  [{}] {} ({}, {}) · source {} · {}{} · seq #{}-#{} ({} snapshot(s): {}) · matched {}",
+            hit["score"],
+            hit["path"].as_str().unwrap_or("?"),
+            if hit["kind"] == "Dir" { "dir" } else { "file" },
+            fmt_bytes(hit["size"].as_u64().unwrap_or(0)),
+            hit["source"].as_str().unwrap_or("?"),
+            hit["change"].as_str().unwrap_or("?"),
+            delta_text,
+            hit["first_seq"],
+            hit["last_seq"],
+            hit["snapshot_count"],
+            seqs.join(" "),
+            matched.join(","),
+        );
+        if let Some(snippet) = hit["snippet"].as_str() {
+            let suffix = if hit["content_truncated"].as_bool().unwrap_or(false) {
+                " (prefix)"
+            } else {
+                ""
+            };
+            println!("      content{suffix}: \"{snippet}\"");
+        }
+    }
+    if value["content_enabled"].as_bool().unwrap_or(false) {
+        println!(
+            "  content: scanned {} file(s), {} · redacted {} · binary skipped {} · truncated {}",
+            value["content_scanned_files"],
+            fmt_bytes(value["content_scanned_bytes"].as_u64().unwrap_or(0)),
+            value["content_redacted_files"],
+            value["content_skipped_binary"],
+            value["content_truncated"].as_bool().unwrap_or(false),
         );
     }
 }
@@ -1169,6 +1486,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
     )
 }
 
+#[allow(clippy::too_many_lines)] // one exhaustive CLI command dispatcher
 fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -> CmdResult {
     if let Some(result) = pit_direct_cmd(vault_dir, &cmd, identity) {
         return result;
@@ -1179,7 +1497,15 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Key { action } => key_cmd(vault_dir, action, identity),
         Cmd::Rewrap => rewrap_cmd(vault_dir, identity),
         Cmd::Snapshots => snapshots_cmd(vault_dir),
-        Cmd::Versions { path } => versions_cmd(vault_dir, &path),
+        Cmd::Versions {
+            path,
+            history,
+            source,
+            tag,
+        } => versions_cmd(vault_dir, &path, history, source.as_deref(), tag.as_deref()),
+        Cmd::Find { .. } => Err(limnium_core::VaultError::Corrupt(
+            "internal: find is dispatched directly from main".to_string(),
+        )),
         Cmd::Status => status_cmd(vault_dir),
         Cmd::Cancel => cancel_cmd(),
         Cmd::Restore {
@@ -1281,7 +1607,29 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
         Cmd::Backup { .. } => Ok(Request::Backup),
         Cmd::Cancel => Ok(Request::CancelBackup),
         Cmd::Snapshots => Ok(Request::Snapshots),
-        Cmd::Versions { path } => Ok(Request::FileVersions { path: path.clone() }),
+        Cmd::Versions {
+            path,
+            history,
+            source,
+            tag,
+        } => {
+            if *history {
+                Ok(Request::PathHistory {
+                    path: path.clone(),
+                    source: source.clone(),
+                    tag: tag.clone(),
+                })
+            } else if source.is_some() || tag.is_some() {
+                Err("error: --source and --tag require --history".to_string())
+            } else {
+                Ok(Request::FileVersions { path: path.clone() })
+            }
+        }
+        Cmd::Find { .. } => find_query(cmd)
+            .map(|query| Request::Search {
+                query: Box::new(query),
+            })
+            .map_err(|error| format!("error: {error}")),
         Cmd::Verify {
             seq: None,
             sample,
@@ -1492,6 +1840,9 @@ fn run_cat(
 /// Dispatch the point-in-time direct commands (`ls`, `cat`, `diff`, `sync`).
 fn pit_direct_cmd(vault_dir: &Path, cmd: &Cmd, identity: Option<&Path>) -> Option<CmdResult> {
     match cmd {
+        Cmd::Find { .. } => {
+            Some(find_query(cmd).and_then(|query| find_cmd(vault_dir, &query, identity)))
+        }
         Cmd::Ls { seq, path } => Some(ls_cmd(vault_dir, *seq, path.as_deref(), identity)),
         Cmd::Diff { from, to, path } => Some(diff_cmd(vault_dir, *from, *to, path.as_deref())),
         Cmd::Sync {
@@ -2807,6 +3158,7 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         }
         "snapshots" => print_snapshot_table(value),
         "versions" => print_versions(value),
+        "find" => print_find(value),
         "status" => print_status(value),
         "providers" => print_providers(value),
         "costs" => print_vault_costs(value),
@@ -3792,6 +4144,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Rewrap => "rewrap",
         Cmd::Snapshots => "snapshots",
         Cmd::Versions { .. } => "versions",
+        Cmd::Find { .. } => "find",
         Cmd::Status => "status",
         Cmd::Cancel => "cancel",
         Cmd::Restore { .. } => "restore",

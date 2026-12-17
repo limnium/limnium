@@ -28,6 +28,7 @@ pub mod remote;
 pub mod restore;
 pub mod retention;
 pub mod scrub;
+pub mod search;
 pub mod serve;
 pub mod sparse;
 pub mod tier;
@@ -82,6 +83,10 @@ pub use restore::{FidelityMode, RestoreOptions, RestoreReport};
 pub use retention::{keep_set, path_matches, PathRule, RetentionPolicy};
 pub use scrub::{
     select_sample, RetrievalVolume, ScrubMode, ScrubOptions, ScrubReport, VerifiedJournal,
+};
+pub use search::{
+    path_history, HistoryOptions, MatchField, PathHistoryReport, PathVersion, SearchChange,
+    SearchHit, SearchKind, SearchQuery, SearchReport,
 };
 pub use serve::{HostConfig, ServeConfig, Server};
 pub use sparse::{ExportSlab, SparsebundleReport};

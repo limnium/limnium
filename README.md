@@ -53,7 +53,8 @@ vault feature set is in place: tiered storage locators (#2), tombstone
 prune GC (#3), sparse containers (#4), client-side encryption + key
 envelopes (#5), scrub/verify (#6), multi-host dedup (#7), GFS
 retention + per-path rules + tier schedules (#18), point-in-time access
-+ metadata fidelity (#19/#23), provider cost model/routing (#20/#24),
++ metadata fidelity (#19/#23), snapshot-wide search + time travel
+(#113), provider cost model/routing (#20/#24),
 redundancy + PoR audits (#21/#22), consolidation (#28), serve/agent
 (#30) and the GPUI desktop app (#26).
 
@@ -124,6 +125,37 @@ zero payload cost. Paths present in `--from` but absent from `--to` are
 untracked destination files. The report includes `files_written`,
 `bytes_written`, `total_bytes`, and `write_ratio`: syncing a 1%-changed
 snapshot writes ≤ 1% of the snapshot's bytes (pinned by a test).
+
+### Snapshot-wide search and time travel (#113)
+
+```sh
+limnium find thesis                              # filenames/paths across all snapshots
+limnium search 'docs/*.md' --tag nightly --limit 20
+limnium find report --path docs --extension md --min-size 1KB --max-size 10MB
+limnium find manual --metadata                   # tag/source, kind, mode, uid/gid, mtime, size
+limnium find "quarterly forecast" --content      # opt-in, bounded, local-only payload search
+limnium find draft --exclude '*.tmp' --json      # deterministic JSON report
+limnium versions docs/thesis.ch --history --json # content versions + added/changed info
+```
+
+`limnium find` (`limnium search`) matches filenames/paths
+(case-insensitive substring; `*`/`?` globs) and, opt-in via
+`--metadata` / `--content`, snapshot/entry metadata and file text.
+Filters cover source prefix/glob, exact tag, snapshot seq range, UTC
+date range (`--since`/`--until`), size range, kind, extension, path
+prefix/glob, and exclusions. Results are ranked deterministically (score,
+path, source, first seq) and every hit carries the version's snapshot
+ids, first/last times, and `added`/`changed` change info with size delta.
+Content search is opt-in and bounded (`--content-max-file-bytes`,
+`--content-budget`), skips binary files, and never reads paths matching
+the default secret exclusions (`.env`, keys, `.ssh`, credentials, …)
+unless `--include-secrets` is passed. There is no persistent index: each
+query streams thin manifests, so nothing needs rebuilding or repairing
+and name/path/metadata search reads zero slab bytes. The hit snapshot
+ids feed straight into `ls`, `cat`, `diff`, and `restore --path` for
+copying a selected file or subtree from any point in time. Details and
+the GUI / Finder / Spotlight roadmap decision:
+[`docs/search.md`](docs/search.md).
 
 ### Metadata fidelity (#19, #23)
 

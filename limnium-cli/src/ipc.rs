@@ -49,6 +49,21 @@ pub enum Request {
     FileVersions {
         path: String,
     },
+    /// Snapshot-wide search (#113): filenames, paths, metadata, and
+    /// opt-in file content across snapshots. The query struct is
+    /// serde-defaulted, so minimal requests stay forward-compatible.
+    Search {
+        query: Box<limnium_core::search::SearchQuery>,
+    },
+    /// Content-aware version history of one path (#113): consecutive
+    /// unchanged snapshots grouped into version runs.
+    PathHistory {
+        path: String,
+        #[serde(default)]
+        source: Option<String>,
+        #[serde(default)]
+        tag: Option<String>,
+    },
     /// Restore a snapshot (or `--path` subtree) into `to`.
     Restore {
         seq: u64,
