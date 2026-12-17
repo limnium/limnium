@@ -112,7 +112,7 @@ pub use restore::{FidelityMode, RestoreOptions, RestoreReport};
 pub use retention::{keep_set, path_matches, PathRule, RetentionPolicy};
 pub use s3::{
     RestoreProgress, S3Client, S3CredentialRef, S3Credentials, S3Error, S3ObjectInfo,
-    S3RestoreConfig, S3Transport,
+    S3ObjectLockConfiguration, S3ObjectRetention, S3RestoreConfig, S3Transport,
 };
 pub use scrub::{
     select_sample, RetrievalVolume, ScrubMode, ScrubOptions, ScrubReport, VerifiedJournal,
@@ -144,6 +144,7 @@ pub use vault_config::{
 };
 pub use webdav::WebDavBridge;
 pub use worm::{
-    audit_vault as worm_audit, LockedObject, MockWormStore, WormAuditReport, WormLedger,
-    WormObjectKind, WormPolicy, WORM_LEDGER_FILE,
+    audit_vault as worm_audit, verify_vault_chain, ChainVerification, ChainVerifyOptions,
+    LockedObject, MockWormStore, S3WormStore, WormAuditEntry, WormAuditReport, WormLedger,
+    WormObjectKind, WormPolicy, WormStore, WormUploadContext, WORM_LEDGER_FILE,
 };

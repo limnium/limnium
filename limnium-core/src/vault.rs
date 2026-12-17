@@ -2681,7 +2681,8 @@ impl Vault {
         self.catalog.snapshots.retain(|e| keep.contains(&e.seq));
         self.write_catalog()?;
         self.store.checkpoint()?;
-        if worm_ledger.purge_expired(now) > 0 {
+        let signer = crate::worm::vault_audit_signer(&self.dir);
+        if worm_ledger.purge_expired_with_signer(now, signer.as_ref())? > 0 {
             worm_ledger.save(&self.dir)?;
         }
         Ok(PruneReport {
@@ -2746,7 +2747,8 @@ impl Vault {
             }
         }
         manifest.save(&self.dir)?;
-        if worm_ledger.purge_expired(now) > 0 {
+        let signer = crate::worm::vault_audit_signer(&self.dir);
+        if worm_ledger.purge_expired_with_signer(now, signer.as_ref())? > 0 {
             worm_ledger.save(&self.dir)?;
         }
         Ok(GcReport {

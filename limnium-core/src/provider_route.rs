@@ -32,6 +32,7 @@ use crate::ratelimit::{RateLimitConfig, RateLimiter, TransferDirection};
 use crate::s3::{RestoreProgress, S3Client, S3Error, S3ObjectInfo, S3Transport};
 use crate::tier::RetrievalTier;
 use crate::vault::Vault;
+use crate::worm::{WormObjectKind, WormUploadContext};
 
 /// Provider configuration file inside the vault directory.
 pub const PROVIDER_CONFIG_FILE: &str = "providers.json";
@@ -1054,6 +1055,18 @@ pub fn place_replicas(
         }
     }
     let target: BTreeSet<&str> = unique.iter().map(String::as_str).collect();
+    let provider_config = vault.provider_config()?;
+    let worm_now = crate::now_ms();
+    let mut worm_ctx = WormUploadContext::for_vault(vault.dir(), worm_now)?;
+    for id in &unique {
+        if let Some(endpoint) = provider_config.endpoint(id) {
+            worm_ctx.prepare_provider(id, &endpoint.transport)?;
+        } else if worm_ctx.provider_eligible(id) {
+            return Err(VaultError::Corrupt(format!(
+                "provider `{id}` is configured for Object Lock but has no entry in {PROVIDER_CONFIG_FILE}"
+            )));
+        }
+    }
     let slabs = vault.slab_locators();
     let mut report = ProviderPlacementReport {
         providers: unique.clone(),
@@ -1069,6 +1082,17 @@ pub fn place_replicas(
                 .registry()
                 .write_provider_object(id, &name, &bytes)
                 .map_err(|error| locate_to_vault(&error))?;
+            if let Some(endpoint) = provider_config.endpoint(id) {
+                let ledger_name = crate::tierpolicy::slab_key(&slab_id);
+                worm_ctx.lock_uploaded_as(
+                    id,
+                    &endpoint.transport,
+                    WormObjectKind::Slab,
+                    &name,
+                    &ledger_name,
+                    worm_now,
+                )?;
+            }
             report.replicas_written += 1;
             report.bytes_written += bytes.len() as u64;
         }
@@ -1090,6 +1114,7 @@ pub fn place_replicas(
         }
         report.slabs += 1;
     }
+    worm_ctx.finish()?;
     Ok(report)
 }
 

@@ -98,10 +98,33 @@ A test fixture builds a 12-file corpus, renames everything to
 (keeping #1 and #3), restores #1 byte-exact, and safe-restores into a
 clean volume whose target scan is `safe: true`.
 
+## Hold management CLI
+
+Legal holds (`daemon.json` `retention.hold`) are manageable directly
+from the CLI; holds are unconditional in the retention `keep_set`, so a
+held pre-incident snapshot survives aggressive pruning:
+
+```sh
+limnium hold list                         # JSON with --json
+limnium hold add 1 2 --json               # positional or --seq 3 --seq 4
+limnium hold add 5 --dry-run --json       # report only; writes nothing
+limnium hold remove 2 --json              # preserves every other daemon field
+limnium hold remove 99 --dry-run --json   # reports not_held without writing
+```
+
+`limnium_core::anomaly::{list_holds, pin_snapshots, unpin_snapshots}`
+implement the read/add/remove operations; reports carry `requested`,
+`added`, `already_held`, `removed`, `not_held`, `holds`, `written`, and
+`dry_run`. Every real change appends a signed `hold`/`release` entry to
+the WORM ledger audit chain (below). The same operations are available
+over daemon IPC as `holds` and `holds-set`, and the daemon's `status`
+reply carries `holds` plus the last anomaly summary (`anomaly`, including
+`quarantined_snapshots` and `recommended_seq`) for GUI/status clients.
+
 ## WORM / Object Lock
 
-`limnium_core::worm` owns the policy, the lock ledger, and the refusal
-paths:
+`limnium_core::worm` owns the policy, the ledger, the real S3 Object
+Lock adapter, and the refusal paths:
 
 * `WormPolicy` (`policy.worm`): `mode` (`none` | `governance` |
   `compliance`), `retention_days`, `lock_manifests`, `lock_slabs`,
@@ -111,46 +134,150 @@ paths:
   least one must be flagged `object_lock` (or be named in
   `worm.providers` and flagged). A policy with no placement providers
   falls back to the local ledger guard (`local_append_only`).
-* `WormLedger` (`<vault>/worm-lock.json`): deterministic `BTreeMap` of
-  locked objects (`manifest:<file>` / `slab:<ordinal>-<hash>`), each
-  with provider, mode, `locked_at_ms`, and `locked_until_ms`.
-  `check_delete` is the refusal path: a locked object that has not
-  expired returns `VaultError::PolicyRefused`. Locks are monotonic
-  (re-locking extends the window and compliance dominates governance).
-  `delete_object`, `purge_expired`, and `active_lock` are the shared
-  primitives.
+* `WormLedger` (`<vault>/worm-lock.json`, schema version 2): deterministic
+  `BTreeMap` of locked objects (`manifest:<file>` / `slab:<ordinal>-<hash>`),
+  each with provider, mode, `locked_at_ms`, and `locked_until_ms`, plus
+  the hash-chained audit log. `check_delete` is the refusal path: a
+  locked object that has not expired returns `VaultError::PolicyRefused`.
+  Locks are monotonic (re-locking extends the window and compliance
+  dominates governance). Version-1 ledgers (pre-audit-chain) load for
+  backward compatibility and are flagged `legacy`.
 * **Enforcement hooks:** `Vault::prune_with_policy` loads the ledger and
   refuses *before any mutation* if a dead snapshot manifest or dead slab
   is locked; `Vault::gc_execute` refuses due tombstones whose slab key
   is locked (reporting them in `failed` and leaving the tombstone in
   place). Once the window expires the existing prune/GC behaviour runs
-  and stale ledger records are purged.
-* `MockWormStore` is an in-process object store with Object Lock delete
-  semantics used by tests: `put` locks covered objects in the ledger,
-  `delete` refuses while the lock is active.
+  and stale ledger records are purged (with `expire` audit entries).
 * `audit_vault` reports the policy, eligible providers, active/expired
-  lock counts, locked manifests/slabs, and ledger records; the
-  `limnium anomalies --json` output includes it under `worm`.
+  lock counts, locked manifests/slabs, ledger records, and audit-chain
+  state (`audit_entries`, `audit_signed_entries`, `audit_chain_valid`,
+  `audit_legacy`, `audit_head_hash`, `audit_errors`); the
+  `limnium anomalies --json` output includes it under `worm` and
+  `limnium worm audit --json` returns it directly.
 
-### Real provider prerequisites (residual API work)
+### Real S3 Object Lock transport
 
-Provider transports are not implemented in this change. A provider
-adapter must:
+`limnium_core::s3::S3Client` now speaks the S3 Object Lock API over
+the existing SigV4 transport:
 
-1. target a bucket with Object Lock enabled at creation (S3 versioning
-   implied; B2 Object Lock), flagged `object_lock: true` in
-   `placement.providers`;
-2. upload snapshot manifests (`*.lim`) and slabs with
-   `x-amz-object-lock-mode` + `x-amz-object-lock-retain-until-date`
-   (or `PutObjectRetention` / legal-hold calls) matching the policy
-   window, and record the resulting lock in `WormLedger`
-   (`WormLedger::lock`);
-3. map locked-object delete errors (`AccessDenied` / Object Lock
-   responses) to `VaultError::PolicyRefused`, and honor the ledger
-   refusal locally before issuing any DELETE;
-4. treat `local_append_only` as the best-effort filesystem guard where
-   the OS does not offer immutable flags; local `chflags uchg`-style
-   protection is not portable and is not done here.
+| Operation | S3 call |
+|---|---|
+| `get_object_lock_configuration` | `GET /bucket?object-lock` |
+| `put_object_lock_configuration` | `PUT /bucket?object-lock` (default retention rule) |
+| `put_object_retention` | `PUT /key?retention` (`x-amz-object-lock-mode` + `x-amz-object-lock-retain-until-date` + XML) |
+| `get_object_retention` | `GET /key?retention` |
+| `put_object_legal_hold` | `PUT /key?legal-hold` (`ON`/`OFF`) |
+| `get_object_legal_hold` | `GET /key?legal-hold` |
+| `put_object_locked` | atomic single-PUT/multipart upload with `x-amz-object-lock-*` headers |
+
+`WormStore` is the transport contract (`put_object`, `apply_retention`,
+`set_legal_hold`, `get_retention`, `get_legal_hold`, `delete_object`,
+`get_bucket_lock`, `ensure_bucket_lock`). `MockWormStore` implements it
+in memory (reference semantics for tests) and `S3WormStore` implements
+it over `S3Client`. Provider `AccessDenied`/403 responses (locked
+deletes, denied retention changes) map to `VaultError::PolicyRefused`
+via `map_s3_worm_error`.
+
+`WormUploadContext` maps the policy + ledger onto provider uploads:
+
+* On `cloud_sync` (`limnium provider sync`, scheduled daemon sync) and
+  `Vault::place_provider_replicas` (`limnium provider place`), eligible
+  providers are prepared before the first upload with
+  `GetObjectLockConfiguration`; when Object Lock is disabled the client
+  attempts `PutObjectLockConfiguration` with the policy's default
+  retention (a provider that cannot enable it fails with an actionable
+  `PolicyRefused`).
+* Each covered upload (slabs today; manifests when an upload path is
+  added) gets `PutObjectRetention` with the policy mode and window, and
+  the mirror record is written to `WormLedger` under the canonical prune
+  key (`slab:<ordinal>-<hash>`) with the provider-side key held in the
+  request. Provider retention is applied before the ledger is marked
+  dirty, so a failed lock is reported as a sync failure and the locator
+  is not recorded.
+* `prune`/`gc` already consult the ledger before deleting; provider
+  deletes that slip past the ledger are refused by the provider's
+  Object Lock (`AccessDenied`), and `S3WormStore::delete_object` surfaces
+  that as `PolicyRefused`.
+
+**Prerequisites.** Create the bucket with Object Lock enabled (AWS S3
+requires this at creation; versioning is implied; B2 has its own Object
+Lock buckets) and flag it `object_lock: true` in `policy.placement.providers`.
+The transport is plain `http://` in-process: terminate TLS in a local
+proxy/gateway (same rule as the rest of the S3 client). Bucket default
+retention is set best-effort when absent; per-object retention is
+always applied explicitly.
+
+### Signed audit-log chaining
+
+Every ledger mutation appends a `WormAuditEntry` to `WormLedger.audit`:
+
+```text
+hash_n = BLAKE3(canonical_json(entry with hash="" and signature=null))
+prev_hash chains to the previous entry; genesis = 64 hex zeroes
+signature = hex(.limsig Ed25519 bundle over the same payload)   # optional
+objects_hash = BLAKE3(serialized objects map after the mutation)
+```
+
+The chain covers locks, deletes, expiries/purges, and snapshot
+hold/release events. `objects_hash` on the head entry makes direct edits
+to the mirrored `objects` map detectable too. When the vault configures
+a signing identity (`daemon.json` `signing_key` or
+`policy.encryption.signing_key`), entries are signed automatically;
+verification also accepts embedded signatures cryptographically and can
+require a specific trusted signer.
+
+```sh
+limnium worm verify --json                     # valid, entries, signed_entries, errors, head_hash
+limnium worm verify --require-signature --json # every entry must be signed
+limnium worm verify --signing-key key.pem --json
+limnium worm audit --json                      # policy + ledger + chain summary
+```
+
+`verify` exits non-zero when the chain is invalid (tampered entry,
+broken `prev_hash`, sequence gap, invalid signature, or object-map
+mismatch). Version-1 ledgers without an audit chain verify as `legacy`
+(valid, no chain yet); the next mutation starts the chain from genesis
+and anchors the current objects.
+
+### Daemon automatic anomaly alerts
+
+After each successful snapshot the daemon runs
+`analyze_vault` with the configured thresholds (defaults, or
+`policy.anomaly`), **before** retention prunes:
+
+* pre-incident recovery points are pinned via `retention.hold`
+  (preserving existing holds and daemon config; in-memory retention
+  updated so the same-cycle prune honors them);
+* every new incident involving the just-written snapshot raises an
+  `audit_anomaly` alert (`alerts.json` + every webhook subscribed to
+  `audit_anomaly`), with details `phase: "anomaly"`, `incident_id`,
+  `severity`, `source`, `first_seq`/`last_seq`, `pre_incident_seq`,
+  `recommended_seq`, `quarantined_snapshots`, and signal kinds;
+* the alert history records the incident once (historical incidents do
+  not re-fire after restart), and the daemon `status` reply exposes the
+  latest summary under `anomaly` (including quarantined snapshots) and
+  current `holds`.
+
+### Provider prerequisites and residual gaps
+
+1. Buckets must be created with Object Lock enabled and flagged
+   `object_lock: true`; without Object Lock the provider rejects
+   retention/legal-hold calls and the upload path surfaces the refusal.
+2. `cloud_sync` uploads slabs only (cost-honesty law: manifests stay
+   hot/local). Manifest locks are enforced locally by the ledger refusal
+   path, and the `WormStore`/`WormUploadContext` APIs support manifest
+   retention for any future manifest upload path; provider-side manifest
+   sync is not implemented here.
+3. `PutObjectLegalHold`/`GetObjectLegalHold` are implemented and tested
+   on the store; the automatic upload path uses retention (legal hold is
+   indefinite and not part of the configurable write-once window).
+4. Local-dir providers have no remote Object Lock API: eligible local
+   providers fall back to the ledger refusal guard. `http` providers are
+   refused (`PolicyRefused`) when a WORM policy requires enforcement.
+5. TLS is terminated out-of-process (existing S3 transport gap).
+6. GUI hold-management screens are not added; the daemon `status` JSON
+   (`holds`, `anomaly`) and IPC `holds`/`holds-set` give the GUI the
+   full data surface.
 
 Retention interactions: the write-once window is independent of the
 tier **billable horizon**. A cold slab can be past its billable
@@ -171,18 +298,38 @@ window and cannot be reclaimed early. Scan a restored target and the
   scan, false-positive controls (ignore paths/thresholds), rapid churn,
   WORM prune refusal for manifests and slabs, expiry, GC refusal/delay,
   and ledger purge.
+* `limnium-core/tests/worm_object_lock.rs` — bucket Object Lock
+  configuration roundtrip over SigV4, `S3WormStore` retention/legal-hold
+  calls, locked/legal-hold delete refusal, `put_object_locked` headers,
+  `cloud_sync` and `place_replicas` enforcement with signed ledger
+  mirroring, and prune/provider refusal (local mock S3 server).
+* `limnium-core/tests/worm_audit_chain.rs` — signed deterministic audit
+  chain, tamper detection for entries/prev_hash/sequence/signature/
+  objects map, expired delete/purge entries, legacy v1 ledger
+  compatibility, and hold pin/unpin/list/dry-run + signed hold audit.
 * `limnium-core/tests/policy_engine.rs` — policy validation/guardrails,
   secret hygiene, migration, hand-computed cost-model projections,
   retention epochs, determinism, and guardrail refusal.
 * `limnium-cli/tests/policy_anomaly_cli.rs` — `policy validate|explain|
   plan|migrate` JSON and `anomalies` end-to-end (scan, pin, dry-run,
   thresholds, `--scan`, `--restore-to`).
+* `limnium-cli/tests/worm_hold_cli.rs` — `limnium hold`
+  add/list/remove/dry-run/JSON and `limnium worm verify|audit` signed
+  chain verification + tamper failure.
+* `limnium-cli/tests/worm_s3_cli.rs` — CLI `provider sync` against the
+  mock S3 server with compliance WORM policy, retention calls, ledger
+  chain audit, and prune refusal.
+* `limnium-cli/tests/daemon_anomaly.rs` — live daemon detects an
+  in-place encryption snapshot, records the `audit_anomaly` alert,
+  delivers the webhook, pins the pre-incident hold, exposes status
+  quarantine data, and drives hold IPC.
 
 ## Residual scope
 
-* Real S3/B2 Object Lock transport calls and signed audit-log chaining
-  are documented prerequisites rather than implemented here (the ledger
-  + refusal paths are enforced locally and tested).
-* Recovery-isolation GUI screens and daemon-side automatic anomaly
-  scans / notifications are follow-on work; the CLI and core provide
-  the full JSON surface today.
+* Provider-side manifest sync and GUI hold-management screens remain
+  follow-on UI/work; manifests are protected by the local ledger guard
+  and the Object Lock APIs support manifest retention when uploaded.
+* Legal-hold HTTP calls are implemented in the S3 client/store and
+  tested, but no CLI flow maps snapshot holds onto provider-side legal
+  holds yet (snapshot holds live in `daemon.json` and the local ledger
+  audit chain).

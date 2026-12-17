@@ -107,6 +107,8 @@ struct Shared {
     /// Recent alert-center records, newest last (#91), persisted to
     /// `<vault>/alerts.json`.
     alerts: Vec<AlertRecord>,
+    /// Last anomaly scan summary (#115), served in `Status`.
+    last_anomaly: Option<serde_json::Value>,
     /// Completion time (unix ms) of the last successful snapshot, for
     /// the at-risk RPO alert.
     last_snapshot_ms: u64,
@@ -236,6 +238,7 @@ fn try_run(opts: &Options) -> Result<i32, String> {
         last_status: Some(initial_status),
         signer,
         alerts,
+        last_anomaly: None,
         last_snapshot_ms,
         at_risk_notified: false,
         resolved_policy,
@@ -953,6 +956,12 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             now_ms,
         } => handle_policy_run(shared, *dry_run, *force, *confirm_destructive, *now_ms),
         Request::PolicyMigrate { write } => handle_policy_migrate(shared, *write),
+        Request::Holds => handle_holds(shared),
+        Request::HoldsSet {
+            add,
+            remove,
+            dry_run,
+        } => handle_holds_set(shared, add, remove, *dry_run),
         Request::Shutdown => handle_shutdown_request(shared),
     }
 }
@@ -994,7 +1003,17 @@ fn handle_shutdown_request(shared: &Arc<Mutex<Shared>>) -> Reply {
 /// While a snapshot holds the vault lock, the last cached status is
 /// served so progress stays observable.
 fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
-    let (vault, vault_dir, rpo_secs, in_progress, paused, maintenance, policy_source, policy_file) = {
+    let (
+        vault,
+        vault_dir,
+        rpo_secs,
+        in_progress,
+        paused,
+        maintenance,
+        policy_source,
+        policy_file,
+        last_anomaly,
+    ) = {
         let Ok(state) = shared.lock() else {
             return Reply::err("daemon state poisoned");
         };
@@ -1008,6 +1027,7 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
             state.maintenance.clone(),
             state.resolved_policy.source,
             policy_file,
+            state.last_anomaly.clone(),
         )
     };
     let status = match vault.try_lock() {
@@ -1060,6 +1080,15 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
                 );
                 if let Some(reason) = paused {
                     obj.insert("paused".to_string(), serde_json::json!({"reason": reason}));
+                }
+                obj.insert(
+                    "holds".to_string(),
+                    serde_json::json!(
+                        limnium_core::anomaly::list_holds(&vault_dir).unwrap_or_default()
+                    ),
+                );
+                if let Some(anomaly) = &last_anomaly {
+                    obj.insert("anomaly".to_string(), anomaly.clone());
                 }
             }
             Reply::ok(value)
@@ -1742,6 +1771,87 @@ fn handle_policy_migrate(shared: &Arc<Mutex<Shared>>, write: bool) -> Reply {
     }
 }
 
+/// List legal holds recorded in `<vault>/daemon.json`.
+fn handle_holds(shared: &Arc<Mutex<Shared>>) -> Reply {
+    let vault_dir = match shared.lock() {
+        Ok(state) => state.vault_dir.clone(),
+        Err(_) => return Reply::err("daemon state poisoned"),
+    };
+    match limnium_core::anomaly::list_holds(&vault_dir) {
+        Ok(holds) => Reply::ok(serde_json::json!({
+            "holds": holds,
+            "config_file": vault_dir
+                .join(limnium_core::anomaly::DAEMON_CONFIG_FILE)
+                .to_string_lossy(),
+        })),
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
+/// Add/remove snapshot legal holds, updating both `daemon.json` and the
+/// daemon's in-memory retention policy so the next prune honours them.
+fn handle_holds_set(
+    shared: &Arc<Mutex<Shared>>,
+    add: &[u64],
+    remove: &[u64],
+    dry_run: bool,
+) -> Reply {
+    let vault_dir = match shared.lock() {
+        Ok(state) => state.vault_dir.clone(),
+        Err(_) => return Reply::err("daemon state poisoned"),
+    };
+    let mut report = limnium_core::anomaly::HoldReport {
+        dry_run,
+        requested: Vec::new(),
+        added: Vec::new(),
+        already_held: Vec::new(),
+        removed: Vec::new(),
+        not_held: Vec::new(),
+        holds: match limnium_core::anomaly::list_holds(&vault_dir) {
+            Ok(holds) => holds,
+            Err(error) => return Reply::err(error.to_string()),
+        },
+        config_file: vault_dir
+            .join(limnium_core::anomaly::DAEMON_CONFIG_FILE)
+            .to_string_lossy()
+            .to_string(),
+        written: false,
+    };
+    if !add.is_empty() {
+        match limnium_core::anomaly::pin_snapshots(&vault_dir, add, dry_run) {
+            Ok(result) => {
+                report.requested = result.requested;
+                report.added = result.added;
+                report.already_held = result.already_held;
+                report.holds = result.holds;
+                report.written |= result.written;
+            }
+            Err(error) => return Reply::err(error.to_string()),
+        }
+    }
+    if !remove.is_empty() {
+        match limnium_core::anomaly::unpin_snapshots(&vault_dir, remove, dry_run) {
+            Ok(result) => {
+                report.requested = result.requested;
+                report.removed = result.removed;
+                report.not_held = result.not_held;
+                report.holds = result.holds;
+                report.written |= result.written;
+            }
+            Err(error) => return Reply::err(error.to_string()),
+        }
+    }
+    if let Ok(mut state) = shared.lock() {
+        if let Some(retention) = state.config.retention.as_mut() {
+            retention.hold.clone_from(&report.holds);
+        }
+    }
+    match serde_json::to_value(&report) {
+        Ok(value) => Reply::ok(value),
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
 /// Record an alert in the alert center, emit it in the daemon log, and
 /// deliver it to matching webhooks on a background thread so a slow
 /// webhook never stalls the RPO schedule. An unconfigured vault sends
@@ -2046,7 +2156,7 @@ where
         snapshot(&mut guard, &mut on_progress)
     };
     // Clear in-flight state whichever way the snapshot ended.
-    let (seen, retention, cloud_sync) = match shared.lock() {
+    let (seen, cloud_sync) = match shared.lock() {
         Ok(mut state) => {
             state.in_progress = None;
             state.cancel_requested = false;
@@ -2055,16 +2165,20 @@ where
             } else {
                 0
             };
-            (
-                seen,
-                state.config.retention.clone(),
-                state.config.cloud_sync.clone(),
-            )
+            (seen, state.config.cloud_sync.clone())
         }
-        Err(_) => (0, None, None),
+        Err(_) => (0, None),
     };
     match outcome {
         Ok(entry) => {
+            // Ransomware / anomaly monitoring (#115): scan the new
+            // snapshot delta, pin pre-incident holds, and alert on new
+            // incidents BEFORE retention can prune anything.
+            run_anomaly_monitor(shared, &vault, entry.seq);
+            let retention = shared
+                .lock()
+                .ok()
+                .and_then(|state| state.config.retention.clone());
             // Retention (#18): prune under the configured policy right
             // after a successful snapshot.
             let pruned = retention.and_then(|policy| {
@@ -2165,6 +2279,145 @@ where
             }
             false
         }
+    }
+}
+
+/// Ransomware / anomaly monitoring after a successful snapshot (#115):
+/// analyze snapshot deltas with the configured thresholds, pin
+/// pre-incident recovery points as legal holds before retention prunes,
+/// record the summary for `Status`, and raise an `audit_anomaly` alert
+/// (which fans out to configured webhooks) for each newly detected
+/// incident. Quarantined snapshot sequence numbers ride in the alert
+/// details and the status summary.
+#[allow(clippy::too_many_lines)]
+fn run_anomaly_monitor(shared: &Arc<Mutex<Shared>>, vault: &Arc<Mutex<Vault>>, new_seq: u64) {
+    let vault_dir = match shared.lock() {
+        Ok(state) => state.vault_dir.clone(),
+        Err(_) => return,
+    };
+    let thresholds = limnium_core::policy::load_anomaly_thresholds(&vault_dir).unwrap_or_default();
+    let now = now_ms();
+    let report = {
+        let Ok(mut guard) = vault.lock() else {
+            return;
+        };
+        match limnium_core::anomaly::analyze_vault(&mut guard, &thresholds, now) {
+            Ok(report) => report,
+            Err(error) => {
+                telemetry(
+                    "error",
+                    serde_json::json!({
+                        "message": format!("anomaly scan failed: {error}"),
+                    }),
+                );
+                return;
+            }
+        }
+    };
+    // Pin pre-incident recovery points through the existing legal-hold
+    // mechanism BEFORE retention can prune them.
+    let pin = if report.recovery.hold_candidates.is_empty() {
+        None
+    } else {
+        match limnium_core::anomaly::apply_recommended_holds(&vault_dir, &report, false) {
+            Ok(pin) => Some(pin),
+            Err(error) => {
+                telemetry(
+                    "error",
+                    serde_json::json!({
+                        "message": format!("anomaly hold pin failed: {error}"),
+                    }),
+                );
+                None
+            }
+        }
+    };
+    let summary = serde_json::json!({
+        "generated_ms": now,
+        "anomalous": report.anomalous,
+        "max_severity": report.max_severity.as_str(),
+        "incidents": report.incidents.len(),
+        "clean_snapshots": report.recovery.clean_snapshots,
+        "quarantined_snapshots": report.recovery.quarantined_snapshots,
+        "recommended_seq": report.recovery.recommended_seq,
+        "hold_candidates": report.recovery.hold_candidates,
+        "holds": pin.as_ref().map(|pin| pin.holds.clone()).unwrap_or_default(),
+    });
+    let mut events: Vec<AlertEvent> = Vec::new();
+    {
+        let Ok(mut state) = shared.lock() else {
+            return;
+        };
+        state.last_anomaly = Some(summary);
+        if let Some(pin) = &pin {
+            if let Some(retention) = state.config.retention.as_mut() {
+                retention.hold.clone_from(&pin.holds);
+            }
+        }
+        let mut pending_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for incident in &report.incidents {
+            // Only alert when the just-written snapshot is part of the
+            // incident (its to_seq), so historical incidents do not
+            // re-fire after restart.
+            if incident.last_seq != new_seq {
+                continue;
+            }
+            let already = state.alerts.iter().any(|alert| {
+                alert
+                    .details
+                    .get("phase")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("anomaly")
+                    && alert
+                        .details
+                        .get("incident_id")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(incident.id.as_str())
+            });
+            if already || !pending_ids.insert(incident.id.clone()) {
+                continue;
+            }
+            let kinds: Vec<&str> = incident
+                .signals
+                .iter()
+                .map(|signal| signal.kind.as_str())
+                .collect();
+            let message = format!(
+                "Anomaly incident {} on source `{}`: {} signal(s) [{}] (severity {}) across \
+                 snapshots #{}..{}; clean recovery point #{} is protected; {} snapshot(s) \
+                 quarantined",
+                incident.id,
+                incident.source,
+                incident.signals.len(),
+                kinds.join(", "),
+                incident.severity.as_str(),
+                incident.first_seq,
+                incident.last_seq,
+                incident.pre_incident_seq,
+                report.recovery.quarantined_snapshots.len(),
+            );
+            let event = AlertEvent::new(AlertKind::AuditAnomaly, message)
+                .with_detail("phase", "anomaly")
+                .with_detail("incident_id", incident.id.clone())
+                .with_detail("severity", incident.severity.as_str())
+                .with_detail("source", incident.source.clone())
+                .with_detail("first_seq", incident.first_seq)
+                .with_detail("last_seq", incident.last_seq)
+                .with_detail("pre_incident_seq", incident.pre_incident_seq)
+                .with_detail(
+                    "recommended_seq",
+                    report.recovery.recommended_seq.unwrap_or(0),
+                )
+                .with_detail(
+                    "quarantined_snapshots",
+                    serde_json::json!(report.recovery.quarantined_snapshots),
+                )
+                .with_detail("signals", serde_json::json!(kinds));
+            events.push(event);
+        }
+    }
+    for event in &events {
+        raise_alert(shared, event);
     }
 }
 
@@ -2574,6 +2827,7 @@ mod tests {
             last_status: Some(status),
             signer: None,
             alerts: Vec::new(),
+            last_anomaly: None,
             last_snapshot_ms: now_ms(),
             at_risk_notified: false,
             resolved_policy: limnium_core::policy::resolve_policy(vault_dir).unwrap_or_else(|_| {

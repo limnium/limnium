@@ -30,6 +30,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::http::{Endpoint, HttpClient, HttpResponse};
+use crate::redundancy::ObjectLockMode;
 use crate::sigv4::{self, SigV4Signer, EMPTY_SHA256};
 
 /// Default region when a transport does not name one.
@@ -583,6 +584,21 @@ impl S3Error {
         matches!(self, Self::Status { code: 404, code_name, .. } if code_name == "NoSuchBucket")
     }
 
+    /// True when the provider refused the operation with
+    /// `AccessDenied` / HTTP 403 (locked-object deletes, retention
+    /// changes without permission).
+    #[must_use]
+    pub fn is_access_denied(&self) -> bool {
+        matches!(
+            self,
+            Self::Status {
+                code,
+                code_name,
+                ..
+            } if *code == 403 || code_name == "AccessDenied"
+        )
+    }
+
     fn retryable(&self) -> bool {
         match self {
             Self::Transport(error) => !matches!(
@@ -613,6 +629,134 @@ pub enum RestoreProgress {
     Ongoing,
     /// Restore copy is available for GET.
     Available,
+}
+
+/// Bucket Object Lock configuration returned by
+/// `GetObjectLockConfiguration` / sent to `PutObjectLockConfiguration`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3ObjectLockConfiguration {
+    /// `ObjectLockEnabled == Enabled`.
+    pub enabled: bool,
+    /// Default retention mode for new objects, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<ObjectLockMode>,
+    /// Default retention window in days for new objects, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_retention_days: Option<u32>,
+}
+
+/// Per-object retention returned by `GetObjectRetention`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3ObjectRetention {
+    pub mode: ObjectLockMode,
+    /// RFC 3339 timestamp as stored by S3 (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub retain_until: String,
+    /// `retain_until` parsed to unix milliseconds.
+    pub retain_until_ms: u64,
+}
+
+fn s3_lock_mode_name(mode: ObjectLockMode) -> &'static str {
+    match mode {
+        ObjectLockMode::Governance => "GOVERNANCE",
+        ObjectLockMode::Compliance => "COMPLIANCE",
+        ObjectLockMode::None => "NONE",
+    }
+}
+
+fn parse_s3_lock_mode(text: &str) -> Result<ObjectLockMode, S3Error> {
+    match text.trim().to_ascii_uppercase().as_str() {
+        "GOVERNANCE" => Ok(ObjectLockMode::Governance),
+        "COMPLIANCE" => Ok(ObjectLockMode::Compliance),
+        "NONE" | "" => Ok(ObjectLockMode::None),
+        other => Err(S3Error::Protocol(format!(
+            "unknown S3 object-lock mode `{other}`"
+        ))),
+    }
+}
+
+/// Convert days since the unix epoch to `(year, month, day)` (Howard
+/// Hinnant's civil-from-days algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+/// Convert `(year, month, day)` to days since the unix epoch.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Format unix milliseconds as the RFC 3339 UTC timestamp S3 Object Lock
+/// APIs expect (`YYYY-MM-DDTHH:MM:SS[.mmm]Z`). Milliseconds are kept so
+/// provider retention matches the ledger window exactly.
+#[must_use]
+pub fn format_retain_until(ms: u64) -> String {
+    let total_secs = ms / 1_000;
+    let millis = ms % 1_000;
+    let days = i64::try_from(total_secs / 86_400).unwrap_or(i64::MAX);
+    let secs_of_day = total_secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    if millis == 0 {
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    } else {
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+    }
+}
+
+/// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.frac]Z`) to
+/// unix milliseconds.
+#[must_use]
+pub fn parse_retain_until_ms(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    let trimmed = trimmed.strip_suffix('Z')?;
+    let (datetime, fraction) = match trimmed.split_once('.') {
+        Some((datetime, fraction)) => (datetime, Some(fraction)),
+        None => (trimmed, None),
+    };
+    let (date, time) = datetime.split_once('T')?;
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: u32 = date_parts.next()?.parse().ok()?;
+    let day: u32 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut time_parts = time.split(':');
+    let hour: u64 = time_parts.next()?.parse().ok()?;
+    let minute: u64 = time_parts.next()?.parse().ok()?;
+    let second: u64 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let millis = match fraction {
+        Some(fraction) => {
+            if fraction.is_empty() || !fraction.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let padded: String = fraction.chars().chain("000".chars()).take(3).collect();
+            padded.parse::<u64>().ok()?
+        }
+        None => 0,
+    };
+    let days = u64::try_from(days_from_civil(year, month, day)).ok()?;
+    Some(((days * 86_400) + hour * 3_600 + minute * 60 + second) * 1_000 + millis)
 }
 
 /// Blocking S3-compatible client bound to one transport + credentials.
@@ -831,21 +975,61 @@ impl S3Client {
         }
     }
 
+    fn object_lock_headers(
+        &self,
+        mode: ObjectLockMode,
+        retain_until_ms: u64,
+    ) -> Vec<(String, String)> {
+        let mut headers = self.base_headers();
+        headers.push((
+            "x-amz-object-lock-mode".to_string(),
+            s3_lock_mode_name(mode).to_string(),
+        ));
+        headers.push((
+            "x-amz-object-lock-retain-until-date".to_string(),
+            format_retain_until(retain_until_ms),
+        ));
+        headers
+    }
+
     /// Put an object; objects at/above the multipart threshold are
     /// uploaded in parts and completed atomically (aborted on failure).
     pub fn put_object(&self, name: &str, bytes: &[u8]) -> Result<(), S3Error> {
+        self.put_object_with_headers(name, bytes, self.base_headers())
+    }
+
+    /// Put an object with S3 Object Lock retention applied atomically on
+    /// the upload (`x-amz-object-lock-mode` +
+    /// `x-amz-object-lock-retain-until-date` headers, on both single
+    /// PUT and multipart initiation).
+    pub fn put_object_locked(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        mode: ObjectLockMode,
+        retain_until_ms: u64,
+    ) -> Result<(), S3Error> {
+        if mode == ObjectLockMode::None {
+            return Err(S3Error::Config(
+                "put_object_locked requires a governance or compliance mode".to_string(),
+            ));
+        }
+        self.put_object_with_headers(name, bytes, self.object_lock_headers(mode, retain_until_ms))
+    }
+
+    fn put_object_with_headers(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        headers: Vec<(String, String)>,
+    ) -> Result<(), S3Error> {
         let threshold = self.transport.multipart_threshold;
         let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if total >= threshold && total > self.transport.part_size {
-            return self.put_object_multipart(name, bytes);
+            return self.put_object_multipart(name, bytes, headers);
         }
-        let response = self.send_retrying(
-            "PUT",
-            &self.object_uri(name),
-            &[],
-            self.base_headers(),
-            Some(bytes),
-        )?;
+        let response =
+            self.send_retrying("PUT", &self.object_uri(name), &[], headers, Some(bytes))?;
         if is_success(response.status) {
             Ok(())
         } else {
@@ -853,13 +1037,18 @@ impl S3Client {
         }
     }
 
-    fn put_object_multipart(&self, name: &str, bytes: &[u8]) -> Result<(), S3Error> {
+    fn put_object_multipart(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        headers: Vec<(String, String)>,
+    ) -> Result<(), S3Error> {
         let uri = self.object_uri(name);
         let initiate = self.send_retrying(
             "POST",
             &uri,
             &[("uploads".to_string(), String::new())],
-            self.base_headers(),
+            headers,
             Some(&[]),
         )?;
         if !is_success(initiate.status) {
@@ -1011,6 +1200,253 @@ impl S3Client {
             Ok(())
         } else {
             Err(response_error(&response))
+        }
+    }
+
+    /// Read the bucket's Object Lock configuration
+    /// (`GetObjectLockConfiguration`, `GET /bucket?object-lock`). A
+    /// bucket without Object Lock enabled reports `enabled: false`
+    /// (S3 answers `ObjectLockConfigurationNotFoundError`).
+    pub fn get_object_lock_configuration(&self) -> Result<S3ObjectLockConfiguration, S3Error> {
+        let response = self.send_retrying(
+            "GET",
+            &self.bucket_uri(),
+            &[("object-lock".to_string(), String::new())],
+            Vec::new(),
+            None,
+        )?;
+        if response.status == 404 {
+            let error = response_error(&response);
+            if let S3Error::Status { code_name, .. } = &error {
+                if code_name == "ObjectLockConfigurationNotFoundError"
+                    || code_name == "NoSuchObjectLockConfiguration"
+                    || code_name == "NoSuchBucket"
+                {
+                    return Ok(S3ObjectLockConfiguration {
+                        enabled: false,
+                        default_mode: None,
+                        default_retention_days: None,
+                    });
+                }
+            }
+            return Err(error);
+        }
+        if !is_success(response.status) {
+            return Err(response_error(&response));
+        }
+        let body = response.body_text();
+        let enabled = xml_tag(&body, "ObjectLockEnabled")
+            .is_some_and(|value| value.eq_ignore_ascii_case("Enabled"));
+        let default_mode = xml_tag(&body, "Mode")
+            .filter(|value| !value.eq_ignore_ascii_case("NONE"))
+            .map(|value| parse_s3_lock_mode(&value))
+            .transpose()?;
+        let days = xml_tag(&body, "Days").and_then(|value| value.parse::<u32>().ok());
+        let years = xml_tag(&body, "Years").and_then(|value| value.parse::<u32>().ok());
+        let default_retention_days = days.or_else(|| years.map(|value| value.saturating_mul(365)));
+        Ok(S3ObjectLockConfiguration {
+            enabled,
+            default_mode,
+            default_retention_days,
+        })
+    }
+
+    /// Set the bucket's Object Lock configuration
+    /// (`PutObjectLockConfiguration`, `PUT /bucket?object-lock`).
+    pub fn put_object_lock_configuration(
+        &self,
+        config: &S3ObjectLockConfiguration,
+    ) -> Result<(), S3Error> {
+        if !config.enabled {
+            return Err(S3Error::Config(
+                "put_object_lock_configuration requires enabled: true (S3 Object Lock cannot \
+                 be disabled once enabled)"
+                    .to_string(),
+            ));
+        }
+        let mut body = String::from(
+            "<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <ObjectLockEnabled>Enabled</ObjectLockEnabled>",
+        );
+        if let Some(mode) = config.default_mode {
+            if mode == ObjectLockMode::None {
+                return Err(S3Error::Config(
+                    "object-lock default_mode must be governance or compliance".to_string(),
+                ));
+            }
+            let days = config.default_retention_days.ok_or_else(|| {
+                S3Error::Config(
+                    "object-lock default_retention_days is required with default_mode".to_string(),
+                )
+            })?;
+            if days == 0 {
+                return Err(S3Error::Config(
+                    "object-lock default_retention_days must be > 0".to_string(),
+                ));
+            }
+            let _ = write!(
+                body,
+                "<Rule><DefaultRetention><Mode>{}</Mode><Days>{days}</Days></DefaultRetention></Rule>",
+                s3_lock_mode_name(mode)
+            );
+        }
+        body.push_str("</ObjectLockConfiguration>");
+        let headers = vec![("content-type".to_string(), "application/xml".to_string())];
+        let response = self.send_retrying(
+            "PUT",
+            &self.bucket_uri(),
+            &[("object-lock".to_string(), String::new())],
+            headers,
+            Some(body.as_bytes()),
+        )?;
+        if is_success(response.status) {
+            Ok(())
+        } else {
+            Err(response_error(&response))
+        }
+    }
+
+    /// Apply (or extend) per-object retention
+    /// (`PutObjectRetention`, `PUT /bucket/key?retention`).
+    pub fn put_object_retention(
+        &self,
+        name: &str,
+        mode: ObjectLockMode,
+        retain_until_ms: u64,
+    ) -> Result<(), S3Error> {
+        if mode == ObjectLockMode::None {
+            return Err(S3Error::Config(
+                "put_object_retention requires governance or compliance mode".to_string(),
+            ));
+        }
+        let until = format_retain_until(retain_until_ms);
+        let body = format!(
+            "<Retention xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Mode>{}</Mode><RetainUntilDate>{until}</RetainUntilDate></Retention>",
+            s3_lock_mode_name(mode)
+        );
+        let headers = vec![
+            ("content-type".to_string(), "application/xml".to_string()),
+            (
+                "x-amz-object-lock-mode".to_string(),
+                s3_lock_mode_name(mode).to_string(),
+            ),
+            ("x-amz-object-lock-retain-until-date".to_string(), until),
+        ];
+        let response = self.send_retrying(
+            "PUT",
+            &self.object_uri(name),
+            &[("retention".to_string(), String::new())],
+            headers,
+            Some(body.as_bytes()),
+        )?;
+        if is_success(response.status) {
+            Ok(())
+        } else {
+            Err(response_error(&response))
+        }
+    }
+
+    /// Read per-object retention (`GetObjectRetention`,
+    /// `GET /bucket/key?retention`). `Ok(None)` when the object exists
+    /// without a retention configured.
+    pub fn get_object_retention(&self, name: &str) -> Result<Option<S3ObjectRetention>, S3Error> {
+        let response = self.send_retrying(
+            "GET",
+            &self.object_uri(name),
+            &[("retention".to_string(), String::new())],
+            Vec::new(),
+            None,
+        )?;
+        if response.status == 404 {
+            let error = response_error(&response);
+            if matches!(&error, S3Error::Status { code_name, .. } if code_name == "NoSuchKey") {
+                return Err(S3Error::NotFound);
+            }
+            return Ok(None);
+        }
+        if !is_success(response.status) {
+            return Err(response_error(&response));
+        }
+        let body = response.body_text();
+        let mode = xml_tag(&body, "Mode")
+            .ok_or_else(|| S3Error::Protocol("GetObjectRetention missing Mode".into()))?;
+        let mode = parse_s3_lock_mode(&mode)?;
+        let retain_until = xml_tag(&body, "RetainUntilDate").ok_or_else(|| {
+            S3Error::Protocol("GetObjectRetention missing RetainUntilDate".into())
+        })?;
+        let retain_until_ms = parse_retain_until_ms(&retain_until).ok_or_else(|| {
+            S3Error::Protocol(format!(
+                "GetObjectRetention has unparseable RetainUntilDate `{retain_until}`"
+            ))
+        })?;
+        Ok(Some(S3ObjectRetention {
+            mode,
+            retain_until,
+            retain_until_ms,
+        }))
+    }
+
+    /// Apply or clear a per-object legal hold
+    /// (`PutObjectLegalHold`, `PUT /bucket/key?legal-hold`).
+    pub fn put_object_legal_hold(&self, name: &str, hold: bool) -> Result<(), S3Error> {
+        let status = if hold { "ON" } else { "OFF" };
+        let body = format!(
+            "<LegalHold xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Status>{status}</Status></LegalHold>"
+        );
+        let headers = vec![
+            ("content-type".to_string(), "application/xml".to_string()),
+            (
+                "x-amz-object-lock-legal-hold".to_string(),
+                status.to_string(),
+            ),
+        ];
+        let response = self.send_retrying(
+            "PUT",
+            &self.object_uri(name),
+            &[("legal-hold".to_string(), String::new())],
+            headers,
+            Some(body.as_bytes()),
+        )?;
+        if is_success(response.status) {
+            Ok(())
+        } else {
+            Err(response_error(&response))
+        }
+    }
+
+    /// Read a per-object legal hold (`GetObjectLegalHold`,
+    /// `GET /bucket/key?legal-hold`). `Ok(None)` when the object exists
+    /// without a legal-hold status reported.
+    pub fn get_object_legal_hold(&self, name: &str) -> Result<Option<bool>, S3Error> {
+        let response = self.send_retrying(
+            "GET",
+            &self.object_uri(name),
+            &[("legal-hold".to_string(), String::new())],
+            Vec::new(),
+            None,
+        )?;
+        if response.status == 404 {
+            let error = response_error(&response);
+            if matches!(&error, S3Error::Status { code_name, .. } if code_name == "NoSuchKey") {
+                return Err(S3Error::NotFound);
+            }
+            return Ok(None);
+        }
+        if !is_success(response.status) {
+            return Err(response_error(&response));
+        }
+        let body = response.body_text();
+        match xml_tag(&body, "Status").as_deref() {
+            Some("ON") => Ok(Some(true)),
+            Some("OFF") => Ok(Some(false)),
+            Some(other) => Err(S3Error::Protocol(format!(
+                "GetObjectLegalHold unknown Status `{other}`"
+            ))),
+            None => Err(S3Error::Protocol(
+                "GetObjectLegalHold missing Status".to_string(),
+            )),
         }
     }
 

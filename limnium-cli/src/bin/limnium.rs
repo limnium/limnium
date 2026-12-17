@@ -547,6 +547,51 @@ struct AnomaliesArgs {
     overwrite: bool,
 }
 
+#[derive(Clone, Debug, Subcommand)]
+enum HoldAction {
+    /// List snapshot sequence numbers under legal hold.
+    List,
+    /// Place legal holds on snapshot sequence numbers.
+    Add {
+        /// Snapshot sequence numbers (positional, comma-separated).
+        #[arg(value_delimiter = ',')]
+        seqs: Vec<u64>,
+        /// Snapshot sequence numbers (repeatable / comma-separated).
+        #[arg(long = "seq", value_delimiter = ',')]
+        seq_opts: Vec<u64>,
+        /// Report what would change without writing `daemon.json`.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Release legal holds from snapshot sequence numbers.
+    Remove {
+        /// Snapshot sequence numbers (positional, comma-separated).
+        #[arg(value_delimiter = ',')]
+        seqs: Vec<u64>,
+        /// Snapshot sequence numbers (repeatable / comma-separated).
+        #[arg(long = "seq", value_delimiter = ',')]
+        seq_opts: Vec<u64>,
+        /// Report what would change without writing `daemon.json`.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum WormAction {
+    /// Verify the WORM ledger audit chain (hash chain + signatures).
+    Verify {
+        /// Require every audit entry to carry a valid signature.
+        #[arg(long)]
+        require_signature: bool,
+        /// Signing identity whose key must have signed the entries.
+        #[arg(long)]
+        signing_key: Option<PathBuf>,
+    },
+    /// Audit the resolved WORM policy, ledger records, and audit chain.
+    Audit,
+}
+
 #[derive(Clone, Subcommand)]
 enum SpaceAction {
     /// Scan a live directory or volume (symlinks are never followed;
@@ -1355,6 +1400,16 @@ enum Cmd {
     /// Ransomware / anomaly scan of snapshot deltas, pre-incident
     /// snapshot pinning, safe restore, and restore-target scanning (#115).
     Anomalies(AnomaliesArgs),
+    /// Manage legal holds on snapshots (`daemon.json` `retention.hold`).
+    Hold {
+        #[command(subcommand)]
+        action: Option<HoldAction>,
+    },
+    /// WORM / Object Lock audit and signed audit-chain verification (#115).
+    Worm {
+        #[command(subcommand)]
+        action: WormAction,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -1541,6 +1596,7 @@ fn run_cli() -> ExitCode {
                 | Cmd::Placement { .. }
                 | Cmd::Diagnostics { .. }
                 | Cmd::Anomalies(_)
+                | Cmd::Worm { .. }
                 | Cmd::Restore { from: Some(_), .. }
         )
     {
@@ -1556,9 +1612,11 @@ fn run_cli() -> ExitCode {
             } else {
                 print_human(cmd_kind, &value);
             }
-            if cmd_kind == "drill"
-                && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false)
-            {
+            let failed = (cmd_kind == "drill"
+                && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
+                || (cmd_kind == "worm"
+                    && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false));
+            if failed {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -2327,6 +2385,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Daemon { action } => daemon_service(vault_dir, action),
         Cmd::Policy { action } => policy_cmd(vault_dir, identity, &action),
         Cmd::Anomalies(args) => anomalies_cmd(vault_dir, identity, &args),
+        Cmd::Hold { action } => hold_cmd(vault_dir, action.as_ref()),
+        Cmd::Worm { action } => worm_cmd(vault_dir, &action),
     }
 }
 
@@ -2612,6 +2672,11 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
         )
         .map_err(|message| format!("error: {message}")),
         Cmd::Policy { action } => policy_daemon_request(action),
+        Cmd::Hold { action } => hold_daemon_request(action.as_ref())
+            .map_err(|message| format!("error: {message}")),
+        Cmd::Worm { .. } => Err(
+            "error: worm has no daemon endpoint — run it without --daemon".to_string(),
+        ),
         _ => Err(
             "error: this command has no daemon endpoint — run it without --daemon (stop limniumd first if the vault is locked)"
                 .to_string(),
@@ -2717,9 +2782,11 @@ fn run_via_daemon(
             } else {
                 print_human(cmd_kind, &value);
             }
-            if cmd_kind == "drill"
-                && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false)
-            {
+            let failed = (cmd_kind == "drill"
+                && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
+                || (cmd_kind == "worm"
+                    && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false));
+            if failed {
                 std::process::ExitCode::FAILURE
             } else {
                 std::process::ExitCode::SUCCESS
@@ -6195,6 +6262,8 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
             value["written"], value["migration"]["files"]
         ),
         "anomalies" => print_anomalies(value),
+        "hold" => print_hold(value),
+        "worm" => print_worm(value),
         "warm-back" => print_warm_back(value),
         "export" => print_export(value),
         "cancel" => print_cancel(value),
@@ -7255,6 +7324,200 @@ fn anomalies_cmd(vault_dir: &Path, identity: Option<&Path>, args: &AnomaliesArgs
     Ok(value)
 }
 
+fn hold_merged_seqs(seqs: &[u64], seq_opts: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = seqs.iter().chain(seq_opts.iter()).copied().collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn hold_daemon_request(action: Option<&HoldAction>) -> Result<Request, String> {
+    match action {
+        None | Some(HoldAction::List) => Ok(Request::Holds),
+        Some(HoldAction::Add {
+            seqs,
+            seq_opts,
+            dry_run,
+        }) => {
+            let seqs = hold_merged_seqs(seqs, seq_opts);
+            if seqs.is_empty() {
+                return Err("hold add requires at least one snapshot sequence number".to_string());
+            }
+            Ok(Request::HoldsSet {
+                add: seqs,
+                remove: Vec::new(),
+                dry_run: *dry_run,
+            })
+        }
+        Some(HoldAction::Remove {
+            seqs,
+            seq_opts,
+            dry_run,
+        }) => {
+            let seqs = hold_merged_seqs(seqs, seq_opts);
+            if seqs.is_empty() {
+                return Err(
+                    "hold remove requires at least one snapshot sequence number".to_string()
+                );
+            }
+            Ok(Request::HoldsSet {
+                add: Vec::new(),
+                remove: seqs,
+                dry_run: *dry_run,
+            })
+        }
+    }
+}
+
+fn hold_cmd(vault_dir: &Path, action: Option<&HoldAction>) -> CmdResult {
+    match action {
+        None | Some(HoldAction::List) => {
+            let holds = anomaly::list_holds(vault_dir)?;
+            Ok(serde_json::json!({
+                "holds": holds,
+                "config_file": vault_dir
+                    .join(anomaly::DAEMON_CONFIG_FILE)
+                    .to_string_lossy(),
+            }))
+        }
+        Some(HoldAction::Add {
+            seqs,
+            seq_opts,
+            dry_run,
+        }) => {
+            let seqs = hold_merged_seqs(seqs, seq_opts);
+            if seqs.is_empty() {
+                return Err(limnium_core::VaultError::Corrupt(
+                    "hold add requires at least one snapshot sequence number".to_string(),
+                ));
+            }
+            let report = anomaly::pin_snapshots(vault_dir, &seqs, *dry_run)?;
+            serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }
+        Some(HoldAction::Remove {
+            seqs,
+            seq_opts,
+            dry_run,
+        }) => {
+            let seqs = hold_merged_seqs(seqs, seq_opts);
+            if seqs.is_empty() {
+                return Err(limnium_core::VaultError::Corrupt(
+                    "hold remove requires at least one snapshot sequence number".to_string(),
+                ));
+            }
+            let report = anomaly::unpin_snapshots(vault_dir, &seqs, *dry_run)?;
+            serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }
+    }
+}
+
+fn vault_signing_key_path(vault_dir: &Path) -> Option<PathBuf> {
+    if let Ok(text) = std::fs::read_to_string(vault_dir.join("daemon.json")) {
+        if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(path) = doc.get("signing_key").and_then(serde_json::Value::as_str) {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    policy_engine::Policy::load(vault_dir)
+        .ok()
+        .flatten()
+        .and_then(|policy| policy.encryption.signing_key)
+}
+
+fn worm_cmd(vault_dir: &Path, action: &WormAction) -> CmdResult {
+    match action {
+        WormAction::Verify {
+            require_signature,
+            signing_key,
+        } => {
+            let ledger = worm::WormLedger::load(vault_dir)?;
+            let key_path = signing_key
+                .clone()
+                .or_else(|| vault_signing_key_path(vault_dir));
+            let trusted_signer = match key_path {
+                Some(path) => {
+                    let identity = SigningIdentity::load(&path)?;
+                    Some(identity.public_key_hex())
+                }
+                None => None,
+            };
+            let options = worm::ChainVerifyOptions {
+                trusted_signer: trusted_signer.clone(),
+                require_signature: *require_signature,
+            };
+            let verification = ledger.verify_chain_with(&options);
+            let mut value = serde_json::to_value(&verification)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            value["ok"] = serde_json::Value::Bool(verification.valid);
+            value["trusted_signer"] = serde_json::to_value(&trusted_signer)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            Ok(value)
+        }
+        WormAction::Audit => {
+            let resolved = policy_engine::resolve_policy(vault_dir)?;
+            let now = limnium_core::now_ms();
+            let report = worm::audit_vault(
+                vault_dir,
+                &resolved.policy.worm,
+                &resolved.policy.placement.providers,
+                now,
+            )?;
+            let mut value = serde_json::to_value(&report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            value["source"] = serde_json::to_value(resolved.source)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            Ok(value)
+        }
+    }
+}
+
+fn print_hold(value: &serde_json::Value) {
+    println!("holds: {:?}", value["holds"]);
+    if value.get("added").is_some() {
+        println!(
+            "hold change: dry_run={} added={:?} removed={:?} already_held={:?} not_held={:?} written={}",
+            value["dry_run"],
+            value["added"],
+            value["removed"],
+            value["already_held"],
+            value["not_held"],
+            value["written"],
+        );
+    }
+}
+
+fn print_worm(value: &serde_json::Value) {
+    if value.get("valid").is_some() {
+        println!(
+            "worm audit chain: {} entry(ies), {} signed · valid={} legacy={} · head {}",
+            value["entries"],
+            value["signed_entries"],
+            value["valid"],
+            value["legacy"],
+            value["head_hash"].as_str().unwrap_or("(empty)"),
+        );
+        for error in value["errors"].as_array().into_iter().flatten() {
+            println!("  ! {}", error.as_str().unwrap_or("?"));
+        }
+    } else {
+        println!(
+            "worm audit: mode {} · {} eligible provider(s) · {} ledger object(s) · {} active lock(s) · audit chain valid={} ({} entries)",
+            value["mode_name"].as_str().unwrap_or("?"),
+            value["eligible_providers"].as_array().map_or(0, Vec::len),
+            value["ledger_objects"],
+            value["active_locks"],
+            value["audit_chain_valid"],
+            value["audit_entries"],
+        );
+        for warning in value["warnings"].as_array().into_iter().flatten() {
+            println!("  ! {}", warning.as_str().unwrap_or("?"));
+        }
+    }
+}
+
 fn print_policy_validate(value: &serde_json::Value) {
     let source = value["source"].as_str().unwrap_or("?");
     println!("policy valid (source: {source})");
@@ -7572,5 +7835,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             PolicyAction::Migrate { .. } => "policy-migrate",
         },
         Cmd::Anomalies(_) => "anomalies",
+        Cmd::Hold { .. } => "hold",
+        Cmd::Worm { .. } => "worm",
     }
 }

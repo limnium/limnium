@@ -21,6 +21,7 @@ use crate::provider_route::{
 };
 use crate::s3::S3Client;
 use crate::vault::Vault;
+use crate::worm::{WormObjectKind, WormUploadContext};
 
 /// Result of a provider connection test.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,6 +464,8 @@ pub fn cloud_sync(
     let config = ProviderConfig::load(vault.dir())?;
     config.validate()?;
     let book = CostConfig::load(vault.dir())?.price_book();
+    let worm_now = crate::now_ms();
+    let mut worm_ctx = WormUploadContext::for_vault(vault.dir(), worm_now)?;
 
     let target_ids: Vec<String> = if options.providers.is_empty() {
         config.providers.iter().map(|e| e.id.clone()).collect()
@@ -630,6 +633,14 @@ pub fn cloud_sync(
         return Ok(report);
     }
 
+    // WORM / Object Lock providers: validate/prepare buckets before any
+    // upload so a policy that cannot be enforced fails cleanly up front.
+    let mut worm_transports: BTreeMap<String, ProviderTransport> = BTreeMap::new();
+    for (endpoint, _) in &targets {
+        worm_transports.insert(endpoint.id.clone(), endpoint.transport.clone());
+        worm_ctx.prepare_provider(&endpoint.id, &endpoint.transport)?;
+    }
+
     // Execute uploads (sequential: bounded concurrency = 1), building
     // per-slab locator lists and persisting each changed slab.
     let max_objects = options.max_objects.unwrap_or(usize::MAX);
@@ -672,6 +683,29 @@ pub fn cloud_sync(
             .write_provider_object(&planned.provider, name, &bytes);
         match outcome {
             Ok(()) => {
+                let transport = worm_transports.get(&planned.provider).ok_or_else(|| {
+                    VaultError::Corrupt(format!(
+                        "internal: missing transport for provider `{}`",
+                        planned.provider
+                    ))
+                })?;
+                let ledger_name = crate::tierpolicy::slab_key(&slab.0);
+                let lock_result = worm_ctx.lock_uploaded_as(
+                    &planned.provider,
+                    transport,
+                    WormObjectKind::Slab,
+                    name,
+                    &ledger_name,
+                    worm_now,
+                );
+                if let Err(error) = lock_result {
+                    report.failures.push(CloudSyncFailure {
+                        slab: name.clone(),
+                        provider: planned.provider.clone(),
+                        error: error.to_string(),
+                    });
+                    continue;
+                }
                 let written = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 report.replicas_written += 1;
                 report.bytes_written += written;
@@ -731,6 +765,8 @@ pub fn cloud_sync(
     if changed_any {
         vault.sync_provider_ledger();
     }
+    // Persist the WORM ledger mirroring provider locks recorded above.
+    worm_ctx.finish()?;
     // Persist provider usage counters + ledger even if locators did not
     // change (failed uploads still count).
     vault.checkpoint()?;
