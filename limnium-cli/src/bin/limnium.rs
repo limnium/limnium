@@ -1678,6 +1678,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
 
 /// Map a CLI command onto its daemon IPC request; `Err` carries the
 /// user-facing error line (`error: ...`) exactly as printed.
+#[allow(clippy::too_many_lines)]
 fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
     match cmd {
         Cmd::Status => Ok(Request::Status),
