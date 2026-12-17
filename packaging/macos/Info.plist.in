@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Limnium</string>
+	<key>CFBundleName</key>
+	<string>Limnium</string>
+	<key>CFBundleExecutable</key>
+	<string>Limnium</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.limnium.Limnium</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@MARKETING_VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@BUILD_NUMBER@</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 The Limnium Authors. Licensed under the Apache License, Version 2.0.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.limnium.Limnium</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>limnium</string>
+			</array>
+		</dict>
+	</array>
+	<!-- Sparkle 2 auto-updater (see docs/release.md).
+	     SUPublicEDKey is the base64 Ed25519 public key matching the
+	     SPARKLE_EDDSA_PRIVATE_KEY secret used by the release workflow.
+	     Override at package time with --sparkle-public-key or
+	     SPARKLE_PUBLIC_ED_KEY. The checked-in placeholder is the base64
+	     encoding of 32 zero bytes — it is NOT a real key and rejects every
+	     signature until the owner replaces it. -->
+	<key>SUFeedURL</key>
+	<string>https://www.limnium.org/updates/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>@SPARKLE_PUBLIC_ED_KEY@</string>
+	<key>SUEnableInstallerLauncherService</key>
+	<true/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>604800</integer>
+	<key>SUShowReleaseNotes</key>
+	<true/>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+</dict>
+</plist>

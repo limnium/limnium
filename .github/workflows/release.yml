@@ -1,0 +1,333 @@
+name: release
+
+# Owner-gated direct-distribution release for Limnium (macOS 14+, universal).
+#
+# Triggers:
+#   * workflow_dispatch with an explicit version (x.y.z, optional leading v)
+#   * push of a v* tag (the tag is created by the owner — this workflow never
+#     creates or pushes tags, and never invents a version)
+#
+# Required repository secrets for a signed + notarized release:
+#   APPLE_CERTIFICATE_P12            base64 Developer ID Application .p12
+#   APPLE_CERTIFICATE_P12_PASSWORD   password for the .p12
+#   APPLE_KEYCHAIN_PASSWORD          temporary CI keychain password
+#   APPLE_TEAM_ID                    Apple Developer Team ID
+#   APPLE_ASC_API_KEY_ID             App Store Connect API key ID
+#   APPLE_ASC_ISSUER_ID              App Store Connect issuer ID
+#   APPLE_ASC_API_KEY_P8             base64 App Store Connect .p8 key
+#   APPLE_SIGNING_IDENTITY           optional; default "Developer ID Application"
+#   SPARKLE_EDDSA_PRIVATE_KEY        Sparkle 2 EdDSA private key (optional)
+#
+# Optional repository variable:
+#   SPARKLE_PUBLIC_ED_KEY            base64 Sparkle EdDSA public key -> SUPublicEDKey
+#
+# Missing secrets (e.g. on a fork) never fail the build: the workflow warns
+# and publishes an ad-hoc signed (not notarized) artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release, e.g. 0.1.0 (with or without leading v). The matching tag vX.Y.Z must already exist — this workflow never creates or pushes tags.'
+        required: true
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build, sign, notarize, publish
+    runs-on: macos-15
+    timeout-minutes: 120
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - name: Resolve and validate version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_VERSION:-}" ]]; then
+            raw="${INPUT_VERSION}"
+          else
+            raw="${REF_NAME}"
+          fi
+          v="${raw#v}"
+          if ! [[ "${v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'${raw}' is not x.y.z SemVer" >&2
+            exit 1
+          fi
+          echo "version=${v}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${v}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: version=${v} tag=v${v}"
+
+      - name: Verify release tag exists (owner-gated; never create tags)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::Tag ${TAG} does not exist in ${GITHUB_REPOSITORY}. Tags are owner-gated: push the tag yourself, then re-run — this workflow never creates or pushes tags." >&2
+            exit 1
+          fi
+
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.ver.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain (universal targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Select Xcode (or use the runner default)
+        env:
+          XCODE_APP: Xcode_16.4.app
+        run: |
+          if [[ -d "/Applications/${XCODE_APP}" ]]; then
+            sudo xcode-select -s "/Applications/${XCODE_APP}/Contents/Developer"
+          else
+            echo "::notice::${XCODE_APP} is not present on this runner; using the default Xcode"
+          fi
+          xcodebuild -version
+          xcrun --find notarytool
+
+      - name: Detect Apple signing secrets
+        id: secrets
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          ASC_KEY_ID: ${{ secrets.APPLE_ASC_API_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.APPLE_ASC_ISSUER_ID }}
+          ASC_P8: ${{ secrets.APPLE_ASC_API_KEY_P8 }}
+        run: |
+          if [[ -n "${CERT}" ]]; then
+            echo "has_cert=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_cert=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::APPLE_CERTIFICATE_P12 not set — signing identity unavailable; building ad-hoc signed without notarization"
+          fi
+          if [[ -n "${ASC_KEY_ID}" && -n "${ASC_ISSUER}" && -n "${ASC_P8}" ]]; then
+            echo "has_notary=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_notary=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::App Store Connect API secrets not set — skipping notarization"
+          fi
+
+      - name: Import Developer ID certificate
+        if: steps.secrets.outputs.has_cert == 'true'
+        uses: Apple-Actions/import-codesign-certs@v7
+        with:
+          p12-file-base64: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          p12-password: ${{ secrets.APPLE_CERTIFICATE_P12_PASSWORD }}
+          keychain-password: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
+
+      - name: Write App Store Connect API key
+        if: steps.secrets.outputs.has_notary == 'true'
+        env:
+          APPLE_ASC_API_KEY_P8: ${{ secrets.APPLE_ASC_API_KEY_P8 }}
+          APPLE_ASC_API_KEY_ID: ${{ secrets.APPLE_ASC_API_KEY_ID }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/asc"
+          printf '%s' "${APPLE_ASC_API_KEY_P8}" | base64 --decode > "${RUNNER_TEMP}/asc/AuthKey_${APPLE_ASC_API_KEY_ID}.p8"
+          chmod 600 "${RUNNER_TEMP}/asc/AuthKey_${APPLE_ASC_API_KEY_ID}.p8"
+
+      - name: Install create-dmg (optional; hdiutil fallback)
+        run: brew install create-dmg || echo "::warning::create-dmg install failed — hdiutil fallback will be used"
+
+      - name: Build, sign, notarize, package
+        env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+          DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          REQUIRE_SIGNING: ${{ steps.secrets.outputs.has_cert == 'true' && '1' || '' }}
+          HAS_NOTARY: ${{ steps.secrets.outputs.has_notary }}
+          ASC_API_KEY_ID: ${{ secrets.APPLE_ASC_API_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.APPLE_ASC_ISSUER_ID }}
+          SPARKLE_PUBLIC_ED_KEY: ${{ vars.SPARKLE_PUBLIC_ED_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ "${HAS_NOTARY:-false}" == "true" ]]; then
+            export ASC_API_KEY_P8="${RUNNER_TEMP}/asc/AuthKey_${ASC_API_KEY_ID}.p8"
+          fi
+          ./scripts/release-macos.sh
+
+      - name: Generate CycloneDX SBOM
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/bin"
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b "${RUNNER_TEMP}/bin"
+          "${RUNNER_TEMP}/bin/syft" dir:. -o cyclonedx-json > dist/sbom.cyclonedx.json
+          echo "::notice::SBOM written to dist/sbom.cyclonedx.json"
+
+      - name: Render Homebrew cask/formula templates
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          SHA256="$(awk '{print $1}' dist/SHA256SUMS | head -n 1)"
+          REVISION="$(git rev-parse HEAD)"
+          python3 scripts/update-homebrew-templates.py \
+            --version "${VERSION}" --sha256 "${SHA256}" \
+            --revision "${REVISION}" --output-dir dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          FILES=(
+            "dist/Limnium-${VERSION}.dmg"
+            "dist/SHA256SUMS"
+            "dist/sbom.cyclonedx.json"
+            "dist/homebrew-cask/limnium.rb"
+            "dist/homebrew-formula/limnium.rb"
+          )
+          for f in "${FILES[@]}"; do
+            [[ -f "$f" ]] || { echo "::error::missing release artifact: $f" >&2; exit 1; }
+          done
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${FILES[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${TAG}" "${FILES[@]}" --repo "${GITHUB_REPOSITORY}" \
+              --title "Limnium ${VERSION}" --generate-notes --verify-tag
+          fi
+
+      - name: Sign DMG with Sparkle and update appcast entry
+        env:
+          SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
+          SPARKLE_VERSION: "2.11.0"
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SPARKLE_EDDSA_PRIVATE_KEY:-}" ]]; then
+            echo "::warning::SPARKLE_EDDSA_PRIVATE_KEY secret not set; skipping appcast update"
+            exit 0
+          fi
+          DMG="dist/Limnium-${VERSION}.dmg"
+          SIGN_UPDATE="$(command -v sign_update || true)"
+          if [[ -z "${SIGN_UPDATE}" ]]; then
+            SPARKLE_TAR="${RUNNER_TEMP}/Sparkle-${SPARKLE_VERSION}.tar.xz"
+            curl -sSfL -o "${SPARKLE_TAR}" \
+              "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz"
+            mkdir -p "${RUNNER_TEMP}/sparkle"
+            tar -xJf "${SPARKLE_TAR}" -C "${RUNNER_TEMP}/sparkle"
+            SIGN_UPDATE="$(find "${RUNNER_TEMP}/sparkle" -type f -name sign_update | head -n 1)"
+          fi
+          if [[ -z "${SIGN_UPDATE}" ]]; then
+            echo "::error::Sparkle sign_update tool not found" >&2
+            exit 1
+          fi
+          KEY_FILE="$(mktemp "${RUNNER_TEMP}/sparkle-key.XXXXXX")"
+          trap 'rm -f "${KEY_FILE}"' EXIT
+          chmod 600 "${KEY_FILE}"
+          printf '%s' "${SPARKLE_EDDSA_PRIVATE_KEY}" > "${KEY_FILE}"
+          if ! SIG_OUTPUT="$("${SIGN_UPDATE}" "${DMG}" --ed-key-file "${KEY_FILE}" 2>/dev/null)"; then
+            SIG_OUTPUT="$("${SIGN_UPDATE}" "${DMG}" -f "${KEY_FILE}")"
+          fi
+          echo "sign_update output: ${SIG_OUTPUT}"
+          ED_SIG="$(printf '%s' "${SIG_OUTPUT}" | sed -nE 's/.*edSignature="([^"]+)".*/\1/p')"
+          LENGTH="$(printf '%s' "${SIG_OUTPUT}" | sed -nE 's/.*length="([0-9]+)".*/\1/p')"
+          if [[ -z "${ED_SIG}" || -z "${LENGTH}" ]]; then
+            echo "::error::could not parse sign_update output" >&2
+            exit 1
+          fi
+          APPCAST_SRC="packaging/appcast/appcast.xml"
+          LIVE_APPCAST="${RUNNER_TEMP}/live-appcast.xml"
+          if curl -fsSL --max-time 20 "https://www.limnium.org/updates/appcast.xml" -o "${LIVE_APPCAST}" 2>/dev/null \
+            && python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "${LIVE_APPCAST}" 2>/dev/null; then
+            APPCAST_SRC="${LIVE_APPCAST}"
+            echo "Using live appcast from https://www.limnium.org/updates/appcast.xml as base"
+          else
+            echo "::notice::live appcast unavailable; seeding from packaging/appcast/appcast.xml"
+          fi
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json body -q .body > "${NOTES_FILE}" 2>/dev/null && [[ -s "${NOTES_FILE}" ]]; then
+            python3 scripts/update-appcast.py \
+              --appcast "${APPCAST_SRC}" \
+              --version "${VERSION}" --tag "${RELEASE_TAG}" \
+              --signature "${ED_SIG}" --length "${LENGTH}" \
+              --notes-markdown-file "${NOTES_FILE}" --output dist/appcast.xml
+          else
+            python3 scripts/update-appcast.py \
+              --appcast "${APPCAST_SRC}" \
+              --version "${VERSION}" --tag "${RELEASE_TAG}" \
+              --signature "${ED_SIG}" --length "${LENGTH}" \
+              --output dist/appcast.xml
+          fi
+          gh release upload "${RELEASE_TAG}" dist/appcast.xml --repo "${GITHUB_REPOSITORY}" --clobber
+          echo "::notice::appcast.xml updated with signed entry and attached to ${RELEASE_TAG}"
+
+  smoke-test:
+    name: Smoke-test published DMG
+    needs: build-and-release
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ needs.build-and-release.outputs.tag }}
+      VERSION: ${{ needs.build-and-release.outputs.version }}
+    steps:
+      - name: Download published DMG and checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/dist"
+          gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
+            -p "Limnium-${VERSION}.dmg" -p "SHA256SUMS" -D "${RUNNER_TEMP}/dist"
+          cd "${RUNNER_TEMP}/dist"
+          shasum -a 256 -c SHA256SUMS
+
+      - name: Mount DMG, verify Gatekeeper, self-test helpers, detach
+        run: |
+          set -euo pipefail
+          DMG="${RUNNER_TEMP}/dist/Limnium-${VERSION}.dmg"
+          MNT="${RUNNER_TEMP}/mnt"
+          mkdir -p "${MNT}"
+          cleanup() { hdiutil detach "${MNT}" -quiet -force >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          hdiutil attach "${DMG}" -nobrowse -quiet -mountpoint "${MNT}"
+          APP="${MNT}/Limnium.app"
+          test -d "${APP}"
+          SIGN_INFO="$(codesign -dv "${APP}" 2>&1 || true)"
+          case "${SIGN_INFO}" in
+            *"Authority=Developer ID Application"*)
+              spctl -a -t exec -vv "${APP}"
+              ;;
+            *)
+              echo "::warning::Limnium.app is not Developer ID signed (fork/no-secret build); skipping spctl assertion"
+              ;;
+          esac
+          "${APP}/Contents/MacOS/Limnium" --self-test
+          "${APP}/Contents/Helpers/limnium" --version
+          "${APP}/Contents/Helpers/limniumd" --version
+          "${APP}/Contents/Helpers/limnium" --help >/dev/null
+          hdiutil detach "${MNT}" -quiet
+          trap - EXIT
