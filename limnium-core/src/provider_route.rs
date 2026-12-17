@@ -27,7 +27,8 @@ use crate::cost::{
     self, EgressLedger, PriceBook, ProviderPricing, Replica, SlabProvider, StorageClass,
 };
 use crate::error::{Result, VaultError};
-use crate::locator::LocateError;
+use crate::locator::{LocateError, RestoreJobState, RestoreJournal};
+use crate::s3::{RestoreProgress, S3Client, S3Error, S3ObjectInfo, S3Transport};
 use crate::tier::RetrievalTier;
 use crate::vault::Vault;
 
@@ -37,17 +38,24 @@ pub const PROVIDER_CONFIG_FILE: &str = "providers.json";
 /// Persisted routed-read counters + month-to-date egress ledger.
 pub const PROVIDER_USAGE_FILE: &str = "provider-usage.json";
 
+/// Journal of S3 archive restore jobs (never re-pay a restore).
+pub const S3_RESTORE_JOBS_FILE: &str = "restore-jobs.json";
+
 /// Locator URI scheme for a provider replica: `provider:<id>/<name>`.
 pub const PROVIDER_LOCATOR_SCHEME: &str = "provider";
 
 /// Transport backing one configured provider.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ProviderTransport {
     /// Local-directory object store: objects live at `<root>/<name>`.
     LocalDir { root: PathBuf },
     /// Plain-HTTP range endpoint: object `name` lives at `<base_url>/<name>`.
     Http { base_url: String },
+    /// S3-compatible object store (AWS S3, B2, R2, `MinIO`, Ceph RGW,
+    /// Garage): SigV4-signed list/put/ranged-get/delete (#89).
+    S3(S3Transport),
 }
 
 /// One provider endpoint. `id` matches a price-book row in
@@ -128,6 +136,14 @@ impl ProviderConfig {
                         )));
                     }
                 }
+                ProviderTransport::S3(s3) => {
+                    s3.validate().map_err(|error| {
+                        VaultError::Corrupt(format!(
+                            "provider `{}` S3 transport: {error}",
+                            endpoint.id
+                        ))
+                    })?;
+                }
             }
         }
         Ok(())
@@ -206,10 +222,122 @@ fn invalid_name(name: &str) -> LocatorError {
     }
 }
 
+fn s3_to_locator(error: S3Error) -> LocatorError {
+    LocatorError::from(error)
+}
+
+/// S3-compatible provider backend: lazily resolves credentials on each
+/// operation so opening a vault never requires network access or
+/// credentials to be present.
 #[derive(Clone)]
+struct S3Backend {
+    transport: S3Transport,
+    journal: RestoreJournal,
+}
+
+impl S3Backend {
+    fn client(&self) -> std::result::Result<S3Client, LocatorError> {
+        S3Client::from_transport(&self.transport)
+            .map_err(|error| LocatorError::Io(io::Error::other(format!("S3 provider: {error}"))))
+    }
+
+    fn journal_uri(&self, name: &str) -> String {
+        format!(
+            "s3://{}/{}",
+            self.transport.bucket,
+            self.transport.full_key(name)
+        )
+    }
+
+    /// For archive-class objects (`GLACIER`/`DEEP_ARCHIVE`): issue one
+    /// journaled `RestoreObject` request, then poll `HeadObject` up to
+    /// `restore.poll_attempts` times. Returns a "pending" error when the
+    /// copy is not ready yet (a later read continues polling without
+    /// paying for a second restore request).
+    fn ensure_restored(
+        &self,
+        client: &S3Client,
+        name: &str,
+    ) -> std::result::Result<(), LocatorError> {
+        if !self.transport.needs_restore() {
+            return Ok(());
+        }
+        let uri = self.journal_uri(name);
+        if self.journal.is_available(&uri) {
+            return Ok(());
+        }
+        let restore = self.transport.restore.clone().unwrap_or_default();
+        let already_pending = self
+            .journal
+            .get(&uri)
+            .is_some_and(|entry| entry.state == RestoreJobState::Pending);
+        let fresh_request = if already_pending {
+            // A previous read may have requested the restore; check the
+            // object status first and only re-request when S3 reports
+            // no restore job at all.
+            match client.restore_progress(name).map_err(s3_to_locator)? {
+                Some(RestoreProgress::Available) => {
+                    self.journal
+                        .mark_available(&uri)
+                        .map_err(|error| LocatorError::Io(io::Error::other(error.to_string())))?;
+                    return Ok(());
+                }
+                Some(RestoreProgress::Ongoing) => false,
+                None => {
+                    client.request_restore(name).map_err(s3_to_locator)?;
+                    true
+                }
+            }
+        } else {
+            let fresh = self
+                .journal
+                .record_request(&uri, RetrievalTier::Deep, crate::vault::now_ms())
+                .map_err(|error| LocatorError::Io(io::Error::other(error.to_string())))?;
+            if fresh {
+                client.request_restore(name).map_err(s3_to_locator)?;
+            }
+            true
+        };
+        let _ = fresh_request;
+        let attempts = restore.poll_attempts.max(1);
+        for attempt in 0..attempts {
+            match client.restore_progress(name).map_err(s3_to_locator)? {
+                Some(RestoreProgress::Available) => {
+                    self.journal
+                        .mark_available(&uri)
+                        .map_err(|error| LocatorError::Io(io::Error::other(error.to_string())))?;
+                    return Ok(());
+                }
+                Some(RestoreProgress::Ongoing) | None => {
+                    if attempt + 1 < attempts && restore.poll_interval_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            restore.poll_interval_ms,
+                        ));
+                    }
+                }
+            }
+        }
+        Err(LocatorError::Io(io::Error::other(format!(
+            "archive restore pending for {uri}; retry the read later"
+        ))))
+    }
+}
+
+/// One object listed from a provider transport.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderObject {
+    /// Object name relative to the provider's configured prefix/root.
+    pub name: String,
+    /// Object size in bytes.
+    pub size: u64,
+}
+
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     LocalDir(PathBuf),
     Http(String),
+    S3(S3Backend),
     Custom(Arc<dyn SlabProvider>),
 }
 
@@ -221,6 +349,11 @@ impl Backend {
         match self {
             Self::LocalDir(root) => std::fs::read(root.join(name)).map_err(io_to_locator),
             Self::Http(base) => HttpLocator::new().fetch(&http_url(base, name)),
+            Self::S3(s3) => {
+                let client = s3.client()?;
+                s3.ensure_restored(&client, name)?;
+                client.get_object(name).map_err(s3_to_locator)
+            }
             Self::Custom(provider) => provider.read(name).map_err(io_to_locator),
         }
     }
@@ -239,6 +372,13 @@ impl Backend {
             Self::Http(base) => {
                 HttpLocator::new().fetch_range(&http_url(base, name), offset, length)
             }
+            Self::S3(s3) => {
+                let client = s3.client()?;
+                s3.ensure_restored(&client, name)?;
+                client
+                    .get_object_range(name, offset, length)
+                    .map_err(s3_to_locator)
+            }
             Self::Custom(provider) => provider
                 .read_range(name, offset, length)
                 .map_err(io_to_locator),
@@ -256,6 +396,10 @@ impl Backend {
                 Err(error) => Err(io_to_locator(error)),
             },
             Self::Http(_) => Ok(None),
+            Self::S3(s3) => {
+                let client = s3.client()?;
+                client.head_object(name).map_err(s3_to_locator)
+            }
             Self::Custom(provider) => provider.length(name).map_err(io_to_locator),
         }
     }
@@ -275,6 +419,10 @@ impl Backend {
             Self::Http(_) => Err(LocatorError::InvalidUri {
                 reason: "HTTP provider transport is read-only (no PUT support)".to_string(),
             }),
+            Self::S3(s3) => {
+                let client = s3.client()?;
+                client.put_object(name, bytes).map_err(s3_to_locator)
+            }
             Self::Custom(provider) => provider.write(name, bytes).map_err(io_to_locator),
         }
     }
@@ -292,7 +440,61 @@ impl Backend {
             Self::Http(_) => Err(LocatorError::InvalidUri {
                 reason: "HTTP provider transport does not support delete".to_string(),
             }),
+            Self::S3(s3) => {
+                let client = s3.client()?;
+                client.delete_object(name).map_err(s3_to_locator)
+            }
             Self::Custom(provider) => provider.delete(name).map_err(io_to_locator),
+        }
+    }
+
+    fn list(&self, prefix: &str) -> std::result::Result<Vec<ProviderObject>, LocatorError> {
+        match self {
+            Self::LocalDir(root) => {
+                let mut out = Vec::new();
+                let entries = match std::fs::read_dir(root) {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(out),
+                    Err(error) => return Err(io_to_locator(error)),
+                };
+                for entry in entries.flatten() {
+                    let Ok(file_type) = entry.file_type() else {
+                        continue;
+                    };
+                    if !file_type.is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if std::path::Path::new(&name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+                        || !name.starts_with(prefix)
+                    {
+                        continue;
+                    }
+                    let size = entry.metadata().map_or(0, |meta| meta.len());
+                    out.push(ProviderObject { name, size });
+                }
+                out.sort_by(|a, b| a.name.cmp(&b.name));
+                Ok(out)
+            }
+            Self::S3(s3) => {
+                let client = s3.client()?;
+                let list: Vec<S3ObjectInfo> = client.list_objects(prefix).map_err(s3_to_locator)?;
+                Ok(list
+                    .into_iter()
+                    .map(|object| ProviderObject {
+                        name: object.name,
+                        size: object.size,
+                    })
+                    .collect())
+            }
+            Self::Http(_) => Err(LocatorError::InvalidUri {
+                reason: "HTTP provider transport does not support listing".to_string(),
+            }),
+            Self::Custom(_) => Err(LocatorError::InvalidUri {
+                reason: "custom provider transport does not support listing".to_string(),
+            }),
         }
     }
 }
@@ -343,6 +545,12 @@ pub struct ProviderUsage {
     pub bytes_fetched: u64,
     /// Failed fetch attempts (fallback trials; not billed).
     pub failures: u64,
+    /// Successful object writes (sync / placement uploads).
+    #[serde(default)]
+    pub objects_written: u64,
+    /// Bytes written to this provider.
+    #[serde(default)]
+    pub bytes_written: u64,
 }
 
 /// Result of a routed provider read.
@@ -410,6 +618,10 @@ impl ProviderRouter {
                     Backend::LocalDir(root)
                 }
                 ProviderTransport::Http { base_url } => Backend::Http(base_url.clone()),
+                ProviderTransport::S3(transport) => Backend::S3(S3Backend {
+                    transport: transport.clone(),
+                    journal: RestoreJournal::open(&vault_dir.join(S3_RESTORE_JOBS_FILE))?,
+                }),
             };
             runtimes.insert(
                 endpoint.id.clone(),
@@ -478,7 +690,8 @@ impl ProviderRouter {
         runtime.backend.length(name).map_err(LocateError::Locator)
     }
 
-    /// Write an object to a provider transport (placement path).
+    /// Write an object to a provider transport (placement path) and
+    /// record the upload in the usage counters.
     pub fn write_object(
         &self,
         provider_id: &str,
@@ -486,10 +699,37 @@ impl ProviderRouter {
         bytes: &[u8],
     ) -> std::result::Result<(), LocateError> {
         let runtime = self.runtime(provider_id)?;
-        runtime
+        let outcome = runtime
             .backend
             .write(name, bytes)
-            .map_err(LocateError::Locator)
+            .map_err(LocateError::Locator);
+        if let Ok(mut state) = self.state.lock() {
+            if outcome.is_ok() {
+                let usage = state.stats.entry(provider_id.to_string()).or_default();
+                usage.objects_written = usage.objects_written.saturating_add(1);
+                usage.bytes_written = usage
+                    .bytes_written
+                    .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            } else {
+                state
+                    .stats
+                    .entry(provider_id.to_string())
+                    .or_default()
+                    .failures += 1;
+            }
+        }
+        outcome
+    }
+
+    /// List objects on a provider transport under `prefix` (names are
+    /// relative to the provider's root/key prefix).
+    pub fn list_objects(
+        &self,
+        provider_id: &str,
+        prefix: &str,
+    ) -> std::result::Result<Vec<ProviderObject>, LocateError> {
+        let runtime = self.runtime(provider_id)?;
+        runtime.backend.list(prefix).map_err(LocateError::Locator)
     }
 
     /// Delete an object from a provider transport.
@@ -830,7 +1070,7 @@ fn locate_to_vault(error: &LocateError) -> VaultError {
     VaultError::Locator(error.to_string())
 }
 
-fn slab_object_name(slab_id: &limnifs_format::SlabId, locators: &[String]) -> String {
+pub(crate) fn slab_object_name(slab_id: &limnifs_format::SlabId, locators: &[String]) -> String {
     for uri in locators {
         if let Some((_, name)) = parse_provider_locator(uri) {
             return name.to_string();
@@ -842,7 +1082,7 @@ fn slab_object_name(slab_id: &limnifs_format::SlabId, locators: &[String]) -> St
     format!("{}.bin", crate::tierpolicy::slab_locator_stem(slab_id))
 }
 
-fn read_slab_bytes(vault: &Vault, locators: &[String]) -> Result<Vec<u8>> {
+pub(crate) fn read_slab_bytes(vault: &Vault, locators: &[String]) -> Result<Vec<u8>> {
     for uri in locators {
         if let Ok(name) = limnifs_core::locator::local_sidecar_name(uri) {
             let path = vault.dir().join(name);

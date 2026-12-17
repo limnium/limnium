@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::config::{DaemonConfig, Source};
+use crate::config::{CloudSyncSchedule, DaemonConfig, Source};
 #[cfg(unix)]
 use crate::ipc;
 use crate::ipc::{Reply, Request};
@@ -428,6 +428,151 @@ fn handle_sync_request(
     })
 }
 
+/// Run a cloud sync now through the daemon (#90).
+fn handle_cloud_sync_request(
+    shared: &Arc<Mutex<Shared>>,
+    providers: &[String],
+    dry_run: bool,
+    resume: bool,
+    allow_archive: bool,
+    max_objects: Option<usize>,
+) -> Reply {
+    let options = limnium_core::cloud::CloudSyncOptions {
+        providers: providers.to_vec(),
+        dry_run,
+        resume,
+        allow_archive,
+        max_objects,
+        bytes_per_second: None,
+    };
+    match with_vault_json(shared, |vault| {
+        limnium_core::cloud::cloud_sync(vault, &options, &mut |_| {})
+            .map_err(|error| error.to_string())
+    }) {
+        reply if reply.ok => {
+            if let Some(result) = &reply.result {
+                telemetry(
+                    "cloud-sync",
+                    serde_json::json!({
+                        "trigger": "ipc",
+                        "dry_run": dry_run,
+                        "replicas_written": result["replicas_written"],
+                        "bytes_written": result["bytes_written"],
+                        "failures": result["failures"].as_array().map_or(0, Vec::len),
+                        "complete": result["complete"],
+                    }),
+                );
+            }
+            reply
+        }
+        reply => reply,
+    }
+}
+
+/// Persist scheduled cloud sync policy in `daemon.json` (#90).
+fn handle_cloud_sync_schedule(
+    shared: &Arc<Mutex<Shared>>,
+    enabled: bool,
+    providers: &[String],
+    max_objects_per_run: Option<usize>,
+    bytes_per_second: Option<u64>,
+    resume: bool,
+    allow_archive: bool,
+) -> Reply {
+    let Ok(mut state) = shared.lock() else {
+        return Reply::err("daemon state poisoned");
+    };
+    let mut next = state.config.clone();
+    if enabled {
+        if providers.is_empty() {
+            return Reply::err("cloud sync schedule needs at least one provider id");
+        }
+        let provider_config =
+            match limnium_core::provider_route::ProviderConfig::load(&state.vault_dir) {
+                Ok(config) => config,
+                Err(error) => return Reply::err(format!("provider config: {error}")),
+            };
+        for id in providers {
+            if provider_config.endpoint(id).is_none() {
+                return Reply::err(format!(
+                    "provider `{id}` is not configured in providers.json"
+                ));
+            }
+        }
+        next.cloud_sync = Some(CloudSyncSchedule {
+            enabled: true,
+            providers: providers.to_vec(),
+            after_snapshot: true,
+            max_objects_per_run,
+            bytes_per_second,
+            resume,
+            allow_archive,
+        });
+    } else {
+        next.cloud_sync = None;
+    }
+    if let Err(error) = next.save(&state.vault_dir) {
+        return Reply::err(format!("save daemon config: {error}"));
+    }
+    state.config = next;
+    match serde_json::to_value(&state.config) {
+        Ok(value) => Reply::ok(value),
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
+/// Scheduled cloud sync after a successful snapshot (+ retention
+/// prune). Never holds the outer `Shared` lock while taking the vault
+/// lock.
+fn run_scheduled_cloud_sync(shared: &Arc<Mutex<Shared>>, schedule: &CloudSyncSchedule) {
+    if !schedule.enabled || !schedule.after_snapshot || schedule.providers.is_empty() {
+        return;
+    }
+    let Some(vault) = vault_arc(shared).ok() else {
+        return;
+    };
+    let options = limnium_core::cloud::CloudSyncOptions {
+        providers: schedule.providers.clone(),
+        dry_run: false,
+        resume: schedule.resume,
+        allow_archive: schedule.allow_archive,
+        max_objects: schedule.max_objects_per_run,
+        bytes_per_second: schedule.bytes_per_second,
+    };
+    let outcome = if let Ok(mut guard) = vault.lock() {
+        limnium_core::cloud::cloud_sync(&mut guard, &options, &mut |_| {})
+    } else {
+        telemetry(
+            "cloud-sync",
+            serde_json::json!({"trigger": "schedule", "complete": false, "error": "vault state poisoned"}),
+        );
+        return;
+    };
+    match outcome {
+        Ok(report) => telemetry(
+            "cloud-sync",
+            serde_json::json!({
+                "trigger": "schedule",
+                "providers": report.providers,
+                "replicas_written": report.replicas_written,
+                "replicas_skipped": report.replicas_skipped,
+                "replicas_deferred": report.replicas_deferred,
+                "bytes_written": report.bytes_written,
+                "failures": report.failures.len(),
+                "complete": report.complete,
+            }),
+        ),
+        Err(error) => telemetry(
+            "cloud-sync",
+            serde_json::json!({
+                "trigger": "schedule",
+                "complete": false,
+                "error": error.to_string(),
+            }),
+        ),
+    }
+}
+
 #[allow(clippy::too_many_lines)] // single IPC dispatcher over every Request
 fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
     match request {
@@ -529,6 +674,36 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
         Request::ConsolidateMerge { policy, to } => {
             with_vault_json(shared, |vault| consolidate_merge(vault, policy, to))
         }
+        Request::CloudSync {
+            providers,
+            dry_run,
+            resume,
+            allow_archive,
+            max_objects,
+        } => handle_cloud_sync_request(
+            shared,
+            providers,
+            *dry_run,
+            resume.unwrap_or(true),
+            *allow_archive,
+            *max_objects,
+        ),
+        Request::CloudSyncSchedule {
+            enabled,
+            providers,
+            max_objects_per_run,
+            bytes_per_second,
+            resume,
+            allow_archive,
+        } => handle_cloud_sync_schedule(
+            shared,
+            *enabled,
+            providers,
+            *max_objects_per_run,
+            *bytes_per_second,
+            resume.unwrap_or(true),
+            allow_archive.unwrap_or(false),
+        ),
         Request::Verify { .. } => {
             with_vault_json(shared, |vault| verify_request_value(vault, request))
         }
@@ -962,7 +1137,7 @@ where
         snapshot(&mut guard, &mut on_progress)
     };
     // Clear in-flight state whichever way the snapshot ended.
-    let (seen, retention) = match shared.lock() {
+    let (seen, retention, cloud_sync) = match shared.lock() {
         Ok(mut state) => {
             state.in_progress = None;
             state.cancel_requested = false;
@@ -971,9 +1146,13 @@ where
             } else {
                 0
             };
-            (seen, state.config.retention.clone())
+            (
+                seen,
+                state.config.retention.clone(),
+                state.config.cloud_sync.clone(),
+            )
         }
-        Err(_) => (0, None),
+        Err(_) => (0, None, None),
     };
     match outcome {
         Ok(entry) => {
@@ -999,6 +1178,12 @@ where
                     "pruned_snapshots": pruned,
                 }),
             );
+            // Scheduled cloud sync (#90): after the snapshot (and its
+            // prune), sync new slabs to the configured providers. Fail-open:
+            // a sync error is telemetry and never fails the snapshot.
+            if let Some(schedule) = cloud_sync {
+                run_scheduled_cloud_sync(shared, &schedule);
+            }
             true
         }
         Err(VaultError::Cancelled) => {

@@ -268,6 +268,43 @@ reverses a transition to the pre-tiering class and prints the estimated
 retrieval cost. Details:
 [`docs/retention-tiers.md`](docs/retention-tiers.md).
 
+### Cloud buckets: S3-compatible transport, onboarding, and scheduled sync (#89, #90)
+
+`limnium provider` can back a vault with an S3-compatible bucket
+(AWS S3, Backblaze B2, Cloudflare R2, MinIO, Ceph RGW, Garage) over a
+pure-Rust SigV4 client — no new dependencies, no C, and no network
+calls until you explicitly configure and use a provider. Credentials
+live in environment variables or an AWS-style credentials file;
+`providers.json` stores only a reference (env var names/file path).
+
+```sh
+# One-command setup: add endpoint, bootstrap bucket, test, initial sync,
+# and optionally schedule sync after every snapshot/prune
+limnium provider setup --id b2 \
+  --s3-endpoint http://127.0.0.1:9000 --bucket limnium-backups \
+  --prefix slabs/ --region us-east-1 \
+  --access-key-env B2_ACCESS_KEY_ID --secret-key-env B2_SECRET_ACCESS_KEY \
+  --create-bucket --write-probe --schedule
+
+# Or step by step
+limnium provider add --id b2 --s3-endpoint http://127.0.0.1:9000 \
+  --bucket limnium-backups --prefix slabs/ \
+  --access-key-env B2_ACCESS_KEY_ID --secret-key-env B2_SECRET_ACCESS_KEY
+limnium provider test --id b2 --write-probe       # list bucket (+ PUT/HEAD/DELETE probe)
+limnium provider bootstrap --id b2 --create-bucket # bucket + layout validation
+limnium provider sync --providers b2 --dry-run    # cost preview only, no network
+limnium provider sync --providers b2              # resumable slab upload + failure report
+limnium schedule --cloud-sync-providers b2        # daemon syncs after snapshot/prune
+```
+
+Sync uploads slab objects only (manifests/index stay hot), prints the
+projected upload cost first, resumes from remote objects after a crash,
+and reports per-slab failures. Archive classes (`--s3-object-class
+GLACIER|DEEP_ARCHIVE`) use journaled `RestoreObject` + `HeadObject`
+polling before ranged GETs. `https://` endpoints require TLS
+termination in a local proxy/gateway in this pass (documented gap).
+Details and examples: [`docs/providers.md`](docs/providers.md).
+
 ### Guarantees
 
 - **Crash-safe by construction.** Slabs and their WAL registration are

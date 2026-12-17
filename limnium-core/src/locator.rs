@@ -507,6 +507,15 @@ impl LocatorRegistry {
         self.provider_route.write_object(provider_id, name, bytes)
     }
 
+    /// List objects on a provider transport under `prefix`.
+    pub fn list_provider_objects(
+        &self,
+        provider_id: &str,
+        prefix: &str,
+    ) -> std::result::Result<Vec<provider_route::ProviderObject>, LocateError> {
+        self.provider_route.list_objects(provider_id, prefix)
+    }
+
     /// True when the provider id has a configured/registered transport.
     #[must_use]
     pub fn has_provider(&self, provider_id: &str) -> bool {

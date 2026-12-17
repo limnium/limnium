@@ -206,8 +206,8 @@ limnium provider place --providers b2,r2
 limnium provider list
 ```
 
-`provider add` records an endpoint (`local-dir` root or a plain-`http`
-range base URL); the provider id must match a price row in
+`provider add` records an endpoint (`local-dir` root, a plain-`http`
+range base URL, or an S3-compatible bucket — see below); the provider id must match a price row in
 `cost.json`/the default table, so every read is priced. `provider
 place` copies each slab object to every listed provider (`<root>/<name>`
 layout) and writes `provider:<id>/<name>` replica locators into the
@@ -215,12 +215,172 @@ vault index. `--allow-archive` (or `--max-retrieval-tier cold+`) is
 required before cold/archive replicas are eligible.
 
 On every slab read the locator layer resolves the `provider:` replicas,
-ranks them by effective read cost (free egress allowance, then
-zero-egress, then cheapest paid egress; ties break on latency then
-provider id), fetches via the provider transport, and records requests
-and bytes in `<vault>/provider-usage.json` (the egress ledger and
-counters survive process restarts so exhausted allowances stay
-exhausted). If the chosen replica fails, the next-ranked replica is
-tried. `limnium cost` prices every replica: storage and PUT requests are
-billed per provider that holds a slab (`Vault::costs()` splits the
-storage-class bytes across replica providers by slab weight).
+ranks them by effective read cost, fetches via the provider transport,
+and records requests and bytes in `<vault>/provider-usage.json` (the
+egress ledger and counters survive process restarts so exhausted
+allowances stay exhausted). If the chosen replica fails, the next-ranked
+replica is tried. `limnium cost` prices every replica: storage and PUT
+requests are billed per provider that holds a slab (`Vault::costs()`
+splits the storage-class bytes across replica providers by slab weight).
+
+## S3-compatible transport (#89)
+
+Providers can also be an S3-compatible bucket. The client is pure Rust
+(std TCP HTTP/1.1 + AWS SigV4; no new dependencies, no C, no
+subprocesses) and speaks to AWS S3, Backblaze B2's S3 gateway,
+Cloudflare R2, MinIO, Ceph RGW, and Garage through a path-style
+`http://host:port` endpoint. **Default builds stay air-gapped**: nothing
+is contacted until an S3 provider is configured and an explicit
+operation (`provider test`, `bootstrap`, `sync`, or a restore read) is
+requested.
+
+```sh
+# AWS S3 / B2 / R2 / MinIO / Ceph RGW / Garage
+limnium provider add --id b2 \
+  --s3-endpoint http://127.0.0.1:9000 \
+  --bucket limnium-backups --prefix slabs/ --region us-east-1 \
+  --access-key-env B2_ACCESS_KEY_ID --secret-key-env B2_SECRET_ACCESS_KEY
+
+# Or reference an AWS-style INI credentials file (only its path is stored)
+limnium provider add --id r2 --s3-endpoint http://127.0.0.1:9000 \
+  --bucket limnium --prefix vault/ --credentials-file ~/.aws/credentials \
+  --credentials-profile backup
+```
+
+What lands in `<vault>/providers.json` is the endpoint/bucket/prefix
+plus a **credential reference** — environment variable names and/or a
+credentials-file path. Secret values are never written to
+`providers.json`, `provider-usage.json`, logs, or error messages;
+`Debug` output for resolved credentials is redacted. Credentials
+resolve from the named environment variables first, then the optional
+INI file (`[profile]` section, profile from `--credentials-profile`,
+`$AWS_PROFILE`, or `default`).
+
+Supported operations: `ListObjectsV2` (paginated), `CreateBucket`, `PUT`
+(single or multipart for objects at/above `--multipart-threshold`,
+default 16 MiB, with `--part-size`, default 8 MiB), ranged `GET`
+(`Range: bytes=a-b`), `HEAD`, `DELETE`, and archive restore hooks.
+Requests are signed with AWS SigV4 (`Signature Version 4`, service
+`s3`); retryable failures (connection errors, 408/429/5xx) are retried
+with exponential backoff (`--max-attempts`, default 3;
+`--retry-delay-ms`, default 200).
+
+Optional S3 knobs on `provider add`: `--s3-object-class` (`STANDARD`,
+`STANDARD_IA`, `GLACIER_IR`, `GLACIER`, `DEEP_ARCHIVE`),
+`--session-token-env`, `--restore-poll-attempts` and
+`--restore-poll-interval-ms`.
+
+### Archive classes and restore requests (#89)
+
+With `--s3-object-class GLACIER` or `DEEP_ARCHIVE` (or objects written
+to those classes by a lifecycle rule configured for the same prefix),
+routed reads go through the restore-request hook: the first read issues
+one `POST ?restore` (`RestoreObject`, `<Days>` / `<Tier>`) recorded in
+`<vault>/restore-jobs.json`, then polls `HEAD` (`x-amz-restore`) up to
+`restore.poll_attempts` times per call. If the copy is not ready the
+read returns an honest "restore pending" error; a later read resumes
+polling without paying for a second restore request. Once
+`ongoing-request="false"` is observed the job is marked available and
+subsequent reads are direct ranged GETs. Cold/archive replicas still
+require `allow_archive` / `--max-retrieval-tier` in routing, and
+`provider sync` refuses to upload slabs to a retrieval-class pricing
+tier unless `--allow-archive` is given.
+
+### HTTPS gap (honest status)
+
+This pass implements `http://` S3 endpoints. `https://` endpoints are
+refused with a clear error: terminate TLS in a local proxy/gateway
+(MinIO/Ceph RGW, nginx, stunnel) in front of the bucket and configure
+its `http://` endpoint, exactly like `limnium serve`'s reverse-proxy
+story. A native in-process TLS client (pure Rust, no C crypto) is the
+remaining gap versus the issue's "SigV4 + HTTPS" acceptance.
+
+## Guided onboarding and cloud sync (#90)
+
+`provider setup` is the one-command onboarding path: add/replace the
+endpoint, bootstrap the bucket/layout, test connectivity, run the
+initial slab sync with a cost preview, and optionally enable scheduled
+sync in `daemon.json`:
+
+```sh
+limnium provider setup --id b2 \
+  --s3-endpoint http://127.0.0.1:9000 --bucket limnium-backups \
+  --prefix slabs/ --region us-east-1 \
+  --access-key-env B2_ACCESS_KEY_ID --secret-key-env B2_SECRET_ACCESS_KEY \
+  --create-bucket --write-probe --schedule
+
+# Preview the initial sync without uploading anything
+limnium provider setup --id b2 ... --dry-run
+```
+
+Individual steps are available too:
+
+```sh
+limnium provider test --id b2 --write-probe     # list bucket + PUT/HEAD/DELETE probe
+limnium provider bootstrap --id b2 --create-bucket  # bucket + layout validation
+limnium provider sync --providers b2 --dry-run  # plan + projected cost only, no network
+limnium provider sync --providers b2            # resumable upload + cost preview + failure report
+limnium provider sync --providers b2 --no-resume --max-objects 4 --bytes-per-second 10485760
+```
+
+- **Cost preview first.** Every sync computes and reports the projected
+  first-month upload cost per provider (storage + one PUT-class request
+  per object, from the same `cost.json`/2026 table) before/with its
+  result; `--dry-run` performs zero uploads and zero network calls. The
+  human output prints the preview before the summary.
+- **Resume.** Even for a failed upload, or after a crash between upload
+  and the index commit, the next `provider sync` lists remote objects,
+  records locators for objects already present, and uploads only what
+  is missing. `--max-objects` bounds a run; rerun to continue.
+- **Failure report.** Per-slab/per-provider failures are collected (a
+  failed slab does not abort the run); `complete` is false and the
+  report lists each `{slab, provider, error}`. Retryable HTTP/transport
+  errors are retried first per `max_attempts`.
+- **Bounded work.** Uploads are sequential (concurrency 1) with an
+  optional `--bytes-per-second` throttle and `--max-objects` cap.
+- **Slabs only.** `provider sync` uploads content-addressed slab
+  objects only — snapshot manifests and the vault index never leave the
+  hot vault tier. `provider bootstrap` flags metadata-like objects
+  (`.lim` / manifest / index) found under the prefix and fails layout
+  validation if they sit on a retrieval-class tier.
+
+### Scheduled sync in the daemon
+
+`limnium schedule` configures cloud sync after each successful
+snapshot (and its retention prune):
+
+```sh
+limnium schedule --cloud-sync-providers b2 --cloud-sync-max-objects 64 \
+  --cloud-sync-bytes-per-second 52428800
+limnium schedule --list
+limnium schedule --clear-cloud-sync
+```
+
+`limniumd` runs the sync after the snapshot+prune telemetry event with
+the same `CloudSyncOptions` (resume on by default, sequential bounded
+uploads, optional caps). A sync error is telemetry and never fails the
+snapshot. Over daemon IPC, `Request::CloudSync { providers, dry_run,
+resume, allow_archive, max_objects }` runs sync on demand and
+`Request::CloudSyncSchedule { enabled, providers, ... }` persists the
+schedule; `--daemon` maps the `limnium schedule --cloud-sync-*` flags
+onto it.
+
+### Tests and the local mock
+
+The S3 transport and sync flow are covered by integration tests
+against a std-TCP mock S3 server (`limnium-core/tests/common/mod.rs`)
+covering SigV4 request shape (including the published AWS GET Object
+test vector), list/put/ranged-get/head/delete, multipart, retry and
+exhaustion, credential redaction, archive restore request/poll
+journaling, air-gapped defaults, provider-router placement/routing,
+cost-preview math, failure/resume, and the daemon's scheduled sync.
+
+### Consumer/object backends beyond S3 (#105) — status
+
+The provider layer (`SlabProvider` / provider router + `ProviderTransport`
+enum) remains the extension point, and `cloud_sync` operates on the
+router's list/write/head interface so any future transport plugs into
+the same onboarding/sync workflow. WebDAV/SFTP and the OAuth device-flow
+backends (Dropbox, Google Drive, OneDrive) are **not** implemented in
+this pass; they remain tracked in #105.
+

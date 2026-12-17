@@ -127,6 +127,41 @@ pub enum Request {
         policy: String,
         to: String,
     },
+    /// Run a resumable slab sync to configured cloud providers now
+    /// (#90): dry-run previews cost without uploading; failures are
+    /// reported per slab.
+    CloudSync {
+        /// Provider ids (empty = every configured provider).
+        #[serde(default)]
+        providers: Vec<String>,
+        #[serde(default)]
+        dry_run: bool,
+        /// List remote objects and skip bytes already present (default
+        /// true; set false to force uploads).
+        #[serde(default)]
+        resume: Option<bool>,
+        /// Allow syncing slabs to a retrieval-class (cold) provider.
+        #[serde(default)]
+        allow_archive: bool,
+        /// Cap uploads for this run.
+        #[serde(default)]
+        max_objects: Option<usize>,
+    },
+    /// Configure scheduled cloud sync (after snapshot/prune) in
+    /// `<vault>/daemon.json`.
+    CloudSyncSchedule {
+        enabled: bool,
+        #[serde(default)]
+        providers: Vec<String>,
+        #[serde(default)]
+        max_objects_per_run: Option<usize>,
+        #[serde(default)]
+        bytes_per_second: Option<u64>,
+        #[serde(default)]
+        resume: Option<bool>,
+        #[serde(default)]
+        allow_archive: Option<bool>,
+    },
     /// Run a BLAKE3 drop verification (all drops or a deterministic sample)
     /// and persist the result in `<vault>/health.json` (#6, #26).
     /// With `frames: true`, run the frame-level LMSK v2 audit instead (#58).
@@ -468,6 +503,58 @@ mod tests {
         let line = serde_json::to_string(&full).expect("serialize");
         assert!(line.contains(r#""cmd":"schedule-set""#), "{line}");
         assert!(line.contains(r#""add_source":"/data""#), "{line}");
+    }
+
+    #[test]
+    fn cloud_sync_requests_roundtrip_and_default_fields() {
+        let run: Request =
+            serde_json::from_str(r#"{"cmd":"cloud-sync"}"#).expect("minimal cloud-sync");
+        match run {
+            Request::CloudSync {
+                providers,
+                dry_run,
+                resume,
+                allow_archive,
+                max_objects,
+            } => {
+                assert!(providers.is_empty());
+                assert!(!dry_run);
+                assert!(resume.is_none());
+                assert!(!allow_archive);
+                assert!(max_objects.is_none());
+            }
+            other => panic!("expected CloudSync, got {other:?}"),
+        }
+        let schedule = Request::CloudSyncSchedule {
+            enabled: true,
+            providers: vec!["b2".to_string()],
+            max_objects_per_run: Some(4),
+            bytes_per_second: Some(1_000),
+            resume: Some(true),
+            allow_archive: Some(false),
+        };
+        let line = serde_json::to_string(&schedule).expect("serialize");
+        assert!(line.contains(r#""cmd":"cloud-sync-schedule""#), "{line}");
+        assert!(line.contains(r#""providers":["b2"]"#), "{line}");
+        let back: Request = serde_json::from_str(&line).expect("roundtrip");
+        match back {
+            Request::CloudSyncSchedule {
+                enabled,
+                providers,
+                max_objects_per_run,
+                bytes_per_second,
+                resume,
+                allow_archive,
+            } => {
+                assert!(enabled);
+                assert_eq!(providers, vec!["b2".to_string()]);
+                assert_eq!(max_objects_per_run, Some(4));
+                assert_eq!(bytes_per_second, Some(1_000));
+                assert_eq!(resume, Some(true));
+                assert_eq!(allow_archive, Some(false));
+            }
+            other => panic!("expected CloudSyncSchedule, got {other:?}"),
+        }
     }
 
     #[cfg(windows)]
