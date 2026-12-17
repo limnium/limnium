@@ -6406,7 +6406,8 @@ fn print_bootstrap_report(value: &serde_json::Value) {
     }
     for warning in value["warnings"].as_array().into_iter().flatten() {
         if let Some(text) = warning.as_str() {
-            println!("  ! {text}");        }
+            println!("  ! {text}");
+        }
     }
 }
 
