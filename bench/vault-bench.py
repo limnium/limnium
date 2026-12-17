@@ -464,6 +464,51 @@ def bench_limnium(work, base_src, bench):
 
 
 # ---------------------------------------------------------------------------
+# Cold random-file restore slab-fetch budget (#88)
+# ---------------------------------------------------------------------------
+
+
+def cold_restore_budget():
+    """Run the deterministic 100-file / 10 TiB-simulated cold restore
+    budget harness (a limnium-core example) and return its JSON row."""
+    cargo = os.environ.get("CARGO") or shutil.which("cargo") or "cargo"
+    cmd = [
+        cargo,
+        "run",
+        "--quiet",
+        "--release",
+        "-p",
+        "limnium-core",
+        "--example",
+        "cold_restore_budget",
+    ]
+    try:
+        out = run_cmd(cmd, timeout=1800)
+    except Exception as exc:  # noqa: BLE001 - record harness failure honestly
+        return {"skipped": True, "notes": f"cold restore budget example failed: {exc}"}
+    if out.rc != 0:
+        detail = (out.stderr or out.stdout).strip().splitlines()
+        detail = detail[-1][:240] if detail else f"exit {out.rc}"
+        return {
+            "skipped": True,
+            "notes": f"cold restore budget example failed: {detail}",
+        }
+    for line in reversed(out.stdout.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            row["skipped"] = False
+            return row
+    return {
+        "skipped": True,
+        "notes": "cold restore budget example emitted no JSON row",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Competitors
 # ---------------------------------------------------------------------------
 
@@ -1049,7 +1094,7 @@ def acceptance_answers(bench, amp):
     return answers
 
 
-def render_report(bench, amp):
+def render_report(bench, amp, budget=None):
     lines = []
     lines.append("# Limnium benchmark report (#15)")
     lines.append("")
@@ -1191,6 +1236,44 @@ def render_report(bench, amp):
         )
     lines.append("")
 
+    lines.append("## Cold random-file restore slab-fetch budget (#88)")
+    lines.append("")
+    lines.append(
+        "Deterministic acceptance harness (`limnium-core` example `cold_restore_budget`, "
+        "also gated by `limnium-core/tests/cold_restore_budget.rs` in the CLI CI test "
+        "job). It builds a physically small fixture (128 files across 32 cold slabs) "
+        "whose 10 TiB logical vault is simulated, moves every slab to a counting cold "
+        "locator, and restores 100 seeded random files through the drill path while "
+        "counting distinct cold slab fetches. Manifests/index must be read with zero "
+        "cold-locator fetches."
+    )
+    lines.append("")
+    if budget is None:
+        lines.append("- not run")
+    elif budget.get("skipped"):
+        lines.append(f"- skipped: {budget.get('notes', 'unavailable')}")
+    else:
+        lines.append(
+            "| files | seed | slab fetches | budget | within budget | "
+            "manifest fetches | fixture files | fixture slabs | simulated vault bytes | "
+            "rto ms | wall s | status |"
+        )
+        lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+        lines.append(
+            f"| {budget.get('files_selected', 0)} | {budget.get('seed', 0)} | "
+            f"{budget.get('slab_fetches', 0)} | {budget.get('slab_budget', 0)} | "
+            f"{'yes' if budget.get('within_budget') else 'no'} | "
+            f"{budget.get('manifest_fetches', 0)} | {budget.get('fixture_files', 0)} | "
+            f"{budget.get('fixture_slabs', 0)} | {budget.get('simulated_vault_bytes', 0)} | "
+            f"{budget.get('rto_ms', 0)} | {budget.get('wall_ms', 0) / 1000.0:.2f} | "
+            f"{'PASS' if budget.get('passed') else 'FAIL'} |"
+        )
+        lines.append("")
+        notes = str(budget.get("notes", "")).replace("|", "/")
+        if notes:
+            lines.append(f"- {notes}")
+    lines.append("")
+
     lines.append("## SquashFS amplification harness (#15 / limnifs/limnifs#281)")
     lines.append("")
     for note in amp["notes"]:
@@ -1254,7 +1337,9 @@ def main():
         bench_restic(work, base_src, bench)
         bench_borg(work, base_src, bench)
         bench_kopia(work, base_src, bench)
-        print("vault workloads done; running squashfs amplification harness", flush=True)
+        print("vault workloads done; running cold restore budget harness", flush=True)
+        budget = cold_restore_budget()
+        print("running squashfs amplification harness", flush=True)
         try:
             amp = squashfs_amp.run(limnium_bin=limnium)
         except Exception as exc:  # noqa: BLE001 - record harness failure honestly
@@ -1265,7 +1350,7 @@ def main():
                 "skipped": [f"squashfs amplification harness failed: {exc}"],
                 "corpus_bytes": 0,
             }
-        report = render_report(bench, amp)
+        report = render_report(bench, amp, budget)
         out_dir = (
             os.environ.get("BENCH_OUT_DIR")
             or os.environ.get("RUNNER_TEMP")

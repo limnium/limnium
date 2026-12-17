@@ -6,8 +6,11 @@
 //! GUI consumes the daemon's IPC, never this crate directly.
 
 pub mod agent;
+pub mod coldbudget;
 pub mod consolidate;
 pub mod cost;
+pub mod diagnostics;
+pub mod drill;
 pub mod error;
 pub mod fidelity;
 pub mod http;
@@ -35,6 +38,7 @@ pub mod vault_config;
 pub mod vaultkeys;
 
 pub use agent::{run_agent, AgentOptions, AgentReport};
+pub use coldbudget::ColdRestoreBudgetRow;
 pub use consolidate::{
     analyze, merge, reconstruct, AnalyzeReport, ClusterDecision, ExactGroup, FileMember,
     MergePolicy, MergeReport, NearCluster, Provenance, ReconstructEntry, ReconstructPlan,
@@ -43,6 +47,15 @@ pub use cost::{
     build_costs_report, estimate_providers, parse_size, rank_replicas, read_cost_usd, route_read,
     ClassPrice, ClassProviderShares, CostConfig, CostsReport, EstimateRequest, PriceBook,
     PriceTable, ProviderEstimate, ProviderPricing, ProviderReport, ProviderShareRow, TierSpend,
+};
+pub use diagnostics::{
+    build_diagnostics, bundle_json, redact_path, redact_text, write_bundle, ConfigInfo, CostInfo,
+    CostTierInfo, CoverageInfo, DaemonInfo, DiagnosticsBundle, DiagnosticsContext, JournalInfo,
+    ScheduleInfo, VaultFacts, VaultInfo, VerifyHealthInfo, VersionInfo, DIAGNOSTICS_SCHEMA,
+};
+pub use drill::{
+    run_drill, select_files, DrillFileReport, DrillOptions, DrillReport, DEFAULT_DRILL_SAMPLE,
+    DEFAULT_DRILL_SEED,
 };
 pub use error::{Result, VaultError};
 pub use fidelity::{FidelityLossEntry, FidelityReport};

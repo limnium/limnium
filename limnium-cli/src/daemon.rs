@@ -43,6 +43,9 @@ pub struct Options {
     pub identity: Option<PathBuf>,
 }
 
+/// Files sampled by the daemon's periodic restore fire drill (#112).
+const SCHEDULED_DRILL_SAMPLE_FILES: usize = 4;
+
 /// Run the daemon until `Shutdown` arrives (or one pass with
 /// `--once`). Returns a process exit code.
 #[cfg(any(unix, windows))]
@@ -427,7 +430,10 @@ fn handle_sync_request(
 
 fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
     match request {
-        Request::Ping => Reply::ok(serde_json::json!({"pong": true})),
+        Request::Ping => Reply::ok(serde_json::json!({
+            "pong": true,
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
         Request::Status => handle_status(shared),
         Request::Backup => {
             let Ok(mut state) = shared.lock() else {
@@ -511,14 +517,46 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
         Request::Verify { .. } => {
             with_vault_json(shared, |vault| verify_request_value(vault, request))
         }
-        Request::Shutdown => {
-            let Ok(mut state) = shared.lock() else {
-                return Reply::err("daemon state poisoned");
-            };
-            state.shutdown = true;
-            Reply::ok(serde_json::json!({"shutdown": true}))
-        }
+        Request::Drill {
+            seq,
+            seed,
+            sample,
+            rpo_target_ms,
+            rto_target_ms,
+        } => handle_drill_request(shared, *seq, *seed, *sample, *rpo_target_ms, *rto_target_ms),
+        Request::Shutdown => handle_shutdown_request(shared),
     }
+}
+
+fn handle_drill_request(
+    shared: &Arc<Mutex<Shared>>,
+    seq: Option<u64>,
+    seed: u64,
+    sample: usize,
+    recovery_point_ms: Option<u64>,
+    restore_time_ms: Option<u64>,
+) -> Reply {
+    with_vault_json(shared, |vault| {
+        let opts = limnium_core::DrillOptions {
+            seq,
+            seed,
+            sample_count: sample,
+            scratch_parent: None,
+            keep_scratch: false,
+            rpo_target_ms: recovery_point_ms,
+            rto_target_ms: restore_time_ms,
+        };
+        let report = limnium_core::run_drill(vault, &opts).map_err(|e| e.to_string())?;
+        serde_json::to_value(&report).map_err(|e| e.to_string())
+    })
+}
+
+fn handle_shutdown_request(shared: &Arc<Mutex<Shared>>) -> Reply {
+    let Ok(mut state) = shared.lock() else {
+        return Reply::err("daemon state poisoned");
+    };
+    state.shutdown = true;
+    Reply::ok(serde_json::json!({"shutdown": true}))
 }
 
 /// The vault status plus schedule context for GUI clients (#25, #56,
@@ -1068,6 +1106,41 @@ fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
                 "retrieval_gb": report.retrieval_gb,
             }),
         );
+    }
+    // Scheduled restore fire drill (#112): restore a sample of files into
+    // an isolated scratch directory, verify content + metadata, and emit
+    // the pass/fail RPO/RTO evidence. Read-only: the vault is untouched.
+    let drill_opts = limnium_core::DrillOptions {
+        seq: None,
+        seed: cycle,
+        sample_count: SCHEDULED_DRILL_SAMPLE_FILES,
+        scratch_parent: None,
+        keep_scratch: false,
+        rpo_target_ms: None,
+        rto_target_ms: None,
+    };
+    match limnium_core::run_drill(&mut vault, &drill_opts) {
+        Ok(report) => telemetry(
+            "drill",
+            serde_json::json!({
+                "passed": report.passed,
+                "snapshot": report.snapshot,
+                "files_selected": report.files_selected,
+                "files_passed": report.files_passed,
+                "files_failed": report.files_failed,
+                "drops_verified": report.drops_verified,
+                "rto_ms": report.rto_ms,
+                "rpo_age_ms": report.rpo_age_ms,
+                "rpo_compliant": report.rpo_compliant,
+                "scratch_cleaned": report.scratch_cleaned,
+            }),
+        ),
+        Err(error) => telemetry(
+            "error",
+            serde_json::json!({
+                "message": format!("scheduled restore drill failed: {error}"),
+            }),
+        ),
     }
 }
 

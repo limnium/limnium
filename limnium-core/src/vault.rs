@@ -680,7 +680,7 @@ impl Vault {
         self.clock = Arc::new(clock);
     }
 
-    fn clock_ms(&self) -> u64 {
+    pub(crate) fn clock_ms(&self) -> u64 {
         (self.clock)()
     }
 
@@ -2736,7 +2736,7 @@ impl Vault {
     /// Run `f` with an O(1) slab source over the vault, then restore
     /// the index into the store (the engine's own take/unwrap dance —
     /// never leaves the store empty, even on error paths propagate).
-    fn with_slab_source<T>(
+    pub(crate) fn with_slab_source<T>(
         &mut self,
         f: impl FnOnce(&LocatorSlabSource) -> Result<T>,
     ) -> Result<T> {
