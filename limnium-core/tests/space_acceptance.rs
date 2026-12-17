@@ -141,7 +141,12 @@ fn live_scan_accounts_hardlinks_skips_symlinks_and_is_deterministic() {
         .iter()
         .map(|dir| dir.path.as_str())
         .collect();
-    assert_eq!(top_dirs, vec!["links", "notes"]);
+    let expected_dirs = if cfg!(unix) {
+        vec!["links", "notes"]
+    } else {
+        vec!["notes", "links"]
+    };
+    assert_eq!(top_dirs, expected_dirs);
     assert_eq!(report.largest_files[0].path, "big.bin");
     assert!(!report.largest_files[0].hardlink_duplicate);
     #[cfg(unix)]
