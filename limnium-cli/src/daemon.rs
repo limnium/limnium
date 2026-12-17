@@ -24,10 +24,13 @@ use limnium_core::notify::{
     deliver_record, is_low_space_error, load_alerts, push_alert, save_alerts, AlertEvent,
     AlertKind, AlertRecord, HttpWebhookTransport, WebhookConfig,
 };
+use limnium_core::policy::{Policy, PolicyOrigin, ResolvedPolicy, TierBytes};
 use limnium_core::{
     ChangeJournal, ScrubMode, ScrubOptions, SnapshotEntry, SnapshotOptions, SnapshotProgress,
     Vault, VaultError,
 };
+
+use crate::maintenance::{MaintenanceOptions, MaintenanceState};
 
 /// Daemon runtime options.
 #[derive(Clone, Debug)]
@@ -110,6 +113,13 @@ struct Shared {
     /// Set once the current at-risk episode has raised its alert so it
     /// fires once per episode, not every loop tick.
     at_risk_notified: bool,
+    /// Resolved declarative policy (#114): `policy.json` when present,
+    /// otherwise an in-memory migration of the legacy configs.
+    resolved_policy: ResolvedPolicy,
+    /// Policy maintenance cadence and last-run state (#114).
+    maintenance: MaintenanceState,
+    /// Serializes policy maintenance passes (scheduler + IPC).
+    maintenance_gate: Arc<Mutex<()>>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -145,6 +155,7 @@ fn load_identity(
     }
 }
 
+#[allow(clippy::too_many_lines)] // startup sequence: config, policy, lock, IPC, schedule
 fn try_run(opts: &Options) -> Result<i32, String> {
     let mut vault = if opts.multi_host {
         Vault::open_multi_host(&opts.vault)
@@ -191,6 +202,9 @@ fn try_run(opts: &Options) -> Result<i32, String> {
         ChangeJournal::open(&vault.journal_path()).map_err(|e| format!("journal: {e}"))?;
     let initial_status = vault.status().map_err(|e| format!("vault status: {e}"))?;
     let vault_dir = vault.dir().to_path_buf();
+    let resolved_policy =
+        limnium_core::policy::resolve_policy(&vault_dir).map_err(|e| format!("policy: {e}"))?;
+    let maintenance = MaintenanceState::load(&vault_dir);
     // Probe power before the socket appears (#56): the schedule's
     // first pass reuses this reading, so clients that connect the
     // instant the socket opens see the startup snapshot, not a poll.
@@ -224,6 +238,9 @@ fn try_run(opts: &Options) -> Result<i32, String> {
         alerts,
         last_snapshot_ms,
         at_risk_notified: false,
+        resolved_policy,
+        maintenance,
+        maintenance_gate: Arc::new(Mutex::new(())),
     }));
     let stop = Arc::new(AtomicBool::new(false));
     // The listener: a Unix socket on macOS/Linux, a named pipe on
@@ -530,6 +547,10 @@ fn handle_cloud_sync_schedule(
                 ));
             }
         }
+        let every_secs = next
+            .cloud_sync
+            .as_ref()
+            .and_then(|schedule| schedule.every_secs);
         next.cloud_sync = Some(CloudSyncSchedule {
             enabled: true,
             providers: providers.to_vec(),
@@ -538,6 +559,7 @@ fn handle_cloud_sync_schedule(
             bytes_per_second,
             resume,
             allow_archive,
+            every_secs,
         });
     } else {
         next.cloud_sync = None;
@@ -903,6 +925,34 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             *clear_webhooks,
         ),
         Request::NotifyTest { kind } => handle_notify_test(shared, kind.as_deref()),
+        Request::Policy {
+            years,
+            growth_bytes,
+            restore_bytes,
+        } => handle_policy_get(shared, *years, *growth_bytes, *restore_bytes),
+        Request::PolicyValidate => handle_policy_validate(shared),
+        Request::PolicyExplain {
+            years,
+            growth_bytes,
+            restore_bytes,
+        } => handle_policy_explain(shared, *years, *growth_bytes, *restore_bytes),
+        Request::PolicyPlan {
+            years,
+            growth_bytes,
+            restore_bytes,
+            enforce,
+        } => handle_policy_plan(shared, *years, *growth_bytes, *restore_bytes, *enforce),
+        Request::PolicyApply { policy, dry_run } => {
+            handle_policy_apply(shared, policy.as_deref(), *dry_run)
+        }
+        Request::PolicyReload => handle_policy_reload(shared),
+        Request::PolicyRun {
+            dry_run,
+            force,
+            confirm_destructive,
+            now_ms,
+        } => handle_policy_run(shared, *dry_run, *force, *confirm_destructive, *now_ms),
+        Request::PolicyMigrate { write } => handle_policy_migrate(shared, *write),
         Request::Shutdown => handle_shutdown_request(shared),
     }
 }
@@ -944,16 +994,20 @@ fn handle_shutdown_request(shared: &Arc<Mutex<Shared>>) -> Reply {
 /// While a snapshot holds the vault lock, the last cached status is
 /// served so progress stays observable.
 fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
-    let (vault, vault_dir, rpo_secs, in_progress, paused) = {
+    let (vault, vault_dir, rpo_secs, in_progress, paused, maintenance, policy_source, policy_file) = {
         let Ok(state) = shared.lock() else {
             return Reply::err("daemon state poisoned");
         };
+        let policy_file = Policy::path(&state.vault_dir).exists();
         (
             Arc::clone(&state.vault),
             state.vault_dir.clone(),
             state.config.rpo_secs,
             state.in_progress.clone(),
             state.paused,
+            state.maintenance.clone(),
+            state.resolved_policy.source,
+            policy_file,
         )
     };
     let status = match vault.try_lock() {
@@ -993,6 +1047,17 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
                         .map_or(serde_json::Value::Null, |l| serde_json::json!(l.coverage))),
                 );
                 obj.insert("in_progress".to_string(), serde_json::json!(in_progress));
+                obj.insert(
+                    "maintenance".to_string(),
+                    crate::maintenance::status_view(&maintenance),
+                );
+                obj.insert(
+                    "policy".to_string(),
+                    serde_json::json!({
+                        "source": policy_source,
+                        "policy_file": policy_file,
+                    }),
+                );
                 if let Some(reason) = paused {
                     obj.insert("paused".to_string(), serde_json::json!({"reason": reason}));
                 }
@@ -1221,6 +1286,460 @@ fn handle_notify_test(shared: &Arc<Mutex<Shared>>, kind: Option<&str>) -> Reply 
         "failed": failed,
         "results": outcomes,
     }))
+}
+
+/// Guardrail / maintenance status snapshot shared by the policy IPC
+/// handlers.
+fn current_tier_bytes(shared: &Arc<Mutex<Shared>>) -> TierBytes {
+    let Ok(state) = shared.lock() else {
+        return TierBytes::default();
+    };
+    let vault = Arc::clone(&state.vault);
+    let cached = state.last_status.clone();
+    drop(state);
+    if let Ok(guard) = vault.try_lock() {
+        if let Ok(status) = guard.status() {
+            return TierBytes {
+                hot: status.hot_bytes,
+                warm: status.warm_bytes,
+                cold: status.cold_bytes,
+            };
+        }
+    }
+    match cached {
+        Some(status) => TierBytes {
+            hot: status.hot_bytes,
+            warm: status.warm_bytes,
+            cold: status.cold_bytes,
+        },
+        None => TierBytes::default(),
+    }
+}
+
+fn policy_plan_options(
+    current: TierBytes,
+    years: u32,
+    growth_bytes: u64,
+    restore_bytes: u64,
+) -> limnium_core::policy::PlanOptions {
+    limnium_core::policy::PlanOptions {
+        years,
+        now_ms: now_ms(),
+        current,
+        annual_growth_bytes: growth_bytes,
+        annual_restore_bytes: restore_bytes,
+        ..limnium_core::policy::PlanOptions::default()
+    }
+}
+
+fn policy_snapshot(
+    shared: &Arc<Mutex<Shared>>,
+) -> Result<(ResolvedPolicy, MaintenanceState, PathBuf), Reply> {
+    let state = shared
+        .lock()
+        .map_err(|_| Reply::err("daemon state poisoned"))?;
+    Ok((
+        state.resolved_policy.clone(),
+        state.maintenance.clone(),
+        state.vault_dir.clone(),
+    ))
+}
+
+fn policy_view_value(
+    shared: &Arc<Mutex<Shared>>,
+    years: u32,
+    growth_bytes: u64,
+    restore_bytes: u64,
+) -> Result<serde_json::Value, String> {
+    let (resolved, maintenance, vault_dir) =
+        policy_snapshot(shared).map_err(|reply| reply.error.unwrap_or_default())?;
+    let current = current_tier_bytes(shared);
+    let options = policy_plan_options(current, years, growth_bytes, restore_bytes);
+    let explanation = resolved
+        .policy
+        .explain(&options)
+        .map_err(|error| error.to_string())?;
+    Ok(serde_json::json!({
+        "source": resolved.source,
+        "migration": resolved.migration,
+        "policy_file": Policy::path(&vault_dir).exists(),
+        "policy": explanation.policy,
+        "sections": explanation.sections,
+        "projection": explanation.projection,
+        "guardrails": explanation.projection.guardrails,
+        "maintenance": crate::maintenance::status_view(&maintenance),
+    }))
+}
+
+fn handle_policy_get(
+    shared: &Arc<Mutex<Shared>>,
+    years: u32,
+    growth_bytes: u64,
+    restore_bytes: u64,
+) -> Reply {
+    match policy_view_value(shared, years, growth_bytes, restore_bytes) {
+        Ok(value) => Reply::ok(value),
+        Err(error) => Reply::err(error),
+    }
+}
+
+fn handle_policy_validate(shared: &Arc<Mutex<Shared>>) -> Reply {
+    let (resolved, _maintenance, _vault_dir) = match policy_snapshot(shared) {
+        Ok(snapshot) => snapshot,
+        Err(reply) => return reply,
+    };
+    if let Err(error) = resolved.policy.validate() {
+        return Reply::err(error.to_string());
+    }
+    let current = current_tier_bytes(shared);
+    let options = policy_plan_options(current, 3, 0, 0);
+    let projection = match resolved.policy.plan(&options) {
+        Ok(projection) => projection,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    let (apply_safe, refusal) = match resolved.policy.validate_for_apply(&current, now_ms()) {
+        Ok(_) => (true, None),
+        Err(error) => (false, Some(error.to_string())),
+    };
+    Reply::ok(serde_json::json!({
+        "valid": true,
+        "apply_safe": apply_safe,
+        "refusal": refusal,
+        "source": resolved.source,
+        "migration": resolved.migration,
+        "policy": resolved.policy,
+        "guardrails": projection.guardrails,
+        "projection": projection,
+    }))
+}
+
+fn handle_policy_explain(
+    shared: &Arc<Mutex<Shared>>,
+    years: u32,
+    growth_bytes: u64,
+    restore_bytes: u64,
+) -> Reply {
+    let (resolved, _maintenance, _vault_dir) = match policy_snapshot(shared) {
+        Ok(snapshot) => snapshot,
+        Err(reply) => return reply,
+    };
+    let current = current_tier_bytes(shared);
+    let options = policy_plan_options(current, years, growth_bytes, restore_bytes);
+    match resolved.policy.explain(&options) {
+        Ok(explanation) => {
+            match serde_json::to_value(serde_json::json!({
+                "source": resolved.source,
+                "migration": resolved.migration,
+                "explanation": explanation,
+            })) {
+                Ok(value) => Reply::ok(value),
+                Err(error) => Reply::err(error.to_string()),
+            }
+        }
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
+fn handle_policy_plan(
+    shared: &Arc<Mutex<Shared>>,
+    years: u32,
+    growth_bytes: u64,
+    restore_bytes: u64,
+    enforce: bool,
+) -> Reply {
+    let (resolved, _maintenance, _vault_dir) = match policy_snapshot(shared) {
+        Ok(snapshot) => snapshot,
+        Err(reply) => return reply,
+    };
+    let current = current_tier_bytes(shared);
+    let options = policy_plan_options(current, years, growth_bytes, restore_bytes);
+    let projection = match resolved.policy.plan(&options) {
+        Ok(projection) => projection,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    if enforce {
+        if let Err(error) = resolved.policy.enforce_guardrails(&projection) {
+            return Reply::err(error.to_string());
+        }
+    }
+    match serde_json::to_value(serde_json::json!({
+        "source": resolved.source,
+        "migration": resolved.migration,
+        "dry_run": true,
+        "plan": projection,
+    })) {
+        Ok(value) => Reply::ok(value),
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
+fn handle_policy_apply(
+    shared: &Arc<Mutex<Shared>>,
+    document: Option<&Policy>,
+    dry_run: bool,
+) -> Reply {
+    let (vault, vault_dir, existing_config) = match shared.lock() {
+        Ok(state) => (
+            Arc::clone(&state.vault),
+            state.vault_dir.clone(),
+            state.config.clone(),
+        ),
+        Err(_) => return Reply::err("daemon state poisoned"),
+    };
+    let candidate = match document {
+        Some(document) => document.clone(),
+        None => match limnium_core::policy::resolve_policy(&vault_dir) {
+            Ok(resolved) => resolved.policy,
+            Err(error) => return Reply::err(format!("policy: {error}")),
+        },
+    };
+    let Ok(mut guard) = vault.lock() else {
+        return Reply::err("vault state poisoned");
+    };
+    let current = match guard.status() {
+        Ok(status) => TierBytes {
+            hot: status.hot_bytes,
+            warm: status.warm_bytes,
+            cold: status.cold_bytes,
+        },
+        Err(error) => return Reply::err(format!("vault status: {error}")),
+    };
+    let plan = match crate::policy_apply::prepare_policy_apply(
+        &vault_dir,
+        &candidate,
+        &existing_config,
+        &current,
+        now_ms(),
+    ) {
+        Ok(plan) => plan,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    let signer = match load_signer(&plan.daemon) {
+        Ok(signer) => signer,
+        Err(error) => return Reply::err(error),
+    };
+    if !dry_run {
+        if let Err(error) = crate::policy_apply::persist_policy_apply(&vault_dir, &plan) {
+            return Reply::err(format!("policy apply: {error}"));
+        }
+        if let Err(error) = guard.set_tier_config(plan.tier_config.clone()) {
+            return Reply::err(format!("tier config: {error}"));
+        }
+        if !plan.daemon.limits.is_unlimited() {
+            if let Err(error) = guard.set_rate_limits(&plan.daemon.limits) {
+                return Reply::err(format!("limits: {error}"));
+            }
+        }
+    }
+    drop(guard);
+    if !dry_run {
+        let Ok(mut state) = shared.lock() else {
+            return Reply::err("daemon state poisoned");
+        };
+        state.config = plan.daemon.clone();
+        state.signer = signer;
+        state.resolved_policy = ResolvedPolicy {
+            policy: plan.policy.clone(),
+            source: PolicyOrigin::File,
+            migration: None,
+        };
+        state.reschedule_ms = Some(now_ms());
+        state.maintenance.mark_all_due();
+    }
+    let report = plan.report(dry_run);
+    telemetry(
+        "policy-apply",
+        serde_json::json!({
+            "dry_run": dry_run,
+            "applied": report.applied,
+            "written_files": report.written_files,
+            "warnings": report.warnings,
+        }),
+    );
+    match serde_json::to_value(&report) {
+        Ok(value) => Reply::ok(value),
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
+fn handle_policy_reload(shared: &Arc<Mutex<Shared>>) -> Reply {
+    let vault_dir = match shared.lock() {
+        Ok(state) => state.vault_dir.clone(),
+        Err(_) => return Reply::err("daemon state poisoned"),
+    };
+    let resolved = match limnium_core::policy::resolve_policy(&vault_dir) {
+        Ok(resolved) => resolved,
+        Err(error) => return Reply::err(format!("policy: {error}")),
+    };
+    if let Err(error) = resolved.policy.validate() {
+        return Reply::err(format!("policy: {error}"));
+    }
+    {
+        let Ok(mut state) = shared.lock() else {
+            return Reply::err("daemon state poisoned");
+        };
+        state.resolved_policy = resolved;
+    }
+    match policy_view_value(shared, 3, 0, 0) {
+        Ok(mut value) => {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("reloaded".to_string(), serde_json::json!(true));
+            }
+            Reply::ok(value)
+        }
+        Err(error) => Reply::err(error),
+    }
+}
+
+/// Reload the resolved policy from disk, run one maintenance pass, and
+/// persist the resulting cadence state. Returns the outcome so callers
+/// can serialize the report; alerts are raised through the alert center.
+fn run_policy_maintenance(
+    shared: &Arc<Mutex<Shared>>,
+    options: &MaintenanceOptions,
+) -> Result<crate::maintenance::MaintenanceOutcome, String> {
+    let (vault, vault_dir, daemon_config, gate) = match shared.lock() {
+        Ok(state) => (
+            Arc::clone(&state.vault),
+            state.vault_dir.clone(),
+            state.config.clone(),
+            Arc::clone(&state.maintenance_gate),
+        ),
+        Err(_) => return Err("daemon state poisoned".to_string()),
+    };
+    let _gate = gate
+        .lock()
+        .map_err(|_| "maintenance gate poisoned".to_string())?;
+    let resolved = limnium_core::policy::resolve_policy(&vault_dir)
+        .map_err(|error| format!("policy: {error}"))?;
+    let mut daemon_config = daemon_config;
+    let mut state = match shared.lock() {
+        Ok(shared_state) => shared_state.maintenance.clone(),
+        Err(_) => return Err("daemon state poisoned".to_string()),
+    };
+    let outcome = {
+        let mut vault_guard = vault
+            .lock()
+            .map_err(|_| "vault state poisoned".to_string())?;
+        crate::maintenance::run_maintenance(
+            &mut vault_guard,
+            &vault_dir,
+            &resolved.policy,
+            &mut daemon_config,
+            &mut state,
+            options,
+        )
+    };
+    if !options.dry_run {
+        if let Err(error) = state.save(&vault_dir) {
+            telemetry(
+                "error",
+                serde_json::json!({
+                    "message": format!("maintenance state save failed: {error}"),
+                }),
+            );
+        }
+    }
+    {
+        let Ok(mut shared_state) = shared.lock() else {
+            return Err("daemon state poisoned".to_string());
+        };
+        shared_state.resolved_policy = resolved;
+        shared_state.maintenance = state;
+        if shared_state.config.retention != daemon_config.retention {
+            shared_state.config.retention = daemon_config.retention;
+        }
+    }
+    for alert in &outcome.alerts {
+        raise_alert(shared, alert);
+    }
+    telemetry(
+        "maintenance",
+        serde_json::json!({
+            "now_ms": outcome.report.now_ms,
+            "dry_run": options.dry_run,
+            "force": options.force,
+            "cycle": outcome.report.cycle,
+            "ok": outcome.report.ok,
+            "actions": outcome
+                .report
+                .actions
+                .iter()
+                .map(|action| serde_json::json!({
+                    "action": action.action,
+                    "due": action.due,
+                    "ran": action.ran,
+                    "dry_run": action.dry_run,
+                    "ok": action.ok,
+                    "summary": action.summary,
+                    "error": action.error,
+                    "skipped_reason": action.skipped_reason,
+                }))
+                .collect::<Vec<_>>(),
+        }),
+    );
+    Ok(outcome)
+}
+
+fn handle_policy_run(
+    shared: &Arc<Mutex<Shared>>,
+    dry_run: bool,
+    force: bool,
+    confirm_destructive: bool,
+    now_ms_override: Option<u64>,
+) -> Reply {
+    let options = MaintenanceOptions {
+        dry_run,
+        force,
+        confirm_destructive,
+        now_ms: now_ms_override,
+    };
+    match run_policy_maintenance(shared, &options) {
+        Ok(outcome) => match serde_json::to_value(&outcome.report) {
+            Ok(value) => Reply::ok(value),
+            Err(error) => Reply::err(error.to_string()),
+        },
+        Err(error) => Reply::err(error),
+    }
+}
+
+fn handle_policy_migrate(shared: &Arc<Mutex<Shared>>, write: bool) -> Reply {
+    let vault_dir = match shared.lock() {
+        Ok(state) => state.vault_dir.clone(),
+        Err(_) => return Reply::err("daemon state poisoned"),
+    };
+    if write && Policy::path(&vault_dir).exists() {
+        return Reply::err(format!(
+            "{}: policy already exists; refusing to overwrite",
+            limnium_core::policy::POLICY_FILE
+        ));
+    }
+    let migration = match limnium_core::policy::migrate_from_vault(&vault_dir) {
+        Ok(migration) => migration,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    let mut written = false;
+    if write {
+        if let Err(error) = migration.policy.save(&vault_dir) {
+            return Reply::err(error.to_string());
+        }
+        written = true;
+        if let Ok(mut state) = shared.lock() {
+            state.resolved_policy = ResolvedPolicy {
+                policy: migration.policy.clone(),
+                source: PolicyOrigin::File,
+                migration: None,
+            };
+        }
+    }
+    match serde_json::to_value(serde_json::json!({
+        "written": written,
+        "policy": migration.policy,
+        "migration": migration.report,
+    })) {
+        Ok(value) => Reply::ok(value),
+        Err(error) => Reply::err(error.to_string()),
+    }
 }
 
 /// Record an alert in the alert center, emit it in the daemon log, and
@@ -1844,6 +2363,26 @@ fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
     }
 }
 
+/// Scheduled policy maintenance (#114): only runs when `<vault>/policy.json`
+/// exists so legacy `daemon.json`-only vaults keep their existing
+/// behaviour until the owner opts in by writing or applying a policy.
+fn run_scheduled_maintenance(shared: &Arc<Mutex<Shared>>) {
+    let enabled = shared
+        .lock()
+        .is_ok_and(|state| Policy::path(&state.vault_dir).exists());
+    if !enabled {
+        return;
+    }
+    if let Err(error) = run_policy_maintenance(shared, &MaintenanceOptions::default()) {
+        telemetry(
+            "error",
+            serde_json::json!({
+                "message": format!("scheduled policy maintenance failed: {error}"),
+            }),
+        );
+    }
+}
+
 /// The RPO loop: snapshot every source when due or on request.
 /// Scheduled passes hold while the power policy says the host can't
 /// take them (#56); explicit requests always run.
@@ -1907,10 +2446,12 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
                 }
                 for source in &sources {
                     if run_source_snapshot(shared, source) && once {
+                        run_scheduled_maintenance(shared);
                         return 0;
                     }
                 }
                 cycle += 1;
+                run_scheduled_maintenance(shared);
                 if cycle % AUDIT_EVERY_CYCLES == 0 {
                     run_periodic_audit(shared, cycle);
                 }
@@ -2035,6 +2576,15 @@ mod tests {
             alerts: Vec::new(),
             last_snapshot_ms: now_ms(),
             at_risk_notified: false,
+            resolved_policy: limnium_core::policy::resolve_policy(vault_dir).unwrap_or_else(|_| {
+                ResolvedPolicy {
+                    policy: Policy::default(),
+                    source: PolicyOrigin::Migrated,
+                    migration: None,
+                }
+            }),
+            maintenance: MaintenanceState::load(vault_dir),
+            maintenance_gate: Arc::new(Mutex::new(())),
         }))
     }
 

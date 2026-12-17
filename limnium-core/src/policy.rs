@@ -1486,6 +1486,67 @@ impl Policy {
             .join("; ");
         Err(VaultError::PolicyRefused(message))
     }
+
+    /// Validate the policy's hard guardrails before applying it to a vault
+    /// whose current tier footprint is `current`. Returns the one-year
+    /// projection when every guardrail passes; otherwise
+    /// [`VaultError::PolicyRefused`] with every breach named.
+    ///
+    /// Checks: structural validation (including `manifests_hot_only` and
+    /// WORM/provider eligibility), the `max_retrieval_tier` ceiling
+    /// against every mapped tier provider, and the projected monthly cost
+    /// / restore approval ceilings.
+    pub fn validate_for_apply(&self, current: &TierBytes, now_ms: u64) -> Result<PolicyProjection> {
+        self.validate()?;
+        if let Some(ceiling) = self.guardrails.max_retrieval_tier {
+            let book = self.price_book();
+            let mut violations = Vec::new();
+            for (tier, provider_id) in &self.placement.tier_providers {
+                let Some(row) = book.provider(provider_id) else {
+                    continue; // validate() already reports unknown providers
+                };
+                let required = retrieval_tier_for(row.tier);
+                if required > ceiling {
+                    violations.push(GuardrailViolation {
+                        code: "max-retrieval-tier".to_string(),
+                        message: format!(
+                            "tier `{tier}` maps to provider `{provider_id}` ({}) above the \
+                             ceiling `{}`",
+                            required.as_str(),
+                            ceiling.as_str()
+                        ),
+                    });
+                }
+            }
+            if !violations.is_empty() {
+                let message = violations
+                    .iter()
+                    .map(|violation| format!("{}: {}", violation.code, violation.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(VaultError::PolicyRefused(message));
+            }
+        }
+        let options = PlanOptions {
+            years: 1,
+            now_ms,
+            current: *current,
+            ..PlanOptions::default()
+        };
+        let projection = self.plan(&options)?;
+        if !projection.guardrails.ok {
+            self.enforce_guardrails(&projection)?;
+        }
+        Ok(projection)
+    }
+}
+
+fn retrieval_tier_for(class: StorageClass) -> RetrievalTier {
+    match class {
+        StorageClass::Hot => RetrievalTier::Hot,
+        StorageClass::Warm => RetrievalTier::Warm,
+        StorageClass::Cold => RetrievalTier::Cold,
+    }
 }
 
 fn simulated_keep(
@@ -1920,6 +1981,22 @@ struct LegacyDaemon {
     signing_key: Option<PathBuf>,
     #[serde(default)]
     identity_key: Option<PathBuf>,
+    #[serde(default)]
+    cloud_sync: Option<LegacyCloudSync>,
+    #[serde(default)]
+    limits: Option<crate::ratelimit::RateLimitConfig>,
+}
+
+#[derive(Deserialize)]
+struct LegacyCloudSync {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    providers: Vec<String>,
+    #[serde(default = "default_true")]
+    after_snapshot: bool,
+    #[serde(default)]
+    every_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1927,6 +2004,37 @@ struct LegacySource {
     path: PathBuf,
     #[serde(default = "default_tag")]
     tag: String,
+}
+
+fn bps_to_kbps(label: &str, bps: u64, warnings: &mut Vec<String>) -> Option<u64> {
+    if bps == 0 {
+        warnings.push(format!(
+            "daemon.json: limits.{label} is 0; ignored in migrated bandwidth policy"
+        ));
+        return None;
+    }
+    let kbps = bps / 1_000;
+    if bps % 1_000 != 0 {
+        warnings.push(format!(
+            "daemon.json: limits.{label} ({bps} B/s) is not a multiple of 1000; \
+             mapped to {kbps} kB/s"
+        ));
+    }
+    if kbps == 0 {
+        warnings.push(format!(
+            "daemon.json: limits.{label} ({bps} B/s) is below 1 kB/s; \
+             not represented in the migrated bandwidth policy"
+        ));
+        return None;
+    }
+    Some(kbps)
+}
+
+fn minutes_to_hhmm(minutes: u16) -> String {
+    if minutes >= 1_440 {
+        return "00:00".to_string();
+    }
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 /// Build a policy from the vault's existing `daemon.json`, `vault.toml`,
@@ -1973,6 +2081,65 @@ pub fn migrate_from_vault(vault_dir: &Path) -> Result<PolicyMigration> {
         if daemon.identity_key.is_some() {
             policy.encryption.encrypt = true;
             policy.encryption.identity_key = daemon.identity_key;
+        }
+        if let Some(cloud) = daemon.cloud_sync {
+            if cloud.enabled {
+                if let Some(first) = cloud.providers.first() {
+                    policy.cloud_sync.enabled = true;
+                    policy.cloud_sync.endpoint = Some(first.clone());
+                    policy.cloud_sync.every_secs = cloud.every_secs;
+                    if cloud.providers.len() > 1 {
+                        report.warnings.push(format!(
+                            "daemon.json: cloud_sync lists {} providers; the policy endpoint \
+                             records the first (`{first}`) and apply preserves the provider set",
+                            cloud.providers.len()
+                        ));
+                    }
+                    if !cloud.after_snapshot && cloud.every_secs.is_none() {
+                        report.warnings.push(
+                            "daemon.json: cloud_sync ran on its own cadence; the migrated \
+                             policy every_secs is unset (follows the snapshot schedule)"
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    report.warnings.push(
+                        "daemon.json: cloud_sync is enabled with no providers; left disabled \
+                         in the migrated policy"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if let Some(limits) = daemon.limits {
+            if !limits.is_unlimited() {
+                if let Some(upload) = limits.upload_bps {
+                    policy.bandwidth.upload_kbps =
+                        bps_to_kbps("upload_bps", upload, &mut report.warnings)
+                            .or(policy.bandwidth.upload_kbps);
+                }
+                if let Some(download) = limits.download_bps {
+                    policy.bandwidth.download_kbps =
+                        bps_to_kbps("download_bps", download, &mut report.warnings)
+                            .or(policy.bandwidth.download_kbps);
+                }
+                for window in &limits.pause_windows {
+                    policy.bandwidth.windows.push(BandwidthWindow {
+                        days: vec!["daily".to_string()],
+                        start: minutes_to_hhmm(window.start_minute),
+                        end: minutes_to_hhmm(window.end_minute),
+                        upload_kbps: None,
+                        download_kbps: None,
+                    });
+                }
+                if limits.burst_bytes.is_some() {
+                    report.warnings.push(
+                        "daemon.json: limits.burst_bytes is not represented in the policy \
+                         bandwidth section"
+                            .to_string(),
+                    );
+                }
+            }
         }
         report
             .files
@@ -2199,6 +2366,83 @@ mod tests {
         assert!(policy.validate().is_err());
         policy.placement.providers[0].object_lock = true;
         policy.validate().expect("eligible provider");
+    }
+
+    #[test]
+    fn validate_for_apply_refuses_retrieval_ceiling_and_cost_cap() {
+        let mut policy = Policy::default();
+        policy
+            .placement
+            .tier_providers
+            .insert("cold".to_string(), "glacier-deep".to_string());
+        policy.guardrails.max_retrieval_tier = Some(RetrievalTier::Hot);
+        let error = policy
+            .validate_for_apply(&TierBytes::default(), 0)
+            .expect_err("cold provider above hot ceiling");
+        assert!(error.to_string().contains("max-retrieval-tier"), "{error}");
+
+        policy.guardrails.max_retrieval_tier = Some(RetrievalTier::Cold);
+        policy.guardrails.monthly_cost_cap_usd = Some(0.01);
+        let current = TierBytes {
+            hot: 10_000_000_000,
+            ..TierBytes::default()
+        };
+        let error = policy
+            .validate_for_apply(&current, 0)
+            .expect_err("cost cap breach");
+        assert!(error.to_string().contains("monthly-cost-cap"), "{error}");
+
+        let ok_policy = Policy {
+            guardrails: Guardrails {
+                max_retrieval_tier: Some(RetrievalTier::Cold),
+                ..Guardrails::default()
+            },
+            ..Policy::default()
+        };
+        ok_policy
+            .validate_for_apply(&TierBytes::default(), 0)
+            .expect("defaults pass apply guardrails");
+    }
+
+    #[test]
+    fn migrate_maps_cloud_sync_and_bandwidth_limits() {
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-policy-migrate-cloud-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let daemon = serde_json::json!({
+            "cloud_sync": {
+                "enabled": true,
+                "providers": ["b2"],
+                "after_snapshot": true,
+                "resume": true
+            },
+            "limits": {
+                "upload_bps": 500_000,
+                "download_bps": 250_000,
+                "pause_windows": [
+                    { "start_minute": 1320, "end_minute": 360 }
+                ]
+            }
+        });
+        std::fs::write(
+            dir.join(crate::anomaly::DAEMON_CONFIG_FILE),
+            serde_json::to_string_pretty(&daemon).expect("json"),
+        )
+        .expect("write daemon.json");
+        let migration = migrate_from_vault(&dir).expect("migrate");
+        assert!(migration.policy.cloud_sync.enabled);
+        assert_eq!(migration.policy.cloud_sync.endpoint.as_deref(), Some("b2"));
+        assert_eq!(migration.policy.bandwidth.upload_kbps, Some(500));
+        assert_eq!(migration.policy.bandwidth.download_kbps, Some(250));
+        assert_eq!(migration.policy.bandwidth.windows.len(), 1);
+        assert_eq!(migration.policy.bandwidth.windows[0].days, vec!["daily"]);
+        assert_eq!(migration.policy.bandwidth.windows[0].start, "22:00");
+        assert_eq!(migration.policy.bandwidth.windows[0].end, "06:00");
+        migration.policy.validate().expect("migrated policy valid");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
