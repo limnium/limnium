@@ -594,7 +594,7 @@ mod tests {
         assert_eq!(query.seq_to, Some(20));
         assert_eq!(query.limit, Some(25));
         assert!(query.kind.is_none(), "kind is not a GUI filter");
-        assert!(query.exclude.is_empty());
+        assert!(query.exclude.is_empty(), "expected empty");
     }
 
     #[test]

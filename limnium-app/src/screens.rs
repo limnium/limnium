@@ -7623,7 +7623,7 @@ mod tests {
     fn policy_screen_mapping_is_complete_and_unique() {
         assert_eq!(Screen::Policy.label(), "Policy");
         assert_eq!(Screen::from_key("policy"), Some(Screen::Policy));
-        assert!(!Screen::Policy.subtitle().is_empty());
+        assert!(!Screen::Policy.subtitle().is_empty(), "expected empty");
         assert!(matches!(nav_glyph(Screen::Policy), Glyph::Shield));
         assert_eq!(nav_id(Screen::Policy), "nav-policy");
         let ids: std::collections::BTreeSet<&str> =

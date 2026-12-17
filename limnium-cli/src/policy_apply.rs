@@ -836,7 +836,7 @@ mod tests {
         let report = plan.report(true);
         assert!(!report.applied);
         assert!(report.dry_run);
-        assert!(report.written_files.is_empty());
+        assert!(report.written_files.is_empty(), "expected empty");
         assert!(report.guardrails.ok);
         assert!(report
             .changes
@@ -952,7 +952,10 @@ mod tests {
             plan.daemon.notifications.webhooks[0].url,
             "http://127.0.0.1:9/policy-hook"
         );
-        assert!(plan.daemon.notifications.webhooks[0].events.is_empty());
+        assert!(
+            plan.daemon.notifications.webhooks[0].events.is_empty(),
+            "expected empty"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
