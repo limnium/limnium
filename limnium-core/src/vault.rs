@@ -2570,6 +2570,7 @@ impl Vault {
     /// horizon become tombstones (files stay in place) and report as
     /// `pending_reclaim_bytes` until `gc_execute` after their
     /// `eligible_at_ms`.
+    #[allow(clippy::too_many_lines)] // prune/GC orchestration kept in one place
     fn prune_keep(&mut self, keep: &std::collections::BTreeSet<u64>) -> Result<PruneReport> {
         let dead: Vec<SnapshotEntry> = self
             .catalog
@@ -2593,6 +2594,10 @@ impl Vault {
 
         let plan = rev.prune_plan(&self.store.index, &keep_roots);
         let now = self.clock_ms();
+        // WORM / Object Lock refusal path (#115): never remove a locked
+        // manifest or slab before its write-once window expires.
+        let mut worm_ledger = crate::worm::WormLedger::load(&self.dir)?;
+        check_worm_delete_guards(&dead, &plan.dead_slabs, &worm_ledger, now)?;
         let mut reclaimed = 0u64;
         let mut immediate: Vec<(Vec<String>, Vec<PathBuf>)> = Vec::new();
         let mut deferred: Vec<Tombstone> = Vec::new();
@@ -2659,6 +2664,9 @@ impl Vault {
         self.catalog.snapshots.retain(|e| keep.contains(&e.seq));
         self.write_catalog()?;
         self.store.checkpoint()?;
+        if worm_ledger.purge_expired(now) > 0 {
+            worm_ledger.save(&self.dir)?;
+        }
         Ok(PruneReport {
             pruned_snapshots: dead.len() as u64,
             pruned_manifests,
@@ -2696,7 +2704,17 @@ impl Vault {
         let mut reclaimed_slabs = 0u64;
         let mut reclaimed_bytes = 0u64;
         let mut failed: Vec<String> = Vec::new();
+        let mut worm_ledger = crate::worm::WormLedger::load(&self.dir)?;
         for tombstone in &due {
+            if let Ok(slab_id) = tombstone.slab_id() {
+                let key = crate::tierpolicy::slab_key(&slab_id);
+                if let Err(refusal) =
+                    worm_ledger.check_delete(crate::worm::WormObjectKind::Slab, &key, now)
+                {
+                    failed.push(format!("{}: {refusal}", tombstone.slab_id));
+                    continue;
+                }
+            }
             let mut all_ok = true;
             for uri in &tombstone.locators {
                 if let Err(error) = self.registry.delete(uri) {
@@ -2711,6 +2729,9 @@ impl Vault {
             }
         }
         manifest.save(&self.dir)?;
+        if worm_ledger.purge_expired(now) > 0 {
+            worm_ledger.save(&self.dir)?;
+        }
         Ok(GcReport {
             executed: true,
             due_slabs,
@@ -2937,6 +2958,27 @@ fn is_vault_metadata(name: &str) -> bool {
         .extension()
         .map_or(String::new(), |e| e.to_string_lossy().to_lowercase());
     matches!(ext.as_str(), "json" | "lim" | "log" | "sock" | "tmp" | "ec")
+}
+
+/// WORM / Object Lock refusal path (#115): a locked manifest or slab
+/// may not be deleted before its write-once window expires.
+fn check_worm_delete_guards(
+    dead: &[SnapshotEntry],
+    dead_slabs: &[SlabId],
+    ledger: &crate::worm::WormLedger,
+    now: u64,
+) -> Result<()> {
+    for entry in dead {
+        ledger.check_delete(crate::worm::WormObjectKind::Manifest, &entry.manifest, now)?;
+    }
+    for slab in dead_slabs {
+        ledger.check_delete(
+            crate::worm::WormObjectKind::Slab,
+            &crate::tierpolicy::slab_key(slab),
+            now,
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {

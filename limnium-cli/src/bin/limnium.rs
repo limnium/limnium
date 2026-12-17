@@ -13,8 +13,9 @@ use limnium_core::vaultkeys::{
     parse_public_key, RecipientIdentity, SigningIdentity, VaultKeyStore,
 };
 use limnium_core::{
-    FidelityMode, PathRule, RestoreOptions, RetentionPolicy, RetrievalTier, ScrubMode,
-    ScrubOptions, SnapshotOptions, TierConfig, Vault, VaultConfig, WarmBackSelect,
+    anomaly, policy as policy_engine, worm, FidelityMode, PathRule, RestoreOptions,
+    RetentionPolicy, RetrievalTier, ScrubMode, ScrubOptions, SnapshotOptions, TierConfig, Vault,
+    VaultConfig, WarmBackSelect,
 };
 
 #[derive(Parser)]
@@ -281,6 +282,70 @@ enum TierAction {
     Plan,
     /// Apply the proposed transitions to the vault's tier state.
     Apply,
+}
+
+#[derive(Clone, Subcommand)]
+enum PolicyAction {
+    /// Validate `<vault>/policy.json` (or the migrated legacy config).
+    Validate,
+    /// Explain the resolved policy and project its effects over N years.
+    Explain {
+        /// Projection horizon in years.
+        #[arg(long, default_value_t = 3)]
+        years: u32,
+        /// Annual net growth in stored bytes (e.g. `100GB`).
+        #[arg(long, default_value = "0")]
+        growth: String,
+        /// Representative annual restore volume (e.g. `100GB`).
+        #[arg(long, default_value = "0")]
+        restore: String,
+    },
+    /// Dry-run what-if projection: stored bytes, monthly cost, restore
+    /// cost/RTO, retention epochs, and guardrail checks.
+    Plan {
+        /// Projection horizon in years.
+        #[arg(long, default_value_t = 3)]
+        years: u32,
+        /// Annual net growth in stored bytes (e.g. `100GB`).
+        #[arg(long, default_value = "0")]
+        growth: String,
+        /// Representative annual restore volume (e.g. `100GB`).
+        #[arg(long, default_value = "0")]
+        restore: String,
+        /// Fail when a guardrail (cost cap / restore approval) is breached.
+        #[arg(long)]
+        enforce: bool,
+    },
+    /// Migrate existing daemon/tier/cost/redundancy configs into
+    /// `<vault>/policy.json` (prints only unless `--write`).
+    Migrate {
+        /// Write policy.json (refuses to overwrite an existing policy).
+        #[arg(long)]
+        write: bool,
+    },
+}
+
+#[derive(clap::Args, Clone, Debug)]
+struct AnomaliesArgs {
+    /// Do not write holds (report what would be pinned).
+    #[arg(long)]
+    dry_run: bool,
+    /// Scan without pinning pre-incident snapshots.
+    #[arg(long)]
+    no_pin: bool,
+    /// Override anomaly thresholds with a JSON file.
+    #[arg(long)]
+    thresholds: Option<PathBuf>,
+    /// Scan a restored directory for suspicious artifacts instead of the vault.
+    #[arg(long)]
+    scan: Option<PathBuf>,
+    /// After scanning, restore the recommended clean recovery point to
+    /// DIR and scan the restored tree (safe restore).
+    #[arg(long = "restore-to")]
+    restore_to: Option<PathBuf>,
+    /// Overwrite existing files during `--restore-to`.
+    #[arg(long)]
+    overwrite: bool,
 }
 
 #[derive(Subcommand)]
@@ -713,6 +778,15 @@ enum Cmd {
         #[arg(long)]
         list: bool,
     },
+    /// Validate, explain, plan (what-if), or migrate the declarative
+    /// policy document `<vault>/policy.json` (#114).
+    Policy {
+        #[command(subcommand)]
+        action: PolicyAction,
+    },
+    /// Ransomware / anomaly scan of snapshot deltas, pre-incident
+    /// snapshot pinning, safe restore, and restore-target scanning (#115).
+    Anomalies(AnomaliesArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -865,6 +939,8 @@ fn main() -> ExitCode {
                 | Cmd::Gc { .. }
                 | Cmd::Placement { .. }
                 | Cmd::Diagnostics { .. }
+                | Cmd::Policy { .. }
+                | Cmd::Anomalies(_)
                 | Cmd::Restore { from: Some(_), .. }
         )
     {
@@ -1595,6 +1671,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             list,
         ),
         Cmd::Daemon { action } => daemon_service(vault_dir, action),
+        Cmd::Policy { action } => policy_cmd(vault_dir, &action),
+        Cmd::Anomalies(args) => anomalies_cmd(vault_dir, identity, &args),
     }
 }
 
@@ -3590,6 +3668,14 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
             }
         }
         "tier" => print_tier(value),
+        "policy-validate" => print_policy_validate(value),
+        "policy-explain" => print_policy_explain(value),
+        "policy-plan" => print_policy_projection(&value["plan"]),
+        "policy-migrate" => println!(
+            "policy migrate: written={} · files={:?}",
+            value["written"], value["migration"]["files"]
+        ),
+        "anomalies" => print_anomalies(value),
         "warm-back" => print_warm_back(value),
         "export" => print_export(value),
         "cancel" => print_cancel(value),
@@ -4136,6 +4222,302 @@ fn print_agent_report(value: &serde_json::Value) {
     );
 }
 
+fn policy_plan_options(
+    vault_dir: &Path,
+    years: u32,
+    growth: &str,
+    restore: &str,
+) -> Result<policy_engine::PlanOptions, limnium_core::VaultError> {
+    let parse = limnium_core::VaultError::Corrupt;
+    let annual_growth_bytes = limnium_core::cost::parse_size(growth).map_err(parse)?;
+    let annual_restore_bytes = limnium_core::cost::parse_size(restore).map_err(parse)?;
+    let current = if vault_dir.join("vault.idx").exists() || vault_dir.join("catalog.json").exists()
+    {
+        let vault = Vault::open(vault_dir)?;
+        let status = vault.status()?;
+        policy_engine::TierBytes {
+            hot: status.hot_bytes,
+            warm: status.warm_bytes,
+            cold: status.cold_bytes,
+        }
+    } else {
+        policy_engine::TierBytes::default()
+    };
+    let options = policy_engine::PlanOptions {
+        years,
+        now_ms: limnium_core::now_ms(),
+        current,
+        annual_growth_bytes,
+        annual_restore_bytes,
+        ..policy_engine::PlanOptions::default()
+    };
+    options.validate()?;
+    Ok(options)
+}
+
+fn policy_cmd(vault_dir: &Path, action: &PolicyAction) -> CmdResult {
+    match action {
+        PolicyAction::Validate => {
+            let resolved = policy_engine::resolve_policy(vault_dir)?;
+            Ok(serde_json::json!({
+                "valid": true,
+                "source": resolved.source,
+                "policy": resolved.policy,
+                "migration": resolved.migration,
+            }))
+        }
+        PolicyAction::Explain {
+            years,
+            growth,
+            restore,
+        } => {
+            let resolved = policy_engine::resolve_policy(vault_dir)?;
+            let options = policy_plan_options(vault_dir, *years, growth, restore)?;
+            let explanation = resolved.policy.explain(&options)?;
+            Ok(serde_json::json!({
+                "source": resolved.source,
+                "migration": resolved.migration,
+                "explanation": explanation,
+            }))
+        }
+        PolicyAction::Plan {
+            years,
+            growth,
+            restore,
+            enforce,
+        } => {
+            let resolved = policy_engine::resolve_policy(vault_dir)?;
+            let options = policy_plan_options(vault_dir, *years, growth, restore)?;
+            let projection = resolved.policy.plan(&options)?;
+            if *enforce {
+                resolved.policy.enforce_guardrails(&projection)?;
+            }
+            Ok(serde_json::json!({
+                "source": resolved.source,
+                "migration": resolved.migration,
+                "dry_run": true,
+                "plan": projection,
+            }))
+        }
+        PolicyAction::Migrate { write } => {
+            if policy_engine::Policy::path(vault_dir).exists() {
+                return Err(limnium_core::VaultError::Corrupt(format!(
+                    "{}: policy already exists; refusing to overwrite",
+                    policy_engine::POLICY_FILE
+                )));
+            }
+            let migration = policy_engine::migrate_from_vault(vault_dir)?;
+            let written = if *write {
+                migration.policy.save(vault_dir)?;
+                true
+            } else {
+                false
+            };
+            Ok(serde_json::json!({
+                "written": written,
+                "policy": migration.policy,
+                "migration": migration.report,
+            }))
+        }
+    }
+}
+
+fn load_anomaly_thresholds(
+    vault_dir: &Path,
+    override_path: Option<&Path>,
+) -> Result<anomaly::AnomalyThresholds, limnium_core::VaultError> {
+    if let Some(path) = override_path {
+        let text = std::fs::read_to_string(path)?;
+        let thresholds: anomaly::AnomalyThresholds = serde_json::from_str(&text)?;
+        thresholds.validate()?;
+        return Ok(thresholds);
+    }
+    policy_engine::load_anomaly_thresholds(vault_dir)
+}
+
+fn anomalies_cmd(vault_dir: &Path, identity: Option<&Path>, args: &AnomaliesArgs) -> CmdResult {
+    let thresholds = load_anomaly_thresholds(vault_dir, args.thresholds.as_deref())?;
+    if let Some(dir) = &args.scan {
+        let scan = anomaly::scan_restore_target(dir, &thresholds)?;
+        return Ok(serde_json::to_value(scan)?);
+    }
+    let resolved = policy_engine::resolve_policy(vault_dir)?;
+    let now = limnium_core::now_ms();
+    let mut vault = Vault::open(vault_dir)?;
+    unlock_vault(&mut vault, identity)?;
+    let report = anomaly::analyze_vault(&mut vault, &thresholds, now)?;
+    let pin = if args.no_pin {
+        None
+    } else {
+        Some(anomaly::apply_recommended_holds(
+            vault_dir,
+            &report,
+            args.dry_run,
+        )?)
+    };
+    let worm_audit = worm::audit_vault(
+        vault_dir,
+        &resolved.policy.worm,
+        &resolved.policy.placement.providers,
+        now,
+    )?;
+    let safe_restore = if let Some(dest) = &args.restore_to {
+        Some(anomaly::safe_restore(
+            &mut vault,
+            &report,
+            dest,
+            args.overwrite,
+            &thresholds,
+        )?)
+    } else {
+        None
+    };
+    vault.checkpoint()?;
+    let mut value = serde_json::to_value(&report)?;
+    value["source"] = serde_json::to_value(resolved.source)?;
+    value["dry_run"] = serde_json::Value::Bool(args.dry_run);
+    value["pin"] = match pin {
+        Some(pin) => serde_json::to_value(pin)?,
+        None => serde_json::Value::Null,
+    };
+    value["worm"] = serde_json::to_value(&worm_audit)?;
+    if let Some(safe_restore) = safe_restore {
+        value["safe_restore"] = serde_json::to_value(&safe_restore)?;
+    }
+    Ok(value)
+}
+
+fn print_policy_validate(value: &serde_json::Value) {
+    let source = value["source"].as_str().unwrap_or("?");
+    println!("policy valid (source: {source})");
+    let files = value["migration"]["files"].as_array().map_or(0, Vec::len);
+    if files > 0 {
+        println!("migrated from {files} legacy file(s) (policy.json not written)");
+    }
+}
+
+fn print_policy_projection(value: &serde_json::Value) {
+    println!(
+        "policy projection ({year} year(s), dry-run): {final_bytes} final ({hot} hot · {warm} warm · {cold} cold) · ${monthly:.4}/mo final · ${total:.2} total",
+        year = value["years"],
+        final_bytes = fmt_bytes(value["final_stored_bytes"].as_u64().unwrap_or(0)),
+        hot = fmt_bytes(value["final_tier_bytes"]["hot"].as_u64().unwrap_or(0)),
+        warm = fmt_bytes(value["final_tier_bytes"]["warm"].as_u64().unwrap_or(0)),
+        cold = fmt_bytes(value["final_tier_bytes"]["cold"].as_u64().unwrap_or(0)),
+        monthly = value["final_monthly_cost_usd"].as_f64().unwrap_or(0.0),
+        total = value["total_horizon_cost_usd"].as_f64().unwrap_or(0.0),
+    );
+    println!(
+        "restore: ${full:.4} full ({bytes}) · ${annual:.4}/yr · worst RTO {rto}",
+        full = value["restore"]["full_restore_usd"].as_f64().unwrap_or(0.0),
+        bytes = fmt_bytes(value["restore"]["restore_bytes"].as_u64().unwrap_or(0)),
+        annual = value["restore"]["annual_restore_usd"]
+            .as_f64()
+            .unwrap_or(0.0),
+        rto = value["restore"]["rto_worst_case"].as_str().unwrap_or("?"),
+    );
+    println!(
+        "retention: {} of {} simulated snapshot(s) kept · {} pruned · oldest kept {}d (interval {}s)",
+        value["retention"]["snapshots_kept"],
+        value["retention"]["simulated_snapshots"],
+        value["retention"]["snapshots_pruned"],
+        value["retention"]["oldest_kept_age_days"],
+        value["retention"]["snapshot_interval_secs"],
+    );
+    if value["guardrails"]["ok"].as_bool() == Some(true) {
+        println!(
+            "guardrails: ok · peak monthly ${:.4}",
+            value["guardrails"]["projected_peak_monthly_cost_usd"]
+                .as_f64()
+                .unwrap_or(0.0)
+        );
+    } else {
+        println!(
+            "guardrails: FAILED · peak monthly ${:.4}",
+            value["guardrails"]["projected_peak_monthly_cost_usd"]
+                .as_f64()
+                .unwrap_or(0.0)
+        );
+        for violation in value["guardrails"]["violations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            println!(
+                "  ! {}: {}",
+                violation["code"].as_str().unwrap_or("?"),
+                violation["message"].as_str().unwrap_or("?")
+            );
+        }
+    }
+}
+
+fn print_policy_explain(value: &serde_json::Value) {
+    if let Some(sections) = value["explanation"]["sections"].as_array() {
+        for section in sections {
+            println!(
+                "{}: {}",
+                section["section"].as_str().unwrap_or("?"),
+                section["summary"].as_str().unwrap_or("?")
+            );
+        }
+    }
+    print_policy_projection(&value["explanation"]["projection"]);
+}
+
+fn print_anomalies(value: &serde_json::Value) {
+    println!(
+        "anomaly scan: {} snapshot(s) · {} delta(s) · severity {} · {} incident(s)",
+        value["snapshots_analyzed"],
+        value["deltas_analyzed"],
+        value["max_severity"].as_str().unwrap_or("?"),
+        value["incidents"].as_array().map_or(0, Vec::len),
+    );
+    for incident in value["incidents"].as_array().into_iter().flatten() {
+        println!(
+            "  {} [{}] source {} · seq {}..{} · recovery point #{} · {} evidence item(s)",
+            incident["id"].as_str().unwrap_or("?"),
+            incident["severity"].as_str().unwrap_or("?"),
+            incident["source"].as_str().unwrap_or("?"),
+            incident["first_seq"],
+            incident["last_seq"],
+            incident["pre_incident_seq"],
+            incident["signals"].as_array().map_or(0, Vec::len),
+        );
+        for signal in incident["signals"].as_array().into_iter().flatten() {
+            println!(
+                "    - {}: {}",
+                signal["kind"].as_str().unwrap_or("?"),
+                signal["detail"].as_str().unwrap_or("?")
+            );
+        }
+    }
+    if let Some(pin) = value.get("pin").filter(|pin| pin.is_object()) {
+        println!(
+            "holds: {} added, {} already held · total {:?} · written {}",
+            pin["added"].as_array().map_or(0, Vec::len),
+            pin["already_held"].as_array().map_or(0, Vec::len),
+            pin["holds"],
+            pin["written"],
+        );
+    }
+    if let Some(scan) = value.get("safe_restore").filter(|scan| scan.is_object()) {
+        println!(
+            "safe restore: snapshot #{} to {} · {} file(s) · scan safe={}",
+            scan["seq"],
+            scan["dest"].as_str().unwrap_or("?"),
+            scan["files"],
+            scan["safe"],
+        );
+    }
+    println!(
+        "recovery: recommended #{} · clean {:?} · quarantined {:?}",
+        value["recovery"]["recommended_seq"],
+        value["recovery"]["clean_snapshots"],
+        value["recovery"]["quarantined_snapshots"],
+    );
+}
+
 fn cmd_kind(cmd: &Cmd) -> &'static str {
     match cmd {
         Cmd::Init { .. } => "init",
@@ -4177,5 +4559,12 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Tier { .. } => "tier",
         Cmd::WarmBack { .. } => "warm-back",
         Cmd::Export { .. } => "export",
+        Cmd::Policy { action } => match action {
+            PolicyAction::Validate => "policy-validate",
+            PolicyAction::Explain { .. } => "policy-explain",
+            PolicyAction::Plan { .. } => "policy-plan",
+            PolicyAction::Migrate { .. } => "policy-migrate",
+        },
+        Cmd::Anomalies(_) => "anomalies",
     }
 }
