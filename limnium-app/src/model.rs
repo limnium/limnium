@@ -1029,8 +1029,8 @@ mod tests {
         assert_eq!(view.alerts[0].title, "Snapshot failed");
         // Empty reply degrades to an empty view.
         let empty = notification_view_from_value(&serde_json::json!({}));
-        assert!(empty.webhooks.is_empty());
-        assert!(empty.alerts.is_empty());
+        assert!(empty.webhooks.is_empty(), "expected empty");
+        assert!(empty.alerts.is_empty(), "expected empty");
     }
 
     #[test]

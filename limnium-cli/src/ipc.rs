@@ -644,7 +644,7 @@ mod tests {
                 allow_archive,
                 max_objects,
             } => {
-                assert!(providers.is_empty());
+                assert!(providers.is_empty(), "expected empty");
                 assert!(!dry_run);
                 assert!(resume.is_none());
                 assert!(!allow_archive);

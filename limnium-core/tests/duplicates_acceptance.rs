@@ -303,7 +303,7 @@ fn perceptual_clusters_ppm_images_and_respects_filters_and_bounds() {
     let mut no_perceptual = options(false);
     no_perceptual.min_file_size = 0;
     let plain = scan_live_duplicates(std::slice::from_ref(&root), &no_perceptual).expect("plain");
-    assert!(plain.perceptual_clusters.is_empty());
+    assert!(plain.perceptual_clusters.is_empty(), "expected empty");
     assert_eq!(plain.exact_clusters.len(), 1);
 
     // Extension filter: only .txt files scanned and clustered.
@@ -311,7 +311,7 @@ fn perceptual_clusters_ppm_images_and_respects_filters_and_bounds() {
     txt_only.extensions = vec![".TXT".to_string()];
     let txt = scan_live_duplicates(std::slice::from_ref(&root), &txt_only).expect("txt");
     assert_eq!(txt.files_scanned, 2);
-    assert!(txt.perceptual_clusters.is_empty());
+    assert!(txt.perceptual_clusters.is_empty(), "expected empty");
     assert_eq!(txt.exact_clusters.len(), 1);
     assert_eq!(
         rel_member_paths(&txt.exact_clusters[0], &root_canon),
@@ -325,7 +325,7 @@ fn perceptual_clusters_ppm_images_and_respects_filters_and_bounds() {
     min_big.extensions = vec!["bin".to_string()];
     let big = scan_live_duplicates(std::slice::from_ref(&root), &min_big).expect("min size");
     assert_eq!(big.files_scanned, 1, "c.bin only");
-    assert!(big.exact_clusters.is_empty());
+    assert!(big.exact_clusters.is_empty(), "expected empty");
     let mut max_small = options(true);
     max_small.max_file_size = Some(1_000);
     let small = scan_live_duplicates(std::slice::from_ref(&root), &max_small).expect("max size");
@@ -352,7 +352,7 @@ fn perceptual_clusters_ppm_images_and_respects_filters_and_bounds() {
         },
     )
     .expect("progress scan");
-    assert!(!progress.is_empty());
+    assert!(!progress.is_empty(), "expected empty");
     let last = progress.last().copied().expect("progress updates");
     assert_eq!(last.files_done, last.files_total);
     assert_eq!(last.bytes_done, last.bytes_total);
@@ -474,10 +474,10 @@ fn cross_snapshot_and_live_vault_duplicates_with_trust_law() {
 
     // Snapshot members are never cleanup candidates (immutable history).
     let snapshot_selection = select_exact_cleanup(&report, DuplicatePolicy::NewestWins);
-    assert!(snapshot_selection.candidates.is_empty());
+    assert!(snapshot_selection.candidates.is_empty(), "expected empty");
     assert_eq!(snapshot_selection.clusters_selected, 0);
     assert_eq!(snapshot_selection.review_only_clusters, 1);
-    assert!(snapshot_selection.kept.is_empty());
+    assert!(snapshot_selection.kept.is_empty(), "expected empty");
 
     // Deterministic snapshot scan.
     assert_eq!(
@@ -549,7 +549,7 @@ fn filters_and_bounds_apply_to_vault_snapshots_too() {
     txt_only.extensions = vec!["txt".to_string()];
     let report = scan_vault_duplicates(&vault, &[], &txt_only).expect("filtered vault");
     assert_eq!(report.files_scanned, 0);
-    assert!(report.exact_clusters.is_empty());
+    assert!(report.exact_clusters.is_empty(), "expected empty");
     assert!(report.skipped_filtered >= 6);
 
     let mut capped_opts = options(false);

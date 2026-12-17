@@ -396,7 +396,7 @@ fn webdav_listing_get_head_ranges_and_readonly() {
         .request_raw("HEAD", "/dav/snapshots/00000001/big.bin", &[], None)
         .unwrap();
     assert_eq!(head.status, 200);
-    assert!(head.body.is_empty());
+    assert!(head.body.is_empty(), "expected empty");
     assert_eq!(
         head.header("content-length"),
         Some(fx.big.len().to_string().as_str())
@@ -410,7 +410,7 @@ fn webdav_listing_get_head_ranges_and_readonly() {
         )
         .unwrap();
     assert_eq!(head_range.status, 206);
-    assert!(head_range.body.is_empty());
+    assert!(head_range.body.is_empty(), "expected empty");
     assert_eq!(head_range.header("content-length"), Some("50"));
     assert_eq!(
         head_range.header("content-range"),

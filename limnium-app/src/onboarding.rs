@@ -211,8 +211,8 @@ mod tests {
             assert_eq!(step.index(), index);
             assert_eq!(step.number(), index + 1);
             assert_eq!(OnboardingStep::total(), OnboardingStep::ALL.len());
-            assert!(!step.title().is_empty());
-            assert!(!step.subtitle().is_empty());
+            assert!(!step.title().is_empty(), "expected empty");
+            assert!(!step.subtitle().is_empty(), "expected empty");
             if let Some(next) = step.next() {
                 assert_eq!(next.prev(), Some(*step), "prev must invert next");
                 assert_eq!(next.index(), index + 1);
