@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+# scripts/release-preflight.sh
+#
+# Release-shape audit for Limnium.app that runs locally WITHOUT Apple
+# secrets (and on PR dry-runs). Checks:
+#   1. Info.plist present, plutil-lint clean, required keys/values set
+#      (bundle id, executable, version/build, min macOS 14, icon, Sparkle keys).
+#   2. Entitlements and PrivacyInfo.xcprivacy plutil-lint clean; privacy
+#      manifest present in the bundle; signed entitlements present.
+#   3. AppIcon.icns present and valid.
+#   4. Main executable + embedded limnium/limniumd helpers present.
+#   5. codesign --verify --deep --strict + Hardened Runtime flag.
+#   6. otool -L audit over every Mach-O in the bundle: no /usr/local or
+#      /opt/homebrew (or other non-system) linkage.
+#   7. Sparkle.framework embedded (checked when present; --require-sparkle
+#      makes its absence a failure).
+#   8. spctl assessment (informational; ad-hoc builds fail pre-notarization).
+#
+# Usage:
+#   scripts/release-preflight.sh path/to/Limnium.app [--require-universal]
+#                                [--require-sparkle] [--allow-unsigned]
+#
+# Exit status: 0 on all-pass, 1 on any failure, 2 on usage errors.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+REQUIRE_UNIVERSAL=0
+REQUIRE_SPARKLE=0
+ALLOW_UNSIGNED=0
+APP_PATH=""
+
+usage() {
+    awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --require-universal) REQUIRE_UNIVERSAL=1; shift ;;
+        --require-sparkle) REQUIRE_SPARKLE=1; shift ;;
+        --allow-unsigned) ALLOW_UNSIGNED=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        -*) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
+        *)
+            if [[ -n "${APP_PATH}" ]]; then
+                echo "Unexpected argument: $1" >&2
+                exit 2
+            fi
+            APP_PATH="$1"; shift ;;
+    esac
+done
+
+if [[ -z "${APP_PATH}" ]]; then
+    usage >&2
+    exit 2
+fi
+if [[ ! -d "${APP_PATH}" ]]; then
+    echo "FAIL: app bundle does not exist: ${APP_PATH}" >&2
+    exit 1
+fi
+
+FAILURES=0
+section() { echo; echo "== $* =="; }
+pass() { echo "  ok: $*"; }
+fail() { echo "  FAIL: $*"; FAILURES=$((FAILURES + 1)); }
+info() { echo "  info: $*"; }
+
+TMPDIR_PF="$(mktemp -d "${TMPDIR:-/tmp}/limnium-preflight.XXXXXX")"
+trap 'rm -rf "${TMPDIR_PF}"' EXIT
+
+PLIST="${APP_PATH}/Contents/Info.plist"
+plist_get() {
+    plutil -extract "$2" raw -o - "$1" 2>/dev/null || true
+}
+
+# ------------------------------------------------------------------
+section "Info.plist"
+# ------------------------------------------------------------------
+if [[ ! -f "${PLIST}" ]]; then
+    fail "missing ${PLIST}"
+else
+    if plutil -lint "${PLIST}" >/dev/null 2>&1; then
+        pass "plutil -lint Info.plist"
+    else
+        fail "plutil -lint Info.plist"
+    fi
+
+    expect_plist() {
+        local key="$1" expected="$2" actual
+        actual="$(plist_get "${PLIST}" "${key}")"
+        if [[ "${actual}" == "${expected}" ]]; then
+            pass "${key} = ${actual}"
+        else
+            fail "${key} = '${actual:-<missing>}' (expected '${expected}')"
+        fi
+    }
+    expect_plist CFBundleIdentifier "com.limnium.Limnium"
+    expect_plist CFBundleExecutable "Limnium"
+    expect_plist CFBundleIconFile "AppIcon"
+    expect_plist SUFeedURL "https://www.limnium.org/updates/appcast.xml"
+    expect_plist SUAutomaticallyUpdate "false"
+    expect_plist SUShowReleaseNotes "true"
+
+    for key in CFBundleDisplayName CFBundleName CFBundleShortVersionString \
+        CFBundleVersion LSMinimumSystemVersion LSApplicationCategoryType \
+        NSHumanReadableCopyright SUPublicEDKey SUEnableAutomaticChecks; do
+        value="$(plist_get "${PLIST}" "${key}")"
+        if [[ -n "${value}" ]]; then
+            pass "${key} present"
+        else
+            fail "Info.plist missing ${key}"
+        fi
+    done
+
+    min_os="$(plist_get "${PLIST}" "LSMinimumSystemVersion")"
+    if [[ "${min_os}" =~ ^([0-9]+) ]] && (( BASH_REMATCH[1] >= 14 )); then
+        pass "LSMinimumSystemVersion ${min_os} (macOS 14+)"
+    else
+        fail "LSMinimumSystemVersion '${min_os}' must be >= 14.0"
+    fi
+
+    version="$(plist_get "${PLIST}" "CFBundleVersion")"
+    if [[ "${version}" =~ ^[0-9]+$ ]]; then
+        pass "CFBundleVersion numeric (${version})"
+    else
+        fail "CFBundleVersion '${version}' must be numeric"
+    fi
+fi
+
+# ------------------------------------------------------------------
+section "Entitlements and privacy manifest"
+# ------------------------------------------------------------------
+for f in "${REPO_ROOT}/packaging/macos/Limnium.entitlements" \
+    "${REPO_ROOT}/packaging/macos/PrivacyInfo.xcprivacy"; do
+    if [[ ! -f "${f}" ]]; then
+        fail "missing ${f}"
+    elif plutil -lint "${f}" >/dev/null 2>&1; then
+        pass "plutil -lint ${f#${REPO_ROOT}/}"
+    else
+        fail "plutil -lint ${f}"
+    fi
+done
+
+PRIVACY_BUNDLE="${APP_PATH}/Contents/Resources/PrivacyInfo.xcprivacy"
+if [[ ! -f "${PRIVACY_BUNDLE}" ]]; then
+    fail "missing Contents/Resources/PrivacyInfo.xcprivacy"
+elif plutil -lint "${PRIVACY_BUNDLE}" >/dev/null 2>&1; then
+    pass "plutil -lint bundled PrivacyInfo.xcprivacy"
+else
+    fail "plutil -lint bundled PrivacyInfo.xcprivacy"
+fi
+
+if [[ "${ALLOW_UNSIGNED}" -eq 0 ]]; then
+    if codesign -d --entitlements :- "${APP_PATH}" > "${TMPDIR_PF}/entitlements.plist" 2>/dev/null && \
+        [[ -s "${TMPDIR_PF}/entitlements.plist" ]]; then
+        if plutil -lint "${TMPDIR_PF}/entitlements.plist" >/dev/null 2>&1; then
+            pass "signed entitlements plutil-lint clean"
+        else
+            fail "signed entitlements are not valid XML"
+        fi
+    else
+        fail "app signature carries no entitlements"
+    fi
+fi
+
+# ------------------------------------------------------------------
+section "Icon and resources"
+# ------------------------------------------------------------------
+ICON_BUNDLE="${APP_PATH}/Contents/Resources/AppIcon.icns"
+ICON_TYPE="$(file -b "${ICON_BUNDLE}" 2>/dev/null || true)"
+case "${ICON_TYPE}" in
+    *[Ii]con*) ICON_OK=1 ;;
+    *) ICON_OK=0 ;;
+esac
+if [[ -s "${ICON_BUNDLE}" && "${ICON_OK}" -eq 1 ]]; then
+    pass "Contents/Resources/AppIcon.icns present and valid"
+else
+    fail "Contents/Resources/AppIcon.icns missing or not a valid icns"
+fi
+
+# ------------------------------------------------------------------
+section "Executables and helpers"
+# ------------------------------------------------------------------
+for spec in "Contents/MacOS/Limnium" "Contents/Helpers/limnium" "Contents/Helpers/limniumd"; do
+    path="${APP_PATH}/${spec}"
+    if [[ -f "${path}" && -x "${path}" ]]; then
+        pass "${spec} present and executable"
+    else
+        fail "${spec} missing or not executable"
+    fi
+done
+
+for spec in "Contents/MacOS/Limnium" "Contents/Helpers/limnium" "Contents/Helpers/limniumd"; do
+    path="${APP_PATH}/${spec}"
+    [[ -f "${path}" ]] || continue
+    archs="$(lipo -archs "${path}" 2>/dev/null || true)"
+    if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
+        if [[ "${archs}" == *arm64* && "${archs}" == *x86_64* ]]; then
+            pass "${spec} universal (${archs})"
+        else
+            fail "${spec} is not universal: ${archs}"
+        fi
+    else
+        info "${spec} architectures: ${archs}"
+    fi
+done
+
+# ------------------------------------------------------------------
+section "Code signature"
+# ------------------------------------------------------------------
+SIGNED=0
+if [[ "${ALLOW_UNSIGNED}" -eq 1 ]]; then
+    info "--allow-unsigned set; skipping signature requirements"
+else
+    if codesign --verify --deep --strict --verbose=2 "${APP_PATH}" > "${TMPDIR_PF}/codesign.txt" 2>&1; then
+        pass "codesign --verify --deep --strict"
+        SIGNED=1
+    else
+        fail "codesign --verify --deep --strict"
+        sed 's/^/    /' "${TMPDIR_PF}/codesign.txt" || true
+    fi
+    CODESIGN_INFO="$(codesign -d --verbose=4 "${APP_PATH}" 2>&1 || true)"
+    if printf '%s\n' "${CODESIGN_INFO}" | grep -F "runtime)" >/dev/null; then
+        pass "Hardened Runtime flag set (app bundle)"
+    else
+        fail "Hardened Runtime flag not set on app bundle"
+    fi
+    for spec in "Contents/MacOS/Limnium" "Contents/Helpers/limnium" "Contents/Helpers/limniumd"; do
+        BIN="${APP_PATH}/${spec}"
+        [[ -f "${BIN}" ]] || continue
+        CODESIGN_INFO="$(codesign -d --verbose=4 "${BIN}" 2>&1 || true)"
+        if printf '%s\n' "${CODESIGN_INFO}" | grep -F "runtime)" >/dev/null; then
+            pass "Hardened Runtime flag set (${spec})"
+        else
+            fail "Hardened Runtime flag not set on ${spec}"
+        fi
+    done
+fi
+
+# ------------------------------------------------------------------
+section "otool -L dependency audit (no Homebrew/build paths)"
+# ------------------------------------------------------------------
+AUDITED=0
+BAD_DEPS=0
+OT_TMP="${TMPDIR_PF}/otool.txt"
+while IFS= read -r -d '' file; do
+    FILE_TYPE="$(file -b "${file}" 2>/dev/null || true)"
+    case "${FILE_TYPE}" in
+        *Mach-O*) ;;
+        *) continue ;;
+    esac
+    AUDITED=$((AUDITED + 1))
+    if ! otool -L "${file}" > "${OT_TMP}" 2>/dev/null; then
+        continue
+    fi
+    while IFS= read -r line; do
+        [[ -n "${line}" ]] || continue
+        # Dependency lines are indented; fat-binary headers ("path (arch):")
+        # start in column 0 and must be skipped.
+        [[ "${line}" == [[:space:]]* ]] || continue
+        dep="$(printf '%s\n' "${line}" | awk '{print $1}')"
+        case "${dep}" in
+            @rpath/*|@executable_path/*|@loader_path/*|/System/Library/*|/usr/lib/*|/Library/Frameworks/*)
+                ;;
+            *)
+                echo "  FAIL: ${file#${APP_PATH}/} links ${dep}"
+                BAD_DEPS=$((BAD_DEPS + 1))
+                ;;
+        esac
+    done < <(tail -n +2 "${OT_TMP}")
+done < <(find "${APP_PATH}" -type f -print0)
+
+if [[ "${AUDITED}" -eq 0 ]]; then
+    fail "no Mach-O binaries found to audit"
+elif [[ "${BAD_DEPS}" -eq 0 ]]; then
+    pass "audited ${AUDITED} Mach-O binaries — no Homebrew or build paths"
+else
+    fail "${BAD_DEPS} non-system dependency path(s) found"
+fi
+
+# ------------------------------------------------------------------
+section "Embedded frameworks"
+# ------------------------------------------------------------------
+SPARKLE_FW="${APP_PATH}/Contents/Frameworks/Sparkle.framework"
+if [[ -d "${SPARKLE_FW}" ]]; then
+    if [[ -f "${SPARKLE_FW}/Versions/Current/Sparkle" || -f "${SPARKLE_FW}/Sparkle" || -f "${SPARKLE_FW}/Versions/B/Sparkle" ]]; then
+        pass "Sparkle.framework embedded"
+    else
+        fail "Sparkle.framework present but missing its binary"
+    fi
+elif [[ "${REQUIRE_SPARKLE}" -eq 1 ]]; then
+    fail "Sparkle.framework not embedded (--require-sparkle)"
+else
+    info "Sparkle.framework not embedded (optional; see docs/release.md)"
+fi
+
+# ------------------------------------------------------------------
+section "spctl assessment (informational)"
+# ------------------------------------------------------------------
+if spctl -a -t exec -vv "${APP_PATH}" > "${TMPDIR_PF}/spctl.txt" 2>&1; then
+    pass "spctl accepted"
+else
+    if [[ "${SIGNED}" -eq 1 ]]; then
+        info "spctl rejected (expected for ad-hoc or pre-notarization builds)"
+    else
+        info "spctl rejected (unsigned build)"
+    fi
+    sed 's/^/    /' "${TMPDIR_PF}/spctl.txt" || true
+fi
+
+echo
+if [[ "${FAILURES}" -ne 0 ]]; then
+    echo "Preflight: FAIL (${FAILURES} check(s))"
+    exit 1
+fi
+echo "Preflight: PASS"
+exit 0

@@ -1,0 +1,26 @@
+<?xml version="1.0" standalone="yes"?>
+<!--
+  Sparkle 2 appcast feed template for Limnium.
+
+  The public feed is hosted at https://www.limnium.org/updates/appcast.xml
+  (SUFeedURL in packaging/macos/Info.plist.in). On each release the
+  GitHub workflow signs the DMG with Sparkle's sign_update tool using
+  the SPARKLE_EDDSA_PRIVATE_KEY secret and runs
+  scripts/update-appcast.py with the release version, tag, edSignature,
+  and length. That inserts (or updates) the item below the APPCAST_ITEMS
+  marker. dist/appcast.xml is uploaded as a release asset for the site
+  deploy to publish at /updates/appcast.xml.
+
+  One item per release; Sparkle picks the highest version the user is
+  allowed to upgrade to. sparkle:version is the monotonic build number
+  (major*1000000 + minor*1000 + patch), matching CFBundleVersion.
+-->
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Limnium</title>
+    <link>https://www.limnium.org/updates/appcast.xml</link>
+    <description>Most recent changes to Limnium</description>
+    <language>en</language>
+    <!-- APPCAST_ITEMS -->
+  </channel>
+</rss>

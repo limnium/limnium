@@ -1,0 +1,73 @@
+name: release-dry-run
+
+# PR / manual release dry-run with NO Apple secrets: packages an ad-hoc
+# signed (unsigned-for-distribution) Limnium.app and DMG, runs the release
+# preflight audit, and verifies SHA256SUMS. Never publishes a release.
+#
+# continue-on-error keeps this informational while the pipeline beds in;
+# make it a required check once stable.
+
+on:
+  pull_request:
+    paths:
+      - "scripts/package-macos-app.sh"
+      - "scripts/release-macos.sh"
+      - "scripts/release-preflight.sh"
+      - "scripts/reproduce-release.sh"
+      - "scripts/ci-release-dry-run.sh"
+      - "scripts/generate-app-icon.py"
+      - "scripts/update-appcast.py"
+      - "scripts/update-homebrew-templates.py"
+      - "packaging/**"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/release-dry-run.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "limnium-app/**"
+      - "limnium-cli/**"
+      - "limnium-core/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-dry-run-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  dry-run:
+    name: Unsigned package + preflight (no Apple secrets)
+    runs-on: macos-15
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-dry-run-macos
+
+      - name: Release dry-run (unsigned app + DMG, preflight, checksums)
+        env:
+          CI_DRY_RUN_OUT: ${{ runner.temp }}/limnium-release-dry-run
+        run: ./scripts/ci-release-dry-run.sh
+
+      - name: Upload dry-run artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: limnium-release-dry-run
+          path: |
+            ${{ runner.temp }}/limnium-release-dry-run/dist/*.dmg
+            ${{ runner.temp }}/limnium-release-dry-run/dist/SHA256SUMS
+          if-no-files-found: error
