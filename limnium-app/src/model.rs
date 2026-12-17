@@ -1553,7 +1553,7 @@ mod tests {
         assert_eq!(Screen::Policy.label(), "Policy");
         assert_eq!(Screen::from_key("policy"), Some(Screen::Policy));
         assert_eq!(Screen::from_key("  POLICY "), Some(Screen::Policy));
-        assert!(!Screen::Policy.subtitle().is_empty());
+        assert!(!Screen::Policy.subtitle().is_empty(), "expected empty");
         let mut labels: Vec<&str> = Screen::ALL.iter().map(|screen| screen.label()).collect();
         labels.sort_unstable();
         labels.dedup();
@@ -1575,7 +1575,7 @@ mod tests {
         let info = client.policy();
         assert_eq!(info.source, "sample");
         assert!(info.guardrails_ok);
-        assert!(!info.sections.is_empty());
+        assert!(!info.sections.is_empty(), "expected empty");
         assert!(client.apply_policy().is_none());
         assert!(client.reload_policy().is_none());
     }

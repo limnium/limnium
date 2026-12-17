@@ -140,7 +140,7 @@ fn audit_chain_is_deterministic_signed_and_tamper_evident() {
     tampered.audit[0].signature = Some(sig);
     let result = tampered.verify_chain_with(&options);
     assert!(!result.valid);
-    assert!(!result.errors.is_empty());
+    assert!(!result.errors.is_empty(), "expected empty");
 
     // Tamper 5: shorten a ledger lock directly (objects hash mismatch).
     let mut tampered = ledger.clone();
@@ -224,7 +224,7 @@ fn expired_delete_and_purge_append_audit_entries() {
         .expect("expired delete");
     assert_eq!(ledger.audit.len(), 2);
     assert_eq!(ledger.audit[1].action, WormAuditAction::Delete);
-    assert!(ledger.objects.is_empty());
+    assert!(ledger.objects.is_empty(), "expected empty");
 
     let mut ledger2 = WormLedger::default();
     ledger2
@@ -279,7 +279,7 @@ fn legacy_version_one_ledger_loads_and_seeds_future_chain() {
     let mut ledger = WormLedger::load(&dir).expect("load legacy");
     assert_eq!(ledger.objects.len(), 1);
     assert_eq!(ledger.version, worm::WORM_LEDGER_VERSION);
-    assert!(ledger.audit.is_empty());
+    assert!(ledger.audit.is_empty(), "expected empty");
     let verification = ledger.verify_chain();
     assert!(verification.valid);
     assert!(verification.legacy);
@@ -354,7 +354,7 @@ fn hold_add_remove_list_dry_run_and_audit_trail() {
     assert!(dry.dry_run);
     assert_eq!(dry.requested, vec![2, 5]);
     assert_eq!(dry.added, vec![2, 5]);
-    assert!(dry.already_held.is_empty());
+    assert!(dry.already_held.is_empty(), "expected empty");
     assert_eq!(dry.holds, vec![2, 5, 9]);
     assert!(!dry.written);
     assert_eq!(
@@ -396,7 +396,7 @@ fn hold_add_remove_list_dry_run_and_audit_trail() {
 
     // Idempotent add reports already_held and writes nothing.
     let again = anomaly::pin_snapshots(&dir, &[2], false).expect("pin again");
-    assert!(again.added.is_empty());
+    assert!(again.added.is_empty(), "expected empty");
     assert_eq!(again.already_held, vec![2]);
     assert!(!again.written);
 
@@ -442,7 +442,7 @@ fn hold_add_remove_list_dry_run_and_audit_trail() {
 
     // Removing a missing hold is a no-op.
     let missing = anomaly::unpin_snapshots(&dir, &[42], false).expect("unpin missing");
-    assert!(missing.removed.is_empty());
+    assert!(missing.removed.is_empty(), "expected empty");
     assert_eq!(missing.not_held, vec![42]);
     assert!(!missing.written);
     assert_eq!(anomaly::list_holds(&dir).expect("holds"), vec![2, 9]);

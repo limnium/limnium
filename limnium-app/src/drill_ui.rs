@@ -661,8 +661,8 @@ mod tests {
         assert!(html.contains("<tr class=\"fail\">"));
         assert!(html.contains("never mutated"));
         // Every format is non-empty.
-        assert!(!render_text(&report).is_empty());
-        assert!(!render_json(&report).is_empty());
+        assert!(!render_text(&report).is_empty(), "expected empty");
+        assert!(!render_json(&report).is_empty(), "expected empty");
     }
 
     #[test]

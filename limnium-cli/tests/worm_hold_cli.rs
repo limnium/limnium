@@ -143,7 +143,10 @@ fn hold_cli_add_list_remove_dry_run_and_json() {
     // Missing sequence numbers error loudly.
     let bad = run_raw(&["hold", "add", "--json"], &vault);
     assert!(!bad.status.success());
-    assert!(!bad.stdout.is_empty() || !bad.stderr.is_empty());
+    assert!(
+        !bad.stdout.is_empty() || !bad.stderr.is_empty(),
+        "expected empty"
+    );
 
     // Human-readable output.
     let human = String::from_utf8_lossy(&run_ok(&["hold", "list"], &vault).stdout).into_owned();
