@@ -171,7 +171,10 @@ fn list_put_ranged_get_head_and_delete_roundtrip() {
     let (access, secret) = set_credentials("CRUD");
     let transport = transport(&mock, "limnium-test", "slabs/", &access, &secret);
     let client = S3Client::from_transport(&transport).expect("client");
-    assert!(client.list_objects("").expect("empty list").is_empty());
+    assert!(
+        client.list_objects("").expect("empty list").is_empty(),
+        "expected empty"
+    );
 
     let payload = b"0123456789abcdefghij";
     client.put_object("a.bin", payload).expect("put");
@@ -199,10 +202,13 @@ fn list_put_ranged_get_head_and_delete_roundtrip() {
 
     // Range slicing even when the server collapses to 200 is handled by
     // the client; a zero-length range is a local no-op.
-    assert!(client
-        .get_object_range("a.bin", 0, 0)
-        .expect("empty range")
-        .is_empty());
+    assert!(
+        client
+            .get_object_range("a.bin", 0, 0)
+            .expect("empty range")
+            .is_empty(),
+        "expected empty"
+    );
     assert_eq!(
         client.get_object_range("a.bin", 100, 5).expect("past EOF"),
         Vec::<u8>::new()
@@ -260,7 +266,10 @@ fn multipart_upload_assembles_large_slab() {
     assert_eq!(parts[2].query("partNumber"), Some("3"));
     for part in &parts {
         assert_eq!(part.query("uploadId"), Some(upload_id.as_str()));
-        assert!(!part.query("partNumber").unwrap().is_empty());
+        assert!(
+            !part.query("partNumber").unwrap().is_empty(),
+            "expected empty"
+        );
     }
     assert_eq!(parts[0].body.len(), 16);
     assert_eq!(parts[2].body.len(), 8);
@@ -351,14 +360,14 @@ fn credentials_are_references_never_secrets_in_config_or_debug() {
 fn air_gapped_default_config_is_empty_and_valid() {
     let dir = workdir("airgap");
     let config = ProviderConfig::load(&dir).expect("default config");
-    assert!(config.providers.is_empty());
+    assert!(config.providers.is_empty(), "expected empty");
     assert!(!config.allow_archive);
     config.validate().expect("default valid");
     // No credentials resolution and no network happen just by loading a
     // default configuration.
     let mock = MockS3::start();
     let _unused = mock.endpoint();
-    assert!(mock.requests().is_empty());
+    assert!(mock.requests().is_empty(), "expected empty");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -570,7 +579,7 @@ fn cloud_sync_preview_failure_resume_and_slab_only_policy() {
         .snapshot(&src, "s1", &SnapshotOptions::default())
         .expect("snapshot");
     let slabs = vault.slab_locators();
-    assert!(!slabs.is_empty());
+    assert!(!slabs.is_empty(), "expected empty");
     let slab_count = slabs.len() as u64;
 
     // Dry run: cost preview + plan, zero network calls.
@@ -648,7 +657,7 @@ fn cloud_sync_preview_failure_resume_and_slab_only_policy() {
         failed.bytes_written + resumed.bytes_written,
         dry.bytes_planned
     );
-    assert!(resumed.failures.is_empty());
+    assert!(resumed.failures.is_empty(), "expected empty");
 
     // Only slab objects were uploaded (never manifests/index).
     let keys = mock.object_keys("limnium-test");
@@ -832,7 +841,10 @@ fn connection_test_bootstrap_and_layout_validation() {
         tested.message
     );
     // The write probe cleaned up after itself.
-    assert!(mock.object_keys("limnium-test").is_empty());
+    assert!(
+        mock.object_keys("limnium-test").is_empty(),
+        "expected empty"
+    );
 
     let second = bootstrap_provider(&dir, &endpoint, false).expect("second bootstrap");
     assert!(second.bucket_existed);

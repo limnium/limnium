@@ -185,8 +185,8 @@ fn live_scan_accounts_hardlinks_skips_symlinks_and_is_deterministic() {
         },
     )
     .expect("flat scan");
-    assert!(flat.tree.children.is_empty());
-    assert!(flat.top_directories.is_empty());
+    assert!(flat.tree.children.is_empty(), "expected empty");
+    assert!(flat.top_directories.is_empty(), "expected empty");
     assert_eq!(flat.logical_bytes, report.logical_bytes);
 }
 
@@ -288,8 +288,8 @@ fn snapshot_scan_history_and_time_travel_diff() {
 
     let filtered =
         snapshot_history(&fixture.vault, Some("no-such-source"), None).expect("filtered history");
-    assert!(filtered.snapshots.is_empty());
-    assert!(filtered.sources.is_empty());
+    assert!(filtered.snapshots.is_empty(), "expected empty");
+    assert!(filtered.sources.is_empty(), "expected empty");
     let limited = snapshot_history(&fixture.vault, None, Some(1)).expect("limited");
     assert_eq!(limited.snapshots.len(), 1);
     assert_eq!(limited.snapshots[0].seq, 2);
@@ -379,6 +379,7 @@ fn reclaim_simulator_projects_retention_cleanup_tier_cost_and_fill() {
         }
     }
     let now = T1 + 2 * DAY;
+    #[allow(unused_mut)]
     let mut candidates = vec![
         CleanupCandidate::new("one.bin", "candidate"),
         CleanupCandidate::new("two.bin", "candidate"),
@@ -509,7 +510,7 @@ fn reclaim_simulator_projects_retention_cleanup_tier_cost_and_fill() {
     assert!(!empty.retention.policy_applied);
     assert_eq!(empty.retention.snapshots_kept, 3);
     assert_eq!(empty.retention.snapshots_deleted, 0);
-    assert!(empty.retention.deleted_seqs.is_empty());
+    assert!(empty.retention.deleted_seqs.is_empty(), "expected empty");
     assert!(empty.tier.is_none());
 }
 
@@ -541,7 +542,7 @@ fn cleanup_plan_is_safe_and_requires_confirmed_execution() {
         "plan files sorted by relative path"
     );
     assert_eq!(plan.total_bytes, 12 + 19);
-    assert!(!plan.plan_id.is_empty());
+    assert!(!plan.plan_id.is_empty(), "expected empty");
     assert!(plan.backup_seq.is_none());
     assert_eq!(plan.selector, "manual");
     // Building the plan never touches files.
@@ -555,7 +556,7 @@ fn cleanup_plan_is_safe_and_requires_confirmed_execution() {
     assert!(plan.files.iter().all(|file| !file.fingerprint.is_empty()));
 
     // Unsafe candidates are refused at plan-build time.
-    let symlink_error = build_cleanup_plan(
+    let _symlink_error = build_cleanup_plan(
         &source,
         &[CleanupCandidate::new("escape.link", "escape")],
         "manual",
@@ -563,7 +564,7 @@ fn cleanup_plan_is_safe_and_requires_confirmed_execution() {
         None,
     );
     #[cfg(unix)]
-    assert!(matches!(symlink_error, Err(VaultError::InvalidInput(_))));
+    assert!(matches!(_symlink_error, Err(VaultError::InvalidInput(_))));
     assert!(matches!(
         build_cleanup_plan(
             &source,

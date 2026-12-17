@@ -596,7 +596,7 @@ mod tests {
             assert_eq!(json, format!("\"{}\"", kind.as_str()));
             let back: AlertKind = serde_json::from_str(&json).expect("deserialize kind");
             assert_eq!(back, kind);
-            assert!(!kind.title().is_empty());
+            assert!(!kind.title().is_empty(), "expected empty");
         }
         assert_eq!(
             AlertKind::parse("Snapshot-Failure"),
@@ -677,7 +677,7 @@ mod tests {
             .add_webhook(WebhookConfig::new("http://127.0.0.1:9000/a", Vec::new()))
             .expect("add a");
         config.clear_webhooks();
-        assert!(config.webhooks.is_empty());
+        assert!(config.webhooks.is_empty(), "expected empty");
     }
 
     #[test]
@@ -734,8 +734,8 @@ mod tests {
             assert!(!json.contains(secret), "{secret} leaked into {json}");
         }
         assert_eq!(event.details["seq"], serde_json::json!(7));
-        assert!(!event.message.is_empty());
-        assert!(!event.title().is_empty());
+        assert!(!event.message.is_empty(), "expected empty");
+        assert!(!event.title().is_empty(), "expected empty");
         let record = event.to_record(1234);
         assert_eq!(record.ts_ms, 1234);
         assert_eq!(record.kind, AlertKind::SnapshotFailure);
@@ -844,7 +844,7 @@ mod tests {
         let summaries = summarize_webhooks(&config);
         assert_eq!(summaries.len(), 2);
         assert!(summaries[0].all_events);
-        assert!(summaries[0].events.is_empty());
+        assert!(summaries[0].events.is_empty(), "expected empty");
         assert_eq!(summaries[1].events, vec!["audit_anomaly".to_string()]);
         assert!(!summaries[1].all_events);
         let json = serde_json::to_string(&summaries).expect("json");
@@ -855,7 +855,7 @@ mod tests {
     #[test]
     fn alerts_history_roundtrips_and_is_bounded() {
         let dir = temp_dir("history");
-        assert!(load_alerts(&dir).is_empty());
+        assert!(load_alerts(&dir).is_empty(), "expected empty");
         let mut alerts = Vec::new();
         for seq in 0..(MAX_ALERT_HISTORY + 5) {
             push_alert(
@@ -871,7 +871,7 @@ mod tests {
         assert_eq!(load_alerts(&dir), alerts);
         // Corrupt file degrades to an empty history.
         fs::write(dir.join(ALERTS_FILE), "not json").expect("corrupt");
-        assert!(load_alerts(&dir).is_empty());
+        assert!(load_alerts(&dir).is_empty(), "expected empty");
         let _ = fs::remove_dir_all(&dir);
     }
 

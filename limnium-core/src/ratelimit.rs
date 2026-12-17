@@ -618,7 +618,7 @@ mod tests {
         });
         // 2500 bytes at 1000 B/s with a 1000-byte burst: 1.5 s of waits.
         assert_eq!(now.get(), 1500, "waits: {sleeps:?}");
-        assert!(!sleeps.is_empty());
+        assert!(!sleeps.is_empty(), "expected empty");
 
         // Upload direction has no bucket in this config: no wait.
         let before = now.get();

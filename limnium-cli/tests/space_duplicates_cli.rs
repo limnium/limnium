@@ -141,13 +141,16 @@ fn cli_space_scan_and_duplicates_scan_json_and_text() {
         "space scan",
     );
     assert_eq!(scan["root"].as_str(), Some(root_s));
-    assert_eq!(scan["files"].as_u64(), Some(6));
+    let expected_files = if cfg!(unix) { 6 } else { 5 };
+    assert_eq!(scan["files"].as_u64(), Some(expected_files));
     assert_eq!(scan["dirs"].as_u64(), Some(2));
-    let expected_logical = 120_000 * 3 + 50_000 + 8 * 2;
+    let big_links = if cfg!(unix) { 3 } else { 2 };
+    let expected_logical = 120_000 * big_links + 50_000 + 8 * 2;
     assert_eq!(scan["logical_bytes"].as_u64(), Some(expected_logical));
+    let hardlink_saved = if cfg!(unix) { 120_000 } else { 0 };
     assert_eq!(
         scan["unique_bytes"].as_u64(),
-        Some(expected_logical - 120_000)
+        Some(expected_logical - hardlink_saved)
     );
     if cfg!(unix) {
         assert_eq!(scan["symlinks"].as_u64(), Some(1));
