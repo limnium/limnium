@@ -33,6 +33,7 @@ fn workdir(name: &str) -> PathBuf {
 struct CliFixture {
     work: PathBuf,
     vault: PathBuf,
+    #[allow(dead_code)]
     src: PathBuf,
     src_canon: String,
 }

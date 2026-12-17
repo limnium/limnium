@@ -885,6 +885,29 @@ impl PolicyArgs {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    {
+        // The exhaustive clap command tree and dispatcher exceed the
+        // default 1 MiB Windows main-thread stack in debug builds.
+        match std::thread::Builder::new()
+            .name("limnium-main".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(run_cli)
+        {
+            Ok(handle) => return handle.join().unwrap_or(ExitCode::FAILURE),
+            Err(error) => {
+                eprintln!("error: could not start CLI thread: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        run_cli()
+    }
+}
+
+fn run_cli() -> ExitCode {
     let cli = Cli::parse();
     let vault_dir = cli.vault.clone().unwrap_or_else(default_vault_dir);
     let json = cli.json;
