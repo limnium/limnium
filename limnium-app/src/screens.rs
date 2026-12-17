@@ -5,20 +5,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    div, point, prelude::*, px, ClickEvent, Context, CursorStyle, Div, FocusHandle, FontWeight,
-    IntoElement, KeyDownEvent, PathBuilder, PathPromptOptions, Rgba, SharedString, Window,
+    div, point, prelude::*, px, ClickEvent, ClipboardItem, Context, CursorStyle, Div, FocusHandle,
+    FontWeight, IntoElement, KeyDownEvent, PathBuilder, PathPromptOptions, Rgba, SharedString,
+    Window,
 };
 
 use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout};
 use crate::model::{
     expand_home, rpo_literal, Decisions, Health, NodeKind, Outcome, Policy, Provenance,
     RestoreListing, ReviewCluster, ReviewSummary, Screen, Settings, SnapshotInfo, TreeNode,
-    Variant, VaultClient, VaultStatus,
+    Variant, VaultClient, VaultStatus, RPO_CHOICES,
+};
+use crate::onboarding::{
+    finish_onboarding, probe_vault, reopen_onboarding, should_show_onboarding, skip_onboarding,
+    OnboardingStep, VaultProbe,
 };
 use crate::plan::{
     edit_path_input, normalize_restore_destination, resolve_restore_root, restore_selection,
     PathInputEdit, RestoreConflict, RestoreSelection,
 };
+use crate::prefs::AppPrefs;
 use crate::shortcuts::{shortcut_for, KeyChord, Shortcut};
 use crate::theme::{
     accent_gradient, backdrop, card_bg, dim, hero_bg, ACCENT, BG, BORDER, BORDER_HI, CARD, DANGER,
@@ -28,15 +34,10 @@ use crate::widgets::{
     dot, glyph, logo, paint, partition_segments, progress_bar, ring, Glyph, SUN_SIZE,
 };
 
-const RPO_CHOICES: [(&str, u64); 4] = [
-    ("5 m", 300),
-    ("15 m", 900),
-    ("1 h", 3_600),
-    ("Daily", 86_400),
-];
-
 const PICK_SOURCE_PROMPT: &str = "Choose Folder";
 const PICK_RESTORE_PROMPT: &str = "Choose Destination";
+const PICK_VAULT_PROMPT: &str = "Choose Vault Folder";
+const PICK_IDENTITY_PROMPT: &str = "Choose Identity File";
 
 /// Keyboard hint shown in the status bar (macOS shows ⌘, elsewhere Ctrl).
 const KEYBOARD_HINT: &str = if cfg!(target_os = "macos") {
@@ -45,9 +46,44 @@ const KEYBOARD_HINT: &str = if cfg!(target_os = "macos") {
     "Ctrl+1…7 screens · Tab focus · Esc close"
 };
 
+/// Mutable state of the first-run onboarding wizard (#91).
+struct OnboardingUi {
+    step: OnboardingStep,
+    vault_input: String,
+    source_input: String,
+    identity_input: String,
+    rpo_secs: u64,
+    /// `(ok, message)` inline feedback for the current step.
+    message: Option<(bool, String)>,
+}
+
+impl OnboardingUi {
+    fn new(vault_dir: &Path) -> Self {
+        let rpo_secs = limnium_cli::config::DaemonConfig::load(vault_dir)
+            .map_or(300, |config| config.rpo_secs);
+        Self {
+            step: OnboardingStep::Vault,
+            vault_input: vault_dir.display().to_string(),
+            source_input: String::new(),
+            identity_input: limnium_cli::setup::default_identity_path()
+                .display()
+                .to_string(),
+            rpo_secs,
+            message: None,
+        }
+    }
+}
+
+#[allow(clippy::struct_excessive_bools)]
 pub struct LimniumApp {
     client: Box<dyn VaultClient>,
     screen: Screen,
+    /// Active vault directory (default, `$LIMNIUM_VAULT`, saved pref, or
+    /// chosen in onboarding).
+    vault_dir: PathBuf,
+    prefs: AppPrefs,
+    /// The first-run wizard while it is open.
+    onboarding: Option<OnboardingUi>,
     tl_file_mode: bool,
     tl_path: Option<String>,
     tl_selected: Option<usize>,
@@ -66,6 +102,15 @@ pub struct LimniumApp {
     restore_conflict: RestoreConflict,
     source_input: String,
     source_focus: FocusHandle,
+    /// Alert webhook URL input (Settings → Alerts).
+    webhook_input: String,
+    webhook_focus: FocusHandle,
+    /// Shared text-input focus for the onboarding wizard.
+    wizard_focus: FocusHandle,
+    /// Diagnostics panel cache (#107): collected on first Settings open
+    /// or when Refresh/Export runs.
+    diag_panel: Option<limnium_core::DiagnosticsBundle>,
+    diag_attempted: bool,
     /// Shell-level focus fallback so app shortcuts keep working even
     /// when the previously focused control disappears on navigation.
     root_focus: FocusHandle,
@@ -82,7 +127,11 @@ enum ModePane {
 
 impl LimniumApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let (client, _offline) = crate::client::pick();
+        let prefs = AppPrefs::load();
+        let vault_dir = crate::client::resolve_vault_dir(prefs.vault_path.as_deref());
+        let client = crate::client::connect_vault(&vault_dir);
+        let probe = probe_vault(&vault_dir, !client.offline());
+        let show_onboarding = should_show_onboarding(&prefs, &probe);
         let screen = std::env::var("LIMNIUM_START_SCREEN")
             .ok()
             .and_then(|key| Screen::from_key(&key))
@@ -90,10 +139,16 @@ impl LimniumApp {
         let root_focus = cx.focus_handle();
         let nav_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let source_focus = cx.focus_handle().tab_stop(true);
+        let webhook_focus = cx.focus_handle().tab_stop(true);
+        let wizard_focus = cx.focus_handle().tab_stop(true);
         let restore_dest_focus = cx.focus_handle().tab_stop(true);
+        let onboarding = show_onboarding.then(|| OnboardingUi::new(&vault_dir));
         Self {
             client,
             screen,
+            vault_dir,
+            prefs,
+            onboarding,
             tl_file_mode: false,
             tl_path: None,
             tl_selected: None,
@@ -109,6 +164,11 @@ impl LimniumApp {
             restore_conflict: RestoreConflict::default(),
             source_input: String::new(),
             source_focus,
+            webhook_input: String::new(),
+            webhook_focus,
+            wizard_focus,
+            diag_panel: None,
+            diag_attempted: false,
             root_focus,
             nav_focus,
             decisions: BTreeMap::new(),
@@ -344,6 +404,10 @@ impl LimniumApp {
     /// through the focus stops. Path inputs keep their own editing handler
     /// (unmodified keys bubble here untouched and are ignored).
     fn on_app_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The onboarding wizard owns the window while it is open.
+        if self.onboarding.is_some() {
+            return;
+        }
         let m = &event.keystroke.modifiers;
         let chord = KeyChord {
             platform: m.platform,
@@ -374,6 +438,1123 @@ impl LimniumApp {
             }
             None => {}
         }
+    }
+
+    // ----- onboarding wizard (#91) -------------------------------------
+
+    fn daemon_online_for_path(path: &Path) -> bool {
+        limnium_cli::ipc::call(path, &limnium_cli::ipc::Request::Ping).is_ok_and(|reply| reply.ok)
+    }
+
+    fn vault_probe_for(path: &Path) -> VaultProbe {
+        probe_vault(path, Self::daemon_online_for_path(path))
+    }
+
+    fn wizard_set_message(&mut self, ok: bool, message: impl Into<String>) {
+        if let Some(ui) = self.onboarding.as_mut() {
+            ui.message = Some((ok, message.into()));
+        }
+    }
+
+    fn wizard_vault_path(&self) -> PathBuf {
+        let raw = self
+            .onboarding
+            .as_ref()
+            .map_or_else(String::new, |ui| ui.vault_input.clone());
+        PathBuf::from(expand_home(&raw, crate::model::home_dir().as_deref()))
+    }
+
+    /// Switch the app to `path`: rebuild the client (daemon or labelled
+    /// sample), remember it in app prefs, and reset the diagnostics cache.
+    fn wizard_adopt_vault(&mut self, path: PathBuf) {
+        self.vault_dir = path;
+        self.client = crate::client::connect_vault(&self.vault_dir);
+        self.prefs.vault_path = Some(self.vault_dir.display().to_string());
+        let _ = self.prefs.save();
+        self.diag_panel = None;
+        self.diag_attempted = false;
+    }
+
+    fn wizard_initialize_vault(&mut self) {
+        let path = self.wizard_vault_path();
+        match limnium_cli::setup::init_vault(&path, &[]) {
+            Ok(_) => {
+                self.wizard_adopt_vault(path.clone());
+                let online = !self.client.offline();
+                let note = if online {
+                    "Vault initialized — limniumd is connected".to_string()
+                } else {
+                    format!(
+                        "Vault ready at {} — limniumd is not running yet; start it to begin snapshots",
+                        path.display()
+                    )
+                };
+                if let Some(ui) = self.onboarding.as_mut() {
+                    ui.vault_input = path.display().to_string();
+                }
+                self.wizard_set_message(true, note);
+            }
+            Err(error) => {
+                self.wizard_set_message(false, format!("Initialize vault failed: {error}"));
+            }
+        }
+    }
+
+    fn apply_picked_vault(&mut self, path: &Path) {
+        if limnium_cli::setup::vault_initialized(path) {
+            self.wizard_adopt_vault(path.to_path_buf());
+            if let Some(ui) = self.onboarding.as_mut() {
+                ui.vault_input = path.display().to_string();
+            }
+            self.wizard_set_message(true, format!("Opened existing vault at {}", path.display()));
+        } else {
+            self.wizard_set_message(
+                false,
+                format!(
+                    "{} is not an initialized Limnium vault (no catalog.json)",
+                    path.display()
+                ),
+            );
+        }
+    }
+
+    fn wizard_pick_vault_folder(cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(PICK_VAULT_PROMPT.into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_picked_vault(&path);
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.wizard_set_message(false, format!("Folder picker failed: {error}"));
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) | Err(_) => {}
+        })
+        .detach();
+    }
+
+    fn wizard_add_source(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.wizard_set_message(false, "Enter a source directory path first");
+            return;
+        }
+        let expanded = expand_home(trimmed, crate::model::home_dir().as_deref());
+        let outcome = if self.client.offline() {
+            match limnium_cli::setup::apply_schedule_update(
+                &self.vault_dir,
+                &limnium_cli::setup::ScheduleUpdate {
+                    source: Some(Path::new(&expanded)),
+                    ..limnium_cli::setup::ScheduleUpdate::default()
+                },
+            ) {
+                Ok(config) => Some(Outcome::done(format!(
+                    "Source added: {expanded} — {} source(s) saved to daemon.json (takes effect when limniumd starts)",
+                    config.sources.len()
+                ))),
+                Err(error) => Some(Outcome::failed(format!("add source failed: {error}"))),
+            }
+        } else {
+            self.client.add_source(&expanded)
+        };
+        let ok = outcome.as_ref().is_some_and(|outcome| outcome.ok);
+        self.wizard_set_message(
+            ok,
+            outcome_message(outcome, "limniumd is unreachable — source not saved"),
+        );
+        if ok {
+            if let Some(ui) = self.onboarding.as_mut() {
+                ui.source_input.clear();
+            }
+        }
+    }
+
+    fn apply_wizard_picked_source(&mut self, path: &Path) {
+        if let Some(ui) = self.onboarding.as_mut() {
+            ui.source_input = path.display().to_string();
+        }
+        self.wizard_add_source(&path.display().to_string());
+    }
+
+    fn wizard_pick_source_folder(cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(PICK_SOURCE_PROMPT.into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_wizard_picked_source(&path);
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.wizard_set_message(false, format!("Folder picker failed: {error}"));
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) | Err(_) => {}
+        })
+        .detach();
+    }
+
+    fn wizard_submit_source(&mut self) {
+        let raw = self
+            .onboarding
+            .as_ref()
+            .map_or_else(String::new, |ui| ui.source_input.clone());
+        self.wizard_add_source(&raw);
+    }
+
+    fn wizard_set_rpo(&mut self, secs: u64) {
+        let outcome = if self.client.offline() {
+            match limnium_cli::setup::apply_schedule_update(
+                &self.vault_dir,
+                &limnium_cli::setup::ScheduleUpdate {
+                    rpo_secs: Some(secs),
+                    ..limnium_cli::setup::ScheduleUpdate::default()
+                },
+            ) {
+                Ok(config) => Some(Outcome::done(format!(
+                    "RPO set to {} — saved to daemon.json (takes effect when limniumd starts)",
+                    rpo_literal(config.rpo_secs)
+                ))),
+                Err(error) => Some(Outcome::failed(format!("set RPO failed: {error}"))),
+            }
+        } else {
+            self.client.set_rpo(secs)
+        };
+        let ok = outcome.as_ref().is_some_and(|outcome| outcome.ok);
+        if ok {
+            if let Some(ui) = self.onboarding.as_mut() {
+                ui.rpo_secs = secs;
+            }
+        }
+        self.wizard_set_message(
+            ok,
+            outcome_message(outcome, "limniumd is unreachable — RPO not changed"),
+        );
+    }
+
+    fn wizard_identity_path(&self) -> PathBuf {
+        let raw = self
+            .onboarding
+            .as_ref()
+            .map_or_else(String::new, |ui| ui.identity_input.clone());
+        PathBuf::from(expand_home(&raw, crate::model::home_dir().as_deref()))
+    }
+
+    fn wizard_create_identity(&mut self) {
+        let path = self.wizard_identity_path();
+        match limnium_cli::setup::create_recipient_identity(&path) {
+            Ok(public) => {
+                match limnium_cli::setup::enable_encryption_with_identity_file(&self.vault_dir, &path)
+                {
+                    Ok(_) => self.wizard_set_message(
+                        true,
+                        format!(
+                            "Encryption enabled — recipient {public} saved to {}. Keep this identity file private: it unlocks the vault.",
+                            path.display()
+                        ),
+                    ),
+                    Err(error) => {
+                        self.wizard_set_message(false, format!("Enable encryption failed: {error}"));
+                    }
+                }
+            }
+            Err(error) => {
+                self.wizard_set_message(false, format!("Create identity failed: {error}"));
+            }
+        }
+    }
+
+    fn wizard_use_identity(&mut self) {
+        let path = self.wizard_identity_path();
+        match limnium_cli::setup::enable_encryption_with_identity_file(&self.vault_dir, &path) {
+            Ok(report) => {
+                let recipients = report["recipients"].as_u64().unwrap_or(0);
+                let action = if report["initialized"].as_bool().unwrap_or(false) {
+                    "Encryption enabled"
+                } else if report["added"].as_bool().unwrap_or(false) {
+                    "Recipient added"
+                } else {
+                    "Identity already configured"
+                };
+                let public = report["public_key"].as_str().unwrap_or("?");
+                self.wizard_set_message(
+                    true,
+                    format!(
+                        "{action} — recipient {public} · {recipients} recipient(s) · daemon.json identity_key set"
+                    ),
+                );
+            }
+            Err(error) => {
+                self.wizard_set_message(false, format!("Use identity failed: {error}"));
+            }
+        }
+    }
+
+    fn apply_wizard_picked_identity(&mut self, path: &Path) {
+        if let Some(ui) = self.onboarding.as_mut() {
+            ui.identity_input = path.display().to_string();
+        }
+        self.wizard_use_identity();
+    }
+
+    fn wizard_pick_identity_file(cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(PICK_IDENTITY_PROMPT.into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_wizard_picked_identity(&path);
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.wizard_set_message(false, format!("File picker failed: {error}"));
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) | Err(_) => {}
+        })
+        .detach();
+    }
+
+    fn wizard_create_signing_key(&mut self) {
+        let path = limnium_cli::setup::default_signing_key_path();
+        let created = if path.exists() {
+            Ok(String::new())
+        } else {
+            limnium_cli::setup::create_signing_identity(&path)
+        };
+        match created.and_then(|public| {
+            limnium_cli::setup::set_signing_key(&self.vault_dir, &path).map(|()| public)
+        }) {
+            Ok(public) => {
+                let label = if public.is_empty() {
+                    format!("Signing key configured: {}", path.display())
+                } else {
+                    format!(
+                        "Signing key generated ({public}) and configured: {}",
+                        path.display()
+                    )
+                };
+                self.wizard_set_message(true, label);
+            }
+            Err(error) => {
+                self.wizard_set_message(false, format!("Signing key setup failed: {error}"));
+            }
+        }
+    }
+
+    fn wizard_next(&mut self) {
+        let Some(step) = self.onboarding.as_ref().map(|ui| ui.step) else {
+            return;
+        };
+        if step == OnboardingStep::Vault {
+            let path = self.wizard_vault_path();
+            if !limnium_cli::setup::vault_initialized(&path) {
+                self.wizard_set_message(false, "Initialize or open a vault before continuing");
+                return;
+            }
+            if self.vault_dir != path {
+                self.wizard_adopt_vault(path);
+            }
+        }
+        if let Some(next) = step.next() {
+            if let Some(ui) = self.onboarding.as_mut() {
+                ui.step = next;
+                ui.message = None;
+            }
+        }
+    }
+
+    fn wizard_back(&mut self) {
+        let Some(ui) = self.onboarding.as_ref() else {
+            return;
+        };
+        if let Some(prev) = ui.step.prev() {
+            if let Some(ui) = self.onboarding.as_mut() {
+                ui.step = prev;
+                ui.message = None;
+            }
+        }
+    }
+
+    fn wizard_finish(&mut self) {
+        if !limnium_cli::setup::vault_initialized(&self.vault_dir) {
+            self.wizard_set_message(false, "Initialize or open a vault before finishing");
+            return;
+        }
+        finish_onboarding(&mut self.prefs);
+        self.prefs.vault_path = Some(self.vault_dir.display().to_string());
+        let _ = self.prefs.save();
+        let offline = self.client.offline();
+        self.onboarding = None;
+        self.screen = Screen::Overview;
+        self.toast = Some(if offline {
+            "Setup complete — your settings are saved; start limniumd to begin snapshots".into()
+        } else {
+            "Setup complete — limniumd is connected".into()
+        });
+    }
+
+    fn wizard_skip(&mut self) {
+        skip_onboarding(&mut self.prefs);
+        let _ = self.prefs.save();
+        let offline = self.client.offline();
+        self.onboarding = None;
+        self.screen = Screen::Overview;
+        self.toast = Some(if offline {
+            "Setup skipped — limniumd is offline; finish setup later from Settings → Help & diagnostics → Setup Wizard".into()
+        } else {
+            "Setup skipped — reopen it any time from Settings → Help & diagnostics".into()
+        });
+    }
+
+    fn on_wizard_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(step) = self.onboarding.as_ref().map(|ui| ui.step) else {
+            return;
+        };
+        if !matches!(
+            step,
+            OnboardingStep::Vault | OnboardingStep::Sources | OnboardingStep::Encryption
+        ) {
+            return;
+        }
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        let field = self
+            .onboarding
+            .as_ref()
+            .map(|ui| match step {
+                OnboardingStep::Vault => ui.vault_input.clone(),
+                OnboardingStep::Sources => ui.source_input.clone(),
+                OnboardingStep::Encryption => ui.identity_input.clone(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        match edit_path_input(
+            &field,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                if let Some(ui) = self.onboarding.as_mut() {
+                    match step {
+                        OnboardingStep::Vault => ui.vault_input = next,
+                        OnboardingStep::Sources => ui.source_input = next,
+                        OnboardingStep::Encryption => ui.identity_input = next,
+                        _ => {}
+                    }
+                }
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                match step {
+                    OnboardingStep::Vault => {
+                        let path = self.wizard_vault_path();
+                        if limnium_cli::setup::vault_initialized(&path) {
+                            self.wizard_adopt_vault(path);
+                            self.wizard_set_message(true, "Vault ready");
+                        } else {
+                            self.wizard_initialize_vault();
+                        }
+                    }
+                    OnboardingStep::Sources => self.wizard_submit_source(),
+                    OnboardingStep::Encryption => self.wizard_use_identity(),
+                    _ => {}
+                }
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
+        }
+    }
+
+    fn wizard_text_field(
+        &self,
+        id: &'static str,
+        value: &str,
+        placeholder: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let focus = self.wizard_focus.clone();
+        let focus_click = focus.clone();
+        let text = if value.is_empty() {
+            placeholder.to_string()
+        } else {
+            value.to_string()
+        };
+        div()
+            .id(id)
+            .track_focus(&focus)
+            .cursor(CursorStyle::IBeam)
+            .flex_grow()
+            .min_h(px(MIN_HIT))
+            .rounded_lg()
+            .px_3()
+            .py(px(8.))
+            .text_size(px(12.5))
+            .bg(BG)
+            .border_1()
+            .border_color(BORDER_HI)
+            .text_color(if value.is_empty() { FG_FAINT } else { FG })
+            .focus(|s| s.border_color(ACCENT))
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.focus(&focus_click);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(Self::on_wizard_key))
+            .child(text)
+    }
+
+    fn onboarding_vault_step(&mut self, cx: &mut Context<Self>) -> Div {
+        let vault_input = self
+            .onboarding
+            .as_ref()
+            .map_or_else(String::new, |ui| ui.vault_input.clone());
+        let path = PathBuf::from(expand_home(
+            &vault_input,
+            crate::model::home_dir().as_deref(),
+        ));
+        let probe = Self::vault_probe_for(&path);
+        let field = self.wizard_text_field(
+            "wizard-vault-input",
+            &vault_input,
+            "vault directory — e.g. ~/.limnium/vault",
+            cx,
+        );
+        let (tone, label) = if probe.initialized {
+            (OK, "vault initialized")
+        } else if probe.exists {
+            (WARN, "not initialized")
+        } else {
+            (FG_MUTED, "missing")
+        };
+        let daemon_note = if probe.daemon_online {
+            "limniumd is answering on this vault's IPC socket."
+        } else {
+            "limniumd is not running yet — you can initialize the vault and save settings now; snapshots start when limniumd runs."
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::chip(label, tone))
+                    .child(Self::hint(probe.readiness_sentence())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(Self::section_label("VAULT LOCATION"))
+                    .child(field),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::button(
+                        cx,
+                        "wizard-init",
+                        "Initialize Vault",
+                        ACCENT,
+                        BG,
+                        |this, _, _, cx| {
+                            this.wizard_initialize_vault();
+                            cx.notify();
+                        },
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "wizard-open",
+                        "Open Existing Vault…",
+                        MUTED,
+                        FG,
+                        |_this, _, _, cx| {
+                            Self::wizard_pick_vault_folder(cx);
+                        },
+                    )),
+            )
+            .child(Self::hint(
+                "CLI: limnium init [--recipient <hex>]".to_string(),
+            ))
+            .child(Self::hint(daemon_note.to_string()))
+    }
+
+    fn onboarding_sources_step(&mut self, cx: &mut Context<Self>) -> Div {
+        let source_input = self
+            .onboarding
+            .as_ref()
+            .map_or_else(String::new, |ui| ui.source_input.clone());
+        let daemon_online = !self.client.offline();
+        let config = limnium_cli::config::DaemonConfig::load(&self.vault_dir).unwrap_or_default();
+        let field = self.wizard_text_field(
+            "wizard-source-input",
+            &source_input,
+            "folder to protect — e.g. ~/Documents",
+            cx,
+        );
+        let mut column = div().flex().flex_col().gap_3();
+        if config.sources.is_empty() {
+            column = column.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(FG_MUTED)
+                    .child("No sources yet — add at least one folder to protect."),
+            );
+        }
+        for source in &config.sources {
+            column = column.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .rounded_lg()
+                    .px_4()
+                    .py_3()
+                    .bg(dim(BG, 0.4))
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(glyph(Glyph::Folder, ACCENT, 15.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(FG)
+                                    .child(source.path.display().to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(FG_FAINT)
+                                    .child(format!("tag {}", source.tag)),
+                            ),
+                    ),
+            );
+        }
+        let daemon_note = if daemon_online {
+            "limniumd is connected — sources apply immediately."
+        } else {
+            "limniumd is not running — sources are saved to daemon.json and picked up when it starts."
+        };
+        column
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(field)
+                    .child(Self::button(
+                        cx,
+                        "wizard-source-add",
+                        "Add",
+                        ACCENT,
+                        BG,
+                        |this, _, _, cx| {
+                            this.wizard_submit_source();
+                            cx.notify();
+                        },
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "wizard-source-pick",
+                        "Choose Folder…",
+                        MUTED,
+                        FG,
+                        |_this, _, _, cx| {
+                            Self::wizard_pick_source_folder(cx);
+                        },
+                    )),
+            )
+            .child(Self::hint(
+                "CLI: limnium schedule --source <dir>".to_string(),
+            ))
+            .child(Self::hint(daemon_note.to_string()))
+    }
+
+    fn onboarding_schedule_step(&mut self, cx: &mut Context<Self>) -> Div {
+        let current = self.onboarding.as_ref().map_or(300, |ui| ui.rpo_secs);
+        let daemon_online = !self.client.offline();
+        let mut choices = div().flex().flex_wrap().items_center().gap_2();
+        for (label, secs) in RPO_CHOICES {
+            let selected = current == secs;
+            choices = choices.child(
+                div()
+                    .id(SharedString::from(format!("wizard-rpo-{secs}")))
+                    .focusable()
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .rounded_full()
+                    .px_3()
+                    .py(px(6.))
+                    .min_h(px(MIN_HIT))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+                    .border_1()
+                    .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
+                    .text_color(if selected { FG } else { FG_MUTED })
+                    .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
+                    .focus(|s| s.border_color(ACCENT).text_color(FG))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.wizard_set_rpo(secs);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        let daemon_note = if daemon_online {
+            "limniumd is connected — the RPO applies immediately."
+        } else {
+            "limniumd is not running — the RPO is saved to daemon.json and used when it starts."
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FG)
+                            .child(format!("RPO {}", rpo_literal(current))),
+                    )
+                    .child(Self::chip("snapshots at least this often", ACCENT)),
+            )
+            .child(choices)
+            .child(Self::hint(
+                "CLI: limnium --daemon schedule --rpo <literal>".to_string(),
+            ))
+            .child(Self::hint(daemon_note.to_string()))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn onboarding_encryption_step(&mut self, cx: &mut Context<Self>) -> Div {
+        let identity_input = self
+            .onboarding
+            .as_ref()
+            .map_or_else(String::new, |ui| ui.identity_input.clone());
+        let status = limnium_cli::setup::encryption_status(&self.vault_dir).ok();
+        let config = limnium_cli::config::DaemonConfig::load(&self.vault_dir).unwrap_or_default();
+        let enabled = status.as_ref().is_some_and(|listing| listing.enabled);
+        let recipients = status
+            .as_ref()
+            .map_or(0, |listing| listing.recipients.len());
+        let field = self.wizard_text_field(
+            "wizard-identity-input",
+            &identity_input,
+            "identity file path — e.g. ~/.limnium/keys/identity.json",
+            cx,
+        );
+        let signing_text = config.signing_key.as_ref().map_or_else(
+            || "not configured".to_string(),
+            |path| path.display().to_string(),
+        );
+        let identity_key_text = config.identity_key.as_ref().map_or_else(
+            || "not configured".to_string(),
+            |path| path.display().to_string(),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(Self::chip(
+                        if enabled {
+                            "encryption enabled"
+                        } else {
+                            "encryption not configured"
+                        },
+                        if enabled { OK } else { WARN },
+                    ))
+                    .child(Self::hint(format!("{recipients} recipient(s)"))),
+            )
+            .child(Self::hint(
+                "Encryption wraps a vault master key to your recipient identity for new snapshots. Keep the identity file private — it is the only way to unlock the vault."
+                    .to_string(),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(Self::section_label("RECIPIENT IDENTITY FILE"))
+                    .child(field),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::button(
+                        cx,
+                        "wizard-identity-create",
+                        "Create Identity & Enable",
+                        ACCENT,
+                        BG,
+                        |this, _, _, cx| {
+                            this.wizard_create_identity();
+                            cx.notify();
+                        },
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "wizard-identity-use",
+                        "Use Identity File",
+                        MUTED,
+                        FG,
+                        |this, _, _, cx| {
+                            this.wizard_use_identity();
+                            cx.notify();
+                        },
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "wizard-identity-pick",
+                        "Choose Identity File…",
+                        MUTED,
+                        FG,
+                        |_this, _, _, cx| {
+                            Self::wizard_pick_identity_file(cx);
+                        },
+                    )),
+            )
+            .child(Self::kv_row("Daemon identity key", identity_key_text))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(Self::kv_row("Daemon signing key", signing_text))
+                    .child(Self::button(
+                        cx,
+                        "wizard-signing",
+                        "Generate Signing Key",
+                        MUTED,
+                        FG,
+                        |this, _, _, cx| {
+                            this.wizard_create_signing_key();
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(Self::hint(
+                "Already encrypted? Add another recipient with `limnium key add <public-key> --identity <existing-identity>`. Restart limniumd after key changes."
+                    .to_string(),
+            ))
+    }
+
+    fn onboarding_provider_step(&self) -> Div {
+        let providers = limnium_core::ProviderConfig::load(&self.vault_dir)
+            .map_or(0, |config| config.providers.len());
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().flex().items_center().gap_3().child(Self::chip(
+                &format!("{providers} provider(s) configured"),
+                if providers > 0 { OK } else { FG_MUTED },
+            )))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(FG_SOFT)
+                    .child(
+                        "Cloud providers are optional — a vault on local storage works with zero providers. Provider endpoint setup is not implemented in this wizard yet; configure it from the CLI (limnium provider add …). This step is a placeholder so you can continue.",
+                    ),
+            )
+            .child(Self::hint(
+                "CLI: limnium provider add … · limnium provider list".to_string(),
+            ))
+    }
+
+    fn onboarding_finish_step(&self) -> Div {
+        let probe = probe_vault(&self.vault_dir, !self.client.offline());
+        let config = limnium_cli::config::DaemonConfig::load(&self.vault_dir).unwrap_or_default();
+        let status = limnium_cli::setup::encryption_status(&self.vault_dir).ok();
+        let enabled = status.as_ref().is_some_and(|listing| listing.enabled);
+        let recipients = status
+            .as_ref()
+            .map_or(0, |listing| listing.recipients.len());
+        let encryption = if enabled {
+            format!("enabled · {recipients} recipient(s)")
+        } else {
+            "not configured (you can enable it later)".to_string()
+        };
+        let mut lines = vec![
+            format!("Vault: {}", self.vault_dir.display()),
+            format!("Readiness: {}", probe.readiness_sentence()),
+            format!(
+                "Sources: {} folder(s){}",
+                config.sources.len(),
+                if config.sources.is_empty() {
+                    " — you can add one later in Settings"
+                } else {
+                    ""
+                }
+            ),
+            format!(
+                "RPO: {} ({} s)",
+                rpo_literal(config.rpo_secs),
+                config.rpo_secs
+            ),
+            format!("Encryption: {encryption}"),
+        ];
+        if !probe.initialized {
+            lines.insert(
+                1,
+                "The vault must be initialized or opened on the Vault step first.".to_string(),
+            );
+        }
+        let mut column = div().flex().flex_col().gap_2();
+        for line in lines {
+            column = column.child(div().text_size(px(12.5)).text_color(FG_SOFT).child(line));
+        }
+        if !probe.daemon_online {
+            column = column.child(
+                div()
+                    .rounded_lg()
+                    .px_4()
+                    .py_3()
+                    .bg(dim(WARN, 0.10))
+                    .border_1()
+                    .border_color(dim(WARN, 0.35))
+                    .text_size(px(12.))
+                    .text_color(WARN)
+                    .child(
+                        "limniumd is not running. Your vault and settings are saved; start limniumd (or install the service with `limnium daemon install`) to begin snapshots. You can finish and explore the app now.",
+                    ),
+            );
+        }
+        column
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_onboarding(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(step) = self.onboarding.as_ref().map(|ui| ui.step) else {
+            return div().into_any_element();
+        };
+        let message = self.onboarding.as_ref().and_then(|ui| ui.message.clone());
+        let body = match step {
+            OnboardingStep::Vault => self.onboarding_vault_step(cx),
+            OnboardingStep::Sources => self.onboarding_sources_step(cx),
+            OnboardingStep::Schedule => self.onboarding_schedule_step(cx),
+            OnboardingStep::Encryption => self.onboarding_encryption_step(cx),
+            OnboardingStep::Provider => self.onboarding_provider_step(),
+            OnboardingStep::Finish => self.onboarding_finish_step(),
+        };
+        let mut left = div().flex().items_center().gap_2();
+        if step.prev().is_some() {
+            left = left.child(Self::button(
+                cx,
+                "wizard-back",
+                "Back",
+                MUTED,
+                FG,
+                |this, _, _, cx| {
+                    this.wizard_back();
+                    cx.notify();
+                },
+            ));
+        }
+        let right: gpui::AnyElement = if step.is_last() {
+            Self::button(
+                cx,
+                "wizard-finish",
+                "Finish",
+                ACCENT,
+                BG,
+                |this, _, _, cx| {
+                    this.wizard_finish();
+                    cx.notify();
+                },
+            )
+            .into_any_element()
+        } else {
+            Self::button(cx, "wizard-next", "Next", ACCENT, BG, |this, _, _, cx| {
+                this.wizard_next();
+                cx.notify();
+            })
+            .into_any_element()
+        };
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(left)
+            .child(right);
+        let mut steps = div().flex().items_center().gap_1();
+        for candidate in OnboardingStep::ALL {
+            let color = if candidate == step {
+                ACCENT
+            } else if candidate.index() < step.index() {
+                OK
+            } else {
+                FG_FAINT
+            };
+            steps = steps.child(div().h(px(4.)).w(px(36.)).rounded_full().bg(color));
+        }
+        let mut card = div()
+            .w(px(760.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .rounded_xl()
+            .bg(card_bg())
+            .border_1()
+            .border_color(BORDER)
+            .p_8()
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div().flex().items_center().gap_3().child(logo(28.)).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(20.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(FG)
+                                        .child("Set up Limnium"),
+                                )
+                                .child(div().text_size(px(11.5)).text_color(FG_MUTED).child(
+                                    format!(
+                                        "Step {} of {} · {}",
+                                        step.number(),
+                                        OnboardingStep::total(),
+                                        step.title()
+                                    ),
+                                )),
+                        ),
+                    )
+                    .child(Self::button(
+                        cx,
+                        "wizard-skip",
+                        "Skip",
+                        MUTED,
+                        FG,
+                        |this, _, _, cx| {
+                            this.wizard_skip();
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(steps)
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(FG)
+                    .child(step.title().to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(FG_MUTED)
+                    .child(step.subtitle().to_string()),
+            )
+            .child(body);
+        if let Some((ok, text)) = message {
+            let tone = if ok { OK } else { WARN };
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_lg()
+                    .px_4()
+                    .py_3()
+                    .bg(dim(tone, 0.10))
+                    .border_1()
+                    .border_color(dim(tone, 0.35))
+                    .child(dot(tone, 7.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(if ok { FG } else { WARN })
+                            .child(text),
+                    ),
+            );
+        }
+        card = card.child(footer);
+        div()
+            .id("onboarding-root")
+            .track_focus(&self.root_focus)
+            .relative()
+            .flex()
+            .size_full()
+            .overflow_y_scroll()
+            .justify_center()
+            .bg(backdrop())
+            .text_color(FG)
+            .py_8()
+            .child(card)
+            .child(self.render_toast())
+            .into_any_element()
     }
 
     // ----- navigation --------------------------------------------------
@@ -3384,6 +4565,7 @@ impl LimniumApp {
     }
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> Div {
+        self.ensure_diagnostics_loaded();
         let settings = self.client.settings();
         let offline = self.client.offline();
         let mut root = div().flex().flex_col().gap_4();
@@ -3424,6 +4606,9 @@ impl LimniumApp {
         )
         .child(self.settings_sources_card(&settings, cx))
         .child(Self::settings_providers_card(&settings))
+        .child(self.settings_alerts_card(cx))
+        .child(self.settings_keys_card())
+        .child(self.settings_diagnostics_card(cx))
     }
 
     fn settings_vault_card(settings: &Settings) -> Div {
@@ -3846,6 +5031,572 @@ impl LimniumApp {
             .child(Self::hint("CLI: limnium daemon status".to_string()))
     }
 
+    // ----- Settings: alerts, keys, diagnostics (#91, #107) -------------
+
+    /// Collect the diagnostics bundle once when Settings first opens
+    /// (cheap, local, and degraded gracefully to `None`).
+    fn ensure_diagnostics_loaded(&mut self) {
+        if self.diag_attempted {
+            return;
+        }
+        self.diag_attempted = true;
+        self.diag_panel = limnium_cli::diagnostics::collect_bundle(&self.vault_dir, None, 50).ok();
+    }
+
+    fn refresh_diagnostics(&mut self) {
+        self.diag_attempted = true;
+        self.diag_panel = limnium_cli::diagnostics::collect_bundle(&self.vault_dir, None, 50).ok();
+    }
+
+    fn submit_webhook(&mut self) {
+        let raw = self.webhook_input.trim().to_string();
+        if raw.is_empty() {
+            self.toast = Some("Enter a webhook URL first".into());
+            return;
+        }
+        let outcome = self.client.add_webhook(&raw);
+        let ok = outcome.as_ref().is_some_and(|outcome| outcome.ok);
+        self.toast = Some(
+            outcome_message(outcome, "Sample data — connect limniumd to change alerts").into(),
+        );
+        if ok {
+            self.webhook_input.clear();
+        }
+    }
+
+    fn on_webhook_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        match edit_path_input(
+            &self.webhook_input,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                self.webhook_input = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                self.submit_webhook();
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
+        }
+    }
+
+    /// Help/Settings → Export Diagnostics: native save panel via
+    /// `prompt_for_new_path`, then the existing redacted bundle
+    /// collector + writer. Cancelling is a silent no-op; errors toast.
+    fn export_diagnostics(vault_dir: PathBuf, cx: &mut Context<Self>) {
+        let directory = crate::model::home_dir().unwrap_or_else(std::env::temp_dir);
+        let receiver = cx.prompt_for_new_path(&directory, Some("limnium-diagnostics.json"));
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(path))) => {
+                let result = limnium_cli::diagnostics::collect_bundle(&vault_dir, None, 50)
+                    .and_then(|bundle| limnium_core::write_bundle(&path, &bundle));
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(written) => {
+                            this.diag_panel =
+                                limnium_cli::diagnostics::collect_bundle(&vault_dir, None, 50).ok();
+                            this.diag_attempted = true;
+                            this.toast = Some(
+                                format!("Diagnostics written to {}", written.display()).into(),
+                            );
+                        }
+                        Err(error) => {
+                            this.toast = Some(format!("Export diagnostics failed: {error}").into());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.toast = Some(format!("Save panel failed: {error}").into());
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) | Err(_) => {}
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn settings_alerts_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let offline = self.client.offline();
+        let view = self.client.notifications();
+        let mut card = Self::panel("Alerts & notifications");
+        card = card.child(Self::hint(
+            "Webhook alerts fire on snapshot success/failure, at-risk RPO, low disk space, and audit anomalies. Webhooks are opt-in — with none configured nothing leaves this machine."
+                .to_string(),
+        ));
+        card = card.child(Self::hint(
+            "Native macOS notifications are not exposed by GPUI 0.2.2, so alerts appear in the in-app history below and are delivered by webhooks."
+                .to_string(),
+        ));
+        if offline {
+            card = card.child(Self::hint(
+                "Sample data — limniumd is offline; webhook settings and alert history need a running daemon."
+                    .to_string(),
+            ));
+        }
+        if view.webhooks.is_empty() {
+            card = card.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(FG_MUTED)
+                    .child("no webhooks configured"),
+            );
+        }
+        for (index, webhook) in view.webhooks.iter().enumerate() {
+            let url = webhook.url.clone();
+            let events = if webhook.all_events {
+                "all events".to_string()
+            } else {
+                webhook.events.join(", ")
+            };
+            let meta = if webhook.enabled {
+                format!("events: {events}")
+            } else {
+                format!("events: {events} · disabled")
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .rounded_lg()
+                    .px_4()
+                    .py_3()
+                    .bg(dim(BG, 0.4))
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(glyph(Glyph::Shield, ACCENT, 15.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(FG)
+                                            .child(webhook.label.clone()),
+                                    )
+                                    .child(
+                                        div().text_size(px(10.5)).text_color(FG_FAINT).child(meta),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("remove-webhook-{index}")))
+                            .focusable()
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .rounded_lg()
+                            .px_3()
+                            .py(px(5.))
+                            .min_h(px(MIN_HIT))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(FG_MUTED)
+                            .border_1()
+                            .border_color(BORDER_HI)
+                            .hover(|s| {
+                                s.bg(dim(DANGER, 0.14))
+                                    .text_color(DANGER)
+                                    .border_color(dim(DANGER, 0.45))
+                            })
+                            .focus(|s| s.bg(dim(ACCENT, 0.14)).text_color(FG).border_color(ACCENT))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let outcome = this.client.remove_webhook(&url);
+                                this.toast = Some(
+                                    outcome_message(
+                                        outcome,
+                                        "Sample data — connect limniumd to change alerts",
+                                    )
+                                    .into(),
+                                );
+                                cx.notify();
+                            }))
+                            .child("Remove"),
+                    ),
+            );
+        }
+        let focus = self.webhook_focus.clone();
+        let focus_click = focus.clone();
+        let field_text = if self.webhook_input.is_empty() {
+            "http://host:port/path webhook URL".to_string()
+        } else {
+            self.webhook_input.clone()
+        };
+        let field = div()
+            .id("webhook-input")
+            .track_focus(&focus)
+            .cursor(CursorStyle::IBeam)
+            .flex_grow()
+            .min_h(px(MIN_HIT))
+            .rounded_lg()
+            .px_3()
+            .py(px(8.))
+            .text_size(px(12.5))
+            .bg(BG)
+            .border_1()
+            .border_color(BORDER_HI)
+            .text_color(if self.webhook_input.is_empty() {
+                FG_FAINT
+            } else {
+                FG
+            })
+            .focus(|s| s.border_color(ACCENT))
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.focus(&focus_click);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(Self::on_webhook_key))
+            .child(field_text);
+        card = card.child(
+            div()
+                .flex()
+                .gap_2()
+                .mt_2()
+                .child(field)
+                .child(Self::button(
+                    cx,
+                    "webhook-add",
+                    "Add Webhook",
+                    ACCENT,
+                    BG,
+                    |this, _, _, cx| {
+                        this.submit_webhook();
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "webhook-test",
+                    "Send Test Alert",
+                    MUTED,
+                    FG,
+                    |this, _, _, cx| {
+                        let outcome = this.client.test_notification();
+                        this.toast = Some(
+                            outcome_message(
+                                outcome,
+                                "Sample data — connect limniumd to send a test alert",
+                            )
+                            .into(),
+                        );
+                        cx.notify();
+                    },
+                )),
+        );
+        card = card.child(Self::hint(
+            "A new webhook receives every alert event; narrow it with `limnium notify --webhook <url> --events …`. `http://` only — terminate TLS at a local relay or reverse proxy."
+                .to_string(),
+        ));
+        let alerts = view.alerts;
+        if alerts.is_empty() {
+            card = card.child(Self::hint("No alerts recorded yet.".to_string()));
+        } else {
+            card = card.child(Self::section_label("RECENT ALERTS"));
+            for alert in alerts.iter().rev().take(6) {
+                let tone = match alert.kind {
+                    limnium_core::notify::AlertKind::SnapshotSuccess => OK,
+                    limnium_core::notify::AlertKind::SnapshotFailure => DANGER,
+                    limnium_core::notify::AlertKind::AtRisk
+                    | limnium_core::notify::AlertKind::LowSpace => WARN,
+                    limnium_core::notify::AlertKind::AuditAnomaly => SIMILAR,
+                    limnium_core::notify::AlertKind::Test => ACCENT,
+                };
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .rounded_lg()
+                        .px_4()
+                        .py_2()
+                        .bg(dim(BG, 0.35))
+                        .border_1()
+                        .border_color(BORDER)
+                        .child(Self::chip(alert.kind.title(), tone))
+                        .child(
+                            div()
+                                .flex_grow()
+                                .text_size(px(12.))
+                                .text_color(FG_SOFT)
+                                .child(alert.message.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(FG_FAINT)
+                                .child(limnium_cli::fmtutil::fmt_time(alert.ts_ms)),
+                        ),
+                );
+            }
+        }
+        card.child(Self::hint(
+            "CLI: limnium notify --list · --webhook <url> · --test".to_string(),
+        ))
+    }
+
+    fn settings_keys_card(&self) -> Div {
+        let status = limnium_cli::setup::encryption_status(&self.vault_dir).ok();
+        let enabled = status.as_ref().is_some_and(|listing| listing.enabled);
+        let recipients = status
+            .as_ref()
+            .map_or(0, |listing| listing.recipients.len());
+        let config = limnium_cli::config::DaemonConfig::load(&self.vault_dir).unwrap_or_default();
+        let mut card = Self::panel("Encryption & keys");
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(Self::chip(
+                    if enabled {
+                        "encryption enabled"
+                    } else {
+                        "encryption not configured"
+                    },
+                    if enabled { OK } else { WARN },
+                ))
+                .child(Self::hint(format!("{recipients} recipient(s)"))),
+        );
+        if let Some(listing) = status.filter(|listing| listing.enabled) {
+            for recipient in listing.recipients.iter().take(4) {
+                card = card.child(Self::kv_row("Recipient", recipient.recipient_id.clone()));
+            }
+        }
+        card = card.child(Self::kv_row(
+            "Signing key",
+            config
+                .signing_key
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |path| path.display().to_string()),
+        ));
+        card.child(Self::hint(
+            "Create or import a recipient identity in Setup Wizard (Help & diagnostics → Setup Wizard…); CLI: limnium key …"
+                .to_string(),
+        ))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn settings_diagnostics_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut card = Self::panel("Help & diagnostics");
+        card = card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Self::button(
+                    cx,
+                    "diag-export",
+                    "Export Diagnostics…",
+                    ACCENT,
+                    BG,
+                    |this, _, _, cx| {
+                        Self::export_diagnostics(this.vault_dir.clone(), cx);
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "diag-refresh",
+                    "Refresh Logs",
+                    MUTED,
+                    FG,
+                    |this, _, _, cx| {
+                        this.refresh_diagnostics();
+                        this.toast = Some("Diagnostics refreshed".into());
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "diag-copy",
+                    "Copy Redacted Logs",
+                    MUTED,
+                    FG,
+                    |this, _, _, cx| {
+                        if let Some(bundle) = &this.diag_panel {
+                            let text = crate::diagnostics_ui::logs_copy_text(bundle);
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            this.toast =
+                                Some("Copied redacted diagnostics excerpt to clipboard".into());
+                        } else {
+                            this.toast = Some("No diagnostics loaded yet".into());
+                        }
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "diag-wizard",
+                    "Setup Wizard…",
+                    MUTED,
+                    FG,
+                    |this, _, _, cx| {
+                        reopen_onboarding(&mut this.prefs);
+                        let _ = this.prefs.save();
+                        this.onboarding = Some(OnboardingUi::new(&this.vault_dir));
+                        cx.notify();
+                    },
+                )),
+        );
+        if let Some(bundle) = self.diag_panel.clone() {
+            for line in crate::diagnostics_ui::summary_lines(&bundle) {
+                card = card.child(div().text_size(px(11.5)).text_color(FG_MUTED).child(line));
+            }
+            card = card.child(Self::section_label("RECENT LOGS (REDACTED)"));
+            let mut log_box = div()
+                .id("diag-log-scroll")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .rounded_lg()
+                .p_3()
+                .bg(BG)
+                .border_1()
+                .border_color(BORDER)
+                .h(px(180.))
+                .overflow_y_scroll();
+            if bundle.recent_logs.is_empty() {
+                log_box = log_box.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(FG_FAINT)
+                        .child("(no daemon log lines captured)"),
+                );
+            } else {
+                for line in &bundle.recent_logs {
+                    log_box = log_box.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(FG_SOFT)
+                            .child(line.clone()),
+                    );
+                }
+            }
+            card = card.child(log_box);
+            card = card.child(Self::section_label("RECENT ERRORS (REDACTED)"));
+            let mut error_box = div()
+                .id("diag-error-scroll")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .rounded_lg()
+                .p_3()
+                .bg(BG)
+                .border_1()
+                .border_color(BORDER)
+                .h(px(120.))
+                .overflow_y_scroll();
+            if bundle.recent_errors.is_empty() {
+                error_box = error_box.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(FG_FAINT)
+                        .child("(no recent errors)"),
+                );
+            } else {
+                for line in &bundle.recent_errors {
+                    error_box = error_box.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(DANGER)
+                            .child(line.clone()),
+                    );
+                }
+            }
+            card = card.child(error_box);
+            for warning in &bundle.warnings {
+                card = card.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(WARN)
+                        .child(format!("warning: {warning}")),
+                );
+            }
+        } else {
+            card = card.child(Self::hint(
+                "No diagnostics loaded yet — use Refresh Logs or Export Diagnostics.".to_string(),
+            ));
+        }
+        let consent = self.prefs.crash_reports_consent;
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .mt_2()
+                .child(Self::chip(
+                    if consent {
+                        "crash reporting consent: on"
+                    } else {
+                        "crash reporting consent: off"
+                    },
+                    if consent { OK } else { FG_MUTED },
+                ))
+                .child(Self::button(
+                    cx,
+                    "diag-crash-toggle",
+                    if consent {
+                        "Withdraw Consent"
+                    } else {
+                        "Give Consent"
+                    },
+                    MUTED,
+                    FG,
+                    |this, _, _, cx| {
+                        this.prefs.crash_reports_consent = !this.prefs.crash_reports_consent;
+                        match this.prefs.save() {
+                            Ok(()) => {
+                                this.toast = Some(if this.prefs.crash_reports_consent {
+                                    "Crash reporting consent recorded — no crash data is uploaded in this build"
+                                        .into()
+                                } else {
+                                    "Crash reporting consent withdrawn".into()
+                                });
+                            }
+                            Err(error) => {
+                                this.toast =
+                                    Some(format!("Could not save app settings: {error}").into());
+                            }
+                        }
+                        cx.notify();
+                    },
+                )),
+        );
+        card = card.child(Self::hint(
+            "Crash reporting is off by default and nothing is uploaded automatically. Consent is only recorded for a future opt-in uploader; to share evidence with support today, use Export Diagnostics."
+                .to_string(),
+        ));
+        card.child(Self::hint(
+            "CLI: limnium diagnostics [--out <file|dir>]".to_string(),
+        ))
+    }
+
     /// Native folder picker for Settings → Add source. GPUI relays the
     /// modal result asynchronously over a oneshot channel; the spawned
     /// future updates the view on the entity and notifies. Cancelling the
@@ -4028,6 +5779,9 @@ impl Render for LimniumApp {
         if window.focused(cx).is_none() {
             window.focus(&self.root_focus);
         }
+        if self.onboarding.is_some() {
+            return self.render_onboarding(cx);
+        }
         let screen = div()
             .id("screen-scroll")
             .flex_grow()
@@ -4056,6 +5810,7 @@ impl Render for LimniumApp {
                     .child(self.render_status_bar()),
             )
             .child(self.render_toast())
+            .into_any_element()
     }
 }
 

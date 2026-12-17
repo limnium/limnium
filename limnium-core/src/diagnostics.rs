@@ -305,6 +305,9 @@ pub struct ConfigInfo {
     pub daemon_config_present: bool,
     pub signing_key_configured: bool,
     pub identity_key_configured: bool,
+    /// Number of configured alert webhooks (URLs are never included).
+    #[serde(default)]
+    pub webhooks_configured: usize,
 }
 
 /// Vault health / verify summary.
@@ -654,6 +657,10 @@ fn config_info(
         daemon_config_present: vault_dir.join(DAEMON_CONFIG_FILE).is_file(),
         signing_key_configured: field("signing_key").is_some_and(|key| !key.is_null()),
         identity_key_configured: field("identity_key").is_some_and(|key| !key.is_null()),
+        webhooks_configured: field("notifications")
+            .and_then(|notifications| notifications.get("webhooks"))
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len),
     }
 }
 
@@ -1030,6 +1037,7 @@ path=/Users/alice/Documents/secret-photo.jpg url=https://example.invalid/private
                 daemon_config_present: false,
                 signing_key_configured: false,
                 identity_key_configured: false,
+                webhooks_configured: 0,
             },
             cost: None,
             recent_logs: Vec::new(),

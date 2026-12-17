@@ -2,9 +2,12 @@
 //! the binary is a thin shell over it.
 
 pub mod client;
+pub mod diagnostics_ui;
 pub mod geometry;
 pub mod model;
+pub mod onboarding;
 pub mod plan;
+pub mod prefs;
 pub mod screens;
 pub mod self_test;
 pub mod shortcuts;

@@ -1,0 +1,273 @@
+# Onboarding, alerts, and diagnostics (#91, #107)
+
+This note documents the shipped first-run onboarding wizard, the
+webhook alerting path, and the diagnostics/log viewer, plus the
+support workflow and manual checklist. Binding laws still apply:
+IPC-first (the GUI is a client of `limniumd`; every action has a CLI
+twin), trust law, cost honesty, and air-gapped default (nothing leaves
+the machine unless the user configures it).
+
+## 1. First-run onboarding wizard (GPUI)
+
+Implemented in `limnium-app/src/onboarding.rs` (pure state/probe logic)
+and `limnium-app/src/screens.rs` (`OnboardingUi`, rendered as a
+full-window wizard while open). Shared vault/key/schedule actions live
+in `limnium-cli/src/setup.rs` — the same code paths `limnium init`,
+`limnium key …`, and direct `limnium schedule` use.
+
+### Detection and persistence
+
+* App-local preferences are JSON at `$LIMNIUM_APP_PREFS`, else
+  `~/.limnium/app-settings.json` (`limnium-app/src/prefs.rs`):
+  `vault_path`, `onboarding_completed`, `onboarding_dismissed`,
+  `crash_reports_consent` (default `false`).
+* The wizard opens at launch when `onboarding_dismissed` is false and
+  either onboarding has not been completed (first launch) or the active
+  vault is missing/uninitialized (`catalog.json` absent).
+* Finishing sets `onboarding_completed` + `onboarding_dismissed`; the
+  Skip button sets `onboarding_dismissed` only (never claims
+  completion). Settings → Help & diagnostics → **Setup Wizard…**
+  reopens it (`reopen_onboarding`).
+* Active vault directory resolution: `$LIMNIUM_VAULT` (env override),
+  then the saved `vault_path`, then `~/.limnium/vault`.
+
+### Steps
+
+1. **Vault** — shows the path and a live probe (missing / not
+   initialized / vault initialized·daemon connected / vault
+   initialized·daemon offline). **Initialize Vault** calls
+   `limnium_cli::setup::init_vault` (idempotent `Vault::open` +
+   `vault.toml`); **Open Existing Vault…** uses the native folder picker
+   and validates `catalog.json`. Next is refused until a vault is ready.
+2. **Sources** — lists the real `daemon.json` sources (never the
+   offline sample fixtures), native **Choose Folder…** picker + manual
+   path input. With `limniumd` connected it uses `Request::ScheduleSet`
+   over IPC; offline it calls the shared direct `apply_schedule_update`
+   (CLI parity) and says the change is saved to `daemon.json` until the
+   daemon starts.
+3. **Schedule (RPO)** — the same 5 m / 15 m / 1 h / Daily choices as
+   Settings. Online: IPC `Request::ScheduleSet`; offline: direct
+   `daemon.json` update, with the same honest note.
+4. **Encryption** — shows key-store status (`VaultKeyStore::list`: enabled
+   flag, recipient count), identity/signing key paths from `daemon.json`.
+   * **Create Identity & Enable** generates an X25519 recipient
+     identity (file path editable, default
+     `~/.limnium/keys/identity.json`, never overwrites an existing
+     file), wraps a fresh vault master key to it (`VaultKeyStore::init`),
+     and records `identity_key` in `daemon.json`.
+   * **Use Identity File / Choose Identity File…** imports an existing
+     recipient identity. On a fresh vault it initializes encryption;
+     if the identity is already a recipient it is idempotent; a
+     different recipient on an already-encrypted vault is refused with
+     the CLI's `limnium key add <public> --identity <existing>` guidance
+     (adding a recipient needs an existing recipient identity).
+   * **Generate Signing Key** creates an Ed25519 PKCS#8 PEM at
+     `~/.limnium/keys/signing.pem` (or reuses an existing one) and sets
+     `signing_key` in `daemon.json`.
+   * Key actions are direct (like the CLI's excluded `init`/`key`
+     commands); restart `limniumd` after changing keys.
+5. **Cloud providers** — honest placeholder: shows the configured
+   provider count and explains that provider endpoint setup is not in
+   this wizard yet (CLI: `limnium provider add …`). Continue is always
+   allowed; local vaults need zero providers.
+6. **Finish** — summary (vault, readiness, sources, RPO, encryption)
+   plus an honest offline banner when `limniumd` is not running;
+   Finish persists completion and lands on Overview.
+
+### Offline behavior
+
+When `limniumd` is unreachable the wizard stays usable for vault
+initialization, direct `daemon.json` configuration, and key setup;
+every step states plainly that snapshots need `limniumd` and Skip /
+Finish work without it. No sample-data fixtures are presented as real
+config in the wizard (it reads `daemon.json` / key state directly).
+
+## 2. Alerts and notifications
+
+### Events
+
+`limnium-core/src/notify.rs` defines `AlertKind`:
+`snapshot_success`, `snapshot_failure`, `at_risk`, `low_space`,
+`audit_anomaly`, and `test`.
+
+* **snapshot_success / snapshot_failure** — raised by the daemon's
+  per-source snapshot run (`run_source_snapshot_with`). Cancellation is
+  not an alert. Failure messages use the source tag + error text;
+  message/detail text passes the diagnostics redactor.
+* **low_space** — raised alongside `snapshot_failure` when the error
+  text indicates an out-of-space condition (`No space left`, `ENOSPC`,
+  `disk full`, …). Scope is textual detection on snapshot failures; the
+  daemon has no free-space probe yet.
+* **at_risk** — `check_at_risk` in the schedule loop raises one alert
+  per episode when the time since the last successful snapshot exceeds
+  2× the configured RPO. A successful snapshot re-arms it.
+* **audit_anomaly** — the periodic scrub raises it when failed drops
+  are reported or the scrub errors; the scheduled restore drill raises
+  it when it fails or errors.
+* **test** — sent explicitly by the Send Test Alert button /
+  `limnium notify --test`; never recorded in the alert center and
+  delivered to every enabled webhook regardless of event filters.
+
+Every real alert is recorded in the in-app alert center
+(`<vault>/alerts.json`, capped at the newest 50 records) and logged as a
+redacted `alert` telemetry line in `limniumd.log`.
+
+### Webhooks
+
+* Config lives in `daemon.json` under `notifications.webhooks`
+  (`url`, `events` — empty means all events — and `enabled`). Empty by
+  default: an air-gapped vault sends **nothing** over the network.
+* Each webhook receives a deterministic JSON POST:
+  `{schema: 1, event, title, message, timestamp_ms, source: "limnium",
+  app_version, details}`.
+* Transport is the existing std-only HTTP/1.1 client
+  (`limnium_core::http`) — **plain `http://` only**. TLS is not
+  implemented in-process (same rule as `limnium serve`): terminate TLS
+  at a local relay/reverse proxy and point the webhook at the `http://`
+  endpoint. `https://` URLs are rejected at configuration time with a
+  clear message.
+* Secrets: webhook URLs commonly embed tokens. Raw URLs are stored only
+  in `daemon.json`; every label/display/error/telemetry/diagnostics
+  path uses `redact_webhook_url` (scheme + host/port + `/…`), transport
+  errors pass through `redact_text` + URL replacement, and alert
+  messages/details pass `redact_text` before being stored or sent.
+  Telemetry logs `alert` (kind/title/redacted message) and
+  `webhook-error` (redacted outcomes) only.
+* Delivery for daemon-raised alerts runs on a background thread so a
+  slow endpoint never stalls the RPO schedule; the CLI/IPC test path
+  is synchronous and returns per-webhook outcomes (`ok`, HTTP status,
+  redacted error).
+
+### Native macOS notifications and the menu-bar extra — API limit
+
+GPUI **0.2.2** (the pinned version) exposes no notification API, no
+menu-bar extra / status-item API, and no system tray API. The macOS
+backend contains an internal, unexported `StatusItem` module that is
+not wired to any public GPUI surface, and posting a user notification
+would require either Objective-C FFI (`unsafe`, denied by workspace
+lints) or an `osascript` subprocess (forbidden in product paths).
+
+Per "do not fake functionality":
+
+* **No OS-native notifications** are sent. The app instead shows an
+  in-app alert center (Settings → Alerts & notifications → recent
+  alerts, plus a status-bar sentence with live snapshot progress) and
+  delivers opt-in webhook alerts from the daemon.
+* **No menu-bar extra** is installed. The Overview screen keeps the
+  quick actions (Back Up Now / Stop), the status bar carries the
+  protected/at-risk/offline sentence and live `Backing up · N / M
+  files` progress, and the process degrades gracefully on other OSes
+  (the GPUI app is macOS-first; the CLI/daemon path is cross-platform).
+
+Closing these gaps needs a GPUI release with public status-item and
+notification APIs (or an approved native helper); the CLI and webhook
+paths already cover the functional acceptance.
+
+## 3. Diagnostics and log viewer (#107)
+
+* **CLI**: `limnium diagnostics [--out <file|dir>] [--log-lines N]`
+  exists from the earlier #107 work; the bundle schema is unchanged
+  except `config.webhooks_configured` (count only, no URLs).
+* **GUI**: Settings → **Help & diagnostics**:
+  * **Export Diagnostics…** opens the native save panel
+    (`App::prompt_for_new_path`, suggested name
+    `limnium-diagnostics.json`) and writes the existing redacted bundle
+    via `limnium_cli::diagnostics::collect_bundle` +
+    `limnium_core::write_bundle`. Cancel is a no-op; errors toast.
+  * The panel loads the bundle once when Settings opens and on
+    **Refresh Logs**, showing summary lines (versions, daemon/service,
+    vault counts, health, schedule, config incl. webhook count) and
+    scrollable **Recent logs (redacted)** / **Recent errors (redacted)**
+    plus warnings.
+  * **Copy Redacted Logs** copies the summary + recent logs/errors/
+    warnings text to the clipboard (`write_to_clipboard`) and toasts.
+* **Crash reporting consent**: off by default, persisted in
+  app-settings.json (`crash_reports_consent`). This build has **no
+  uploader** — toggling consent only records the choice; nothing is
+  uploaded automatically, ever, without a future explicit opt-in
+  uploader. To send evidence to support today, export diagnostics and
+  attach it manually.
+* Redaction is unchanged from #107: structural whitelist for bundle
+  fields plus `redact_text`/`redact_path` over logs, errors, and
+  warnings; secrets, keys, source paths, and webhook URLs never appear.
+
+### Support workflow
+
+1. Reproduce the issue; capture the time.
+2. In the app: Settings → Help & diagnostics → **Refresh Logs** →
+   **Copy Redacted Logs** or **Export Diagnostics…**; or run
+   `limnium diagnostics --out ~/Desktop/limnium-diagnostics.json`.
+3. Review the excerpt (it is redacted; paths become `<redacted-path>`,
+   secrets `[REDACTED]`), then attach the bundle to the support request.
+4. Support reads `versions`, `daemon`, `vault`, `config`, `recent_errors`
+   and `recent_logs`; daemon logs from launchd/systemd live at
+   `<vault>/limniumd.log` and are sampled into the bundle.
+
+## 4. CLI parity table (additions)
+
+| GUI surface | CLI |
+|---|---|
+| Onboarding vault init/open | `limnium init [--recipient <hex>]` |
+| Onboarding sources / RPO (offline path) | `limnium schedule --source <dir> --rpo <literal>` (or `--daemon schedule …` when connected) |
+| Onboarding encryption identity / signing key | `limnium key generate [--out]`, `limnium key generate-signing [--out]`, `limnium key add <pub> --identity <file>`, `limnium schedule --signing-key <pem>` |
+| Settings → Alerts: list / add / remove / clear | `limnium notify [--list] [--webhook URL [--events …]] [--remove-webhook URL] [--clear]` (add `--daemon` for the daemon IPC path) |
+| Settings → Alerts: test button | `limnium notify --test [--event KIND]` |
+| Settings → Encryption & keys (read-only) | `limnium key list` |
+| Settings → Help & diagnostics: export | `limnium diagnostics --out <file\|dir>` |
+| In-app log viewer / copy | `limnium diagnostics [--json] [--log-lines N]` |
+
+## 5. Manual checklist
+
+1. Fresh `LIMNIUM_VAULT=/tmp/limnium-smoke/vault` + fresh
+   `LIMNIUM_APP_PREFS=/tmp/limnium-smoke/app-settings.json`: launch the
+   app → wizard opens on the Vault step.
+2. Initialize the vault (status flips to vault initialized); Next
+   advances. With no daemon, the offline note is visible on every step.
+3. Sources: Choose Folder adds a source (saved to `daemon.json`).
+   Schedule: picking 15 m updates `daemon.json` `rpo_secs` to 900.
+4. Encryption: Create Identity & Enable writes the identity file
+   (0600), creates `vault.key` + `keys/state.json`, sets
+   `identity_key`; returning to the step shows `encryption enabled ·
+   1 recipient(s)`. Re-running shows the already-configured/idempotent
+   path; importing a different identity errors with the CLI guidance.
+   Generate Signing Key writes `signing.pem` and sets `signing_key`.
+5. On a fresh vault, finish → Overview; relaunch → wizard does not
+   reopen; Settings → Help & diagnostics → Setup Wizard… reopens it.
+   Skip on a fresh launch → dismissed; relaunch does not reopen.
+6. With `limniumd` running: add a source and change RPO from the wizard
+   and from Settings; verify over IPC (`limnium --daemon schedule
+   --list`) and that the schedule picks it up.
+7. Alerts: `limnium notify --webhook http://127.0.0.1:PORT/hook?token=…
+   --events snapshot_failure,at_risk`; `limnium notify --list` shows
+   the redacted label only; the local receiver gets JSON on
+   `--test`; the Settings test button does the same over IPC; a
+   daemon snapshot success adds a `Snapshot succeeded` row to Recent
+   alerts; an unknown/removed URL errors without the token; with no
+   webhook, `--test` reports `matched: 0` and sends nothing.
+8. Diagnostics: click Export Diagnostics… → save panel → file written
+   containing redacted logs/errors, no secrets/paths/URLs; Refresh Logs
+   updates the panel; Copy Redacted Logs copies the excerpt; crash
+   reporting consent defaults off, toggles and persists across
+   relaunch; no upload happens.
+9. `cargo test -p limnium-core -p limnium-cli --all-features`,
+   `cargo test -p limnium-app` are green; `limnium --self-test` still
+   passes in a bundle.
+
+## 6. Acceptance gaps (honest status)
+
+* **macOS menu-bar extra** — not implementable on GPUI 0.2.2 (no public
+  status-item/tray API; internal `StatusItem` unexported). Fallback:
+  status-bar status/progress sentence + Overview quick actions; other
+  OSes are unaffected and the CLI/daemon is cross-platform.
+* **OS-native notifications** — not implementable without an unsafe
+  Objective-C FFI layer or a subprocess. Fallback: in-app alert history
+  + opt-in webhook alerts (with test button); `limniumd` raises all
+  listed event kinds, with low-space detection scoped to snapshot
+  error text.
+* **Webhook TLS** — plain `http://` only in-process (existing HTTP
+  primitive); use a local relay/reverse proxy for HTTPS endpoints.
+* **Providers step** — placeholder only; cloud provider endpoint setup
+  remains CLI (`limnium provider add …`).
+* **Crash reporting** — consent toggle + scope documented; no uploader
+  exists in this build (by design: nothing is uploaded without an
+  explicit future opt-in uploader).

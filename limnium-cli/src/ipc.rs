@@ -272,6 +272,25 @@ pub enum Request {
         #[serde(default)]
         top_clusters: Option<usize>,
     },
+    /// Notification / alerting config plus the recent alert-center
+    /// records (#91).
+    Notifications,
+    /// Update the notification config. Omitted fields stay unchanged;
+    /// the reply mirrors [`Request::Notifications`].
+    NotificationsSet {
+        #[serde(default)]
+        add_webhook: Option<limnium_core::notify::WebhookConfig>,
+        #[serde(default)]
+        remove_webhook: Option<String>,
+        #[serde(default)]
+        clear_webhooks: Option<bool>,
+    },
+    /// Send a test alert through the configured webhooks (#91). `kind`
+    /// defaults to `test`; the reply carries per-webhook outcomes.
+    NotifyTest {
+        #[serde(default)]
+        kind: Option<String>,
+    },
     Shutdown,
 }
 
@@ -728,6 +747,66 @@ mod tests {
         let snapshot: Request =
             serde_json::from_str(r#"{"cmd":"space-snapshot"}"#).expect("space-snapshot defaults");
         assert!(matches!(snapshot, Request::SpaceSnapshot { seq: None, .. }));
+    }
+
+    #[test]
+    fn notification_requests_serialize_kebab_case_and_default_fields() {
+        let get: Request =
+            serde_json::from_str(r#"{"cmd":"notifications"}"#).expect("notifications get");
+        assert!(matches!(get, Request::Notifications));
+        let set: Request = serde_json::from_str(
+            r#"{"cmd":"notifications-set","add_webhook":{"url":"http://127.0.0.1:9/hook","events":["snapshot_failure"]}}"#,
+        )
+        .expect("minimal notifications-set");
+        match set {
+            Request::NotificationsSet {
+                add_webhook,
+                remove_webhook,
+                clear_webhooks,
+            } => {
+                let webhook = add_webhook.expect("add_webhook");
+                assert_eq!(webhook.url, "http://127.0.0.1:9/hook");
+                assert_eq!(
+                    webhook.events,
+                    vec![limnium_core::notify::AlertKind::SnapshotFailure]
+                );
+                assert!(webhook.enabled, "enabled defaults to true");
+                assert!(remove_webhook.is_none());
+                assert!(clear_webhooks.is_none());
+            }
+            other => panic!("expected NotificationsSet, got {other:?}"),
+        }
+        let clear: Request = serde_json::from_str(
+            r#"{"cmd":"notifications-set","remove_webhook":"http://h/x","clear_webhooks":true}"#,
+        )
+        .expect("remove + clear");
+        match clear {
+            Request::NotificationsSet {
+                add_webhook,
+                remove_webhook,
+                clear_webhooks,
+            } => {
+                assert!(add_webhook.is_none());
+                assert_eq!(remove_webhook.as_deref(), Some("http://h/x"));
+                assert_eq!(clear_webhooks, Some(true));
+            }
+            other => panic!("expected NotificationsSet, got {other:?}"),
+        }
+        let test: Request =
+            serde_json::from_str(r#"{"cmd":"notify-test"}"#).expect("notify test defaults");
+        match test {
+            Request::NotifyTest { kind } => assert!(kind.is_none()),
+            other => panic!("expected NotifyTest, got {other:?}"),
+        }
+        let test_kind: Request =
+            serde_json::from_str(r#"{"cmd":"notify-test","kind":"snapshot_failure"}"#)
+                .expect("notify test kind");
+        match test_kind {
+            Request::NotifyTest { kind } => {
+                assert_eq!(kind.as_deref(), Some("snapshot_failure"));
+            }
+            other => panic!("expected NotifyTest, got {other:?}"),
+        }
     }
 
     #[cfg(windows)]

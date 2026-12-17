@@ -1,0 +1,509 @@
+//! Shared first-run / setup helpers (#91): vault initialization,
+//! encryption identity setup, and direct `daemon.json` edits mirroring
+//! the CLI's direct (`limnium init`, `limnium key`, `limnium schedule`)
+//! commands.
+//!
+//! The GPUI onboarding wizard calls these functions so its actions are
+//! exactly the code paths the CLI uses — the GUI never carries a second
+//! implementation of vault or key logic. When `limniumd` is running the
+//! wizard still drives schedule/source edits over IPC; these helpers are
+//! the offline/direct path (CLI parity) used when no daemon is alive.
+
+use std::path::{Path, PathBuf};
+
+use limnium_core::vaultkeys::{
+    parse_public_key, KeyListing, RecipientIdentity, SigningIdentity, VaultKeyStore,
+};
+use limnium_core::{Result, Vault, VaultConfig, VaultError};
+
+use crate::config::{DaemonConfig, Source};
+
+/// `$HOME` (or `%USERPROFILE%`), falling back to `.` for bare tests.
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+/// Default recipient identity file created by the onboarding wizard.
+#[must_use]
+pub fn default_identity_path() -> PathBuf {
+    home_dir()
+        .join(".limnium")
+        .join("keys")
+        .join("identity.json")
+}
+
+/// Default manifest-signing key file created by the onboarding wizard.
+#[must_use]
+pub fn default_signing_key_path() -> PathBuf {
+    home_dir().join(".limnium").join("keys").join("signing.pem")
+}
+
+/// True when `vault_dir` holds an initialized vault (the product
+/// catalog written by `Vault::open` / `limnium init`).
+#[must_use]
+pub fn vault_initialized(vault_dir: &Path) -> bool {
+    vault_dir.join("catalog.json").is_file()
+}
+
+/// Initialize (or open) the vault and write the default `vault.toml`
+/// when it is missing — the body of `limnium init` shared with the
+/// onboarding wizard. When `recipients` are given the new vault master
+/// key is wrapped to each recipient public key (hex).
+///
+/// # Errors
+///
+/// Returns an error for an invalid recipient key, an already-keyed
+/// vault, or a vault/filesystem failure.
+pub fn init_vault(vault_dir: &Path, recipients: &[String]) -> Result<serde_json::Value> {
+    let vault = Vault::open(vault_dir)?;
+    let config = VaultConfig::init_if_missing(vault_dir)?;
+    let mut report = serde_json::json!({
+        "dir": vault.dir().to_string_lossy(),
+        "snapshots": vault.snapshots().len(),
+        "config": config,
+    });
+    if !recipients.is_empty() {
+        let mut public_keys = Vec::with_capacity(recipients.len());
+        for recipient in recipients {
+            public_keys.push(parse_public_key(recipient)?);
+        }
+        let init = VaultKeyStore::new(vault.dir()).init(&public_keys, limnium_core::now_ms())?;
+        report["key_recipients"] = serde_json::json!(init.recipients.len());
+        report["generation"] = serde_json::json!(init.generation);
+    }
+    Ok(report)
+}
+
+/// Public key metadata for the vault's key state (never key material).
+///
+/// # Errors
+///
+/// Returns an error when the key state or an envelope is malformed.
+pub fn encryption_status(vault_dir: &Path) -> Result<KeyListing> {
+    VaultKeyStore::new(vault_dir).list()
+}
+
+/// Best-effort "does the vault have encryption keys?" probe for UI
+/// status text.
+#[must_use]
+pub fn encryption_enabled(vault_dir: &Path) -> bool {
+    VaultKeyStore::new(vault_dir)
+        .list()
+        .is_ok_and(|listing| listing.enabled)
+}
+
+/// Generate a fresh X25519 recipient identity and save it to `out`.
+/// Refuses to overwrite an existing identity file (identities are the
+/// only way to unlock the vault — never clobber one).
+///
+/// # Errors
+///
+/// Returns an error when `out` already exists or generation/saving
+/// fails.
+pub fn create_recipient_identity(out: &Path) -> Result<String> {
+    if out.exists() {
+        return Err(VaultError::Corrupt(format!(
+            "identity file already exists: {} (choose another path or import it)",
+            out.display()
+        )));
+    }
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let identity = RecipientIdentity::generate()?;
+    identity.save(out)?;
+    Ok(identity.public_key_hex())
+}
+
+/// Enable encryption on a fresh vault (or configure the daemon for an
+/// already-keyed vault) from an identity file, then record the identity
+/// path in `daemon.json` so `limniumd` can unlock the vault.
+///
+/// * No key state yet → wraps a fresh master key to this identity.
+/// * The identity is already a recipient → idempotent; just records
+///   `identity_key`.
+/// * Vault already keyed with a different recipient → error: adding a
+///   new recipient needs an existing recipient identity (the CLI's
+///   `limnium key add <public> --identity <existing>` flow).
+///
+/// # Errors
+///
+/// Returns an error for an unreadable identity, a key-store failure, or
+/// the already-encrypted-different-recipient case.
+pub fn enable_encryption_with_identity_file(
+    vault_dir: &Path,
+    identity_path: &Path,
+) -> Result<serde_json::Value> {
+    let identity = RecipientIdentity::load(identity_path)?;
+    let public = identity.public_key();
+    let public_hex = identity.public_key_hex();
+    let store = VaultKeyStore::new(vault_dir);
+    let listing = store.list()?;
+    let (initialized, added) = if !listing.enabled {
+        store.init(&[public], limnium_core::now_ms())?;
+        (true, true)
+    } else if listing
+        .recipients
+        .iter()
+        .any(|recipient| recipient.recipient == public_hex)
+    {
+        (false, false)
+    } else {
+        return Err(VaultError::Corrupt(
+            "vault already has encryption keys; importing a different recipient requires an \
+             existing recipient identity — use `limnium key add <public-key> --identity <file>`"
+                .to_string(),
+        ));
+    };
+    let mut config = DaemonConfig::load(vault_dir)?;
+    config.set_identity_key(Some(identity_path.to_path_buf()));
+    config.save(vault_dir)?;
+    let after = store.list()?;
+    Ok(serde_json::json!({
+        "public_key": public_hex,
+        "recipient_id": limnium_core::vaultkeys::recipient_id(&public),
+        "identity_file": identity_path.to_string_lossy(),
+        "initialized": initialized,
+        "added": added,
+        "generation": after.generation,
+        "recipients": after.recipients.len(),
+    }))
+}
+
+/// Generate a fresh Ed25519 manifest-signing identity and save its
+/// PKCS#8 PEM to `out`. Refuses to overwrite an existing key file.
+///
+/// # Errors
+///
+/// Returns an error when `out` already exists or generation/saving
+/// fails.
+pub fn create_signing_identity(out: &Path) -> Result<String> {
+    if out.exists() {
+        return Err(VaultError::Corrupt(format!(
+            "signing key file already exists: {} (choose another path)",
+            out.display()
+        )));
+    }
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let identity = SigningIdentity::generate()?;
+    identity.save_pem(out)?;
+    Ok(identity.public_key_hex())
+}
+
+/// Validate a manifest-signing key file and record it as the daemon's
+/// `signing_key`.
+///
+/// # Errors
+///
+/// Returns an error when the key file cannot be loaded or the config
+/// cannot be saved.
+pub fn set_signing_key(vault_dir: &Path, path: &Path) -> Result<()> {
+    SigningIdentity::load(path)?;
+    let mut config = DaemonConfig::load(vault_dir)?;
+    config.set_signing_key(Some(path.to_path_buf()));
+    config.save(vault_dir)?;
+    Ok(())
+}
+
+/// Partial update to the daemon's direct `daemon.json` schedule config
+/// (the body of `limnium schedule` without `--daemon`, shared with the
+/// onboarding wizard).
+#[derive(Clone, Debug, Default)]
+pub struct ScheduleUpdate<'a> {
+    pub rpo_secs: Option<u64>,
+    pub source: Option<&'a Path>,
+    pub remove_source: Option<&'a Path>,
+    pub signing_key: Option<&'a Path>,
+    pub identity_key: Option<&'a Path>,
+}
+
+/// Apply and persist a partial schedule update.
+///
+/// # Errors
+///
+/// Returns an error for an uninitialized vault, zero RPO, unreadable
+/// signing/identity keys, removing an unconfigured source, removing the
+/// last source, or a config save failure.
+pub fn apply_schedule_update(
+    vault_dir: &Path,
+    update: &ScheduleUpdate<'_>,
+) -> Result<DaemonConfig> {
+    if !vault_initialized(vault_dir) {
+        return Err(VaultError::NotAVault(
+            vault_dir.to_string_lossy().to_string(),
+        ));
+    }
+    let mut config = DaemonConfig::load(vault_dir)?;
+    if let Some(secs) = update.rpo_secs {
+        if secs == 0 {
+            return Err(VaultError::Corrupt(
+                "rpo_secs must be greater than zero".to_string(),
+            ));
+        }
+        config.set_rpo(secs);
+    }
+    if let Some(path) = update.signing_key {
+        SigningIdentity::load(path)?;
+        config.set_signing_key(Some(path.to_path_buf()));
+    }
+    if let Some(path) = update.identity_key {
+        RecipientIdentity::load(path)?;
+        config.set_identity_key(Some(path.to_path_buf()));
+    }
+    let had_remove = update.remove_source.is_some();
+    if let Some(remove) = update.remove_source {
+        let canonical = std::fs::canonicalize(remove).unwrap_or_else(|_| remove.to_path_buf());
+        let before = config.sources.len();
+        config
+            .sources
+            .retain(|source| source.path != canonical && source.path != *remove);
+        if config.sources.len() == before {
+            return Err(VaultError::Corrupt(format!(
+                "source not configured: {}",
+                remove.display()
+            )));
+        }
+    }
+    if let Some(src) = update.source {
+        let canonical = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+        let tag = canonical.file_name().map_or_else(
+            || "auto".to_string(),
+            |name| name.to_string_lossy().to_string(),
+        );
+        let entry = Source {
+            path: canonical,
+            tag,
+        };
+        if let Some(existing) = config.sources.iter_mut().find(|s| s.path == entry.path) {
+            existing.tag = entry.tag;
+        } else {
+            config.sources.push(entry);
+        }
+    }
+    if had_remove && config.sources.is_empty() {
+        return Err(VaultError::Corrupt(
+            "cannot remove the last configured source".to_string(),
+        ));
+    }
+    config.save(vault_dir)?;
+    Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-setup-test-{}-{name}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn init_vault_initializes_and_is_idempotent() {
+        let root = temp_dir("init");
+        let vault = root.join("vault");
+        assert!(!vault_initialized(&vault));
+        let report = init_vault(&vault, &[]).expect("init");
+        assert_eq!(report["snapshots"], 0);
+        assert!(vault_initialized(&vault));
+        assert!(vault.join("vault.toml").is_file());
+        // Second init keeps the existing config and does not re-key.
+        let config_before = std::fs::read_to_string(vault.join("vault.toml")).expect("toml");
+        let again = init_vault(&vault, &[]).expect("init again");
+        assert!(again.get("key_recipients").is_none());
+        assert_eq!(
+            std::fs::read_to_string(vault.join("vault.toml")).expect("toml"),
+            config_before
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recipient_identity_creation_and_encryption_setup() {
+        let root = temp_dir("encryption");
+        let vault = root.join("vault");
+        init_vault(&vault, &[]).expect("init");
+        assert!(!encryption_enabled(&vault));
+        assert!(!encryption_status(&vault).expect("status").enabled);
+
+        let identity_path = root.join("keys").join("identity.json");
+        let public = create_recipient_identity(&identity_path).expect("create identity");
+        assert_eq!(public.len(), 64);
+        assert!(identity_path.is_file());
+        // Never clobber an existing identity.
+        let err = create_recipient_identity(&identity_path).expect_err("exists");
+        assert!(err.to_string().contains("already exists"), "{err}");
+
+        let report = enable_encryption_with_identity_file(&vault, &identity_path).expect("enable");
+        assert_eq!(report["initialized"], true);
+        assert_eq!(report["added"], true);
+        assert_eq!(report["recipients"], 1);
+        assert_eq!(report["public_key"], public);
+        assert!(encryption_enabled(&vault));
+        let listing = encryption_status(&vault).expect("listing");
+        assert!(listing.enabled);
+        assert_eq!(listing.recipients.len(), 1);
+        assert_eq!(listing.recipients[0].recipient, public);
+
+        // daemon.json records the identity path for the daemon.
+        let config = DaemonConfig::load(&vault).expect("config");
+        assert_eq!(
+            config.identity_key.as_deref(),
+            Some(identity_path.as_path())
+        );
+
+        // Same identity again is an idempotent no-op.
+        let again =
+            enable_encryption_with_identity_file(&vault, &identity_path).expect("idempotent");
+        assert_eq!(again["initialized"], false);
+        assert_eq!(again["added"], false);
+        assert_eq!(again["recipients"], 1);
+
+        // A different identity cannot be added without an existing recipient.
+        let other_path = root.join("keys").join("other.json");
+        create_recipient_identity(&other_path).expect("other identity");
+        let err = enable_encryption_with_identity_file(&vault, &other_path)
+            .expect_err("different recipient refused");
+        assert!(
+            err.to_string().contains("already has encryption keys"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn init_vault_with_recipient_hex_wraps_the_master_key() {
+        let root = temp_dir("init-recipient");
+        let vault = root.join("vault");
+        let identity_path = root.join("identity.json");
+        let public = create_recipient_identity(&identity_path).expect("identity");
+        let report =
+            init_vault(&vault, std::slice::from_ref(&public)).expect("init with recipient");
+        assert_eq!(report["key_recipients"], 1);
+        assert_eq!(report["generation"], 1);
+        let err = init_vault(&vault, &[public]).expect_err("already keyed");
+        assert!(
+            err.to_string().contains("already has encryption keys"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn signing_key_generation_and_config() {
+        let root = temp_dir("signing");
+        let vault = root.join("vault");
+        init_vault(&vault, &[]).expect("init");
+        let path = root.join("keys").join("signing.pem");
+        let public = create_signing_identity(&path).expect("generate signing key");
+        assert_eq!(public.len(), 64);
+        let err = create_signing_identity(&path).expect_err("no clobber");
+        assert!(err.to_string().contains("already exists"), "{err}");
+        set_signing_key(&vault, &path).expect("set signing key");
+        let config = DaemonConfig::load(&vault).expect("config");
+        assert_eq!(config.signing_key.as_deref(), Some(path.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn schedule_update_adds_sources_and_rpo_and_validates() {
+        let root = temp_dir("schedule");
+        let vault = root.join("vault");
+        let src_a = root.join("src-a");
+        let src_b = root.join("src-b");
+        std::fs::create_dir_all(&src_a).expect("src a");
+        std::fs::create_dir_all(&src_b).expect("src b");
+        // Uninitialized vault is refused.
+        let err = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                rpo_secs: Some(300),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect_err("not a vault");
+        assert!(err.to_string().contains("not a Limnium vault"), "{err}");
+
+        init_vault(&vault, &[]).expect("init");
+        let config = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                rpo_secs: Some(900),
+                source: Some(&src_a),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect("update");
+        assert_eq!(config.rpo_secs, 900);
+        assert_eq!(config.sources.len(), 1);
+        assert_eq!(
+            config.sources[0].path,
+            std::fs::canonicalize(&src_a).expect("canon")
+        );
+        let loaded = DaemonConfig::load(&vault).expect("reload");
+        assert_eq!(loaded.rpo_secs, 900);
+        assert_eq!(loaded.sources.len(), 1);
+
+        // Add a second source; removing the last source is refused.
+        apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                source: Some(&src_b),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect("add second");
+        let err = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                remove_source: Some(&src_a),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect("remove first");
+        assert_eq!(err.sources.len(), 1);
+        let err = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                remove_source: Some(&src_b),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect_err("cannot remove the last source");
+        assert!(err.to_string().contains("last configured source"), "{err}");
+        let err = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                remove_source: Some(&root.join("missing")),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect_err("missing source");
+        assert!(err.to_string().contains("source not configured"), "{err}");
+        let err = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                rpo_secs: Some(0),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect_err("zero rpo");
+        assert!(err.to_string().contains("greater than zero"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

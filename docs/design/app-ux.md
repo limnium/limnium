@@ -497,10 +497,22 @@ and the sunburst centre control is 76 pt.
 | Settings — retention (read-only) | `limnium retention`, `limnium prune --dry-run` |
 | Settings — providers / costs | `limnium costs` |
 | Settings — vault / daemon | `limnium status`, `limnium daemon status` |
+| First-run onboarding — vault init/open | `limnium init [--recipient <hex>]` |
+| First-run onboarding — sources / RPO | `limnium schedule --source <dir> --rpo <literal>` (or `--daemon schedule …` when connected) |
+| First-run onboarding — encryption identity / signing key | `limnium key generate [--out]`, `limnium key generate-signing [--out]`, `limnium key add <pub> --identity <file>`, `limnium schedule --signing-key <pem>` |
+| Settings — encryption & keys (read-only) | `limnium key list` |
+| Settings — alert webhooks / test | `limnium notify [--list] [--webhook URL [--events …]] [--remove-webhook URL] [--clear] [--test [--event KIND]]` |
+| Settings — Help & diagnostics export / log view | `limnium diagnostics [--out <file\|dir>] [--json] [--log-lines N]` |
 
 Every GUI action goes through a daemon request that the CLI also
 issues: `Backup`, `CancelBackup`, `Restore`, `Schedule` /
-`ScheduleSet` (#26). There is no GUI-only mutation.
+`ScheduleSet`, plus `Notifications` / `NotificationsSet` /
+`NotifyTest` for alerting (#91). There is no GUI-only mutation. When
+`limniumd` is offline, the onboarding wizard's vault init / key setup
+and direct `daemon.json` edits call the same `limnium_cli::setup`
+helpers as the CLI's direct (`limnium init`, `limnium key …`,
+`limnium schedule`) paths — verified parity, not a second
+implementation.
 
 ## 8. Implementation phases (GPUI)
 
@@ -529,3 +541,37 @@ Ctrl fallback) screen navigation, Tab focus order, visible focus states,
 Esc dismissal, the 28 pt hit-target floor and the contrast audit (§6).
 Human visual/pixel review is issue #60; GPUI
 Windows/Linux maturity remains a platform follow-up.
+
+**Onboarding, alerting, diagnostics wiring** (#91, #107): the GPUI app
+opens a first-run **onboarding wizard** (vault init/open → sources →
+RPO schedule → encryption identity / signing key → providers
+placeholder → finish) when onboarding has not been completed or the
+vault is missing/uninitialized; completion, skip, and the chosen vault
+path persist in app-local settings (`~/.limnium/app-settings.json`,
+override with `$LIMNIUM_APP_PREFS`). With `limniumd` connected, source
+and RPO edits use `Request::ScheduleSet`; offline they use the shared
+`limnium_cli::setup::apply_schedule_update` direct path and say plainly
+that changes apply when the daemon starts. Settings gains **Alerts &
+notifications** (webhook add/remove, Send Test Alert, recent in-app
+alert history; `limnium notify` CLI twin over the new
+`Notifications` / `NotificationsSet` / `NotifyTest` IPC requests; the
+daemon raises `snapshot_success`, `snapshot_failure`, `at_risk`,
+`low_space`, and `audit_anomaly` alerts, with opt-in `http://` webhooks
+over the std-only HTTP client and redacted URL labels everywhere),
+**Encryption & keys** (read-only status), and **Help & diagnostics**
+(Export Diagnostics via the native `prompt_for_new_path` save panel →
+existing `limnium diagnostics` bundle collector/writer, in-app redacted
+log/error viewer with Refresh and Copy Redacted Logs, opt-in
+crash-reporting consent defaulting off with no uploader). See
+[../onboarding-alerts-diagnostics.md](../onboarding-alerts-diagnostics.md)
+for the support workflow, manual checklist, and acceptance gaps.
+
+**GPUI 0.2.2 API limits (documented, not faked)**: the pinned GPUI has
+no public menu-bar extra / status-item / system-tray API (an internal
+macOS `StatusItem` module exists but is unexported) and no notification
+API; posting OS notifications would require unsafe Objective-C FFI or a
+subprocess, both disallowed in product paths. The shipped fallback is
+the status-bar sentence with live snapshot progress (`Backing up ·
+N / M files`), the Overview quick actions, the in-app alert history,
+and daemon webhook alerts; other OSes degrade to the same shell and the
+CLI/daemon path is cross-platform.
