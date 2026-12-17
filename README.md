@@ -378,6 +378,34 @@ polling before ranged GETs. `https://` endpoints require TLS
 termination in a local proxy/gateway in this pass (documented gap).
 Details and examples: [`docs/providers.md`](docs/providers.md).
 
+### Ransomware detection, WORM/Object Lock, and holds (#115)
+
+`limnium anomalies` scans snapshot deltas for mass modification,
+deletion, rename, extension changes, entropy spikes, and rapid churn,
+pins pre-incident recovery points as legal holds, and can safe-restore
+and scan a clean target. `limniumd` runs the same scan automatically
+after every snapshot, raises an `audit_anomaly` alert (persisted in
+`alerts.json` and delivered to subscribed webhooks) before retention
+prunes, and pins the pre-incident snapshot.
+
+Object Lock is enforced on S3-compatible providers: `provider sync` and
+`provider place` configure the bucket (if needed) with
+`Get/PutObjectLockConfiguration`, apply `PutObjectRetention` for every
+locked slab, and mirror the lock into a tamper-evident, optionally
+Ed25519-signed BLAKE3 audit chain in `worm-lock.json`; prune and GC
+refuse locked objects before mutation.
+
+```sh
+limnium anomalies --json                 # scan + pin + WORM audit
+limnium hold list                        # daemon.json legal holds
+limnium hold add 1 2 --dry-run --json    # show what would be held
+limnium hold remove 2 --json             # release a hold
+limnium worm audit --json                # policy + locks + chain summary
+limnium worm verify --require-signature --json
+```
+
+Details and prerequisites: [`docs/ransomware.md`](docs/ransomware.md).
+
 ### Read-only WebDAV snapshot mount and transfer limits (#97)
 
 `limnium serve --webdav` exposes every snapshot and every recorded file

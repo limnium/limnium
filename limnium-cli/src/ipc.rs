@@ -353,6 +353,18 @@ pub enum Request {
         #[serde(default)]
         write: bool,
     },
+    /// List legal holds on snapshots (`daemon.json` `retention.hold`).
+    Holds,
+    /// Add/remove legal holds on snapshots (#115). Dry-run reports the
+    /// change without writing.
+    HoldsSet {
+        #[serde(default)]
+        add: Vec<u64>,
+        #[serde(default)]
+        remove: Vec<u64>,
+        #[serde(default)]
+        dry_run: bool,
+    },
     Shutdown,
 }
 

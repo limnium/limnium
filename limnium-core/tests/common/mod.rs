@@ -53,12 +53,27 @@ struct MultipartUpload {
     bucket: String,
     key: String,
     object_class: Option<String>,
+    lock_mode: Option<String>,
+    lock_until_ms: Option<u64>,
     parts: BTreeMap<u32, Vec<u8>>,
 }
 
 #[derive(Default)]
 struct RestoreState {
     polls_remaining: u32,
+}
+
+#[derive(Clone, Debug)]
+struct MockRetention {
+    mode: String,
+    retain_until_ms: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MockBucketLock {
+    enabled: bool,
+    default_mode: Option<String>,
+    default_days: Option<u32>,
 }
 
 struct MockState {
@@ -72,6 +87,10 @@ struct MockState {
     next_upload_id: u64,
     requests: Vec<RecordedRequest>,
     fail_next: VecDeque<u16>,
+    bucket_lock: BTreeMap<String, MockBucketLock>,
+    retentions: BTreeMap<(String, String), MockRetention>,
+    legal_holds: BTreeMap<(String, String), bool>,
+    clock_ms: Option<u64>,
 }
 
 /// Handle to a running mock S3 server.
@@ -96,6 +115,10 @@ impl MockS3 {
             next_upload_id: 0,
             requests: Vec::new(),
             fail_next: VecDeque::new(),
+            bucket_lock: BTreeMap::new(),
+            retentions: BTreeMap::new(),
+            legal_holds: BTreeMap::new(),
+            clock_ms: None,
         }));
         let thread_state = Arc::clone(&state);
         thread::spawn(move || {
@@ -200,11 +223,66 @@ impl MockS3 {
 
     /// Remove an object (test setup/breakage).
     pub fn remove_object(&self, bucket: &str, key: &str) {
+        let mut state = self.state.lock().expect("mock state");
+        state.objects.remove(&(bucket.to_string(), key.to_string()));
+        state
+            .retentions
+            .remove(&(bucket.to_string(), key.to_string()));
+        state
+            .legal_holds
+            .remove(&(bucket.to_string(), key.to_string()));
+    }
+
+    /// Enable Object Lock on a bucket (the equivalent of creating the
+    /// bucket with Object Lock enabled).
+    pub fn enable_object_lock(&self, bucket: &str) {
+        let mut state = self.state.lock().expect("mock state");
+        state.buckets.insert(bucket.to_string());
+        state.bucket_lock.insert(
+            bucket.to_string(),
+            MockBucketLock {
+                enabled: true,
+                default_mode: None,
+                default_days: None,
+            },
+        );
+    }
+
+    /// Bucket has Object Lock enabled.
+    pub fn object_lock_enabled(&self, bucket: &str) -> bool {
         self.state
             .lock()
             .expect("mock state")
-            .objects
-            .remove(&(bucket.to_string(), key.to_string()));
+            .bucket_lock
+            .get(bucket)
+            .is_some_and(|lock| lock.enabled)
+    }
+
+    /// Configured provider retention for an object.
+    pub fn object_retention(&self, bucket: &str, key: &str) -> Option<(String, u64)> {
+        self.state
+            .lock()
+            .expect("mock state")
+            .retentions
+            .get(&(bucket.to_string(), key.to_string()))
+            .map(|retention| (retention.mode.clone(), retention.retain_until_ms))
+    }
+
+    /// Legal-hold state for an object (`false` when unset).
+    pub fn object_legal_hold(&self, bucket: &str, key: &str) -> bool {
+        self.state
+            .lock()
+            .expect("mock state")
+            .legal_holds
+            .get(&(bucket.to_string(), key.to_string()))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Freeze the mock server's clock (unix ms) for deterministic
+    /// retention-expiry checks.
+    pub fn set_clock_ms(&self, ms: u64) {
+        self.state.lock().expect("mock state").clock_ms = Some(ms);
     }
 }
 
@@ -338,6 +416,8 @@ fn dispatch(
         .find(|(name, _)| name == "uploadId")
         .map(|(_, value)| value.clone());
     let has_restore = request.query.iter().any(|(name, _)| name == "restore");
+    let has_retention = request.query.iter().any(|(name, _)| name == "retention");
+    let has_legal_hold = request.query.iter().any(|(name, _)| name == "legal-hold");
 
     match request.method.as_str() {
         "POST" if has_uploads => {
@@ -349,6 +429,12 @@ fn dispatch(
                     bucket: bucket.clone(),
                     key: key.clone(),
                     object_class: request.header("x-amz-storage-class").map(str::to_string),
+                    lock_mode: request
+                        .header("x-amz-object-lock-mode")
+                        .map(|value| value.trim().to_ascii_uppercase()),
+                    lock_until_ms: request
+                        .header("x-amz-object-lock-retain-until-date")
+                        .and_then(parse_retain_until_ms),
                     parts: BTreeMap::new(),
                 },
             );
@@ -412,6 +498,15 @@ fn dispatch(
                     .object_classes
                     .insert((upload.bucket.clone(), upload.key.clone()), class);
             }
+            if let (Some(mode), Some(until)) = (upload.lock_mode, upload.lock_until_ms) {
+                state.retentions.insert(
+                    (upload.bucket.clone(), upload.key.clone()),
+                    MockRetention {
+                        mode,
+                        retain_until_ms: until,
+                    },
+                );
+            }
             let body = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
                  <CompleteMultipartUploadResult><Bucket>{}</Bucket><Key>{}</Key>\
@@ -451,7 +546,214 @@ fn dispatch(
             }
             respond(stream, 202, headers, &[])
         }
+        "PUT" if has_retention => {
+            if !state
+                .bucket_lock
+                .get(&bucket)
+                .is_some_and(|lock| lock.enabled)
+            {
+                return respond(
+                    stream,
+                    400,
+                    vec![],
+                    &error_xml(
+                        "InvalidRequest",
+                        "Bucket is missing Object Lock Configuration",
+                    ),
+                );
+            }
+            if !state.objects.contains_key(&(bucket.clone(), key.clone())) {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml("NoSuchKey", "The specified key does not exist."),
+                );
+            }
+            let Some(mode) = lock_mode_from(request) else {
+                return respond(
+                    stream,
+                    400,
+                    vec![],
+                    &error_xml("InvalidRequest", "missing object-lock mode"),
+                );
+            };
+            let Some(retain_until_ms) = retain_until_from(request) else {
+                return respond(
+                    stream,
+                    400,
+                    vec![],
+                    &error_xml("InvalidRequest", "missing or invalid RetainUntilDate"),
+                );
+            };
+            if mode != "GOVERNANCE" && mode != "COMPLIANCE" {
+                return respond(
+                    stream,
+                    400,
+                    vec![],
+                    &error_xml("InvalidRequest", "invalid object-lock mode"),
+                );
+            }
+            if let Some(existing) = state.retentions.get(&(bucket.clone(), key.clone())) {
+                if existing.mode == "COMPLIANCE" && retain_until_ms < existing.retain_until_ms {
+                    return respond(
+                        stream,
+                        400,
+                        vec![],
+                        &error_xml(
+                            "InvalidRequest",
+                            "cannot shorten a COMPLIANCE retention period",
+                        ),
+                    );
+                }
+            }
+            state.retentions.insert(
+                (bucket.clone(), key.clone()),
+                MockRetention {
+                    mode,
+                    retain_until_ms,
+                },
+            );
+            respond(stream, 200, vec![], &[])
+        }
+        "GET" if has_retention => {
+            if !state.objects.contains_key(&(bucket.clone(), key.clone())) {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml("NoSuchKey", "The specified key does not exist."),
+                );
+            }
+            let Some(retention) = state.retentions.get(&(bucket.clone(), key.clone())) else {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml(
+                        "NoSuchObjectLockConfiguration",
+                        "the object has no retention configured",
+                    ),
+                );
+            };
+            let body = format!(
+                "<Retention xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                 <Mode>{}</Mode><RetainUntilDate>{}</RetainUntilDate></Retention>",
+                xml_escape(&retention.mode),
+                format_retain_until(retention.retain_until_ms)
+            );
+            respond(stream, 200, vec![], body.as_bytes())
+        }
+        "PUT" if has_legal_hold => {
+            if !state
+                .bucket_lock
+                .get(&bucket)
+                .is_some_and(|lock| lock.enabled)
+            {
+                return respond(
+                    stream,
+                    400,
+                    vec![],
+                    &error_xml(
+                        "InvalidRequest",
+                        "Bucket is missing Object Lock Configuration",
+                    ),
+                );
+            }
+            if !state.objects.contains_key(&(bucket.clone(), key.clone())) {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml("NoSuchKey", "The specified key does not exist."),
+                );
+            }
+            let status = request
+                .header("x-amz-object-lock-legal-hold")
+                .map(str::to_string)
+                .or_else(|| xml_value(&request.body, "Status"));
+            let hold = match status.as_deref() {
+                Some("ON" | "on") => true,
+                Some("OFF" | "off") => false,
+                _ => {
+                    return respond(
+                        stream,
+                        400,
+                        vec![],
+                        &error_xml("InvalidRequest", "invalid legal-hold status"),
+                    )
+                }
+            };
+            state
+                .legal_holds
+                .insert((bucket.clone(), key.clone()), hold);
+            respond(stream, 200, vec![], &[])
+        }
+        "GET" if has_legal_hold => {
+            if !state.objects.contains_key(&(bucket.clone(), key.clone())) {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml("NoSuchKey", "The specified key does not exist."),
+                );
+            }
+            let status = if state
+                .legal_holds
+                .get(&(bucket.clone(), key.clone()))
+                .copied()
+                .unwrap_or(false)
+            {
+                "ON"
+            } else {
+                "OFF"
+            };
+            let body = format!(
+                "<LegalHold xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                 <Status>{status}</Status></LegalHold>"
+            );
+            respond(stream, 200, vec![], body.as_bytes())
+        }
         "PUT" => {
+            let lock_mode = request.header("x-amz-object-lock-mode").map(str::to_string);
+            let lock_until = request
+                .header("x-amz-object-lock-retain-until-date")
+                .and_then(parse_retain_until_ms);
+            if lock_mode.is_some()
+                || request
+                    .header("x-amz-object-lock-retain-until-date")
+                    .is_some()
+            {
+                if !state
+                    .bucket_lock
+                    .get(&bucket)
+                    .is_some_and(|lock| lock.enabled)
+                {
+                    return respond(
+                        stream,
+                        400,
+                        vec![],
+                        &error_xml(
+                            "InvalidRequest",
+                            "Bucket is missing Object Lock Configuration",
+                        ),
+                    );
+                }
+                if lock_mode.is_none() || lock_until.is_none() {
+                    return respond(
+                        stream,
+                        400,
+                        vec![],
+                        &error_xml(
+                            "InvalidRequest",
+                            "missing object-lock mode or retention date",
+                        ),
+                    );
+                }
+            }
+            if let Some(error) = locked_object_error(state, &bucket, &key) {
+                return respond(stream, 403, vec![], &error);
+            }
             state.buckets.insert(bucket.clone());
             state
                 .objects
@@ -462,6 +764,17 @@ fn dispatch(
                     .insert((bucket.clone(), key.clone()), class.to_string());
             } else {
                 state.object_classes.remove(&(bucket.clone(), key.clone()));
+            }
+            if let (Some(mode), Some(retain_until_ms)) = (lock_mode, lock_until) {
+                state.retentions.insert(
+                    (bucket.clone(), key.clone()),
+                    MockRetention {
+                        mode: mode.to_ascii_uppercase(),
+                        retain_until_ms,
+                    },
+                );
+            } else {
+                state.retentions.remove(&(bucket.clone(), key.clone()));
             }
             let etag = format!("\"object-{}\"", request.body.len());
             respond(stream, 200, vec![("ETag".to_string(), etag)], &[])
@@ -534,9 +847,14 @@ fn dispatch(
             respond_head(stream, 200, object.len(), headers)
         }
         "DELETE" => {
+            if let Some(error) = locked_object_error(state, &bucket, &key) {
+                return respond(stream, 403, vec![], &error);
+            }
             state.objects.remove(&(bucket.clone(), key.clone()));
             state.object_classes.remove(&(bucket.clone(), key.clone()));
             state.restores.remove(&(bucket.clone(), key.clone()));
+            state.retentions.remove(&(bucket.clone(), key.clone()));
+            state.legal_holds.remove(&(bucket.clone(), key.clone()));
             respond(stream, 204, vec![], &[])
         }
         _ => respond(
@@ -564,13 +882,68 @@ fn is_archive_state(state: &MockState, bucket: &str, key: &str) -> bool {
         .is_none_or(|restore| restore.polls_remaining != 0)
 }
 
+#[allow(clippy::too_many_lines)]
 fn dispatch_bucket(
     stream: &mut TcpStream,
     state: &mut MockState,
     request: &RecordedRequest,
     bucket: &str,
 ) -> std::io::Result<()> {
+    let has_object_lock = request.query.iter().any(|(name, _)| name == "object-lock");
     match request.method.as_str() {
+        "PUT" if has_object_lock => {
+            if !state.buckets.contains(bucket) && !state.bucket_lock.contains_key(bucket) {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml("NoSuchBucket", "The specified bucket does not exist."),
+                );
+            }
+            let enabled = xml_value(&request.body, "ObjectLockEnabled")
+                .is_some_and(|value| value.eq_ignore_ascii_case("Enabled"));
+            let lock = state.bucket_lock.entry(bucket.to_string()).or_default();
+            lock.enabled = enabled;
+            lock.default_mode = xml_value(&request.body, "Mode").map(|m| m.to_ascii_uppercase());
+            lock.default_days =
+                xml_value(&request.body, "Days").and_then(|value| value.parse::<u32>().ok());
+            state.buckets.insert(bucket.to_string());
+            respond(stream, 200, vec![], &[])
+        }
+        "GET" if has_object_lock => {
+            if !state.buckets.contains(bucket) && !state.bucket_lock.contains_key(bucket) {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml("NoSuchBucket", "The specified bucket does not exist."),
+                );
+            }
+            let Some(lock) = state.bucket_lock.get(bucket).filter(|lock| lock.enabled) else {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml(
+                        "ObjectLockConfigurationNotFoundError",
+                        "Object Lock configuration does not exist for this bucket",
+                    ),
+                );
+            };
+            let mut body = String::from(
+                "<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                 <ObjectLockEnabled>Enabled</ObjectLockEnabled>",
+            );
+            if let (Some(mode), Some(days)) = (&lock.default_mode, lock.default_days) {
+                let _ = write!(
+                    body,
+                    "<Rule><DefaultRetention><Mode>{}</Mode><Days>{days}</Days></DefaultRetention></Rule>",
+                    xml_escape(mode)
+                );
+            }
+            body.push_str("</ObjectLockConfiguration>");
+            respond(stream, 200, vec![], body.as_bytes())
+        }
         "PUT" => {
             state.buckets.insert(bucket.to_string());
             respond(stream, 200, vec![], &[])
@@ -634,6 +1007,127 @@ fn parse_range(value: &str, total: u64) -> Option<(u64, u64)> {
         return None;
     }
     Some((start, end.min(total.saturating_sub(1))))
+}
+
+fn xml_value(body: &[u8], tag: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)?;
+    Some(text[start..start + end].trim().to_string())
+}
+
+fn lock_mode_from(request: &RecordedRequest) -> Option<String> {
+    request
+        .header("x-amz-object-lock-mode")
+        .map(|value| value.trim().to_ascii_uppercase())
+        .or_else(|| xml_value(&request.body, "Mode").map(|m| m.to_ascii_uppercase()))
+}
+
+fn retain_until_from(request: &RecordedRequest) -> Option<u64> {
+    request
+        .header("x-amz-object-lock-retain-until-date")
+        .map(str::to_string)
+        .or_else(|| xml_value(&request.body, "RetainUntilDate"))
+        .and_then(|value| parse_retain_until_ms(&value))
+}
+
+fn mock_now_ms(state: &MockState) -> u64 {
+    state.clock_ms.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis() as u64)
+    })
+}
+
+fn locked_object_error(state: &MockState, bucket: &str, key: &str) -> Option<Vec<u8>> {
+    let key_pair = (bucket.to_string(), key.to_string());
+    if state.legal_holds.get(&key_pair).copied().unwrap_or(false) {
+        return Some(error_xml(
+            "AccessDenied",
+            "object is under an Object Lock legal hold",
+        ));
+    }
+    if let Some(retention) = state.retentions.get(&key_pair) {
+        if retention.retain_until_ms > mock_now_ms(state) {
+            return Some(error_xml(
+                "AccessDenied",
+                &format!(
+                    "object is protected by Object Lock ({}) until {}",
+                    retention.mode,
+                    format_retain_until(retention.retain_until_ms)
+                ),
+            ));
+        }
+    }
+    None
+}
+
+fn format_retain_until(ms: u64) -> String {
+    let total_secs = ms / 1_000;
+    let millis = ms % 1_000;
+    let days = i64::try_from(total_secs / 86_400).unwrap_or(i64::MAX);
+    let secs_of_day = total_secs % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    if millis == 0 {
+        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+    } else {
+        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+    }
+}
+
+fn parse_retain_until_ms(text: &str) -> Option<u64> {
+    let trimmed = text.trim().strip_suffix('Z')?;
+    let (datetime, fraction) = match trimmed.split_once('.') {
+        Some((datetime, fraction)) => (datetime, Some(fraction)),
+        None => (trimmed, None),
+    };
+    let (date, time) = datetime.split_once('T')?;
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: u32 = date_parts.next()?.parse().ok()?;
+    let day: u32 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut time_parts = time.split(':');
+    let hour: u64 = time_parts.next()?.parse().ok()?;
+    let minute: u64 = time_parts.next()?.parse().ok()?;
+    let second: u64 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let millis = match fraction {
+        Some(fraction) => {
+            if fraction.is_empty() || !fraction.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let padded: String = fraction.chars().chain("000".chars()).take(3).collect();
+            padded.parse::<u64>().ok()?
+        }
+        None => 0,
+    };
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = u64::try_from(era * 146_097 + doe - 719_468).ok()?;
+    Some(((days * 86_400) + hour * 3_600 + minute * 60 + second) * 1_000 + millis)
 }
 
 fn error_xml(code: &str, message: &str) -> Vec<u8> {

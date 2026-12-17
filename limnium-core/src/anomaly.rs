@@ -381,6 +381,12 @@ pub struct HoldReport {
     pub requested: Vec<u64>,
     pub added: Vec<u64>,
     pub already_held: Vec<u64>,
+    /// Holds removed by an unpin operation.
+    #[serde(default)]
+    pub removed: Vec<u64>,
+    /// Requested sequence numbers that were not held (unpin).
+    #[serde(default)]
+    pub not_held: Vec<u64>,
     pub holds: Vec<u64>,
     pub config_file: String,
     pub written: bool,
@@ -1192,11 +1198,154 @@ pub fn pin_snapshots(vault_dir: &Path, seqs: &[u64], dry_run: bool) -> Result<Ho
     } else {
         false
     };
+    if written {
+        append_hold_audit(vault_dir, &added, false)?;
+    }
     Ok(HoldReport {
         dry_run,
         requested,
         added,
         already_held,
+        removed: Vec::new(),
+        not_held: Vec::new(),
+        holds,
+        config_file: path.to_string_lossy().to_string(),
+        written,
+    })
+}
+
+/// Append snapshot hold/release events to the WORM ledger audit chain
+/// (signed when the vault configures a signing identity).
+fn append_hold_audit(vault_dir: &Path, changed: &[u64], released: bool) -> Result<()> {
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let mut ledger = crate::worm::WormLedger::load(vault_dir)?;
+    let signer = crate::worm::vault_audit_signer(vault_dir);
+    let now = crate::now_ms();
+    for seq in changed {
+        ledger.record_hold(*seq, released, now, signer.as_ref())?;
+    }
+    ledger.save(vault_dir)
+}
+
+/// Read the legal holds recorded in `<vault>/daemon.json`
+/// (`retention.hold`), sorted and unique. A missing file is empty.
+pub fn list_holds(vault_dir: &Path) -> Result<Vec<u64>> {
+    let path = vault_dir.join(DAEMON_CONFIG_FILE);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+    let Some(root) = doc.as_object() else {
+        return Err(VaultError::Corrupt(format!(
+            "{DAEMON_CONFIG_FILE}: expected a JSON object"
+        )));
+    };
+    let Some(retention) = root.get("retention") else {
+        return Ok(Vec::new());
+    };
+    if retention.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(retention) = retention.as_object() else {
+        return Err(VaultError::Corrupt(format!(
+            "{DAEMON_CONFIG_FILE}: retention must be a JSON object"
+        )));
+    };
+    let Some(hold_value) = retention.get("hold") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = hold_value.as_array() else {
+        return Err(VaultError::Corrupt(format!(
+            "{DAEMON_CONFIG_FILE}: retention.hold must be an array of snapshot sequence numbers"
+        )));
+    };
+    let mut holds = BTreeSet::new();
+    for item in items {
+        let Some(seq) = item.as_u64() else {
+            return Err(VaultError::Corrupt(format!(
+                "{DAEMON_CONFIG_FILE}: retention.hold must contain snapshot sequence numbers"
+            )));
+        };
+        holds.insert(seq);
+    }
+    Ok(holds.into_iter().collect())
+}
+
+/// Release legal holds on snapshot sequence numbers: removes them from
+/// `<vault>/daemon.json` `retention.hold`, preserving every other field.
+/// Idempotent; with `dry_run` nothing is written and `written` is false.
+pub fn unpin_snapshots(vault_dir: &Path, seqs: &[u64], dry_run: bool) -> Result<HoldReport> {
+    let path = vault_dir.join(DAEMON_CONFIG_FILE);
+    let mut doc: serde_json::Value = if path.exists() {
+        serde_json::from_str(&fs::read_to_string(&path)?)?
+    } else {
+        serde_json::json!({})
+    };
+    let Some(root) = doc.as_object_mut() else {
+        return Err(VaultError::Corrupt(format!(
+            "{DAEMON_CONFIG_FILE}: expected a JSON object"
+        )));
+    };
+    let retention_entry = root
+        .entry("retention".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if retention_entry.is_null() {
+        *retention_entry = serde_json::json!({});
+    }
+    let Some(retention) = retention_entry.as_object_mut() else {
+        return Err(VaultError::Corrupt(format!(
+            "{DAEMON_CONFIG_FILE}: retention must be a JSON object"
+        )));
+    };
+    let mut existing: BTreeSet<u64> = BTreeSet::new();
+    if let Some(hold_value) = retention.get("hold") {
+        let Some(items) = hold_value.as_array() else {
+            return Err(VaultError::Corrupt(format!(
+                "{DAEMON_CONFIG_FILE}: retention.hold must be an array of snapshot sequence numbers"
+            )));
+        };
+        for item in items {
+            let Some(seq) = item.as_u64() else {
+                return Err(VaultError::Corrupt(format!(
+                    "{DAEMON_CONFIG_FILE}: retention.hold must contain snapshot sequence numbers"
+                )));
+            };
+            existing.insert(seq);
+        }
+    }
+    let mut requested: Vec<u64> = seqs.to_vec();
+    requested.sort_unstable();
+    requested.dedup();
+    let mut removed = Vec::new();
+    let mut not_held = Vec::new();
+    for seq in &requested {
+        if existing.remove(seq) {
+            removed.push(*seq);
+        } else {
+            not_held.push(*seq);
+        }
+    }
+    let holds: Vec<u64> = existing.into_iter().collect();
+    let written = if !dry_run && !removed.is_empty() {
+        retention.insert("hold".to_string(), serde_json::json!(holds));
+        let text = serde_json::to_string_pretty(&doc)?;
+        crate::vault::atomic_write(&path, text.as_bytes())?;
+        true
+    } else {
+        false
+    };
+    if written {
+        append_hold_audit(vault_dir, &removed, true)?;
+    }
+    Ok(HoldReport {
+        dry_run,
+        requested,
+        added: Vec::new(),
+        already_held: Vec::new(),
+        removed,
+        not_held,
         holds,
         config_file: path.to_string_lossy().to_string(),
         written,
