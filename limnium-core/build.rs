@@ -24,6 +24,7 @@ fn lock_version(package: &str) -> Option<String> {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
+        let text = text.replace("\r\n", "\n");
         let marker = format!("name = \"{package}\"\nversion = \"");
         if let Some(index) = text.find(&marker) {
             let rest = &text[index + marker.len()..];

@@ -894,10 +894,10 @@ fn main() -> ExitCode {
             .stack_size(16 * 1024 * 1024)
             .spawn(run_cli)
         {
-            Ok(handle) => return handle.join().unwrap_or(ExitCode::FAILURE),
+            Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),
             Err(error) => {
                 eprintln!("error: could not start CLI thread: {error}");
-                return ExitCode::FAILURE;
+                ExitCode::FAILURE
             }
         }
     }
