@@ -82,6 +82,7 @@ fn build_live_fixture(name: &str) -> Fixture {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn live_scan_accounts_hardlinks_skips_symlinks_and_is_deterministic() {
     let fixture = build_live_fixture("live-scan");
     let opts = ScanOptions {
