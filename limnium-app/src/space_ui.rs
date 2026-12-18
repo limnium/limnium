@@ -13,7 +13,7 @@
 //! digest and every file before moving anything.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use limnium_core::space::{
     CleanupCandidate, CleanupExecuteReport, CleanupPlan, CleanupProjection, FileSizeRow, FileUsage,
@@ -444,6 +444,87 @@ impl SpaceForm {
             dry_run: false,
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Live-disk reveal / open path resolution
+// ---------------------------------------------------------------------------
+
+/// Normalize a report-format path into `(drive, absolute, components)`.
+/// Both `/` and `\` are accepted as separators; empty and `.` components
+/// are skipped; any parent (`..`) component rejects the path outright.
+fn split_report_path(path: &str) -> Option<(Option<String>, bool, Vec<String>)> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    let (drive, rest) = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        (Some(normalized[..2].to_ascii_lowercase()), &normalized[2..])
+    } else {
+        (None, normalized.as_str())
+    };
+    let absolute = drive.is_some() || rest.starts_with('/');
+    let mut parts = Vec::new();
+    for part in rest.split('/') {
+        if part == ".." {
+            return None;
+        }
+        if !part.is_empty() && part != "." {
+            parts.push(part.to_string());
+        }
+    }
+    Some((drive, absolute, parts))
+}
+
+/// Resolve a live scan report entry against its scan `root`: report
+/// entries are normally relative (`/`-joined) paths, and an absolute
+/// entry is accepted only when it lies inside `root`. Returns `None`
+/// for empty entries, `..` components, absolute paths outside the root,
+/// symlinks that resolve outside the root, and paths that no longer
+/// exist on disk. Backslash separators are accepted so a report moved
+/// across platforms still resolves.
+#[must_use]
+pub fn resolve_live_path(root: &str, entry: &str) -> Option<PathBuf> {
+    let (root_drive, root_absolute, root_parts) = split_report_path(root)?;
+    let (entry_drive, entry_absolute, entry_parts) = split_report_path(entry)?;
+    if entry_parts.is_empty() {
+        return None;
+    }
+    let root_path = Path::new(root.trim());
+    let candidate = if entry_absolute {
+        if entry_drive != root_drive {
+            return None;
+        }
+        if !root_absolute || root_parts.len() > entry_parts.len() {
+            return None;
+        }
+        if root_parts
+            .iter()
+            .zip(entry_parts.iter())
+            .any(|(root_part, entry_part)| root_part != entry_part)
+        {
+            return None;
+        }
+        let mut path = root_path.to_path_buf();
+        for part in &entry_parts[root_parts.len()..] {
+            path.push(part);
+        }
+        path
+    } else {
+        let mut path = root_path.to_path_buf();
+        for part in &entry_parts {
+            path.push(part);
+        }
+        path
+    };
+    let canonical_root = root_path.canonicalize().ok()?;
+    let canonical_candidate = candidate.canonicalize().ok()?;
+    if !canonical_candidate.starts_with(&canonical_root) {
+        return None;
+    }
+    Some(candidate)
 }
 
 // ---------------------------------------------------------------------------
@@ -2076,5 +2157,91 @@ mod tests {
         assert!(cleanup_execute_headline(&dry).contains("dry run — nothing moved"));
         dry.dry_run = false;
         assert!(cleanup_execute_headline(&dry).contains("not executed"));
+    }
+
+    struct ResolveWork(std::path::PathBuf);
+
+    impl ResolveWork {
+        fn new(name: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "limnium-app-spaceui-{}-{name}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("workdir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ResolveWork {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_live_path_guards_root_existence_and_separators() {
+        let work = ResolveWork::new("resolve");
+        let root = work.0.join("live");
+        std::fs::create_dir_all(root.join("Docs")).expect("dirs");
+        std::fs::write(root.join("Docs/big.bin"), b"data").expect("nested file");
+        std::fs::write(root.join("top.txt"), b"top").expect("top file");
+        let outside = work.0.join("outside.txt");
+        std::fs::write(&outside, b"secret").expect("outside file");
+        let root_s = root.display().to_string();
+
+        assert_eq!(
+            resolve_live_path(&root_s, "Docs/big.bin"),
+            Some(root.join("Docs/big.bin"))
+        );
+        assert_eq!(
+            resolve_live_path(&root_s, "Docs\\big.bin"),
+            Some(root.join("Docs/big.bin")),
+            "backslash report separators resolve cross-platform"
+        );
+        assert_eq!(
+            resolve_live_path(&root_s, &root.join("top.txt").display().to_string()),
+            Some(root.join("top.txt")),
+            "absolute paths inside the root resolve"
+        );
+
+        assert_eq!(resolve_live_path(&root_s, ""), None);
+        assert_eq!(resolve_live_path(&root_s, "."), None);
+        assert_eq!(resolve_live_path(&root_s, "missing.bin"), None);
+        assert_eq!(resolve_live_path(&root_s, "../outside.txt"), None);
+        assert_eq!(resolve_live_path(&root_s, "Docs/../../outside.txt"), None);
+        assert_eq!(
+            resolve_live_path(&root_s, &outside.display().to_string()),
+            None,
+            "absolute paths outside the root are refused"
+        );
+        assert_eq!(resolve_live_path(&root_s, "/etc/passwd"), None);
+        assert_eq!(
+            resolve_live_path(&work.0.join("missing-root").display().to_string(), "a"),
+            None
+        );
+        assert_eq!(
+            resolve_live_path(&root_s, "C:\\Users\\lake\\top.txt"),
+            None,
+            "foreign drive-prefixed absolute paths are refused"
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("escape.txt")).expect("escape symlink");
+            assert_eq!(
+                resolve_live_path(&root_s, "escape.txt"),
+                None,
+                "symlinks resolving outside the root are refused"
+            );
+            std::os::unix::fs::symlink(root.join("top.txt"), root.join("inside-link.txt"))
+                .expect("inside symlink");
+            assert_eq!(
+                resolve_live_path(&root_s, "inside-link.txt"),
+                Some(root.join("inside-link.txt"))
+            );
+        }
     }
 }

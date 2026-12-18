@@ -269,18 +269,40 @@ pub fn parse_continuous(text: &str) -> Result<ContinuousSyncConfig> {
     Ok(ContinuousSyncConfig::from_secs(secs))
 }
 
+/// `$HOME` (or `%USERPROFILE%` on Windows shells without `HOME`).
+#[must_use]
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// Resolve an explicit home override or `$HOME` / `%USERPROFILE%`.
+///
+/// # Errors
+///
+/// Returns [`VaultError::InvalidInput`] when neither is available.
+pub fn resolve_home_dir(explicit: Option<&Path>) -> Result<PathBuf> {
+    explicit
+        .map(Path::to_path_buf)
+        .or_else(home_dir)
+        .ok_or_else(|| {
+            VaultError::InvalidInput(
+                "cannot determine home directory; pass --home <dir>".to_string(),
+            )
+        })
+}
+
 /// The default vault directory (`$HOME/.limnium/vault`), shared by
 /// `limnium` and `limniumd` so both derive the same IPC endpoint.
 /// Windows shells do not export `HOME`, so `%USERPROFILE%` is the
 /// fallback there (#55).
 #[must_use]
 pub fn default_vault_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(
-            || PathBuf::from("limnium.vault"),
-            |home| PathBuf::from(home).join(".limnium").join("vault"),
-        )
+    home_dir().map_or_else(
+        || PathBuf::from("limnium.vault"),
+        |home| home.join(".limnium").join("vault"),
+    )
 }
 
 #[cfg(test)]

@@ -944,6 +944,39 @@ impl LimniumApp {
         }
     }
 
+    /// Reveal (`reveal_path`) or open (`open_with_system`) a live-scan
+    /// report entry. The report-relative path is re-resolved against the
+    /// scan root on click, so stale, missing, or escaping paths are
+    /// refused with a toast instead of being handed to the platform.
+    fn live_disk_action(
+        &mut self,
+        action: PreviewAction,
+        root: &str,
+        entry: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = space_ui::resolve_live_path(root, entry) else {
+            self.toast = Some(
+                format!(
+                    "{entry} is no longer available under {root} (missing or outside the scan root)"
+                )
+                .into(),
+            );
+            return;
+        };
+        match action {
+            PreviewAction::Reveal => {
+                cx.reveal_path(&path);
+                self.toast = Some(format!("Revealed {} at {}", entry, path.display()).into());
+            }
+            PreviewAction::Open => {
+                cx.open_with_system(&path);
+                self.toast =
+                    Some(format!("Opened {} with the system default app", path.display()).into());
+            }
+        }
+    }
+
     fn on_search_query_key(
         &mut self,
         event: &KeyDownEvent,
@@ -1597,7 +1630,11 @@ impl LimniumApp {
         block
     }
 
-    fn render_space_scan_report(report: &limnium_core::space::SpaceScanReport) -> Div {
+    fn render_space_scan_report(
+        report: &limnium_core::space::SpaceScanReport,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let live = report.snapshot_seq.is_none();
         let mut block = div().flex().flex_col().gap_2();
         block = block.child(
             div()
@@ -1624,21 +1661,39 @@ impl LimniumApp {
             }
             block = block.child(row);
         }
-        let dir_lines: Vec<String> = report
-            .top_directories
-            .iter()
-            .map(space_ui::directory_row_line)
-            .collect();
-        if !dir_lines.is_empty() {
-            block = block.child(Self::render_text_lines("TOP DIRECTORIES", &dir_lines));
+        if live && (!report.top_directories.is_empty() || !report.largest_files.is_empty()) {
+            block = block.child(Self::hint(format!(
+                "Live results: {} / Open hand a listed path to the system file manager or default app. Nonexistent or out-of-root paths are refused; snapshot rows stay manifest-only.",
+                reveal_label()
+            )));
         }
-        let file_lines: Vec<String> = report
-            .largest_files
-            .iter()
-            .map(space_ui::file_row_line)
-            .collect();
-        if !file_lines.is_empty() {
-            block = block.child(Self::render_text_lines("LARGEST FILES", &file_lines));
+        if !report.top_directories.is_empty() {
+            block = block.child(Self::section_label("TOP DIRECTORIES"));
+            for (index, node) in report.top_directories.iter().enumerate() {
+                block = block.child(Self::space_report_row(
+                    space_ui::directory_row_line(node),
+                    &report.root,
+                    &node.path,
+                    &format!("space-dir-{index}"),
+                    live,
+                    false,
+                    cx,
+                ));
+            }
+        }
+        if !report.largest_files.is_empty() {
+            block = block.child(Self::section_label("LARGEST FILES"));
+            for (index, file) in report.largest_files.iter().enumerate() {
+                block = block.child(Self::space_report_row(
+                    space_ui::file_row_line(file),
+                    &report.root,
+                    &file.path,
+                    &format!("space-file-{index}"),
+                    live,
+                    true,
+                    cx,
+                ));
+            }
         }
         if !report.errors.is_empty() {
             let issue_lines: Vec<String> = report
@@ -1650,6 +1705,73 @@ impl LimniumApp {
             block = block.child(Self::render_text_lines("SCAN ERRORS", &issue_lines));
         }
         block
+    }
+
+    /// One live-scan report row. Live rows with an existing, in-root
+    /// target get compact Reveal (and, for largest files, Open) actions;
+    /// snapshot rows and stale/escaping paths stay text-only.
+    fn space_report_row(
+        text: String,
+        root: &str,
+        entry: &str,
+        id_base: &str,
+        live: bool,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(BORDER)
+            .px_3()
+            .py_2()
+            .bg(dim(BG, 0.3))
+            .child(
+                div()
+                    .flex_grow()
+                    .min_w(px(180.))
+                    .text_size(px(11.5))
+                    .text_color(FG_SOFT)
+                    .child(text),
+            );
+        if !live || space_ui::resolve_live_path(root, entry).is_none() {
+            return row;
+        }
+        let mut actions = div().flex().flex_wrap().items_center().gap_2();
+        let reveal_root = root.to_string();
+        let reveal_entry = entry.to_string();
+        actions = actions.child(Self::button(
+            cx,
+            SharedString::from(format!("{id_base}-reveal")),
+            reveal_label(),
+            MUTED,
+            FG,
+            move |this, _, _, cx| {
+                this.live_disk_action(PreviewAction::Reveal, &reveal_root, &reveal_entry, cx);
+                cx.notify();
+            },
+        ));
+        if open {
+            let open_root = root.to_string();
+            let open_entry = entry.to_string();
+            actions = actions.child(Self::button(
+                cx,
+                SharedString::from(format!("{id_base}-open")),
+                "Open",
+                MUTED,
+                FG,
+                move |this, _, _, cx| {
+                    this.live_disk_action(PreviewAction::Open, &open_root, &open_entry, cx);
+                    cx.notify();
+                },
+            ));
+        }
+        row.child(actions)
     }
 
     /// Live-volume or snapshot-tree sunburst in the Live disk panel. Uses
@@ -1838,7 +1960,7 @@ impl LimniumApp {
         }
         if let Some(report) = self.space_scan_report.clone() {
             scan_panel = scan_panel.child(Self::render_live_sunburst(&report));
-            scan_panel = scan_panel.child(Self::render_space_scan_report(&report));
+            scan_panel = scan_panel.child(Self::render_space_scan_report(&report, cx));
         }
         if let Some(error) = self.space_snapshot_error.clone() {
             scan_panel = scan_panel.child(
@@ -1851,7 +1973,7 @@ impl LimniumApp {
         if let Some(report) = self.space_snapshot_report.clone() {
             scan_panel = scan_panel.child(Self::section_label("SNAPSHOT TREE"));
             scan_panel = scan_panel.child(Self::render_live_sunburst(&report));
-            scan_panel = scan_panel.child(Self::render_space_scan_report(&report));
+            scan_panel = scan_panel.child(Self::render_space_scan_report(&report, cx));
         }
         root = root.child(scan_panel);
 

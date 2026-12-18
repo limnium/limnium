@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use limnium_core::libraries::{
+    discover_media_libraries, discover_media_libraries_report, MediaLibraryKind,
+};
 use limnium_core::space::{
     build_cleanup_plan, execute_cleanup_plan, plan_cleanup_with_backup, restore_cleanup_backup,
     scan_directory, scan_snapshot, simulate_reclaim, snapshot_history, time_travel_diff,
@@ -826,4 +829,63 @@ fn cleanup_plan_rejects_changed_content_and_backs_up_before_trash() {
         restore_cleanup_backup(&mut vault, &no_backup, &work.join("restored2"), None, false)
             .expect_err("no backup");
     assert!(matches!(error, VaultError::InvalidInput(_)));
+}
+
+#[test]
+fn discovered_media_libraries_are_existing_and_scannable() {
+    let work = workdir("media-libraries");
+    let home = work.join("home");
+    write(
+        &home.join("Pictures/Photos Library.photoslibrary/originals/a.jpg"),
+        b"jpg bytes",
+    );
+    write(&home.join("Music/Music/Media/track.bin"), b"music bytes");
+    fs::create_dir_all(home.join("Music/Library")).expect("music folder");
+
+    let libraries = discover_media_libraries(&home);
+    let paths: Vec<&str> = libraries.iter().map(|lib| lib.path.as_str()).collect();
+    let expected: Vec<String> = [
+        home.join("Music"),
+        home.join("Music/Music/Media"),
+        home.join("Pictures"),
+        home.join("Pictures/Photos Library.photoslibrary"),
+    ]
+    .iter()
+    .map(|path| path.display().to_string())
+    .collect();
+    assert_eq!(
+        paths,
+        expected.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        libraries.iter().map(|lib| lib.kind).collect::<Vec<_>>(),
+        vec![
+            MediaLibraryKind::Music,
+            MediaLibraryKind::Music,
+            MediaLibraryKind::Photos,
+            MediaLibraryKind::Photos,
+        ]
+    );
+    assert!(libraries.iter().all(|lib| lib.exists));
+    assert_eq!(discover_media_libraries(&home), libraries);
+
+    let report = discover_media_libraries_report(&home);
+    assert_eq!(report.home, home.display().to_string());
+    assert_eq!(report.libraries, libraries);
+
+    // Each discovered library path feeds straight into `space scan`.
+    let opts = ScanOptions {
+        summary_depth: 1,
+        top: 5,
+        ..ScanOptions::default()
+    };
+    for library in &libraries {
+        let scan = scan_directory(Path::new(&library.path), &opts).expect("scan library");
+        assert!(
+            scan.files >= 1 || scan.dirs >= 1,
+            "scanned {}",
+            library.path
+        );
+    }
+    let _ = fs::remove_dir_all(&work);
 }

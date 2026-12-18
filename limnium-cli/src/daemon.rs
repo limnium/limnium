@@ -1399,6 +1399,17 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             let opts = space_scan_options(*summary_depth, *top, None, None);
             limnium_core::space::scan_snapshot(vault, seq, &opts).map_err(|error| error.to_string())
         }),
+        Request::SpaceLibraries { home } => {
+            match crate::config::resolve_home_dir(home.as_deref().map(Path::new)) {
+                Ok(home) => match serde_json::to_value(
+                    limnium_core::libraries::discover_media_libraries_report(&home),
+                ) {
+                    Ok(value) => Reply::ok(value),
+                    Err(error) => Reply::err(error.to_string()),
+                },
+                Err(error) => Reply::err(error.to_string()),
+            }
+        }
         Request::SpaceReclaim {
             retention,
             source,
