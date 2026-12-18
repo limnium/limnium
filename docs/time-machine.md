@@ -1,0 +1,170 @@
+# Exceeding Time Machine (#93)
+
+This document maps Time Machine's expected zero-config restore experience
+to Limnium's implementation, and lists where Limnium matches or exceeds
+it. The actionable parity checklist is at the end.
+
+## Feature comparison
+
+| Capability | Time Machine | Limnium |
+|---|---|---|
+| Incremental backups | hourly, file-level copy + hard-link farm | RPO-scheduled daemon snapshots; content-defined chunk dedup, unchanged files carried forward by reference |
+| Snapshot consistency on APFS | automatic local APFS snapshot integration | opt-in macOS hook (`--apfs-snapshot` / `schedule --apfs-snapshot`) runs `tmutil localsnapshot` before a backup; identical vault semantics on every platform |
+| Local / network target setup | Time Capsule disks, network shares, external disks | `limnium target add --path <mounted-volume>` (writability probe, `local-dir` provider endpoint, optional scheduled sync); S3/WebDAV via `limnium provider setup`; `limnium serve` endpoints via `limnium target add --serve-url` |
+| Credentials | stored in the system keychain by the OS | credential *references* only (`env:VAR`, `file:PATH`, provider credential refs); secret values are never written to vault config or reports |
+| Browse old versions | Finder "Enter Time Machine", Quick Look preview | GUI Timeline/Search/Explorer over `limniumd` IPC; CLI `search`, `versions --history`, `ls`, `cat`, `diff`, `sync`; read-only WebDAV bridge (`limnium serve --webdav`) for mounting snapshots as Finder volumes |
+| Restore one file or whole snapshot | Finder restore, Full Disk restore | `limnium restore <seq> --path ... --to ...`; ranged remote restore `limnium restore --from http://...`; delta sync `limnium sync --from A --to B <tree>` |
+| Compare versions / preview | Time Machine per-file preview | `limnium diff`, `limnium versions --history`, `limnium space diff`, content search with `--content` |
+| Verification | not user-visible; relies on filesystem checks | BLAKE3 drop/frame audits (`limnium verify`, `--frames`, scrub modes), restore fire drills (`limnium drill`), Reed-Solomon parity repair (`limnium parity`, `limnium repair`) |
+| Bootable recovery / Migration Assistant | macOS Recovery + Migration Assistant | `limnium recovery plan`, `limnium recovery bundle --to <dir>` (self-contained kit: binaries, runbook, plan, `SHA256SUMS`, `restore.sh`, `restore.ps1`), `limnium recovery verify <kit>` |
+| Default "set and forget" setup | settings toggle for disks and schedule | `limnium setup --local` preset: local vault, common sources (Documents/Desktop/Pictures when present, or `--source`), 1-hour RPO, GFS retention defaults, health notifications |
+| Encryption | FileVault / encrypted backup disk | client-side vault encryption (X25519 envelopes, X25519/Ed25519 identities) with offline identity recovery; encrypted kit runbook never ships key material |
+| Deduplication across machines | per-disk hard links | flat content-addressed vault with cross-host dedup (#7), consolidation (#28), and tiering to object storage |
+
+## APFS local snapshot hook (macOS, opt-in)
+
+`limnium backup --apfs-snapshot` and the daemon schedule option
+(`limnium schedule --apfs-snapshot`, persisted as `apfs_snapshot` in
+`daemon.json`, default **off**) ask `/usr/bin/tmutil localsnapshot` for
+a local APFS snapshot before reading the source, so the backup captures
+a consistent filesystem point-in-time.
+
+- Explicit creation/listing: `limnium recovery apfs --create` and
+  `limnium recovery apfs --list` (`tmutil listlocalsnapshots /`). Nothing
+  runs unless one of these or the opt-in flag is used.
+- On non-macOS hosts, or when `tmutil` is missing, permission-denied,
+  or fails, the hook is a **no-op with a clear warning** recorded in the
+  report; a backup never fails because of it.
+- The created snapshot name (`com.apple.TimeMachine.<date>.local`) is
+  recorded in the backup JSON (`apfs_snapshot`), in daemon telemetry
+  (`apfs-snapshot` and `snapshot` events), and on the snapshot-success
+  alert detail.
+- **Limits:** this is a platform consistency aid, not part of the
+  Limnium vault format. Local APFS snapshots are bounded by APFS local
+  snapshot retention and are not a backup—the vault and its remote
+  targets remain the durable copy. `tmutil` behavior is macOS-version
+  dependent; command construction and output parsing are pure and
+  unit-tested without invoking `tmutil`.
+
+## Guided target pairing
+
+```sh
+# Local disk or mounted Time Capsule / SMB share (becomes a local-dir provider):
+limnium target add timecapsule --path /Volumes/TimeCapsule --schedule
+
+# limnium serve endpoint (credential stored as a reference, never the token):
+limnium target add nas --serve-url http://nas.local:7878 \
+  --token-env LIMNIUM_NAS_TOKEN --schedule
+
+limnium target list
+limnium target test timecapsule
+limnium target remove timecapsule
+```
+
+- `target add --path` validates writability with a tiny probe file
+  (write, read-back, delete), registers a `local-dir` provider endpoint
+  in `providers.json` (adding a zero-cost `cost.json` price row for a
+  custom id), and can enable scheduled cloud sync
+  (`daemon.json` `cloud_sync.providers`).
+- `target add --serve-url` probes `GET /health` and an authenticated
+  `GET /catalog`; the stored credential is always a reference
+  (`env:VAR` or `file:PATH`). `--schedule` enables daemon push after
+  each snapshot (`push_vault_to_serve`, idempotent slabs + manifest CAS).
+- Objects stored via `target add --path` work with existing provider
+  routing, replica placement, and remote restore. Pairing writes the
+  shared config files atomically and is immediately visible to a
+  running `limniumd` (`--daemon provider list` / `target test`); scheduled
+  serve pushes are reported as `serve-sync` telemetry.
+- Providers with buckets (B2, R2, S3-compatible, WebDAV) keep using
+  `limnium provider setup` for bootstrap, cost preview, initial sync,
+  and scheduling.
+
+## Finder / Quick Look time-travel browsing
+
+The browser surface is already delivered through the CLI, daemon IPC,
+and GPUI app:
+
+- **Timeline / dated browser:** the app's Timeline, Explorer, and
+  Restore screens read snapshots over `limniumd` IPC; `limnium ls <seq>`,
+  `limnium find`, `limnium versions <path> --history`, and
+  `limnium space diff` expose the same data from the CLI.
+- **Finder integration:** `limnium serve --webdav` exposes a read-only
+  `/dav/` snapshot bridge (HEAD/GET ranged reads, writes refused) that
+  Finder can mount as a volume; Quick Look previews files directly from
+  the mounted snapshot.
+- **Restore-to with conflict handling:** `limnium restore` supports
+  `--overwrite`, subtree/path selection, and `--fidelity strict`;
+  `limnium sync --from A --to B --delete` applies version deltas onto an
+  existing restored tree without rewriting unchanged files (untracked
+  destination files are never touched).
+
+## Bootable recovery orchestration
+
+```sh
+limnium recovery plan [--json]
+limnium recovery bundle --to /Volumes/RECOVERY-KIT [--bin-dir DIR] [--force] [--json]
+limnium recovery verify /Volumes/RECOVERY-KIT
+```
+
+- `recovery plan` derives from vault state (read-only, no vault writer
+  lock): vault path, snapshot-catalog summary and latest sequence,
+  public recipient key metadata (public keys/ids only, never key
+  material or key paths), redacted provider/target references, and
+  concrete `restore` / `verify` / `drill` commands. Encrypted vaults
+  add an `--identity <identity-file>` placeholder; the identity secret
+  is never included.
+- `recovery bundle` writes a deterministic, self-contained kit into a
+  new or empty directory: copied `limnium` and `limniumd` binaries, a
+  generated `RECOVERY.md` runbook with the vault's actual paths and
+  sequence, `recovery.json`, `SHA256SUMS`, executable `restore.sh`, and
+  `restore.ps1`. A non-empty destination is refused unless it is a
+  previous recovery kit (safe refresh) or `--force` is passed; `--force`
+  never deletes unrelated files.
+- `restore.sh` / `restore.ps1` verify the kit checksums before running,
+  restore the latest snapshot (or `LIMNIUM_SEQ`), then verify and drill.
+  For an older restored tree, `limnium sync --from <old> --to <new>`
+  brings it up to latest without re-copying unchanged files.
+- `recovery verify` checks required files, every `SHA256SUMS` digest,
+  and `recovery.json`, exiting non-zero on tamper or missing files.
+
+## Local-only default setup
+
+```sh
+limnium setup --local [--source DIR ...] [--home DIR] [--rpo 1h] [--webhook http://...]
+```
+
+- Initializes the vault when needed, selects existing
+  `Documents`/`Desktop`/`Pictures` under `--home` (or `$HOME`) — or the
+  explicit `--source` directories without reading the home directory.
+- Defaults: 1-hour RPO (`3600` s) and GFS retention of 24 hourly, 7
+  daily, 4 weekly, 12 monthly buckets plus at least 3 latest snapshots.
+- Health notifications: the daemon alert center records snapshot
+  failures, at-risk RPO breaches, low space, and audit anomalies;
+  `--webhook http://...` optionally adds an alert webhook for those
+  events (redacted in reports; secret-bearing URLs are never echoed).
+- The GPUI onboarding wizard shares the same vault/key/schedule helpers
+  (`limnium-cli::setup`) for its first-run flow.
+
+## Parity and exceed checklist
+
+- [x] APFS local snapshot hook documented, opt-in, and unit-tested via
+      pure command construction/parsing/gating (`limnium-core/src/apfs.rs`).
+- [x] Guided local/mounted-volume target pairing with writability probe,
+      provider registration, and optional scheduled cloud sync.
+- [x] Guided `limnium serve` target pairing with credential references
+      only and scheduled push after snapshots.
+- [x] Finder-style time-travel browsing via app Timeline/Search/Explorer,
+      CLI `find`/`versions`/`ls`/`diff`, and the read-only WebDAV bridge.
+- [x] Bootable recovery plan, self-contained bundle, checksum
+      verification, and cross-platform restore scripts.
+- [x] Local-only default setup preset with RPO/retention defaults and
+      health notifications.
+- [x] Comparison table and parity/exceed checklist in `docs/time-machine.md`.
+- [x] Exceeds Time Machine on: cross-snapshot and cross-host content
+      dedup, BLAKE3/frame integrity audits, Reed-Solomon parity repair,
+      tiered object storage, client-side encryption with offline
+      identity recovery, deterministic redacted recovery kits, and
+      remote ranged restore.
+- [ ] Residual: no drag-and-restore Finder extension (Finder uses the
+      WebDAV bridge or the app); no in-app bootable media writer
+      (recovery kit + OS installer media is the documented flow).

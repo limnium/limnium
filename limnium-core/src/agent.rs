@@ -9,7 +9,8 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -104,7 +105,72 @@ pub fn run_agent(opts: &AgentOptions) -> Result<AgentReport> {
             continue;
         }
         push_manifest(
-            opts,
+            &opts.staging,
+            &client,
+            &index,
+            name,
+            bytes,
+            &mut uploaded_slabs,
+            &mut report,
+        )?;
+    }
+    Ok(report)
+}
+
+#[derive(Deserialize)]
+struct CatalogFile {
+    #[serde(default)]
+    snapshots: Vec<SnapshotEntry>,
+}
+
+/// Push an existing local vault's slabs and manifests to a `limnium
+/// serve` endpoint without snapshotting (scheduled serve-target sync,
+/// #93). Idempotent and read-only on the local vault; the caller owns
+/// the vault lock.
+///
+/// # Errors
+///
+/// Returns [`VaultError`] for unreadable vault files, network,
+/// protocol, or integrity failures.
+pub fn push_vault_to_serve(
+    vault_dir: &Path,
+    remote: &str,
+    token: Option<&str>,
+    limits: &RateLimitConfig,
+) -> Result<AgentReport> {
+    let text = fs::read_to_string(vault_dir.join("catalog.json"))?;
+    let catalog: CatalogFile = serde_json::from_str(&text)?;
+    let mut entries = catalog.snapshots;
+    entries.sort_by_key(|entry| entry.seq);
+    let mut manifests: Vec<(String, Vec<u8>)> = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let bytes = fs::read(vault_dir.join("snapshots").join(entry.manifest.as_str()))?;
+        manifests.push((entry.manifest.clone(), bytes));
+    }
+    let index_bytes = fs::read(vault_dir.join("vault.idx"))?;
+    let index = VaultIndex::deserialize(&index_bytes)?;
+    let client = HttpClient::new(remote, token.map(str::to_string))?
+        .with_limiter(Arc::new(RateLimiter::from_config(limits)?));
+    let existing = fetch_catalog(&client)?;
+    let mut report = AgentReport {
+        remote: remote.to_string(),
+        staging: vault_dir.to_string_lossy().to_string(),
+        latest_seq: entries.last().map(|entry| entry.seq),
+        latest_manifest: entries
+            .last()
+            .map(|entry| entry.manifest.clone())
+            .unwrap_or_default(),
+        total_manifests: manifests.len() as u64,
+        ..AgentReport::default()
+    };
+    let mut uploaded_slabs: BTreeSet<String> = BTreeSet::new();
+    for (name, bytes) in &manifests {
+        if existing.contains(name) {
+            report.skipped_manifests += 1;
+            continue;
+        }
+        push_manifest(
+            vault_dir,
             &client,
             &index,
             name,
@@ -124,7 +190,7 @@ fn fetch_catalog(client: &HttpClient) -> Result<BTreeSet<String>> {
 }
 
 fn push_manifest(
-    opts: &AgentOptions,
+    staging: &Path,
     client: &HttpClient,
     index: &VaultIndex,
     name: &str,
@@ -151,7 +217,7 @@ fn push_manifest(
         if uploaded_slabs.contains(&slab_name) {
             continue;
         }
-        let slab_path = opts.staging.join(&slab_name);
+        let slab_path = staging.join(&slab_name);
         let slab_bytes = fs::read(&slab_path)
             .map_err(|e| VaultError::Corrupt(format!("staging slab {slab_name}: {e}")))?;
         let slab_route = format!("/slabs/{slab_name}");
@@ -200,4 +266,104 @@ fn retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
         }
     }
     Err(last.unwrap_or_else(|| VaultError::Corrupt("retry: no attempt made".to_string())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serve::{HostConfig, ServeConfig, Server};
+    use std::collections::BTreeMap;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-agent-test-{}-{name}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn push_vault_to_serve_uploads_manifests_and_slabs_idempotently() {
+        let root = temp_dir("serve-push");
+        let vault_dir = root.join("vault");
+        let src = root.join("src");
+        fs::create_dir_all(&src).expect("src");
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let data: Vec<u8> = (0..200_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 0xFF) as u8
+            })
+            .collect();
+        fs::write(src.join("data.txt"), data).expect("file");
+        let vault = Vault::open(&vault_dir).expect("open");
+        let mut vault = vault;
+        vault
+            .snapshot(&src, "day1", &SnapshotOptions::default())
+            .expect("snapshot");
+        vault.checkpoint().expect("checkpoint");
+        drop(vault);
+
+        let serve_dir = root.join("serve");
+        fs::create_dir_all(&serve_dir).expect("serve dir");
+        let mut hosts = BTreeMap::new();
+        hosts.insert(
+            "laptop".to_string(),
+            HostConfig {
+                token: "agent-token".to_string(),
+                quota_bytes: None,
+            },
+        );
+        let mut server = Server::start(
+            &serve_dir,
+            "127.0.0.1:0",
+            ServeConfig {
+                bind: None,
+                hosts,
+                webdav: false,
+                limits: crate::ratelimit::RateLimitConfig::default(),
+            },
+        )
+        .expect("serve");
+        let report = push_vault_to_serve(
+            &vault_dir,
+            &server.url(),
+            Some("agent-token"),
+            &RateLimitConfig::default(),
+        )
+        .expect("push");
+        assert_eq!(report.latest_seq, Some(1));
+        assert_eq!(report.pushed_manifests, 1);
+        assert_eq!(report.skipped_manifests, 0);
+        assert!(report.uploaded_slabs >= 1, "{report:?}");
+        assert!(report.uploaded_bytes > 0);
+
+        // The pushed manifest is visible through the authenticated catalog.
+        let client =
+            HttpClient::new(&server.url(), Some("agent-token".to_string())).expect("client");
+        let reply = client.get("/catalog").expect("catalog");
+        assert_eq!(reply.status, 200);
+        let catalog: CatalogReply = serde_json::from_slice(&reply.body).expect("catalog json");
+        assert_eq!(catalog.manifests.len(), 1);
+
+        // A second push skips everything (idempotent).
+        let again = push_vault_to_serve(
+            &vault_dir,
+            &server.url(),
+            Some("agent-token"),
+            &RateLimitConfig::default(),
+        )
+        .expect("second push");
+        assert_eq!(again.pushed_manifests, 0);
+        assert_eq!(again.skipped_manifests, 1);
+        assert_eq!(again.uploaded_slabs, 0);
+        server.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
 }

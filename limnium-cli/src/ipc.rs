@@ -47,6 +47,11 @@ pub enum Request {
         #[serde(default)]
         continuous: Option<limnium_core::continuous::ContinuousSyncConfig>,
     },
+    /// Enable/disable the opt-in macOS APFS local-snapshot hook (#93)
+    /// in `<vault>/daemon.json` and the running daemon.
+    SetApfsSnapshot {
+        enabled: bool,
+    },
     Snapshots,
     /// The nested file tree of a snapshot (GUI explorer).
     Tree {
@@ -846,6 +851,18 @@ mod tests {
             }
             other => panic!("expected ScheduleSet with limits, got {other:?}"),
         }
+        let apfs: Request = serde_json::from_str(r#"{"cmd":"set-apfs-snapshot","enabled":true}"#)
+            .expect("apfs toggle");
+        match apfs {
+            Request::SetApfsSnapshot { enabled } => assert!(enabled),
+            other => panic!("expected SetApfsSnapshot, got {other:?}"),
+        }
+        let apfs_line = serde_json::to_string(&Request::SetApfsSnapshot { enabled: false })
+            .expect("serialize apfs");
+        assert!(
+            apfs_line.contains(r#""cmd":"set-apfs-snapshot""#),
+            "{apfs_line}"
+        );
     }
 
     #[test]

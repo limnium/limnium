@@ -883,6 +883,9 @@ pub mod keys {
         "worm",
         "device",
         "photos",
+        "recovery",
+        "target",
+        "setup",
     ];
 
     /// Catalog key for a top-level command description.

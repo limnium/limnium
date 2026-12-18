@@ -126,7 +126,17 @@ limnium policy plan --years 3 --growth 100GB   # deterministic what-if projectio
 limnium policy apply --dry-run                 # preview mapped daemon/tier/cost/vault config changes
 limnium policy apply                           # validate guardrails + persist and map policy.json
 limnium policy run --dry-run --force           # preview due tier/cloud/retention/scrub/drill checks
+limnium setup --local                          # set-and-forget preset: vault, sources, RPO/retention, alerts
+limnium target add nas --path /Volumes/TimeCapsule --schedule   # guided local/mounted target (#93)
+limnium target add serve --serve-url http://nas.local:7878 --token-env NAS_TOKEN --schedule
+limnium recovery plan                          # derived runbook + commands (redacted)
+limnium recovery bundle --to /Volumes/RECOVERY-KIT   # bootable recovery kit (#93)
+limnium recovery verify /Volumes/RECOVERY-KIT        # checksum/tamper verification
 ```
+
+Time Machine parity and exceed checklist (APFS local snapshot hook,
+guided network targets, Finder/Quick Look time-travel browsing, bootable
+recovery, local-only setup): [`docs/time-machine.md`](docs/time-machine.md).
 
 ### Sparse container & sync (#4)
 

@@ -5,6 +5,11 @@ covered in the threat model
 ([`docs/security/threat-model.md`](security/threat-model.md#6-provider-credentials-and-remote-endpoints));
 Limnium stores no cloud credentials itself.
 
+For guided Time-Capsule-class targets (a mounted local volume or a
+`limnium serve` endpoint paired once with credential references only),
+see `limnium target add/list/test/remove` and the parity checklist in
+[`docs/time-machine.md`](time-machine.md).
+
 The engine is open source (Apache-2.0/MIT), you pay only your storage
 bill, and the format outlives any provider. This guide publishes what
 that bill is *before* you upload a byte, and how to move between

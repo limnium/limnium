@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod anomaly;
+pub mod apfs;
 pub mod cloud;
 pub mod coldbudget;
 pub mod consolidate;
@@ -32,6 +33,7 @@ pub mod policy;
 pub mod por;
 pub mod provider_route;
 pub mod ratelimit;
+pub mod recovery;
 pub mod redundancy;
 pub mod remote;
 pub mod restore;
@@ -44,6 +46,7 @@ pub mod sigv4;
 pub mod snapshot_verify;
 pub mod space;
 pub mod sparse;
+pub mod target;
 pub mod tier;
 pub mod tierpolicy;
 pub mod tombstone;

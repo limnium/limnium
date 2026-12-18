@@ -1015,6 +1015,10 @@ enum Cmd {
         /// exclusive single-writer lock.
         #[arg(long)]
         multi_host: bool,
+        /// Create a macOS APFS local snapshot before backing up (#93;
+        /// opt-in, macOS only — a no-op warning elsewhere).
+        #[arg(long)]
+        apfs_snapshot: bool,
     },
     /// Vault encryption keys: recipients, envelopes, rotation.
     Key {
@@ -1521,6 +1525,13 @@ enum Cmd {
         /// (`30`, `1m`), or `off` to disable (#94).
         #[arg(long)]
         continuous: Option<String>,
+        /// Create a macOS APFS local snapshot before each scheduled
+        /// snapshot (#93; opt-in, macOS only).
+        #[arg(long)]
+        apfs_snapshot: bool,
+        /// Disable the APFS local snapshot hook.
+        #[arg(long = "no-apfs-snapshot")]
+        no_apfs_snapshot: bool,
         /// Show the current schedule.
         #[arg(long)]
         list: bool,
@@ -1553,6 +1564,127 @@ enum Cmd {
     Photos {
         #[command(subcommand)]
         action: PhotosAction,
+    },
+    /// Bootable recovery orchestration (#93): recovery plan, self-contained
+    /// recovery kit (binaries, runbook, checksums, restore scripts), kit
+    /// verification, and the explicit macOS APFS local-snapshot hook.
+    Recovery {
+        #[command(subcommand)]
+        action: RecoveryAction,
+    },
+    /// Guided network / Time-Capsule-class target pairing (#93): local
+    /// mounted volumes (registered as `local-dir` provider endpoints) and
+    /// `limnium serve` endpoints (credential references only).
+    Target {
+        #[command(subcommand)]
+        action: TargetAction,
+    },
+    /// Local-only "set and forget" onboarding preset (#93): initialize a
+    /// vault, add common sources, set RPO/retention defaults, and configure
+    /// health notification hooks.
+    Setup {
+        /// Select the local-only preset (the default).
+        #[arg(long)]
+        local: bool,
+        /// Protected source tree (repeatable). Defaults to existing
+        /// Documents/Desktop/Pictures under `--home` (or `$HOME`).
+        #[arg(long = "source")]
+        sources: Vec<PathBuf>,
+        /// Base directory probed for default sources (default: `$HOME`).
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Time between snapshots: `90`, `5m`, `1h`, `1d` (default `1h`).
+        #[arg(long)]
+        rpo: Option<String>,
+        /// Optional alert webhook for health notifications (plain `http://`).
+        #[arg(long)]
+        webhook: Option<String>,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum RecoveryAction {
+    /// Print the derived recovery plan: vault path, snapshot catalog
+    /// summary/latest seq, public key metadata (never key material),
+    /// configured provider/target references, and concrete restore/verify/
+    /// drill commands.
+    Plan,
+    /// Write a self-contained recovery kit into a new/empty directory:
+    /// copied `limnium`/`limniumd` binaries, generated `RECOVERY.md`, redacted
+    /// `recovery.json`, `SHA256SUMS`, executable `restore.sh`, and `restore.ps1`.
+    Bundle {
+        /// Destination directory for the recovery kit.
+        #[arg(long)]
+        to: PathBuf,
+        /// Directory containing the `limnium` and `limniumd` binaries
+        /// (default: the current executable's directory).
+        #[arg(long = "bin-dir")]
+        bin_dir: Option<PathBuf>,
+        /// Overwrite a non-empty destination even when it is not a
+        /// previously generated recovery kit.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Verify a recovery kit: required files present, SHA-256 checksums
+    /// match, and `recovery.json` parses. Exits non-zero on tamper.
+    Verify {
+        /// Recovery kit directory to verify.
+        bundle_dir: PathBuf,
+    },
+    /// macOS APFS local snapshot hook (#93): explicitly create or list
+    /// local snapshots via `tmutil` (macOS only; opt-in).
+    Apfs {
+        /// Create a local APFS snapshot now (`tmutil localsnapshot`).
+        #[arg(long)]
+        create: bool,
+        /// List local APFS snapshots (`tmutil listlocalsnapshots /`).
+        #[arg(long)]
+        list: bool,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum TargetAction {
+    /// Pair a local/mounted-volume target or a `limnium serve` endpoint.
+    /// Validates writability/connectivity with a tiny probe, stores only
+    /// credential references (`env:VAR` / `file:PATH`), and optionally
+    /// enables scheduled cloud sync for local targets.
+    Add {
+        /// Target id (letters, digits, '-', '_', '.' only).
+        id: String,
+        /// Local directory or mounted volume path.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// `limnium serve` endpoint URL (`http://host:port`).
+        #[arg(long = "serve-url")]
+        serve_url: Option<String>,
+        /// Environment variable holding the serve bearer token (stored as
+        /// `env:VAR`; the value is never persisted or printed).
+        #[arg(long = "token-env")]
+        token_env: Option<String>,
+        /// File holding the serve bearer token (stored as `file:PATH`; the
+        /// value is never persisted or printed).
+        #[arg(long = "token-file")]
+        token_file: Option<PathBuf>,
+        /// Skip the connectivity/authentication probe.
+        #[arg(long = "no-test")]
+        no_test: bool,
+        /// Enable scheduled cloud sync in `daemon.json` for a local target.
+        #[arg(long)]
+        schedule: bool,
+    },
+    /// List paired targets (deterministic, credential references only).
+    List,
+    /// Test one paired target: local writability probe or serve
+    /// `/health` + authenticated `/catalog`.
+    Test {
+        /// Target id.
+        id: String,
+    },
+    /// Remove a paired target (and its matching `local-dir` provider endpoint).
+    Remove {
+        /// Target id.
+        id: String,
     },
 }
 
@@ -1649,6 +1781,27 @@ impl PolicyArgs {
             paths: Vec::new(),
         }
     }
+}
+
+fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
+    (cmd_kind == "drill" && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "worm"
+            && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "recovery"
+            && (value.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+                || matches!(
+                    value.get("status").and_then(serde_json::Value::as_str),
+                    Some("unsupported" | "unavailable" | "failed")
+                )))
+        || (cmd_kind == "target"
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "device-verify"
+            && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "device-import"
+            && value["verification"]["mode"].as_str() != Some("none")
+            && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "photos-export"
+            && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false))
 }
 
 fn error_text_for(key: &'static str, args: &[(&str, &str)]) -> String {
@@ -1783,6 +1936,9 @@ fn run_cli() -> ExitCode {
                 | Cmd::Worm { .. }
                 | Cmd::Device { .. }
                 | Cmd::Photos { .. }
+                | Cmd::Recovery { .. }
+                | Cmd::Target { .. }
+                | Cmd::Setup { .. }
                 | Cmd::Restore { from: Some(_), .. }
         )
     {
@@ -1798,18 +1954,7 @@ fn run_cli() -> ExitCode {
             } else {
                 print_human(cmd_kind, &value);
             }
-            let failed = (cmd_kind == "drill"
-                && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
-                || (cmd_kind == "worm"
-                    && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false))
-                || (cmd_kind == "device-verify"
-                    && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
-                || (cmd_kind == "device-import"
-                    && value["verification"]["mode"].as_str() != Some("none")
-                    && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false))
-                || (cmd_kind == "photos-export"
-                    && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false));
-            if failed {
+            if value_failed(cmd_kind, &value) {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -2372,6 +2517,7 @@ fn backup_cmd(
     signing_key: Option<&Path>,
     multi_host: bool,
     identity: Option<&Path>,
+    apfs_snapshot: bool,
 ) -> CmdResult {
     let signing = signing_key.map(SigningIdentity::load).transpose()?;
     let opts = SnapshotOptions {
@@ -2382,9 +2528,23 @@ fn backup_cmd(
     };
     with_vault_mode(vault_dir, multi_host, |vault| -> CmdResult {
         unlock_vault(vault, identity)?;
-        vault
-            .snapshot(source, tag, &opts)
-            .map(|entry| serde_json::to_value(&entry).expect("entry serializes"))
+        let apfs = if apfs_snapshot {
+            let outcome = limnium_core::apfs::create_local_snapshot(true);
+            if let Some(warning) = &outcome.warning {
+                eprintln!("warning: {warning}");
+            }
+            Some(outcome)
+        } else {
+            None
+        };
+        let entry = vault.snapshot(source, tag, &opts)?;
+        let mut value = serde_json::to_value(&entry)
+            .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+        if let Some(outcome) = apfs {
+            value["apfs_snapshot"] = serde_json::to_value(&outcome)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+        }
+        Ok(value)
     })
 }
 
@@ -2396,6 +2556,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         profile,
         signing_key,
         multi_host,
+        apfs_snapshot,
     } = cmd
     else {
         return Err(limnium_core::VaultError::Corrupt(
@@ -2411,6 +2572,231 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         signing_key.as_deref(),
         multi_host,
         identity,
+        apfs_snapshot,
+    )
+}
+
+fn recovery_cmd(vault_dir: &Path, action: RecoveryAction) -> CmdResult {
+    match action {
+        RecoveryAction::Plan => {
+            let plan = limnium_core::recovery::plan_recovery(vault_dir)?;
+            to_json(plan)
+        }
+        RecoveryAction::Bundle { to, bin_dir, force } => {
+            let report = limnium_core::recovery::write_recovery_bundle(
+                vault_dir,
+                &to,
+                &limnium_core::recovery::BundleOptions { bin_dir, force },
+            )?;
+            to_json(report)
+        }
+        RecoveryAction::Verify { bundle_dir } => {
+            let verification = limnium_core::recovery::verify_recovery_bundle(&bundle_dir)?;
+            to_json(verification)
+        }
+        RecoveryAction::Apfs { create, list } => {
+            if create == list {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "pass exactly one of --create or --list".to_string(),
+                ));
+            }
+            let value = if create {
+                let outcome = limnium_core::apfs::create_local_snapshot(true);
+                if let Some(warning) = &outcome.warning {
+                    eprintln!("warning: {warning}");
+                }
+                to_json(outcome)?
+            } else {
+                let outcome = limnium_core::apfs::list_local_snapshots();
+                if let Some(warning) = &outcome.warning {
+                    eprintln!("warning: {warning}");
+                }
+                to_json(outcome)?
+            };
+            Ok(value)
+        }
+    }
+}
+
+fn update_target_schedule(
+    vault_dir: &Path,
+    provider_id: &str,
+    enable: bool,
+) -> Result<serde_json::Value, limnium_core::VaultError> {
+    let mut cfg = DaemonConfig::load(vault_dir)?;
+    if enable {
+        let mut next = cfg.cloud_sync.clone().unwrap_or_default();
+        if !next.providers.iter().any(|id| id == provider_id) {
+            next.providers.push(provider_id.to_string());
+        }
+        next.providers.sort();
+        next.enabled = true;
+        next.after_snapshot = true;
+        cfg.set_cloud_sync(Some(next));
+    } else if let Some(mut next) = cfg.cloud_sync.clone() {
+        next.providers.retain(|id| id != provider_id);
+        if next.providers.is_empty() {
+            cfg.set_cloud_sync(None);
+        } else {
+            cfg.set_cloud_sync(Some(next));
+        }
+    }
+    cfg.save(vault_dir)?;
+    if let Ok(mut targets) = limnium_core::target::TargetConfig::load(vault_dir) {
+        if let Some(target) = targets
+            .targets
+            .iter_mut()
+            .find(|target| target.id == provider_id)
+        {
+            target.scheduled = enable;
+            let _ = targets.save(vault_dir);
+        }
+    }
+    // Keep a running daemon's in-memory schedule in sync (ignored when
+    // no daemon answers).
+    if let Some(schedule) = cfg.cloud_sync.clone() {
+        let request = Request::CloudSyncSchedule {
+            enabled: !schedule.providers.is_empty(),
+            providers: schedule.providers.clone(),
+            max_objects_per_run: schedule.max_objects_per_run,
+            bytes_per_second: schedule.bytes_per_second,
+            resume: Some(schedule.resume),
+            allow_archive: Some(schedule.allow_archive),
+        };
+        let _ = ipc::call(vault_dir, &request);
+    } else {
+        let request = Request::CloudSyncSchedule {
+            enabled: false,
+            providers: Vec::new(),
+            max_objects_per_run: None,
+            bytes_per_second: None,
+            resume: None,
+            allow_archive: None,
+        };
+        let _ = ipc::call(vault_dir, &request);
+    }
+    Ok(serde_json::json!(cfg.cloud_sync))
+}
+
+fn target_cmd(vault_dir: &Path, action: TargetAction) -> CmdResult {
+    match action {
+        TargetAction::Add {
+            id,
+            path,
+            serve_url,
+            token_env,
+            token_file,
+            no_test,
+            schedule,
+        } => match (path, serve_url) {
+            (Some(root), None) => {
+                if token_env.is_some() || token_file.is_some() {
+                    return Err(limnium_core::VaultError::InvalidInput(
+                        "--token-env/--token-file apply to --serve-url targets".to_string(),
+                    ));
+                }
+                let report = limnium_core::target::add_local_target(vault_dir, &id, &root)?;
+                let mut value = to_json(report.clone())?;
+                let test = if no_test {
+                    serde_json::Value::Null
+                } else {
+                    to_json(limnium_core::target::test_target_entry(&report.target))?
+                };
+                value["test"] = test;
+                if schedule {
+                    value["cloud_sync"] = update_target_schedule(vault_dir, &id, true)?;
+                    value["scheduled"] = serde_json::json!(true);
+                } else {
+                    value["scheduled"] = serde_json::json!(false);
+                }
+                Ok(value)
+            }
+            (None, Some(url)) => {
+                if token_env.is_some() && token_file.is_some() {
+                    return Err(limnium_core::VaultError::InvalidInput(
+                        "pass only one of --token-env or --token-file".to_string(),
+                    ));
+                }
+                let token_ref = if let Some(variable) = token_env {
+                    Some(limnium_core::target::env_token_ref(&variable)?)
+                } else if let Some(file) = token_file {
+                    Some(limnium_core::target::file_token_ref(&file)?)
+                } else {
+                    None
+                };
+                let report = limnium_core::target::add_serve_target(
+                    vault_dir,
+                    &id,
+                    &url,
+                    token_ref.as_deref(),
+                    !no_test,
+                    schedule,
+                )?;
+                let mut value = to_json(report)?;
+                value["scheduled"] = serde_json::json!(schedule);
+                Ok(value)
+            }
+            (Some(_), Some(_)) => Err(limnium_core::VaultError::InvalidInput(
+                "pass exactly one of --path or --serve-url".to_string(),
+            )),
+            (None, None) => Err(limnium_core::VaultError::InvalidInput(
+                "target add needs --path <dir> (local/mounted volume) or --serve-url <url>"
+                    .to_string(),
+            )),
+        },
+        TargetAction::List => {
+            let config = limnium_core::target::TargetConfig::load(vault_dir)?;
+            let scheduled = limnium_core::target::scheduled_provider_ids(vault_dir);
+            let mut targets = Vec::with_capacity(config.targets.len());
+            for target in &config.targets {
+                let mut value = to_json(target)?;
+                value["endpoint_redacted"] = serde_json::Value::String(target.endpoint_redacted());
+                value["scheduled"] = serde_json::json!(
+                    target.scheduled || scheduled.iter().any(|id| id == &target.id)
+                );
+                targets.push(value);
+            }
+            Ok(serde_json::json!({
+                "targets": targets,
+                "scheduled_providers": scheduled,
+            }))
+        }
+        TargetAction::Test { id } => {
+            let report = limnium_core::target::test_target(vault_dir, &id)?;
+            to_json(report)
+        }
+        TargetAction::Remove { id } => {
+            let was_scheduled =
+                limnium_core::target::scheduled_provider_ids(vault_dir).contains(&id);
+            let report = limnium_core::target::remove_target(vault_dir, &id)?;
+            let mut value = to_json(report)?;
+            if was_scheduled {
+                value["cloud_sync"] = update_target_schedule(vault_dir, &id, false)?;
+                value["schedule_updated"] = serde_json::json!(true);
+            } else {
+                value["schedule_updated"] = serde_json::json!(false);
+            }
+            Ok(value)
+        }
+    }
+}
+
+fn setup_cmd(
+    vault_dir: &Path,
+    sources: &[PathBuf],
+    home: Option<&Path>,
+    rpo: Option<&str>,
+    webhook: Option<&str>,
+) -> CmdResult {
+    let rpo_secs = rpo.map(config::parse_rpo).transpose()?;
+    limnium_cli::setup::apply_local_preset(
+        vault_dir,
+        &limnium_cli::setup::LocalPresetOptions {
+            home,
+            sources,
+            rpo_secs,
+            webhook,
+        },
     )
 }
 
@@ -2538,6 +2924,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             burst_bytes,
             pause_windows,
             continuous,
+            apfs_snapshot,
+            no_apfs_snapshot,
             list,
         } => {
             let limits = if upload_bps.is_some()
@@ -2559,6 +2947,16 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 .as_deref()
                 .map(config::parse_continuous)
                 .transpose()?;
+            let apfs = match (apfs_snapshot, no_apfs_snapshot) {
+                (true, true) => {
+                    return Err(limnium_core::VaultError::Corrupt(
+                        "--apfs-snapshot and --no-apfs-snapshot are mutually exclusive".to_string(),
+                    ));
+                }
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                (false, false) => None,
+            };
             schedule(
                 vault_dir,
                 source.as_deref(),
@@ -2569,6 +2967,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 list,
                 limits,
                 continuous,
+                apfs,
                 &ScheduleCloudArgs {
                     providers: cloud_sync_providers,
                     clear: clear_cloud_sync,
@@ -2586,6 +2985,21 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Worm { action } => worm_cmd(vault_dir, &action),
         Cmd::Device { action } => device_cmd(vault_dir, identity, &action),
         Cmd::Photos { action } => photos_cmd(vault_dir, identity, &action),
+        Cmd::Recovery { action } => recovery_cmd(vault_dir, action),
+        Cmd::Target { action } => target_cmd(vault_dir, action),
+        Cmd::Setup {
+            local: _,
+            sources,
+            home,
+            rpo,
+            webhook,
+        } => setup_cmd(
+            vault_dir,
+            &sources,
+            home.as_deref(),
+            rpo.as_deref(),
+            webhook.as_deref(),
+        ),
     }
 }
 
@@ -2686,8 +3100,21 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             burst_bytes,
             pause_windows,
             continuous,
+            apfs_snapshot,
+            no_apfs_snapshot,
             ..
         } => {
+            let apfs = match (apfs_snapshot, no_apfs_snapshot) {
+                (true, true) => {
+                    return Err(
+                        "error: --apfs-snapshot and --no-apfs-snapshot are mutually exclusive"
+                            .to_string(),
+                    );
+                }
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                (false, false) => None,
+            };
             let limits = if upload_bps.is_some()
                 || download_bps.is_some()
                 || burst_bytes.is_some()
@@ -2724,9 +3151,10 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     || signing_key.is_some()
                     || limits.is_some()
                     || continuous.is_some()
+                    || apfs.is_some()
                 {
                     return Err(
-                        "error: cloud sync schedule options cannot be combined with                          --source/--remove-source/--rpo/--signing-key/rate-limit flags over daemon IPC"
+                        "error: cloud sync schedule options cannot be combined with                          --source/--remove-source/--rpo/--signing-key/rate-limit/--apfs-snapshot flags over daemon IPC"
                             .to_string(),
                     );
                 }
@@ -2746,6 +3174,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 signing_key.as_deref(),
                 limits,
                 continuous,
+                apfs,
             )
             .map_err(|message| error_line(&message))
         }
@@ -3250,18 +3679,7 @@ fn run_via_daemon(
             } else {
                 print_human(cmd_kind, &value);
             }
-            let failed = (cmd_kind == "drill"
-                && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
-                || (cmd_kind == "worm"
-                    && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false))
-                || (cmd_kind == "device-verify"
-                    && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
-                || (cmd_kind == "device-import"
-                    && value["verification"]["mode"].as_str() != Some("none")
-                    && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false))
-                || (cmd_kind == "photos-export"
-                    && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false));
-            if failed {
+            if value_failed(cmd_kind, &value) {
                 std::process::ExitCode::FAILURE
             } else {
                 std::process::ExitCode::SUCCESS
@@ -3816,6 +4234,7 @@ fn schedule_daemon_request(
     signing_key: Option<&Path>,
     limits: Option<limnium_core::RateLimitConfig>,
     continuous: Option<limnium_core::ContinuousSyncConfig>,
+    apfs: Option<bool>,
 ) -> Result<Request, String> {
     if signing_key.is_some() {
         return Err(
@@ -3831,6 +4250,17 @@ fn schedule_daemon_request(
         || rpo_secs.is_some()
         || limits.is_some()
         || continuous.is_some();
+    if apfs.is_some() {
+        if changed {
+            return Err(
+                "--apfs-snapshot cannot be combined with other schedule changes over daemon IPC"
+                    .to_string(),
+            );
+        }
+        return Ok(Request::SetApfsSnapshot {
+            enabled: apfs.unwrap_or(false),
+        });
+    }
     if !changed {
         return Ok(Request::Schedule);
     }
@@ -3875,6 +4305,7 @@ fn schedule(
     list: bool,
     limits: Option<limnium_core::RateLimitConfig>,
     continuous: Option<limnium_core::ContinuousSyncConfig>,
+    apfs: Option<bool>,
     cloud: &ScheduleCloudArgs,
 ) -> CmdResult {
     Vault::open(vault_dir)?;
@@ -3885,8 +4316,9 @@ fn schedule(
         || identity.is_some()
         || continuous.is_some();
     let limits_changed = limits.is_some();
+    let apfs_changed = apfs.is_some();
     let cloud_changed = cloud.touched();
-    let show = list || (!changed && !limits_changed && !cloud_changed);
+    let show = list || (!changed && !limits_changed && !cloud_changed && !apfs_changed);
     let mut cfg = if changed {
         let rpo_secs = rpo.map(config::parse_rpo).transpose()?;
         limnium_cli::setup::apply_schedule_update(
@@ -3906,6 +4338,9 @@ fn schedule(
     if let Some(limits) = limits {
         limits.validate()?;
         cfg.set_limits(limits);
+    }
+    if let Some(value) = apfs {
+        cfg.apfs_snapshot = value;
     }
     if cloud.clear {
         cfg.set_cloud_sync(None);
@@ -3943,7 +4378,7 @@ fn schedule(
         }
         cfg.set_cloud_sync(Some(next));
     }
-    if limits_changed || cloud_changed {
+    if limits_changed || cloud_changed || apfs_changed {
         cfg.save(vault_dir)?;
     }
     if show {
@@ -3956,6 +4391,7 @@ fn schedule(
         "rpo_secs": cfg.rpo_secs,
         "cloud_sync": cfg.cloud_sync,
         "continuous": cfg.continuous,
+        "apfs_snapshot": cfg.apfs_snapshot,
     }))
 }
 
@@ -5742,6 +6178,9 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
                 fmt_bytes(value["logical_bytes"].as_u64().unwrap_or(0)),
                 value["duration_ms"],
             );
+            if let Some(name) = value["apfs_snapshot"]["snapshot"].as_str() {
+                println!("apfs local snapshot: {name}");
+            }
         }
         "snapshots" => print_snapshot_table(value),
         "versions" => print_versions(value),
@@ -5749,9 +6188,173 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "status" => print_status(value),
         "providers" => print_providers(value),
         "costs" => print_vault_costs(value),
+        "recovery" => print_recovery(value),
+        "target" => print_target(value),
+        "setup" => print_setup(value),
         other => print_report(other, value),
     }
     let _ = std::io::stdout().flush();
+}
+
+fn print_recovery(value: &serde_json::Value) {
+    if value.get("vault_path").is_some() {
+        println!(
+            "recovery plan · vault {} · {} snapshot(s) · latest {}",
+            value["vault_path"].as_str().unwrap_or("?"),
+            value["catalog"]["snapshots"],
+            value["catalog"]["latest_seq"]
+                .as_u64()
+                .map_or_else(|| "none".to_string(), |seq| format!("#{seq}")),
+        );
+        println!(
+            "  restore: {}",
+            value["commands"]["restore_latest"].as_str().unwrap_or("?")
+        );
+        println!(
+            "  verify: {}",
+            value["commands"]["verify_latest"].as_str().unwrap_or("?")
+        );
+        println!(
+            "  drill: {}",
+            value["commands"]["drill_latest"].as_str().unwrap_or("?")
+        );
+        let targets = value["targets"].as_array().map_or(0, Vec::len);
+        println!("  targets: {targets} configured");
+        if let Some(warnings) = value["warnings"].as_array() {
+            for warning in warnings {
+                if let Some(text) = warning.as_str() {
+                    println!("  warning: {text}");
+                }
+            }
+        }
+        return;
+    }
+    if value.get("files_checked").is_some() {
+        let ok = value["ok"].as_bool().unwrap_or(false);
+        println!(
+            "recovery kit verify: {} · {}/{} file(s) ok",
+            if ok { "OK" } else { "FAILED" },
+            value["files_ok"],
+            value["files_checked"],
+        );
+        for name in value["missing"].as_array().into_iter().flatten() {
+            println!("  missing: {name}");
+        }
+        for name in value["mismatches"].as_array().into_iter().flatten() {
+            println!("  checksum mismatch: {name}");
+        }
+        for error in value["errors"].as_array().into_iter().flatten() {
+            println!("  error: {error}");
+        }
+        return;
+    }
+    if value.get("bundle").is_some() {
+        println!(
+            "recovery kit written to {} · {} file(s) · latest snapshot {}",
+            value["bundle"].as_str().unwrap_or("?"),
+            value["files"].as_array().map_or(0, Vec::len),
+            value["latest_seq"]
+                .as_u64()
+                .map_or_else(|| "none".to_string(), |seq| format!("#{seq}")),
+        );
+        return;
+    }
+    if let Some(status) = value.get("status").and_then(serde_json::Value::as_str) {
+        match value.get("snapshot").and_then(serde_json::Value::as_str) {
+            Some(name) => println!("apfs local snapshot: {status} ({name})"),
+            None => println!("apfs local snapshot: {status}"),
+        }
+        if let Some(list) = value.get("snapshots").and_then(serde_json::Value::as_array) {
+            for name in list {
+                if let Some(name) = name.as_str() {
+                    println!("  {name}");
+                }
+            }
+        }
+    }
+}
+
+fn print_target(value: &serde_json::Value) {
+    if let Some(targets) = value.get("targets").and_then(serde_json::Value::as_array) {
+        if targets.is_empty() {
+            println!("targets: none configured");
+        }
+        for target in targets {
+            println!(
+                "target {} · {} · {} · scheduled={}",
+                target["id"].as_str().unwrap_or("?"),
+                target["kind"].as_str().unwrap_or("?"),
+                target["endpoint_redacted"].as_str().unwrap_or("-"),
+                target["scheduled"],
+            );
+        }
+        return;
+    }
+    if let Some(id) = value.get("id").and_then(serde_json::Value::as_str) {
+        let ok = value["ok"].as_bool().unwrap_or(false);
+        println!(
+            "target {id} · {} · {} · {}",
+            value["kind"].as_str().unwrap_or("?"),
+            if ok { "OK" } else { "FAILED" },
+            value["message"].as_str().unwrap_or(""),
+        );
+        return;
+    }
+    if let Some(target) = value.get("target") {
+        println!(
+            "target {} · {} · {} · scheduled={}",
+            target["id"].as_str().unwrap_or("?"),
+            target["kind"].as_str().unwrap_or("?"),
+            target["endpoint_redacted"].as_str().map_or_else(
+                || target["root"].as_str().unwrap_or("-").to_string(),
+                str::to_string,
+            ),
+            value["scheduled"],
+        );
+        if let Some(test) = value.get("test").filter(|test| test.is_object()) {
+            println!(
+                "  test: {} · {}",
+                if test["ok"].as_bool().unwrap_or(false) {
+                    "OK"
+                } else {
+                    "FAILED"
+                },
+                test["message"].as_str().unwrap_or(""),
+            );
+        }
+        return;
+    }
+    if let Some(removed) = value.get("removed") {
+        println!(
+            "removed target {} · provider_removed={} · schedule_updated={}",
+            removed["id"].as_str().unwrap_or("?"),
+            value["provider_removed"],
+            value["schedule_updated"],
+        );
+    }
+}
+
+fn print_setup(value: &serde_json::Value) {
+    println!(
+        "local preset ready · vault {} · RPO {}s · {} source(s)",
+        value["vault"].as_str().unwrap_or("?"),
+        value["rpo_secs"],
+        value["sources"].as_array().map_or(0, Vec::len),
+    );
+    for source in value["sources"].as_array().into_iter().flatten() {
+        println!(
+            "  source {} (tag {})",
+            source["path"].as_str().unwrap_or("?"),
+            source["tag"].as_str().unwrap_or("?")
+        );
+    }
+    if let Some(retention) = value["retention"].as_object() {
+        println!("  retention: {retention:?}");
+    }
+    println!(
+        "  health notifications: {} webhook(s)",
+        value["notifications"]["webhooks"]
+    );
 }
 
 fn print_snapshot_table(value: &serde_json::Value) {
@@ -8621,6 +9224,9 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             PhotosAction::Backup { .. } => "photos-backup",
             PhotosAction::Export { .. } => "photos-export",
         },
+        Cmd::Recovery { .. } => "recovery",
+        Cmd::Target { .. } => "target",
+        Cmd::Setup { .. } => "setup",
     }
 }
 

@@ -219,6 +219,9 @@
     "cli.cmd.hold.about": "Gestiona retenciones legales en instantáneas (`daemon.json` `retention.hold`)",
     "cli.cmd.worm.about": "Auditoría WORM/Object Lock y verificación firmada de la cadena de auditoría (#115)",
     "cli.cmd.device.about": "Copia de seguridad de dispositivos iPhone/iPad: inspeccionar o importar una copia local; verificar instantáneas del dispositivo (#94)",
-    "cli.cmd.photos.about": "Inspeccionar, crear copia de seguridad y exportar una fototeca (`.photoslibrary`) (#94)"
+    "cli.cmd.photos.about": "Inspeccionar, crear copia de seguridad y exportar una fototeca (`.photoslibrary`) (#94)",
+    "cli.cmd.recovery.about": "Bootable recovery orchestration (#93): recovery plan, self-contained recovery kit (binaries, runbook, checksums, restore scripts), kit verification, and the explicit macOS APFS local-snapshot hook",
+    "cli.cmd.target.about": "Guided network / Time-Capsule-class target pairing (#93): local mounted volumes (registered as `local-dir` provider endpoints) and `limnium serve` endpoints (credential references only)",
+    "cli.cmd.setup.about": "Local-only \"set and forget\" onboarding preset (#93): initialize a vault, add common sources, set RPO/retention defaults, and configure health notification hooks"
   }
 }
