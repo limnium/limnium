@@ -3245,9 +3245,9 @@ dependencies = [
 
 [[package]]
 name = "limnifs-core"
-version = "0.3.73"
+version = "0.3.74"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a44ee6eaff61af1954d32b1cf5318e0794f94f0dfb3746eb8ed14d5d58e1973"
+checksum = "82e865e9313b281b9d6088ef0e20e1a1b3b1f2e94953f45f9a8d157ce1ff82f9"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -3285,15 +3285,15 @@ dependencies = [
 
 [[package]]
 name = "limnifs-format"
-version = "0.3.73"
+version = "0.3.74"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44d92a3923d8d4f58465f32829117c9aa8276974f0831d97c02f8fc24ab8aced"
+checksum = "5ef1f9f47e37b2666d234426a8d918d2f3d866c75f7846db6d9e6d04d4cece4b"
 
 [[package]]
 name = "limnifs-ocb3"
-version = "0.3.73"
+version = "0.3.74"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "429c9732a687c373e2797fa86ad49846ec0739bda1dd866796e9ae42e839d8ed"
+checksum = "1d4999fafbbc9d0d0fca0485605694bbb1416e0f67b273ac58d78dc1db97d402"
 dependencies = [
  "aes",
  "cipher",
@@ -3301,9 +3301,9 @@ dependencies = [
 
 [[package]]
 name = "limnifs-write"
-version = "0.3.73"
+version = "0.3.74"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94a686c336422bd8b1360820ce8c87e37f10c56647bfa57cd4fab833ad15332a"
+checksum = "269328057e189762d5b01183328fb8dec8e88b0c2e02958073fb41b257d9947f"
 dependencies = [
  "limnifs-core",
  "limnifs-format",
