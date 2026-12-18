@@ -8,7 +8,9 @@
 //!
 //! Headless flags used by packaging/release smoke tests:
 //!   `--version`    print `Limnium X.Y.Z` and exit
-//!   `--self-test`  verify the app bundle (Info.plist, icon, helpers)
+//!   `--self-test`  verify the packaged app (macOS bundle checks; helper
+//!                  binaries next to the executable on other platforms)
+//!   `--help`       print usage and exit
 //!
 //! Interface localization: `--locale <tag>` overrides `$LIMNIUM_LOCALE`,
 //! the saved preference, and the system locale (see
@@ -29,6 +31,12 @@ fn main() {
     }
     if args.iter().any(|arg| arg == "--self-test") {
         std::process::exit(self_test::run());
+    }
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!(
+            "Limnium {VERSION} desktop client\n\nUsage: Limnium [--version] [--self-test] [--locale <tag>] [--help]\n\nLimnium is a client of the limniumd daemon; start `limniumd --vault <dir>` or install the service with `limnium daemon install`."
+        );
+        return;
     }
     let cli_locale = limnium_cli::i18n::locale_flag_value(&args);
 

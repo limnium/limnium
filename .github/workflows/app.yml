@@ -3,6 +3,8 @@ name: App CI
 # macOS-first (the app is a GPUI desktop client; Windows GUI follows
 # the CLI/daemon). Runs only when app-relevant paths change so the
 # heavy gpui build never gates CLI-only work (cli.yml).
+# The Linux app build/test lives in app-linux.yml (same path filters,
+# informational until it has a green history).
 on:
   push:
     branches: [main]

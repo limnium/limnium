@@ -120,7 +120,9 @@ static STATE: OnceLock<State> = OnceLock::new();
 pub fn install(cx: &mut App) {
     cx.on_action(quit);
     cx.on_action(check_for_updates);
-    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    // `secondary` is cmd on macOS and ctrl elsewhere; the Sparkle runtime
+    // itself is macOS-only (non-macOS builds fall back to the releases page).
+    cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
     cx.set_menus(vec![Menu {
         name: "Limnium".into(),
         items: vec![
@@ -154,6 +156,7 @@ pub fn check_now(cx: &App) {
 
 /// Probe for the bundled shim and start Sparkle's standard updater
 /// controller. Safe to call more than once; the first result wins.
+/// Non-macOS builds have no shim, so they stay `Unavailable`.
 pub fn start_runtime() {
     let state = match shim_path() {
         Some(path) => match SparkleRuntime::load(&path) {
@@ -170,7 +173,8 @@ pub fn start_runtime() {
 
 /// Path of the bundled shim next to the running executable:
 /// `Contents/MacOS/../Frameworks/LimniumSparkle.dylib`. Returns `None` in
-/// dev/test builds where no shim is embedded.
+/// dev/test builds where no shim is embedded (and on systems without a
+/// bundled shim).
 fn shim_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let candidate = exe

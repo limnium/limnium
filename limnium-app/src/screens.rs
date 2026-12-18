@@ -54,6 +54,15 @@ fn keyboard_hint(locale: Locale) -> &'static str {
     }
 }
 
+/// Platform wording for revealing a restored preview copy.
+fn reveal_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Reveal in Finder"
+    } else {
+        "Show in file manager"
+    }
+}
+
 /// Mutable state of the first-run onboarding wizard (#91).
 struct OnboardingUi {
     step: OnboardingStep,
@@ -851,9 +860,9 @@ impl LimniumApp {
     }
 
     /// Restore a single version to a deterministic preview copy and hand
-    /// it to Finder (`reveal_path`) or the system default app
-    /// (`open_with_system`). GPUI 0.2.2 exposes no Quick Look panel API,
-    /// so "Open" uses the platform's default handler.
+    /// it to the platform file manager (`reveal_path`) or the system
+    /// default app (`open_with_system`). GPUI 0.2.2 exposes no Quick
+    /// Look panel API, so "Open" uses the platform's default handler.
     fn preview_version(
         &mut self,
         action: PreviewAction,
@@ -4411,7 +4420,12 @@ impl LimniumApp {
         );
         panel = panel.child(Self::section_label("VERSION HISTORY"));
         panel = panel.child(Self::hint(
-            "Reveal in Finder / Open restore that version to a preview copy under ~/Limnium Restore/preview/snapshot-<seq>/… and hand it to Finder or the system default app (GPUI 0.2.2 exposes no Quick Look panel API).".to_string(),
+            if cfg!(target_os = "macos") {
+                "Reveal in Finder / Open restore that version to a preview copy under ~/Limnium Restore/preview/snapshot-<seq>/… and hand it to Finder or the system default app (GPUI 0.2.2 exposes no Quick Look panel API)."
+            } else {
+                "Show in file manager / Open restore that version to a preview copy under ~/Limnium Restore/preview/snapshot-<seq>/… and hand it to the system file manager or the default app."
+            }
+            .to_string(),
         ));
         if let Some(error) = self.history_error.clone() {
             panel = panel.child(
@@ -4491,7 +4505,7 @@ impl LimniumApp {
             .child(Self::button(
                 cx,
                 SharedString::from(format!("search-reveal-{index}")),
-                "Reveal in Finder",
+                reveal_label(),
                 MUTED,
                 FG,
                 move |this, _, _, cx| {
@@ -9279,7 +9293,11 @@ impl LimniumApp {
                 .to_string(),
         ));
         card = card.child(Self::hint(
-            "Native macOS notifications are not exposed by GPUI 0.2.2, so alerts appear in the in-app history below and are delivered by webhooks."
+            if cfg!(target_os = "macos") {
+                "Native macOS notifications are not exposed by GPUI 0.2.2, so alerts appear in the in-app history below and are delivered by webhooks."
+            } else {
+                "Native OS notifications are not exposed by GPUI 0.2.2, so alerts appear in the in-app history below and are delivered by webhooks."
+            }
                 .to_string(),
         ));
         if offline {
