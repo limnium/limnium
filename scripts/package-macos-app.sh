@@ -424,9 +424,9 @@ sign_app_bundle() {
         while IFS= read -r -d '' macho; do
             "${sign_cmd[@]}" "${macho}"
         done < <(find "${frameworks}" -type f -print0 | while IFS= read -r -d '' file; do
-            case "$(file -b "${file}" 2>/dev/null || true)" in
-                *Mach-O*) printf '%s\0' "${file}" ;;
-            esac
+            if file -b "${file}" 2>/dev/null | grep -q 'Mach-O'; then
+                printf '%s\0' "${file}"
+            fi
         done)
         # 2) Nested bundles, deepest first (XPC services, Updater.app, then
         #    the framework bundle itself) so each seal covers signed inner code.
