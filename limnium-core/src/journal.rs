@@ -15,23 +15,36 @@ use crate::error::Result;
 pub struct ChangeJournal {
     path: PathBuf,
     pending: u64,
+    first_pending_ms: Option<u64>,
+    last_pending_ms: Option<u64>,
+}
+
+fn parse_timestamp(line: &str) -> Option<u64> {
+    line.split('\t').next()?.trim().parse::<u64>().ok()
 }
 
 impl ChangeJournal {
     /// Open (or create) the journal at `path`, counting any entries a
     /// previous run left behind.
     pub fn open(path: &Path) -> Result<Self> {
-        let pending = if path.exists() {
-            std::fs::read_to_string(path)?
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .count() as u64
-        } else {
-            0
-        };
+        let mut pending = 0u64;
+        let mut first_pending_ms = None;
+        let mut last_pending_ms = None;
+        if path.exists() {
+            let text = std::fs::read_to_string(path)?;
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                pending += 1;
+                if let Some(ts) = parse_timestamp(line) {
+                    first_pending_ms.get_or_insert(ts);
+                    last_pending_ms = Some(ts);
+                }
+            }
+        }
         Ok(Self {
             path: path.to_path_buf(),
             pending,
+            first_pending_ms,
+            last_pending_ms,
         })
     }
 
@@ -39,6 +52,19 @@ impl ChangeJournal {
     #[must_use]
     pub fn pending(&self) -> u64 {
         self.pending
+    }
+
+    /// Timestamp (unix ms) of the oldest unconsumed entry, when known.
+    #[must_use]
+    pub fn first_pending_ms(&self) -> Option<u64> {
+        self.first_pending_ms
+    }
+
+    /// Timestamp (unix ms) of the most recent unconsumed entry, when
+    /// known (also the last observed change activity).
+    #[must_use]
+    pub fn last_pending_ms(&self) -> Option<u64> {
+        self.last_pending_ms
     }
 
     /// Append changed paths (one `<unix-ms>\t<path>` line each).
@@ -64,6 +90,10 @@ impl ChangeJournal {
             lines.push('\n');
         }
         file.write_all(lines.as_bytes())?;
+        if self.pending == 0 {
+            self.first_pending_ms = Some(now);
+        }
+        self.last_pending_ms = Some(now);
         self.pending += paths.len() as u64;
         Ok(self.pending)
     }
@@ -82,6 +112,48 @@ impl ChangeJournal {
             .collect();
         File::create(&self.path)?.sync_all()?;
         self.pending = 0;
+        self.first_pending_ms = None;
+        self.last_pending_ms = None;
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_timestamps_survive_reopen_and_reset_on_drain() {
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-journal-unit-{}-{}",
+            std::process::id(),
+            crate::vault::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("journal.log");
+        let mut journal = ChangeJournal::open(&path).expect("open empty");
+        assert_eq!(journal.pending(), 0);
+        assert_eq!(journal.first_pending_ms(), None);
+        journal
+            .record(&[PathBuf::from("/a"), PathBuf::from("/b")])
+            .expect("record");
+        assert_eq!(journal.pending(), 2);
+        let first = journal.first_pending_ms().expect("first ts");
+        let last = journal.last_pending_ms().expect("last ts");
+        assert!(last >= first);
+
+        // Reopen reads the journal's counts and timestamps back.
+        let reopened = ChangeJournal::open(&path).expect("reopen");
+        assert_eq!(reopened.pending(), 2);
+        assert_eq!(reopened.first_pending_ms(), Some(first));
+        assert_eq!(reopened.last_pending_ms(), Some(last));
+
+        let mut journal = reopened;
+        let drained = journal.drain().expect("drain");
+        assert_eq!(drained.len(), 2);
+        assert_eq!(journal.pending(), 0);
+        assert_eq!(journal.first_pending_ms(), None);
+        assert_eq!(journal.last_pending_ms(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

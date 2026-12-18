@@ -217,6 +217,8 @@
     "cli.cmd.policy.about": "宣言型ポリシードキュメント `<vault>/policy.json` を検証、説明、計画 (what-if)、または移行します (#114)",
     "cli.cmd.anomalies.about": "スナップショット差分のランサムウェア/異常スキャン、インシデント前スナップショットの固定、安全な復元、復元先スキャン (#115)",
     "cli.cmd.hold.about": "スナップショットの法的保留を管理します (`daemon.json` `retention.hold`)",
-    "cli.cmd.worm.about": "WORM / Object Lock 監査と署名付き監査チェーンの検証 (#115)"
+    "cli.cmd.worm.about": "WORM / Object Lock 監査と署名付き監査チェーンの検証 (#115)",
+    "cli.cmd.device.about": "iPhone/iPad デバイスバックアップ: ローカルバックアップの検査・取り込みとデバイススナップショットの検証 (#94)",
+    "cli.cmd.photos.about": "写真ライブラリ（`.photoslibrary`）の検査・スナップショット・エクスポート (#94)"
   }
 }

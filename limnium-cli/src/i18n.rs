@@ -881,6 +881,8 @@ pub mod keys {
         "anomalies",
         "hold",
         "worm",
+        "device",
+        "photos",
     ];
 
     /// Catalog key for a top-level command description.

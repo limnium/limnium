@@ -560,21 +560,21 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-struct ScratchGuard {
+pub(crate) struct ScratchGuard {
     path: PathBuf,
     armed: bool,
 }
 
 impl ScratchGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    fn cleanup(mut self) -> std::io::Result<()> {
+    pub(crate) fn cleanup(mut self) -> std::io::Result<()> {
         self.armed = false;
         fs::remove_dir_all(&self.path)
     }
@@ -594,7 +594,11 @@ impl Drop for ScratchGuard {
 }
 
 /// Create an isolated, owner-only scratch directory outside the vault.
-fn create_scratch(vault_dir: &Path, parent: Option<&Path>, started_ms: u64) -> Result<PathBuf> {
+pub(crate) fn create_scratch(
+    vault_dir: &Path,
+    parent: Option<&Path>,
+    started_ms: u64,
+) -> Result<PathBuf> {
     let parent = parent.map_or_else(std::env::temp_dir, Path::to_path_buf);
     let vault_canon = fs::canonicalize(vault_dir)?;
     if canonical_nearest(&parent)?.starts_with(&vault_canon) {

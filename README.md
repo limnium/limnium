@@ -499,6 +499,17 @@ windows (UTC, wrapping past midnight) pause between transfer chunks.
 Details, security boundary, macOS File Provider plan and the
 NAS/SMB/WebDAV pairing evaluation: [`docs/webdav-bandwidth.md`](docs/webdav-bandwidth.md).
 
+### Exceed iCloud: device backup, Photos, continuous sync
+
+iPhone/iPad backups from Finder/iTunes can be inspected and imported
+(`limnium device inspect|import|verify`), `.photoslibrary` packages
+backed up and exported (`limnium photos inspect|backup|export`), and
+the daemon can snapshot watched sources after a journal debounce window
+(`limnium schedule --continuous 30`, off by default). All three keep
+the data in your own encrypted vault — no cloud account required. See
+[`docs/icloud.md`](docs/icloud.md) for the scope/privacy model and the
+exceed-iCloud checklist.
+
 ### Guarantees
 
 - **Crash-safe by construction.** Slabs and their WAL registration are

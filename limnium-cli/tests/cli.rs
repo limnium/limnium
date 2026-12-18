@@ -1766,6 +1766,7 @@ fn assert_schedule_validation_errors(vault: &Path, last_source: &Path) {
             add_source: None,
             remove_source: None,
             limits: None,
+            continuous: None,
         },
     )
     .expect("zero rpo request");
@@ -1777,6 +1778,7 @@ fn assert_schedule_validation_errors(vault: &Path, last_source: &Path) {
             add_source: None,
             remove_source: Some("/no/such/source".to_string()),
             limits: None,
+            continuous: None,
         },
     )
     .expect("missing source request");
@@ -1908,6 +1910,7 @@ fn daemon_schedule_add_source_drives_scheduler() {
             add_source: Some(src_b.to_str().expect("utf8").to_string()),
             remove_source: None,
             limits: None,
+            continuous: None,
         },
     )
     .expect("add source request");
@@ -1959,6 +1962,7 @@ fn daemon_limits_roundtrip_over_ipc() {
             add_source: None,
             remove_source: None,
             limits: Some(limits),
+            continuous: None,
         },
     )
     .expect("set limits");
@@ -1993,6 +1997,7 @@ fn daemon_limits_roundtrip_over_ipc() {
                 upload_bps: Some(0),
                 ..limnium_core::RateLimitConfig::default()
             }),
+            continuous: None,
         },
     )
     .expect("bad limits request");

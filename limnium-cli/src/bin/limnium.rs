@@ -643,6 +643,85 @@ enum WormAction {
     Audit,
 }
 
+#[derive(Clone, Debug, Subcommand)]
+enum DeviceAction {
+    /// Inspect a local iOS/iPadOS backup directory (no vault needed).
+    Inspect {
+        /// Finder/iTunes-style backup directory (Info.plist, Manifest.plist,
+        /// hashed xx/... tree).
+        backup_dir: PathBuf,
+    },
+    /// Snapshot an iOS/iPadOS backup directory into the vault and validate
+    /// the imported content restores byte-for-byte.
+    Import {
+        backup_dir: PathBuf,
+        /// Snapshot tag (default: ios-backup).
+        #[arg(long, default_value = "ios-backup")]
+        tag: String,
+        /// Restore verification: `sample` (default), `full`, or `none`.
+        #[arg(long, default_value = "sample")]
+        verify: String,
+        /// Files sampled when --verify sample.
+        #[arg(long, default_value_t = 8)]
+        sample: usize,
+        /// Deterministic sample seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Parent directory for the verification scratch restore.
+        #[arg(long)]
+        scratch_dir: Option<PathBuf>,
+    },
+    /// Verify a device snapshot restores cleanly (sampled file restore with
+    /// BLAKE3 content and metadata checks).
+    Verify {
+        /// Snapshot sequence number (default: latest).
+        seq: Option<u64>,
+        /// Files sampled from the snapshot (default: 8).
+        #[arg(long, default_value_t = 8)]
+        sample: usize,
+        /// Verify every file instead of a sample.
+        #[arg(long)]
+        full: bool,
+        /// Deterministic sample seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Parent directory for the scratch restore.
+        #[arg(long)]
+        scratch_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum PhotosAction {
+    /// Inspect a `.photoslibrary` package (no vault needed).
+    Inspect {
+        /// Path to the `.photoslibrary` package.
+        path: PathBuf,
+    },
+    /// Snapshot a `.photoslibrary` package into the vault (`photos` tag).
+    Backup {
+        /// Path to the `.photoslibrary` package.
+        path: PathBuf,
+        /// Snapshot tag (default: photos).
+        #[arg(long, default_value = "photos")]
+        tag: String,
+    },
+    /// Restore a Photos library snapshot (or only its originals/ subtree).
+    Export {
+        /// Snapshot sequence number.
+        seq: u64,
+        /// Destination directory.
+        #[arg(long)]
+        dest: PathBuf,
+        /// Restore only the originals/ subtree.
+        #[arg(long)]
+        originals_only: bool,
+        /// Replace existing files at the destination.
+        #[arg(long)]
+        overwrite: bool,
+    },
+}
+
 #[derive(Clone, Subcommand)]
 enum SpaceAction {
     /// Scan a live directory or volume (symlinks are never followed;
@@ -1438,6 +1517,10 @@ enum Cmd {
         /// Daily UTC pause window `HH:MM-HH:MM` (repeatable, #97).
         #[arg(long = "pause-window")]
         pause_windows: Vec<String>,
+        /// Continuous sync: snapshot after this much journal idle time
+        /// (`30`, `1m`), or `off` to disable (#94).
+        #[arg(long)]
+        continuous: Option<String>,
         /// Show the current schedule.
         #[arg(long)]
         list: bool,
@@ -1460,6 +1543,16 @@ enum Cmd {
     Worm {
         #[command(subcommand)]
         action: WormAction,
+    },
+    /// iPhone/iPad device backup: inspect or import a local backup; verify device snapshots (#94).
+    Device {
+        #[command(subcommand)]
+        action: DeviceAction,
+    },
+    /// Inspect, snapshot, and export a Photos library (`.photoslibrary`) (#94).
+    Photos {
+        #[command(subcommand)]
+        action: PhotosAction,
     },
 }
 
@@ -1688,6 +1781,8 @@ fn run_cli() -> ExitCode {
                 | Cmd::Diagnostics { .. }
                 | Cmd::Anomalies(_)
                 | Cmd::Worm { .. }
+                | Cmd::Device { .. }
+                | Cmd::Photos { .. }
                 | Cmd::Restore { from: Some(_), .. }
         )
     {
@@ -1706,7 +1801,14 @@ fn run_cli() -> ExitCode {
             let failed = (cmd_kind == "drill"
                 && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
                 || (cmd_kind == "worm"
-                    && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false));
+                    && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false))
+                || (cmd_kind == "device-verify"
+                    && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
+                || (cmd_kind == "device-import"
+                    && value["verification"]["mode"].as_str() != Some("none")
+                    && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false))
+                || (cmd_kind == "photos-export"
+                    && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false));
             if failed {
                 ExitCode::FAILURE
             } else {
@@ -2435,6 +2537,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             download_bps,
             burst_bytes,
             pause_windows,
+            continuous,
             list,
         } => {
             let limits = if upload_bps.is_some()
@@ -2452,6 +2555,10 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             } else {
                 None
             };
+            let continuous = continuous
+                .as_deref()
+                .map(config::parse_continuous)
+                .transpose()?;
             schedule(
                 vault_dir,
                 source.as_deref(),
@@ -2461,6 +2568,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 identity,
                 list,
                 limits,
+                continuous,
                 &ScheduleCloudArgs {
                     providers: cloud_sync_providers,
                     clear: clear_cloud_sync,
@@ -2476,6 +2584,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Anomalies(args) => anomalies_cmd(vault_dir, identity, &args),
         Cmd::Hold { action } => hold_cmd(vault_dir, action.as_ref()),
         Cmd::Worm { action } => worm_cmd(vault_dir, &action),
+        Cmd::Device { action } => device_cmd(vault_dir, identity, &action),
+        Cmd::Photos { action } => photos_cmd(vault_dir, identity, &action),
     }
 }
 
@@ -2575,6 +2685,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             download_bps,
             burst_bytes,
             pause_windows,
+            continuous,
             ..
         } => {
             let limits = if upload_bps.is_some()
@@ -2595,6 +2706,11 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             } else {
                 None
             };
+            let continuous = continuous
+                .as_deref()
+                .map(config::parse_continuous)
+                .transpose()
+                .map_err(|e| error_line(&e.to_string()))?;
             let cloud_touched = !cloud_sync_providers.is_empty()
                 || *clear_cloud_sync
                 || cloud_sync_max_objects.is_some()
@@ -2607,6 +2723,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     || rpo.is_some()
                     || signing_key.is_some()
                     || limits.is_some()
+                    || continuous.is_some()
                 {
                     return Err(
                         "error: cloud sync schedule options cannot be combined with                          --source/--remove-source/--rpo/--signing-key/rate-limit flags over daemon IPC"
@@ -2628,6 +2745,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 rpo.as_deref(),
                 signing_key.as_deref(),
                 limits,
+                continuous,
             )
             .map_err(|message| error_line(&message))
         }
@@ -2996,7 +3114,14 @@ fn run_via_daemon(
             let failed = (cmd_kind == "drill"
                 && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
                 || (cmd_kind == "worm"
-                    && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false));
+                    && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false))
+                || (cmd_kind == "device-verify"
+                    && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
+                || (cmd_kind == "device-import"
+                    && value["verification"]["mode"].as_str() != Some("none")
+                    && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false))
+                || (cmd_kind == "photos-export"
+                    && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false));
             if failed {
                 std::process::ExitCode::FAILURE
             } else {
@@ -3551,6 +3676,7 @@ fn schedule_daemon_request(
     rpo: Option<&str>,
     signing_key: Option<&Path>,
     limits: Option<limnium_core::RateLimitConfig>,
+    continuous: Option<limnium_core::ContinuousSyncConfig>,
 ) -> Result<Request, String> {
     if signing_key.is_some() {
         return Err(
@@ -3561,8 +3687,11 @@ fn schedule_daemon_request(
         .map(config::parse_rpo)
         .transpose()
         .map_err(|e| e.to_string())?;
-    let changed =
-        source.is_some() || remove_source.is_some() || rpo_secs.is_some() || limits.is_some();
+    let changed = source.is_some()
+        || remove_source.is_some()
+        || rpo_secs.is_some()
+        || limits.is_some()
+        || continuous.is_some();
     if !changed {
         return Ok(Request::Schedule);
     }
@@ -3571,6 +3700,7 @@ fn schedule_daemon_request(
         add_source: source.map(|p| p.to_string_lossy().to_string()),
         remove_source: remove_source.map(|p| p.to_string_lossy().to_string()),
         limits,
+        continuous,
     })
 }
 
@@ -3605,6 +3735,7 @@ fn schedule(
     identity: Option<&Path>,
     list: bool,
     limits: Option<limnium_core::RateLimitConfig>,
+    continuous: Option<limnium_core::ContinuousSyncConfig>,
     cloud: &ScheduleCloudArgs,
 ) -> CmdResult {
     Vault::open(vault_dir)?;
@@ -3612,7 +3743,8 @@ fn schedule(
         || remove_source.is_some()
         || rpo.is_some()
         || signing_key.is_some()
-        || identity.is_some();
+        || identity.is_some()
+        || continuous.is_some();
     let limits_changed = limits.is_some();
     let cloud_changed = cloud.touched();
     let show = list || (!changed && !limits_changed && !cloud_changed);
@@ -3626,6 +3758,7 @@ fn schedule(
                 remove_source,
                 signing_key,
                 identity_key: identity,
+                continuous,
             },
         )?
     } else {
@@ -3683,6 +3816,7 @@ fn schedule(
         "sources": cfg.sources.len(),
         "rpo_secs": cfg.rpo_secs,
         "cloud_sync": cfg.cloud_sync,
+        "continuous": cfg.continuous,
     }))
 }
 
@@ -6508,12 +6642,17 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "anomalies" => print_anomalies(value),
         "hold" => print_hold(value),
         "worm" => print_worm(value),
+        "device-inspect" => print_ios_info(value),
+        "device-import" => print_ios_import(value),
+        "photos-inspect" => print_photos_info(value),
+        "photos-backup" => print_photos_backup(value),
+        "photos-export" => print_photos_export(value),
         "warm-back" => print_warm_back(value),
         "export" => print_export(value),
         "cancel" => print_cancel(value),
         "verify" => print_verify(value),
         "consolidate" => print_consolidate(value),
-        "drill" => print_drill(value),
+        "drill" | "device-verify" => print_drill(value),
         "diagnostics" => print_diagnostics(value),
         "space-scan" | "space-snapshot" => print_space_scan(value),
         "space-history" => print_space_history(value),
@@ -6997,6 +7136,16 @@ fn print_schedule(value: &serde_json::Value) {
                 " · no-resume"
             },
         );
+    }
+    if let Some(continuous) = value.get("continuous").filter(|c| c.is_object()) {
+        if continuous["enabled"].as_bool().unwrap_or(false) {
+            println!(
+                "continuous sync: enabled · debounce {} s · max delay {} s · min interval {} s",
+                continuous["debounce_secs"],
+                continuous["max_delay_secs"],
+                continuous["min_interval_secs"],
+            );
+        }
     }
     for source in sources.into_iter().flatten() {
         println!(
@@ -7745,6 +7894,221 @@ fn worm_cmd(vault_dir: &Path, action: &WormAction) -> CmdResult {
     }
 }
 
+fn parse_verify_mode(
+    text: &str,
+    sample: usize,
+) -> Result<limnium_core::VerifyMode, limnium_core::VaultError> {
+    limnium_core::VerifyMode::parse(text, sample).ok_or_else(|| {
+        limnium_core::VaultError::InvalidInput(format!(
+            "invalid --verify mode `{text}` (expected sample, full, or none)"
+        ))
+    })
+}
+
+fn device_cmd(vault_dir: &Path, identity: Option<&Path>, action: &DeviceAction) -> CmdResult {
+    match action {
+        DeviceAction::Inspect { backup_dir } => {
+            let info = limnium_core::mobile_backup::inspect_ios_backup(backup_dir)?;
+            to_json(info)
+        }
+        DeviceAction::Import {
+            backup_dir,
+            tag,
+            verify,
+            sample,
+            seed,
+            scratch_dir,
+        } => {
+            let verify = parse_verify_mode(verify, *sample)?;
+            let opts = limnium_core::mobile_backup::IosImportOptions {
+                tag: tag.clone(),
+                verify,
+                seed: *seed,
+                scratch_parent: scratch_dir.clone(),
+                ..limnium_core::mobile_backup::IosImportOptions::default()
+            };
+            with_existing_vault(vault_dir, false, identity, |vault| {
+                let report =
+                    limnium_core::mobile_backup::import_ios_backup(vault, backup_dir, &opts)?;
+                serde_json::to_value(&report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            })
+        }
+        DeviceAction::Verify {
+            seq,
+            sample,
+            full,
+            seed,
+            scratch_dir,
+        } => with_existing_vault(vault_dir, false, identity, |vault| {
+            let opts = limnium_core::DrillOptions {
+                seq: *seq,
+                seed: *seed,
+                sample_count: if *full { usize::MAX } else { *sample },
+                scratch_parent: scratch_dir.clone(),
+                ..limnium_core::DrillOptions::default()
+            };
+            let report = limnium_core::run_drill(vault, &opts)?;
+            serde_json::to_value(&report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
+    }
+}
+
+fn photos_cmd(vault_dir: &Path, identity: Option<&Path>, action: &PhotosAction) -> CmdResult {
+    match action {
+        PhotosAction::Inspect { path } => {
+            let info = limnium_core::photos::inspect_photos_library(path)?;
+            to_json(info)
+        }
+        PhotosAction::Backup { path, tag } => {
+            with_existing_vault(vault_dir, false, identity, |vault| {
+                let opts = limnium_core::photos::PhotosBackupOptions {
+                    tag: tag.clone(),
+                    ..limnium_core::photos::PhotosBackupOptions::default()
+                };
+                let report = limnium_core::photos::backup_photos_library(vault, path, &opts)?;
+                to_json(report)
+            })
+        }
+        PhotosAction::Export {
+            seq,
+            dest,
+            originals_only,
+            overwrite,
+        } => with_existing_vault(vault_dir, false, identity, |vault| {
+            let opts = limnium_core::photos::PhotosExportOptions {
+                originals_only: *originals_only,
+                overwrite: *overwrite,
+            };
+            let report = limnium_core::photos::export_photos_with(vault, *seq, dest, &opts)?;
+            to_json(report)
+        }),
+    }
+}
+
+fn print_ios_info(value: &serde_json::Value) {
+    println!(
+        "iOS backup: {} · device {} · {} {} (build {}) · udid {} · serial {} · encrypted {}",
+        value["path"].as_str().unwrap_or("?"),
+        value["device_name"].as_str().unwrap_or("(unknown)"),
+        value["product_type"].as_str().unwrap_or("?"),
+        value["product_version"].as_str().unwrap_or("?"),
+        value["build_version"].as_str().unwrap_or("?"),
+        value["unique_identifier"].as_str().unwrap_or("?"),
+        value["serial_number"].as_str().unwrap_or("?"),
+        match value["is_encrypted"].as_bool() {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        },
+    );
+    println!(
+        "  hashed tree: {} file(s) ({}) · total {} file(s) ({}) · Manifest.db {}",
+        value["hashed_files"],
+        fmt_bytes(value["hashed_bytes"].as_u64().unwrap_or(0)),
+        value["total_files"],
+        fmt_bytes(value["total_bytes"].as_u64().unwrap_or(0)),
+        if value["manifest_db_present"].as_bool().unwrap_or(false) {
+            "present"
+        } else {
+            "absent"
+        },
+    );
+    for warning in value["warnings"].as_array().into_iter().flatten() {
+        println!("  ! {}", warning.as_str().unwrap_or("?"));
+    }
+}
+
+fn print_ios_import(value: &serde_json::Value) {
+    let verification = &value["verification"];
+    println!(
+        "snapshot #{} · tag {} · iOS backup {} · {} hashed file(s) · verified {} ({}: {}/{} file(s), {})",
+        value["snapshot"]["seq"],
+        value["tag"].as_str().unwrap_or("?"),
+        value["info"]["device_name"].as_str().unwrap_or("(unknown)"),
+        value["info"]["hashed_files"],
+        value["verified"],
+        verification["mode"].as_str().unwrap_or("?"),
+        verification["files_verified"],
+        verification["files_checked"],
+        fmt_bytes(verification["bytes_verified"].as_u64().unwrap_or(0)),
+    );
+    for warning in value["info"]["warnings"].as_array().into_iter().flatten() {
+        println!("  ! {}", warning.as_str().unwrap_or("?"));
+    }
+    for error in verification["errors"].as_array().into_iter().flatten() {
+        println!("  ! {}", error.as_str().unwrap_or("?"));
+    }
+}
+
+fn print_photos_info(value: &serde_json::Value) {
+    let extensions = value["assets_by_extension"]
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .map(|(extension, count)| format!("{extension}:{count}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    println!(
+        "Photos library: {} · {} asset(s) ({}) · extensions [{}] · resources {} · database {} file(s) ({}) · total {} file(s) ({})",
+        value["path"].as_str().unwrap_or("?"),
+        value["asset_files"],
+        fmt_bytes(value["asset_bytes"].as_u64().unwrap_or(0)),
+        extensions,
+        value["resource_files"],
+        value["database_files"].as_array().map_or(0, Vec::len),
+        fmt_bytes(value["database_bytes"].as_u64().unwrap_or(0)),
+        value["total_files"],
+        fmt_bytes(value["total_bytes"].as_u64().unwrap_or(0)),
+    );
+}
+
+fn print_photos_backup(value: &serde_json::Value) {
+    let extensions = value["info"]["assets_by_extension"]
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .map(|(extension, count)| format!("{extension}:{count}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    println!(
+        "snapshot #{} · tag {} · Photos library · {} asset(s) ({}) [{}]",
+        value["snapshot"]["seq"],
+        value["tag"].as_str().unwrap_or("?"),
+        value["info"]["asset_files"],
+        fmt_bytes(value["info"]["asset_bytes"].as_u64().unwrap_or(0)),
+        extensions,
+    );
+}
+
+fn print_photos_export(value: &serde_json::Value) {
+    println!(
+        "exported snapshot #{} to {} · {} file(s) ({}) · {} · verified {}",
+        value["seq"],
+        value["dest"].as_str().unwrap_or("?"),
+        value["restore"]["files"],
+        fmt_bytes(value["restore"]["bytes"].as_u64().unwrap_or(0)),
+        if value["originals_only"].as_bool().unwrap_or(false) {
+            "originals only"
+        } else {
+            "full library"
+        },
+        value["verified"],
+    );
+    for error in value["verification"]["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        println!("  ! {}", error.as_str().unwrap_or("?"));
+    }
+}
+
 fn print_hold(value: &serde_json::Value) {
     println!("holds: {:?}", value["holds"]);
     if value.get("added").is_some() {
@@ -8108,6 +8472,16 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Anomalies(_) => "anomalies",
         Cmd::Hold { .. } => "hold",
         Cmd::Worm { .. } => "worm",
+        Cmd::Device { action } => match action {
+            DeviceAction::Inspect { .. } => "device-inspect",
+            DeviceAction::Import { .. } => "device-import",
+            DeviceAction::Verify { .. } => "device-verify",
+        },
+        Cmd::Photos { action } => match action {
+            PhotosAction::Inspect { .. } => "photos-inspect",
+            PhotosAction::Backup { .. } => "photos-backup",
+            PhotosAction::Export { .. } => "photos-export",
+        },
     }
 }
 

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use limnium_core::continuous::ContinuousSyncConfig;
 use limnium_core::error::{Result, VaultError};
 use limnium_core::{RateLimitConfig, RetentionPolicy};
 
@@ -110,6 +111,11 @@ pub struct DaemonConfig {
     /// no configured webhook sends nothing over the network.
     #[serde(default)]
     pub notifications: limnium_core::notify::NotificationConfig,
+    /// Continuous encrypted sync (#94): optional debounce/idle-window
+    /// snapshotting driven by the OS event journal. Disabled by default
+    /// (serde-defaulted so older configs load off).
+    #[serde(default)]
+    pub continuous: ContinuousSyncConfig,
 }
 
 fn default_rpo() -> u64 {
@@ -132,6 +138,7 @@ impl Default for DaemonConfig {
             cloud_sync: None,
             limits: RateLimitConfig::default(),
             notifications: limnium_core::notify::NotificationConfig::default(),
+            continuous: ContinuousSyncConfig::default(),
         }
     }
 }
@@ -198,6 +205,12 @@ impl DaemonConfig {
     pub fn set_limits(&mut self, limits: RateLimitConfig) -> RateLimitConfig {
         std::mem::replace(&mut self.limits, limits)
     }
+
+    /// Set or replace the continuous sync config (#94), returning the
+    /// previous value.
+    pub fn set_continuous(&mut self, continuous: ContinuousSyncConfig) -> ContinuousSyncConfig {
+        std::mem::replace(&mut self.continuous, continuous)
+    }
 }
 
 /// Parse an RPO literal such as `90`, `5m`, `15m`, `1h`, `2h30m`.
@@ -232,6 +245,23 @@ pub fn parse_rpo(text: &str) -> Result<u64> {
         return Err(VaultError::Corrupt(format!("invalid RPO literal: {text}")));
     }
     Ok(total)
+}
+
+/// Parse a `--continuous` value: `off` (or `0`) disables continuous
+/// sync; otherwise an RPO-style duration (`30`, `30s`, `1m`) sets the
+/// debounce/idle window (#94).
+pub fn parse_continuous(text: &str) -> Result<ContinuousSyncConfig> {
+    let trimmed = text.trim().to_ascii_lowercase();
+    if matches!(trimmed.as_str(), "off" | "false" | "no" | "0") {
+        return Ok(ContinuousSyncConfig::disabled());
+    }
+    let secs = parse_rpo(&trimmed)?;
+    if secs == 0 {
+        return Err(VaultError::Corrupt(
+            "--continuous debounce must be greater than zero".to_string(),
+        ));
+    }
+    Ok(ContinuousSyncConfig::from_secs(secs))
 }
 
 /// The default vault directory (`$HOME/.limnium/vault`), shared by
@@ -315,5 +345,30 @@ mod tests {
         let back: DaemonConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.limits, limits);
         assert!(json.contains("\"upload_bps\":1000000"), "{json}");
+    }
+
+    #[test]
+    fn continuous_defaults_roundtrip_and_parse() {
+        // Pre-#94 configs load with continuous sync off.
+        let legacy: DaemonConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.continuous.enabled);
+        let enabled = parse_continuous("30").expect("parse 30");
+        assert!(enabled.enabled);
+        assert_eq!(enabled.debounce_secs, 30);
+        assert_eq!(enabled.max_delay_secs, 120);
+        assert_eq!(enabled.min_interval_secs, 30);
+        assert_eq!(parse_continuous("1m").expect("1m").debounce_secs, 60);
+        assert!(!parse_continuous("off").expect("off").enabled);
+        assert!(!parse_continuous("OFF").expect("OFF").enabled);
+        assert!(parse_continuous("soon").is_err());
+        let mut cfg = DaemonConfig::default();
+        cfg.set_continuous(enabled.clone());
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"continuous\""), "{json}");
+        let back: DaemonConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.continuous, enabled);
+        let disabled = parse_continuous("off").expect("off");
+        assert_eq!(cfg.set_continuous(disabled.clone()), enabled);
+        assert_eq!(cfg.continuous, disabled);
     }
 }
