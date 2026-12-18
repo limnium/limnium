@@ -284,6 +284,90 @@ below). Configuration, privacy scope, cost reporting and gaps live in
   exactly; snapshots written with different chunk sizes will not be
   grouped as exact even if their plaintexts match.
 
+## Recurring duplicates monitor and alerts (#96, #111)
+
+The daemon can run the same live duplicate scan on a schedule and raise
+an alert when a new cluster appears. It is **opt-in and off by default**
+(`daemon.json` `duplicates_monitor`; older configs load disabled), and
+it **never deletes or moves files** — cleanup stays the explicit
+confirmed `reclaim execute` / `duplicates cleanup` flow.
+
+```sh
+# Configure: enable at 1h, scan two folders, skip <1MB, cap files/run.
+limnium schedule --duplicates-monitor 1h \
+  --duplicates-path ~/Pictures --duplicates-path ~/Downloads \
+  --duplicates-min-size 1MB --duplicates-max-files 20000
+
+# Inspect / disable (the monitor config is part of `schedule --list` JSON).
+limnium schedule --list --json
+limnium schedule --duplicates-monitor off
+
+# One-shot tick (direct, or --daemon for IPC parity). Respects the
+# configured interval unless --force is given; --json is deterministic.
+limnium duplicates monitor --json
+limnium duplicates monitor --force --json
+limnium --daemon duplicates monitor --force --json
+```
+
+Configuration fields (`DuplicatesMonitorConfig`, all serde-defaulted):
+
+| field | default | rule |
+|---|---|---|
+| `enabled` | `false` | opt-in |
+| `interval_secs` | `3600` | at least `60` |
+| `paths` | `[]` | at least one path when enabled |
+| `min_file_size` | `0` | files below are skipped |
+| `include_perceptual` | `true` | pure-Rust perceptual image hashing |
+| `max_files` | `20000` | bounded scan (`null` = unbounded) |
+
+Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
+
+- **Due / idle.** A tick is due when `last_run_ms` is absent or
+  `now_ms - last_run_ms >= interval_secs * 1000`. Idle ticks do not scan,
+  do not touch state, and return `due: false, ran: false`.
+- **Baseline first.** The first successful scan records every cluster
+  as known and reports `first_run: true, new_clusters: 0`; no alert is
+  raised. A failed initial scan (for example a not-yet-mounted path) does
+  not establish the baseline, so the next successful scan is still the
+  silent baseline.
+- **New-cluster alerts.** Cluster keys are deterministic digests over
+  the cluster kind and its sorted member identities (origin, source/root,
+  path, size, content fingerprint). Only keys absent from the previous
+  scan count as new. When new clusters appear the tick returns an
+  `AlertEvent` with `AlertKind::DuplicatesFound` (wire name
+  `duplicates_found`, title "New duplicates found") whose deterministic
+  details carry counts, exact bytes reclaimable, similar potential bytes,
+  and capped new cluster keys (never paths or secrets). The daemon
+  records it through the existing alert center (`alerts.json`), emits
+  `alert`/`duplicates-monitor` telemetry, and delivers it to webhooks
+  whose event filter matches (`duplicates_found` or all-events; webhooks
+  remain opt-in). Direct `limnium duplicates monitor` runs record the
+  alert in `alerts.json` and deliver to configured webhooks synchronously.
+- **State.** `<vault>/duplicates-monitor.json` (schema version 1)
+  persists `last_run_ms`, sorted known cluster keys, and the last
+  successful summary. Writes are atomic (temp + fsync + rename). A
+  corrupt or missing state file degrades to defaults; the next
+  successful scan re-establishes the baseline silently.
+- **Bounded and skip-safe.** Configured paths that are missing,
+  symlinks, or not a file/directory are reported in `errors` and
+  skipped; the remaining paths are still scanned. A tick that could not
+  scan at all still advances `last_run_ms` (no retry storm) and keeps
+  the known-cluster baseline. `max_files` and `min_file_size` bound the
+  scan; the report carries `scanned_files`, `bytes_scanned`, cluster
+  counts, `new_clusters`, `new_cluster_keys`, `bytes_reclaimable`
+  (exact only, Trust law), `similar_potential_bytes` (review-only), and
+  sorted `errors`.
+- **Daemon + IPC.** `limniumd` runs due monitor ticks from its schedule
+  loop; status (`Request::Status`) includes a `duplicates_monitor` view
+  (config, `last_run_ms`, known cluster count, last summary).
+  `Request::ScheduleSet` carries a serde-defaulted
+  `duplicates_monitor` partial update (also driven by the
+  `limnium schedule --duplicates-monitor/--duplicates-path/
+  --duplicates-min-size/--duplicates-max-files` flags over
+  `--daemon`), and `Request::DuplicatesMonitorRun { force, now_ms }`
+  backs the `--daemon duplicates monitor` one-shot parity (a disabled
+  monitor is refused with an explicit error).
+
 ## Safety boundaries and non-goals (this change)
 
 - **No automatic deletion, ever.** `reclaim execute` is the only command
@@ -368,18 +452,29 @@ below). Configuration, privacy scope, cost reporting and gaps live in
     existing well-known Photos/Music library directories. Scanning a
     discovered library still uses `limnium space scan --path <library>` /
     `limnium duplicates scan --path <library>`.
+  - **Recurring duplicates monitor:** opt-in daemon schedule
+    (`duplicates_monitor` in `daemon.json`), `limnium schedule
+    --duplicates-monitor/--duplicates-path/--duplicates-min-size/
+    --duplicates-max-files`, one-shot `limnium duplicates monitor
+    [--force] [--json]` with `--daemon` IPC parity
+    (`ScheduleSet.duplicates_monitor`,
+    `Request::DuplicatesMonitorRun`), `<vault>/duplicates-monitor.json`
+    state, and `duplicates_found` alerts through the alert center and
+    webhooks. Never deletes.
 - **Still out of scope (honest remaining gaps for #110/#111):** Quick
   Look preview in GPUI 0.2.2 (Reveal/Open are wired for live-disk rows,
   but "Open" uses the system default app), macOS admin/root scanning UX,
   HEIC/HEIF/AVIF/TIFF image decoding and audio/video fingerprints (WebP
   and GIF are supported), an OS-level move-to-Trash API wrapper (current
-  execute renames into the platform Trash directory), a recurring
-  duplicates monitor/menu-bar watcher, and a full 100k release benchmark
-  run (the harness exists; see below). Daemon IPC endpoints available for
+  execute renames into the platform Trash directory), a menu-bar
+  watcher / native OS notifications (GPUI 0.2.2 exposes neither; alerts
+  are the in-app alert center + webhooks, and the recurring scan is the
+  daemon's duplicates monitor), and a full 100k release benchmark run
+  (the harness exists; see below). Daemon IPC endpoints available for
   GUI clients: `space-scan`, `space-history`, `space-diff`,
   `space-snapshot`, `space-libraries`, `space-reclaim`,
   `space-cleanup-plan`, `space-cleanup-execute`, `space-cleanup-undo`,
-  `duplicates-scan`, `duplicates-cleanup-plan`.
+  `duplicates-scan`, `duplicates-cleanup-plan`, `duplicates-monitor-run`.
 
 ## 100k-file benchmark
 
@@ -456,6 +551,20 @@ only its own directory):
   synthetic-home discovery (existing only, deterministic path order,
   non-directory skipped); `space_acceptance.rs` also scans each
   discovered library path.
+- `limnium-core/tests/duplicates_monitor.rs` — due/idle timing
+  (injected clock), silent baseline + new-cluster detection, alert
+  details/determinism, sorted cluster keys, state persistence/restart,
+  corrupt-state rebaseline, missing/symlink path issues, failed initial
+  baseline retry, min-size/max-files bounds, config validation, no
+  deletion.
+- `limnium-cli/tests/duplicates_monitor_cli.rs` — `schedule
+  --duplicates-monitor/--duplicates-path/--duplicates-min-size/
+  --duplicates-max-files` roundtrip (direct + `--daemon`), `schedule
+  --list` JSON, validation refusals, one-shot `duplicates monitor`
+  JSON/text output + alerts.json + state file, daemon baseline via the
+  schedule loop, `--daemon duplicates monitor --force` raising a
+  `duplicates_found` alert, and IPC due/idle parity; daemon unit test
+  drives ticks with an injectable clock (no sleeps).
 - `limnium-cli/tests/space_duplicates_cli.rs` — JSON + text CLI
   end-to-end flows, including `space libraries` (synthetic home,
   deterministic order, empty home, `$HOME` default fallback, daemon IPC

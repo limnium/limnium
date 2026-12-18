@@ -310,6 +310,10 @@ limnium duplicates scan --path ~/Pictures --chunk-kb 256
                                                # exact + near (chunk overlap) + perceptual images, JSON/text
 limnium duplicates cleanup --path ~/Pictures --policy newest-wins --out ~/dups-plan.json
                                                # exact-duplicate losers only; similar stays review-only
+limnium schedule --duplicates-monitor 1h --duplicates-path ~/Pictures
+                                               # opt-in recurring monitor (off by default)
+limnium duplicates monitor --json              # one-shot tick; daemon runs it when enabled,
+                                               # raising duplicates_found alerts for new clusters
 ```
 
 Safety boundary: simulations are read-only; plans never touch files;

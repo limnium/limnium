@@ -89,7 +89,7 @@ config in the wizard (it reads `daemon.json` / key state directly).
 
 `limnium-core/src/notify.rs` defines `AlertKind`:
 `snapshot_success`, `snapshot_failure`, `at_risk`, `low_space`,
-`audit_anomaly`, and `test`.
+`audit_anomaly`, `duplicates_found`, and `test`.
 
 * **snapshot_success / snapshot_failure** — raised by the daemon's
   per-source snapshot run (`run_source_snapshot_with`). Cancellation is
@@ -105,6 +105,13 @@ config in the wizard (it reads `daemon.json` / key state directly).
 * **audit_anomaly** — the periodic scrub raises it when failed drops
   are reported or the scrub errors; the scheduled restore drill raises
   it when it fails or errors.
+* **duplicates_found** — the opt-in recurring duplicates monitor
+  (`daemon.json` `duplicates_monitor`) raises it when a scheduled tick
+  finds new duplicate/similarity clusters absent from the previous scan
+  (the first successful scan is a silent baseline). Details carry
+  `new_clusters`, per-kind new counts, total cluster/scan counts, exact
+  `bytes_reclaimable`, `similar_potential_bytes`, and capped new
+  cluster keys; never file paths. See `docs/space-duplicates.md`.
 * **test** — sent explicitly by the Send Test Alert button /
   `limnium notify --test`; never recorded in the alert center and
   delivered to every enabled webhook regardless of event filters.

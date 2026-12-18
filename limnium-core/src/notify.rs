@@ -2,7 +2,8 @@
 //!
 //! The daemon raises an [`AlertEvent`] on the events an operator cares
 //! about — snapshot success / failure, an at-risk RPO, low disk space,
-//! and audit anomalies — records it in the vault's alert history
+//! audit anomalies, and new duplicate clusters found by the recurring
+//! duplicates monitor — records it in the vault's alert history
 //! (`alerts.json`), and delivers it to every configured webhook whose
 //! event filter matches. Webhooks are opt-in: an air-gapped vault with
 //! no configured webhooks sends nothing over the network.
@@ -44,17 +45,21 @@ pub enum AlertKind {
     AtRisk,
     LowSpace,
     AuditAnomaly,
+    /// The recurring duplicates monitor found new duplicate clusters
+    /// (#96, #111).
+    DuplicatesFound,
     Test,
 }
 
 impl AlertKind {
     /// Every kind in display order.
-    pub const ALL: [AlertKind; 6] = [
+    pub const ALL: [AlertKind; 7] = [
         AlertKind::SnapshotSuccess,
         AlertKind::SnapshotFailure,
         AlertKind::AtRisk,
         AlertKind::LowSpace,
         AlertKind::AuditAnomaly,
+        AlertKind::DuplicatesFound,
         AlertKind::Test,
     ];
 
@@ -67,6 +72,7 @@ impl AlertKind {
             AlertKind::AtRisk => "at_risk",
             AlertKind::LowSpace => "low_space",
             AlertKind::AuditAnomaly => "audit_anomaly",
+            AlertKind::DuplicatesFound => "duplicates_found",
             AlertKind::Test => "test",
         }
     }
@@ -80,6 +86,7 @@ impl AlertKind {
             AlertKind::AtRisk => "Backup at risk",
             AlertKind::LowSpace => "Low disk space",
             AlertKind::AuditAnomaly => "Audit anomaly",
+            AlertKind::DuplicatesFound => "New duplicates found",
             AlertKind::Test => "Test alert",
         }
     }
@@ -98,6 +105,9 @@ impl AlertKind {
             "at_risk" | "atrisk" | "rpo" => Some(AlertKind::AtRisk),
             "low_space" | "lowspace" | "disk_full" => Some(AlertKind::LowSpace),
             "audit_anomaly" | "audit" | "anomaly" => Some(AlertKind::AuditAnomaly),
+            "duplicates_found" | "duplicates" | "duplicate" | "duplicates_monitor" => {
+                Some(AlertKind::DuplicatesFound)
+            }
             "test" => Some(AlertKind::Test),
             _ => None,
         }
@@ -603,6 +613,14 @@ mod tests {
             Some(AlertKind::SnapshotFailure)
         );
         assert_eq!(AlertKind::parse("anomaly"), Some(AlertKind::AuditAnomaly));
+        assert_eq!(
+            AlertKind::parse("duplicates_found"),
+            Some(AlertKind::DuplicatesFound)
+        );
+        assert_eq!(
+            AlertKind::parse("duplicates"),
+            Some(AlertKind::DuplicatesFound)
+        );
         assert_eq!(AlertKind::parse("nope"), None);
     }
 

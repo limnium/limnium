@@ -935,6 +935,17 @@ enum DuplicatesAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Run one recurring duplicates monitor tick from `daemon.json`
+    /// (`<vault>/duplicates-monitor.json` records the state; never
+    /// deletes files).
+    Monitor {
+        /// Scan now even when the configured interval has not elapsed.
+        #[arg(long)]
+        force: bool,
+        /// Override the clock (unix milliseconds; tests and scripting).
+        #[arg(long)]
+        now_ms: Option<u64>,
+    },
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -1673,6 +1684,20 @@ enum Cmd {
         /// (`30`, `1m`), or `off` to disable (#94).
         #[arg(long)]
         continuous: Option<String>,
+        /// Recurring duplicates monitor (#96, #111): interval (`30m`,
+        /// `1h`, `3600`) or `off` to disable. Off by default.
+        #[arg(long = "duplicates-monitor")]
+        duplicates_monitor: Option<String>,
+        /// Directory to monitor for duplicates (repeatable; replaces
+        /// the monitor path list when given).
+        #[arg(long = "duplicates-path", value_name = "DIR")]
+        duplicates_paths: Vec<PathBuf>,
+        /// Ignore monitored files below this size (e.g. `4KB`).
+        #[arg(long = "duplicates-min-size")]
+        duplicates_min_size: Option<String>,
+        /// Cap files scanned per monitor run.
+        #[arg(long = "duplicates-max-files")]
+        duplicates_max_files: Option<usize>,
         /// Create a macOS APFS local snapshot before each scheduled
         /// snapshot (#93; opt-in, macOS only).
         #[arg(long)]
@@ -3080,6 +3105,10 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             burst_bytes,
             pause_windows,
             continuous,
+            duplicates_monitor,
+            duplicates_paths,
+            duplicates_min_size,
+            duplicates_max_files,
             apfs_snapshot,
             no_apfs_snapshot,
             list,
@@ -3103,6 +3132,12 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 .as_deref()
                 .map(config::parse_continuous)
                 .transpose()?;
+            let monitor = duplicates_monitor_patch_from_args(
+                duplicates_monitor.as_deref(),
+                &duplicates_paths,
+                duplicates_min_size.as_deref(),
+                duplicates_max_files,
+            )?;
             let apfs = match (apfs_snapshot, no_apfs_snapshot) {
                 (true, true) => {
                     return Err(limnium_core::VaultError::Corrupt(
@@ -3123,6 +3158,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 list,
                 limits,
                 continuous,
+                monitor,
                 apfs,
                 &ScheduleCloudArgs {
                     providers: cloud_sync_providers,
@@ -3256,6 +3292,10 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             burst_bytes,
             pause_windows,
             continuous,
+            duplicates_monitor,
+            duplicates_paths,
+            duplicates_min_size,
+            duplicates_max_files,
             apfs_snapshot,
             no_apfs_snapshot,
             ..
@@ -3294,6 +3334,13 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 .map(config::parse_continuous)
                 .transpose()
                 .map_err(|e| error_line(&e.to_string()))?;
+            let duplicates_monitor = duplicates_monitor_patch_from_args(
+                duplicates_monitor.as_deref(),
+                duplicates_paths,
+                duplicates_min_size.as_deref(),
+                *duplicates_max_files,
+            )
+            .map_err(|e| error_line(&e.to_string()))?;
             let cloud_touched = !cloud_sync_providers.is_empty()
                 || *clear_cloud_sync
                 || cloud_sync_max_objects.is_some()
@@ -3307,10 +3354,11 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     || signing_key.is_some()
                     || limits.is_some()
                     || continuous.is_some()
+                    || duplicates_monitor.is_some()
                     || apfs.is_some()
                 {
                     return Err(
-                        "error: cloud sync schedule options cannot be combined with                          --source/--remove-source/--rpo/--signing-key/rate-limit/--apfs-snapshot flags over daemon IPC"
+                        "error: cloud sync schedule options cannot be combined with                          --source/--remove-source/--rpo/--signing-key/rate-limit/--duplicates-monitor/--apfs-snapshot flags over daemon IPC"
                             .to_string(),
                     );
                 }
@@ -3330,6 +3378,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 signing_key.as_deref(),
                 limits,
                 continuous,
+                duplicates_monitor,
                 apfs,
             )
             .map_err(|message| error_line(&message))
@@ -3491,6 +3540,12 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 dry_run: *dry_run,
             })
         }
+        Cmd::Duplicates {
+            action: DuplicatesAction::Monitor { force, now_ms },
+        } => Ok(Request::DuplicatesMonitorRun {
+            force: *force,
+            now_ms: *now_ms,
+        }),
         Cmd::Reclaim { action } => match action {
             ReclaimAction::Simulate {
                 policy,
@@ -4386,6 +4441,57 @@ fn notify_cmd(vault_dir: &Path, cmd: &Cmd) -> CmdResult {
     ))
 }
 
+/// Build the partial duplicates monitor update from `limnium schedule`
+/// flags (`None` when no monitor flag was given).
+fn duplicates_monitor_patch_from_args(
+    monitor: Option<&str>,
+    paths: &[PathBuf],
+    min_size: Option<&str>,
+    max_files: Option<usize>,
+) -> Result<
+    Option<limnium_core::duplicates_monitor::DuplicatesMonitorPatch>,
+    limnium_core::VaultError,
+> {
+    use limnium_core::duplicates_monitor::DuplicatesMonitorPatch;
+    let mut patch = DuplicatesMonitorPatch::default();
+    if let Some(text) = monitor {
+        match config::parse_duplicates_monitor(text)? {
+            Some(secs) => {
+                patch.enabled = Some(true);
+                patch.interval_secs = Some(secs);
+            }
+            None => patch.enabled = Some(false),
+        }
+    }
+    if !paths.is_empty() {
+        let mut normalized: Vec<PathBuf> = paths
+            .iter()
+            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+            .collect();
+        normalized.sort();
+        normalized.dedup();
+        patch.paths = Some(normalized);
+    }
+    if let Some(text) = min_size {
+        patch.min_file_size = Some(limnium_core::parse_size(text).map_err(|error| {
+            limnium_core::VaultError::InvalidInput(format!("--duplicates-min-size: {error}"))
+        })?);
+    }
+    if let Some(limit) = max_files {
+        if limit == 0 {
+            return Err(limnium_core::VaultError::Corrupt(
+                "--duplicates-max-files must be greater than zero".to_string(),
+            ));
+        }
+        patch.max_files = Some(limit);
+    }
+    if patch.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(patch))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn schedule_daemon_request(
     source: Option<&Path>,
     remove_source: Option<&Path>,
@@ -4393,6 +4499,7 @@ fn schedule_daemon_request(
     signing_key: Option<&Path>,
     limits: Option<limnium_core::RateLimitConfig>,
     continuous: Option<limnium_core::ContinuousSyncConfig>,
+    duplicates_monitor: Option<limnium_core::duplicates_monitor::DuplicatesMonitorPatch>,
     apfs: Option<bool>,
 ) -> Result<Request, String> {
     if signing_key.is_some() {
@@ -4408,7 +4515,8 @@ fn schedule_daemon_request(
         || remove_source.is_some()
         || rpo_secs.is_some()
         || limits.is_some()
-        || continuous.is_some();
+        || continuous.is_some()
+        || duplicates_monitor.is_some();
     if apfs.is_some() {
         if changed {
             return Err(
@@ -4429,6 +4537,7 @@ fn schedule_daemon_request(
         remove_source: remove_source.map(|p| p.to_string_lossy().to_string()),
         limits,
         continuous,
+        duplicates_monitor,
     })
 }
 
@@ -4464,6 +4573,7 @@ fn schedule(
     list: bool,
     limits: Option<limnium_core::RateLimitConfig>,
     continuous: Option<limnium_core::ContinuousSyncConfig>,
+    duplicates_monitor: Option<limnium_core::duplicates_monitor::DuplicatesMonitorPatch>,
     apfs: Option<bool>,
     cloud: &ScheduleCloudArgs,
 ) -> CmdResult {
@@ -4473,7 +4583,8 @@ fn schedule(
         || rpo.is_some()
         || signing_key.is_some()
         || identity.is_some()
-        || continuous.is_some();
+        || continuous.is_some()
+        || duplicates_monitor.is_some();
     let limits_changed = limits.is_some();
     let apfs_changed = apfs.is_some();
     let cloud_changed = cloud.touched();
@@ -4489,6 +4600,7 @@ fn schedule(
                 signing_key,
                 identity_key: identity,
                 continuous,
+                duplicates_monitor,
             },
         )?
     } else {
@@ -4550,6 +4662,7 @@ fn schedule(
         "rpo_secs": cfg.rpo_secs,
         "cloud_sync": cfg.cloud_sync,
         "continuous": cfg.continuous,
+        "duplicates_monitor": cfg.duplicates_monitor,
         "apfs_snapshot": cfg.apfs_snapshot,
     }))
 }
@@ -6275,6 +6388,38 @@ fn duplicates_cmd(
                     "similar_potential_bytes": report.similar_potential_bytes,
                 }
             }))
+        }
+        DuplicatesAction::Monitor { force, now_ms } => {
+            let daemon_config = DaemonConfig::load(vault_dir)?;
+            let monitor = &daemon_config.duplicates_monitor;
+            if !monitor.enabled {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "duplicates monitor is disabled; enable it with `limnium schedule --duplicates-monitor <secs>`"
+                        .to_string(),
+                ));
+            }
+            let now = now_ms.unwrap_or_else(limnium_core::now_ms);
+            let outcome = if force {
+                limnium_core::duplicates_monitor::run_duplicates_monitor_forced(
+                    vault_dir, monitor, now,
+                )?
+            } else {
+                limnium_core::duplicates_monitor::run_duplicates_monitor(vault_dir, monitor, now)?
+            };
+            if let Some(alert) = &outcome.alert {
+                let record = alert.to_record(now);
+                let mut alerts = limnium_core::notify::load_alerts(vault_dir);
+                limnium_core::notify::push_alert(&mut alerts, record.clone());
+                limnium_core::notify::save_alerts(vault_dir, &alerts)?;
+                if !daemon_config.notifications.matching(alert.kind).is_empty() {
+                    let _ = limnium_core::notify::deliver_record(
+                        &daemon_config.notifications,
+                        &record,
+                        &limnium_core::notify::HttpWebhookTransport,
+                    );
+                }
+            }
+            to_json(outcome.report)
         }
     }
 }
@@ -8056,6 +8201,50 @@ fn print_duplicates_scan(value: &serde_json::Value) {
     );
 }
 
+fn print_duplicates_monitor(value: &serde_json::Value) {
+    let state = if value["ran"].as_bool().unwrap_or(false) {
+        if value["first_run"].as_bool().unwrap_or(false) {
+            "baseline"
+        } else {
+            "scanned"
+        }
+    } else if value["due"].as_bool().unwrap_or(false) {
+        "not enabled"
+    } else {
+        "not due"
+    };
+    println!(
+        "duplicates monitor: {state} · {} file(s) scanned · {} cluster(s) ({} exact · {} near · {} perceptual) · {} new · {} reclaimable (exact) · {} potential (review)",
+        value["scanned_files"].as_u64().unwrap_or(0),
+        value["clusters"].as_u64().unwrap_or(0),
+        value["exact_clusters"].as_u64().unwrap_or(0),
+        value["near_clusters"].as_u64().unwrap_or(0),
+        value["perceptual_clusters"].as_u64().unwrap_or(0),
+        value["new_clusters"].as_u64().unwrap_or(0),
+        fmt_bytes(value["bytes_reclaimable"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["similar_potential_bytes"].as_u64().unwrap_or(0)),
+    );
+    if let Some(next) = value["next_run_ms"].as_u64() {
+        println!(
+            "  next run at {} (now {})",
+            limnium_cli::fmtutil::fmt_time(next),
+            limnium_cli::fmtutil::fmt_time(value["now_ms"].as_u64().unwrap_or(0)),
+        );
+    }
+    if let Some(errors) = value["errors"].as_array() {
+        if !errors.is_empty() {
+            println!("  {} issue(s):", errors.len());
+            for issue in errors.iter().take(5) {
+                println!(
+                    "    · {}: {}",
+                    issue["path"].as_str().unwrap_or("?"),
+                    issue["error"].as_str().unwrap_or("?")
+                );
+            }
+        }
+    }
+}
+
 fn print_duplicates_cleanup(value: &serde_json::Value) {
     let selected = &value["selected"];
     let summary = &value["summary"];
@@ -8149,6 +8338,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "ai-organize-plan" => print_ai_organize_plan(value),
         "ai-organize-apply" => print_ai_organize_apply(value),
         "ai-organize-undo" => print_ai_organize_undo(value),
+        "duplicates-monitor" => print_duplicates_monitor(value),
         "notify" => print_notify(value),
         "parity" => {
             println!(
@@ -8629,6 +8819,15 @@ fn print_schedule(value: &serde_json::Value) {
                 continuous["debounce_secs"],
                 continuous["max_delay_secs"],
                 continuous["min_interval_secs"],
+            );
+        }
+    }
+    if let Some(monitor) = value.get("duplicates_monitor").filter(|m| m.is_object()) {
+        if monitor["enabled"].as_bool().unwrap_or(false) {
+            println!(
+                "duplicates monitor: enabled · every {} s · {} path(s)",
+                monitor["interval_secs"],
+                monitor["paths"].as_array().map_or(0, Vec::len),
             );
         }
     }
@@ -9929,6 +10128,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Duplicates { action } => match action {
             DuplicatesAction::Scan { .. } => "duplicates-scan",
             DuplicatesAction::Cleanup { .. } => "duplicates-cleanup",
+            DuplicatesAction::Monitor { .. } => "duplicates-monitor",
         },
         Cmd::Ai { action } => match action {
             AiAction::Config { .. } => "ai-config",

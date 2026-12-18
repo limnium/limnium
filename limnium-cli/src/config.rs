@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use limnium_core::continuous::ContinuousSyncConfig;
+use limnium_core::duplicates_monitor::{DuplicatesMonitorConfig, MIN_MONITOR_INTERVAL_SECS};
 use limnium_core::error::{Result, VaultError};
 use limnium_core::{RateLimitConfig, RetentionPolicy};
 
@@ -120,6 +121,10 @@ pub struct DaemonConfig {
     /// default; a no-op warning on non-macOS hosts.
     #[serde(default)]
     pub apfs_snapshot: bool,
+    /// Recurring duplicates monitor (#96, #111): opt-in, off by
+    /// default (serde-defaulted so older configs load off).
+    #[serde(default)]
+    pub duplicates_monitor: DuplicatesMonitorConfig,
 }
 
 fn default_rpo() -> u64 {
@@ -144,6 +149,7 @@ impl Default for DaemonConfig {
             notifications: limnium_core::notify::NotificationConfig::default(),
             continuous: ContinuousSyncConfig::default(),
             apfs_snapshot: false,
+            duplicates_monitor: DuplicatesMonitorConfig::default(),
         }
     }
 }
@@ -216,6 +222,15 @@ impl DaemonConfig {
     pub fn set_continuous(&mut self, continuous: ContinuousSyncConfig) -> ContinuousSyncConfig {
         std::mem::replace(&mut self.continuous, continuous)
     }
+
+    /// Set or replace the recurring duplicates monitor config (#96,
+    /// #111), returning the previous value.
+    pub fn set_duplicates_monitor(
+        &mut self,
+        monitor: DuplicatesMonitorConfig,
+    ) -> DuplicatesMonitorConfig {
+        std::mem::replace(&mut self.duplicates_monitor, monitor)
+    }
 }
 
 /// Parse an RPO literal such as `90`, `5m`, `15m`, `1h`, `2h30m`.
@@ -267,6 +282,24 @@ pub fn parse_continuous(text: &str) -> Result<ContinuousSyncConfig> {
         ));
     }
     Ok(ContinuousSyncConfig::from_secs(secs))
+}
+
+/// Parse a `--duplicates-monitor` value: `off` (or `0`/`false`/`no`)
+/// disables the monitor; otherwise an RPO-style duration (`3600`,
+/// `30m`, `1h`) sets the interval and enables it. Returns the enabled
+/// interval, or `None` for `off`.
+pub fn parse_duplicates_monitor(text: &str) -> Result<Option<u64>> {
+    let trimmed = text.trim().to_ascii_lowercase();
+    if matches!(trimmed.as_str(), "off" | "false" | "no" | "0") {
+        return Ok(None);
+    }
+    let secs = parse_rpo(&trimmed)?;
+    if secs < MIN_MONITOR_INTERVAL_SECS {
+        return Err(VaultError::Corrupt(format!(
+            "--duplicates-monitor interval must be at least {MIN_MONITOR_INTERVAL_SECS} s"
+        )));
+    }
+    Ok(Some(secs))
 }
 
 /// `$HOME` (or `%USERPROFILE%` on Windows shells without `HOME`).
@@ -386,6 +419,44 @@ mod tests {
         let back: DaemonConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.limits, limits);
         assert!(json.contains("\"upload_bps\":1000000"), "{json}");
+    }
+
+    #[test]
+    fn duplicates_monitor_defaults_roundtrip_and_parse() {
+        // Pre-#96/#111 configs load with the monitor off and bounded defaults.
+        let legacy: DaemonConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.duplicates_monitor.enabled);
+        assert_eq!(
+            legacy.duplicates_monitor.interval_secs,
+            limnium_core::DEFAULT_MONITOR_INTERVAL_SECS
+        );
+        assert_eq!(
+            legacy.duplicates_monitor.max_files,
+            Some(limnium_core::DEFAULT_MONITOR_MAX_FILES)
+        );
+        assert_eq!(parse_duplicates_monitor("1h").unwrap(), Some(3_600));
+        assert_eq!(parse_duplicates_monitor("30m").unwrap(), Some(1_800));
+        assert_eq!(parse_duplicates_monitor("90").unwrap(), Some(90));
+        assert_eq!(parse_duplicates_monitor("off").unwrap(), None);
+        assert_eq!(parse_duplicates_monitor("OFF").unwrap(), None);
+        assert_eq!(parse_duplicates_monitor("0").unwrap(), None);
+        assert!(parse_duplicates_monitor("soon").is_err());
+        assert!(parse_duplicates_monitor("10").is_err(), "below minimum");
+        let mut cfg = DaemonConfig::default();
+        let monitor = limnium_core::DuplicatesMonitorConfig {
+            enabled: true,
+            interval_secs: 600,
+            paths: vec![PathBuf::from("/data/pictures")],
+            ..limnium_core::DuplicatesMonitorConfig::default()
+        };
+        assert!(
+            !cfg.set_duplicates_monitor(monitor.clone()).enabled,
+            "monitor defaults off"
+        );
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"duplicates_monitor\""), "{json}");
+        let back: DaemonConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.duplicates_monitor, monitor);
     }
 
     #[test]
