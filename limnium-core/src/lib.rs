@@ -17,6 +17,7 @@ pub mod cost;
 pub mod diagnostics;
 pub mod drill;
 pub mod duplicates;
+pub mod duplicates_monitor;
 pub mod error;
 pub mod fidelity;
 pub mod http;
@@ -97,6 +98,13 @@ pub use diagnostics::{
 pub use drill::{
     run_drill, select_files, DrillFileReport, DrillOptions, DrillReport, DEFAULT_DRILL_SAMPLE,
     DEFAULT_DRILL_SEED,
+};
+pub use duplicates_monitor::{
+    cluster_key, run_duplicates_monitor, run_duplicates_monitor_forced, DuplicatesMonitorConfig,
+    DuplicatesMonitorOutcome, DuplicatesMonitorPatch, DuplicatesMonitorReport,
+    DuplicatesMonitorState, DuplicatesMonitorSummary, DEFAULT_MONITOR_INTERVAL_SECS,
+    DEFAULT_MONITOR_MAX_FILES, DUPLICATES_MONITOR_FILE, DUPLICATES_MONITOR_STATE_VERSION,
+    MIN_MONITOR_INTERVAL_SECS,
 };
 pub use error::{Result, VaultError};
 pub use fidelity::{FidelityLossEntry, FidelityReport};

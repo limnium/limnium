@@ -227,6 +227,9 @@ pub struct ScheduleUpdate<'a> {
     pub identity_key: Option<&'a Path>,
     /// Continuous sync config (#94); `None` leaves it untouched.
     pub continuous: Option<ContinuousSyncConfig>,
+    /// Partial duplicates monitor update (#96, #111); `None` leaves it
+    /// untouched.
+    pub duplicates_monitor: Option<limnium_core::duplicates_monitor::DuplicatesMonitorPatch>,
 }
 
 /// Apply and persist a partial schedule update.
@@ -265,6 +268,12 @@ pub fn apply_schedule_update(
     if let Some(continuous) = &update.continuous {
         continuous.validate().map_err(VaultError::Corrupt)?;
         config.set_continuous(continuous.clone());
+    }
+    if let Some(patch) = &update.duplicates_monitor {
+        let mut monitor = config.duplicates_monitor.clone();
+        monitor.apply_patch(patch);
+        monitor.validate().map_err(VaultError::Corrupt)?;
+        config.set_duplicates_monitor(monitor);
     }
     let had_remove = update.remove_source.is_some();
     if let Some(remove) = update.remove_source {

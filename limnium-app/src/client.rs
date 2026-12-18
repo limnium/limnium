@@ -498,6 +498,7 @@ impl VaultClient for DaemonClient {
                 remove_source: None,
                 limits: None,
                 continuous: None,
+                duplicates_monitor: None,
             };
             match self.schedule_request(&request)? {
                 Ok(cfg) => Some(Outcome::done(format!(
@@ -525,6 +526,7 @@ impl VaultClient for DaemonClient {
                 remove_source: None,
                 limits: None,
                 continuous: None,
+                duplicates_monitor: None,
             };
             match self.schedule_request(&request)? {
                 Ok(cfg) => {
@@ -562,6 +564,7 @@ impl VaultClient for DaemonClient {
                 remove_source: Some(expanded.clone()),
                 limits: None,
                 continuous: None,
+                duplicates_monitor: None,
             };
             match self.schedule_request(&request)? {
                 Ok(cfg) => Some(Outcome::done(format!(

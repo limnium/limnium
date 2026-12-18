@@ -46,6 +46,10 @@ pub enum Request {
         /// Continuous sync config (#94); omitted leaves it untouched.
         #[serde(default)]
         continuous: Option<limnium_core::continuous::ContinuousSyncConfig>,
+        /// Partial duplicates monitor update (#96, #111); omitted leaves
+        /// it untouched. Serde-defaulted for backward compatibility.
+        #[serde(default)]
+        duplicates_monitor: Option<limnium_core::duplicates_monitor::DuplicatesMonitorPatch>,
     },
     /// Enable/disable the opt-in macOS APFS local-snapshot hook (#93)
     /// in `<vault>/daemon.json` and the running daemon.
@@ -413,6 +417,16 @@ pub enum Request {
         only_exact: bool,
         #[serde(default)]
         top_clusters: Option<usize>,
+    },
+    /// Run one recurring duplicates monitor tick from `daemon.json`
+    /// (`limnium duplicates monitor`; #96, #111). `now_ms` injects a
+    /// clock; `force` ignores the configured interval. The reply is the
+    /// deterministic monitor report.
+    DuplicatesMonitorRun {
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        now_ms: Option<u64>,
     },
     /// Notification / alerting config plus the recent alert-center
     /// records (#91).
@@ -806,6 +820,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn schedule_requests_serialize_kebab_case_and_default_fields() {
         let request: Request = serde_json::from_str(r#"{"cmd":"schedule"}"#).expect("schedule get");
         assert!(matches!(request, Request::Schedule));
@@ -818,16 +833,29 @@ mod tests {
                 remove_source,
                 limits,
                 continuous,
+                duplicates_monitor,
             } => {
                 assert_eq!(rpo_secs, Some(900));
                 assert!(add_source.is_none(), "add_source defaults to None");
                 assert!(remove_source.is_none(), "remove_source defaults to None");
                 assert!(limits.is_none(), "limits defaults to None");
                 assert!(continuous.is_none(), "continuous defaults to None");
+                assert!(
+                    duplicates_monitor.is_none(),
+                    "duplicates_monitor defaults to None"
+                );
             }
             other => panic!("expected ScheduleSet, got {other:?}"),
         }
         let continuous = limnium_core::continuous::ContinuousSyncConfig::from_secs(45);
+        let monitor_patch = limnium_core::duplicates_monitor::DuplicatesMonitorPatch {
+            enabled: Some(true),
+            interval_secs: Some(600),
+            paths: Some(vec!["/data/pictures".into()]),
+            min_file_size: Some(1024),
+            include_perceptual: Some(false),
+            max_files: Some(100),
+        };
         let full = Request::ScheduleSet {
             rpo_secs: None,
             add_source: Some("/data".to_string()),
@@ -839,25 +867,52 @@ mod tests {
                 pause_windows: vec![limnium_core::parse_pause_window("22:00-06:00").unwrap()],
             }),
             continuous: Some(continuous.clone()),
+            duplicates_monitor: Some(monitor_patch.clone()),
         };
         let line = serde_json::to_string(&full).expect("serialize");
         assert!(line.contains(r#""cmd":"schedule-set""#), "{line}");
         assert!(line.contains(r#""add_source":"/data""#), "{line}");
         assert!(line.contains(r#""upload_bps":4096"#), "{line}");
         assert!(line.contains(r#""debounce_secs":45"#), "{line}");
+        assert!(line.contains(r#""duplicates_monitor""#), "{line}");
         let back: Request = serde_json::from_str(&line).expect("roundtrip");
         match back {
             Request::ScheduleSet {
                 limits: Some(l),
                 continuous: Some(c),
+                duplicates_monitor: Some(m),
                 ..
             } => {
                 assert_eq!(l.upload_bps, Some(4096));
                 assert_eq!(l.pause_windows.len(), 1);
                 assert_eq!(c, continuous);
+                assert_eq!(m, monitor_patch);
             }
             other => panic!("expected ScheduleSet with limits, got {other:?}"),
         }
+        let monitor_run: Request =
+            serde_json::from_str(r#"{"cmd":"duplicates-monitor-run","force":true}"#)
+                .expect("monitor run");
+        match monitor_run {
+            Request::DuplicatesMonitorRun { force, now_ms } => {
+                assert!(force);
+                assert!(now_ms.is_none());
+            }
+            other => panic!("expected DuplicatesMonitorRun, got {other:?}"),
+        }
+        let monitor_run_line = serde_json::to_string(&Request::DuplicatesMonitorRun {
+            force: false,
+            now_ms: Some(42),
+        })
+        .expect("serialize monitor run");
+        assert!(
+            monitor_run_line.contains(r#""cmd":"duplicates-monitor-run""#),
+            "{monitor_run_line}"
+        );
+        assert!(
+            monitor_run_line.contains(r#""now_ms":42"#),
+            "{monitor_run_line}"
+        );
         let apfs: Request = serde_json::from_str(r#"{"cmd":"set-apfs-snapshot","enabled":true}"#)
             .expect("apfs toggle");
         match apfs {

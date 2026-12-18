@@ -822,7 +822,7 @@ notifications** (webhook add/remove, Send Test Alert, recent in-app
 alert history; `limnium notify` CLI twin over the new
 `Notifications` / `NotificationsSet` / `NotifyTest` IPC requests; the
 daemon raises `snapshot_success`, `snapshot_failure`, `at_risk`,
-`low_space`, and `audit_anomaly` alerts, with opt-in `http://` webhooks
+`low_space`, `audit_anomaly`, and `duplicates_found` alerts, with opt-in `http://` webhooks
 over the std-only HTTP client and redacted URL labels everywhere),
 **Encryption & keys** (read-only status), and **Help & diagnostics**
 (Export Diagnostics via the native `prompt_for_new_path` save panel →

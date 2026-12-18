@@ -4398,7 +4398,9 @@ impl LimniumApp {
                 let tone = match alert.kind {
                     limnium_core::AlertKind::SnapshotSuccess => OK,
                     limnium_core::AlertKind::SnapshotFailure => DANGER,
-                    limnium_core::AlertKind::AtRisk | limnium_core::AlertKind::LowSpace => WARN,
+                    limnium_core::AlertKind::AtRisk
+                    | limnium_core::AlertKind::LowSpace
+                    | limnium_core::AlertKind::DuplicatesFound => WARN,
                     limnium_core::AlertKind::AuditAnomaly => SIMILAR,
                     limnium_core::AlertKind::Test => ACCENT,
                 };
@@ -10116,7 +10118,8 @@ impl LimniumApp {
                     limnium_core::notify::AlertKind::SnapshotSuccess => OK,
                     limnium_core::notify::AlertKind::SnapshotFailure => DANGER,
                     limnium_core::notify::AlertKind::AtRisk
-                    | limnium_core::notify::AlertKind::LowSpace => WARN,
+                    | limnium_core::notify::AlertKind::LowSpace
+                    | limnium_core::notify::AlertKind::DuplicatesFound => WARN,
                     limnium_core::notify::AlertKind::AuditAnomaly => SIMILAR,
                     limnium_core::notify::AlertKind::Test => ACCENT,
                 };

@@ -23,6 +23,10 @@ use crate::ipc::{Reply, Request};
 use limnium_core::continuous::{
     decide_continuous_snapshot, ContinuousDecision, ContinuousSyncConfig,
 };
+use limnium_core::duplicates_monitor::{
+    run_duplicates_monitor, run_duplicates_monitor_forced, status_view as monitor_status_view,
+    DuplicatesMonitorOutcome, DuplicatesMonitorPatch, DuplicatesMonitorState,
+};
 use limnium_core::notify::{
     deliver_record, is_low_space_error, load_alerts, push_alert, save_alerts, AlertEvent,
     AlertKind, AlertRecord, HttpWebhookTransport, WebhookConfig,
@@ -1222,6 +1226,7 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             remove_source,
             limits,
             continuous,
+            duplicates_monitor,
         } => handle_schedule_set(
             shared,
             *rpo_secs,
@@ -1229,6 +1234,7 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             remove_source.as_deref(),
             limits.as_ref(),
             continuous.as_ref(),
+            duplicates_monitor.as_ref(),
         ),
         Request::SetApfsSnapshot { enabled } => handle_set_apfs_snapshot(shared, *enabled),
         Request::Snapshots => with_vault_json(shared, |vault| {
@@ -1450,6 +1456,9 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             handle_duplicates_cleanup_plan_request(shared, request)
         }
         Request::DuplicatesScan { .. } => handle_duplicates_scan_request(shared, request),
+        Request::DuplicatesMonitorRun { force, now_ms } => {
+            handle_duplicates_monitor_run(shared, *force, *now_ms)
+        }
         Request::Notifications => handle_notifications(shared),
         Request::NotificationsSet {
             add_webhook,
@@ -1547,6 +1556,7 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
         policy_source,
         policy_file,
         last_anomaly,
+        duplicates_monitor,
     ) = {
         let Ok(state) = shared.lock() else {
             return Reply::err("daemon state poisoned");
@@ -1562,6 +1572,7 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
             state.resolved_policy.source,
             policy_file,
             state.last_anomaly.clone(),
+            state.config.duplicates_monitor.clone(),
         )
     };
     let status = match vault.try_lock() {
@@ -1604,6 +1615,13 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
                 obj.insert(
                     "maintenance".to_string(),
                     crate::maintenance::status_view(&maintenance),
+                );
+                obj.insert(
+                    "duplicates_monitor".to_string(),
+                    monitor_status_view(
+                        &duplicates_monitor,
+                        &DuplicatesMonitorState::load(&vault_dir),
+                    ),
                 );
                 obj.insert(
                     "policy".to_string(),
@@ -1653,6 +1671,7 @@ fn handle_schedule_set(
     remove_source: Option<&str>,
     limits: Option<&limnium_core::RateLimitConfig>,
     continuous: Option<&ContinuousSyncConfig>,
+    duplicates_monitor: Option<&DuplicatesMonitorPatch>,
 ) -> Reply {
     if let Some(limits) = limits {
         if let Err(e) = limits.validate() {
@@ -1712,6 +1731,14 @@ fn handle_schedule_set(
     if let Some(continuous) = continuous {
         next.set_continuous(continuous.clone());
     }
+    if let Some(patch) = duplicates_monitor {
+        let mut monitor = next.duplicates_monitor.clone();
+        monitor.apply_patch(patch);
+        if let Err(error) = monitor.validate() {
+            return Reply::err(format!("invalid duplicates monitor: {error}"));
+        }
+        next.set_duplicates_monitor(monitor);
+    }
     if let Err(e) = next.save(&state.vault_dir) {
         return Reply::err(format!("save daemon config: {e}"));
     }
@@ -1740,6 +1767,72 @@ fn handle_schedule_set(
         }
     }
     Reply::ok(value)
+}
+
+/// Run one recurring duplicates monitor tick (#96, #111) against the
+/// daemon's current `duplicates_monitor` config. The clock is injected
+/// (`now_ms` parameter) so timing tests never sleep.
+fn run_duplicates_monitor_tick(
+    shared: &Arc<Mutex<Shared>>,
+    now: u64,
+    force: bool,
+) -> Result<DuplicatesMonitorOutcome, String> {
+    let (config, vault_dir) = match shared.lock() {
+        Ok(state) => (
+            state.config.duplicates_monitor.clone(),
+            state.vault_dir.clone(),
+        ),
+        Err(_) => return Err("daemon state poisoned".to_string()),
+    };
+    let outcome = if force {
+        run_duplicates_monitor_forced(&vault_dir, &config, now)
+    } else {
+        run_duplicates_monitor(&vault_dir, &config, now)
+    }
+    .map_err(|error| format!("duplicates monitor: {error}"))?;
+    if outcome.report.ran {
+        telemetry(
+            "duplicates-monitor",
+            serde_json::json!({
+                "now_ms": outcome.report.now_ms,
+                "first_run": outcome.report.first_run,
+                "scanned_files": outcome.report.scanned_files,
+                "clusters": outcome.report.clusters,
+                "new_clusters": outcome.report.new_clusters,
+                "bytes_reclaimable": outcome.report.bytes_reclaimable,
+                "errors": outcome.report.errors.len(),
+            }),
+        );
+    }
+    if let Some(alert) = &outcome.alert {
+        raise_alert(shared, alert);
+    }
+    Ok(outcome)
+}
+
+/// One-shot monitor tick over IPC (`limnium duplicates monitor`, direct
+/// or `--daemon`). A disabled monitor is refused with an explicit error.
+fn handle_duplicates_monitor_run(
+    shared: &Arc<Mutex<Shared>>,
+    force: bool,
+    now_ms_override: Option<u64>,
+) -> Reply {
+    let enabled = shared
+        .lock()
+        .is_ok_and(|state| state.config.duplicates_monitor.enabled);
+    if !enabled {
+        return Reply::err(
+            "duplicates monitor is disabled; enable it with `limnium schedule --duplicates-monitor <secs>`",
+        );
+    }
+    let now = now_ms_override.unwrap_or_else(now_ms);
+    match run_duplicates_monitor_tick(shared, now, force) {
+        Ok(outcome) => match serde_json::to_value(&outcome.report) {
+            Ok(value) => Reply::ok(value),
+            Err(error) => Reply::err(error.to_string()),
+        },
+        Err(error) => Reply::err(error),
+    }
 }
 
 /// Toggle the opt-in macOS APFS local-snapshot hook (#93) in
@@ -3213,6 +3306,25 @@ fn run_periodic_audit(shared: &Arc<Mutex<Shared>>, cycle: u64) {
     }
 }
 
+/// Scheduled recurring duplicates monitor (#96, #111): only runs when
+/// the opt-in monitor is enabled; the default config is off.
+fn run_scheduled_duplicates_monitor(shared: &Arc<Mutex<Shared>>) {
+    let enabled = shared
+        .lock()
+        .is_ok_and(|state| state.config.duplicates_monitor.enabled);
+    if !enabled {
+        return;
+    }
+    if let Err(error) = run_duplicates_monitor_tick(shared, now_ms(), false) {
+        telemetry(
+            "error",
+            serde_json::json!({
+                "message": format!("scheduled duplicates monitor failed: {error}"),
+            }),
+        );
+    }
+}
+
 /// Scheduled policy maintenance (#114): only runs when `<vault>/policy.json`
 /// exists so legacy `daemon.json`-only vaults keep their existing
 /// behaviour until the owner opts in by writing or applying a policy.
@@ -3327,6 +3439,7 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
                 for source in &sources {
                     if run_source_snapshot(shared, source) && once {
                         run_scheduled_maintenance(shared);
+                        run_scheduled_duplicates_monitor(shared);
                         return 0;
                     }
                 }
@@ -3370,6 +3483,7 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
             }
         }
         check_at_risk(shared);
+        run_scheduled_duplicates_monitor(shared);
         std::thread::sleep(Duration::from_millis(500));
     }
 }
@@ -3781,6 +3895,7 @@ mod tests {
                 remove_source: None,
                 limits: None,
                 continuous: Some(enabled.clone()),
+                duplicates_monitor: None,
             },
             &shared,
         );
@@ -3802,6 +3917,7 @@ mod tests {
                 remove_source: None,
                 limits: None,
                 continuous: None,
+                duplicates_monitor: None,
             },
             &shared,
         );
@@ -3815,6 +3931,7 @@ mod tests {
                 remove_source: None,
                 limits: None,
                 continuous: Some(ContinuousSyncConfig::disabled()),
+                duplicates_monitor: None,
             },
             &shared,
         );
@@ -3825,6 +3942,217 @@ mod tests {
                 .continuous,
             ContinuousSyncConfig::disabled()
         );
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn duplicates_monitor_tick_raises_alert_on_new_cluster_with_injectable_clock() {
+        let dir = temp_dir("dups-monitor");
+        let vault_dir = dir.join("vault");
+        let mon = dir.join("mon");
+        std::fs::create_dir_all(&mon).expect("mon dir");
+        let first = vec![0xABu8; 90_000];
+        std::fs::write(mon.join("a.bin"), &first).expect("write a");
+        std::fs::write(mon.join("b.bin"), &first).expect("write b");
+        let shared = test_shared(&vault_dir);
+
+        // Disabled by default: one-shot refuses.
+        let refused = handle_request(
+            &Request::DuplicatesMonitorRun {
+                force: true,
+                now_ms: Some(1_000),
+            },
+            &shared,
+        );
+        assert!(!refused.ok, "{refused:?}");
+        assert!(
+            refused.error.unwrap_or_default().contains("disabled"),
+            "disabled error"
+        );
+
+        let patch = DuplicatesMonitorPatch {
+            enabled: Some(true),
+            interval_secs: Some(60),
+            paths: Some(vec![mon.clone()]),
+            min_file_size: Some(0),
+            include_perceptual: Some(false),
+            max_files: Some(1_000),
+        };
+        let reply = handle_request(
+            &Request::ScheduleSet {
+                rpo_secs: None,
+                add_source: None,
+                remove_source: None,
+                limits: None,
+                continuous: None,
+                duplicates_monitor: Some(patch),
+            },
+            &shared,
+        );
+        assert!(reply.ok, "{reply:?}");
+        let value = reply.result.expect("result");
+        assert_eq!(value["duplicates_monitor"]["enabled"], true, "{value}");
+        assert_eq!(value["duplicates_monitor"]["interval_secs"], 60);
+        let persisted = DaemonConfig::load(&vault_dir).expect("load config");
+        assert!(persisted.duplicates_monitor.enabled);
+        assert_eq!(persisted.duplicates_monitor.paths, vec![mon.clone()]);
+
+        // Invalid monitor patches are refused and leave the config as-is.
+        let bad = handle_request(
+            &Request::ScheduleSet {
+                rpo_secs: None,
+                add_source: None,
+                remove_source: None,
+                limits: None,
+                continuous: None,
+                duplicates_monitor: Some(DuplicatesMonitorPatch {
+                    interval_secs: Some(1),
+                    ..DuplicatesMonitorPatch::default()
+                }),
+            },
+            &shared,
+        );
+        assert!(!bad.ok, "{bad:?}");
+        assert!(
+            bad.error.unwrap_or_default().contains("at least"),
+            "interval validation"
+        );
+        assert_eq!(
+            shared
+                .lock()
+                .expect("lock")
+                .config
+                .duplicates_monitor
+                .interval_secs,
+            60,
+            "invalid patch must not mutate config"
+        );
+
+        // Baseline tick: due first run, silent, state persisted.
+        let t0 = 1_000_000u64;
+        let outcome = run_duplicates_monitor_tick(&shared, t0, false).expect("baseline tick");
+        assert!(outcome.report.due && outcome.report.ran);
+        assert!(outcome.report.first_run, "first run baseline");
+        assert_eq!(outcome.report.clusters, 1);
+        assert_eq!(outcome.report.new_clusters, 0);
+        assert!(outcome.alert.is_none(), "baseline is silent");
+        assert!(
+            shared.lock().expect("lock").alerts.is_empty(),
+            "expected no alerts"
+        );
+
+        // Idle tick before the interval: no rescan, no alert.
+        let idle = run_duplicates_monitor_tick(&shared, t0 + 59_999, false).expect("idle tick");
+        assert!(!idle.report.due && !idle.report.ran);
+        assert!(idle.alert.is_none(), "idle tick raises no alert");
+
+        // Duplicate cluster changes (a new pair arrives) -> next due tick
+        // raises one DuplicatesFound alert recorded in memory + alerts.json.
+        let second = vec![0xCDu8; 70_000];
+        std::fs::write(mon.join("c.bin"), &second).expect("write c");
+        std::fs::write(mon.join("d.bin"), &second).expect("write d");
+        let found = run_duplicates_monitor_tick(&shared, t0 + 60_000, false).expect("due tick");
+        assert!(found.report.due && found.report.ran);
+        assert!(!found.report.first_run, "baseline established");
+        assert_eq!(found.report.clusters, 2);
+        assert_eq!(found.report.new_clusters, 1);
+        assert_eq!(found.report.bytes_reclaimable, 160_000);
+        let alert = found.alert.expect("new cluster alert");
+        assert_eq!(alert.kind, AlertKind::DuplicatesFound);
+        assert_eq!(alert.details["new_clusters"], 1);
+        let alerts = shared.lock().expect("lock").alerts.clone();
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].kind, AlertKind::DuplicatesFound);
+        assert!(
+            alerts[0].message.contains("1 new duplicate cluster"),
+            "{}",
+            alerts[0].message
+        );
+        let persisted_alerts = limnium_core::notify::load_alerts(&vault_dir);
+        assert_eq!(persisted_alerts, alerts, "alerts persisted to alerts.json");
+        assert!(!alerts[0].message.contains('/'), "paths redacted");
+
+        // IPC parity: injectable clock due/idle, and a forced run with no
+        // new clusters does not raise a second alert.
+        let ipc_idle = handle_request(
+            &Request::DuplicatesMonitorRun {
+                force: false,
+                now_ms: Some(t0 + 60_001),
+            },
+            &shared,
+        );
+        assert!(ipc_idle.ok, "{ipc_idle:?}");
+        let value = ipc_idle.result.expect("idle result");
+        assert_eq!(value["due"], false, "{value}");
+        assert_eq!(value["ran"], false, "{value}");
+        let ipc_forced = handle_request(
+            &Request::DuplicatesMonitorRun {
+                force: true,
+                now_ms: Some(t0 + 60_001),
+            },
+            &shared,
+        );
+        assert!(ipc_forced.ok, "{ipc_forced:?}");
+        let value = ipc_forced.result.expect("forced result");
+        assert_eq!(value["due"], true, "{value}");
+        assert_eq!(value["new_clusters"], 0, "{value}");
+        assert_eq!(
+            shared.lock().expect("lock").alerts.len(),
+            1,
+            "no duplicate alert on a steady forced run"
+        );
+
+        // Status exposes the monitor state; files are never deleted.
+        let status = handle_status(&shared);
+        let value = status.result.expect("status result");
+        assert_eq!(value["duplicates_monitor"]["enabled"], true, "{value}");
+        assert_eq!(value["duplicates_monitor"]["known_clusters"], 2);
+        assert!(
+            value["duplicates_monitor"]["last_summary"]["clusters"].is_u64(),
+            "{value}"
+        );
+        assert_eq!(
+            std::fs::read(mon.join("a.bin")).expect("a"),
+            first,
+            "no deletion"
+        );
+        assert_eq!(
+            std::fs::read(mon.join("c.bin")).expect("c"),
+            second,
+            "no deletion"
+        );
+
+        // Disabling persists and refuses further runs.
+        let off = handle_request(
+            &Request::ScheduleSet {
+                rpo_secs: None,
+                add_source: None,
+                remove_source: None,
+                limits: None,
+                continuous: None,
+                duplicates_monitor: Some(DuplicatesMonitorPatch {
+                    enabled: Some(false),
+                    ..DuplicatesMonitorPatch::default()
+                }),
+            },
+            &shared,
+        );
+        assert!(off.ok, "{off:?}");
+        assert_eq!(
+            off.result.expect("off")["duplicates_monitor"]["enabled"],
+            false
+        );
+        let refused = handle_request(
+            &Request::DuplicatesMonitorRun {
+                force: true,
+                now_ms: Some(t0 + 120_000),
+            },
+            &shared,
+        );
+        assert!(!refused.ok, "{refused:?}");
+
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);
     }
