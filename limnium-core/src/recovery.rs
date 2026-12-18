@@ -1308,12 +1308,13 @@ mod tests {
         .expect("bundle");
         assert_eq!(report.latest_seq, Some(1));
         let names: Vec<&str> = report.files.iter().map(|f| f.name.as_str()).collect();
+        let [limnium_bin, daemon_bin] = bundle_binary_names();
         assert_eq!(
             names,
             vec![
                 "RECOVERY.md",
-                "limnium",
-                "limniumd",
+                limnium_bin,
+                daemon_bin,
                 "recovery.json",
                 "restore.ps1",
                 "restore.sh"
@@ -1325,8 +1326,8 @@ mod tests {
             "restore.sh",
             "restore.ps1",
             "SHA256SUMS",
-            "limnium",
-            "limniumd",
+            limnium_bin,
+            daemon_bin,
         ] {
             assert!(bundle.join(name).is_file(), "missing {name}");
         }
