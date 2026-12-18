@@ -938,6 +938,81 @@ fn handle_duplicates_scan_request(shared: &Arc<Mutex<Shared>>, request: &Request
     }
 }
 
+/// Smart junk scan over IPC (`limnium space junk`). Read-only; with
+/// `plan`, also builds a safe cleanup plan for the discovered candidate
+/// files using the existing plan/backup APIs (never moves files).
+fn handle_space_junk_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
+    let Request::SpaceJunk {
+        paths,
+        min_age_days,
+        large_file_bytes,
+        max_entries,
+        max_depth,
+        categories,
+        include_hidden,
+        now_ms,
+        plan,
+        backup,
+        tag,
+    } = request
+    else {
+        return Reply::err("internal: not a space junk request");
+    };
+    if paths.is_empty() {
+        return Reply::err("space junk requires at least one --path");
+    }
+    if *backup && !*plan {
+        return Reply::err("--backup requires --plan-out");
+    }
+    if *plan && paths.len() != 1 {
+        return Reply::err("space junk --plan-out requires exactly one --path");
+    }
+    let opts = limnium_core::junk::JunkOptions {
+        now_ms: now_ms.unwrap_or_else(limnium_core::now_ms),
+        min_age_days: *min_age_days,
+        large_file_bytes: *large_file_bytes,
+        max_entries: *max_entries,
+        max_depth: *max_depth,
+        categories: categories.clone(),
+        include_hidden: *include_hidden,
+    };
+    let roots: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let report = match limnium_core::junk::scan_junk(&roots, &opts) {
+        Ok(report) => report,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    if !*plan {
+        return match serde_json::to_value(&report) {
+            Ok(value) => Reply::ok(value),
+            Err(error) => Reply::err(error.to_string()),
+        };
+    }
+    let root = Path::new(&paths[0]);
+    let tag = tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("pre-cleanup");
+    let plan = if *backup {
+        match with_vault(shared, |vault| {
+            limnium_core::junk::plan_junk_cleanup(Some(vault), root, &report, Some(tag))
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(plan) => plan,
+            Err(reply) => return reply,
+        }
+    } else {
+        match limnium_core::junk::plan_junk_cleanup(None, root, &report, None) {
+            Ok(plan) => plan,
+            Err(error) => return Reply::err(error.to_string()),
+        }
+    };
+    match serde_json::to_value(serde_json::json!({"report": report, "plan": plan})) {
+        Ok(value) => Reply::ok(value),
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
 /// Build a safe cleanup plan over IPC (`limnium reclaim cleanup --daemon`).
 /// With `backup` and without `dry_run`, the source is snapshotted into the
 /// vault before the file list is fingerprinted.
@@ -1449,6 +1524,7 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             };
             limnium_core::space::simulate_reclaim(vault, &opts).map_err(|error| error.to_string())
         }),
+        Request::SpaceJunk { .. } => handle_space_junk_request(shared, request),
         Request::SpaceCleanupPlan { .. } => handle_space_cleanup_plan_request(shared, request),
         Request::SpaceCleanupExecute { .. } => handle_space_cleanup_execute_request(request),
         Request::SpaceCleanupUndo { .. } => handle_space_cleanup_undo_request(shared, request),

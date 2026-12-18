@@ -292,7 +292,7 @@ limnium consolidate merge --policy largest-wins --to ~/staging
                                                # losers stay in the vault
 ```
 
-### Space explorer, reclaim simulator, and duplicates (#95, #96, #110, #111)
+### Space explorer, reclaim simulator, and duplicates (#95, #96, #110, #111, #132)
 
 ```sh
 limnium space scan ~/Downloads                 # live tree/usage summary (symlink-safe, hardlink-aware)
@@ -300,6 +300,10 @@ limnium space history                          # per-snapshot growth + per-sourc
 limnium space diff 1 2                         # time-travel: grew / disappeared / folder deltas
 limnium space snapshot --seq 2                 # snapshot tree in the same report shape
 limnium space overview --path ~/Downloads      # live + vault sizes + dedup/compression savings
+limnium space junk --path ~/Downloads --min-age-days 30 --large-bytes 100MB
+                                               # read-only smart junk: cache/temp/logs, stale installers,
+                                               # old large files, empty files/dirs; --plan-out <file> builds
+                                               # a safe cleanup plan (--backup snapshots the root first)
 limnium reclaim simulate --keep-latest 1 --source ~/Downloads --free 50GB
                                                # read-only: retention + cleanup + tier + cost + fill forecast
 limnium reclaim cleanup --source ~/Downloads --candidate scratch.log   --backup --out ~/cleanup-plan.json           # optional vault snapshot before listing files for Trash
