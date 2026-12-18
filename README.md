@@ -64,6 +64,39 @@ provider cost model/routing (#20/#24),
 redundancy + PoR audits (#21/#22), consolidation (#28), serve/agent
 (#30) and the GPUI desktop app (#26).
 
+## Releases and installation
+
+Prebuilt artifacts are attached to GitHub Releases
+([`limnium/limnium/releases`](https://github.com/limnium/limnium/releases);
+release pipeline details: [`docs/release.md`](docs/release.md)):
+
+| Platform | Artifact | Install |
+|---|---|---|
+| macOS 14+ | `Limnium-X.Y.Z.dmg` — signed + notarized `Limnium.app` (GPUI app + embedded `limnium`/`limniumd` helpers, Sparkle auto-update) | Open the DMG, drag `Limnium` to `/Applications`; verify with `shasum -a 256 -c SHA256SUMS`. Homebrew cask/formula templates live in `packaging/homebrew-*`. |
+| Linux (`x86_64`, `aarch64`) | `limnium-X.Y.Z-<arch>-linux.tar.gz` (CLI, `limniumd`, GPUI app when built, README, sample systemd user unit, inner `SHA256SUMS`) and optional `limnium_X.Y.Z_<deb-arch>.deb` | `tar -xzf ...` then install `bin/limnium`, `bin/limniumd` (and `bin/limnium-app` when present) into `~/.local/bin` or `/usr/local/bin`; `limnium daemon install` installs the systemd **user** service (`~/.config/systemd/user/limniumd.service`). Verify with `sha256sum -c SHA256SUMS-linux` and the inner `SHA256SUMS`. |
+| Windows (`x86_64`) | `limnium-X.Y.Z-x86_64-windows.zip` (`limnium.exe`, `limniumd.exe`, README, inner `SHA256SUMS`) | Unpack to a directory on `PATH`; from an elevated prompt `limnium.exe daemon install` registers `limniumd` with the Windows Service Control Manager (`sc.exe`). Verify with `Get-FileHash`/`certutil` against `SHA256SUMS-windows`. |
+
+- **Signing status**: macOS is Developer ID signed, notarized, and
+  distributed with Sparkle 2 updates. Linux and Windows artifacts are
+  currently unsigned; integrity is the per-platform SHA-256 checksums
+  (`SHA256SUMS` for macOS, `SHA256SUMS-linux`, `SHA256SUMS-windows`)
+  plus the GitHub Actions build provenance of the release workflow.
+- **Desktop app availability**: the GPUI app ships on macOS and Linux
+  (Wayland/X11 with Vulkan; runtime libraries are listed in the Linux
+  archive README). **Windows has no desktop app** under the pinned GPUI
+  0.2.2 — the CLI and daemon are fully supported over named-pipe IPC
+  and the service installer. GPUI 0.2.2 exposes no tray/menu-bar-extra
+  API: there is no tray icon on macOS or Linux, and the Linux backend
+  ignores menus; use `limniumd` for background operation.
+- **Services**: `limnium daemon install|status|uninstall` is the single
+  service command across platforms — launchd agent on macOS, systemd
+  user unit on Linux, `sc.exe` service on Windows (the SCM shows a
+  cosmetic start timeout because `limniumd` has no dispatcher
+  handshake). The Linux sample unit is
+  `packaging/linux/limniumd.service`.
+- **Build from source**: the Quickstart below still works on every
+  supported platform (`cargo build --release`).
+
 ## Quickstart
 
 ```sh
@@ -283,8 +316,8 @@ perceptual only; no GUI/Finder hooks yet) and tests:
 
 ```sh
 limnium schedule --source ~/Documents --rpo 5m  # what to protect, how often
-limnium daemon install                          # launchd (macOS) / systemd (Linux):
-                                                # starts at login, kept alive
+limnium daemon install                          # launchd (macOS) / systemd (Linux) / SCM (Windows):
+                                                # starts at login/boot, kept alive
 limnium daemon status                           # installed? loaded?
 limnium status --daemon                         # CLI as a client of the daemon
 limnium daemon uninstall                        # stop and remove
