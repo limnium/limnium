@@ -788,6 +788,13 @@ enum SpaceAction {
         #[arg(long, default_value_t = 20)]
         top: usize,
     },
+    /// Discover well-known local Photos/Music libraries under a home
+    /// directory (read-only; directories that exist only).
+    Libraries {
+        /// Home directory to probe (default: `$HOME` / `%USERPROFILE%`).
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Subcommand)]
@@ -3238,6 +3245,9 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             SpaceAction::Overview { .. } => {
                 Err(error_text(i18n_keys::CLI_ERROR_SPACE_OVERVIEW_DAEMON))
             }
+            SpaceAction::Libraries { home } => Ok(Request::SpaceLibraries {
+                home: home.as_ref().map(|path| path.to_string_lossy().to_string()),
+            }),
         },
         Cmd::Duplicates {
             action: DuplicatesAction::Scan { args },
@@ -5699,6 +5709,7 @@ fn scan_opts_from(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn space_cmd(vault_dir: &Path, action: SpaceAction, identity: Option<&Path>) -> CmdResult {
     match action {
         SpaceAction::Scan {
@@ -5797,6 +5808,12 @@ fn space_cmd(vault_dir: &Path, action: SpaceAction, identity: Option<&Path>) -> 
                 "live": live,
             }))
         }),
+        SpaceAction::Libraries { home } => {
+            let home = config::resolve_home_dir(home.as_deref())?;
+            to_json(limnium_core::libraries::discover_media_libraries_report(
+                &home,
+            ))
+        }
     }
 }
 
@@ -6981,6 +6998,24 @@ fn print_space_overview(value: &serde_json::Value) {
     }
 }
 
+fn print_space_libraries(value: &serde_json::Value) {
+    let home = value["home"].as_str().unwrap_or("?");
+    let libraries = value["libraries"].as_array().map_or(&[][..], Vec::as_slice);
+    if libraries.is_empty() {
+        println!("no media libraries found under {home}");
+        return;
+    }
+    println!("media libraries under {home}:");
+    for library in libraries {
+        println!(
+            "  {}  {} · {}",
+            library["kind"].as_str().unwrap_or("?"),
+            library["label"].as_str().unwrap_or("?"),
+            library["path"].as_str().unwrap_or("?"),
+        );
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn print_reclaim_simulate(value: &serde_json::Value) {
     println!(
@@ -7400,6 +7435,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "space-history" => print_space_history(value),
         "space-diff" => print_space_diff(value),
         "space-overview" => print_space_overview(value),
+        "space-libraries" => print_space_libraries(value),
         "reclaim-simulate" => print_reclaim_simulate(value),
         "reclaim-cleanup" => print_reclaim_cleanup(value),
         "reclaim-execute" => print_reclaim_execute(value),
@@ -9175,6 +9211,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             SpaceAction::Diff { .. } => "space-diff",
             SpaceAction::Snapshot { .. } => "space-snapshot",
             SpaceAction::Overview { .. } => "space-overview",
+            SpaceAction::Libraries { .. } => "space-libraries",
         },
         Cmd::Reclaim { action } => match action {
             ReclaimAction::Simulate { .. } => "reclaim-simulate",

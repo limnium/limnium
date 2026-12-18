@@ -31,6 +31,10 @@ limnium space history                # per-snapshot growth + per-source totals
 limnium space snapshot --seq 2       # one snapshot's tree in the same report shape
 limnium space diff 1 2               # what grew / disappeared, folder deltas, largest files
 limnium space overview --path ~/src  # live scan + vault sizes + history + dedup/compression savings
+
+# Discover well-known local Photos/Music libraries under a home directory:
+limnium space libraries --json       # existing Photos Library / Pictures / Music paths
+limnium space libraries --home /Volumes/Lake/Users/lake
 ```
 
 `limnium space scan` fields:
@@ -58,6 +62,18 @@ snapshot of the same source; `sources` rolls up first/latest/growth.
 `top_growth`, `top_removed`, `top_folders` (file deltas aggregated up
 the folder tree), `largest_files` of the newer snapshot, and the full
 `entries` diff.
+
+`limnium space libraries [--home <dir>] [--json]` is a read-only probe
+of well-known local media library directories under the given home
+(default `$HOME` / `%USERPROFILE%`): `Pictures/Photos Library.photoslibrary`
+and `Pictures` (`kind: "photos"`), `Music/Music/Media` and `Music`
+(`kind: "music"`). Entries are `{kind, label, path, exists}` — only
+existing directories are returned, sorted by path — wrapped in
+`{home, libraries}`. It never parses SQLite, takes the home directory as
+an argument (tests use synthetic homes), and is also available over
+daemon IPC (`space-libraries`). Scan a discovered library with the
+existing commands: `limnium space scan <path>` or
+`limnium duplicates scan --path <library>`.
 
 ## Reclaim simulator
 
@@ -283,7 +299,20 @@ limnium duplicates cleanup --path ~/Pictures --policy newest-wins \
   summary (files/dirs/symlinks/hardlinks/logical/unique/allocated),
   top directories, largest files, errors/truncated flags, snapshot
   history, time-travel diff, and the read-only reclaim simulator with
-  its cleanup-candidate projection. The live scan and snapshot scan also
+  its cleanup-candidate projection. Live scan rows are actionable: each
+  top-directory and largest-file row whose report path resolves to an
+  existing path inside the scan root carries compact **Reveal** (via
+  `cx.reveal_path`; "Reveal in Finder" on macOS, "Show in file manager"
+  elsewhere) and — for largest files — **Open** (`cx.open_with_system`,
+  the platform default app; GPUI 0.2.2 has no Quick Look panel API)
+  buttons with visible text labels matching the search preview actions.
+  `space_ui::resolve_live_path` resolves report-relative paths against
+  the scan root (accepting `/` and `\` separators and absolute paths
+  only inside the root, refusing `..`, symlinks that escape the root,
+  and missing paths); the click handler re-resolves before handing the
+  path to the platform and falls back to a toast when it is stale, so a
+  nonexistent or escaping path is never revealed. Snapshot-tree rows stay
+  manifest-only text. The live scan and snapshot scan also
   render a **sunburst** from the report's `UsageNode` tree
   (`usage_tree_to_tree_node` → the existing partition/paint widgets:
   logical bytes, deterministic report order, text-labelled summary and
@@ -311,17 +340,28 @@ limnium duplicates cleanup --path ~/Pictures --policy newest-wins \
   plan and every file in the daemon and moves files to Trash (a rename,
   never a delete). Offline sample data says `limniumd` is needed and
   never fabricates a plan or report.
-- **Not in this change (tracked as gaps for #110/#111):**
-  Finder reveal/Quick Look preview for live-disk files, macOS
-  admin/root scanning UX, Photos/Music library-specific discovery,
+- **Now available (previously listed gaps):**
+  - **Live-disk Reveal / Open:** Explorer Live disk top-directory rows
+    reveal (`cx.reveal_path`) and largest-file rows reveal or open
+    (`cx.open_with_system`) existing paths resolved safely against the
+    scan root; missing, escaping, and out-of-root paths are refused.
+  - **Photos/Music library discovery:** `limnium space libraries
+    [--home <dir>] [--json]` (and daemon IPC `space-libraries`) lists
+    existing well-known Photos/Music library directories. Scanning a
+    discovered library still uses `limnium space scan --path <library>` /
+    `limnium duplicates scan --path <library>`.
+- **Still out of scope (honest remaining gaps for #110/#111):** Quick
+  Look preview in GPUI 0.2.2 (Reveal/Open are wired for live-disk rows,
+  but "Open" uses the system default app), macOS admin/root scanning UX,
   HEIC/HEIF/AVIF/TIFF image decoding and audio/video fingerprints (WebP
   and GIF are supported), an OS-level move-to-Trash API wrapper (current
-  execute renames into the platform Trash directory), and a recurring
-  duplicates monitor/menu-bar watcher. Daemon IPC endpoints available for
+  execute renames into the platform Trash directory), a recurring
+  duplicates monitor/menu-bar watcher, and a full 100k release benchmark
+  run (the harness exists; see below). Daemon IPC endpoints available for
   GUI clients: `space-scan`, `space-history`, `space-diff`,
-  `space-snapshot`, `space-reclaim`, `space-cleanup-plan`,
-  `space-cleanup-execute`, `space-cleanup-undo`, `duplicates-scan`,
-  `duplicates-cleanup-plan`.
+  `space-snapshot`, `space-libraries`, `space-reclaim`,
+  `space-cleanup-plan`, `space-cleanup-execute`, `space-cleanup-undo`,
+  `duplicates-scan`, `duplicates-cleanup-plan`.
 
 ## 100k-file benchmark
 
@@ -394,11 +434,18 @@ only its own directory):
   (`tests/fixtures/perceptual/`, including animated GIF first-frame
   handling and malformed WebP/GIF per-file errors), filters, bounds,
   progress/cancellation.
+- `limnium-core` unit tests — `libraries::discover_media_libraries`
+  synthetic-home discovery (existing only, deterministic path order,
+  non-directory skipped); `space_acceptance.rs` also scans each
+  discovered library path.
 - `limnium-cli/tests/space_duplicates_cli.rs` — JSON + text CLI
-  end-to-end flows, including backup-before-delete, confirm/dry-run
+  end-to-end flows, including `space libraries` (synthetic home,
+  deterministic order, empty home, `$HOME` default fallback, daemon IPC
+  `space-libraries`), backup-before-delete, confirm/dry-run
   refusals, Trash move, vault undo, duplicates cleanup trust law and
   cross-snapshot scan; daemon IPC coverage for `space scan/history/diff/
-  snapshot` and `reclaim simulate` (read-only) plus `duplicates scan`,
+  snapshot/libraries` and `reclaim simulate` (read-only) plus
+  `duplicates scan`,
   and the full daemon-IPC safe cleanup round trip: plan build
   (with/without backup), missing/wrong-confirmation refusals, tampered-
   plan refusal, changed-file revalidation refusal, confirmed Trash move,
@@ -406,7 +453,9 @@ only its own directory):
   execute, undo).
 - `limnium-app` unit tests — `space_ui` / `duplicates_ui` form builders,
   validation, Trust-law labels, keep selection, report JSON parsing,
-  live `UsageNode` → sunburst `TreeNode` conversion / partition order /
+  `resolve_live_path` (relative/backslash/absolute-inside-root,
+  missing, `..`, outside-root absolute, escaping symlink, foreign drive
+  prefix), live `UsageNode` → sunburst `TreeNode` conversion / partition order /
   accessible label, and cleanup plan summary, exact-plan-id confirmation
   gating, execute/undo request builders and report lines; `model`
   request defaults, `CleanupFlow` state transitions, and mock-client

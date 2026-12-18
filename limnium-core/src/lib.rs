@@ -21,6 +21,7 @@ pub mod fidelity;
 pub mod http;
 pub mod hydrate;
 mod journal;
+pub mod libraries;
 pub mod locator;
 mod lock;
 pub mod mobile_backup;
@@ -90,6 +91,10 @@ pub use error::{Result, VaultError};
 pub use fidelity::{FidelityLossEntry, FidelityReport};
 pub use hydrate::{HydrationCache, HydrationEntry, HydrationStats};
 pub use journal::ChangeJournal;
+pub use libraries::{
+    discover_media_libraries, discover_media_libraries_report, MediaLibrary, MediaLibraryKind,
+    MediaLibraryReport,
+};
 pub use locator::{
     HttpRangeLocator, LocalFileLocator, LocateError, LocatorRegistry, LocatorSlabSource,
     LocatorStatsSnapshot, MockDeepArchiveLocator, MockDeepArchiveStats, RestoreJobState,

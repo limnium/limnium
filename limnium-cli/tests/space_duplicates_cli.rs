@@ -1189,6 +1189,30 @@ fn cli_daemon_space_and_duplicates_ipc() {
     );
     assert_eq!(snapshot["snapshot_seq"].as_u64(), Some(1));
 
+    let libraries_home = work.join("libraries-home");
+    fs::create_dir_all(libraries_home.join("Music")).expect("libraries home");
+    let libraries = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "space",
+            "libraries",
+            "--home",
+            path_str(&libraries_home),
+        ],
+        "daemon space libraries",
+    );
+    assert_eq!(libraries["home"].as_str(), Some(path_str(&libraries_home)));
+    let found = libraries["libraries"].as_array().expect("libraries array");
+    assert_eq!(found.len(), 1, "{libraries}");
+    assert_eq!(found[0]["kind"].as_str(), Some("music"));
+    assert_eq!(found[0]["label"].as_str(), Some("Music"));
+    assert_eq!(
+        found[0]["path"].as_str(),
+        Some(path_str(&libraries_home.join("Music")))
+    );
+
     let snap_dups = ok_json(
         &vault,
         &[
@@ -1831,4 +1855,139 @@ fn cli_daemon_duplicates_cleanup_plan_ipc() {
 
     let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
     let _ = daemon.0.wait();
+}
+
+#[test]
+fn cli_space_libraries_discovers_media_libraries_json_and_text() {
+    let work = Work::new("libraries");
+    let vault = work.join("vault");
+    let home = work.join("home");
+    fs::create_dir_all(home.join("Pictures/Photos Library.photoslibrary")).expect("photos");
+    fs::create_dir_all(home.join("Music/Music/Media")).expect("media");
+    fs::create_dir_all(home.join("Music")).expect("music");
+    let home_s = path_str(&home);
+
+    let json = ok_json(
+        &vault,
+        &["--json", "space", "libraries", "--home", home_s],
+        "space libraries json",
+    );
+    assert_eq!(json["home"].as_str(), Some(home_s));
+    let libraries = json["libraries"].as_array().expect("libraries array");
+    assert_eq!(libraries.len(), 4, "{json}");
+    let expected_music = home.join("Music");
+    let expected_media = home.join("Music/Music/Media");
+    let expected_pictures = home.join("Pictures");
+    let expected_photos = home.join("Pictures/Photos Library.photoslibrary");
+    let paths: Vec<&str> = libraries
+        .iter()
+        .map(|library| library["path"].as_str().expect("path"))
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            path_str(&expected_music),
+            path_str(&expected_media),
+            path_str(&expected_pictures),
+            path_str(&expected_photos),
+        ],
+        "{json}"
+    );
+    assert_eq!(libraries[0]["kind"].as_str(), Some("music"));
+    assert_eq!(libraries[0]["label"].as_str(), Some("Music"));
+    assert_eq!(libraries[1]["kind"].as_str(), Some("music"));
+    assert_eq!(libraries[1]["label"].as_str(), Some("Music app media"));
+    assert_eq!(libraries[2]["kind"].as_str(), Some("photos"));
+    assert_eq!(libraries[2]["label"].as_str(), Some("Pictures"));
+    assert_eq!(libraries[3]["kind"].as_str(), Some("photos"));
+    assert_eq!(libraries[3]["label"].as_str(), Some("Photos Library"));
+    assert!(
+        libraries
+            .iter()
+            .all(|library| library["exists"].as_bool() == Some(true)),
+        "{json}"
+    );
+
+    // Deterministic ordering across invocations.
+    let again = ok_json(
+        &vault,
+        &["--json", "space", "libraries", "--home", home_s],
+        "space libraries json again",
+    );
+    assert_eq!(again, json);
+
+    let text = ok_text(
+        &vault,
+        &["space", "libraries", "--home", home_s],
+        "space libraries text",
+    );
+    assert!(
+        text.contains(&format!("media libraries under {home_s}:")),
+        "{text}"
+    );
+    assert!(text.contains("  photos  Photos Library · "), "{text}");
+    assert!(text.contains("  music  Music app media · "), "{text}");
+    assert!(text.contains(path_str(&expected_photos)), "{text}");
+
+    // An empty synthetic home lists nothing and says so in text mode.
+    let empty_home = work.join("empty-home");
+    fs::create_dir_all(&empty_home).expect("empty home");
+    let empty = ok_json(
+        &vault,
+        &[
+            "--json",
+            "space",
+            "libraries",
+            "--home",
+            path_str(&empty_home),
+        ],
+        "space libraries empty json",
+    );
+    assert_eq!(empty["home"].as_str(), Some(path_str(&empty_home)));
+    assert_eq!(
+        empty["libraries"].as_array().map(Vec::len),
+        Some(0),
+        "{empty}"
+    );
+    let empty_text = ok_text(
+        &vault,
+        &["space", "libraries", "--home", path_str(&empty_home)],
+        "space libraries empty text",
+    );
+    assert!(
+        empty_text.contains(&format!(
+            "no media libraries found under {}",
+            path_str(&empty_home)
+        )),
+        "{empty_text}"
+    );
+}
+
+#[test]
+fn cli_space_libraries_defaults_to_home_env() {
+    let work = Work::new("libraries-home");
+    let vault = work.join("vault");
+    let home = work.join("synthetic-home");
+    let media = home.join("Music/Music/Media");
+    fs::create_dir_all(&media).expect("media");
+    let out = Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args(["--json", "space", "libraries"])
+        .env("LIMNIUM_VAULT", &vault)
+        .env("HOME", &home)
+        .env_remove("USERPROFILE")
+        .output()
+        .expect("spawn limnium");
+    assert_ok(&out, "space libraries default home");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(json["home"].as_str(), Some(path_str(&home)));
+    let libraries = json["libraries"].as_array().expect("libraries");
+    // Creating the nested media directory also creates `Music`.
+    assert_eq!(libraries.len(), 2, "{json}");
+    let music = home.join("Music");
+    assert_eq!(libraries[0]["kind"].as_str(), Some("music"));
+    assert_eq!(libraries[0]["path"].as_str(), Some(path_str(&music)));
+    assert_eq!(libraries[0]["exists"].as_bool(), Some(true));
+    assert_eq!(libraries[1]["kind"].as_str(), Some("music"));
+    assert_eq!(libraries[1]["path"].as_str(), Some(path_str(&media)));
+    assert_eq!(libraries[1]["exists"].as_bool(), Some(true));
 }

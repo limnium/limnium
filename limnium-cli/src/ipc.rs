@@ -279,6 +279,13 @@ pub enum Request {
         #[serde(default = "default_space_top")]
         top: usize,
     },
+    /// Well-known local media library discovery (`limnium space
+    /// libraries`; #95, #110). Probes `home` (or the daemon's home when
+    /// omitted) for existing Photos/Music library directories.
+    SpaceLibraries {
+        #[serde(default)]
+        home: Option<String>,
+    },
     /// Read-only reclaim simulation (`limnium reclaim simulate`; #110).
     /// Never prunes, moves, tiers, or writes anything. All fields are
     /// serde-defaulted so a minimal request simulates an empty policy.
@@ -1053,6 +1060,20 @@ mod tests {
         let snapshot: Request =
             serde_json::from_str(r#"{"cmd":"space-snapshot"}"#).expect("space-snapshot defaults");
         assert!(matches!(snapshot, Request::SpaceSnapshot { seq: None, .. }));
+        let libraries: Request =
+            serde_json::from_str(r#"{"cmd":"space-libraries"}"#).expect("space-libraries defaults");
+        match libraries {
+            Request::SpaceLibraries { home } => {
+                assert!(home.is_none(), "expected no home: {home:?}");
+            }
+            other => panic!("expected SpaceLibraries, got {other:?}"),
+        }
+        let libraries_home = serde_json::to_value(Request::SpaceLibraries {
+            home: Some("/tmp/home".to_string()),
+        })
+        .expect("encode space-libraries");
+        assert_eq!(libraries_home["cmd"], "space-libraries");
+        assert_eq!(libraries_home["home"], "/tmp/home");
     }
 
     #[test]
