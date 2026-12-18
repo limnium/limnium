@@ -1,0 +1,1360 @@
+//! End-to-end CLI coverage for `limnium ai ...` against a local mock
+//! chat-completions server. Every test uses its own unique temp
+//! directory (removed on drop) and only touches files it creates there.
+
+#![allow(clippy::too_many_lines)]
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+struct Work {
+    path: PathBuf,
+}
+
+impl Work {
+    fn new(name: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("limnium-cli-ai-{}-{name}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("workdir");
+        Self { path }
+    }
+
+    fn join(&self, rel: &str) -> PathBuf {
+        self.path.join(rel)
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("mkdir");
+    }
+    fs::write(path, bytes).expect("write");
+}
+
+fn doc_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+fn path_str(path: &Path) -> &str {
+    path.to_str().expect("utf-8 path")
+}
+
+fn bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_limnium"));
+    cmd.env_remove("LIMNIUM_LOCALE");
+    cmd.env_remove("LIMNIUM_VAULT");
+    cmd.env_remove("LIMNIUM_IDENTITY");
+    cmd
+}
+
+fn run_in(vault: &Path, args: &[&str]) -> Output {
+    bin()
+        .arg("--vault")
+        .arg(vault)
+        .args(args)
+        .output()
+        .expect("spawn limnium")
+}
+
+fn run_env(vault: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = bin();
+    cmd.arg("--vault").arg(vault).args(args);
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    cmd.output().expect("spawn limnium")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn assert_ok(output: &Output, what: &str) {
+    assert!(
+        output.status.success(),
+        "{what} failed ({}): stderr: {}\nstdout: {}",
+        output.status,
+        stderr(output),
+        stdout(output)
+    );
+}
+
+fn ok_json(vault: &Path, args: &[&str], what: &str) -> serde_json::Value {
+    let out = run_in(vault, args);
+    assert_ok(&out, what);
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|error| panic!("{what}: invalid JSON: {error}\nstdout: {}", stdout(&out)))
+}
+
+fn error_json(vault: &Path, args: &[&str], what: &str) -> (String, serde_json::Value) {
+    let out = run_in(vault, args);
+    assert!(!out.status.success(), "{what} unexpectedly succeeded");
+    let text = stdout(&out);
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!(
+            "{what}: error output was not JSON: {error}\nstdout: {text}\nstderr: {}",
+            stderr(&out)
+        )
+    });
+    (stderr(&out), value)
+}
+
+// ---------------------------------------------------------------------------
+// Local mock chat-completions server
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Mock {
+    endpoint: String,
+    state: Arc<Mutex<MockState>>,
+}
+
+struct MockState {
+    requests: Vec<MockRequest>,
+    status: u16,
+    content: String,
+    raw_body: Option<String>,
+}
+
+struct MockRequest {
+    authorization: Option<String>,
+    body: serde_json::Value,
+    body_text: String,
+}
+
+impl Mock {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let state = Arc::new(Mutex::new(MockState {
+            requests: Vec::new(),
+            status: 200,
+            content: "{\"ok\":true}".to_string(),
+            raw_body: None,
+        }));
+        let thread_state = Arc::clone(&state);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let state = Arc::clone(&thread_state);
+                thread::spawn(move || {
+                    let _ = handle_mock(stream, &state);
+                });
+            }
+        });
+        Self {
+            endpoint: format!("http://{addr}/v1/chat/completions"),
+            state,
+        }
+    }
+
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn set_content(&self, content: &str) {
+        let mut state = self.state.lock().expect("mock state");
+        state.status = 200;
+        state.content = content.to_string();
+        state.raw_body = None;
+    }
+
+    fn set_raw(&self, status: u16, body: &str) {
+        let mut state = self.state.lock().expect("mock state");
+        state.status = status;
+        state.raw_body = Some(body.to_string());
+    }
+
+    fn requests(&self) -> Vec<MockRequest> {
+        let state = self.state.lock().expect("mock state");
+        state
+            .requests
+            .iter()
+            .map(|req| MockRequest {
+                authorization: req.authorization.clone(),
+                body: req.body.clone(),
+                body_text: req.body_text.clone(),
+            })
+            .collect()
+    }
+
+    fn count(&self) -> usize {
+        self.state.lock().expect("mock state").requests.len()
+    }
+}
+
+fn handle_mock(stream: TcpStream, state: &Arc<Mutex<MockState>>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(());
+    }
+    let mut content_length = 0usize;
+    let mut authorization = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+            if name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.trim().to_string());
+            }
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body)?;
+    }
+    let body_text = String::from_utf8_lossy(&body).into_owned();
+    let body_json = serde_json::from_str(&body_text).unwrap_or(serde_json::Value::Null);
+    let (status, response_body) = {
+        let mut guard = state.lock().expect("mock state");
+        guard.requests.push(MockRequest {
+            authorization,
+            body: body_json,
+            body_text,
+        });
+        if let Some(raw) = &guard.raw_body {
+            (guard.status, raw.clone())
+        } else {
+            let completion = serde_json::json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion",
+                "model": "mock-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": guard.content},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+            });
+            (200, completion.to_string())
+        }
+    };
+    let head = format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        response_body.len()
+    );
+    let stream = reader.get_mut();
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(response_body.as_bytes())?;
+    stream.flush()
+}
+
+fn configure_ai(vault: &Path, mock: &Mock, with_costs: bool) {
+    let mut args = vec![
+        "--json",
+        "ai",
+        "config",
+        "--endpoint",
+        mock.endpoint(),
+        "--model",
+        "mock-model",
+    ];
+    let input_cost;
+    let output_cost;
+    if with_costs {
+        input_cost = "1.0".to_string();
+        output_cost = "2.0".to_string();
+        args.extend(["--input-cost-per-million", &input_cost]);
+        args.extend(["--output-cost-per-million", &output_cost]);
+    }
+    let out = run_in(vault, &args);
+    assert_ok(&out, "configure ai");
+}
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ai_config_shows_sets_validates_and_redacts() {
+    let work = Work::new("config");
+    let vault = work.join("vault");
+    let endpoint = "http://127.0.0.1:11434/v1/chat/completions";
+    let out = run_in(&vault, &["--json", "ai", "config"]);
+    assert_ok(&out, "show default config");
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(value["configured"], false);
+    assert_eq!(value["changed"], false);
+    assert_eq!(value["valid"], false);
+    assert!(value["validation_error"].is_string(), "{value}");
+    assert!(value["config_path"]
+        .as_str()
+        .unwrap_or("")
+        .ends_with("ai.json"));
+
+    let set = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "config",
+            "--endpoint",
+            endpoint,
+            "--model",
+            "llama3",
+            "--key-env",
+            "LIMNIUM_TEST_CLI_AI_KEY",
+            "--max-output-tokens",
+            "512",
+            "--timeout-secs",
+            "30",
+            "--input-cost-per-million",
+            "0.5",
+            "--output-cost-per-million",
+            "1.5",
+        ],
+        "set ai config",
+    );
+    assert_eq!(set["configured"], true);
+    assert_eq!(set["changed"], true);
+    assert_eq!(set["valid"], true);
+    assert_eq!(set["endpoint"], endpoint);
+    assert_eq!(set["model"], "llama3");
+    assert_eq!(set["api_key_ref"], "env:LIMNIUM_TEST_CLI_AI_KEY");
+    assert_eq!(set["max_output_tokens"], 512);
+    assert_eq!(set["timeout_secs"], 30);
+    assert_eq!(set["input_cost_per_million_usd"], 0.5);
+    assert_eq!(set["output_cost_per_million_usd"], 1.5);
+
+    let stored = fs::read_to_string(vault.join("ai.json")).expect("ai.json");
+    assert!(stored.contains("\"model\": \"llama3\""), "{stored}");
+    assert!(
+        stored.contains("\"api_key_ref\": \"env:LIMNIUM_TEST_CLI_AI_KEY\""),
+        "{stored}"
+    );
+    let show = ok_json(&vault, &["--json", "ai", "config"], "show ai config");
+    assert_eq!(show["configured"], true);
+    assert_eq!(show["changed"], false);
+    assert_eq!(show["endpoint"], endpoint);
+
+    // Non-loopback plain http is refused and the stored config is unchanged.
+    let (_err, rejected) = error_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "config",
+            "--endpoint",
+            "http://192.168.1.50:8080/v1/chat/completions",
+            "--model",
+            "m",
+        ],
+        "non-loopback http",
+    );
+    assert!(
+        rejected["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("non-loopback"),
+        "{rejected}"
+    );
+    let unchanged = ok_json(&vault, &["--json", "ai", "config"], "unchanged config");
+    assert_eq!(unchanged["endpoint"], endpoint, "rejected config not saved");
+
+    // Explicit opt-in accepts a trusted LAN endpoint.
+    let lan = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "config",
+            "--endpoint",
+            "http://192.168.1.50:8080/v1/chat/completions",
+            "--model",
+            "m",
+            "--allow-insecure-http",
+        ],
+        "LAN http with opt-in",
+    );
+    assert_eq!(lan["allow_insecure_http"], true);
+    assert_eq!(lan["valid"], true);
+
+    // Conflicting key flags are rejected.
+    let key_file = work.join("key.txt");
+    write(&key_file, b"secret-value-not-shown");
+    let (_err, conflict) = error_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "config",
+            "--key-env",
+            "SOME_VAR",
+            "--key-file",
+            path_str(&key_file),
+        ],
+        "key flag conflict",
+    );
+    assert!(
+        conflict["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("only one of"),
+        "{conflict}"
+    );
+
+    // key-file stores only a reference, never the secret value.
+    let file_ref = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "config",
+            "--endpoint",
+            endpoint,
+            "--model",
+            "llama3",
+            "--key-file",
+            path_str(&key_file),
+        ],
+        "key-file ref",
+    );
+    let expected_ref = format!("file:{}", key_file.display());
+    assert_eq!(file_ref["api_key_ref"], expected_ref.as_str());
+    let stored = fs::read_to_string(vault.join("ai.json")).expect("ai.json");
+    assert!(
+        !stored.contains("secret-value-not-shown"),
+        "secret never persisted"
+    );
+
+    // A raw key passed to --key-env is refused (not a valid env var name).
+    let (_err, raw) = error_json(
+        &vault,
+        &["--json", "ai", "config", "--key-env", "sk-raw-secret"],
+        "raw key refused",
+    );
+    assert!(
+        raw["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("environment variable"),
+        "{raw}"
+    );
+
+    let cleared = ok_json(
+        &vault,
+        &["--json", "ai", "config", "--clear-key"],
+        "clear key",
+    );
+    assert!(cleared["api_key_ref"].is_null(), "{cleared}");
+
+    // Human output smoke.
+    let out = run_in(&vault, &["ai", "config"]);
+    assert_ok(&out, "human config");
+    let text = stdout(&out);
+    assert!(text.contains("ai config: configured"), "{text}");
+    assert!(text.contains("llama3"), "{text}");
+}
+
+#[test]
+fn ai_help_is_localized() {
+    let out = bin().args(["--help"]).output().expect("help");
+    assert_ok(&out, "help");
+    assert!(
+        stdout(&out).contains("Opt-in AI assistant"),
+        "{}",
+        stdout(&out)
+    );
+    let out = bin()
+        .args(["--locale", "de", "--help"])
+        .output()
+        .expect("help de");
+    assert_ok(&out, "help de");
+    assert!(
+        stdout(&out).contains("Opt-in-KI-Assistent"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Connectivity test
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ai_test_dry_run_real_call_and_errors() {
+    let work = Work::new("test");
+    let vault = work.join("vault");
+    let mock = Mock::start();
+    let secret = "sk-cli-test-secret-xyz";
+    let var = format!("LIMNIUM_TEST_CLI_TEST_KEY_{}", std::process::id());
+    let run_with_key = |args: &[&str]| {
+        run_env(
+            &vault,
+            args,
+            &[(var.as_str(), secret), ("LIMNIUM_LOCALE", "en")],
+        )
+    };
+    let out = run_in(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "config",
+            "--endpoint",
+            mock.endpoint(),
+            "--model",
+            "mock-model",
+            "--key-env",
+            &var,
+            "--input-cost-per-million",
+            "1.0",
+            "--output-cost-per-million",
+            "2.0",
+        ],
+    );
+    assert_ok(&out, "configure");
+
+    // Dry run: preview only, zero requests, secret never printed.
+    let out = run_with_key(&["--json", "ai", "test", "--dry-run"]);
+    assert_ok(&out, "test dry run");
+    let text = stdout(&out);
+    assert!(
+        !text.contains(secret),
+        "secret leaked in dry-run output: {text}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["sent"], false);
+    assert_eq!(value["preview"]["model"], "mock-model");
+    assert_eq!(value["preview"]["authorization"], "bearer");
+    assert_eq!(value["preview"]["endpoint"], mock.endpoint());
+    assert!(value["preview"]["prompt_digest"]
+        .as_str()
+        .is_some_and(|d| d.len() == 64));
+    assert_eq!(mock.count(), 0, "dry run sent nothing");
+
+    // Real call: JSON reply, usage and cost reported, bearer header sent.
+    mock.set_content("{\"ok\":true}");
+    let out = run_with_key(&["--json", "ai", "test"]);
+    assert_ok(&out, "test live");
+    let text = stdout(&out);
+    assert!(!text.contains(secret), "secret leaked in output: {text}");
+    let live: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(live["sent"], true);
+    assert_eq!(live["ok"], true);
+    assert_eq!(live["endpoint"], mock.endpoint());
+    assert_eq!(live["model"], "mock-model");
+    assert_eq!(live["usage"]["prompt_tokens"], 11);
+    assert_eq!(live["usage"]["completion_tokens"], 7);
+    assert_eq!(live["usage"]["total_tokens"], 18);
+    let cost = live["estimated_cost_usd"].as_f64().expect("cost");
+    assert!(cost > 0.0, "cost reported: {cost}");
+    assert_eq!(mock.count(), 1);
+    let requests = mock.requests();
+    let request = &requests[0];
+    assert_eq!(
+        request.authorization.as_deref(),
+        Some(format!("Bearer {secret}").as_str())
+    );
+    assert_eq!(request.body["model"], "mock-model");
+    assert_eq!(request.body["messages"][0]["role"], "system");
+    assert_eq!(request.body["response_format"]["type"], "json_object");
+
+    // A model reply without {"ok": true} fails the command.
+    mock.set_content("{\"fine\":1}");
+    let out = run_with_key(&["--json", "ai", "test"]);
+    assert!(!out.status.success(), "ok:false should fail the exit code");
+    let odd: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(odd["ok"], false);
+    assert_eq!(odd["sent"], true);
+
+    // HTTP error: clear message, secret redacted.
+    mock.set_raw(401, &format!("invalid api key {secret}"));
+    let out = run_with_key(&["--json", "ai", "test"]);
+    assert!(!out.status.success(), "HTTP 401 fails");
+    let text = stdout(&out);
+    assert!(
+        !text.contains(secret),
+        "secret leaked in HTTP error: {text}"
+    );
+    let error: serde_json::Value = serde_json::from_str(&text).expect("json");
+    let message = error["error"].as_str().unwrap_or("");
+    assert!(message.contains("HTTP 401"), "{message}");
+    assert!(message.contains("<redacted>"), "{message}");
+
+    // Human output smoke.
+    mock.set_content("{\"ok\":true}");
+    let out = run_with_key(&["ai", "test"]);
+    assert_ok(&out, "human test");
+    assert!(stdout(&out).contains("ai test: OK"), "{}", stdout(&out));
+
+    // Unconfigured vault fails clearly before network.
+    let empty_vault = work.join("empty-vault");
+    let out = run_in(&empty_vault, &["--json", "ai", "test", "--dry-run"]);
+    assert!(!out.status.success(), "unconfigured test fails");
+    let error: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert!(
+        error["error"].as_str().unwrap_or("").contains("model"),
+        "{error}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Read-only Q&A
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ai_ask_dry_run_context_determinism_and_real_answer() {
+    let work = Work::new("ask");
+    let vault = work.join("vault");
+    let src = work.join("src");
+    write(
+        &src.join("docs/readme.md"),
+        b"SECRET-FILE-CONTENT-MARKER-ask",
+    );
+    write(&src.join("big.bin"), &doc_bytes(1, 20_000));
+    let out = run_in(&vault, &["--json", "init"]);
+    assert_ok(&out, "init");
+    let out = run_in(&vault, &["--json", "backup", path_str(&src)]);
+    assert_ok(&out, "backup");
+    let mock = Mock::start();
+    configure_ai(&vault, &mock, true);
+
+    let dry = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "ask",
+            "how",
+            "many",
+            "snapshots?",
+            "--dry-run",
+            "--context",
+        ],
+        "ask dry run",
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["sent"], false);
+    assert_eq!(dry["context_included"], true);
+    assert_eq!(dry["context_sources"], serde_json::json!(["vault"]));
+    assert_eq!(dry["context_digest"].as_str().map(str::len), Some(64));
+    assert!(dry["context_bytes"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(dry["preview"]["json_mode"], false);
+    assert_eq!(dry["preview"]["model"], "mock-model");
+    assert_eq!(dry["question"], "how many snapshots?");
+    assert_eq!(mock.count(), 0, "dry run sends nothing");
+
+    // Deterministic context + prompt digests across runs.
+    let dry_again = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "ask",
+            "how",
+            "many",
+            "snapshots?",
+            "--dry-run",
+            "--context",
+        ],
+        "ask dry run again",
+    );
+    assert_eq!(dry["context_digest"], dry_again["context_digest"]);
+    assert_eq!(dry["prompt_digest"], dry_again["prompt_digest"]);
+
+    // Space-scan context only.
+    let space = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "ask",
+            "what",
+            "is",
+            "big?",
+            "--dry-run",
+            "--path",
+            path_str(&src),
+        ],
+        "ask space context",
+    );
+    let sources = space["context_sources"].as_array().expect("sources");
+    assert_eq!(sources.len(), 1);
+    assert!(
+        sources[0].as_str().unwrap_or("").starts_with("space:"),
+        "{sources:?}"
+    );
+
+    // Combined context + path.
+    let both = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "ask",
+            "summarize",
+            "--dry-run",
+            "--context",
+            "--path",
+            path_str(&src),
+        ],
+        "ask combined context",
+    );
+    assert_eq!(both["context_sources"].as_array().map(Vec::len), Some(2));
+
+    // Real answer against the mock (no key configured).
+    mock.set_content("You have one snapshot.");
+    let live = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "ask",
+            "how",
+            "many",
+            "snapshots",
+            "--context",
+        ],
+        "ask live",
+    );
+    assert_eq!(live["sent"], true);
+    assert_eq!(live["answer"], "You have one snapshot.");
+    assert_eq!(live["usage"]["total_tokens"], 18);
+    assert!(
+        live["estimated_cost_usd"].as_f64().is_some(),
+        "cost reported"
+    );
+    assert_eq!(mock.count(), 1);
+    let request = &mock.requests()[0];
+    let sent = request.body["messages"][1]["content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(sent.contains("how many snapshots"), "question sent: {sent}");
+    assert!(sent.contains("snapshot_rows"), "vault context sent");
+    assert!(
+        !request.body_text.contains("SECRET-FILE-CONTENT-MARKER"),
+        "no file contents sent"
+    );
+    assert!(
+        request.body.get("response_format").is_none(),
+        "plain ask omits json mode"
+    );
+
+    // Human dry-run output smoke.
+    let out = run_in(&vault, &["ai", "ask", "hello", "--dry-run", "--context"]);
+    assert_ok(&out, "human ask dry run");
+    assert!(
+        stdout(&out).contains("ai ask (dry run)"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Missing vault with --context is an error, not a silent fallback.
+    let missing = work.join("no-vault");
+    let out = run_in(
+        &missing,
+        &["--json", "ai", "ask", "hi", "--dry-run", "--context"],
+    );
+    assert!(!out.status.success(), "missing vault fails");
+    let error: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert!(
+        error["error"].as_str().unwrap_or("").contains("vault"),
+        "{error}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Duplicate review
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ai_duplicates_dry_run_review_and_review_out() {
+    let work = Work::new("duplicates");
+    let vault = work.join("vault");
+    let live = work.join("live");
+    let content = b"CLI-SECRET-FILE-CONTENT-MARKER-0123456789".repeat(4_000);
+    write(&live.join("one.bin"), &content);
+    write(&live.join("nested/two.bin"), &content);
+    write(&live.join("unique.bin"), &doc_bytes(5, 40_000));
+    let mock = Mock::start();
+    configure_ai(&vault, &mock, true);
+
+    let dry = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "duplicates",
+            "--path",
+            path_str(&live),
+            "--dry-run",
+        ],
+        "duplicates dry run",
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["sent"], false);
+    assert_eq!(dry["clusters_in_scan"], 1);
+    assert_eq!(dry["clusters_sent"], 1);
+    assert_eq!(dry["preview"]["json_mode"], true);
+    assert_eq!(dry["preview"]["model"], "mock-model");
+    assert!(
+        dry["suggestions"].as_array().is_some_and(Vec::is_empty),
+        "{dry}"
+    );
+    assert_eq!(mock.count(), 0, "dry run sends nothing");
+
+    // Discover the exact cluster id + members via the existing scan command.
+    let scan = ok_json(
+        &vault,
+        &[
+            "--json",
+            "duplicates",
+            "scan",
+            "--path",
+            path_str(&live),
+            "--no-perceptual",
+        ],
+        "duplicates scan",
+    );
+    let cluster = &scan["exact_clusters"][0];
+    let cluster_id = cluster["id"].as_str().expect("cluster id").to_string();
+    let members: Vec<String> = cluster["members"]
+        .as_array()
+        .expect("members")
+        .iter()
+        .map(|member| member["path"].as_str().expect("path").to_string())
+        .collect();
+    assert_eq!(members.len(), 2, "two exact copies");
+
+    // Invalid model reply: missing cluster id -> command fails with clear error.
+    mock.set_content("{\"clusters\":[]}");
+    let (_err, invalid) = error_json(
+        &vault,
+        &["--json", "ai", "duplicates", "--path", path_str(&live)],
+        "invalid model reply",
+    );
+    assert!(
+        invalid["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("missing cluster id"),
+        "{invalid}"
+    );
+
+    // Valid reply: trust label, advisory flag, usage, cost, digest, review file.
+    let response = serde_json::json!({
+        "clusters": [{
+            "id": cluster_id,
+            "keep": [members[0]],
+            "delete": [members[1]],
+            "confidence": 0.91,
+            "reason": "byte-identical copies"
+        }]
+    });
+    mock.set_content(&response.to_string());
+    let review_out = work.join("review.json");
+    let out = run_in(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "duplicates",
+            "--path",
+            path_str(&live),
+            "--review-out",
+            path_str(&review_out),
+        ],
+    );
+    assert_ok(&out, "duplicates live");
+    let review: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(review["sent"], true);
+    assert_eq!(review["model"], "mock-model");
+    assert_eq!(review["clusters_sent"], 1);
+    assert_eq!(review["usage"]["prompt_tokens"], 11);
+    assert!(
+        review["estimated_cost_usd"].as_f64().is_some(),
+        "cost reported"
+    );
+    assert_eq!(review["prompt_digest"].as_str().map(str::len), Some(64));
+    assert_eq!(review["file_contents_sent"], serde_json::Value::Null);
+    let suggestions = review["suggestions"].as_array().expect("suggestions");
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0]["cluster_id"], cluster_id.as_str());
+    assert_eq!(suggestions[0]["kind"], "exact");
+    assert_eq!(suggestions[0]["trust"], "exact");
+    assert_eq!(suggestions[0]["advisory"], true);
+    assert_eq!(suggestions[0]["keep"], serde_json::json!([members[0]]));
+    assert_eq!(suggestions[0]["delete"], serde_json::json!([members[1]]));
+    assert_eq!(suggestions[0]["confidence"], 0.91);
+    assert!(suggestions[0]["delete_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(review_out.is_file(), "--review-out written");
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&review_out).expect("review file")).expect("json");
+    assert_eq!(written["suggestions"], review["suggestions"]);
+    assert_eq!(written["clusters_sent"], review["clusters_sent"]);
+
+    // The prompt carried paths and metadata but never file contents.
+    let requests = mock.requests();
+    let last = requests.last().expect("request");
+    assert!(last.body_text.contains(&members[0]), "path sent to model");
+    assert!(
+        !last.body_text.contains("CLI-SECRET-FILE-CONTENT-MARKER"),
+        "file contents never sent"
+    );
+
+    // Human dry-run output smoke.
+    let out = run_in(
+        &vault,
+        &["ai", "duplicates", "--path", path_str(&live), "--dry-run"],
+    );
+    assert_ok(&out, "human duplicates dry run");
+    assert!(
+        stdout(&out).contains("ai duplicates (dry run)"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Invalid --max-clusters.
+    let (_err, bad) = error_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "duplicates",
+            "--path",
+            path_str(&live),
+            "--max-clusters",
+            "0",
+        ],
+        "zero max clusters",
+    );
+    assert!(
+        bad["error"].as_str().unwrap_or("").contains("max_clusters"),
+        "{bad}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Organizer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ai_organize_plan_apply_undo_roundtrip_cli() {
+    let work = Work::new("organize");
+    let vault = work.join("vault");
+    let root = work.join("root");
+    write(&root.join("a.txt"), b"alpha");
+    write(&root.join("notes/b.md"), b"beta notes");
+    write(&root.join("keep.txt"), b"keep me");
+    let out = run_in(&vault, &["--json", "init"]);
+    assert_ok(&out, "init");
+    let mock = Mock::start();
+    configure_ai(&vault, &mock, true);
+
+    // Dry run: inventory summary + preview, zero network.
+    let dry = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "organize",
+            "plan",
+            path_str(&root),
+            "--dry-run",
+        ],
+        "organize plan dry run",
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["sent"], false);
+    assert_eq!(dry["files_in_inventory"], 3);
+    assert!(dry["preview"].is_object(), "{dry}");
+    assert!(dry["plan"].is_null(), "dry run builds no plan");
+    assert_eq!(mock.count(), 0, "dry run sends nothing");
+
+    // Real plan with mock response.
+    let response = serde_json::json!({
+        "moves": [
+            {"from": "notes/b.md", "to": "docs/notes/b.md", "reason": "collect notes"},
+            {"from": "a.txt", "to": "docs/a.txt", "reason": "collect documents"}
+        ]
+    });
+    mock.set_content(&response.to_string());
+    let plan_path = work.join("plan.json");
+    let planned = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "organize",
+            "plan",
+            path_str(&root),
+            "--plan-out",
+            path_str(&plan_path),
+        ],
+        "organize plan",
+    );
+    assert_eq!(planned["sent"], true);
+    assert_eq!(planned["moves_proposed"], 2);
+    assert_eq!(planned["usage"]["total_tokens"], 18);
+    assert!(
+        planned["estimated_cost_usd"].as_f64().is_some(),
+        "cost reported"
+    );
+    let plan = &planned["plan"];
+    let plan_id = plan["plan_id"].as_str().expect("plan_id").to_string();
+    assert_eq!(plan_id.len(), 16, "16-hex plan id: {plan_id}");
+    assert_eq!(plan["schema"], 1);
+    assert_eq!(plan["moves"][0]["from"], "a.txt", "moves sorted by from");
+    assert!(plan_path.is_file(), "plan file written");
+    let written_plan: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&plan_path).expect("plan file")).expect("json");
+    assert_eq!(written_plan["plan_id"], plan_id.as_str());
+    let requests = mock.requests();
+    let plan_request = requests.last().expect("request");
+    assert!(
+        plan_request.body_text.contains("a.txt"),
+        "inventory paths sent"
+    );
+    assert_eq!(mock.count(), 1);
+    assert!(root.join("a.txt").is_file(), "planning never moves files");
+
+    // Wrong confirmation is refused before anything moves or snapshots.
+    let (_err, wrong) = error_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "organize",
+            "apply",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            "0000000000000000",
+        ],
+        "wrong confirm",
+    );
+    assert!(
+        wrong["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("confirmation does not match"),
+        "{wrong}"
+    );
+    assert!(root.join("a.txt").is_file(), "wrong confirm moved nothing");
+    assert!(
+        !vault.join(format!("organize-{plan_id}.json")).exists(),
+        "no journal written"
+    );
+
+    // Tampered plan is refused.
+    let mut tampered = written_plan.clone();
+    tampered["moves"][0]["to"] = serde_json::json!("docs/evil.txt");
+    let tampered_path = work.join("tampered.json");
+    write(
+        &tampered_path,
+        serde_json::to_string_pretty(&tampered)
+            .expect("ser")
+            .as_bytes(),
+    );
+    let (_err, tamper_error) = error_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "organize",
+            "apply",
+            "--plan",
+            path_str(&tampered_path),
+            "--confirm",
+            &plan_id,
+        ],
+        "tampered plan",
+    );
+    assert!(
+        tamper_error["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("integrity check failed"),
+        "{tamper_error}"
+    );
+    assert!(root.join("a.txt").is_file(), "tampered plan moved nothing");
+
+    // Confirmed apply: backup snapshot + journal + moves.
+    let applied = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "organize",
+            "apply",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            &plan_id,
+        ],
+        "organize apply",
+    );
+    assert_eq!(applied["status"], "applied");
+    assert_eq!(applied["applied"].as_array().map(Vec::len), Some(2));
+    assert_eq!(applied["backup_seq"], 1);
+    assert_eq!(applied["backup_tag"], "pre-organize");
+    let journal_path = applied["journal_path"]
+        .as_str()
+        .expect("journal path")
+        .to_string();
+    let expected_journal = vault.join(format!("organize-{plan_id}.json"));
+    assert_eq!(journal_path, expected_journal.display().to_string());
+    assert!(Path::new(&journal_path).is_file(), "journal exists");
+    assert!(
+        applied["undo_command"]
+            .as_str()
+            .unwrap_or("")
+            .contains("plan.json"),
+        "undo command names the plan file: {applied}"
+    );
+    assert_eq!(
+        fs::read(root.join("docs/a.txt")).expect("moved a"),
+        b"alpha"
+    );
+    assert_eq!(
+        fs::read(root.join("docs/notes/b.md")).expect("moved b"),
+        b"beta notes"
+    );
+    assert!(!root.join("a.txt").exists(), "source moved");
+    let snapshots = ok_json(&vault, &["--json", "snapshots"], "snapshots after apply");
+    let snapshots = snapshots.as_array().expect("snapshots array");
+    assert_eq!(snapshots.len(), 1, "pre-organize backup snapshot created");
+    assert_eq!(snapshots[0]["tag"], "pre-organize");
+    assert_eq!(snapshots[0]["seq"], 1);
+
+    // Undo: files back, created dirs removed.
+    let undo = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "organize",
+            "undo",
+            "--plan",
+            path_str(&plan_path),
+        ],
+        "organize undo",
+    );
+    assert_eq!(undo["status"], "undone");
+    assert_eq!(undo["reversed"].as_array().map(Vec::len), Some(2));
+    let removed: Vec<&str> = undo["removed_dirs"]
+        .as_array()
+        .expect("removed_dirs")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(removed.contains(&"docs/notes"), "{removed:?}");
+    assert!(removed.contains(&"docs"), "{removed:?}");
+    assert_eq!(fs::read(root.join("a.txt")).expect("restored a"), b"alpha");
+    assert_eq!(
+        fs::read(root.join("notes/b.md")).expect("restored b"),
+        b"beta notes"
+    );
+    assert!(!root.join("docs").exists(), "created directories removed");
+    let journal: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&journal_path).expect("journal")).expect("json");
+    assert_eq!(journal["status"], "undone");
+    assert!(
+        journal["applied"].as_array().is_some_and(Vec::is_empty),
+        "{journal}"
+    );
+
+    // Re-apply after undo, then trigger an undo conflict without overwriting.
+    let reapplied = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "organize",
+            "apply",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            &plan_id,
+        ],
+        "organize re-apply",
+    );
+    assert_eq!(reapplied["status"], "applied");
+    assert_eq!(reapplied["backup_seq"], 2, "fresh backup snapshot");
+    write(&root.join("a.txt"), b"user data at original path");
+    let out = run_in(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "organize",
+            "undo",
+            "--plan",
+            path_str(&plan_path),
+        ],
+    );
+    assert!(!out.status.success(), "conflict fails the exit code");
+    let conflict: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(conflict["status"], "conflict");
+    assert!(
+        conflict["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("occupied"),
+        "{conflict}"
+    );
+    assert_eq!(
+        fs::read(root.join("a.txt")).expect("occupied path"),
+        b"user data at original path"
+    );
+    assert_eq!(
+        fs::read(root.join("docs/a.txt")).expect("moved file"),
+        b"alpha"
+    );
+    // Resolve the conflict and retry: undo succeeds.
+    fs::remove_file(root.join("a.txt")).expect("remove conflict file");
+    let undone = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "organize",
+            "undo",
+            "--plan",
+            path_str(&plan_path),
+        ],
+        "undo after conflict",
+    );
+    assert_eq!(undone["status"], "undone");
+    assert_eq!(fs::read(root.join("a.txt")).expect("restored"), b"alpha");
+
+    // --no-backup path on a fresh root.
+    let root2 = work.join("root2");
+    write(&root2.join("x.txt"), b"x marks the spot");
+    mock.set_content(
+        &serde_json::json!({"moves": [{"from": "x.txt", "to": "folder/x.txt", "reason": "tidy"}]})
+            .to_string(),
+    );
+    let plan2_path = work.join("plan2.json");
+    let planned2 = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "organize",
+            "plan",
+            path_str(&root2),
+            "--plan-out",
+            path_str(&plan2_path),
+        ],
+        "plan2",
+    );
+    let second_plan_token = planned2["plan"]["plan_id"]
+        .as_str()
+        .expect("plan2 id")
+        .to_string();
+    let no_backup = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "organize",
+            "apply",
+            "--plan",
+            path_str(&plan2_path),
+            "--confirm",
+            &second_plan_token,
+            "--no-backup",
+        ],
+        "no-backup apply",
+    );
+    assert_eq!(no_backup["status"], "applied");
+    assert!(
+        no_backup["backup_seq"].is_null(),
+        "no backup snapshot: {no_backup}"
+    );
+    assert!(
+        no_backup["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|note| note.as_str().unwrap_or("").contains("--no-backup")),
+        "warning note recorded: {no_backup}"
+    );
+    assert!(root2.join("folder/x.txt").is_file(), "file moved");
+    let undo2 = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "organize",
+            "undo",
+            "--plan",
+            path_str(&plan2_path),
+        ],
+        "undo no-backup",
+    );
+    assert_eq!(undo2["status"], "undone");
+    assert!(root2.join("x.txt").is_file(), "file restored from journal");
+
+    // Human output smoke.
+    let out = run_in(
+        &vault,
+        &["ai", "organize", "plan", path_str(&root2), "--dry-run"],
+    );
+    assert_ok(&out, "human organize dry run");
+    assert!(
+        stdout(&out).contains("ai organize plan (dry run)"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Missing plan file is a clear error.
+    let (_err, missing) = error_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "organize",
+            "undo",
+            "--plan",
+            path_str(&work.join("nope.json")),
+        ],
+        "missing plan file",
+    );
+    assert!(
+        missing["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("organize plan"),
+        "{missing}"
+    );
+}

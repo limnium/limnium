@@ -222,6 +222,7 @@
     "cli.cmd.photos.about": "사진 라이브러리(`.photoslibrary`) 검사, 스냅샷, 내보내기 (#94)",
     "cli.cmd.recovery.about": "Bootable recovery orchestration (#93): recovery plan, self-contained recovery kit (binaries, runbook, checksums, restore scripts), kit verification, and the explicit macOS APFS local-snapshot hook",
     "cli.cmd.target.about": "Guided network / Time-Capsule-class target pairing (#93): local mounted volumes (registered as `local-dir` provider endpoints) and `limnium serve` endpoints (credential references only)",
-    "cli.cmd.setup.about": "Local-only \"set and forget\" onboarding preset (#93): initialize a vault, add common sources, set RPO/retention defaults, and configure health notification hooks"
+    "cli.cmd.setup.about": "Local-only \"set and forget\" onboarding preset (#93): initialize a vault, add common sources, set RPO/retention defaults, and configure health notification hooks",
+    "cli.cmd.ai.about": "선택적 AI 어시스턴트: OpenAI 호환 모델 엔드포인트로 읽기 전용 Q&A, 중복 검토, 폴더 정리 계획 제공(조언 전용)"
   }
 }

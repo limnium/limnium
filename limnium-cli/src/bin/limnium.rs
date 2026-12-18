@@ -989,6 +989,141 @@ struct DuplicatesScanArgs {
     top_clusters: Option<usize>,
 }
 
+#[derive(Clone, Subcommand)]
+enum AiAction {
+    /// Show or set the opt-in AI provider configuration (`<vault>/ai.json`).
+    Config {
+        /// Full OpenAI-compatible chat-completions URL (e.g. `http://127.0.0.1:11434/v1/chat/completions`).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Model name sent in completions requests.
+        #[arg(long)]
+        model: Option<String>,
+        /// Environment variable holding the API key (stored as `env:VAR`; the value is never persisted or printed).
+        #[arg(long = "key-env")]
+        key_env: Option<String>,
+        /// File holding the API key (stored as `file:PATH`; the value is never persisted or printed).
+        #[arg(long = "key-file")]
+        key_file: Option<PathBuf>,
+        /// Clear the stored API key reference.
+        #[arg(long = "clear-key")]
+        clear_key: bool,
+        /// Maximum output tokens per completion (1..=32768).
+        #[arg(long = "max-output-tokens")]
+        max_output_tokens: Option<u32>,
+        /// Request timeout in seconds (1..=600).
+        #[arg(long = "timeout-secs")]
+        timeout_secs: Option<u64>,
+        /// Input price per million prompt tokens (USD) for cost estimates.
+        #[arg(long = "input-cost-per-million")]
+        input_cost_per_million: Option<f64>,
+        /// Output price per million completion tokens (USD) for cost estimates.
+        #[arg(long = "output-cost-per-million")]
+        output_cost_per_million: Option<f64>,
+        /// Allow plain http:// to a non-loopback host (trusted LAN model server).
+        #[arg(long = "allow-insecure-http")]
+        allow_insecure_http: bool,
+        /// Refuse plain http:// to non-loopback hosts (the default).
+        #[arg(long = "no-allow-insecure-http")]
+        no_allow_insecure_http: bool,
+        /// Enable the `response_format: json_object` hint for structured calls (the default).
+        #[arg(long = "json-mode")]
+        json_mode: bool,
+        /// Disable the `response_format: json_object` hint for structured calls.
+        #[arg(long = "no-json-mode")]
+        no_json_mode: bool,
+        /// Maximum model requests per command invocation (1..=8).
+        #[arg(long = "max-requests-per-call")]
+        max_requests_per_call: Option<u32>,
+    },
+    /// Send a tiny deterministic JSON connectivity request to the configured endpoint.
+    Test {
+        /// Print the redacted request preview without sending anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Read-only Q&A using deterministic vault/space metadata context (never file contents).
+    Ask {
+        /// Question text (words are joined with spaces; max 8000 characters).
+        #[arg(required = true)]
+        question: Vec<String>,
+        /// Print the redacted request preview without sending anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Include vault status and latest-snapshot summary context.
+        #[arg(long)]
+        context: bool,
+        /// Include a space-scan summary of this directory (metadata only).
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Advisory duplicate-cluster review with the configured model (never deletes or moves files).
+    Duplicates {
+        /// Live directory to scan (repeatable; symlinks are never followed).
+        #[arg(long = "path", value_name = "DIR", required = true)]
+        paths: Vec<PathBuf>,
+        /// Ignore files below this size (e.g. `4KB`).
+        #[arg(long = "min-size")]
+        min_size: Option<String>,
+        /// Disable pure-Rust perceptual image clustering.
+        #[arg(long)]
+        no_perceptual: bool,
+        /// Maximum clusters sent to the model (default 25).
+        #[arg(long = "max-clusters")]
+        max_clusters: Option<usize>,
+        /// Print the redacted request preview without sending anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Write the review report JSON here (atomic replace).
+        #[arg(long = "review-out")]
+        review_out: Option<PathBuf>,
+    },
+    /// Plan, apply, and undo model-proposed folder moves under one root.
+    Organize {
+        #[command(subcommand)]
+        action: OrganizeAction,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum OrganizeAction {
+    /// Inventory a folder (metadata only) and ask the model for a validated move plan (no files touched).
+    Plan {
+        /// Root directory whose files may be reorganized.
+        dir: PathBuf,
+        /// Maximum inventory entries to send (default 500).
+        #[arg(long = "max-files")]
+        max_files: Option<usize>,
+        /// Print the redacted request preview without sending anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Write the validated plan JSON here (atomic replace).
+        #[arg(long = "plan-out")]
+        plan_out: Option<PathBuf>,
+    },
+    /// Apply a reviewed plan after exact plan-id confirmation (backup snapshot + journaled moves).
+    Apply {
+        /// Organize plan JSON produced by `limnium ai organize plan`.
+        #[arg(long)]
+        plan: PathBuf,
+        /// Exact plan id confirmation token (`plan_id` from the plan JSON).
+        #[arg(long)]
+        confirm: String,
+        /// Skip the pre-organize vault backup snapshot (journal-only undo; not recommended).
+        #[arg(long = "no-backup")]
+        no_backup: bool,
+        /// Tag for the pre-organize backup snapshot.
+        #[arg(long, default_value = "pre-organize")]
+        tag: String,
+    },
+    /// Reverse the moves recorded in the journal for an organize plan.
+    Undo {
+        /// Organize plan JSON whose journal should be reversed.
+        #[arg(long)]
+        plan: PathBuf,
+    },
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
@@ -1387,6 +1522,12 @@ enum Cmd {
     Duplicates {
         #[command(subcommand)]
         action: DuplicatesAction,
+    },
+    /// Opt-in AI assistant: OpenAI-compatible model endpoint for read-only
+    /// Q&A, duplicate review, and folder organization plans (advisory only).
+    Ai {
+        #[command(subcommand)]
+        action: AiAction,
     },
     /// Reed-Solomon slab parity: create or regenerate `.ec` sidecars (#65, #21).
     Parity {
@@ -1809,6 +1950,12 @@ fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
             && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "photos-export"
             && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "ai-test"
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "ai-organize-apply"
+            && value.get("status").and_then(serde_json::Value::as_str) == Some("failed"))
+        || (cmd_kind == "ai-organize-undo"
+            && value.get("status").and_then(serde_json::Value::as_str) == Some("conflict"))
 }
 
 fn error_text_for(key: &'static str, args: &[(&str, &str)]) -> String {
@@ -1939,6 +2086,7 @@ fn run_cli() -> ExitCode {
                 | Cmd::Gc { .. }
                 | Cmd::Placement { .. }
                 | Cmd::Diagnostics { .. }
+                | Cmd::Ai { .. }
                 | Cmd::Anomalies(_)
                 | Cmd::Worm { .. }
                 | Cmd::Device { .. }
@@ -2908,6 +3056,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Space { action } => space_cmd(vault_dir, action, identity),
         Cmd::Reclaim { action } => reclaim_cmd(vault_dir, action, identity),
         Cmd::Duplicates { action } => duplicates_cmd(vault_dir, action, identity),
+        Cmd::Ai { action } => ai_cmd(vault_dir, identity, action),
         Cmd::Parity { action } => parity_cmd(vault_dir, action),
         Cmd::Repair => repair_cmd(vault_dir),
         Cmd::Redundancy { action } => redundancy_cmd(vault_dir, &action),
@@ -6130,6 +6279,331 @@ fn duplicates_cmd(
     }
 }
 
+#[allow(clippy::too_many_lines)]
+fn ai_cmd(vault_dir: &Path, identity: Option<&Path>, action: AiAction) -> CmdResult {
+    match action {
+        AiAction::Config {
+            endpoint,
+            model,
+            key_env,
+            key_file,
+            clear_key,
+            max_output_tokens,
+            timeout_secs,
+            input_cost_per_million,
+            output_cost_per_million,
+            allow_insecure_http,
+            no_allow_insecure_http,
+            json_mode,
+            no_json_mode,
+            max_requests_per_call,
+        } => {
+            let key_actions = usize::from(key_env.is_some())
+                + usize::from(key_file.is_some())
+                + usize::from(clear_key);
+            if key_actions > 1 {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "pass only one of --key-env, --key-file, or --clear-key".to_string(),
+                ));
+            }
+            if json_mode && no_json_mode {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "--json-mode and --no-json-mode are mutually exclusive".to_string(),
+                ));
+            }
+            if allow_insecure_http && no_allow_insecure_http {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "--allow-insecure-http and --no-allow-insecure-http are mutually exclusive"
+                        .to_string(),
+                ));
+            }
+            let config_path = vault_dir.join(limnium_core::ai::AI_CONFIG_FILE);
+            let mut config = limnium_core::ai::AiConfig::load(vault_dir)?;
+            let mut changed = false;
+            if let Some(value) = endpoint {
+                config.endpoint = value.trim().to_string();
+                changed = true;
+            }
+            if let Some(value) = model {
+                config.model = value.trim().to_string();
+                changed = true;
+            }
+            if let Some(variable) = key_env {
+                config.api_key_ref = Some(limnium_core::target::env_token_ref(&variable)?);
+                changed = true;
+            }
+            if let Some(file) = key_file {
+                config.api_key_ref = Some(limnium_core::target::file_token_ref(&file)?);
+                changed = true;
+            }
+            if clear_key {
+                config.api_key_ref = None;
+                changed = true;
+            }
+            if let Some(value) = max_output_tokens {
+                config.max_output_tokens = value;
+                changed = true;
+            }
+            if let Some(value) = timeout_secs {
+                config.timeout_secs = value;
+                changed = true;
+            }
+            if let Some(value) = input_cost_per_million {
+                config.input_cost_per_million_usd = Some(value);
+                changed = true;
+            }
+            if let Some(value) = output_cost_per_million {
+                config.output_cost_per_million_usd = Some(value);
+                changed = true;
+            }
+            if allow_insecure_http {
+                config.allow_insecure_http = true;
+                changed = true;
+            }
+            if no_allow_insecure_http {
+                config.allow_insecure_http = false;
+                changed = true;
+            }
+            if json_mode {
+                config.json_mode = true;
+                changed = true;
+            }
+            if no_json_mode {
+                config.json_mode = false;
+                changed = true;
+            }
+            if let Some(value) = max_requests_per_call {
+                config.max_requests_per_call = value;
+                changed = true;
+            }
+            if changed {
+                config.validate()?;
+                config.save(vault_dir)?;
+            }
+            let validation = config.validate();
+            let mut value = to_json(config.clone())?;
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "endpoint".to_string(),
+                    serde_json::json!(limnium_core::ai::redact_endpoint(&config.endpoint)),
+                );
+                object.insert(
+                    "config_path".to_string(),
+                    serde_json::json!(config_path.display().to_string()),
+                );
+                object.insert("changed".to_string(), serde_json::json!(changed));
+                object.insert(
+                    "configured".to_string(),
+                    serde_json::json!(config.is_configured()),
+                );
+                object.insert("valid".to_string(), serde_json::json!(validation.is_ok()));
+                if let Err(error) = &validation {
+                    object.insert(
+                        "validation_error".to_string(),
+                        serde_json::json!(error.to_string()),
+                    );
+                }
+            }
+            Ok(value)
+        }
+        AiAction::Test { dry_run } => {
+            let config = limnium_core::ai::AiConfig::load(vault_dir)?;
+            to_json(limnium_core::ai::test_connection(&config, dry_run)?)
+        }
+        AiAction::Ask {
+            question,
+            dry_run,
+            context,
+            path,
+        } => ai_ask_cmd(
+            vault_dir,
+            identity,
+            &question,
+            dry_run,
+            context,
+            path.as_deref(),
+        ),
+        AiAction::Duplicates {
+            paths,
+            min_size,
+            no_perceptual,
+            max_clusters,
+            dry_run,
+            review_out,
+        } => ai_duplicates_cmd(
+            vault_dir,
+            &paths,
+            min_size.as_deref(),
+            no_perceptual,
+            max_clusters,
+            dry_run,
+            review_out.as_deref(),
+        ),
+        AiAction::Organize { action } => ai_organize_cmd(vault_dir, identity, action),
+    }
+}
+
+fn ai_ask_cmd(
+    vault_dir: &Path,
+    identity: Option<&Path>,
+    words: &[String],
+    dry_run: bool,
+    include_vault: bool,
+    path: Option<&Path>,
+) -> CmdResult {
+    let question = words.join(" ");
+    let config = limnium_core::ai::AiConfig::load(vault_dir)?;
+    let mut context = limnium_core::ai::AskContext::default();
+    if include_vault {
+        ensure_vault_dir(vault_dir)?;
+        let mut vault = Vault::open(vault_dir)?;
+        unlock_vault(&mut vault, identity)?;
+        let status = vault.status()?;
+        let snapshots = vault.snapshots().to_vec();
+        context.vault = Some(limnium_core::ai::ask_vault_context(&status, &snapshots));
+    }
+    if let Some(dir) = path {
+        let scan_opts = limnium_core::space::ScanOptions {
+            max_entries: Some(5_000),
+            summary_depth: 1,
+            top: 5,
+            ..limnium_core::space::ScanOptions::default()
+        };
+        let scan = limnium_core::space::scan_directory(dir, &scan_opts)?;
+        context.space = Some(limnium_core::ai::ask_space_context(&scan));
+    }
+    let report = limnium_core::ai::answer_question(&config, &question, &context, dry_run)?;
+    to_json(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ai_duplicates_cmd(
+    vault_dir: &Path,
+    paths: &[PathBuf],
+    min_size: Option<&str>,
+    no_perceptual: bool,
+    max_clusters: Option<usize>,
+    dry_run: bool,
+    review_out: Option<&Path>,
+) -> CmdResult {
+    if paths.is_empty() {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "ai duplicates requires at least one --path <dir>".to_string(),
+        ));
+    }
+    let min_file_size = min_size
+        .map(|text| parse_size_option(text, "--min-size"))
+        .transpose()?
+        .unwrap_or(0);
+    let opts = limnium_core::duplicates::DuplicateOptions {
+        min_file_size,
+        perceptual: !no_perceptual,
+        ..limnium_core::duplicates::DuplicateOptions::default()
+    };
+    let report = limnium_core::duplicates::scan_live_duplicates(paths, &opts)?;
+    let config = limnium_core::ai::AiConfig::load(vault_dir)?;
+    let review_opts = limnium_core::ai::AiDuplicateReviewOptions {
+        max_clusters: max_clusters.unwrap_or(limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_CLUSTERS),
+        ..limnium_core::ai::AiDuplicateReviewOptions::default()
+    };
+    let review = limnium_core::ai::review_duplicates(&config, &report, &review_opts, dry_run)?;
+    let value = to_json(&review)?;
+    if let Some(out) = review_out {
+        write_json_atomic(out, &value)?;
+    }
+    Ok(value)
+}
+
+fn ai_organize_cmd(vault_dir: &Path, identity: Option<&Path>, action: OrganizeAction) -> CmdResult {
+    match action {
+        OrganizeAction::Plan {
+            dir,
+            max_files,
+            dry_run,
+            plan_out,
+        } => {
+            let config = limnium_core::ai::AiConfig::load(vault_dir)?;
+            let max_files = max_files.unwrap_or(limnium_core::organize::DEFAULT_ORGANIZE_MAX_FILES);
+            let mut report =
+                limnium_core::organize::plan_organize(&config, &dir, max_files, dry_run)?;
+            if dry_run && plan_out.is_some() {
+                report
+                    .notes
+                    .push("dry run: --plan-out was not written (no plan was built)".to_string());
+            }
+            let value = to_json(&report)?;
+            if let (Some(out), Some(plan)) = (plan_out.as_deref(), report.plan.as_ref()) {
+                let plan_value = to_json(plan)?;
+                write_json_atomic(out, &plan_value)?;
+            }
+            Ok(value)
+        }
+        OrganizeAction::Apply {
+            plan: plan_path,
+            confirm,
+            no_backup,
+            tag,
+        } => {
+            let plan = load_organize_plan(&plan_path)?;
+            let apply_opts = limnium_core::organize::OrganizeApplyOptions {
+                confirm: Some(&confirm),
+                journal_dir: vault_dir,
+                backup_tag: &tag,
+                no_backup,
+                plan_file: Some(&plan_path),
+            };
+            let report = if no_backup {
+                limnium_core::organize::apply_organize_plan(&plan, None, &apply_opts)?
+            } else {
+                ensure_vault_dir(vault_dir)?;
+                let mut vault = Vault::open(vault_dir)?;
+                unlock_vault(&mut vault, identity)?;
+                let report = limnium_core::organize::apply_organize_plan(
+                    &plan,
+                    Some(&mut vault),
+                    &apply_opts,
+                )?;
+                vault.checkpoint()?;
+                report
+            };
+            to_json(report)
+        }
+        OrganizeAction::Undo { plan: plan_path } => {
+            let plan = load_organize_plan(&plan_path)?;
+            let report = limnium_core::organize::undo_organize_plan(&plan, vault_dir)?;
+            to_json(report)
+        }
+    }
+}
+
+fn load_organize_plan(
+    path: &Path,
+) -> Result<limnium_core::organize::OrganizePlan, limnium_core::VaultError> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        limnium_core::VaultError::InvalidInput(format!("organize plan {}: {error}", path.display()))
+    })?;
+    serde_json::from_str(&text).map_err(|error| {
+        limnium_core::VaultError::InvalidInput(format!(
+            "organize plan {} is not valid JSON: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn write_json_atomic(
+    path: &Path,
+    value: &serde_json::Value,
+) -> Result<(), limnium_core::VaultError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+    limnium_core::vault::atomic_write(path, text.as_bytes())
+}
+
 fn daemon_service(vault_dir: &Path, action: DaemonAction) -> CmdResult {
     let service = limnium_cli::service::Service::detect();
     let message = match action {
@@ -7289,6 +7763,232 @@ fn print_duplicate_clusters(value: &serde_json::Value, key: &str, label: &str) {
     }
 }
 
+fn print_ai_preview(preview: &serde_json::Value) {
+    println!(
+        "  dry run: would POST {} · model {} · auth {} · {} prompt chars · digest {}",
+        preview["endpoint"].as_str().unwrap_or("?"),
+        preview["model"].as_str().unwrap_or("?"),
+        preview["authorization"].as_str().unwrap_or("?"),
+        preview["total_prompt_chars"].as_u64().unwrap_or(0),
+        preview["prompt_digest"].as_str().unwrap_or("?"),
+    );
+}
+
+fn print_ai_usage(value: &serde_json::Value) {
+    let usage = &value["usage"];
+    let prompt = usage["prompt_tokens"].as_u64();
+    let completion = usage["completion_tokens"].as_u64();
+    let total = usage["total_tokens"].as_u64();
+    let tokens = match (prompt, completion, total) {
+        (Some(p), Some(c), Some(t)) => format!("tokens: {p} prompt + {c} completion = {t}"),
+        (_, _, Some(t)) => format!("tokens: {t} total"),
+        _ => "tokens: not reported".to_string(),
+    };
+    match value["estimated_cost_usd"].as_f64() {
+        Some(cost) => println!("  {tokens} · estimated cost ${cost:.6}"),
+        None => println!("  {tokens} · estimated cost: not configured"),
+    }
+}
+
+fn print_ai_notes(value: &serde_json::Value) {
+    for note in value["notes"].as_array().into_iter().flatten() {
+        if let Some(text) = note.as_str() {
+            println!("  note: {text}");
+        }
+    }
+}
+
+fn print_ai_config(value: &serde_json::Value) {
+    println!(
+        "ai config: {} · endpoint {} · model {} · key {} · max_output_tokens {} · timeout {}s · json_mode {} · cost {}/{} per M",
+        if value["configured"].as_bool().unwrap_or(false) {
+            "configured"
+        } else {
+            "not configured"
+        },
+        value["endpoint"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .unwrap_or("(none)"),
+        value["model"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .unwrap_or("(none)"),
+        value["api_key_ref"].as_str().unwrap_or("(none)"),
+        value["max_output_tokens"],
+        value["timeout_secs"],
+        value["json_mode"],
+        value["input_cost_per_million_usd"]
+            .as_f64()
+            .map_or_else(|| "(unset)".to_string(), |v| format!("${v}")),
+        value["output_cost_per_million_usd"]
+            .as_f64()
+            .map_or_else(|| "(unset)".to_string(), |v| format!("${v}")),
+    );
+    if value["changed"].as_bool().unwrap_or(false) {
+        println!(
+            "  saved to {}",
+            value["config_path"].as_str().unwrap_or("?")
+        );
+    }
+    if let Some(error) = value["validation_error"].as_str() {
+        println!("  not valid yet: {error}");
+    }
+}
+
+fn print_ai_test(value: &serde_json::Value) {
+    if value["dry_run"].as_bool().unwrap_or(false) {
+        println!("ai test (dry run): no request sent");
+        print_ai_preview(&value["preview"]);
+        return;
+    }
+    let ok = value["ok"].as_bool().unwrap_or(false);
+    println!(
+        "ai test: {} · endpoint {} · model {}",
+        if ok { "OK" } else { "FAILED" },
+        value["endpoint"].as_str().unwrap_or("?"),
+        value["model"].as_str().unwrap_or("?"),
+    );
+    if let Some(reply) = value.get("reply") {
+        println!("  reply: {reply}");
+    }
+    print_ai_usage(value);
+    print_ai_notes(value);
+}
+
+fn print_ai_ask(value: &serde_json::Value) {
+    if value["dry_run"].as_bool().unwrap_or(false) {
+        println!("ai ask (dry run): no request sent");
+        print_ai_preview(&value["preview"]);
+        if let Some(digest) = value["context_digest"].as_str() {
+            println!(
+                "  context: {} bytes · digest {digest}",
+                value["context_bytes"]
+            );
+        }
+        return;
+    }
+    println!("ai ask · model {}", value["model"].as_str().unwrap_or("?"));
+    println!("{}", value["answer"].as_str().unwrap_or(""));
+    print_ai_usage(value);
+}
+
+fn print_ai_duplicates(value: &serde_json::Value) {
+    if value["dry_run"].as_bool().unwrap_or(false) {
+        println!(
+            "ai duplicates (dry run): {} cluster(s) would be sent of {} scanned · digest {}",
+            value["clusters_sent"],
+            value["clusters_in_scan"],
+            value["prompt_digest"].as_str().unwrap_or("?"),
+        );
+        print_ai_preview(&value["preview"]);
+        return;
+    }
+    println!(
+        "ai duplicates: {} suggestion(s) · {} cluster(s) sent of {} · model {}",
+        value["suggestions"].as_array().map_or(0, Vec::len),
+        value["clusters_sent"],
+        value["clusters_in_scan"],
+        value["model"].as_str().unwrap_or("?"),
+    );
+    for suggestion in value["suggestions"].as_array().into_iter().flatten() {
+        println!(
+            "  [{} · trust {} · confidence {:.2}] {} keep: {} · delete: {} · {}",
+            suggestion["cluster_id"].as_str().unwrap_or("?"),
+            suggestion["trust"].as_str().unwrap_or("?"),
+            suggestion["confidence"].as_f64().unwrap_or(0.0),
+            suggestion["kind"].as_str().unwrap_or("?"),
+            suggestion["keep"].as_array().map_or(0, Vec::len),
+            suggestion["delete"].as_array().map_or(0, Vec::len),
+            suggestion["reason"].as_str().unwrap_or(""),
+        );
+    }
+    print_ai_usage(value);
+    print_ai_notes(value);
+}
+
+fn print_ai_organize_plan(value: &serde_json::Value) {
+    if value["dry_run"].as_bool().unwrap_or(false) {
+        println!(
+            "ai organize plan (dry run): {} file(s) inventoried{} · digest {}",
+            value["files_in_inventory"],
+            if value["inventory_truncated"].as_bool().unwrap_or(false) {
+                " (truncated)"
+            } else {
+                ""
+            },
+            value["prompt_digest"].as_str().unwrap_or("?"),
+        );
+        print_ai_preview(&value["preview"]);
+        return;
+    }
+    let plan = &value["plan"];
+    println!(
+        "ai organize plan: {} move(s) proposed · plan_id {} · root {}",
+        value["moves_proposed"],
+        plan["plan_id"].as_str().unwrap_or("?"),
+        plan["root"].as_str().unwrap_or("?"),
+    );
+    for item in plan["moves"].as_array().into_iter().flatten() {
+        println!(
+            "  {} -> {} ({})",
+            item["from"].as_str().unwrap_or("?"),
+            item["to"].as_str().unwrap_or("?"),
+            item["reason"].as_str().unwrap_or(""),
+        );
+    }
+    print_ai_usage(value);
+    print_ai_notes(value);
+}
+
+fn print_ai_organize_apply(value: &serde_json::Value) {
+    println!(
+        "ai organize apply: {} · {} move(s) applied · plan_id {}",
+        value["status"].as_str().unwrap_or("?"),
+        value["applied"].as_array().map_or(0, Vec::len),
+        value["plan_id"].as_str().unwrap_or("?"),
+    );
+    if let Some(seq) = value["backup_seq"].as_u64() {
+        println!(
+            "  backup snapshot: #{seq} ({})",
+            value["backup_tag"].as_str().unwrap_or("?")
+        );
+    }
+    println!(
+        "  journal: {}",
+        value["journal_path"].as_str().unwrap_or("?")
+    );
+    if let Some(error) = value["error"].as_str() {
+        println!("  error: {error}");
+    }
+    for item in value["applied"].as_array().into_iter().flatten() {
+        println!(
+            "  {} -> {}",
+            item["from"].as_str().unwrap_or("?"),
+            item["to"].as_str().unwrap_or("?"),
+        );
+    }
+    println!("  undo: {}", value["undo_command"].as_str().unwrap_or("?"));
+    print_ai_notes(value);
+}
+
+fn print_ai_organize_undo(value: &serde_json::Value) {
+    println!(
+        "ai organize undo: {} · {} move(s) reversed · {} director(y/ies) removed",
+        value["status"].as_str().unwrap_or("?"),
+        value["reversed"].as_array().map_or(0, Vec::len),
+        value["removed_dirs"].as_array().map_or(0, Vec::len),
+    );
+    println!(
+        "  journal: {}",
+        value["journal_path"].as_str().unwrap_or("?")
+    );
+    if let Some(error) = value["error"].as_str() {
+        println!("  error: {error}");
+    }
+    print_ai_notes(value);
+}
+
 fn print_duplicates_scan(value: &serde_json::Value) {
     println!(
         "duplicates: {} file(s) scanned · {} bytes · {} exact cluster(s) ({} reclaimable) · {} near · {} perceptual ({} potential, review required)",
@@ -7442,6 +8142,13 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "reclaim-undo" => print_reclaim_undo(value),
         "duplicates-scan" => print_duplicates_scan(value),
         "duplicates-cleanup" => print_duplicates_cleanup(value),
+        "ai-config" => print_ai_config(value),
+        "ai-test" => print_ai_test(value),
+        "ai-ask" => print_ai_ask(value),
+        "ai-duplicates" => print_ai_duplicates(value),
+        "ai-organize-plan" => print_ai_organize_plan(value),
+        "ai-organize-apply" => print_ai_organize_apply(value),
+        "ai-organize-undo" => print_ai_organize_undo(value),
         "notify" => print_notify(value),
         "parity" => {
             println!(
@@ -9222,6 +9929,17 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Duplicates { action } => match action {
             DuplicatesAction::Scan { .. } => "duplicates-scan",
             DuplicatesAction::Cleanup { .. } => "duplicates-cleanup",
+        },
+        Cmd::Ai { action } => match action {
+            AiAction::Config { .. } => "ai-config",
+            AiAction::Test { .. } => "ai-test",
+            AiAction::Ask { .. } => "ai-ask",
+            AiAction::Duplicates { .. } => "ai-duplicates",
+            AiAction::Organize { action } => match action {
+                OrganizeAction::Plan { .. } => "ai-organize-plan",
+                OrganizeAction::Apply { .. } => "ai-organize-apply",
+                OrganizeAction::Undo { .. } => "ai-organize-undo",
+            },
         },
         Cmd::Parity { action } => match action {
             ParityAction::Create { .. } => "parity",

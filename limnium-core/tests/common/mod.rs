@@ -1616,3 +1616,200 @@ fn dav_multistatus(state: &MockDavState, base_prefix: &str, relative: &str, dept
     xml.push_str("</D:multistatus>\n");
     xml
 }
+
+// ---------------------------------------------------------------------------
+// Local mock OpenAI-compatible chat-completions server (std TCP only)
+// ---------------------------------------------------------------------------
+
+/// One request observed by [`MockAi`].
+#[derive(Clone, Debug)]
+pub struct MockAiRequest {
+    pub method: String,
+    pub path: String,
+    pub authorization: Option<String>,
+    pub body: serde_json::Value,
+    pub body_text: String,
+}
+
+#[derive(Clone, Debug)]
+enum MockAiReply {
+    Json {
+        content: String,
+        usage: Option<(u64, u64, u64)>,
+    },
+    Raw {
+        status: u16,
+        body: String,
+    },
+}
+
+struct MockAiState {
+    requests: Vec<MockAiRequest>,
+    next_reply: MockAiReply,
+}
+
+/// Handle to a running mock chat-completions server. Serves
+/// `POST /v1/chat/completions` with a `choices[0].message.content`
+/// reply; records every request (method, path, authorization header,
+/// parsed and raw body) so tests can assert the wire shape and that
+/// nothing was sent on `--dry-run`.
+#[derive(Clone)]
+pub struct MockAi {
+    endpoint: String,
+    state: Arc<Mutex<MockAiState>>,
+}
+
+impl MockAi {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ai");
+        let addr = listener.local_addr().expect("mock ai addr");
+        let state = Arc::new(Mutex::new(MockAiState {
+            requests: Vec::new(),
+            next_reply: MockAiReply::Json {
+                content: "{\"ok\":true}".to_string(),
+                usage: Some((7, 5, 12)),
+            },
+        }));
+        let thread_state = Arc::clone(&state);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let state = Arc::clone(&thread_state);
+                thread::spawn(move || {
+                    let _ = handle_ai_connection(stream, &state);
+                });
+            }
+        });
+        Self {
+            endpoint: format!("http://{addr}/v1/chat/completions"),
+            state,
+        }
+    }
+
+    /// Full chat-completions URL to configure as the AI endpoint.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Serve `content` as the assistant message with a fixed usage
+    /// record (`11` prompt, `7` completion, `18` total tokens).
+    pub fn set_content(&self, content: &str) {
+        self.set_content_with_usage(content, Some((11, 7, 18)));
+    }
+
+    /// Serve `content` with an explicit usage record (or none at all).
+    pub fn set_content_with_usage(&self, content: &str, usage: Option<(u64, u64, u64)>) {
+        self.state.lock().expect("mock ai state").next_reply = MockAiReply::Json {
+            content: content.to_string(),
+            usage,
+        };
+    }
+
+    /// Serve a raw HTTP status + body (error injection, malformed replies).
+    pub fn set_raw(&self, status: u16, body: &str) {
+        self.state.lock().expect("mock ai state").next_reply = MockAiReply::Raw {
+            status,
+            body: body.to_string(),
+        };
+    }
+
+    pub fn requests(&self) -> Vec<MockAiRequest> {
+        self.state.lock().expect("mock ai state").requests.clone()
+    }
+
+    pub fn request_count(&self) -> usize {
+        self.state.lock().expect("mock ai state").requests.len()
+    }
+
+    pub fn reset_requests(&self) {
+        self.state.lock().expect("mock ai state").requests.clear();
+    }
+}
+
+fn mock_ai_completion(content: &str, usage: Option<(u64, u64, u64)>) -> String {
+    let mut value = serde_json::json!({
+        "id": "chatcmpl-mock",
+        "object": "chat.completion",
+        "model": "mock-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop"
+        }]
+    });
+    if let Some((prompt_tokens, completion_tokens, total_tokens)) = usage {
+        value["usage"] = serde_json::json!({
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens
+        });
+    }
+    value.to_string()
+}
+
+fn handle_ai_connection(stream: TcpStream, state: &Arc<Mutex<MockAiState>>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(());
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    let mut content_length = 0usize;
+    let mut authorization = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+            if name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.trim().to_string());
+            }
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body)?;
+    }
+    let body_text = String::from_utf8_lossy(&body).into_owned();
+    let body_json = serde_json::from_str(&body_text).unwrap_or(serde_json::Value::Null);
+    let reply = {
+        let mut guard = state.lock().expect("mock ai state");
+        guard.requests.push(MockAiRequest {
+            method,
+            path,
+            authorization,
+            body: body_json,
+            body_text,
+        });
+        guard.next_reply.clone()
+    };
+    let (status, response_body) = match reply {
+        MockAiReply::Json { content, usage } => (200, mock_ai_completion(&content, usage)),
+        MockAiReply::Raw { status, body } => (status, body),
+    };
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        _ => "Status",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        response_body.len()
+    );
+    let stream = reader.get_mut();
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(response_body.as_bytes())?;
+    stream.flush()
+}

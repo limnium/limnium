@@ -322,6 +322,34 @@ reference, clustering/evidence details, honest limits (BMP/PNM
 perceptual only; no GUI/Finder hooks yet) and tests:
 [`docs/space-duplicates.md`](docs/space-duplicates.md).
 
+### AI assistance — opt-in, advisory, deterministic
+
+```sh
+limnium ai config --endpoint http://127.0.0.1:11434/v1/chat/completions \
+  --model llama3.1                       # any OpenAI-compatible endpoint (Ollama, LM Studio, ...)
+limnium ai test --dry-run               # redacted preview only; zero network
+limnium ai ask "how are my snapshots growing?" --context --json
+limnium ai duplicates --path ~/Pictures --dry-run --json
+limnium ai duplicates --path ~/Pictures --review-out ~/ai-review.json --json
+limnium ai organize plan ~/Downloads --plan-out ~/organize-plan.json --json
+limnium ai organize apply --plan ~/organize-plan.json --confirm <plan_id>
+limnium ai organize undo --plan ~/organize-plan.json
+```
+
+Air-gapped by default: nothing is sent until you configure an endpoint
+and invoke a live command; `--dry-run` prints the redacted request
+preview. The API key is stored only as an `env:VAR` or `file:PATH`
+reference and resolved at call time. Prompts carry paths and metadata
+(size, timestamps, evidence) — never file contents. Duplicate review is
+advisory under the Trust law (exact clusters get `trust: "exact"`,
+similar clusters `review_required`; this command never deletes).
+Organize plans are strictly validated (relative paths only, no
+overwrites, no escaping the root), carry a SHA-256-prefix `plan_id`
+that `apply --confirm` must match, take a pre-organize vault snapshot by
+default, journal every move, and undo without clobbering user data.
+Full reference, privacy model, local-model examples, cost/token honesty
+and residual gaps: [`docs/ai.md`](docs/ai.md).
+
 ### The daemon
 
 ```sh

@@ -202,6 +202,24 @@ limnium duplicates cleanup --path ~/Pictures --policy newest-wins \
 # ...review, then the same confirmed reclaim execute/undo commands.
 ```
 
+### AI-assisted review and organization (opt-in, advisory)
+
+`limnium ai duplicates --path <dir> [--dry-run] [--json]
+[--review-out FILE]` runs the same read-only scanner and sends a
+bounded cluster digest (ids, kinds, evidence, policy suggestions and
+member paths/sizes/timestamps — never file contents) to an
+`OpenAI`-compatible endpoint you explicitly configure with
+`limnium ai config`. The model reply is validated strictly against the
+exact sent cluster/member universe; suggestions are advisory and carry
+`trust: "exact"` (feed the confirmed `duplicates cleanup` flow) or
+`trust: "review_required"` for near/perceptual clusters. The command
+never deletes or moves files, and `--dry-run` sends nothing.
+`limnium ai organize plan|apply|undo` proposes and applies validated
+same-root moves with a canonical `plan_id`, a pre-organize vault backup
+snapshot, a journal, and a journaled undo (see `docs/ai.md`, linked
+below). Configuration, privacy scope, cost reporting and gaps live in
+[`docs/ai.md`](ai.md).
+
 ### Clustering and evidence
 
 - **Exact** — full ordered sequence of content-defined chunk hashes

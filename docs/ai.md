@@ -1,0 +1,338 @@
+# AI assistance — opt-in, advisory, deterministic
+
+Limnium can ask an `OpenAI`-compatible chat-completions endpoint to help
+with three narrow jobs: **duplicate review**, **folder organization
+plans**, and **read-only Q&A** over vault/space summaries. Everything is
+**opt-in**, **advisory**, **deterministic given the same inputs**, and
+**air-gapped by default**: no network call is made until you configure an
+endpoint and run a command that sends a request. `--dry-run` prints a
+redacted preview and sends nothing.
+
+Core implementation: [`limnium-core/src/ai.rs`](../limnium-core/src/ai.rs)
+(provider layer, duplicate review, Q&A) and
+[`limnium-core/src/organize.rs`](../limnium-core/src/organize.rs)
+(inventory, plan validation, journaled apply/undo). CLI: `limnium ai ...`.
+
+> **Trust law still applies.** Only exact content-hash duplicates are
+> auto-selectable, and only through the existing confirmed cleanup-plan
+> workflow (`limnium duplicates cleanup` / `limnium reclaim execute`).
+> AI duplicate suggestions and organize plans are advisory; this command
+> family **never deletes files**. Organize `apply` requires the exact
+> plan id, takes a pre-organize vault snapshot by default, moves only
+> regular files by same-root rename, refuses overwrites, journals every
+> move, and has a journaled undo.
+
+## Configuration (`<vault>/ai.json`)
+
+```sh
+# Point at a local Ollama server (OpenAI-compatible chat completions)
+limnium ai config \
+  --endpoint http://127.0.0.1:11434/v1/chat/completions \
+  --model llama3.1 --key-env LIMNIUM_AI_KEY
+
+# Show the current (redacted) config; no setters means read-only
+limnium ai config --json
+
+# Optional cost table (USD per million tokens) for usage-based estimates
+limnium ai config --input-cost-per-million 0.25 --output-cost-per-million 1.00
+
+# Drop the key reference (e.g. for a local server with no auth)
+limnium ai config --clear-key
+```
+
+`ai.json` fields (all serde-defaulted, saved atomically with
+temp+fsync+rename):
+
+| field | default | meaning |
+|---|---|---|
+| `endpoint` | `""` | Full `OpenAI`-compatible chat-completions URL |
+| `model` | `""` | Model name sent in the request body |
+| `api_key_ref` | `null` | Credential reference only: `env:VAR` or `file:PATH` |
+| `max_output_tokens` | `1024` | `max_tokens` sent per request (1..=32768) |
+| `temperature` | `0.0` | Sampling temperature (0.0..=2.0) |
+| `timeout_secs` | `60` | Connect/read/write timeout (1..=600) |
+| `json_mode` | `true` | Send `response_format: {"type":"json_object"}` on structured calls (`test`, `duplicates`, `organize plan`); `ask` never requests JSON mode |
+| `input_cost_per_million_usd` | `null` | Optional prompt-token price for cost estimates |
+| `output_cost_per_million_usd` | `null` | Optional completion-token price |
+| `max_requests_per_call` | `1` | Hard cap on model requests per command (1..=8) |
+| `allow_insecure_http` | `false` | Explicit opt-in for plain `http://` to a non-loopback host |
+
+### Endpoint rules
+
+* `http://localhost`, `http://127.0.0.1`, `http://[::1]` — allowed by
+  default (local model servers).
+* `https://<any host>` — stored and validated; see the TLS gap below.
+* Plain `http://` to any other host — **refused** unless
+  `limnium ai config --allow-insecure-http` is set explicitly (trusted
+  LAN model server). Turn it back off with `--no-allow-insecure-http`.
+* URL userinfo (`user:pass@host`) is refused; credentials belong in
+  `api_key_ref`.
+
+### Credential references
+
+`api_key_ref` stores only a reference; the secret value is resolved in
+memory at call time and never persisted or printed.
+
+```sh
+limnium ai config --key-env OPENAI_API_KEY          # stored as env:OPENAI_API_KEY
+limnium ai config --key-file ~/.config/limnium/key  # stored as file:/home/.../key
+```
+
+Raw keys passed to `--key-env`/`--key-file` are rejected as invalid
+names/paths. Config JSON shows the reference (e.g. `env:OPENAI_API_KEY`),
+never the value; `Debug` output, request previews, and every error
+message redact the resolved secret. When `api_key_ref` is unset no
+`Authorization` header is sent (local model servers usually need none).
+When set, requests carry `Authorization: Bearer <secret>`.
+
+### Local model examples
+
+```sh
+# Ollama (default port 11434; OpenAI compatibility at /v1)
+limnium ai config --endpoint http://127.0.0.1:11434/v1/chat/completions \
+  --model llama3.1 --clear-key
+
+# LM Studio (default port 1234)
+limnium ai config --endpoint http://127.0.0.1:1234/v1/chat/completions \
+  --model local-model --clear-key
+
+# llama.cpp server / vLLM / any OpenAI-compatible gateway
+limnium ai config --endpoint http://127.0.0.1:8080/v1/chat/completions \
+  --model my-model --key-env MY_GATEWAY_TOKEN
+```
+
+### TLS gap (honest status)
+
+`limnium-core`'s HTTP client is std-only and has no in-process TLS (same
+constraint as providers; see [`docs/providers.md`](providers.md)). An
+`https://` endpoint validates and stores, and the HTTP layer reports a
+clear error at call time telling you to put a local TLS-terminating
+proxy in front and point `endpoint` at `http://127.0.0.1:<port>` (or to
+run a local model server). Plain `http://` to a remote host is refused
+unless explicitly opted in.
+
+## Commands
+
+### `limnium ai test [--dry-run] [--json]`
+
+Sends a tiny deterministic connectivity JSON request
+(`{"ok":true}`) and reports `model`, `usage`
+(`prompt_tokens`/`completion_tokens`/`total_tokens`), and
+`estimated_cost_usd` when prices are configured. `--dry-run` prints the
+redacted request preview (`endpoint`, `model`, `authorization`,
+`api_key_ref`, `json_mode`, prompt sizes and digest) and makes **zero**
+network calls. A reply that is valid JSON but lacks `"ok": true`
+reports `ok: false` and exits non-zero.
+
+```sh
+limnium ai test --dry-run --json
+limnium ai test --json
+```
+
+### `limnium ai ask <question...> [--context] [--path DIR] [--dry-run] [--json]`
+
+Read-only Q&A. Context is deterministic metadata only — **never file
+contents**:
+
+* `--context` includes vault status (a `limnium status`-style
+  summary: counts, bytes per class, pending reclaim/tombstones) and the latest up
+  to 10 snapshot rows (`seq`, `tag`, `source`, `created_ms`,
+  `logical_bytes`, `regular_files`). Requires an initialized vault.
+* `--path DIR` includes a bounded space-scan summary of `DIR`
+  (logical/unique/allocated bytes, file/dir/symlink counts, up to 5 top
+  directories and 5 largest files; bounded scan of 5000 entries).
+  Symlinks are never followed.
+* The serialized context is trimmed deterministically (oldest snapshot
+  rows first, then top directories / largest files) to at most 16 KiB;
+  the question is capped at 8000 characters. The report carries
+  `context_bytes`, `context_sources`, and a `context_digest` so runs are
+  comparable.
+* The prompt sends paths and metadata to the configured model endpoint;
+  no file contents are read or transmitted.
+
+```sh
+limnium ai ask "summarize my vault growth" --context --dry-run --json
+limnium ai ask "what is unusually large?" --path ~/Downloads --dry-run
+limnium ai ask "how many snapshots do I have?" --context --json
+```
+
+### `limnium ai duplicates --path DIR [--min-size S] [--no-perceptual] [--max-clusters N] [--dry-run] [--json] [--review-out FILE]`
+
+Runs the existing read-only `scan_live_duplicates` scanner (same
+chunker/perceptual code as `limnium duplicates scan`), then sends a
+compact per-cluster digest to the model. **What is sent:** cluster `id`,
+`kind` (`exact`/`near`/`perceptual`), `evidence`, `suggested_policy`,
+`policy_reason`, `suggested_keep`, `member_count`, `members_truncated`,
+and per-member `path`, `size`, `modified_ms`, `origin` — up to 8 members
+per cluster by default and 25 clusters (largest reclaimable first, then
+kind exact → near → perceptual, then cluster id; tie-break stable). The
+user prompt is capped at 64 KiB (clusters dropped deterministically from
+the tail when they do not fit). **What is never sent:** file contents.
+The prompt asks for strict JSON:
+
+```json
+{"clusters":[{"id":"...","keep":["path"],"delete":["path"],"confidence":0.9,"reason":"..."}]}
+```
+
+The reply is validated strictly: every sent cluster id appears exactly
+once, no unknown ids, `keep`/`delete` entries are exact member path
+strings sent for that cluster, `keep` is non-empty, `keep` and `delete`
+are disjoint, no repeated entries, `confidence` is 0.0–1.0, `reason` is
+non-empty, and no extra keys are accepted. Any violation is a clear
+error — no partial result.
+
+Each validated suggestion carries `trust`: `"exact"` for exact clusters
+(advisory; feed the existing `limnium duplicates cleanup` → confirmed
+`reclaim execute` flow) or `"review_required"` for near/perceptual
+clusters (their `delete` lists are advisory only). `advisory` is always
+`true`; this command **never deletes or moves files**. The report JSON
+includes `model`, `usage`, `estimated_cost_usd`, `prompt_digest`,
+`clusters_in_scan`, `clusters_sent`, truncation flags, `preview` (dry
+run), and `suggestions`.
+
+```sh
+limnium ai duplicates --path ~/Pictures --dry-run --json
+limnium ai duplicates --path ~/Pictures --max-clusters 10 \
+  --review-out ~/ai-duplicates-review.json --json
+```
+
+### Folder organizer
+
+```sh
+# 1. Inventory (bounded, metadata only) + model proposal -> validated plan.
+#    Never touches files.
+limnium ai organize plan ~/Downloads --dry-run --json
+limnium ai organize plan ~/Downloads --max-files 500 --plan-out ~/organize-plan.json --json
+
+# 2. Review the plan (moves, plan_id), then apply with the EXACT plan id.
+limnium ai organize apply --plan ~/organize-plan.json --confirm <plan_id> --json
+
+# 3. Undo reverses the journaled moves and removes only empty dirs the
+#    plan created.
+limnium ai organize undo --plan ~/organize-plan.json --json
+```
+
+**Inventory.** Deterministic sorted relative paths of regular files
+(metadata only: `path`, `size`, `extension`), capped at `--max-files`
+(default 500, max 5000) with `truncated: true`. Symlinks are never
+followed (counted and skipped), special files are skipped, unreadable
+dirs are reported in `errors`, and non-UTF-8 names are skipped. No file
+contents are read or sent. The prompt (`ORGANIZE_SYSTEM_PROMPT`) asks
+for strict JSON:
+
+```json
+{"moves":[{"from":"relative/path","to":"relative/path","reason":"..."}]}
+```
+
+**Validation and canonical plan.** `from`/`to` must be relative
+forward-slash paths with no absolute/empty/`.`/`..` segments, NUL,
+backslash, or colon (drive/stream). `from` must be an inventoried
+regular file that still exists as a regular non-symlink file; `to` must
+differ from `from`, must not equal any other source path, must not
+already exist (inventory **and** on disk), must not duplicate another
+`to`, and must not nest under another destination. Every existing
+ancestor of a destination must be a real directory (a symlink ancestor
+is refused). Moves are sorted by `from`. `plan_id` is the first 16 hex
+characters of SHA-256 over the canonical serialized plan (schema +
+canonical root path + sorted moves with reasons); changing anything in
+the plan changes the id. Invalid model responses are rejected with
+clear errors and never partially applied.
+
+**Apply.** `--confirm <plan_id>` must match exactly; the core recomputes
+the digest and rejects tampered plans. Filesystem state is revalidated
+(root exists and is canonical, every source still a regular non-symlink
+file, every destination absent, no symlink ancestors). By default a
+**pre-organize vault snapshot** of the root is created first (recorded
+as `backup_seq`); if no vault is available the apply refuses before
+moving anything. `--no-backup` skips the snapshot with a warning note
+and relies on the journal alone. A journal at
+`<vault>/organize-<plan_id>.json` records planned moves, completed moves,
+and created directories as moves proceed (atomic writes). Moves are
+deterministic same-root `fs::rename` calls; parent directories are
+created one level at a time only inside the root; destinations are
+never overwritten (`symlink_metadata` checked immediately before each
+rename). On a mid-flight failure the command stops, sets
+`status: "failed"`, and still reports the moves applied so far, the
+`journal_path`, and the `undo_command` (exit code non-zero). Success
+reports `status: "applied"`, the applied count, `backup_seq`,
+`journal_path`, and `undo_command`.
+
+**Undo.** Verifies the plan digest and the journal (schema, `plan_id`,
+root, planned moves, applied moves must be a subset of the plan, created
+dirs safe unique relative paths), then reverses applied moves in reverse
+order (`to` → `from`) only when `to` is present as a regular non-symlink
+file and `from` is absent — it never overwrites or deletes user data and
+checks every ancestor is a real directory. It then removes only
+directories listed in the journal's `created_dirs`, in reverse creation
+order, and only when `fs::remove_dir` succeeds (empty). A conflict
+stops, reports `status: "conflict"` with `reversed` so far and
+`remaining`, marks the journal `conflict`, and exits non-zero; resolve
+the conflict and rerun. After a clean undo the journal is marked
+`undone` (re-applying the same plan is allowed and takes a new backup).
+
+Exit codes: `ai test` fails when `ok: false`; `ai organize apply` fails
+when `status: "failed"`; `ai organize undo` fails when
+`status: "conflict"`; validation/HTTP errors exit non-zero with
+`{"ok": false, "error": "..."}` under `--json`.
+
+## Cost and token honesty
+
+* Every command that can call a model has `--dry-run`, which prints the
+  redacted request preview and sends zero network requests and resolves
+  no credential.
+* Live calls report `usage` (`prompt_tokens`, `completion_tokens`,
+  `total_tokens`, derived total when only the parts are reported) and
+  `estimated_cost_usd` when both usage parts and at least one
+  per-million price are configured (unset side counts as 0). If the
+  endpoint omits usage, cost stays unset rather than guessed.
+* `max_output_tokens` bounds the requested completion length;
+  `max_requests_per_call` (default 1) is a hard per-command request
+  budget enforced by the client. Prompts have deterministic byte caps
+  (64 KiB duplicate digest, 256 KiB organize inventory, 16 KiB ask
+  context, 8000-char question).
+* `response_format: {"type":"json_object"}` is sent only for structured
+  calls when `json_mode` is true; `ask` sends plain chat.
+
+## Residual gaps (honest)
+
+* No in-process TLS: `https://` endpoints need a local TLS-terminating
+  proxy (or a local model server) until the HTTP client gains a
+  pure-Rust TLS path.
+* No streaming, conversation history, or multi-request tool loops;
+  one prompt in, one structured answer out.
+* No GUI surface yet; commands are CLI/IPC-drivable only (not wired into
+  `limniumd` IPC — run them directly without `--daemon`).
+* Duplicate review is single-shot over at most `--max-clusters` and
+  `max_members_per_cluster`; clusters dropped by budget/limits are
+  flagged (`clusters_truncated`, `members_truncated`), and suggestions
+  cover only the sent member universe.
+* Organize apply revalidates existence/type/absence, not content hashes
+  (the plan intentionally carries no content fingerprint; rebuild the
+  plan if files changed). The check-then-rename window is not atomic
+  against an external racing writer (`fs::rename` itself is atomic, and
+  the destination-absent check runs immediately before each rename).
+* Organize moves work within one root on one filesystem (`fs::rename`);
+  cross-device moves, directory moves, and deletions are out of scope.
+* The root path must be valid UTF-8 (plans record the canonical root as
+  a string); paths in proposals use `/` separators only.
+* Only the top-level `ai` command description is localized in the 11
+  locale catalogs; subcommand text and output messages are English.
+* Model output is untrusted input: duplicate suggestions and organize
+  moves are validated against the exact sent digest and filesystem, and
+  rejected on any mismatch — but the model's judgment itself (which file
+  to keep, where to move it) can be wrong. Review before confirming.
+
+## Tests
+
+Core: `limnium-core/tests/ai.rs` and
+`limnium-core/tests/organize.rs` (config validation, redaction,
+fenced-JSON parsing, usage/cost math, request budget,
+duplicate-response rejection matrix, context bounds, inventory bounds,
+plan tamper/drift refusal, apply→undo roundtrip, conflict handling,
+mid-flight failure via an injected rename in `organize.rs` unit tests,
+backup snapshot). CLI: `limnium-cli/tests/ai_cli.rs` (config, test
+dry-run/live, ask context determinism, duplicate review + `--review-out`,
+organize plan/apply/undo + conflict + `--no-backup`, localized help).
+All model traffic goes to an in-process local mock HTTP server
+(`MockAi` in `limnium-core/tests/common/mod.rs` and an inline mock in
+the CLI test); no test touches the real network.

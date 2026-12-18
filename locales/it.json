@@ -222,6 +222,7 @@
     "cli.cmd.photos.about": "Ispeziona, esegui il backup ed esporta una libreria Foto (`.photoslibrary`) (#94)",
     "cli.cmd.recovery.about": "Bootable recovery orchestration (#93): recovery plan, self-contained recovery kit (binaries, runbook, checksums, restore scripts), kit verification, and the explicit macOS APFS local-snapshot hook",
     "cli.cmd.target.about": "Guided network / Time-Capsule-class target pairing (#93): local mounted volumes (registered as `local-dir` provider endpoints) and `limnium serve` endpoints (credential references only)",
-    "cli.cmd.setup.about": "Local-only \"set and forget\" onboarding preset (#93): initialize a vault, add common sources, set RPO/retention defaults, and configure health notification hooks"
+    "cli.cmd.setup.about": "Local-only \"set and forget\" onboarding preset (#93): initialize a vault, add common sources, set RPO/retention defaults, and configure health notification hooks",
+    "cli.cmd.ai.about": "Assistente IA opzionale: endpoint di modello compatibile con OpenAI per domande e risposte in sola lettura, revisione dei duplicati e piani di organizzazione delle cartelle (solo consultivo)"
   }
 }

@@ -186,6 +186,7 @@ pub struct HttpClient {
     bytes_in: Arc<AtomicU64>,
     requests: Arc<AtomicU64>,
     limiter: Option<Arc<RateLimiter>>,
+    timeout: Duration,
 }
 
 impl HttpClient {
@@ -202,7 +203,15 @@ impl HttpClient {
             bytes_in: Arc::new(AtomicU64::new(0)),
             requests: Arc::new(AtomicU64::new(0)),
             limiter: None,
+            timeout: HTTP_TIMEOUT,
         })
+    }
+
+    /// Override the connect/read/write timeout (default 60 s).
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Attach shared upload/download rate limits and pause windows
@@ -342,9 +351,9 @@ impl HttpClient {
             .map_err(|e| VaultError::Corrupt(format!("resolve {target}: {e}")))?
             .next()
             .ok_or_else(|| VaultError::Corrupt(format!("cannot resolve {target}")))?;
-        let mut stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)?;
-        stream.set_read_timeout(Some(HTTP_TIMEOUT))?;
-        stream.set_write_timeout(Some(HTTP_TIMEOUT))?;
+        let mut stream = TcpStream::connect_timeout(&addr, self.timeout)?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
 
         let mut target_path = self.endpoint.path(path);
         if target_path.is_empty() {

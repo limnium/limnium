@@ -313,6 +313,14 @@ no-C path using the already-licensed dependency set: TLS termination
 remains an operator reverse-proxy / gateway concern, and the transport
 connects over `http://` to that terminator.
 
+The opt-in AI model endpoint (`limnium ai config`, see
+[`docs/ai.md`](ai.md)) follows the same rules: `http://` is accepted for
+loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) or with an explicit
+`allow_insecure_http` opt-in for a trusted LAN server, `https://`
+validates and stores but surfaces the same in-process TLS gap at call
+time, and credentials are stored only as `env:VAR` / `file:PATH`
+references resolved in memory at call time.
+
 ## WebDAV provider (#105)
 
 A `WebDAV` collection (self-hosted NAS, Nextcloud/ownCloud, Apache

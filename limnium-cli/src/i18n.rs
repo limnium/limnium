@@ -868,6 +868,7 @@ pub mod keys {
         "space",
         "reclaim",
         "duplicates",
+        "ai",
         "parity",
         "repair",
         "redundancy",
