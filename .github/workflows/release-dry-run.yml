@@ -1,8 +1,11 @@
 name: release-dry-run
 
-# PR / manual release dry-run with NO Apple secrets: packages an ad-hoc
-# signed (unsigned-for-distribution) Limnium.app and DMG, runs the release
-# preflight audit, and verifies SHA256SUMS. Never publishes a release.
+# PR / manual cross-platform release dry-run with NO secrets: on macOS
+# packages an ad-hoc signed (unsigned-for-distribution) Limnium.app and
+# DMG, runs the release preflight audit, and verifies SHA256SUMS; on
+# Linux packages the CLI/daemon tarball (+ optional .deb) and smoke-tests
+# the unpacked binaries; on Windows packages the CLI/daemon zip and
+# smoke-tests it. Never publishes a release.
 #
 # continue-on-error keeps this informational while the pipeline beds in;
 # make it a required check once stable.
@@ -16,6 +19,9 @@ on:
       - "scripts/release-preflight.sh"
       - "scripts/reproduce-release.sh"
       - "scripts/ci-release-dry-run.sh"
+      - "scripts/package-linux.sh"
+      - "scripts/package-windows.ps1"
+      - "scripts/ci-release-dry-run-cross.sh"
       - "scripts/generate-app-icon.py"
       - "scripts/update-appcast.py"
       - "scripts/update-homebrew-templates.py"
@@ -71,4 +77,91 @@ jobs:
           path: |
             ${{ runner.temp }}/limnium-release-dry-run/dist/*.dmg
             ${{ runner.temp }}/limnium-release-dry-run/dist/SHA256SUMS
+          if-no-files-found: error
+
+  linux-dry-run:
+    name: Linux unsigned package dry-run (no secrets)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-dry-run-linux
+
+      - name: Cross-platform release dry-run (tarball + checksums + smoke)
+        # CLI + daemon only here; the GPUI app build is covered by
+        # app-linux.yml and the release workflow's linux-package job.
+        env:
+          CI_DRY_RUN_CROSS_OUT: ${{ runner.temp }}/limnium-release-dry-run-linux
+        run: ./scripts/ci-release-dry-run-cross.sh
+
+      - name: Upload dry-run Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: limnium-release-dry-run-linux
+          path: |
+            ${{ runner.temp }}/limnium-release-dry-run-linux/dist/*.tar.gz
+            ${{ runner.temp }}/limnium-release-dry-run-linux/dist/*.deb
+            ${{ runner.temp }}/limnium-release-dry-run-linux/dist/SHA256SUMS-linux
+          if-no-files-found: error
+
+  windows-dry-run:
+    name: Windows unsigned package dry-run (no secrets)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-dry-run-windows
+
+      - name: Package unsigned Windows zip and smoke-test it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = Join-Path $env:RUNNER_TEMP "limnium-release-dry-run-windows"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          ./scripts/package-windows.ps1 -OutputDir $out -ChecksumsName SHA256SUMS-windows
+          foreach ($line in Get-Content (Join-Path $out "SHA256SUMS-windows")) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parts = $line -split '\s+', 2
+            $expected = $parts[0].ToLowerInvariant()
+            $file = Join-Path $out $parts[1].Trim()
+            $actual = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "checksum mismatch for $file" }
+          }
+          $zip = Get-ChildItem (Join-Path $out "limnium-*-windows.zip") | Select-Object -First 1
+          if (-not $zip) { throw "no Windows zip produced in $out" }
+          $verify = Join-Path $env:RUNNER_TEMP "limnium-verify-windows"
+          if (Test-Path $verify) { Remove-Item -Recurse -Force $verify }
+          Expand-Archive -Path $zip.FullName -DestinationPath $verify
+          $root = Get-ChildItem $verify -Directory | Select-Object -First 1
+          if (-not $root) { throw "zip did not unpack to a root directory" }
+          & (Join-Path $root.FullName "limnium.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "limnium --version failed" }
+          & (Join-Path $root.FullName "limnium.exe") --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "limnium --help failed" }
+          & (Join-Path $root.FullName "limniumd.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "limniumd --version failed" }
+
+      - name: Upload dry-run Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: limnium-release-dry-run-windows
+          path: |
+            ${{ runner.temp }}/limnium-release-dry-run-windows/*.zip
+            ${{ runner.temp }}/limnium-release-dry-run-windows/SHA256SUMS-windows
           if-no-files-found: error

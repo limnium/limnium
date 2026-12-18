@@ -1,14 +1,18 @@
-# Releasing Limnium on macOS
+# Releasing Limnium
 
-This document covers the direct-distribution macOS release pipeline for
-issues #99–#104: packaging `Limnium.app`, Developer ID signing and
-notarization, the DMG + checksums, the GitHub release workflow, the
-Homebrew cask/formula templates, reproducible builds, and the Sparkle 2
-update feed.
+This document covers the direct-distribution release pipeline for
+issues #98–#104 and #108: the macOS `Limnium.app` pipeline (packaging,
+Developer ID signing and notarization, the DMG + checksums, the GitHub
+release workflow, the Homebrew cask/formula templates, reproducible
+builds, and the Sparkle 2 update feed) and the cross-platform Linux /
+Windows packaging pipeline (GPUI Linux app build, Linux tarball/.deb,
+Windows zip, service install, and release workflow integration). See
+[Cross-platform distribution](#cross-platform-distribution-linux-and-windows-108)
+for Linux and Windows.
 
-The pipeline is a Cargo/GPUI port of RNP for Mail's direct-distribution
-scripts (`release-direct.sh`, `release-preflight.sh`,
-`reproduce-release.sh`, `release.yml`).
+The macOS pipeline is a Cargo/GPUI port of RNP for Mail's
+direct-distribution scripts (`release-direct.sh`,
+`release-preflight.sh`, `reproduce-release.sh`, `release.yml`).
 
 ## Bundle shape
 
@@ -87,6 +91,9 @@ Limnium.app/
 | `scripts/release-preflight.sh <app>` | Local audit: plist keys, entitlements/privacy lint, icon, helpers, `codesign --verify --deep --strict`, Hardened Runtime flag, `otool -L` audit, Sparkle framework + shim presence/linkage, informational `spctl`. |
 | `scripts/release-macos.sh` | Package -> preflight -> notarize+staple app -> DMG (create-dmg or hdiutil with Applications link) -> notarize+staple DMG -> `spctl` -> `SHA256SUMS`. `--dry-run` prints the plan without writing anything. Sparkle embedding is required unless `SPARKLE_ALLOW_MISSING=1`. |
 | `scripts/ci-release-dry-run.sh` | No-secret dry-run used by PR CI: plan + ad-hoc package + DMG + preflight + checksum verification. |
+| `scripts/package-linux.sh` | Build/collect the Linux release binaries (CLI, daemon, app) and write the deterministic `limnium-<version>-<arch>-linux.tar.gz`, optional `.deb`, and `SHA256SUMS` (see below). |
+| `scripts/package-windows.ps1` | Build/collect `limnium.exe` + `limniumd.exe` and write the deterministic `limnium-<version>-x86_64-windows.zip` + `SHA256SUMS`. |
+| `scripts/ci-release-dry-run-cross.sh` | No-secret cross-platform dry-run used by PR CI: Linux tarball/.deb, checksum verification, unpack + `--version`/`--help`/`--self-test` smoke; plan-only on non-Linux hosts. |
 | `scripts/reproduce-release.sh <tag>` | Rebuild a release from its tag and compare unsigned Mach-O slices against the published DMG. |
 | `scripts/macho-unsigned-hash.py` | Normalized SHA-256 of a stripped Mach-O (ignores `__LINKEDIT` vmsize page-rounding left by signing). |
 | `scripts/update-appcast.py` | Insert/update a signed `<item>` in the Sparkle appcast template. |
@@ -235,7 +242,9 @@ shasum -a 256 -c SHA256SUMS
   `Contents/Helpers/limniumd --version`, `Contents/Helpers/limnium
   --help`, and detaches.
 - Releases only ever publish from this workflow's tag/dispatch trigger;
-  PRs never trigger it.
+  PRs never trigger it. After `build-and-release` creates the release,
+  the `linux-package` and `windows-package` jobs attach their artifacts
+  to it (see "Cross-platform distribution" below).
 
 ### PR dry-run (`.github/workflows/release-dry-run.yml`)
 
@@ -245,6 +254,256 @@ ad-hoc signed universal app + DMG, runs the preflight audit, and verifies
 `SHA256SUMS`. It uploads the dry-run DMG/checksums as a workflow artifact
 and never publishes a release. `continue-on-error: true` keeps it
 informational while the pipeline beds in; make it required once stable.
+
+## Cross-platform distribution (Linux and Windows, #108)
+
+GPUI 0.2.2 (pinned) supports macOS and Linux; its Windows target is not
+supported, so Windows ships CLI + daemon only, while Linux ships CLI +
+daemon + the GPUI desktop app. The workspace crates, JSON-RPC IPC
+(Unix-domain socket / Windows named pipe), service installer, and vault
+format are shared across platforms.
+
+### Artifacts per platform
+
+| Platform | Artifact | Contents | Signing |
+|---|---|---|---|
+| macOS 14+ | `Limnium-X.Y.Z.dmg` | signed `Limnium.app` (GPUI app + `Contents/Helpers/{limnium,limniumd}` + Sparkle) | Developer ID + notarized/stapled; Sparkle EdDSA appcast |
+| macOS | `SHA256SUMS`, `sbom.cyclonedx.json`, rendered Homebrew files, `appcast.xml` | DMG hash, SBOM, cask/formula, update feed | checksum |
+| Linux `<arch>` | `limnium-X.Y.Z-<arch>-linux.tar.gz` | `bin/limnium`, `bin/limniumd`, `bin/limnium-app` (when built), `share/doc/limnium/README.md`, `share/systemd/user/limniumd.service`, inner `SHA256SUMS` | unsigned; SHA-256 + build provenance |
+| Linux `<deb-arch>` | `limnium_X.Y.Z_<deb-arch>.deb` (optional; only when `dpkg-deb` is available) | same binaries + sample systemd user unit in `/usr/lib/systemd/user` | unsigned |
+| Linux | `SHA256SUMS-linux` | hashes of the tarball and optional `.deb` | checksum |
+| Windows x86_64 | `limnium-X.Y.Z-x86_64-windows.zip` | `limnium.exe`, `limniumd.exe`, `README.md`, inner `SHA256SUMS` | unsigned; SHA-256 + build provenance |
+| Windows | `SHA256SUMS-windows` | hash of the zip | checksum |
+
+`<arch>` is `x86_64` or `aarch64` (Linux host arch); `<deb-arch>` is
+the Debian name (`amd64` / `arm64`). The macOS `SHA256SUMS` asset keeps
+its existing single-DMG meaning; Linux and Windows use distinct
+`SHA256SUMS-linux` / `SHA256SUMS-windows` assets so release uploads
+never clobber it.
+
+### App source portability (`limnium-app`)
+
+The Linux build shares the same GPUI source; the macOS-only assumptions
+removed for it are:
+
+- `updater/sparkle.rs` already stubs `SparkleRuntime` on non-macOS, and
+  no `Contents/Frameworks/LimniumSparkle.dylib` exists next to the
+  Linux binary, so the runtime probe stays `Unavailable` and **Check for
+  Updates…** opens the releases page. `updater.rs` binds `secondary-q`
+  (cmd-Q on macOS, Ctrl+Q elsewhere).
+- `self_test.rs` gates the `Limnium.app` Info.plist/Resources/Sparkle
+  checks with `#[cfg(target_os = "macos")]`; on Linux `--self-test`
+  checks `limnium` and `limniumd` next to the `limnium-app` binary.
+  `main.rs` also accepts `--help`.
+- `screens.rs` uses platform wording ("Show in file manager" outside
+  macOS); `client.rs` uses the shared `home_dir()` (`HOME` /
+  `%USERPROFILE%`); `prefs.rs` stays at `~/.limnium/app-settings.json`
+  on every platform.
+
+Linux build dependencies for GPUI 0.2.2 (Ubuntu 22.04):
+`build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev
+libxcb1-dev libfreetype6-dev libfontconfig1-dev`. `wayland-sys` is built
+with `dlopen` and `ash` with `loaded`, so libwayland/libvulkan headers
+are not linked; the `wayland-backend` build script still needs a C
+compiler, while `x11rb`/`xkbcommon` link `libxcb`, `libxkbcommon`, and
+`libxkbcommon-x11`. Runtime libraries for the Linux app:
+`libxkbcommon0 libxkbcommon-x11-0 libxcb1 libfreetype6 libfontconfig1
+libwayland-client0 libwayland-cursor0 libvulkan1`. GPUI renders with Vulkan (blade) on
+Wayland or X11.
+
+CI: `.github/workflows/app-linux.yml` runs `cargo clippy -p limnium-app
+--all-targets -- -D warnings`, `cargo test -p limnium-app`, and
+`cargo build -p limnium-app` on `ubuntu-22.04` with the same path
+filters as `app.yml`. It is marked `continue-on-error: true`
+(informational) until it has a green history; drop that flag to make it
+a blocking gate alongside `app.yml`.
+
+### Linux packaging (`scripts/package-linux.sh`)
+
+```sh
+# Build CLI + daemon + GPUI app and package (Linux host):
+scripts/package-linux.sh --with-app --output dist --checksums-name SHA256SUMS-linux
+
+# CLI + daemon only (fast dry-run):
+scripts/package-linux.sh --no-app
+
+# Package prebuilt binaries (also works on macOS for packaging tests):
+scripts/package-linux.sh --skip-build --bin-dir target/release --no-deb
+
+# Plan only:
+scripts/package-linux.sh --dry-run
+```
+
+Flags: `--output`, `--version` (default workspace version), `--arch`
+(`x86_64`/`aarch64`, default host), `--bin-dir` (with `--skip-build`),
+`--skip-build`, `--with-app` (build the GPUI app too), `--no-app`,
+`--no-deb`, `--checksums-name`, `--host-only` (default; no cross builds
+are configured), `--dry-run`. Output layout in the tarball root
+`limnium-X.Y.Z-<arch>-linux/`:
+
+```
+bin/limnium, bin/limniumd, bin/limnium-app (optional)
+share/doc/limnium/README.md        rendered from packaging/linux/README.md.in
+share/systemd/user/limniumd.service sample user unit
+SHA256SUMS                         checksums of the files above
+```
+
+Determinism: `SOURCE_DATE_EPOCH` (default: tag/HEAD commit time),
+`TZ=UTC`, `LC_ALL=C`, `CARGO_INCREMENTAL=0`, fixed file modes
+(`0755` binaries, `0644` docs), all staged mtimes set to
+`SOURCE_DATE_EPOCH`, GNU tar `--sort=name --format=gnu --owner=0
+--group=0 --numeric-owner --mtime`, and `gzip -n`. A `.deb` is built
+with `dpkg-deb --root-owner-group --build` when `dpkg-deb` exists and is
+skipped with a note on other hosts; `--no-deb` disables it. The outer
+checksum file defaults to `SHA256SUMS` and is named `SHA256SUMS-linux`
+in the release workflow to keep the macOS `SHA256SUMS` intact.
+
+Install (tar):
+
+```sh
+tar -xzf limnium-X.Y.Z-x86_64-linux.tar.gz
+cd limnium-X.Y.Z-x86_64-linux
+install -Dm0755 bin/limnium     ~/.local/bin/limnium
+install -Dm0755 bin/limniumd    ~/.local/bin/limniumd
+install -Dm0755 bin/limnium-app ~/.local/bin/limnium-app   # when present
+limnium daemon install          # systemd user unit, enabled + started
+limnium daemon status
+```
+
+or `sudo dpkg -i limnium_X.Y.Z_amd64.deb`. Manual systemd install:
+
+```sh
+install -Dm0644 share/systemd/user/limniumd.service \
+    ~/.config/systemd/user/limniumd.service
+systemctl --user daemon-reload
+systemctl --user enable --now limniumd.service
+```
+
+The sample unit (`packaging/linux/limniumd.service`) runs
+`limniumd --vault %h/.limnium/vault` with `Restart=on-failure`; the CLI
+command `limnium daemon install` writes an equivalent unit to
+`~/.config/systemd/user/limniumd.service` and calls `systemctl --user
+daemon-reload/enable/restart`. `limnium daemon uninstall` stops and
+removes it; vaults and keys under `~/.limnium` are never touched.
+(There is no separate `limnium service install` command — the service
+actions live under `limnium daemon install|status|uninstall`.)
+
+### Windows packaging (`scripts/package-windows.ps1`)
+
+```powershell
+# Build limnium.exe + limniumd.exe and package (Windows host):
+pwsh ./scripts/package-windows.ps1 -OutputDir dist -ChecksumsName SHA256SUMS-windows
+
+# Plan only:
+pwsh ./scripts/package-windows.ps1 -DryRun
+```
+
+Parameters: `-Version` (default workspace version), `-Arch` (default
+`x86_64`), `-OutputDir`, `-BinDir` (with `-SkipBuild`), `-SkipBuild`,
+`-ChecksumsName`, `-DryRun`. Output:
+`limnium-X.Y.Z-x86_64-windows.zip` containing
+`limnium-X.Y.Z-x86_64-windows/{limnium.exe,limniumd.exe,README.md,SHA256SUMS}`
+plus the outer `SHA256SUMS-windows` (or `-ChecksumsName`). The zip is
+written in a fixed entry order with `SOURCE_DATE_EPOCH` timestamps
+(clamped to the zip format's 1980 floor) and `Optimal` compression.
+
+The Windows README (`packaging/windows/README.md.in`) documents:
+
+- `limnium.exe --version`, `--help`, `limniumd.exe --version`;
+- verify with `Get-FileHash -Algorithm SHA256 <file>` or
+  `certutil -hashfile <file> SHA256` against `SHA256SUMS-windows` (and
+  the inner `SHA256SUMS`);
+- service install from an elevated prompt:
+  `.\limnium.exe daemon install` (registers `limniumd` via
+  `sc.exe create limniumd binPath= "...\limniumd.exe --vault ... --service-run"
+  start= auto` and starts it), `limnium.exe daemon status`,
+  `limnium.exe daemon uninstall`;
+- the documented SCM caveat: `limniumd` has no
+  `StartServiceCtrlDispatcher` handshake, so `sc query` can report a
+  30 s start timeout (error 1053) while the daemon process runs
+  (`limnium-cli/src/service.rs`);
+- `limniumd.exe --once` for Task Scheduler; default vault
+  `%USERPROFILE%\.limnium\vault` (`--vault` or `%LIMNIUM_VAULT%`).
+- **No Windows desktop app under GPUI 0.2.2**: the pinned `gpui` crate
+  does not support the Windows target. The CLI and daemon are the
+  Windows product; they speak the same JSON-RPC protocol over
+  `\\.\pipe\limnium-<vault-hash>` as the macOS/Linux app over its Unix
+  socket.
+
+### Release workflow integration
+
+- `.github/workflows/release.yml` keeps the existing
+  `build-and-release` (macOS signing/notarization/Sparkle/appcast) and
+  `smoke-test` (DMG) jobs untouched and adds:
+  - `linux-package` (`ubuntu-22.04`, `needs: build-and-release`):
+    checks out the release tag, installs the GPUI apt dependencies,
+    runs `scripts/package-linux.sh --with-app --checksums-name
+    SHA256SUMS-linux`, verifies `SHA256SUMS-linux` + inner `SHA256SUMS`,
+    unpacks the tarball, smoke-tests `bin/limnium --version`, `--help`,
+    `bin/limniumd --version`, `bin/limnium-app --version`, `--help`,
+    `--self-test`, inspects the `.deb` when built, and attaches
+    `limnium-X.Y.Z-<arch>-linux.tar.gz`, optional
+    `limnium_X.Y.Z_<deb-arch>.deb`, and `SHA256SUMS-linux` to the
+    existing GitHub Release via `gh release upload --clobber`.
+  - `windows-package` (`windows-latest`, `needs: build-and-release`):
+    checks out the release tag, runs `scripts/package-windows.ps1
+    -Version $env:VERSION -OutputDir dist -ChecksumsName
+    SHA256SUMS-windows`, verifies outer/inner checksums, runs
+    `limnium.exe --version`, `--help`, `limniumd.exe --version` from
+    the unpacked zip, and attaches the zip and `SHA256SUMS-windows` to
+    the release.
+  - Both jobs consume
+    `needs.build-and-release.outputs.{tag,version}`, so the
+    `workflow_dispatch` `version` input / `v*` tag-push semantics and
+    the "tag must already exist; never invent a version or push tags"
+    rule are unchanged. The Linux/Windows jobs build from the checked
+    out tag, so no version is hard-coded.
+- `.github/workflows/release-dry-run.yml` adds two no-secret jobs:
+  - `linux-dry-run` (`ubuntu-22.04`) runs
+    `scripts/ci-release-dry-run-cross.sh` (build CLI + daemon, package
+    unsigned tarball + optional `.deb`, verify checksums, unpack and
+    smoke-test `limnium --version`, `--help`, `limniumd --version`) and
+    uploads the artifacts. Set `CI_DRY_RUN_WITH_APP=1` (and install the
+    GPUI apt deps) to include the app.
+  - `windows-dry-run` (`windows-latest`) runs
+    `scripts/package-windows.ps1`, verifies checksums, and smoke-tests
+    the unpacked zip.
+  Both are `continue-on-error: true` and are triggered by the same
+  packaging/script paths as the macOS dry-run.
+- `scripts/ci-release-dry-run-cross.sh` on non-Linux hosts validates
+  `package-linux.sh` syntax and prints its `--dry-run` plan (and the
+  Windows `-DryRun` plan when `pwsh` is available); on Linux it is the
+  full unsigned package + verify + smoke path.
+
+### Signing status and provenance
+
+- **macOS**: Developer ID signed, notarized, stapled, and Gatekeeper
+  checked; Sparkle 2 appcast signed with the owner's EdDSA key.
+- **Linux and Windows**: currently unsigned. Integrity is the SHA-256
+  checksum (`SHA256SUMS-linux` / `SHA256SUMS-windows` for the archive
+  and the inner `SHA256SUMS` for extracted files) plus GitHub Actions
+  build provenance (the source tag and workflow run that built the
+  asset). Platform signing (Linux repository/checksum signing such as
+  GPG/minisign or a package repo; Windows Authenticode) is a follow-up
+  and should verify signatures in the same smoke jobs; the layout keeps
+  the archive + checksum pair ready for it.
+- The CycloneDX SBOM generated in `build-and-release` (`syft dir:.`)
+  covers the Cargo workspace and therefore the shared Linux/Windows
+  dependency graph too.
+
+### GPUI 0.2.2 tray / desktop limitations
+
+- GPUI 0.2.2 exposes no system-tray, menu-bar-extra, or status-item
+  API on any platform (the internal macOS `StatusItem` module is
+  unexported; see `docs/onboarding-alerts-diagnostics.md`).
+- **Linux**: the GPUI backend ignores `set_menus` (no in-app menu bar)
+  and there is no tray icon; the app is a plain Wayland/X11 window.
+  Background operation is via `limniumd` / `limnium`.
+- **Windows**: not supported by the pinned GPUI 0.2.2 at all — there is
+  no Windows desktop app, only CLI + daemon (named-pipe IPC + service
+  installer).
+- **macOS**: app menu (Check for Updates…, Quit) and menu bar only; no
+  menu-bar extra either.
 
 ## Reproducible builds
 
@@ -530,3 +789,22 @@ Use these instructions when updating it:
   revision; submission to Homebrew is intentionally left to the owner.
 - The site repository is not touched here; the instructions above are for
   the owner/site deploy.
+- Linux and Windows artifacts are unsigned (SHA-256 checksums + GitHub
+  Actions build provenance only); platform signing (Linux repo/checksum
+  signing, Windows Authenticode) is a follow-up. The Linux release
+  packaging, the GPUI Linux app build, and the Windows packaging were
+  authored without a local Linux/Windows host (checked locally by
+  inspection, shell/YAML lint, and a macOS `--skip-build` packaging
+  smoke with stub binaries); they are verified on CI by
+  `app-linux.yml`, `release-dry-run.yml` (Linux/Windows jobs), and the
+  `release.yml` `linux-package` / `windows-package` jobs.
+- `app-linux.yml` is informational (`continue-on-error: true`) until it
+  has a green CI history; promote it to blocking once verified.
+- No Windows desktop app under the pinned GPUI 0.2.2; no tray/menu-bar
+  extra on any platform (GPUI API limitation), and the Linux GPUI
+  backend ignores `set_menus`.
+- The Windows service uses `sc.exe`; `limniumd` has no SCM dispatcher
+  handshake, so `sc query` can show a start timeout (1053) while the
+  daemon runs (documented tradeoff in `limnium-cli/src/service.rs`).
+- Linux `.deb` output depends on `dpkg-deb` being present (skipped
+  gracefully otherwise); there is no `.rpm` yet and no AppImage.

@@ -1,13 +1,26 @@
 name: release
 
-# Owner-gated direct-distribution release for Limnium (macOS 14+, universal).
+# Owner-gated direct-distribution release for Limnium.
+#
+# Artifacts attached to each GitHub Release:
+#   * macOS 14+ universal: signed/notarized Limnium-X.Y.Z.dmg (Sparkle
+#     appcast entry, SBOM, Homebrew templates, SHA256SUMS)
+#   * Linux (ubuntu-22.04): limnium-X.Y.Z-<arch>-linux.tar.gz (CLI,
+#     limniumd, GPUI app, README, sample systemd unit), optional
+#     limnium_X.Y.Z_<deb-arch>.deb, SHA256SUMS-linux
+#   * Windows (x86_64): limnium-X.Y.Z-x86_64-windows.zip (limnium.exe,
+#     limniumd.exe, README, SHA256SUMS), SHA256SUMS-windows
+#
+# Linux/Windows artifacts are unsigned today: integrity is the SHA-256
+# checksum plus the GitHub Actions build provenance of this workflow.
+# The GPUI app is not available on Windows under the pinned GPUI 0.2.2.
 #
 # Triggers:
 #   * workflow_dispatch with an explicit version (x.y.z, optional leading v)
 #   * push of a v* tag (the tag is created by the owner — this workflow never
 #     creates or pushes tags, and never invents a version)
 #
-# Required repository secrets for a signed + notarized release:
+# Required repository secrets for a signed + notarized macOS release:
 #   APPLE_CERTIFICATE_P12            base64 Developer ID Application .p12
 #   APPLE_CERTIFICATE_P12_PASSWORD   password for the .p12
 #   APPLE_KEYCHAIN_PASSWORD          temporary CI keychain password
@@ -285,6 +298,189 @@ jobs:
           fi
           gh release upload "${RELEASE_TAG}" dist/appcast.xml --repo "${GITHUB_REPOSITORY}" --clobber
           echo "::notice::appcast.xml updated with signed entry and attached to ${RELEASE_TAG}"
+
+  linux-package:
+    name: Package Linux (CLI, daemon, app)
+    needs: build-and-release
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      RELEASE_TAG: ${{ needs.build-and-release.outputs.tag }}
+      VERSION: ${{ needs.build-and-release.outputs.version }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-and-release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install Linux build dependencies (GPUI 0.2.2)
+        # Same list as app-linux.yml: xkbcommon (+x11), libxcb, freetype2
+        # dev symlinks for linking; runtime packages for the app smoke.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libfreetype6-dev libfontconfig1-dev \
+            libxkbcommon0 libxkbcommon-x11-0 libxcb1 libfreetype6 \
+            libfontconfig1 libwayland-client0 libwayland-cursor0 \
+            libvulkan1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux
+
+      - name: Build and package (CLI, daemon, app)
+        run: ./scripts/package-linux.sh --with-app --output dist --version "${VERSION}" --checksums-name SHA256SUMS-linux
+
+      - name: Smoke-test packaged Linux artifacts
+        run: |
+          set -euo pipefail
+          ( cd dist && sha256sum -c SHA256SUMS-linux )
+          VERIFY="${RUNNER_TEMP}/verify-linux"
+          rm -rf "${VERIFY}"
+          mkdir -p "${VERIFY}"
+          tar -xzf dist/limnium-"${VERSION}"-*-linux.tar.gz -C "${VERIFY}"
+          ROOT="$(find "${VERIFY}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          test -n "${ROOT}"
+          ( cd "${ROOT}" && sha256sum -c SHA256SUMS )
+          "${ROOT}/bin/limnium" --version
+          "${ROOT}/bin/limnium" --help >/dev/null
+          "${ROOT}/bin/limniumd" --version
+          test -x "${ROOT}/bin/limnium-app"
+          "${ROOT}/bin/limnium-app" --version
+          "${ROOT}/bin/limnium-app" --help >/dev/null
+          "${ROOT}/bin/limnium-app" --self-test
+          if ls dist/*.deb >/dev/null 2>&1; then
+            for deb in dist/*.deb; do
+              dpkg-deb --info "${deb}" >/dev/null
+              dpkg-deb --contents "${deb}" >/dev/null
+            done
+          fi
+
+      - name: Attach Linux artifacts to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          FILES=()
+          for f in dist/limnium-*-linux.tar.gz dist/SHA256SUMS-linux; do
+            if [[ -f "$f" ]]; then FILES+=("$f"); fi
+          done
+          for f in dist/*.deb; do
+            if [[ -f "$f" ]]; then FILES+=("$f"); fi
+          done
+          if [[ ${#FILES[@]} -eq 0 ]]; then
+            echo "::error::no Linux release artifacts found in dist/" >&2
+            exit 1
+          fi
+          gh release upload "${RELEASE_TAG}" "${FILES[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+          echo "::notice::attached Linux artifacts to ${RELEASE_TAG}: ${FILES[*]}"
+
+      - name: Upload Linux workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: limnium-linux
+          path: |
+            dist/limnium-*-linux.tar.gz
+            dist/*.deb
+            dist/SHA256SUMS-linux
+          if-no-files-found: error
+
+  windows-package:
+    name: Package Windows (CLI, daemon)
+    needs: build-and-release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RELEASE_TAG: ${{ needs.build-and-release.outputs.tag }}
+      VERSION: ${{ needs.build-and-release.outputs.version }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-and-release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+
+      - name: Build and package (CLI, daemon)
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -Version $env:VERSION -OutputDir dist -ChecksumsName SHA256SUMS-windows
+
+      - name: Smoke-test packaged Windows zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $lines = Get-Content "dist/SHA256SUMS-windows"
+          foreach ($line in $lines) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parts = $line -split '\s+', 2
+            $expected = $parts[0].ToLowerInvariant()
+            $file = Join-Path "dist" $parts[1].Trim()
+            $actual = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "checksum mismatch for $file" }
+          }
+          $verify = Join-Path $env:RUNNER_TEMP "verify-windows"
+          if (Test-Path $verify) { Remove-Item -Recurse -Force $verify }
+          Expand-Archive -Path "dist/limnium-$env:VERSION-x86_64-windows.zip" -DestinationPath $verify
+          $root = Get-ChildItem $verify -Directory | Select-Object -First 1
+          if (-not $root) { throw "zip did not unpack to a root directory" }
+          Push-Location $root.FullName
+          try {
+            foreach ($line in Get-Content "SHA256SUMS") {
+              if ([string]::IsNullOrWhiteSpace($line)) { continue }
+              $parts = $line -split '\s+', 2
+              $expected = $parts[0].ToLowerInvariant()
+              $actual = (Get-FileHash -Algorithm SHA256 -Path $parts[1].Trim()).Hash.ToLowerInvariant()
+              if ($actual -ne $expected) { throw "inner checksum mismatch for $($parts[1].Trim())" }
+            }
+            & ./limnium.exe --version
+            if ($LASTEXITCODE -ne 0) { throw "limnium --version failed" }
+            & ./limnium.exe --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "limnium --help failed" }
+            & ./limniumd.exe --version
+            if ($LASTEXITCODE -ne 0) { throw "limniumd --version failed" }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Attach Windows artifacts to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $files = @(
+            "dist/limnium-$env:VERSION-x86_64-windows.zip",
+            "dist/SHA256SUMS-windows"
+          )
+          foreach ($f in $files) {
+            if (-not (Test-Path -Path $f -PathType Leaf)) { throw "missing release artifact: $f" }
+          }
+          & gh release upload $env:RELEASE_TAG @files --repo $env:GITHUB_REPOSITORY --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+          Write-Host "::notice::attached Windows artifacts to $($env:RELEASE_TAG)"
+
+      - name: Upload Windows workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: limnium-windows
+          path: |
+            dist/limnium-*-windows.zip
+            dist/SHA256SUMS-windows
+          if-no-files-found: error
 
   smoke-test:
     name: Smoke-test published DMG
