@@ -346,7 +346,7 @@ pub fn post(title: &str, body: &str, identifier: &str) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-#[allow(clippy::unused_self)]
+#[allow(clippy::unused_self, clippy::unnecessary_wraps)]
 mod imp {
     use std::path::Path;
 
