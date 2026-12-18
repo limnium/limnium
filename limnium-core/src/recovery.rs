@@ -781,6 +781,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn set_executable(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1275,7 +1276,7 @@ mod tests {
         assert_eq!(plan.catalog.snapshots, 0);
         assert_eq!(plan.catalog.latest_seq, None);
         assert!(plan.commands.restore_latest.contains("<latest-seq>"));
-        assert!(!plan.warnings.is_empty());
+        assert!(!plan.warnings.is_empty(), "fresh vault warns");
         assert!(render_recovery_markdown(&plan).contains("none yet"));
         let err = plan_recovery(&root.join("missing")).expect_err("not a vault");
         assert!(err.to_string().contains("not a Limnium vault"), "{err}");
@@ -1362,8 +1363,8 @@ mod tests {
         assert!(verification.ok, "{verification:?}");
         assert_eq!(verification.files_checked, 6);
         assert_eq!(verification.files_ok, 6);
-        assert!(verification.missing.is_empty());
-        assert!(verification.mismatches.is_empty());
+        assert!(verification.missing.is_empty(), "no missing files");
+        assert!(verification.mismatches.is_empty(), "no mismatches");
 
         // Tampering with a file fails verification with a mismatch.
         let mut script = fs::read(bundle.join("restore.sh")).expect("read");

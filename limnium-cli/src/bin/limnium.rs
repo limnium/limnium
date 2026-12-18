@@ -9232,57 +9232,72 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    fn on_large_stack(f: impl FnOnce() + Send + 'static) {
+        let handle = std::thread::Builder::new()
+            .name("clap-test".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(f)
+            .expect("spawn test thread");
+        if let Err(panic) = handle.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     use super::*;
     use std::collections::BTreeSet;
 
     #[test]
     fn english_catalog_command_descriptions_match_clap() {
-        let command = Cli::command();
-        let english = i18n::catalog(Locale::En);
-        assert_eq!(
-            command.get_about().map(ToString::to_string),
-            english.get(i18n_keys::CLI_ABOUT).map(str::to_string)
-        );
-        assert_eq!(
-            command.get_after_help().map(ToString::to_string),
-            english.get(i18n_keys::CLI_AFTER_HELP).map(str::to_string)
-        );
-        let names: BTreeSet<String> = command
-            .get_subcommands()
-            .map(|sub| sub.get_name().to_string())
-            .collect();
-        let declared: BTreeSet<String> = i18n_keys::CLI_COMMAND_NAMES
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect();
-        assert_eq!(names, declared, "top-level CLI command names drifted");
-        for sub in command.get_subcommands() {
-            let key = i18n_keys::cli_command_about_key(sub.get_name());
+        on_large_stack(|| {
+            let command = Cli::command();
+            let english = i18n::catalog(Locale::En);
             assert_eq!(
-                sub.get_about().map(ToString::to_string).as_deref(),
-                english.get(&key),
-                "English catalog about drift for `{}`",
-                sub.get_name()
+                command.get_about().map(ToString::to_string),
+                english.get(i18n_keys::CLI_ABOUT).map(str::to_string)
             );
-        }
+            assert_eq!(
+                command.get_after_help().map(ToString::to_string),
+                english.get(i18n_keys::CLI_AFTER_HELP).map(str::to_string)
+            );
+            let names: BTreeSet<String> = command
+                .get_subcommands()
+                .map(|sub| sub.get_name().to_string())
+                .collect();
+            let declared: BTreeSet<String> = i18n_keys::CLI_COMMAND_NAMES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect();
+            assert_eq!(names, declared, "top-level CLI command names drifted");
+            for sub in command.get_subcommands() {
+                let key = i18n_keys::cli_command_about_key(sub.get_name());
+                assert_eq!(
+                    sub.get_about().map(ToString::to_string).as_deref(),
+                    english.get(&key),
+                    "English catalog about drift for `{}`",
+                    sub.get_name()
+                );
+            }
+        });
     }
 
     #[test]
     fn localized_command_tree_uses_translations() {
-        let command = i18n::localize_command(Cli::command(), Locale::De);
-        assert_eq!(
-            command.get_about().map(ToString::to_string),
-            Some(i18n::tr(Locale::De, i18n_keys::CLI_ABOUT).to_string())
-        );
-        let backup = command
-            .get_subcommands()
-            .find(|sub| sub.get_name() == "backup")
-            .expect("backup subcommand");
-        assert_eq!(
-            backup.get_about().map(ToString::to_string),
-            Some(i18n::tr(Locale::De, "cli.cmd.backup.about").to_string())
-        );
-        let english_backup = i18n::tr(Locale::En, "cli.cmd.backup.about");
-        assert_ne!(i18n::tr(Locale::De, "cli.cmd.backup.about"), english_backup);
+        on_large_stack(|| {
+            let command = i18n::localize_command(Cli::command(), Locale::De);
+            assert_eq!(
+                command.get_about().map(ToString::to_string),
+                Some(i18n::tr(Locale::De, i18n_keys::CLI_ABOUT).to_string())
+            );
+            let backup = command
+                .get_subcommands()
+                .find(|sub| sub.get_name() == "backup")
+                .expect("backup subcommand");
+            assert_eq!(
+                backup.get_about().map(ToString::to_string),
+                Some(i18n::tr(Locale::De, "cli.cmd.backup.about").to_string())
+            );
+            let english_backup = i18n::tr(Locale::En, "cli.cmd.backup.about");
+            assert_ne!(i18n::tr(Locale::De, "cli.cmd.backup.about"), english_backup);
+        });
     }
 }
