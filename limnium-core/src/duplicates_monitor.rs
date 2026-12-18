@@ -707,7 +707,10 @@ mod tests {
         let before = config.clone();
         config.apply_patch(&DuplicatesMonitorPatch::default());
         assert_eq!(config, before);
-        assert!(DuplicatesMonitorPatch::default().is_empty());
-        assert!(!patch.is_empty());
+        assert!(
+            DuplicatesMonitorPatch::default().is_empty(),
+            "default patch is empty"
+        );
+        assert!(!patch.is_empty(), "patch is non-empty");
     }
 }

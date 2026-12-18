@@ -727,7 +727,7 @@ fn duplicate_review_dry_run_then_validated_suggestions_with_trust_labels() {
         "confidence {}",
         suggestion.confidence
     );
-    assert!(!suggestion.reason.is_empty());
+    assert!(!suggestion.reason.is_empty(), "reason must be present");
     assert_eq!(mock.request_count(), 1);
     let request = mock.requests().remove(0);
     assert!(
