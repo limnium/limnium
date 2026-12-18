@@ -1202,12 +1202,38 @@ fn cli_daemon_space_and_duplicates_ipc() {
         .as_array()
         .is_some_and(Vec::is_empty));
 
-    // Unsupported daemon commands fail loudly, never silently fall back.
+    // Reclaim simulate is read-only and available over daemon IPC;
+    // cleanup/execute/undo stay CLI-only and fail loudly over --daemon.
+    let simulate = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "simulate",
+            "--keep-latest",
+            "1",
+        ],
+        "daemon reclaim simulate",
+    );
+    let total = simulate["retention"]["snapshots_total"]
+        .as_u64()
+        .expect("snapshots_total");
+    assert!(total >= 2, "daemon vault has at least the two backups");
+    assert_eq!(simulate["retention"]["snapshots_kept"].as_u64(), Some(1));
+    assert_eq!(
+        simulate["retention"]["snapshots_deleted"].as_u64(),
+        Some(total - 1)
+    );
+
     let bad = run_bin(
         &vault,
-        &["--daemon", "reclaim", "simulate", "--keep-latest", "1"],
+        &["--daemon", "reclaim", "cleanup", "--source", src_s],
     );
-    assert!(!bad.status.success(), "--daemon reclaim must fail loudly");
+    assert!(
+        !bad.status.success(),
+        "--daemon reclaim cleanup must fail loudly"
+    );
     assert!(
         String::from_utf8_lossy(&bad.stderr).contains("no daemon endpoint"),
         "error must explain the fallback: {}",

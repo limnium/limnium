@@ -170,7 +170,7 @@ search results or history — the panel states that `limniumd` is needed.
 
 ### 3.3 Storage explorer
 
-Two modes, one screen, a segmented control:
+Three modes, one screen, a segmented control:
 
 **Logical** (DaisyDisk mode) — "what is in this snapshot":
 
@@ -214,7 +214,40 @@ Two modes, one screen, a segmented control:
 - Slab table: content id, class, tier, provider, refcount, size,
   last verify — the "what lives where" matrix (#2).
 
-CLI parity: `limnium vault usage`, `limnium vault slabs`, `vault cost`.
+**Live disk** (#95, #110 — "what is using space now"): a read-only
+space explorer over daemon IPC. The panel combines three cards:
+
+- **Live disk scan** — path text input (`~/` expanded) plus
+  **Choose Folder…** (native picker) and **Scan latest snapshot**;
+  `Request::SpaceScan` / `Request::SpaceSnapshot` render the headline
+  logical/unique/allocated bytes, files/folders/symlinks/other and
+  hardlink-saved counts, `depth limited` / `truncated` / unreadable-path
+  flags, top directories, largest files, and scan errors. Symlinks are
+  never followed; hardlinks count once.
+- **Snapshot history & time travel** — source substring + newest-limit
+  filters load `Request::SpaceHistory` rows (per-snapshot bytes, delta
+  bytes/files, per-source growth); from/to snapshot inputs plus an
+  optional subtree path run `Request::SpaceDiff` and show what grew /
+  disappeared, folder deltas, and the target snapshot's largest files.
+  Manifest-only, zero slab reads.
+- **Reclaim simulator & cleanup plan preview (read-only)** — cleanup
+  source/candidates (`--candidate` list), free/capacity sizes, growth
+  window, GFS retention fields, and optional hot/warm tier horizons
+  run `Request::SpaceReclaim` (`limnium --daemon reclaim simulate`).
+  It shows retention keep/delete sets, live+vault reclaimable bytes,
+  deferred tombstoned bytes, restore epochs affected/remaining, tier
+  and monthly-cost projections, per-source growth/disk-fill forecast,
+  the cleanup-candidate projection (eligible/rejected/missing status
+  and reclaimable bytes), and the simulation-only notes. **Safe cleanup
+  is CLI-confirmed only**: the panel never creates or executes a plan;
+  it displays the `limnium reclaim cleanup` / `execute --confirm
+  <plan_id>` / `undo` workflow. `Enter` in a field runs its action;
+  `Esc` clears the panel state. Offline sample data never fabricates
+  scan reports and says `limniumd` is needed.
+
+CLI parity: `limnium vault usage`, `limnium vault slabs`, `vault cost`,
+`limnium space scan|snapshot|history|diff`, `limnium reclaim simulate`
+(over IPC via `--daemon reclaim simulate`).
 
 ### 3.4 Restore browser
 
@@ -319,6 +352,38 @@ Put Back).
 
 CLI parity: `limnium consolidate init|import|--analyze|--reconstruct|
 --merge --policy …`, `limnium sync` — the GUI drives exactly these.
+
+**Live duplicates & similarity scan (#96, #111).** The Review screen
+also carries a read-only live-disk panel over `Request::DuplicatesScan`
+(CLI twin `limnium duplicates scan` / `limnium --daemon duplicates
+scan`):
+
+- Scope: live folder list (text input or **Choose Folders…** native
+  picker), **From snapshots** (snapshot-only), **Include snapshots**
+  (live + vault), snapshot-id subset, **Only exact**, and **Perceptual
+  images** toggle.
+- Filters: min/max size (e.g. `1MB`, `2GB`), extension allow-list,
+  minimum Jaccard, perceptual Hamming distance, max-files cap.
+- Results: headline and scan counters (skipped symlinks/hardlinks/
+  oversized/filtered, truncated, errors) followed by three visually
+  distinct sections — **Exact duplicates** (auto-selectable green),
+  **Near duplicates** and **Perceptual similarity** (amber "review
+  required"). Each cluster card shows its deterministic id, member rows
+  (path, size, origin label — snapshot members carry an immutable
+  history chip), evidence chips, the policy suggestion with reason,
+  the effective keep path, and a click-to-select **keep** row (a review
+  aid only; nothing here moves or deletes). Trust-law badges say
+  `auto-selectable · exact content match` only for exact clusters and
+  `never auto-selected — review only` for similar clusters.
+- **Exact-only cleanup preview (read-only · Trust law)**: policy pills
+  (`newest-wins` / `largest-wins`) compute the same
+  `select_exact_cleanup` selection the CLI uses — exact live losers
+  only, snapshot copies and near/perceptual clusters untouched — and
+  show the decision-report excerpt. Plan creation and confirmation stay
+  on the CLI (`limnium duplicates cleanup --path <dir> --policy … --out
+  plan.json`, then `limnium reclaim execute --confirm <plan_id>` with
+  vault-backed undo). Offline sample data says `limniumd` is needed;
+  no cleanup is ever triggered from the panel.
 
 ### 3.6 Costs & audit
 
@@ -434,8 +499,8 @@ cross-fades ≤ 100 ms.
 | `⌘1…7` (macOS; `Ctrl+1…7` fallback) | Jump to Overview, Timeline, Explore, Restore, Review, Costs, Settings |
 | `⌘F` (macOS; `Ctrl+F` fallback) | Focus the Timeline search box (#113) |
 | `Tab` / `Shift+Tab` | Move focus to the next / previous focus stop (paint order: sidebar, then content) |
-| `Enter` / `Space` | Activate the focused control or row (GPUI keyboard click); `Enter` in the search box or a filter runs the search |
-| `Esc` | Close the restore sheet; when no sheet is open, clear the toast; then clear the search form/results/detail (#113) |
+| `Enter` / `Space` | Activate the focused control or row (GPUI keyboard click); `Enter` in the search box or a filter runs the search; `Enter` in a Live disk / duplicates field runs that field's action (`Scan`, `Load history`, `Diff snapshots`, `Simulate reclaim`, or `Scan`) |
+| `Esc` | Close the restore sheet; when no sheet is open, clear the toast; then clear the search form/results/detail (#113); then clear the Live disk / duplicates panel state (#95/#96/#110/#111) |
 | unmodified keys in a path or search field | edit the field (chords are ignored by the field and handled by the shell) |
 
 - Shell shortcuts are handled on the focused shell root (`on_key_down` on
@@ -554,6 +619,19 @@ and the sunburst centre control is 76 pt.
   Now over IPC, JSON/HTML/Text compliance export via the native save
   panel, recent drill alerts from the alert center; pure helpers and
   store tested in `drill_ui`.
+- [x] Explorer Live disk pane (#95, #110): path picker/input, live scan
+  summary + flags + top directories/largest files/errors, snapshot
+  history, time-travel diff, read-only reclaim simulator + cleanup plan
+  preview; read-only daemon IPC (`space-scan`, `space-snapshot`,
+  `space-history`, `space-diff`, `space-reclaim`); Enter submits, Esc
+  clears, every control is text-labelled and focusable; pure helpers
+  tested in `space_ui`.
+- [x] Review live duplicates & similarity scan panel (#96, #111): live
+  path picker/input, snapshot inclusion toggles, size/extension/Jaccard/
+  perceptual/max-files filters, exact/near/perceptual cluster cards with
+  evidence, policy suggestions, keep selection (review aid only), and a
+  read-only exact-only cleanup preview enforcing the Trust law; no GUI
+  cleanup mutation; pure helpers tested in `duplicates_ui`.
 
 ### 6.8 Localization (issue #106)
 
@@ -603,6 +681,12 @@ workflow).
 | Stop in-flight snapshot | `limnium --daemon cancel` |
 | Timeline (all/file) | `limnium snapshots`, `limnium versions <path>` |
 | Explorer logical/physical | `limnium vault usage`, `limnium vault slabs` |
+| Explorer Live disk scan / snapshot scan | `limnium space scan <path>` / `limnium space snapshot [--seq N]` (`Request::SpaceScan` / `Request::SpaceSnapshot`; `--daemon space scan|snapshot`) |
+| Explorer snapshot history / time-travel diff | `limnium space history [--source S] [--limit N]` / `limnium space diff FROM TO [--path P]` (`Request::SpaceHistory` / `Request::SpaceDiff`) |
+| Explorer reclaim simulator & cleanup plan preview (read-only) | `limnium reclaim simulate …` (`Request::SpaceReclaim`; `--daemon reclaim simulate`) — previews retention/cleanup/tier/cost/fill; never mutates |
+| Review live duplicates & similarity scan | `limnium duplicates scan …` (`Request::DuplicatesScan`; `--daemon duplicates scan`): paths/snapshots, min/max size, extensions, Jaccard, perceptual toggle, max-files, only-exact |
+| Review exact-only cleanup preview | `limnium duplicates cleanup --path <dir> --policy <newest-wins\|largest-wins> --out plan.json` (same `select_exact_cleanup`; GUI is read-only) |
+| Safe cleanup plan / confirm / undo | `limnium reclaim cleanup`, `limnium reclaim execute --plan … --confirm <plan_id>`, `limnium reclaim undo --plan … --to <dir>` (CLI-only; never wired to a GUI action) |
 | Restore browser rows | `limnium ls <seq> [--path P]` (same `RestoreListing` data) |
 | Restore selected rows + cost preview | `limnium restore <seq> --path <P> --to <dest>` (prints the projected retrieval cost before restoring; GUI destination defaults to `~/Limnium Restore/snapshot-<seq>` and is selectable via the native picker or manual path; Skip/Overwrite maps to `--overwrite`; multiple selected rows = one `--path` restore each into the same root) |
 | Consolidate stages | `limnium consolidate init/import/--analyze/--reconstruct/--merge` |
@@ -667,7 +751,17 @@ Issue #113 added the Timeline snapshot search / time-travel panel over
 `Request::Search` / `Request::PathHistory` / `Request::Diff` and
 `Request::Restore` preview copies; issue #112 added the Overview restore
 drill panel over `Request::Drill` with app-local last-drill persistence and
-JSON/HTML/Text compliance export. Finder File Provider / Spotlight and a
+JSON/HTML/Text compliance export. Issue #95/#110 added the Explorer
+**Live disk** mode over `Request::SpaceScan` / `SpaceSnapshot` /
+`SpaceHistory` / `SpaceDiff` / `SpaceReclaim` (read-only reclaim
+simulation was added to the daemon IPC as `space-reclaim`, also reachable
+via `limnium --daemon reclaim simulate`; CLI-only cleanup plans remain
+unwired to any GUI mutation). Issue #96/#111 added the Review **Live
+duplicates & similarity scan** panel over `Request::DuplicatesScan` with
+exact-only cleanup preview. Perceptual hashing now covers PNG and JPEG
+in addition to BMP/PNM via pure-Rust crates; HEIC/WebP/AVIF and audio/
+video fingerprints remain documented gaps.
+Finder File Provider / Spotlight and a
 Quick Look panel API remain GPUI/platform gaps (§6.7). Human visual/pixel
 review is issue #60; GPUI Windows/Linux maturity remains a platform
 follow-up.

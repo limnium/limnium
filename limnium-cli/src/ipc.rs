@@ -240,6 +240,27 @@ pub enum Request {
         #[serde(default = "default_space_top")]
         top: usize,
     },
+    /// Read-only reclaim simulation (`limnium reclaim simulate`; #110).
+    /// Never prunes, moves, tiers, or writes anything. All fields are
+    /// serde-defaulted so a minimal request simulates an empty policy.
+    SpaceReclaim {
+        #[serde(default)]
+        retention: limnium_core::RetentionPolicy,
+        #[serde(default)]
+        source: Option<String>,
+        #[serde(default)]
+        candidates: Vec<limnium_core::space::CleanupCandidate>,
+        #[serde(default)]
+        tier_policy: Option<limnium_core::TierPolicy>,
+        #[serde(default)]
+        free_bytes: Option<u64>,
+        #[serde(default)]
+        capacity_bytes: Option<u64>,
+        #[serde(default)]
+        growth_window: Option<usize>,
+        #[serde(default)]
+        now_ms: Option<u64>,
+    },
     /// Duplicate/similarity scan over live paths and/or vault snapshots
     /// (`limnium duplicates scan`; #96, #111).
     DuplicatesScan {
@@ -825,6 +846,82 @@ mod tests {
         let snapshot: Request =
             serde_json::from_str(r#"{"cmd":"space-snapshot"}"#).expect("space-snapshot defaults");
         assert!(matches!(snapshot, Request::SpaceSnapshot { seq: None, .. }));
+    }
+
+    #[test]
+    fn space_reclaim_request_roundtrips_with_defaults() {
+        let reclaim: Request =
+            serde_json::from_str(r#"{"cmd":"space-reclaim"}"#).expect("space-reclaim defaults");
+        match reclaim {
+            Request::SpaceReclaim {
+                retention,
+                source,
+                candidates,
+                tier_policy,
+                free_bytes,
+                capacity_bytes,
+                growth_window,
+                now_ms,
+            } => {
+                assert!(retention.is_empty(), "retention defaults to empty policy");
+                assert!(source.is_none());
+                assert!(candidates.is_empty());
+                assert!(tier_policy.is_none());
+                assert_eq!(free_bytes, None);
+                assert_eq!(capacity_bytes, None);
+                assert_eq!(growth_window, None);
+                assert_eq!(now_ms, None);
+            }
+            other => panic!("expected SpaceReclaim, got {other:?}"),
+        }
+        let full_reclaim = Request::SpaceReclaim {
+            retention: limnium_core::RetentionPolicy {
+                keep_latest: Some(2),
+                ..limnium_core::RetentionPolicy::default()
+            },
+            source: Some("/tmp/src".to_string()),
+            candidates: vec![limnium_core::space::CleanupCandidate::new(
+                "big.log", "scratch",
+            )],
+            tier_policy: Some(limnium_core::TierPolicy {
+                hot_days: 7,
+                warm_days: 30,
+            }),
+            free_bytes: Some(50_000),
+            capacity_bytes: Some(100_000),
+            growth_window: Some(3),
+            now_ms: Some(42),
+        };
+        let encoded = serde_json::to_string(&full_reclaim).expect("serialize space-reclaim");
+        assert!(encoded.contains(r#""cmd":"space-reclaim""#), "{encoded}");
+        assert!(encoded.contains(r#""keep_latest":2"#), "{encoded}");
+        assert!(encoded.contains(r#""path":"big.log""#), "{encoded}");
+        assert!(encoded.contains(r#""hot_days":7"#), "{encoded}");
+        let back: Request = serde_json::from_str(&encoded).expect("roundtrip space-reclaim");
+        match back {
+            Request::SpaceReclaim {
+                retention,
+                source,
+                candidates,
+                tier_policy,
+                free_bytes,
+                capacity_bytes,
+                growth_window,
+                now_ms,
+            } => {
+                assert_eq!(retention.keep_latest, Some(2));
+                assert_eq!(source.as_deref(), Some("/tmp/src"));
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates[0].path, "big.log");
+                assert_eq!(candidates[0].reason, "scratch");
+                assert_eq!(tier_policy.unwrap().warm_days, 30);
+                assert_eq!(free_bytes, Some(50_000));
+                assert_eq!(capacity_bytes, Some(100_000));
+                assert_eq!(growth_window, Some(3));
+                assert_eq!(now_ms, Some(42));
+            }
+            other => panic!("expected SpaceReclaim, got {other:?}"),
+        }
     }
 
     #[test]

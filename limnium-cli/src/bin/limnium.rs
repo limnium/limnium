@@ -2686,8 +2686,59 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
         Cmd::Duplicates {
             action: DuplicatesAction::Cleanup { .. },
         } => Err(error_text(i18n_keys::CLI_ERROR_DUPLICATES_CLEANUP_DAEMON)),
-        Cmd::Reclaim { .. } => Err(error_text(i18n_keys::CLI_ERROR_RECLAIM_DAEMON)),
-        Cmd::Notify {
+        Cmd::Reclaim { action } => match action {
+            ReclaimAction::Simulate {
+                policy,
+                hot_days,
+                warm_days,
+                source,
+                candidates,
+                candidates_file,
+                free,
+                capacity,
+                growth_window,
+                now_ms,
+                dry_run: _,
+            } => {
+                let tier_policy = match (*hot_days, *warm_days) {
+                    (None, None) => None,
+                    (Some(hot_days), Some(warm_days)) => Some(limnium_core::TierPolicy {
+                        hot_days,
+                        warm_days,
+                    }),
+                    _ => {
+                        return Err(error_line(
+                            "--hot-days and --warm-days must be given together",
+                        ));
+                    }
+                };
+                let candidates = read_candidate_list(candidates_file.as_deref(), candidates, None)
+                    .map_err(|error| error_line(&error.to_string()))?;
+                let free_bytes = free
+                    .as_deref()
+                    .map(|text| parse_size_option(text, "--free"))
+                    .transpose()
+                    .map_err(|error| error_line(&error.to_string()))?;
+                let capacity_bytes = capacity
+                    .as_deref()
+                    .map(|text| parse_size_option(text, "--capacity"))
+                    .transpose()
+                    .map_err(|error| error_line(&error.to_string()))?;
+                Ok(Request::SpaceReclaim {
+                    retention: policy.clone().into_policy(),
+                    source: source
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().to_string()),
+                    candidates,
+                    tier_policy,
+                    free_bytes,
+                    capacity_bytes,
+                    growth_window: *growth_window,
+                    now_ms: *now_ms,
+                })
+            }
+            _ => Err(error_text(i18n_keys::CLI_ERROR_RECLAIM_DAEMON)),
+        },        Cmd::Notify {
             list: _,
             webhook,
             events,

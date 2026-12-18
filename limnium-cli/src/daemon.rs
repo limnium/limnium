@@ -915,6 +915,39 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             let opts = space_scan_options(*summary_depth, *top, None, None);
             limnium_core::space::scan_snapshot(vault, seq, &opts).map_err(|error| error.to_string())
         }),
+        Request::SpaceReclaim {
+            retention,
+            source,
+            candidates,
+            tier_policy,
+            free_bytes,
+            capacity_bytes,
+            growth_window,
+            now_ms,
+        } => with_vault_json(shared, |vault| {
+            let tier_policy = match *tier_policy {
+                Some(policy) => {
+                    policy.validate().map_err(|error| error.to_string())?;
+                    Some(policy)
+                }
+                None => Some(
+                    limnium_core::VaultConfig::load_or_default(vault.dir())
+                        .map_err(|error| error.to_string())?
+                        .tiers,
+                ),
+            };
+            let opts = limnium_core::space::ReclaimOptions {
+                retention: retention.clone(),
+                cleanup_source: source.as_ref().map(PathBuf::from),
+                cleanup_candidates: candidates.clone(),
+                tier_policy,
+                now_ms: now_ms.unwrap_or_else(limnium_core::now_ms),
+                free_bytes: *free_bytes,
+                capacity_bytes: *capacity_bytes,
+                growth_window: *growth_window,
+            };
+            limnium_core::space::simulate_reclaim(vault, &opts).map_err(|error| error.to_string())
+        }),
         Request::DuplicatesScan { .. } => handle_duplicates_scan_request(shared, request),
         Request::Notifications => handle_notifications(shared),
         Request::NotificationsSet {
