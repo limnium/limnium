@@ -290,6 +290,34 @@ pub enum Request {
         #[serde(default)]
         home: Option<String>,
     },
+    /// Smart junk / old / large-file discovery (`limnium space junk`;
+    /// #132). Read-only; with `plan`, the daemon also builds a safe
+    /// cleanup plan for the discovered candidate files (never moves
+    /// anything) and returns it under `plan` alongside the report.
+    SpaceJunk {
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default = "default_junk_min_age_days")]
+        min_age_days: u64,
+        #[serde(default = "default_junk_large_file_bytes")]
+        large_file_bytes: u64,
+        #[serde(default)]
+        max_entries: Option<usize>,
+        #[serde(default)]
+        max_depth: Option<usize>,
+        #[serde(default)]
+        categories: Vec<limnium_core::junk::JunkCategory>,
+        #[serde(default = "default_true")]
+        include_hidden: bool,
+        #[serde(default)]
+        now_ms: Option<u64>,
+        #[serde(default)]
+        plan: bool,
+        #[serde(default)]
+        backup: bool,
+        #[serde(default)]
+        tag: Option<String>,
+    },
     /// Read-only reclaim simulation (`limnium reclaim simulate`; #110).
     /// Never prunes, moves, tiers, or writes anything. All fields are
     /// serde-defaulted so a minimal request simulates an empty policy.
@@ -538,6 +566,18 @@ fn default_drill_sample() -> usize {
 
 fn default_space_top() -> usize {
     limnium_core::space::DEFAULT_TOP
+}
+
+fn default_junk_min_age_days() -> u64 {
+    limnium_core::junk::DEFAULT_MIN_AGE_DAYS
+}
+
+fn default_junk_large_file_bytes() -> u64 {
+    limnium_core::junk::DEFAULT_LARGE_FILE_BYTES
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_min_jaccard() -> f64 {
@@ -1053,6 +1093,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn space_and_duplicates_requests_roundtrip_with_defaults() {
         let scan: Request = serde_json::from_str(r#"{"cmd":"space-scan","path":"/tmp/x"}"#)
             .expect("minimal space-scan");
@@ -1129,6 +1170,99 @@ mod tests {
         .expect("encode space-libraries");
         assert_eq!(libraries_home["cmd"], "space-libraries");
         assert_eq!(libraries_home["home"], "/tmp/home");
+
+        let junk: Request =
+            serde_json::from_str(r#"{"cmd":"space-junk"}"#).expect("space-junk defaults");
+        match junk {
+            Request::SpaceJunk {
+                paths,
+                min_age_days,
+                large_file_bytes,
+                max_entries,
+                max_depth,
+                categories,
+                include_hidden,
+                now_ms,
+                plan,
+                backup,
+                tag,
+            } => {
+                assert!(paths.is_empty(), "expected no paths: {paths:?}");
+                assert_eq!(min_age_days, limnium_core::junk::DEFAULT_MIN_AGE_DAYS);
+                assert_eq!(
+                    large_file_bytes,
+                    limnium_core::junk::DEFAULT_LARGE_FILE_BYTES
+                );
+                assert_eq!(max_entries, None);
+                assert_eq!(max_depth, None);
+                assert!(
+                    categories.is_empty(),
+                    "expected no categories: {categories:?}"
+                );
+                assert!(include_hidden, "hidden entries included by default");
+                assert_eq!(now_ms, None);
+                assert!(!plan);
+                assert!(!backup);
+                assert_eq!(tag, None);
+            }
+            other => panic!("expected SpaceJunk, got {other:?}"),
+        }
+        let junk_full = serde_json::to_value(Request::SpaceJunk {
+            paths: vec!["/tmp/root".to_string()],
+            min_age_days: 7,
+            large_file_bytes: 4096,
+            max_entries: Some(100),
+            max_depth: Some(3),
+            categories: vec![
+                limnium_core::junk::JunkCategory::Logs,
+                limnium_core::junk::JunkCategory::OldLarge,
+            ],
+            include_hidden: false,
+            now_ms: Some(1_700_000_000_000),
+            plan: true,
+            backup: true,
+            tag: Some("pre-junk-cleanup".to_string()),
+        })
+        .expect("encode space-junk");
+        assert_eq!(junk_full["cmd"], "space-junk");
+        assert_eq!(junk_full["paths"][0], "/tmp/root");
+        assert_eq!(junk_full["min_age_days"], 7);
+        assert_eq!(junk_full["large_file_bytes"], 4096);
+        assert_eq!(junk_full["max_entries"], 100);
+        assert_eq!(junk_full["max_depth"], 3);
+        assert_eq!(junk_full["categories"][0], "logs");
+        assert_eq!(junk_full["categories"][1], "old_large");
+        assert_eq!(junk_full["include_hidden"], false);
+        assert_eq!(junk_full["now_ms"], 1_700_000_000_000_u64);
+        assert_eq!(junk_full["plan"], true);
+        assert_eq!(junk_full["backup"], true);
+        assert_eq!(junk_full["tag"], "pre-junk-cleanup");
+        let roundtrip: Request = serde_json::from_value(junk_full).expect("space-junk roundtrip");
+        match roundtrip {
+            Request::SpaceJunk {
+                paths,
+                categories,
+                include_hidden,
+                plan,
+                backup,
+                tag,
+                ..
+            } => {
+                assert_eq!(paths, vec!["/tmp/root".to_string()]);
+                assert_eq!(
+                    categories,
+                    vec![
+                        limnium_core::junk::JunkCategory::Logs,
+                        limnium_core::junk::JunkCategory::OldLarge,
+                    ]
+                );
+                assert!(!include_hidden);
+                assert!(plan);
+                assert!(backup);
+                assert_eq!(tag.as_deref(), Some("pre-junk-cleanup"));
+            }
+            other => panic!("expected SpaceJunk, got {other:?}"),
+        }
     }
 
     #[test]

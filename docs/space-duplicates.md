@@ -1,8 +1,9 @@
-# Space explorer, reclaim simulator, and duplicate cleanup (#95, #96, #110, #111)
+# Space explorer, reclaim simulator, and duplicate cleanup (#95, #96, #110, #111, #132)
 
 Foundation for the "exceed DaisyDisk" and "exceed Gemini 2" issues:
-core modules [`limnium-core/src/space.rs`](../limnium-core/src/space.rs)
-and [`limnium-core/src/duplicates.rs`](../limnium-core/src/duplicates.rs),
+core modules [`limnium-core/src/space.rs`](../limnium-core/src/space.rs),
+[`limnium-core/src/duplicates.rs`](../limnium-core/src/duplicates.rs), and
+[`limnium-core/src/junk.rs`](../limnium-core/src/junk.rs),
 the `limnium space`, `limnium reclaim`, and `limnium duplicates` CLI
 commands, and daemon IPC endpoints for GUI clients (including the
 confirmed safe-cleanup workflow).
@@ -180,6 +181,141 @@ Safety properties enforced by code and tests:
   `--trash-dir`. Tests use a temp `--trash-dir`.
 - There is no automatic deletion path: only the explicit confirmed
   `reclaim execute` moves files, and it moves them to Trash.
+
+## Smart junk scanner (#132)
+
+`limnium space junk` is a deterministic, read-only walk over explicit
+roots that finds common space hogs so they can be reviewed and safely
+cleaned through the existing plan/confirm/undo flow. It never scans an
+implicit home directory: at least one `--path` is required.
+
+```sh
+# Read-only discovery across one or more explicit roots.
+limnium space junk --path ~/Downloads --path ~/Library/Caches --json
+
+# Filter categories, bound the walk, or skip dot-named entries.
+limnium space junk --path ~/Downloads --category logs,installer \
+  --max-entries 5000 --max-depth 4 --no-hidden
+
+# Build a reviewable safe cleanup plan for the discovered candidate
+# files (single root only), optionally snapshotting the root first.
+limnium space junk --path ~/Downloads --min-age-days 30 \
+  --large-bytes 100MB --plan-out ~/junk-plan.json --backup --tag pre-junk-cleanup
+
+# Review, then the existing confirmed cleanup flow (unchanged):
+limnium reclaim execute --plan ~/junk-plan.json --dry-run
+limnium reclaim execute --plan ~/junk-plan.json --confirm <plan_id>
+limnium reclaim undo --plan ~/junk-plan.json --to ~/restored
+
+# Daemon IPC parity (`Request::SpaceJunk`, cmd `space-junk`):
+limnium --daemon --json space junk --path ~/Downloads --min-age-days 30 --large-bytes 100MB
+limnium --daemon space junk --path ~/Downloads --plan-out ~/junk-plan.json --backup
+```
+
+Options: `--path DIR` (repeatable, required), `--min-age-days N`
+(default 30; `0` disables the age gate), `--large-bytes SIZE` (default
+100 MiB; parsed like `--free`, e.g. `100MB`, `1GiB`), `--max-entries N`,
+`--max-depth N`, `--category NAME` (repeatable/comma-separated; empty =
+all categories), `--no-hidden`, `--plan-out FILE`, `--backup`, `--tag TAG`
+(default `pre-cleanup`), `--now-ms MS` (override the clock for
+deterministic output), plus the global `--json` / `--daemon` flags.
+
+### Categories (deterministic wire names)
+
+| category | matched (path-segment / extension heuristics) | age gate |
+|---|---|---|
+| `cache` | directories named `cache`, `caches`, `.cache`, `.caches` (case-insensitive) | none |
+| `temp` | directories named `tmp`, `temp`, `.tmp`, `.temp`; files ending `.tmp` / `.temp` | none |
+| `logs` | directories named `log`, `logs`, `.log`, `.logs`; files ending `.log` or `.log.<digits>` | none |
+| `installer` | files ending `.dmg`, `.pkg`, `.mpkg`, `.iso`, `.msi`, `.zip`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`, `.xz`, `.7z`, `.deb`, `.rpm` | mtime at least `min_age_days` old |
+| `old_large` | regular files at least `large_file_bytes` large | mtime at least `min_age_days` old |
+| `empty` | zero-byte regular files and directories with no entries | none |
+
+Classification is deterministic and priority-ordered (`cache`/`temp`/
+`logs` directory names, then `temp`/`logs` files, then `installer`, then
+`old_large`, then `empty`). A matched cache/temp/log directory is
+reported as one directory entry whose `size_bytes` aggregates the regular
+files underneath (symlinks skipped and reported); its inner paths are not
+emitted separately. `min_age_days` applies only to the age-gated
+`installer` and `old_large` categories; when a file has no readable
+mtime it never qualifies as age-gated.
+
+Report shape (`JunkReport`):
+
+- `roots`: canonical scan roots (sorted, unique).
+- `now_ms`, `min_age_days`, `large_file_bytes`: the effective inputs.
+- `entries`: sorted by category order (`cache`, `temp`, `logs`,
+  `installer`, `old_large`, `empty`), then relative `path`, then `root`.
+  Each entry carries `path` (relative to its root, `/`-separated),
+  `root`, `category`, `size_bytes`, optional `modified_ms`, `reason`,
+  and `is_dir`.
+- `categories`: per-category `{category, count, bytes}` rows in the fixed
+  category order (zero rows included), plus `total_entries` and
+  `total_reclaimable_bytes`.
+- `truncated` / `depth_limited`: set when `--max-entries` stopped the
+  walk or `--max-depth` skipped a subdirectory. `max_entries` counts
+  filesystem entries visited (including entries inside a measured junk
+  directory); an exact budget is not reported as truncated.
+- `skipped_symlinks`: count of symlinks skipped (never followed).
+- `issues`: sorted `{path, kind, error}` rows; `kind` is `unreadable`
+  (read_dir / lstat failure) or `symlink_skipped` (also counted in
+  `skipped_symlinks`).
+
+### Safety boundaries
+
+- **Read-only.** Scanning never deletes, moves, or writes anything.
+  `--plan-out` only builds a plan; moving files still requires
+  `reclaim execute --confirm <plan_id>`, and undo restores the optional
+  vault backup snapshot.
+- **Explicit roots only; symlinks never followed.** Symlink roots are
+  refused; symlink entries are skipped and reported (`issues` +
+  `skipped_symlinks`). Unreadable entries are recorded in `issues`
+  instead of aborting the rest of the tree.
+- **Bounded.** `--max-entries` bounds total work across roots (stops
+  early, sets `truncated`); `--max-depth` bounds descent into unmatched
+  subdirectories. A matched junk directory is still measured in full
+  when its own depth is allowed, subject to `--max-entries`.
+- **Planning confines candidates to the root.** `--plan-out` requires
+  exactly one `--path` (clear error otherwise); a multi-root report is
+  refused by the planner as well. Only regular-file entries become
+  candidates — directory entries (`cache`/`temp`/`logs` dirs, empty
+  dirs) are reported but not plannable, because the existing cleanup
+  plan API moves regular files only. Candidate paths are relative to
+  the root and revalidated by `build_cleanup_plan`
+  (`space::build_cleanup_plan` / `plan_cleanup_with_backup`): every file
+  must resolve inside the canonical root, be a regular non-symlink file,
+  and gets the plan's usual size/mtime/content-fingerprint checks.
+- **Atomic plan file.** `--plan-out FILE` writes the pretty-printed
+  `CleanupPlan` JSON to a sibling temp file and renames it over the
+  destination, so a crash never leaves a truncated plan behind. stdout
+  carries `{"report": <JunkReport>, "plan": <CleanupPlan>}` when
+  `--plan-out` is used (the bare report otherwise).
+- **Backup before cleanup.** `--backup` requires `--plan-out`; the
+  single root is snapshotted into the vault before the file list is
+  fingerprinted so `limnium reclaim undo --plan <file> --to <dir>`
+  restores the pre-cleanup state.
+- **Daemon IPC parity.** `Request::SpaceJunk` (`space-junk`) carries
+  serde-defaulted fields for roots/options plus `plan`, `backup`, `tag`
+  and `now_ms`. The daemon runs the same core scan; with `plan` it
+  returns `{report, plan}` and performs the pre-plan backup when
+  `backup` is set (reusing the existing vault handle); the client writes
+  `--plan-out` atomically from the reply. `--backup` without
+  `--plan-out` and multi-root planning are refused on both paths.
+
+### Residual gaps
+
+- Heuristics only: classification is path-segment/extension based (no
+  content inspection, no application-specific rules, no user-defined
+  patterns or ignore list); `installer`/`old_large` use mtime only.
+- Whole-directory cleanup is not automated: cache/temp/log/empty
+  directory entries are reported for review but the cleanup plan API
+  moves regular files only.
+- No scheduled/watcher junk scans and no GUI junk screen yet (CLI +
+  daemon IPC only).
+- Non-UTF-8 names are lossy in report path strings; hardlinked files are
+  counted per path inside directory aggregates; `--max-depth` does not
+  bound size measurement of an already-matched junk directory (bounded
+  by `--max-entries`).
 
 ## Duplicate / similarity discovery
 
@@ -472,7 +608,7 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
   daemon's duplicates monitor), and a full 100k release benchmark run
   (the harness exists; see below). Daemon IPC endpoints available for
   GUI clients: `space-scan`, `space-history`, `space-diff`,
-  `space-snapshot`, `space-libraries`, `space-reclaim`,
+  `space-snapshot`, `space-libraries`, `space-junk`, `space-reclaim`,
   `space-cleanup-plan`, `space-cleanup-execute`, `space-cleanup-undo`,
   `duplicates-scan`, `duplicates-cleanup-plan`, `duplicates-monitor-run`.
 
@@ -549,7 +685,12 @@ only its own directory):
   progress/cancellation.
 - `limnium-core` unit tests — `libraries::discover_media_libraries`
   synthetic-home discovery (existing only, deterministic path order,
-  non-directory skipped); `space_acceptance.rs` also scans each
+  non-directory skipped); `junk::tests` synthetic trees covering every
+  category, age thresholds via `File::set_times` with an injected clock,
+  fresh large/installer exclusion, directory aggregates, category filter,
+  hidden toggle, bounds/truncation, depth limiting, symlink skip/report
+  and symlink-root refusal (Unix), deterministic ordering/repeat scans,
+  multi-root merge, and cleanup-candidate/plan construction; `space_acceptance.rs` also scans each
   discovered library path.
 - `limnium-core/tests/duplicates_monitor.rs` — due/idle timing
   (injected clock), silent baseline + new-cluster detection, alert
@@ -568,7 +709,10 @@ only its own directory):
 - `limnium-cli/tests/space_duplicates_cli.rs` — JSON + text CLI
   end-to-end flows, including `space libraries` (synthetic home,
   deterministic order, empty home, `$HOME` default fallback, daemon IPC
-  `space-libraries`), backup-before-delete, confirm/dry-run
+  `space-libraries`), `space junk` (categories, category filter, hidden
+  toggle, bounds, depth limit, argument validation, atomic `--plan-out`
+  with/without backup, then `reclaim execute` confirm/dry-run/Trash move
+  and vault undo, plus daemon IPC `space-junk` parity), backup-before-delete, confirm/dry-run
   refusals, Trash move, vault undo, duplicates cleanup trust law and
   cross-snapshot scan; daemon IPC coverage for `space scan/history/diff/
   snapshot/libraries` and `reclaim simulate` (read-only) plus

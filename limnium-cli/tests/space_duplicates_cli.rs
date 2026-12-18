@@ -94,6 +94,27 @@ fn path_str(path: &Path) -> &str {
     path.to_str().expect("utf-8 path")
 }
 
+const JUNK_NOW_MS: u64 = 2_000_000_000_000;
+const JUNK_OLD_MS: u64 = JUNK_NOW_MS - 40 * 86_400_000;
+const JUNK_FRESH_MS: u64 = JUNK_NOW_MS - 86_400_000;
+
+fn set_mtime(path: &Path, ms: u64) {
+    let file = fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open for mtime");
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+    file.set_times(fs::FileTimes::new().set_modified(time))
+        .expect("set mtime");
+}
+
+fn canonical_path_str(path: &Path) -> String {
+    fs::canonicalize(path)
+        .expect("canonicalize")
+        .display()
+        .to_string()
+}
+
 #[cfg(unix)]
 struct DaemonGuard(std::process::Child);
 
@@ -1990,4 +2011,829 @@ fn cli_space_libraries_defaults_to_home_env() {
     assert_eq!(libraries[1]["kind"].as_str(), Some("music"));
     assert_eq!(libraries[1]["path"].as_str(), Some(path_str(&media)));
     assert_eq!(libraries[1]["exists"].as_bool(), Some(true));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_space_junk_scan_categories_bounds_filters_and_text() {
+    let work = Work::new("junk-scan");
+    let vault = work.join("vault");
+    let root = work.join("root");
+    let root_s = path_str(&root);
+    write(&root.join(".cache/item.bin"), &[b'c'; 100]);
+    write(&root.join("logs/app.log"), &[b'l'; 25]);
+    write(&root.join("scratch.tmp"), &[b't'; 10]);
+    write(&root.join("old.dmg"), &[b'd'; 50]);
+    set_mtime(&root.join("old.dmg"), JUNK_OLD_MS);
+    write(&root.join("fresh.pkg"), &[b'p'; 20]);
+    set_mtime(&root.join("fresh.pkg"), JUNK_FRESH_MS);
+    write(&root.join("big-old.bin"), &doc_bytes(5, 2_000));
+    set_mtime(&root.join("big-old.bin"), JUNK_OLD_MS);
+    write(&root.join("big-fresh.bin"), &doc_bytes(6, 2_000));
+    set_mtime(&root.join("big-fresh.bin"), JUNK_FRESH_MS);
+    write(&root.join("zero.dat"), b"");
+    fs::create_dir_all(root.join("blank-dir")).expect("blank dir");
+    write(&root.join("keep.txt"), b"keep");
+    #[cfg(unix)]
+    {
+        let outside = work.join("outside.log");
+        write(&outside, b"outside bytes");
+        std::os::unix::fs::symlink(&outside, root.join("link.log")).expect("symlink");
+    }
+    let now = JUNK_NOW_MS.to_string();
+    let base_args = [
+        "--json",
+        "space",
+        "junk",
+        "--path",
+        root_s,
+        "--min-age-days",
+        "30",
+        "--large-bytes",
+        "1000",
+        "--now-ms",
+        &now,
+    ];
+
+    let json = ok_json(&vault, &base_args, "space junk json");
+    assert_eq!(json["roots"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        json["roots"][0].as_str(),
+        Some(canonical_path_str(&root).as_str())
+    );
+    assert_eq!(json["now_ms"].as_u64(), Some(JUNK_NOW_MS));
+    assert_eq!(json["min_age_days"].as_u64(), Some(30));
+    assert_eq!(json["large_file_bytes"].as_u64(), Some(1000));
+    assert_eq!(json["truncated"].as_bool(), Some(false));
+    assert_eq!(json["depth_limited"].as_bool(), Some(false));
+    let entries = json["entries"].as_array().expect("entries");
+    let listed: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry["path"].as_str().unwrap_or("?"),
+                entry["category"].as_str().unwrap_or("?"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            (".cache", "cache"),
+            ("scratch.tmp", "temp"),
+            ("logs", "logs"),
+            ("old.dmg", "installer"),
+            ("big-old.bin", "old_large"),
+            ("blank-dir", "empty"),
+            ("zero.dat", "empty"),
+        ],
+        "{json}"
+    );
+    assert_eq!(json["total_entries"].as_u64(), Some(7));
+    let expected_total = 100 + 10 + 25 + 50 + 2_000;
+    assert_eq!(
+        json["total_reclaimable_bytes"].as_u64(),
+        Some(expected_total)
+    );
+    for entry in entries {
+        assert!(
+            entry["reason"].as_str().is_some_and(|r| !r.is_empty()),
+            "{entry}"
+        );
+    }
+    let cache_entry = &entries[0];
+    assert_eq!(cache_entry["size_bytes"].as_u64(), Some(100));
+    assert_eq!(cache_entry["is_dir"].as_bool(), Some(true));
+    assert_eq!(
+        cache_entry["root"].as_str(),
+        Some(canonical_path_str(&root).as_str())
+    );
+    // Fresh installer, fresh large file, and ordinary file are excluded.
+    assert!(
+        entries.iter().all(|entry| !matches!(
+            entry["path"].as_str(),
+            Some("fresh.pkg" | "big-fresh.bin" | "keep.txt" | "link.log")
+        )),
+        "unexpected entries: {json}"
+    );
+    // Per-category aggregates in fixed order.
+    let categories = json["categories"].as_array().expect("categories");
+    assert_eq!(categories.len(), 6, "{json}");
+    let category_names: Vec<&str> = categories
+        .iter()
+        .map(|row| row["category"].as_str().unwrap_or("?"))
+        .collect();
+    assert_eq!(
+        category_names,
+        vec!["cache", "temp", "logs", "installer", "old_large", "empty"]
+    );
+    assert_eq!(
+        (
+            categories[0]["count"].as_u64(),
+            categories[0]["bytes"].as_u64()
+        ),
+        (Some(1), Some(100))
+    );
+    assert_eq!(
+        (
+            categories[3]["count"].as_u64(),
+            categories[3]["bytes"].as_u64()
+        ),
+        (Some(1), Some(50))
+    );
+    assert_eq!(
+        (
+            categories[5]["count"].as_u64(),
+            categories[5]["bytes"].as_u64()
+        ),
+        (Some(2), Some(0))
+    );
+    if cfg!(unix) {
+        assert_eq!(json["skipped_symlinks"].as_u64(), Some(1), "{json}");
+        let issues = json["issues"].as_array().expect("issues");
+        assert_eq!(issues.len(), 1, "{json}");
+        assert_eq!(issues[0]["path"].as_str(), Some("link.log"));
+        assert_eq!(issues[0]["kind"].as_str(), Some("symlink_skipped"));
+    } else {
+        assert_eq!(json["issues"].as_array().map(Vec::len), Some(0), "{json}");
+    }
+
+    // Deterministic across invocations.
+    let again = ok_json(&vault, &base_args, "space junk json again");
+    assert_eq!(again, json);
+
+    // Text mode.
+    let text = ok_text(
+        &vault,
+        &[
+            "space",
+            "junk",
+            "--path",
+            root_s,
+            "--min-age-days",
+            "30",
+            "--large-bytes",
+            "1000",
+            "--now-ms",
+            &now,
+        ],
+        "space junk text",
+    );
+    assert!(text.contains("space junk (read-only)"), "{text}");
+    assert!(text.contains(".cache"), "{text}");
+    assert!(text.contains("scratch.tmp"), "{text}");
+    assert!(text.contains("reclaimable"), "{text}");
+
+    // Category filter limits entries and aggregates.
+    let filtered = ok_json(
+        &vault,
+        &[
+            "--json",
+            "space",
+            "junk",
+            "--path",
+            root_s,
+            "--now-ms",
+            &now,
+            "--category",
+            "logs,empty",
+        ],
+        "space junk filtered",
+    );
+    let filtered_paths: Vec<&str> = filtered["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert_eq!(filtered_paths, vec!["logs", "blank-dir", "zero.dat"]);
+    assert_eq!(filtered["total_reclaimable_bytes"].as_u64(), Some(25));
+    assert_eq!(
+        filtered["categories"][0]["count"].as_u64(),
+        Some(0),
+        "filtered-out category is reported as a zero row"
+    );
+
+    // Hidden entries are skipped with --no-hidden.
+    let no_hidden = ok_json(
+        &vault,
+        &[
+            "--json",
+            "space",
+            "junk",
+            "--path",
+            root_s,
+            "--large-bytes",
+            "1000",
+            "--now-ms",
+            &now,
+            "--no-hidden",
+        ],
+        "space junk no hidden",
+    );
+    assert!(
+        no_hidden["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .all(|entry| entry["path"].as_str() != Some(".cache")),
+        "{no_hidden}"
+    );
+    assert_eq!(
+        no_hidden["total_reclaimable_bytes"].as_u64(),
+        Some(expected_total - 100)
+    );
+
+    // Bounded walk sets truncated and stops adding entries.
+    let bounded = ok_json(
+        &vault,
+        &[
+            "--json",
+            "space",
+            "junk",
+            "--path",
+            root_s,
+            "--min-age-days",
+            "30",
+            "--large-bytes",
+            "1000",
+            "--now-ms",
+            &now,
+            "--max-entries",
+            "3",
+        ],
+        "space junk bounded",
+    );
+    assert_eq!(bounded["truncated"].as_bool(), Some(true), "{bounded}");
+    assert!(
+        bounded["entries"].as_array().map_or(0, Vec::len) <= 2,
+        "{bounded}"
+    );
+
+    // max_depth stops descent into deeper directories.
+    let deep = work.join("deep");
+    write(&deep.join("level/two/three.log"), b"deep log");
+    let shallow = ok_json(
+        &vault,
+        &[
+            "--json",
+            "space",
+            "junk",
+            "--path",
+            path_str(&deep),
+            "--max-depth",
+            "1",
+            "--now-ms",
+            &now,
+        ],
+        "space junk max depth",
+    );
+    assert_eq!(shallow["depth_limited"].as_bool(), Some(true), "{shallow}");
+    assert_eq!(
+        shallow["entries"].as_array().map(Vec::len),
+        Some(0),
+        "{shallow}"
+    );
+    let full = ok_json(
+        &vault,
+        &[
+            "--json",
+            "space",
+            "junk",
+            "--path",
+            path_str(&deep),
+            "--now-ms",
+            &now,
+        ],
+        "space junk deep",
+    );
+    assert_eq!(
+        full["entries"][0]["path"].as_str(),
+        Some("level/two/three.log"),
+        "{full}"
+    );
+
+    // Argument validation.
+    let missing = run_bin(&vault, &["--json", "space", "junk"]);
+    assert!(!missing.status.success(), "missing --path must fail");
+    let missing_json: serde_json::Value =
+        serde_json::from_slice(&missing.stdout).expect("error json");
+    assert!(missing_json["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("at least one --path"));
+    let unknown = run_bin(
+        &vault,
+        &[
+            "--json",
+            "space",
+            "junk",
+            "--path",
+            root_s,
+            "--category",
+            "bogus",
+        ],
+    );
+    assert!(!unknown.status.success(), "unknown category must fail");
+    assert!(String::from_utf8_lossy(&unknown.stdout).contains("unknown junk category"));
+    let bad_backup = run_bin(
+        &vault,
+        &["--json", "space", "junk", "--path", root_s, "--backup"],
+    );
+    assert!(!bad_backup.status.success(), "--backup needs --plan-out");
+    assert!(String::from_utf8_lossy(&bad_backup.stdout).contains("--backup requires --plan-out"));
+    let multi = run_bin(
+        &vault,
+        &[
+            "--json",
+            "space",
+            "junk",
+            "--path",
+            root_s,
+            "--path",
+            path_str(&deep),
+            "--plan-out",
+            path_str(&work.join("multi.json")),
+        ],
+    );
+    assert!(!multi.status.success(), "multi-root plan must fail");
+    assert!(String::from_utf8_lossy(&multi.stdout).contains("exactly one --path"));
+    #[cfg(unix)]
+    {
+        let link_root = work.join("rootlink");
+        std::os::unix::fs::symlink(&root, &link_root).expect("symlink root");
+        let refused = run_bin(
+            &vault,
+            &["--json", "space", "junk", "--path", path_str(&link_root)],
+        );
+        assert!(!refused.status.success(), "symlink root must be refused");
+        assert!(String::from_utf8_lossy(&refused.stdout).contains("symlink scan root"));
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_space_junk_plan_out_execute_and_undo() {
+    let work = Work::new("junk-plan");
+    let vault = work.join("vault");
+    let root = work.join("root");
+    let root_s = path_str(&root);
+    write(&root.join("keep.txt"), b"keep me");
+    write(&root.join("zero.dat"), b"");
+    write(&root.join("old.dmg"), b"old installer");
+    set_mtime(&root.join("old.dmg"), JUNK_OLD_MS);
+    write(&root.join("scratch.tmp"), b"scratch");
+    write(&root.join("app.log"), b"log line");
+    write(&root.join("big-old.bin"), &doc_bytes(7, 2_000));
+    set_mtime(&root.join("big-old.bin"), JUNK_OLD_MS);
+    write(&root.join(".cache/item.bin"), &doc_bytes(8, 300));
+    write(&root.join("tmp/scratch.dat"), &doc_bytes(9, 100));
+    assert_ok(&run_bin(&vault, &["init"]), "init");
+    let now = JUNK_NOW_MS.to_string();
+    let plan_path = work.join("junk-plan.json");
+    let trash = work.join("trash");
+    let restored = work.join("restored");
+
+    let cleanup = ok_json(
+        &vault,
+        &[
+            "--json",
+            "space",
+            "junk",
+            "--path",
+            root_s,
+            "--min-age-days",
+            "30",
+            "--large-bytes",
+            "1000",
+            "--now-ms",
+            &now,
+            "--plan-out",
+            path_str(&plan_path),
+            "--backup",
+            "--tag",
+            "junk-backup",
+        ],
+        "space junk plan",
+    );
+    let report = &cleanup["report"];
+    assert_eq!(
+        report["entries"].as_array().map(Vec::len),
+        Some(7),
+        "{cleanup}"
+    );
+    let plan = &cleanup["plan"];
+    let plan_id = plan["plan_id"].as_str().expect("plan id").to_string();
+    assert_eq!(plan["selector"].as_str(), Some("junk"));
+    assert_eq!(
+        plan["source"].as_str(),
+        Some(canonical_path_str(&root).as_str())
+    );
+    assert_eq!(plan["backup_seq"].as_u64(), Some(1));
+    assert_eq!(plan["backup_tag"].as_str(), Some("junk-backup"));
+    let plan_files: Vec<&str> = plan["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .collect();
+    assert_eq!(
+        plan_files,
+        vec![
+            "app.log",
+            "big-old.bin",
+            "old.dmg",
+            "scratch.tmp",
+            "zero.dat"
+        ]
+    );
+    let expected_total = 8 + 2_000 + 13 + 7;
+    assert_eq!(plan["total_bytes"].as_u64(), Some(expected_total));
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&plan_path).expect("read plan"))
+            .expect("plan json");
+    assert_eq!(&on_disk, plan, "written plan matches reply plan");
+    assert!(root.join("old.dmg").is_file(), "planning touches nothing");
+    assert!(root.join(".cache/item.bin").is_file());
+
+    // Text mode prints the report and the plan guidance.
+    let text = ok_text(
+        &vault,
+        &[
+            "space",
+            "junk",
+            "--path",
+            root_s,
+            "--min-age-days",
+            "30",
+            "--large-bytes",
+            "1000",
+            "--now-ms",
+            &now,
+        ],
+        "space junk report text",
+    );
+    assert!(text.contains("space junk (read-only)"), "{text}");
+    assert!(text.contains(".cache"), "{text}");
+    assert!(text.contains("old.dmg"), "{text}");
+
+    // Missing confirmation is refused; files stay put.
+    let no_confirm = run_bin(
+        &vault,
+        &[
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--trash-dir",
+            path_str(&trash),
+        ],
+    );
+    assert!(!no_confirm.status.success(), "missing confirm must fail");
+    assert!(root.join("old.dmg").is_file());
+    assert!(!trash.exists());
+
+    // Dry run validates the plan and reports moves without touching files.
+    let dry = ok_json(
+        &vault,
+        &[
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--trash-dir",
+            path_str(&trash),
+            "--dry-run",
+        ],
+        "junk execute dry run",
+    );
+    assert_eq!(dry["dry_run"].as_bool(), Some(true));
+    assert_eq!(dry["moved"].as_array().map(Vec::len), Some(5));
+    assert!(root.join("old.dmg").is_file());
+
+    // Explicit confirmation moves only the planned files to Trash.
+    let executed = ok_json(
+        &vault,
+        &[
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            &plan_id,
+            "--trash-dir",
+            path_str(&trash),
+        ],
+        "junk execute confirmed",
+    );
+    assert_eq!(executed["executed"].as_bool(), Some(true));
+    assert_eq!(executed["total_bytes"].as_u64(), Some(expected_total));
+    for moved in [
+        "app.log",
+        "big-old.bin",
+        "old.dmg",
+        "scratch.tmp",
+        "zero.dat",
+    ] {
+        assert!(!root.join(moved).exists(), "moved to Trash: {moved}");
+    }
+    assert!(root.join("keep.txt").is_file(), "non-candidate untouched");
+    assert!(
+        root.join(".cache/item.bin").is_file(),
+        "directory entries are reported but not planned"
+    );
+    assert!(
+        root.join("tmp/scratch.dat").is_file(),
+        "directory entries are reported but not planned"
+    );
+    assert!(trash.join("old.dmg").is_file());
+
+    // Vault-backed undo restores the pre-cleanup snapshot.
+    let undo = ok_json(
+        &vault,
+        &[
+            "--json",
+            "reclaim",
+            "undo",
+            "--plan",
+            path_str(&plan_path),
+            "--to",
+            path_str(&restored),
+        ],
+        "junk undo",
+    );
+    assert_eq!(undo["plan_id"].as_str(), Some(plan_id.as_str()));
+    assert_eq!(undo["backup_seq"].as_u64(), Some(1));
+    assert_eq!(
+        fs::read(restored.join("old.dmg")).expect("restored dmg"),
+        b"old installer"
+    );
+    assert!(
+        restored.join(".cache/item.bin").is_file(),
+        "backup snapshot covers the whole root"
+    );
+    assert!(restored.join("keep.txt").is_file());
+
+    // Planning without --backup yields a plan with no vault backup.
+    let root2 = work.join("root2");
+    write(&root2.join("extra.log"), b"extra");
+    let plain_plan = work.join("plain-plan.json");
+    let no_backup = ok_json(
+        &vault,
+        &[
+            "--json",
+            "space",
+            "junk",
+            "--path",
+            path_str(&root2),
+            "--plan-out",
+            path_str(&plain_plan),
+        ],
+        "junk plan without backup",
+    );
+    assert!(no_backup["plan"].get("backup_seq").is_none(), "{no_backup}");
+    assert_eq!(
+        no_backup["plan"]["files"].as_array().map(Vec::len),
+        Some(1),
+        "{no_backup}"
+    );
+    assert_eq!(
+        no_backup["plan"]["files"][0]["path"].as_str(),
+        Some("extra.log")
+    );
+    let plan_text = ok_text(
+        &vault,
+        &[
+            "space",
+            "junk",
+            "--path",
+            path_str(&root2),
+            "--plan-out",
+            path_str(&work.join("plain-plan-text.json")),
+        ],
+        "junk plan text",
+    );
+    assert!(plan_text.contains("space junk (read-only)"), "{plan_text}");
+    assert!(plan_text.contains("cleanup plan"), "{plan_text}");
+    assert!(plan_text.contains("limnium reclaim execute"), "{plan_text}");
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_daemon_space_junk_ipc() {
+    let work = Work::new("dj");
+    let vault = work.join("vault");
+    let root = work.join("root");
+    let root_s = path_str(&root);
+    write(&root.join("keep.txt"), b"keep");
+    write(&root.join("logs/app.log"), b"log bytes");
+    write(&root.join("old.dmg"), b"old installer");
+    set_mtime(&root.join("old.dmg"), JUNK_OLD_MS);
+    write(&root.join("big-old.bin"), &doc_bytes(11, 2_000));
+    set_mtime(&root.join("big-old.bin"), JUNK_OLD_MS);
+    write(&root.join("zero.dat"), b"");
+    assert_ok(&run_bin(&vault, &["init"]), "init");
+    let (mut daemon, _socket) = start_daemon(&vault, &root);
+    let now = JUNK_NOW_MS.to_string();
+
+    let report = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "space",
+            "junk",
+            "--path",
+            root_s,
+            "--min-age-days",
+            "30",
+            "--large-bytes",
+            "1000",
+            "--now-ms",
+            &now,
+        ],
+        "daemon space junk",
+    );
+    let listed: Vec<(&str, &str)> = report["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| {
+            (
+                entry["path"].as_str().unwrap_or("?"),
+                entry["category"].as_str().unwrap_or("?"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            ("logs", "logs"),
+            ("old.dmg", "installer"),
+            ("big-old.bin", "old_large"),
+            ("zero.dat", "empty"),
+        ],
+        "{report}"
+    );
+    assert_eq!(report["now_ms"].as_u64(), Some(JUNK_NOW_MS));
+    assert_eq!(
+        report["total_reclaimable_bytes"].as_u64(),
+        Some(9 + 13 + 2_000)
+    );
+
+    let filtered = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "space",
+            "junk",
+            "--path",
+            root_s,
+            "--category",
+            "logs",
+            "--now-ms",
+            &now,
+        ],
+        "daemon space junk filtered",
+    );
+    assert_eq!(filtered["entries"].as_array().map(Vec::len), Some(1));
+    assert_eq!(filtered["entries"][0]["path"].as_str(), Some("logs"));
+    assert_eq!(filtered["entries"][0]["category"].as_str(), Some("logs"));
+
+    let plan_path = work.join("daemon-junk-plan.json");
+    let trash = work.join("trash");
+    let restored = work.join("restored");
+    let cleanup = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "space",
+            "junk",
+            "--path",
+            root_s,
+            "--min-age-days",
+            "30",
+            "--large-bytes",
+            "1000",
+            "--now-ms",
+            &now,
+            "--plan-out",
+            path_str(&plan_path),
+            "--backup",
+            "--tag",
+            "daemon-junk",
+        ],
+        "daemon space junk plan",
+    );
+    let plan = &cleanup["plan"];
+    let plan_id = plan["plan_id"].as_str().expect("plan id").to_string();
+    assert_eq!(plan["selector"].as_str(), Some("junk"));
+    assert_eq!(plan["backup_tag"].as_str(), Some("daemon-junk"));
+    let backup_seq = plan["backup_seq"].as_u64().expect("backup seq");
+    assert!(backup_seq >= 1, "backup snapshot recorded: {cleanup}");
+    let plan_files: Vec<&str> = plan["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .collect();
+    assert_eq!(plan_files, vec!["big-old.bin", "old.dmg", "zero.dat"]);
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&plan_path).expect("read plan"))
+            .expect("plan json");
+    assert_eq!(&on_disk, plan);
+    assert!(root.join("old.dmg").is_file(), "planning moves nothing");
+
+    // Client-side validation mirrors the direct path.
+    let other = work.join("other");
+    fs::create_dir_all(&other).expect("other root");
+    let multi = run_bin(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "space",
+            "junk",
+            "--path",
+            root_s,
+            "--path",
+            path_str(&other),
+            "--plan-out",
+            path_str(&work.join("multi.json")),
+        ],
+    );
+    assert!(!multi.status.success(), "multi-root plan must fail");
+    assert!(
+        String::from_utf8_lossy(&multi.stderr).contains("exactly one --path"),
+        "stderr: {}",
+        String::from_utf8_lossy(&multi.stderr)
+    );
+    let bad_backup = run_bin(
+        &vault,
+        &[
+            "--daemon", "--json", "space", "junk", "--path", root_s, "--backup",
+        ],
+    );
+    assert!(!bad_backup.status.success(), "--backup needs --plan-out");
+    assert!(
+        String::from_utf8_lossy(&bad_backup.stderr).contains("--backup requires --plan-out"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_backup.stderr)
+    );
+
+    let executed = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            &plan_id,
+            "--trash-dir",
+            path_str(&trash),
+        ],
+        "daemon junk execute",
+    );
+    assert_eq!(executed["executed"].as_bool(), Some(true));
+    assert_eq!(executed["moved"].as_array().map(Vec::len), Some(3));
+    assert!(!root.join("old.dmg").exists());
+    assert!(
+        root.join("logs/app.log").is_file(),
+        "directory entry not planned"
+    );
+    assert!(root.join("keep.txt").is_file());
+
+    let undo = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "undo",
+            "--plan",
+            path_str(&plan_path),
+            "--to",
+            path_str(&restored),
+        ],
+        "daemon junk undo",
+    );
+    assert_eq!(undo["plan_id"].as_str(), Some(plan_id.as_str()));
+    assert_eq!(undo["backup_seq"].as_u64(), Some(backup_seq));
+    assert_eq!(
+        fs::read(restored.join("old.dmg")).expect("restored dmg"),
+        b"old installer"
+    );
+    assert!(restored.join("logs/app.log").is_file());
+
+    let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
+    let _ = daemon.0.wait();
 }

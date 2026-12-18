@@ -795,6 +795,50 @@ enum SpaceAction {
         #[arg(long)]
         home: Option<PathBuf>,
     },
+    /// Smart junk discovery: cache/temp/log directories and files, stale
+    /// installers, old large files, and empty files/directories under
+    /// explicit roots. Read-only; optionally write a safe cleanup plan.
+    Junk {
+        /// Directory root to scan (repeatable; required; symlinks are
+        /// never followed).
+        #[arg(long = "path", value_name = "DIR")]
+        paths: Vec<PathBuf>,
+        /// Minimum age in days for age-gated categories (installers, old
+        /// large files); 0 disables the age gate.
+        #[arg(long, default_value_t = limnium_core::junk::DEFAULT_MIN_AGE_DAYS)]
+        min_age_days: u64,
+        /// Large-file threshold (e.g. `100MB`, `1GiB`; default 100 MiB).
+        #[arg(long)]
+        large_bytes: Option<String>,
+        /// Maximum filesystem entries to visit (bounded scan).
+        #[arg(long)]
+        max_entries: Option<usize>,
+        /// Maximum directory depth to descend.
+        #[arg(long)]
+        max_depth: Option<usize>,
+        /// Restrict to these categories (repeatable or comma-separated:
+        /// cache, temp, logs, installer, `old_large`, empty).
+        #[arg(long = "category", value_delimiter = ',')]
+        categories: Vec<String>,
+        /// Skip hidden files and directories (names starting with `.`).
+        #[arg(long)]
+        no_hidden: bool,
+        /// Build a safe cleanup plan for the discovered candidate files
+        /// and write its JSON atomically here (requires exactly one
+        /// --path). Nothing is moved or deleted.
+        #[arg(long)]
+        plan_out: Option<PathBuf>,
+        /// Snapshot the root into the vault before building the plan
+        /// (requires --plan-out).
+        #[arg(long)]
+        backup: bool,
+        /// Tag for the pre-cleanup snapshot.
+        #[arg(long, default_value = "pre-cleanup")]
+        tag: String,
+        /// Override the clock (unix ms) for deterministic scans.
+        #[arg(long)]
+        now_ms: Option<u64>,
+    },
 }
 
 #[derive(Clone, Subcommand)]
@@ -3446,6 +3490,54 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             SpaceAction::Libraries { home } => Ok(Request::SpaceLibraries {
                 home: home.as_ref().map(|path| path.to_string_lossy().to_string()),
             }),
+            SpaceAction::Junk {
+                paths,
+                min_age_days,
+                large_bytes,
+                max_entries,
+                max_depth,
+                categories,
+                no_hidden,
+                plan_out,
+                backup,
+                tag,
+                now_ms,
+            } => {
+                if paths.is_empty() {
+                    return Err(error_line("space junk requires at least one --path"));
+                }
+                if *backup && plan_out.is_none() {
+                    return Err(error_line("--backup requires --plan-out"));
+                }
+                if plan_out.is_some() && paths.len() != 1 {
+                    return Err(error_line(
+                        "space junk --plan-out requires exactly one --path",
+                    ));
+                }
+                let large_file_bytes = match large_bytes.as_deref() {
+                    Some(text) => limnium_core::parse_size(text)
+                        .map_err(|error| error_line(&format!("--large-bytes: {error}")))?,
+                    None => limnium_core::junk::DEFAULT_LARGE_FILE_BYTES,
+                };
+                let categories = parse_junk_categories(categories)
+                    .map_err(|error| error_line(&error.to_string()))?;
+                Ok(Request::SpaceJunk {
+                    paths: paths
+                        .iter()
+                        .map(|path| path.to_string_lossy().to_string())
+                        .collect(),
+                    min_age_days: *min_age_days,
+                    large_file_bytes,
+                    max_entries: *max_entries,
+                    max_depth: *max_depth,
+                    categories,
+                    include_hidden: !*no_hidden,
+                    now_ms: *now_ms,
+                    plan: plan_out.is_some(),
+                    backup: *backup,
+                    tag: Some(tag.clone()),
+                })
+            }
         },
         Cmd::Duplicates {
             action: DuplicatesAction::Scan { args },
@@ -3845,6 +3937,13 @@ fn daemon_plan_out_file(cmd: &Cmd) -> Option<(PathBuf, bool)> {
         } => Some((out.clone(), false)),
         Cmd::Duplicates {
             action: DuplicatesAction::Cleanup { out: Some(out), .. },
+        }
+        | Cmd::Space {
+            action:
+                SpaceAction::Junk {
+                    plan_out: Some(out),
+                    ..
+                },
         } => Some((out.clone(), true)),
         _ => None,
     }
@@ -5930,6 +6029,8 @@ fn read_candidate_list(
     Ok(candidates)
 }
 
+static NEXT_PLAN_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn write_plan_file(
     path: &Path,
     plan_value: &serde_json::Value,
@@ -5941,8 +6042,70 @@ fn write_plan_file(
     }
     let text = serde_json::to_string_pretty(plan_value)
         .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
-    std::fs::write(path, text)?;
+    // Atomic replace: write a sibling temp file, then rename over the
+    // destination so a crash never leaves a truncated plan behind.
+    let n = NEXT_PLAN_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = path.file_name().map_or_else(
+        || "plan".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp-{}-{n}", std::process::id()));
+    if let Err(error) = std::fs::write(&tmp_path, text) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error.into());
+    }
+    if let Err(error) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error.into());
+    }
     Ok(())
+}
+
+fn parse_junk_categories(
+    values: &[String],
+) -> Result<Vec<limnium_core::junk::JunkCategory>, limnium_core::VaultError> {
+    let mut categories = Vec::new();
+    for value in values {
+        for part in value.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(category) = limnium_core::junk::JunkCategory::parse(trimmed) else {
+                return Err(limnium_core::VaultError::InvalidInput(format!(
+                    "unknown junk category `{trimmed}` (cache | temp | logs | installer | old_large | empty)"
+                )));
+            };
+            categories.push(category);
+        }
+    }
+    categories.sort();
+    categories.dedup();
+    Ok(categories)
+}
+
+fn junk_options_from_args(
+    min_age_days: u64,
+    large_bytes: Option<&str>,
+    max_entries: Option<usize>,
+    max_depth: Option<usize>,
+    categories: &[String],
+    no_hidden: bool,
+    now_ms: Option<u64>,
+) -> Result<limnium_core::junk::JunkOptions, limnium_core::VaultError> {
+    let large_file_bytes = match large_bytes {
+        Some(text) => parse_size_option(text, "--large-bytes")?,
+        None => limnium_core::junk::DEFAULT_LARGE_FILE_BYTES,
+    };
+    Ok(limnium_core::junk::JunkOptions {
+        now_ms: now_ms.unwrap_or_else(limnium_core::now_ms),
+        min_age_days,
+        large_file_bytes,
+        max_entries,
+        max_depth,
+        categories: parse_junk_categories(categories)?,
+        include_hidden: !no_hidden,
+    })
 }
 
 fn load_cleanup_plan(path: &Path) -> Result<CleanupPlan, limnium_core::VaultError> {
@@ -6075,6 +6238,65 @@ fn space_cmd(vault_dir: &Path, action: SpaceAction, identity: Option<&Path>) -> 
             to_json(limnium_core::libraries::discover_media_libraries_report(
                 &home,
             ))
+        }
+        SpaceAction::Junk {
+            paths,
+            min_age_days,
+            large_bytes,
+            max_entries,
+            max_depth,
+            categories,
+            no_hidden,
+            plan_out,
+            backup,
+            tag,
+            now_ms,
+        } => {
+            if paths.is_empty() {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "space junk requires at least one --path".to_string(),
+                ));
+            }
+            if backup && plan_out.is_none() {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "--backup requires --plan-out".to_string(),
+                ));
+            }
+            if plan_out.is_some() && paths.len() != 1 {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "space junk --plan-out requires exactly one --path".to_string(),
+                ));
+            }
+            let opts = junk_options_from_args(
+                min_age_days,
+                large_bytes.as_deref(),
+                max_entries,
+                max_depth,
+                &categories,
+                no_hidden,
+                now_ms,
+            )?;
+            let report = limnium_core::junk::scan_junk(&paths, &opts)?;
+            if let Some(out) = plan_out.as_deref() {
+                let root = &paths[0];
+                let plan = if backup {
+                    with_existing_vault(vault_dir, false, identity, |vault| {
+                        limnium_core::junk::plan_junk_cleanup(
+                            Some(vault),
+                            root,
+                            &report,
+                            Some(&tag),
+                        )
+                    })?
+                } else {
+                    limnium_core::junk::plan_junk_cleanup(None, root, &report, None)?
+                };
+                let value = serde_json::json!({"report": report, "plan": plan});
+                write_plan_file(out, &value["plan"])?;
+                Ok(value)
+            } else {
+                to_json(report)
+            }
         }
     }
 }
@@ -7635,6 +7857,93 @@ fn print_space_libraries(value: &serde_json::Value) {
     }
 }
 
+fn print_space_junk(value: &serde_json::Value) {
+    let report = value.get("report").unwrap_or(value);
+    let roots = report["roots"].as_array().map_or(&[][..], Vec::as_slice);
+    let roots_text = roots
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("space junk (read-only) · roots: {roots_text}");
+    let total_entries = report["total_entries"].as_u64().unwrap_or(0);
+    println!(
+        "  {} reclaimable in {} entr{} · symlinks skipped {} · truncated {} · depth limited {}",
+        fmt_bytes(report["total_reclaimable_bytes"].as_u64().unwrap_or(0)),
+        total_entries,
+        if total_entries == 1 { "y" } else { "ies" },
+        report["skipped_symlinks"].as_u64().unwrap_or(0),
+        report["truncated"].as_bool().unwrap_or(false),
+        report["depth_limited"].as_bool().unwrap_or(false),
+    );
+    if let Some(categories) = report["categories"].as_array() {
+        for row in categories {
+            let count = row["count"].as_u64().unwrap_or(0);
+            if count == 0 {
+                continue;
+            }
+            println!(
+                "  {:<9} {:>5} entr{}  {}",
+                row["category"].as_str().unwrap_or("?"),
+                count,
+                if count == 1 { "y" } else { "ies" },
+                fmt_bytes(row["bytes"].as_u64().unwrap_or(0)),
+            );
+        }
+    }
+    if let Some(entries) = report["entries"].as_array() {
+        if !entries.is_empty() {
+            println!("entries:");
+            for entry in entries {
+                let display = if roots.len() == 1 {
+                    entry["path"].as_str().unwrap_or("?").to_string()
+                } else {
+                    format!(
+                        "{}/{}",
+                        entry["root"].as_str().unwrap_or("?"),
+                        entry["path"].as_str().unwrap_or("?")
+                    )
+                };
+                let dir = if entry["is_dir"].as_bool().unwrap_or(false) {
+                    " (dir)"
+                } else {
+                    ""
+                };
+                println!(
+                    "  [{:<9}] {:>10}  {}{} — {}",
+                    entry["category"].as_str().unwrap_or("?"),
+                    fmt_bytes(entry["size_bytes"].as_u64().unwrap_or(0)),
+                    display,
+                    dir,
+                    entry["reason"].as_str().unwrap_or(""),
+                );
+            }
+        }
+    }
+    if let Some(issues) = report["issues"].as_array() {
+        if !issues.is_empty() {
+            println!("{} issue(s):", issues.len());
+            for issue in issues.iter().take(10) {
+                println!(
+                    "  · [{}] {}: {}",
+                    issue["kind"].as_str().unwrap_or("?"),
+                    issue["path"].as_str().unwrap_or("?"),
+                    issue["error"].as_str().unwrap_or("?"),
+                );
+            }
+        }
+    }
+    if let Some(plan) = value.get("plan") {
+        println!();
+        print_cleanup_plan(plan);
+        if let Some(plan_id) = plan["plan_id"].as_str() {
+            println!(
+                "review the plan, then run `limnium reclaim execute --plan <file> --confirm {plan_id}` to move these files to Trash (nothing is deleted automatically)"
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn print_reclaim_simulate(value: &serde_json::Value) {
     println!(
@@ -8325,6 +8634,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "space-diff" => print_space_diff(value),
         "space-overview" => print_space_overview(value),
         "space-libraries" => print_space_libraries(value),
+        "space-junk" => print_space_junk(value),
         "reclaim-simulate" => print_reclaim_simulate(value),
         "reclaim-cleanup" => print_reclaim_cleanup(value),
         "reclaim-execute" => print_reclaim_execute(value),
@@ -10118,6 +10428,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             SpaceAction::Snapshot { .. } => "space-snapshot",
             SpaceAction::Overview { .. } => "space-overview",
             SpaceAction::Libraries { .. } => "space-libraries",
+            SpaceAction::Junk { .. } => "space-junk",
         },
         Cmd::Reclaim { action } => match action {
             ReclaimAction::Simulate { .. } => "reclaim-simulate",

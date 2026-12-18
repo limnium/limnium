@@ -23,6 +23,7 @@ pub mod fidelity;
 pub mod http;
 pub mod hydrate;
 mod journal;
+pub mod junk;
 pub mod libraries;
 pub mod locator;
 mod lock;
@@ -110,6 +111,11 @@ pub use error::{Result, VaultError};
 pub use fidelity::{FidelityLossEntry, FidelityReport};
 pub use hydrate::{HydrationCache, HydrationEntry, HydrationStats};
 pub use journal::ChangeJournal;
+pub use junk::{
+    junk_cleanup_candidates, plan_junk_cleanup, scan_junk, JunkCategory, JunkCategorySummary,
+    JunkEntry, JunkIssue, JunkIssueKind, JunkOptions, JunkReport, DEFAULT_LARGE_FILE_BYTES,
+    DEFAULT_MIN_AGE_DAYS, JUNK_PLAN_SELECTOR,
+};
 pub use libraries::{
     discover_media_libraries, discover_media_libraries_report, MediaLibrary, MediaLibraryKind,
     MediaLibraryReport,
