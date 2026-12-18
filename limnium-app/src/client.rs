@@ -1,6 +1,7 @@
 //! Client selection: the real daemon over its IPC socket, with the
 //! sample-data client as the offline fallback.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use limnium_cli::config::DaemonConfig;
@@ -9,10 +10,11 @@ use limnium_cli::ipc::{self, Request};
 use limnium_core::{AnalyzeReport, FileNode, FileVersion, SnapshotEntry};
 
 use crate::model::{
-    policy_info_from_value, schedule_info, Costs, DrillRequest, DuplicatesScanRequest, Evidence,
-    MockClient, NotificationView, Outcome, Policy, PolicyInfo, Provenance, ReclaimRequest,
-    RestoreListing, ReviewCluster, ReviewSummary, ScheduleInfo, Settings, SpaceScanRequest,
-    SpendRow, Variant, VaultClient, VaultStatus,
+    policy_info_from_value, providers_view_from_value, schedule_info, CloudSyncScheduleUpdate,
+    Costs, DrillRequest, DuplicatesScanRequest, Evidence, MockClient, NotificationView, Outcome,
+    Policy, PolicyInfo, Provenance, ProvidersView, ReclaimRequest, RestoreListing, ReviewCluster,
+    ReviewSummary, ScheduleInfo, Settings, SpaceScanRequest, SpendRow, Variant, VaultClient,
+    VaultStatus,
 };
 
 /// Client backed by a running `limniumd`. Every screen is served over
@@ -1062,6 +1064,271 @@ impl VaultClient for DaemonClient {
         }
         #[cfg(not(unix))]
         {
+            None
+        }
+    }
+
+    fn providers_view(&self) -> ProvidersView {
+        #[cfg(unix)]
+        if let Some(value) = self.call(&Request::ProviderList) {
+            return providers_view_from_value(&value);
+        }
+        ProvidersView::default()
+    }
+
+    fn save_provider(
+        &self,
+        endpoint: &limnium_core::provider_route::ProviderEndpoint,
+        allow_archive: bool,
+    ) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let request = Request::ProviderSet {
+                endpoint: Box::new(endpoint.clone()),
+                allow_archive,
+            };
+            match self.request_value(&request)? {
+                Ok(value) => {
+                    let count = value
+                        .get("providers")
+                        .and_then(serde_json::Value::as_array)
+                        .map_or(0, Vec::len);
+                    Some(Outcome::done(format!(
+                        "Provider `{}` saved — {count} configured. Run Test to validate connectivity",
+                        endpoint.id
+                    )))
+                }
+                Err(error) => Some(Outcome::failed(format!("save provider failed: {error}"))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (endpoint, allow_archive);
+            None
+        }
+    }
+
+    fn remove_provider(&self, id: &str) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let request = Request::ProviderRemove { id: id.to_string() };
+            match self.request_value(&request)? {
+                Ok(value) => {
+                    let count = value
+                        .get("providers")
+                        .and_then(serde_json::Value::as_array)
+                        .map_or(0, Vec::len);
+                    Some(Outcome::done(format!(
+                        "Provider `{id}` removed — {count} configured"
+                    )))
+                }
+                Err(error) => Some(Outcome::failed(format!("remove provider failed: {error}"))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+            None
+        }
+    }
+
+    fn test_provider(&self, id: &str, write_probe: bool) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let request = Request::ProviderTest {
+                id: id.to_string(),
+                write_probe,
+            };
+            match self.request_value(&request)? {
+                Ok(value) => {
+                    let ok = value["ok"].as_bool().unwrap_or(false);
+                    let transport = value["transport"].as_str().unwrap_or("?");
+                    let seen = value["objects_seen"].as_u64().unwrap_or(0);
+                    let latency = value["latency_ms"].as_u64().unwrap_or(0);
+                    let warnings: Vec<String> = value["warnings"]
+                        .as_array()
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|item| item.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut message = format!(
+                        "Provider `{id}` {} via {transport} · {seen} object(s) seen · {latency} ms",
+                        if ok { "reachable" } else { "unreachable" }
+                    );
+                    if !warnings.is_empty() {
+                        let _ = write!(message, " · {}", warnings.join("; "));
+                    }
+                    Some(if ok {
+                        Outcome::done(message)
+                    } else {
+                        Outcome::failed(message)
+                    })
+                }
+                Err(error) => Some(Outcome::failed(format!("provider test failed: {error}"))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (id, write_probe);
+            None
+        }
+    }
+
+    fn bootstrap_provider(&self, id: &str, create_bucket: bool) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let request = Request::ProviderBootstrap {
+                id: id.to_string(),
+                create_bucket,
+            };
+            match self.request_value(&request)? {
+                Ok(value) => {
+                    let transport = value["transport"].as_str().unwrap_or("?");
+                    let bucket = value["bucket"].as_str().unwrap_or("?");
+                    let created = value["bucket_created"].as_bool().unwrap_or(false);
+                    let existed = value["bucket_existed"].as_bool().unwrap_or(false);
+                    let existing_objects = value["existing_objects"].as_u64().unwrap_or(0);
+                    let warnings: Vec<String> = value["warnings"]
+                        .as_array()
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|item| item.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut message = format!(
+                        "Bootstrap ok for `{id}` ({transport} {bucket}) — {} · {existing_objects} existing object(s)",
+                        if created {
+                            "created"
+                        } else if existed {
+                            "exists"
+                        } else {
+                            "present"
+                        }
+                    );
+                    if !warnings.is_empty() {
+                        let _ = write!(message, " · {}", warnings.join("; "));
+                    }
+                    Some(Outcome::done(message))
+                }
+                Err(error) => Some(Outcome::failed(format!(
+                    "provider bootstrap failed: {error}"
+                ))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (id, create_bucket);
+            None
+        }
+    }
+
+    fn cloud_sync(
+        &self,
+        dry_run: bool,
+        providers: &[String],
+        resume: bool,
+        allow_archive: bool,
+        max_objects: Option<usize>,
+    ) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let request = Request::CloudSync {
+                providers: providers.to_vec(),
+                dry_run,
+                resume: Some(resume),
+                allow_archive,
+                max_objects,
+            };
+            match self.request_value(&request)? {
+                Ok(value) => {
+                    let planned = value["replicas_planned"].as_u64().unwrap_or(0);
+                    let written = value["replicas_written"].as_u64().unwrap_or(0);
+                    let skipped = value["replicas_skipped"].as_u64().unwrap_or(0);
+                    let deferred = value["replicas_deferred"].as_u64().unwrap_or(0);
+                    let bytes = value["bytes_written"].as_u64().unwrap_or(0);
+                    let planned_bytes = value["bytes_planned"].as_u64().unwrap_or(0);
+                    let cost = value["cost_preview_total_usd"].as_f64().unwrap_or(0.0);
+                    let failures = value["failures"].as_array().map_or(0, Vec::len);
+                    let complete = value["complete"].as_bool().unwrap_or(false);
+                    if dry_run {
+                        Some(Outcome::done(format!(
+                            "Dry run: {planned} slab upload(s) planned · {} · projected ${cost:.4} — nothing uploaded",
+                            crate::geometry::fmt_bytes(planned_bytes)
+                        )))
+                    } else if complete {
+                        Some(Outcome::done(format!(
+                            "Cloud sync complete: {written} uploaded, {skipped} skipped, {deferred} deferred · {} · projected ${cost:.4}",
+                            crate::geometry::fmt_bytes(bytes)
+                        )))
+                    } else {
+                        let first_failure = value["failures"]
+                            .as_array()
+                            .and_then(|list| list.first())
+                            .map(|failure| {
+                                format!(
+                                    "{} on {}: {}",
+                                    failure["slab"].as_str().unwrap_or("?"),
+                                    failure["provider"].as_str().unwrap_or("?"),
+                                    failure["error"].as_str().unwrap_or("?")
+                                )
+                            })
+                            .unwrap_or_default();
+                        let detail = if first_failure.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · first failure: {first_failure}")
+                        };
+                        Some(Outcome::failed(format!(
+                            "Cloud sync incomplete: {failures} failure(s), {written} uploaded, {deferred} deferred{detail}"
+                        )))
+                    }
+                }
+                Err(error) => Some(Outcome::failed(format!("cloud sync failed: {error}"))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dry_run, providers, resume, allow_archive, max_objects);
+            None
+        }
+    }
+
+    fn set_cloud_sync_schedule(&self, update: &CloudSyncScheduleUpdate) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let request = Request::CloudSyncSchedule {
+                enabled: update.enabled,
+                providers: update.providers.clone(),
+                max_objects_per_run: update.max_objects_per_run,
+                bytes_per_second: update.bytes_per_second,
+                resume: Some(update.resume),
+                allow_archive: Some(update.allow_archive),
+            };
+            match self.schedule_request(&request)? {
+                Ok(cfg) => Some(Outcome::done(match &cfg.cloud_sync {
+                    Some(schedule) if schedule.enabled => {
+                        if schedule.providers.is_empty() {
+                            "Cloud sync schedule disabled".to_string()
+                        } else {
+                            format!(
+                                "Cloud sync scheduled after snapshots: provider(s) {}",
+                                schedule.providers.join(", ")
+                            )
+                        }
+                    }
+                    _ => "Cloud sync schedule disabled".to_string(),
+                })),
+                Err(error) => Some(Outcome::failed(format!(
+                    "update cloud sync schedule failed: {error}"
+                ))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = update;
             None
         }
     }

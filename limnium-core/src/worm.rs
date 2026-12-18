@@ -1725,6 +1725,12 @@ impl WormUploadContext {
                      enforce Object Lock"
                 )));
             }
+            ProviderTransport::WebDav(_) => {
+                return Err(VaultError::PolicyRefused(format!(
+                    "provider `{provider_id}` uses the WebDAV transport and cannot \
+                     enforce Object Lock"
+                )));
+            }
         }
         let record = self.ledger.lock_with_signer(
             &self.policy,

@@ -1152,15 +1152,20 @@ fn xml_escape(input: &str) -> String {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
         202 => "Accepted",
         204 => "No Content",
         206 => "Partial Content",
+        207 => "Multi-Status",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         416 => "Range Not Satisfiable",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Status",
     }
@@ -1204,4 +1209,410 @@ fn respond_head(
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
     stream.flush()
+}
+
+// ---------------------------------------------------------------------------
+// Local mock WebDAV server (#105, GUI provider onboarding tests)
+// ---------------------------------------------------------------------------
+
+struct MockDavState {
+    base_prefix: String,
+    expected_auth: String,
+    collections: BTreeSet<String>,
+    objects: BTreeMap<String, Vec<u8>>,
+    requests: Vec<RecordedRequest>,
+    fail_next: VecDeque<u16>,
+    listing_disabled: bool,
+}
+
+/// Handle to a running mock `WebDAV` server (std TCP only).
+///
+/// Serves `PROPFIND` (Depth 0/1), `PUT`, ranged/full `GET`, `HEAD`,
+/// `DELETE`, `MKCOL`, and `OPTIONS` under a `/dav` base path with
+/// Basic auth. Records every request so tests can assert method,
+/// path, auth header, and body shape. `disable_propfind()` returns 405
+/// for listing (HEAD-fallback tests) and `fail_next()` injects status
+/// failures for retry tests.
+#[derive(Clone)]
+pub struct MockWebDav {
+    endpoint: String,
+    state: Arc<Mutex<MockDavState>>,
+}
+
+impl MockWebDav {
+    pub fn start() -> Self {
+        Self::start_with_auth("davuser", "davsecret")
+    }
+
+    pub fn start_with_auth(username: &str, password: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock dav");
+        let addr = listener.local_addr().expect("mock dav addr");
+        let state = Arc::new(Mutex::new(MockDavState {
+            base_prefix: "/dav".to_string(),
+            expected_auth: format!(
+                "Basic {}",
+                mock_base64_encode(format!("{username}:{password}").as_bytes())
+            ),
+            collections: BTreeSet::new(),
+            objects: BTreeMap::new(),
+            requests: Vec::new(),
+            fail_next: VecDeque::new(),
+            listing_disabled: false,
+        }));
+        let thread_state = Arc::clone(&state);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let state = Arc::clone(&thread_state);
+                thread::spawn(move || {
+                    let _ = handle_dav_connection(stream, &state);
+                });
+            }
+        });
+        Self {
+            endpoint: format!("http://{addr}/dav"),
+            state,
+        }
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// The exact `Authorization` header the mock expects (for request
+    /// shape assertions in tests).
+    pub fn auth_header(&self) -> String {
+        self.state
+            .lock()
+            .expect("mock dav state")
+            .expected_auth
+            .clone()
+    }
+
+    pub fn create_collection(&self, path: &str) {
+        let mut state = self.state.lock().expect("mock dav state");
+        insert_dav_parents(&mut state.collections, path);
+    }
+
+    pub fn collection_exists(&self, path: &str) -> bool {
+        let path = path.trim_matches('/');
+        path.is_empty()
+            || self
+                .state
+                .lock()
+                .expect("mock dav state")
+                .collections
+                .contains(path)
+    }
+
+    pub fn disable_propfind(&self) {
+        self.state.lock().expect("mock dav state").listing_disabled = true;
+    }
+
+    pub fn put_object(&self, key: &str, bytes: &[u8]) {
+        let mut state = self.state.lock().expect("mock dav state");
+        let key = key.trim_matches('/').to_string();
+        insert_dav_parents(&mut state.collections, &key);
+        state.objects.insert(key, bytes.to_vec());
+    }
+
+    pub fn get_object(&self, key: &str) -> Option<Vec<u8>> {
+        self.state
+            .lock()
+            .expect("mock dav state")
+            .objects
+            .get(key.trim_matches('/'))
+            .cloned()
+    }
+
+    pub fn object_keys(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("mock dav state")
+            .objects
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn remove_object(&self, key: &str) {
+        self.state
+            .lock()
+            .expect("mock dav state")
+            .objects
+            .remove(key.trim_matches('/'));
+    }
+
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.state.lock().expect("mock dav state").requests.clone()
+    }
+
+    pub fn reset_requests(&self) {
+        self.state.lock().expect("mock dav state").requests.clear();
+    }
+
+    pub fn request_count(&self, method: &str) -> usize {
+        self.state
+            .lock()
+            .expect("mock dav state")
+            .requests
+            .iter()
+            .filter(|request| request.method.eq_ignore_ascii_case(method))
+            .count()
+    }
+
+    pub fn fail_next(&self, status: u16, count: usize) {
+        let mut state = self.state.lock().expect("mock dav state");
+        for _ in 0..count {
+            state.fail_next.push_back(status);
+        }
+    }
+}
+
+fn insert_dav_parents(collections: &mut BTreeSet<String>, path: &str) {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut partial = String::new();
+    for segment in trimmed.split('/').filter(|segment| !segment.is_empty()) {
+        if !partial.is_empty() {
+            partial.push('/');
+        }
+        partial.push_str(segment);
+        collections.insert(partial.clone());
+    }
+}
+
+fn mock_base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(ALPHABET[(b0 >> 2) as usize] as char);
+        out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(b2 & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn dav_encode_segment(segment: &str) -> String {
+    let mut out = String::new();
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn dav_encode_path(path: &str) -> String {
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(dav_encode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn handle_dav_connection(
+    mut stream: TcpStream,
+    state: &Arc<Mutex<MockDavState>>,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let request = read_request(&mut stream)?;
+    let Some(request) = request else {
+        return Ok(());
+    };
+    let mut state = state.lock().expect("mock dav state");
+    state.requests.push(request.clone());
+    if let Some(status) = state.fail_next.pop_front() {
+        return respond(&mut stream, status, vec![], b"injected failure");
+    }
+    if request.authorization.as_deref() != Some(state.expected_auth.as_str()) {
+        return respond(
+            &mut stream,
+            401,
+            vec![(
+                "WWW-Authenticate".to_string(),
+                "Basic realm=\"mockdav\"".to_string(),
+            )],
+            b"authentication required",
+        );
+    }
+    let base_prefix = state.base_prefix.clone();
+    let Some(relative) = dav_relative_path(&request.path, &base_prefix) else {
+        return respond(&mut stream, 404, vec![], b"not under base path");
+    };
+    let trailing = request.path.ends_with('/');
+    dispatch_dav(&mut stream, &mut state, &request, &relative, trailing)
+}
+
+fn dav_relative_path(path: &str, base_prefix: &str) -> Option<String> {
+    let rest = if path == base_prefix {
+        ""
+    } else {
+        path.strip_prefix(&format!("{base_prefix}/"))?
+    };
+    Some(rest.trim_matches('/').to_string())
+}
+
+#[allow(clippy::too_many_lines)]
+fn dispatch_dav(
+    stream: &mut TcpStream,
+    state: &mut MockDavState,
+    request: &RecordedRequest,
+    relative: &str,
+    _trailing: bool,
+) -> std::io::Result<()> {
+    match request.method.as_str() {
+        "OPTIONS" => {
+            let headers = vec![
+                (
+                    "Allow".to_string(),
+                    "OPTIONS, GET, HEAD, PROPFIND, PUT, DELETE, MKCOL".to_string(),
+                ),
+                ("DAV".to_string(), "1".to_string()),
+            ];
+            respond(stream, 200, headers, b"")
+        }
+        "PUT" => {
+            if relative.is_empty() {
+                return respond(stream, 400, vec![], b"cannot PUT a collection");
+            }
+            let key = relative.to_string();
+            insert_dav_parents(&mut state.collections, &key);
+            state.objects.insert(key, request.body.clone());
+            respond(stream, 201, vec![], b"")
+        }
+        "GET" | "HEAD" => {
+            let is_head = request.method == "HEAD";
+            let Some(bytes) = state.objects.get(relative).cloned() else {
+                return if is_head {
+                    respond_head(stream, 404, 0, vec![])
+                } else {
+                    respond(stream, 404, vec![], b"not found")
+                };
+            };
+            if let Some(range) = request.range.as_deref() {
+                let Some((start, end)) = parse_range(range, bytes.len() as u64) else {
+                    return respond(
+                        stream,
+                        416,
+                        vec![(
+                            "Content-Range".to_string(),
+                            format!("bytes */{}", bytes.len()),
+                        )],
+                        b"",
+                    );
+                };
+                let slice = &bytes[start as usize..=end as usize];
+                let headers = vec![(
+                    "Content-Range".to_string(),
+                    format!("bytes {start}-{end}/{}", bytes.len()),
+                )];
+                if is_head {
+                    return respond_head(stream, 206, slice.len(), headers);
+                }
+                return respond(stream, 206, headers, slice);
+            }
+            if is_head {
+                respond_head(stream, 200, bytes.len(), vec![])
+            } else {
+                respond(stream, 200, vec![], &bytes)
+            }
+        }
+        "DELETE" => {
+            if state.objects.remove(relative).is_some() {
+                respond(stream, 204, vec![], b"")
+            } else {
+                respond(stream, 404, vec![], b"not found")
+            }
+        }
+        "MKCOL" => {
+            if relative.is_empty() || state.collections.contains(relative) {
+                return respond(stream, 405, vec![], b"already exists");
+            }
+            let key = relative.to_string();
+            insert_dav_parents(&mut state.collections, &key);
+            respond(stream, 201, vec![], b"")
+        }
+        "PROPFIND" => {
+            if state.listing_disabled {
+                return respond(
+                    stream,
+                    405,
+                    vec![("Allow".to_string(), "OPTIONS, GET, HEAD".to_string())],
+                    b"PROPFIND not supported",
+                );
+            }
+            if !relative.is_empty() && !state.collections.contains(relative) {
+                return respond(stream, 404, vec![], b"collection not found");
+            }
+            let depth = request.header("depth").unwrap_or("1").trim().to_string();
+            let body = dav_multistatus(state, &state.base_prefix, relative, &depth);
+            respond(
+                stream,
+                207,
+                vec![("Content-Type".to_string(), "application/xml".to_string())],
+                body.as_bytes(),
+            )
+        }
+        _ => respond(stream, 405, vec![], b"method not allowed by mock dav"),
+    }
+}
+
+fn dav_multistatus(state: &MockDavState, base_prefix: &str, relative: &str, depth: &str) -> String {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n",
+    );
+    let self_href = if relative.is_empty() {
+        format!("{base_prefix}/")
+    } else {
+        format!("{base_prefix}/{}/", dav_encode_path(relative))
+    };
+    xml.push_str("<D:response><D:href>");
+    xml.push_str(&xml_escape(&self_href));
+    xml.push_str("</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype><D:getcontentlength>0</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\n");
+    if depth != "0" {
+        for (key, bytes) in &state.objects {
+            let parent = key.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if parent != relative {
+                continue;
+            }
+            let href = format!("{base_prefix}/{}", dav_encode_path(key));
+            let _ = writeln!(
+                xml,
+                "<D:response><D:href>{}</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>{}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                xml_escape(&href),
+                bytes.len()
+            );
+        }
+        for collection in &state.collections {
+            let parent = collection.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if parent != relative || collection == relative {
+                continue;
+            }
+            let href = format!("{base_prefix}/{}/", dav_encode_path(collection));
+            let _ = writeln!(
+                xml,
+                "<D:response><D:href>{}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                xml_escape(&href)
+            );
+        }
+    }
+    xml.push_str("</D:multistatus>\n");
+    xml
 }

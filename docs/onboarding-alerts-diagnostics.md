@@ -66,10 +66,11 @@ in `limnium-cli/src/setup.rs` — the same code paths `limnium init`,
      `signing_key` in `daemon.json`.
    * Key actions are direct (like the CLI's excluded `init`/`key`
      commands); restart `limniumd` after changing keys.
-5. **Cloud providers** — honest placeholder: shows the configured
-   provider count and explains that provider endpoint setup is not in
-   this wizard yet (CLI: `limnium provider add …`). Continue is always
-   allowed; local vaults need zero providers.
+5. **Cloud providers** — honest placeholder in the wizard: shows the
+   configured provider count and points at provider endpoint setup in
+   **Settings → Provider setup** (add/edit/test/bootstrap/sync/schedule
+   over daemon IPC) or the CLI (`limnium provider add …`). Continue is
+   always allowed; local vaults need zero providers.
 6. **Finish** — summary (vault, readiness, sources, RPO, encryption)
    plus an honest offline banner when `limniumd` is not running;
    Finish persists completion and lands on Overview.
@@ -266,8 +267,9 @@ paths already cover the functional acceptance.
   error text.
 * **Webhook TLS** — plain `http://` only in-process (existing HTTP
   primitive); use a local relay/reverse proxy for HTTPS endpoints.
-* **Providers step** — placeholder only; cloud provider endpoint setup
-  remains CLI (`limnium provider add …`).
+* **Providers step** — placeholder only in the wizard; full provider
+  setup lives in Settings → Provider setup (daemon IPC) and the CLI
+  (`limnium provider add/test/bootstrap/sync/remove`, `--daemon` parity).
 * **Crash reporting** — consent toggle + scope documented; no uploader
   exists in this build (by design: nothing is uploaded without an
   explicit future opt-in uploader).

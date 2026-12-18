@@ -381,8 +381,44 @@ projected upload cost first, resumes from remote objects after a crash,
 and reports per-slab failures. Archive classes (`--s3-object-class
 GLACIER|DEEP_ARCHIVE`) use journaled `RestoreObject` + `HeadObject`
 polling before ranged GETs. `https://` endpoints require TLS
-termination in a local proxy/gateway in this pass (documented gap).
-Details and examples: [`docs/providers.md`](docs/providers.md).
+termination in a local proxy/gateway in this pass (documented gap:
+there is no pure-Rust/no-C TLS client path with the existing
+dependency set — `rustls` in the lockfile is app-only via GPUI and uses
+the C/assembly `ring` provider). Details and examples:
+[`docs/providers.md`](docs/providers.md).
+
+### WebDAV providers and Settings provider setup (#105, #90)
+
+Self-hosted NAS/WebDAV collections are a first-class opt-in provider
+transport (pure Rust over the std HTTP/1.1 client, no new dependencies,
+no C): Basic auth from environment variable names or an INI credentials
+file (only references are stored; resolved credentials are redacted),
+`PUT`/whole+ranged `GET`/`HEAD`/`DELETE`, `PROPFIND` listing with a
+`HEAD` probe fallback for servers that refuse PROPFIND, idempotent
+`MKCOL` collection bootstrap, bounded retries, and the same
+sync/placement/routing/restore/cost-preview path as S3.
+
+```sh
+limnium provider setup --id nas \
+  --webdav-url http://127.0.0.1:8080/dav --webdav-prefix limnium/slabs/ \
+  --webdav-username-env WEBDAV_USERNAME --webdav-password-env WEBDAV_PASSWORD \
+  --create-bucket --write-probe --schedule
+# Or add step by step:
+limnium provider add --id nas --webdav-url http://127.0.0.1:8080/dav \
+  --webdav-prefix limnium/slabs/ --webdav-credentials-file ~/.config/limnium/webdav.credentials
+limnium provider test --id nas --write-probe
+limnium provider bootstrap --id nas --create-bucket
+limnium provider sync --providers nas --dry-run
+```
+
+The GPUI app's **Settings → Provider setup** card adds/edits/tests/
+bootstraps/syncs/schedules/removes providers entirely over daemon IPC
+(`ProviderList`, `ProviderSet`, `ProviderRemove`, `ProviderTest`,
+`ProviderBootstrap`, `CloudSync`, `CloudSyncSchedule`), with credential
+fields restricted to env var names / credentials-file paths and
+validation errors as toasts. CLI parity: `limnium --daemon provider …`.
+SFTP/SSH and the OAuth consumer backends (Dropbox, Google Drive,
+OneDrive) remain tracked in #105 (see `docs/providers.md`).
 
 ### Ransomware detection, WORM/Object Lock, and holds (#115)
 

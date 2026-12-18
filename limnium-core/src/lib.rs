@@ -47,6 +47,7 @@ pub mod vault;
 pub mod vault_config;
 pub mod vaultkeys;
 pub mod webdav;
+pub mod webdav_client;
 pub mod worm;
 
 pub use agent::{run_agent, AgentOptions, AgentReport};
@@ -143,6 +144,10 @@ pub use vault_config::{
     EncryptionProfile, LocatorClass, VaultConfig, DEFAULT_BAND_TARGET_BYTES, VAULT_CONFIG_FILE,
 };
 pub use webdav::WebDavBridge;
+pub use webdav_client::{
+    WebDavClient, WebDavCredentialRef, WebDavCredentials, WebDavError, WebDavObjectInfo,
+    WebDavTransport,
+};
 pub use worm::{
     audit_vault as worm_audit, verify_vault_chain, ChainVerification, ChainVerifyOptions,
     LockedObject, MockWormStore, S3WormStore, WormAuditEntry, WormAuditReport, WormLedger,

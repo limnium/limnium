@@ -228,6 +228,42 @@ struct S3AddArgs {
     restore_poll_interval_ms: Option<u64>,
 }
 
+/// `WebDAV` provider transport options shared by `provider add`, `provider
+/// setup` (#105).
+#[derive(Clone, Debug, Default, clap::Args)]
+#[allow(clippy::struct_field_names)]
+struct WebDavAddArgs {
+    /// `WebDAV` endpoint base URL (`http://host:port[/dav]`; HTTPS
+    /// terminates at a local proxy).
+    #[arg(long = "webdav-url")]
+    webdav_url: Option<String>,
+    /// Key prefix inside the `WebDAV` collection (e.g. `limnium/slabs/`).
+    #[arg(long = "webdav-prefix")]
+    webdav_prefix: Option<String>,
+    /// Environment variable holding the `WebDAV` user name
+    /// (default `WEBDAV_USERNAME`).
+    #[arg(long = "webdav-username-env")]
+    webdav_username_env: Option<String>,
+    /// Environment variable holding the `WebDAV` password
+    /// (default `WEBDAV_PASSWORD`).
+    #[arg(long = "webdav-password-env")]
+    webdav_password_env: Option<String>,
+    /// INI credentials file with `[profile]` username/password keys
+    /// (only the path is stored).
+    #[arg(long = "webdav-credentials-file")]
+    webdav_credentials_file: Option<PathBuf>,
+    /// Profile inside `--webdav-credentials-file`
+    /// (default `default`/`WEBDAV_PROFILE`).
+    #[arg(long = "webdav-credentials-profile")]
+    webdav_credentials_profile: Option<String>,
+    /// Attempts per request for retryable failures (default 3).
+    #[arg(long = "webdav-max-attempts")]
+    webdav_max_attempts: Option<u32>,
+    /// Base retry delay in milliseconds (default 200).
+    #[arg(long = "webdav-retry-delay-ms")]
+    webdav_retry_delay_ms: Option<u64>,
+}
+
 #[derive(Clone, Subcommand)]
 enum ProviderAction {
     /// Add or replace a provider endpoint in `<vault>/providers.json`.
@@ -252,9 +288,17 @@ enum ProviderAction {
         allow_archive: bool,
         #[command(flatten)]
         s3: S3AddArgs,
+        #[command(flatten)]
+        webdav: WebDavAddArgs,
     },
     /// List configured providers, read counters, and the egress ledger.
     List,
+    /// Remove a provider endpoint from `<vault>/providers.json`.
+    Remove {
+        /// Provider id from providers.json.
+        #[arg(long)]
+        id: String,
+    },
     /// Copy every slab to the listed providers and write provider
     /// replica locators into the vault index.
     Place {
@@ -323,6 +367,8 @@ enum ProviderAction {
         storage_class: Option<String>,
         #[command(flatten)]
         s3: S3AddArgs,
+        #[command(flatten)]
+        webdav: WebDavAddArgs,
         /// Create the bucket if it does not exist.
         #[arg(long)]
         create_bucket: bool,
@@ -1635,7 +1681,6 @@ fn run_cli() -> ExitCode {
                 | Cmd::Rewrap
                 | Cmd::Retention { .. }
                 | Cmd::Providers(_)
-                | Cmd::Provider { .. }
                 | Cmd::Serve { .. }
                 | Cmd::Agent { .. }
                 | Cmd::Gc { .. }
@@ -2755,12 +2800,97 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             event.as_deref(),
         )
         .map_err(|message| error_line(&message)),
+        Cmd::Provider { action } => provider_daemon_request(action),
         Cmd::Policy { action } => policy_daemon_request(action),
         Cmd::Hold { action } => {
             hold_daemon_request(action.as_ref()).map_err(|message| error_line(&message))
         }
         Cmd::Worm { .. } => Err(error_text(i18n_keys::CLI_ERROR_WORM_DAEMON)),
         _ => Err(error_text(i18n_keys::CLI_ERROR_NO_DAEMON_ENDPOINT)),
+    }
+}
+
+/// Map `limnium --daemon provider ...` onto the daemon IPC provider
+/// requests (#90): add/edit → `ProviderSet`, test, bootstrap, sync.
+fn provider_daemon_request(action: &ProviderAction) -> Result<Request, String> {
+    match action {
+        ProviderAction::Add {
+            id,
+            dir,
+            url,
+            latency_ms,
+            storage_class,
+            allow_archive,
+            s3,
+            webdav,
+        } => {
+            let class = storage_class
+                .as_deref()
+                .map(|text| {
+                    limnium_core::cost::StorageClass::parse(text).ok_or_else(|| {
+                        format!(
+                            "error: unknown storage class `{text}` (hot | warm | cold)"
+                        )
+                    })
+                })
+                .transpose()?;
+            let transport = build_provider_transport(
+                id,
+                dir.as_deref(),
+                url.as_deref(),
+                s3,
+                webdav,
+            )
+            .map_err(|error| format!("error: {error}"))?;
+            Ok(Request::ProviderSet {
+                endpoint: Box::new(limnium_core::provider_route::ProviderEndpoint {
+                    id: id.clone(),
+                    transport,
+                    latency_ms: latency_ms.unwrap_or(0),
+                    storage_class: class,
+                }),
+                allow_archive: *allow_archive,
+            })
+        }
+        ProviderAction::List => Ok(Request::ProviderList),
+        ProviderAction::Remove { id } => Ok(Request::ProviderRemove { id: id.clone() }),
+        ProviderAction::Test { id, write_probe } => Ok(Request::ProviderTest {
+            id: id.clone(),
+            write_probe: *write_probe,
+        }),
+        ProviderAction::Bootstrap { id, create_bucket } => Ok(Request::ProviderBootstrap {
+            id: id.clone(),
+            create_bucket: *create_bucket,
+        }),
+        ProviderAction::Sync {
+            providers,
+            dry_run,
+            no_resume,
+            allow_archive,
+            max_objects,
+            bytes_per_second,
+        } => {
+            if bytes_per_second.is_some() {
+                return Err(
+                    "error: --bytes-per-second is not supported over daemon IPC; run without --daemon"
+                        .to_string(),
+                );
+            }
+            Ok(Request::CloudSync {
+                providers: providers.clone(),
+                dry_run: *dry_run,
+                resume: Some(!*no_resume),
+                allow_archive: *allow_archive,
+                max_objects: *max_objects,
+            })
+        }
+        ProviderAction::Place { .. } => Err(
+            "error: provider place has no daemon endpoint — run it without --daemon".to_string(),
+        ),
+        ProviderAction::Setup { .. } => Err(
+            "error: provider setup is not supported over --daemon — run it without --daemon, or use provider add/test/bootstrap/sync with --daemon"
+                .to_string(),
+        ),
     }
 }
 
@@ -3717,16 +3847,22 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             storage_class,
             allow_archive,
             s3,
+            webdav,
         } => provider_add_cmd(
             vault_dir,
             &id,
             dir.as_deref(),
             url.as_deref(),
             &s3,
+            &webdav,
             latency_ms.unwrap_or(0),
             storage_class.as_deref(),
             allow_archive,
         ),
+        ProviderAction::Remove { id } => with_vault(vault_dir, |vault| -> CmdResult {
+            let config = limnium_core::cloud::remove_provider_endpoint(vault, &id)?;
+            to_json(config)
+        }),
         ProviderAction::List => with_vault(vault_dir, |vault| -> CmdResult {
             let config = vault.provider_config()?;
             let stats = vault.provider_stats();
@@ -3831,6 +3967,7 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             latency_ms,
             storage_class,
             s3,
+            webdav,
             create_bucket,
             no_test,
             no_sync,
@@ -3842,7 +3979,8 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             max_objects,
             bytes_per_second,
         } => {
-            let transport = build_provider_transport(&id, dir.as_deref(), url.as_deref(), &s3)?;
+            let transport =
+                build_provider_transport(&id, dir.as_deref(), url.as_deref(), &s3, &webdav)?;
             let latency = latency_ms.unwrap_or(0);
             with_vault(vault_dir, |vault| -> CmdResult {
                 let config = apply_provider_endpoint(
@@ -4022,18 +4160,61 @@ fn build_s3_transport(
     )))
 }
 
+fn build_webdav_transport(
+    webdav: &WebDavAddArgs,
+) -> Result<Option<limnium_core::provider_route::ProviderTransport>, limnium_core::VaultError> {
+    use limnium_core::webdav_client::{
+        WebDavCredentialRef, WebDavTransport, DEFAULT_MAX_ATTEMPTS, DEFAULT_RETRY_DELAY_MS,
+    };
+    let Some(endpoint) = &webdav.webdav_url else {
+        return Ok(None);
+    };
+    let mut credentials = WebDavCredentialRef::default();
+    if let Some(env) = &webdav.webdav_username_env {
+        credentials.username_env.clone_from(env);
+    }
+    if let Some(env) = &webdav.webdav_password_env {
+        credentials.password_env.clone_from(env);
+    }
+    credentials
+        .credentials_file
+        .clone_from(&webdav.webdav_credentials_file);
+    credentials
+        .profile
+        .clone_from(&webdav.webdav_credentials_profile);
+    let transport = WebDavTransport {
+        endpoint: endpoint.clone(),
+        prefix: webdav.webdav_prefix.clone().unwrap_or_default(),
+        credentials,
+        max_attempts: webdav.webdav_max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS),
+        retry_delay_ms: webdav
+            .webdav_retry_delay_ms
+            .unwrap_or(DEFAULT_RETRY_DELAY_MS),
+    };
+    transport.validate().map_err(|error| {
+        limnium_core::VaultError::Corrupt(format!("invalid WebDAV transport: {error}"))
+    })?;
+    Ok(Some(
+        limnium_core::provider_route::ProviderTransport::WebDav(transport),
+    ))
+}
+
 fn build_provider_transport(
     _id: &str,
     dir: Option<&Path>,
     url: Option<&str>,
     s3: &S3AddArgs,
+    webdav: &WebDavAddArgs,
 ) -> Result<limnium_core::provider_route::ProviderTransport, limnium_core::VaultError> {
     let s3_transport = build_s3_transport(s3)?;
-    match (dir, url, s3_transport) {
-        (Some(root), None, None) => Ok(limnium_core::provider_route::ProviderTransport::LocalDir {
-            root: root.to_path_buf(),
-        }),
-        (None, Some(base_url), None) => {
+    let webdav_transport = build_webdav_transport(webdav)?;
+    match (dir, url, s3_transport, webdav_transport) {
+        (Some(root), None, None, None) => {
+            Ok(limnium_core::provider_route::ProviderTransport::LocalDir {
+                root: root.to_path_buf(),
+            })
+        }
+        (None, Some(base_url), None, None) => {
             if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
                 return Err(limnium_core::VaultError::Corrupt(format!(
                     "provider URL must start with http://: {base_url}"
@@ -4043,9 +4224,10 @@ fn build_provider_transport(
                 base_url: base_url.to_string(),
             })
         }
-        (None, None, Some(transport)) => Ok(transport),
+        (None, None, Some(transport), None) | (None, None, None, Some(transport)) => Ok(transport),
         _ => Err(limnium_core::VaultError::Corrupt(
-            "provider needs exactly one of --dir, --url, or --s3-endpoint/--bucket".to_string(),
+            "provider needs exactly one of --dir, --url, --s3-endpoint/--bucket, or --webdav-url"
+                .to_string(),
         )),
     }
 }
@@ -4067,29 +4249,13 @@ fn apply_provider_endpoint(
             })
         })
         .transpose()?;
-    let cost = limnium_core::cost::CostConfig::load(vault.dir())?;
-    if cost.price_book().provider(id).is_none() {
-        return Err(limnium_core::VaultError::Corrupt(format!(
-            "unknown provider `{id}`: add a price row to cost.json first"
-        )));
-    }
-    let mut config = vault.provider_config()?;
-    config.providers.retain(|endpoint| endpoint.id != id);
-    config
-        .providers
-        .push(limnium_core::provider_route::ProviderEndpoint {
-            id: id.to_string(),
-            transport,
-            latency_ms,
-            storage_class: class,
-        });
-    config.providers.sort_by(|a, b| a.id.cmp(&b.id));
-    if allow_archive {
-        config.allow_archive = true;
-    }
-    config.validate()?;
-    vault.set_provider_config(&config)?;
-    Ok(config)
+    let endpoint = limnium_core::provider_route::ProviderEndpoint {
+        id: id.to_string(),
+        transport,
+        latency_ms,
+        storage_class: class,
+    };
+    limnium_core::cloud::set_provider_endpoint(vault, endpoint, allow_archive)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4099,11 +4265,12 @@ fn provider_add_cmd(
     dir: Option<&Path>,
     url: Option<&str>,
     s3: &S3AddArgs,
+    webdav: &WebDavAddArgs,
     latency_ms: u32,
     storage_class: Option<&str>,
     allow_archive: bool,
 ) -> CmdResult {
-    let transport = build_provider_transport(id, dir, url, s3)?;
+    let transport = build_provider_transport(id, dir, url, s3, webdav)?;
     with_vault(vault_dir, |vault| -> CmdResult {
         let config = apply_provider_endpoint(
             vault,
@@ -6674,6 +6841,7 @@ fn print_bootstrap_report(value: &serde_json::Value) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn print_provider(value: &serde_json::Value) {
     if value.get("slabs_total").is_some() && value.get("metadata_policy").is_some() {
         print_cloud_sync_report(value);
@@ -6738,6 +6906,12 @@ fn print_provider(value: &serde_json::Value) {
                             s3["prefix"].as_str().unwrap_or(""),
                             s3["region"].as_str().unwrap_or("?"),
                         )
+                    } else if let Some(webdav) = transport.get("webdav") {
+                        format!(
+                            "webdav {} (prefix {})",
+                            webdav["endpoint"].as_str().unwrap_or("?"),
+                            webdav["prefix"].as_str().unwrap_or(""),
+                        )
                     } else {
                         "?".to_string()
                     }
@@ -6750,6 +6924,26 @@ fn print_provider(value: &serde_json::Value) {
                 fmt_bytes(stats["bytes_fetched"].as_u64().unwrap_or(0)),
                 fmt_bytes(stats["bytes_written"].as_u64().unwrap_or(0)),
                 stats["failures"].as_u64().unwrap_or(0),
+            );
+        }
+        if let Some(cloud) = value.get("cloud_sync").filter(|cloud| !cloud.is_null()) {
+            let ids = cloud["providers"]
+                .as_array()
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(|id| id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            println!(
+                "cloud sync schedule: {} · providers {}",
+                if cloud["enabled"].as_bool().unwrap_or(false) {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                ids
             );
         }
         return;

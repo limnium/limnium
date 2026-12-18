@@ -32,6 +32,7 @@ use crate::ratelimit::{RateLimitConfig, RateLimiter, TransferDirection};
 use crate::s3::{RestoreProgress, S3Client, S3Error, S3ObjectInfo, S3Transport};
 use crate::tier::RetrievalTier;
 use crate::vault::Vault;
+use crate::webdav_client::{WebDavClient, WebDavError, WebDavTransport};
 use crate::worm::{WormObjectKind, WormUploadContext};
 
 /// Provider configuration file inside the vault directory.
@@ -58,6 +59,10 @@ pub enum ProviderTransport {
     /// S3-compatible object store (AWS S3, B2, R2, `MinIO`, Ceph RGW,
     /// Garage): SigV4-signed list/put/ranged-get/delete (#89).
     S3(S3Transport),
+    /// `WebDAV` collection (/self-hosted NAS target): Basic-auth
+    /// list/put/ranged-get/delete (#105).
+    #[serde(rename = "webdav")]
+    WebDav(WebDavTransport),
 }
 
 /// One provider endpoint. `id` matches a price-book row in
@@ -150,6 +155,14 @@ impl ProviderConfig {
                         ))
                     })?;
                 }
+                ProviderTransport::WebDav(webdav) => {
+                    webdav.validate().map_err(|error| {
+                        VaultError::Corrupt(format!(
+                            "provider `{}` WebDAV transport: {error}",
+                            endpoint.id
+                        ))
+                    })?;
+                }
             }
         }
         Ok(())
@@ -230,6 +243,15 @@ fn invalid_name(name: &str) -> LocatorError {
 
 fn s3_to_locator(error: S3Error) -> LocatorError {
     LocatorError::from(error)
+}
+
+fn webdav_to_locator(error: WebDavError) -> LocatorError {
+    LocatorError::from(error)
+}
+
+fn webdav_client(transport: &WebDavTransport) -> std::result::Result<WebDavClient, LocatorError> {
+    WebDavClient::from_transport(transport)
+        .map_err(|error| LocatorError::Io(io::Error::other(format!("WebDAV provider: {error}"))))
 }
 
 /// S3-compatible provider backend: lazily resolves credentials on each
@@ -344,6 +366,7 @@ enum Backend {
     LocalDir(PathBuf),
     Http(String),
     S3(S3Backend),
+    WebDav(WebDavTransport),
     Custom(Arc<dyn SlabProvider>),
 }
 
@@ -359,6 +382,10 @@ impl Backend {
                 let client = s3.client()?;
                 s3.ensure_restored(&client, name)?;
                 client.get_object(name).map_err(s3_to_locator)
+            }
+            Self::WebDav(webdav) => {
+                let client = webdav_client(webdav)?;
+                client.get_object(name).map_err(webdav_to_locator)
             }
             Self::Custom(provider) => provider.read(name).map_err(io_to_locator),
         }
@@ -385,6 +412,12 @@ impl Backend {
                     .get_object_range(name, offset, length)
                     .map_err(s3_to_locator)
             }
+            Self::WebDav(webdav) => {
+                let client = webdav_client(webdav)?;
+                client
+                    .get_object_range(name, offset, length)
+                    .map_err(webdav_to_locator)
+            }
             Self::Custom(provider) => provider
                 .read_range(name, offset, length)
                 .map_err(io_to_locator),
@@ -405,6 +438,10 @@ impl Backend {
             Self::S3(s3) => {
                 let client = s3.client()?;
                 client.head_object(name).map_err(s3_to_locator)
+            }
+            Self::WebDav(webdav) => {
+                let client = webdav_client(webdav)?;
+                client.head_object(name).map_err(webdav_to_locator)
             }
             Self::Custom(provider) => provider.length(name).map_err(io_to_locator),
         }
@@ -429,6 +466,10 @@ impl Backend {
                 let client = s3.client()?;
                 client.put_object(name, bytes).map_err(s3_to_locator)
             }
+            Self::WebDav(webdav) => {
+                let client = webdav_client(webdav)?;
+                client.put_object(name, bytes).map_err(webdav_to_locator)
+            }
             Self::Custom(provider) => provider.write(name, bytes).map_err(io_to_locator),
         }
     }
@@ -449,6 +490,10 @@ impl Backend {
             Self::S3(s3) => {
                 let client = s3.client()?;
                 client.delete_object(name).map_err(s3_to_locator)
+            }
+            Self::WebDav(webdav) => {
+                let client = webdav_client(webdav)?;
+                client.delete_object(name).map_err(webdav_to_locator)
             }
             Self::Custom(provider) => provider.delete(name).map_err(io_to_locator),
         }
@@ -487,6 +532,17 @@ impl Backend {
             Self::S3(s3) => {
                 let client = s3.client()?;
                 let list: Vec<S3ObjectInfo> = client.list_objects(prefix).map_err(s3_to_locator)?;
+                Ok(list
+                    .into_iter()
+                    .map(|object| ProviderObject {
+                        name: object.name,
+                        size: object.size,
+                    })
+                    .collect())
+            }
+            Self::WebDav(webdav) => {
+                let client = webdav_client(webdav)?;
+                let list = client.list_objects(prefix).map_err(webdav_to_locator)?;
                 Ok(list
                     .into_iter()
                     .map(|object| ProviderObject {
@@ -635,6 +691,7 @@ impl ProviderRouter {
                     transport: transport.clone(),
                     journal: RestoreJournal::open(&vault_dir.join(S3_RESTORE_JOBS_FILE))?,
                 }),
+                ProviderTransport::WebDav(transport) => Backend::WebDav(transport.clone()),
             };
             runtimes.insert(
                 endpoint.id.clone(),
