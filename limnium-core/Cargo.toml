@@ -28,6 +28,30 @@ png = "0.18"
 zune-jpeg = "0.5"
 image-webp = "0.2.5"
 gif = "0.14.2"
+# Pure-Rust baseline TIFF decoding for perceptual hashing (#111): MIT,
+# MSRV 1.85, already in Cargo.lock through the app's gpui tree. Default
+# features cover LZW, Deflate, PackBits, and JPEG-in-TIFF through pure
+# Rust crates (weezl, flate2/miniz_oxide, zune-jpeg, fax). No C deps.
+tiff = "0.11.3"
+# Pure-Rust audio decoding for perceptual hashing (#111): WAV/PCM, MP3,
+# FLAC, Ogg Vorbis, and MP4/M4A AAC. MPL-2.0 (allowed in deny.toml),
+# MSRV 1.85, pure Rust. SIMD features stay off for deterministic
+# cross-platform decoding.
+symphonia = { version = "0.6.1", default-features = false, features = [
+    "mp3",
+    "flac",
+    "ogg",
+    "vorbis",
+    "isomp4",
+    "aac",
+    "pcm",
+    "wav",
+    "all-meta",
+] }
+# FFT for the audio spectral fingerprint. MIT OR Apache-2.0, MSRV 1.61,
+# pure Rust (already in the symphonia tree); SIMD features stay off for
+# deterministic results.
+rustfft = { version = "6.4.1", default-features = false }
 # SHA-256 for recovery-kit SHA256SUMS (#93). Pure Rust, MIT/Apache-2.0
 # (RustCrypto), already present in Cargo.lock through the app tree.
 sha2 = "0.10"

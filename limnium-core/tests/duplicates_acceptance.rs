@@ -682,6 +682,228 @@ fn cross_snapshot_and_live_vault_duplicates_with_trust_law() {
     let _ = (src_a, src_b);
 }
 
+fn sine_notes(notes_hz: &[f64], note_seconds: f64, sample_rate: u32) -> Vec<f32> {
+    let per_note = (note_seconds * f64::from(sample_rate)).round() as usize;
+    let mut samples = Vec::with_capacity(per_note * notes_hz.len());
+    for &frequency in notes_hz {
+        for index in 0..per_note {
+            let t = index as f64 / f64::from(sample_rate);
+            samples.push((std::f64::consts::TAU * frequency * t).sin() as f32);
+        }
+    }
+    samples
+}
+
+fn wav_pcm16(sample_rate: u32, samples: &[f32]) -> Vec<u8> {
+    let data_len = samples.len() * 2;
+    let mut out = Vec::with_capacity(44 + data_len);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_len as u32).to_le_bytes());
+    for &sample in samples {
+        let value = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+fn rotate_ppm(ppm: &[u8], width: usize, height: usize, rotation: u8) -> Vec<u8> {
+    let body_start = ppm
+        .windows(4)
+        .position(|window| window == b"255\n")
+        .map_or(0, |index| index + 4);
+    let body = &ppm[body_start..];
+    let (out_w, out_h) = if rotation % 2 == 0 {
+        (width, height)
+    } else {
+        (height, width)
+    };
+    let mut out = format!("P6\n{out_w} {out_h}\n255\n").into_bytes();
+    for oy in 0..out_h {
+        for ox in 0..out_w {
+            let (x, y) = match rotation {
+                0 => (ox, oy),
+                1 => (oy, height - 1 - ox),
+                2 => (width - 1 - ox, height - 1 - oy),
+                _ => (width - 1 - oy, ox),
+            };
+            let at = (y * width + x) * 3;
+            out.extend_from_slice(&body[at..at + 3]);
+        }
+    }
+    out
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn perceptual_clusters_tiff_images() {
+    let work = workdir("perceptual-tiff");
+    let root = work.join("tiff");
+    write(&root.join("photo1.tif"), &physical("gradient-64.tif"));
+    write(&root.join("photo2.tiff"), &physical("gradient-32.tif"));
+    write(&root.join("notes.txt"), b"not an image");
+    write(&root.join("broken.tif"), b"II\x2A\x00");
+    let root_canon = fs::canonicalize(&root).expect("canonical tiff root");
+    let report =
+        scan_live_duplicates(std::slice::from_ref(&root), &options(true)).expect("tiff scan");
+    assert_eq!(report.perceptual_clusters.len(), 1, "{report:?}");
+    let cluster = &report.perceptual_clusters[0];
+    assert_eq!(cluster.kind, DuplicateKind::Perceptual);
+    assert!(!cluster.auto_selectable, "perceptual is review-only");
+    assert_eq!(
+        rel_member_paths(cluster, &root_canon),
+        vec!["photo1.tif".to_string(), "photo2.tiff".to_string()]
+    );
+    assert!(cluster.max_hamming.unwrap_or(99) <= 24);
+    assert!(cluster
+        .evidence
+        .iter()
+        .any(|item| item.kind == "perceptual" && item.detail.contains("Hamming")));
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|issue| issue.path.ends_with("broken.tif") && issue.error.contains("TIFF")),
+        "malformed TIFF must surface as a per-file error: {:?}",
+        report.errors
+    );
+
+    // Disabling perceptual scanning drops the cluster and the decode error.
+    let plain =
+        scan_live_duplicates(std::slice::from_ref(&root), &options(false)).expect("plain scan");
+    assert!(
+        plain.perceptual_clusters.is_empty(),
+        "perceptual clusters must be empty when disabled"
+    );
+    assert!(
+        plain
+            .errors
+            .iter()
+            .all(|issue| !issue.path.ends_with("broken.tif")),
+        "disabled perceptual scanning must not decode TIFFs: {:?}",
+        plain.errors
+    );
+}
+
+#[test]
+fn perceptual_clusters_rotated_images_are_near() {
+    let work = workdir("perceptual-rotation");
+    let root = work.join("rotated");
+    let base = ppm(64, 64, false);
+    write(&root.join("photo.ppm"), &base);
+    write(&root.join("rotated90.ppm"), &rotate_ppm(&base, 64, 64, 1));
+    write(&root.join("rotated180.ppm"), &rotate_ppm(&base, 64, 64, 2));
+    write(&root.join("rotated270.ppm"), &rotate_ppm(&base, 64, 64, 3));
+    let root_canon = fs::canonicalize(&root).expect("canonical rotation root");
+    let report =
+        scan_live_duplicates(std::slice::from_ref(&root), &options(true)).expect("rotation scan");
+    assert_eq!(report.perceptual_clusters.len(), 1, "{report:?}");
+    let cluster = &report.perceptual_clusters[0];
+    assert_eq!(
+        rel_member_paths(cluster, &root_canon),
+        vec![
+            "photo.ppm".to_string(),
+            "rotated180.ppm".to_string(),
+            "rotated270.ppm".to_string(),
+            "rotated90.ppm".to_string()
+        ]
+    );
+    assert_eq!(cluster.max_hamming, Some(0));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn perceptual_clusters_audio_files_and_does_not_mix_with_images() {
+    let work = workdir("perceptual-audio");
+    let root = work.join("audio");
+    let melody = [261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25];
+    let base_samples = sine_notes(&melody, 0.18, 16_000);
+    write(&root.join("melody.wav"), &wav_pcm16(16_000, &base_samples));
+    let transposed: Vec<f64> = melody.iter().map(|f| f * 2f64.powf(5.0 / 12.0)).collect();
+    write(
+        &root.join("transposed.wav"),
+        &wav_pcm16(16_000, &sine_notes(&transposed, 0.18, 16_000)),
+    );
+    let quieter: Vec<f32> = base_samples.iter().map(|sample| sample * 0.35).collect();
+    write(&root.join("quiet.wav"), &wav_pcm16(16_000, &quieter));
+    write(&root.join("melody.flac"), &physical("audio/melody.flac"));
+    let different: Vec<f64> = melody.iter().rev().copied().collect();
+    write(
+        &root.join("different.wav"),
+        &wav_pcm16(16_000, &sine_notes(&different, 0.18, 16_000)),
+    );
+    // A visually different image in the same folder must not join the audio cluster.
+    write(&root.join("photo.ppm"), &ppm(64, 64, false));
+    write(&root.join("broken.wav"), b"RIFF\x10\x00\x00\x00WAVEfmt ");
+    let root_canon = fs::canonicalize(&root).expect("canonical audio root");
+    let report =
+        scan_live_duplicates(std::slice::from_ref(&root), &options(true)).expect("audio scan");
+    assert_eq!(report.perceptual_clusters.len(), 1, "{report:?}");
+    let cluster = &report.perceptual_clusters[0];
+    assert_eq!(cluster.kind, DuplicateKind::Perceptual);
+    assert!(!cluster.auto_selectable, "perceptual is review-only");
+    assert_eq!(
+        rel_member_paths(cluster, &root_canon),
+        vec![
+            "melody.flac".to_string(),
+            "melody.wav".to_string(),
+            "quiet.wav".to_string(),
+            "transposed.wav".to_string()
+        ],
+        "transposed/volume-scaled melody and its FLAC copy cluster; the reversed melody and image do not"
+    );
+    assert!(cluster.max_hamming.unwrap_or(99) <= 24);
+    assert!(
+        cluster.evidence.iter().any(|item| item.kind == "perceptual"
+            && item.detail.contains("audio fingerprint")
+            && item.detail.contains("Hamming")),
+        "audio evidence missing: {:?}",
+        cluster.evidence
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|issue| issue.path.ends_with("broken.wav") && issue.error.contains("WAV")),
+        "malformed WAV must surface as a per-file error: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .all(|issue| !issue.path.ends_with("photo.ppm")),
+        "image must decode cleanly: {:?}",
+        report.errors
+    );
+
+    // Compressed audio fixtures all decode through the same scanner path.
+    let compressed_root = work.join("compressed");
+    for (name, fixture) in [
+        ("melody.mp3", "audio/melody.mp3"),
+        ("melody.m4a", "audio/melody.m4a"),
+        ("melody.ogg", "audio/melody.ogg"),
+        ("melody.aac", "audio/melody.aac"),
+    ] {
+        write(&compressed_root.join(name), &physical(fixture));
+    }
+    let compressed = scan_live_duplicates(std::slice::from_ref(&compressed_root), &options(true))
+        .expect("compressed scan");
+    assert_eq!(compressed.perceptual_clusters.len(), 1, "{compressed:?}");
+    assert_eq!(compressed.perceptual_clusters[0].members.len(), 4);
+    assert!(compressed.errors.is_empty(), "{:?}", compressed.errors);
+}
+
 #[test]
 fn filters_and_bounds_apply_to_vault_snapshots_too() {
     let work = workdir("vault-filters");

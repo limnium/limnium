@@ -32,6 +32,7 @@ mod multihost;
 pub mod notify;
 pub mod organize;
 pub mod parity;
+mod perceptual_audio;
 pub mod photos;
 pub mod pit;
 pub mod policy;

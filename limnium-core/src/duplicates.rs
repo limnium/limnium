@@ -10,13 +10,16 @@
 //!   union-find, bounded candidate pairs) and explain the evidence
 //!   (shared chunks, Jaccard range, size delta).
 //! * **Perceptual similarity** is a pure-Rust, no-C-dependency
-//!   `aHash` + `dHash` (128 bits) over PNG, JPEG, BMP, PNM
-//!   (`P2`/`P3`/`P5`/`P6`), WebP (first frame), and GIF (first frame)
-//!   images with a pigeonhole-bucketed candidate search. Decoding uses
-//!   pure-Rust crates (`png`, `zune-jpeg`, `image-webp`, `gif`); formats
-//!   are sniffed from magic bytes, with the extension as a fallback for
-//!   malformed payloads. HEIC/HEIF, AVIF, audio, and video remain out of
-//!   scope (see the module docs in `docs/space-duplicates.md`).
+//!   `aHash` + `dHash` (128 bits, rotation-canonicalized) over PNG,
+//!   JPEG, BMP, PNM (`P2`/`P3`/`P5`/`P6`), WebP (first frame), GIF
+//!   (first frame), and TIFF (first page, classic or `BigTIFF`), plus a
+//!   128-bit pitch-contour + energy-envelope fingerprint over WAV/PCM,
+//!   MP3, FLAC, Ogg Vorbis, and M4A/AAC audio. Decoding uses pure-Rust
+//!   crates (`png`, `zune-jpeg`, `image-webp`, `gif`, `tiff`,
+//!   `symphonia`, `rustfft`); formats are sniffed from magic bytes, with
+//!   the extension as a fallback for malformed payloads. Audio and images
+//!   are never clustered together. HEIC/HEIF, AVIF, and video remain out
+//!   of scope (see the module docs in `docs/space-duplicates.md`).
 //! * The scanner accepts live directories, vault snapshots (reusing
 //!   manifest drop lists; multi-host catalogs work through the shared
 //!   `Vault`), or both together for cross live↔snapshot clusters.
@@ -41,7 +44,8 @@ use crate::vault::{parse_manifest, SnapshotEntry, Vault};
 
 /// Default Jaccard overlap threshold for near-duplicate clusters.
 pub const DEFAULT_MIN_JACCARD: f64 = 0.25;
-/// Default maximum combined `aHash` + `dHash` Hamming distance (of 128).
+/// Default maximum perceptual distance (128-bit `aHash` + `dHash` Hamming,
+/// or audio fingerprint Hamming, plus the image mean-luma penalty).
 pub const DEFAULT_PERCEPTUAL_DISTANCE: u32 = 24;
 /// Default `FastCDC` minimum chunk size (matches the engine default).
 pub const CHUNK_MIN: usize = 64 * 1024;
@@ -248,35 +252,87 @@ pub fn file_fingerprint(path: &Path) -> Result<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Perceptual similarity (pure Rust: aHash + dHash over BMP / PNM)
+// Perceptual similarity (pure Rust image + audio fingerprints)
 // ---------------------------------------------------------------------------
 
-/// Perceptual hash of an image: 64-bit average hash plus 64-bit
-/// horizontal difference hash over an 8x8 (resp. 9x8) grayscale grid.
+/// Which kind of media a [`PerceptualHash`] fingerprints. Audio files
+/// are only ever compared with audio, images with images.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PerceptualKind {
+    #[default]
+    Image,
+    Audio,
+}
+
+impl PerceptualKind {
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn is_image(&self) -> bool {
+        matches!(self, Self::Image)
+    }
+}
+
+/// Perceptual hash of an image or audio file. Images use a 64-bit
+/// average hash plus a 64-bit difference hash over an 8x8 (resp. 9x8)
+/// grayscale grid, canonicalized over the four 90-degree rotations;
+/// audio uses 64 bits of pitch contour and 64 bits of energy envelope
+/// from a bounded spectral analysis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerceptualHash {
     pub ahash: u64,
     pub dhash: u64,
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "PerceptualKind::is_image")]
+    pub kind: PerceptualKind,
+    /// Mean luma of the sampled image grid (0..=255); `None` for audio.
+    /// Used as a small polarity/brightness penalty in [`Self::distance`]
+    /// so an inverted image stays distinct from a rotated one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_luma: Option<u8>,
 }
 
 impl PerceptualHash {
-    /// Combined Hamming distance over 128 bits (`aHash` 64 + `dHash` 64).
+    /// True for an audio fingerprint.
     #[must_use]
-    pub fn distance(&self, other: &Self) -> u32 {
-        (self.ahash ^ other.ahash).count_ones() + (self.dhash ^ other.dhash).count_ones()
+    pub fn is_audio(&self) -> bool {
+        self.kind == PerceptualKind::Audio
     }
 
-    /// `aHash` Hamming distance alone (64 bits).
+    /// Combined perceptual distance: 128-bit Hamming distance (`aHash`
+    /// 64 + `dHash` 64 for images, or audio pitch-contour +
+    /// energy-envelope) plus, for images, twice the absolute mean-luma
+    /// delta. Different media kinds are never similar (`u32::MAX`).
+    #[must_use]
+    pub fn distance(&self, other: &Self) -> u32 {
+        if self.kind != other.kind {
+            return u32::MAX;
+        }
+        let hamming =
+            (self.ahash ^ other.ahash).count_ones() + (self.dhash ^ other.dhash).count_ones();
+        if self.kind == PerceptualKind::Image {
+            if let (Some(left), Some(right)) = (self.mean_luma, other.mean_luma) {
+                return hamming.saturating_add(u32::from(left.abs_diff(right)).saturating_mul(2));
+            }
+        }
+        hamming
+    }
+
+    /// `aHash` Hamming distance alone (64 bits); `u32::MAX` across kinds.
     #[must_use]
     pub fn ahash_distance(&self, other: &Self) -> u32 {
+        if self.kind != other.kind {
+            return u32::MAX;
+        }
         (self.ahash ^ other.ahash).count_ones()
     }
 
-    /// `dHash` Hamming distance alone (64 bits).
+    /// `dHash` Hamming distance alone (64 bits); `u32::MAX` across kinds.
     #[must_use]
     pub fn dhash_distance(&self, other: &Self) -> u32 {
+        if self.kind != other.kind {
+            return u32::MAX;
+        }
         (self.dhash ^ other.dhash).count_ones()
     }
 
@@ -298,8 +354,8 @@ struct RgbImage {
 fn is_perceptual_extension(ext_lower: &str) -> bool {
     matches!(
         ext_lower,
-        "bmp" | "ppm" | "pgm" | "pnm" | "png" | "jpg" | "jpeg" | "webp" | "gif"
-    )
+        "bmp" | "ppm" | "pgm" | "pnm" | "png" | "jpg" | "jpeg" | "webp" | "gif" | "tif" | "tiff"
+    ) || crate::perceptual_audio::is_audio_extension(ext_lower)
 }
 
 /// Image formats understood by the perceptual hasher. Formats are
@@ -313,6 +369,15 @@ enum ImageFormat {
     Jpeg,
     WebP,
     Gif,
+    Tiff,
+}
+
+fn is_tiff_magic(data: &[u8]) -> bool {
+    data.starts_with(b"II\x2A\x00")
+        || data.starts_with(b"MM\x00\x2A")
+        || (data.len() >= 4
+            && ((&data[..2] == b"II" && &data[2..4] == b"\x2B\x00")
+                || (&data[..2] == b"MM" && &data[2..4] == b"\x00\x2B")))
 }
 
 fn sniff_image_format(data: &[u8]) -> Option<ImageFormat> {
@@ -328,6 +393,8 @@ fn sniff_image_format(data: &[u8]) -> Option<ImageFormat> {
         Some(ImageFormat::Bmp)
     } else if data.len() >= 2 && data[0] == b'P' && matches!(data[1], b'2' | b'3' | b'5' | b'6') {
         Some(ImageFormat::Pnm)
+    } else if is_tiff_magic(data) {
+        Some(ImageFormat::Tiff)
     } else {
         None
     }
@@ -341,6 +408,7 @@ fn format_from_extension(ext_lower: &str) -> Option<ImageFormat> {
         "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
         "webp" => Some(ImageFormat::WebP),
         "gif" => Some(ImageFormat::Gif),
+        "tif" | "tiff" => Some(ImageFormat::Tiff),
         _ => None,
     }
 }
@@ -580,26 +648,37 @@ fn decode_bmp(data: &[u8]) -> std::result::Result<RgbImage, String> {
     Ok(RgbImage { width, height, rgb })
 }
 
-fn grid_luma(image: &RgbImage, cols: usize, rows: usize) -> Vec<u32> {
+fn grid_luma_rotated(image: &RgbImage, cols: usize, rows: usize, rotation: u8) -> Vec<u32> {
+    let (out_width, out_height) = if rotation % 2 == 0 {
+        (image.width, image.height)
+    } else {
+        (image.height, image.width)
+    };
     let mut grid = Vec::with_capacity(cols * rows);
     for ty in 0..rows {
-        let y0 = ty * image.height / rows;
-        let mut y1 = (ty + 1) * image.height / rows;
+        let y0 = ty * out_height / rows;
+        let mut y1 = (ty + 1) * out_height / rows;
         if y1 <= y0 {
-            y1 = (y0 + 1).min(image.height);
+            y1 = (y0 + 1).min(out_height);
         }
         for tx in 0..cols {
-            let x0 = tx * image.width / cols;
-            let mut x1 = (tx + 1) * image.width / cols;
+            let x0 = tx * out_width / cols;
+            let mut x1 = (tx + 1) * out_width / cols;
             if x1 <= x0 {
-                x1 = (x0 + 1).min(image.width);
+                x1 = (x0 + 1).min(out_width);
             }
             let mut sum: u64 = 0;
             let mut count: u64 = 0;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let [r, g, b] = image.rgb[y * image.width + x];
-                    sum += u64::from(r) * 299 + u64::from(g) * 587 + u64::from(b) * 114;
+            for oy in y0..y1 {
+                for ox in x0..x1 {
+                    let (source_x, source_y) = match rotation {
+                        0 => (ox, oy),
+                        1 => (oy, image.height - 1 - ox),
+                        2 => (image.width - 1 - ox, image.height - 1 - oy),
+                        _ => (image.width - 1 - oy, ox),
+                    };
+                    let [red, green, blue] = image.rgb[source_y * image.width + source_x];
+                    sum += u64::from(red) * 299 + u64::from(green) * 587 + u64::from(blue) * 114;
                     count += 1;
                 }
             }
@@ -610,30 +689,47 @@ fn grid_luma(image: &RgbImage, cols: usize, rows: usize) -> Vec<u32> {
 }
 
 fn perceptual_hash_image(image: &RgbImage) -> PerceptualHash {
-    let grid = grid_luma(image, 8, 8);
-    let mean = grid.iter().map(|&value| u64::from(value)).sum::<u64>() / 64;
-    let mut ahash = 0u64;
-    for (index, &value) in grid.iter().enumerate() {
-        if u64::from(value) > mean {
-            ahash |= 1u64 << index;
+    // Canonicalize orientation: the minimum fingerprint over the four
+    // 90-degree rotations is a rotation-invariant representative, so a
+    // rotated copy hashes identically to the original.
+    let mut best: Option<(u64, u64)> = None;
+    let mut mean_luma = 0u8;
+    for rotation in 0..4u8 {
+        let grid = grid_luma_rotated(image, 8, 8, rotation);
+        let mean = grid.iter().map(|&value| u64::from(value)).sum::<u64>() / 64;
+        if rotation == 0 {
+            mean_luma = mean.min(255) as u8;
         }
-    }
-    let wide = grid_luma(image, 9, 8);
-    let mut dhash = 0u64;
-    for row in 0..8 {
-        for col in 0..8 {
-            let left = wide[row * 9 + col];
-            let right = wide[row * 9 + col + 1];
-            if left > right {
-                dhash |= 1u64 << (row * 8 + col);
+        let mut ahash = 0u64;
+        for (index, &value) in grid.iter().enumerate() {
+            if u64::from(value) > mean {
+                ahash |= 1u64 << index;
             }
         }
+        let wide = grid_luma_rotated(image, 9, 8, rotation);
+        let mut dhash = 0u64;
+        for row in 0..8 {
+            for col in 0..8 {
+                let left = wide[row * 9 + col];
+                let right = wide[row * 9 + col + 1];
+                if left > right {
+                    dhash |= 1u64 << (row * 8 + col);
+                }
+            }
+        }
+        let candidate = (ahash, dhash);
+        if best.is_none_or(|current| candidate < current) {
+            best = Some(candidate);
+        }
     }
+    let (ahash, dhash) = best.unwrap_or((0, 0));
     PerceptualHash {
         ahash,
         dhash,
         width: image.width as u32,
         height: image.height as u32,
+        kind: PerceptualKind::Image,
+        mean_luma: Some(mean_luma),
     }
 }
 
@@ -930,19 +1026,122 @@ fn decode_gif(data: &[u8]) -> std::result::Result<RgbImage, String> {
     Ok(RgbImage { width, height, rgb })
 }
 
-/// Decode a PNG, JPEG, BMP, PNM (P2/P3/P5/P6), WebP, or GIF image and
-/// compute its perceptual hash. Formats are sniffed from magic bytes
-/// first; `extension` is only a fallback for payloads without a
-/// recognized magic. Returns a human error string for unsupported
-/// formats or malformed/oversized images.
-pub fn perceptual_hash_bytes(
+/// Decode the first page of a baseline or `BigTIFF` image into an RGB
+/// raster. Little/big endian and 8/16/32-bit unsigned or 32/64-bit
+/// float gray, gray+alpha, RGB, and RGBA samples are supported; LZW,
+/// Deflate, `PackBits`, and JPEG-in-TIFF compression decode through the
+/// pure-Rust `tiff` crate.
+#[allow(clippy::too_many_lines)]
+fn decode_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
+    let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(data))
+        .map_err(|error| format!("invalid TIFF header: {error}"))?;
+    let (raw_width, raw_height) = decoder
+        .dimensions()
+        .map_err(|error| format!("invalid TIFF dimensions: {error}"))?;
+    if raw_width == 0 || raw_height == 0 {
+        return Err("TIFF image has zero dimension".to_string());
+    }
+    let width = raw_width as usize;
+    let height = raw_height as usize;
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| "TIFF dimensions overflow".to_string())?;
+    if pixels > PERCEPTUAL_MAX_PIXELS {
+        return Err(format!(
+            "TIFF image too large: {pixels} pixels (max {PERCEPTUAL_MAX_PIXELS})"
+        ));
+    }
+    let colortype = decoder
+        .colortype()
+        .map_err(|error| format!("unsupported TIFF color type: {error}"))?;
+    let (is_gray, samples_per_pixel) = match colortype {
+        tiff::ColorType::Gray(_) => (true, 1usize),
+        tiff::ColorType::GrayA(_) => (true, 2usize),
+        tiff::ColorType::RGB(_) => (false, 3usize),
+        tiff::ColorType::RGBA(_) => (false, 4usize),
+        tiff::ColorType::Multiband { num_samples, .. } => match num_samples {
+            1 => (true, 1),
+            2 => (true, 2),
+            3 => (false, 3),
+            4 => (false, 4),
+            other => return Err(format!("unsupported TIFF sample count {other}")),
+        },
+        _ => return Err("unsupported TIFF color type".to_string()),
+    };
+    let limit_bytes = PERCEPTUAL_MAX_PIXELS
+        .saturating_mul(4)
+        .saturating_add(16 * 1024 * 1024);
+    let mut limits = tiff::decoder::Limits::default();
+    limits.decoding_buffer_size = limit_bytes;
+    limits.ifd_value_size = 1024 * 1024;
+    limits.intermediate_buffer_size = limit_bytes;
+    let mut decoder = decoder.with_limits(limits);
+    let result = decoder
+        .read_image()
+        .map_err(|error| format!("TIFF decode failed: {error}"))?;
+    let samples: Vec<u8> = match result {
+        tiff::decoder::DecodingResult::U8(values) => values,
+        tiff::decoder::DecodingResult::U16(values) => {
+            values.into_iter().map(|value| (value >> 8) as u8).collect()
+        }
+        tiff::decoder::DecodingResult::U32(values) => values
+            .into_iter()
+            .map(|value| (value >> 24) as u8)
+            .collect(),
+        tiff::decoder::DecodingResult::U64(values) => values
+            .into_iter()
+            .map(|value| (value >> 56) as u8)
+            .collect(),
+        tiff::decoder::DecodingResult::F32(values) => values
+            .into_iter()
+            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect(),
+        tiff::decoder::DecodingResult::F64(values) => values
+            .into_iter()
+            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect(),
+        _ => return Err("unsupported TIFF sample format".to_string()),
+    };
+    let expected = pixels
+        .checked_mul(samples_per_pixel)
+        .ok_or_else(|| "TIFF sample count overflow".to_string())?;
+    if samples.len() != expected {
+        return Err(format!(
+            "TIFF pixel data has {} samples, expected {expected} (unsupported planar layout?)",
+            samples.len()
+        ));
+    }
+    let mut rgb = Vec::with_capacity(pixels);
+    match (is_gray, samples_per_pixel) {
+        (true, 1) => {
+            for &value in &samples {
+                rgb.push([value, value, value]);
+            }
+        }
+        (true, 2) => {
+            for pixel in samples.chunks_exact(2) {
+                rgb.push([pixel[0], pixel[0], pixel[0]]);
+            }
+        }
+        (false, 3) => {
+            for pixel in samples.chunks_exact(3) {
+                rgb.push([pixel[0], pixel[1], pixel[2]]);
+            }
+        }
+        (false, 4) => {
+            for pixel in samples.chunks_exact(4) {
+                rgb.push([pixel[0], pixel[1], pixel[2]]);
+            }
+        }
+        _ => unreachable!("sample layout validated above"),
+    }
+    Ok(RgbImage { width, height, rgb })
+}
+
+fn hash_image_format(
+    format: ImageFormat,
     data: &[u8],
-    extension: &str,
 ) -> std::result::Result<PerceptualHash, String> {
-    let ext = extension.trim_start_matches('.').to_ascii_lowercase();
-    let format = sniff_image_format(data)
-        .or_else(|| format_from_extension(&ext))
-        .ok_or_else(|| format!("unsupported image extension `{ext}`"))?;
     let image = match format {
         ImageFormat::Bmp => decode_bmp(data)?,
         ImageFormat::Pnm => decode_pnm(data)?,
@@ -950,8 +1149,35 @@ pub fn perceptual_hash_bytes(
         ImageFormat::Jpeg => decode_jpeg(data)?,
         ImageFormat::WebP => decode_webp(data)?,
         ImageFormat::Gif => decode_gif(data)?,
+        ImageFormat::Tiff => decode_tiff(data)?,
     };
     Ok(perceptual_hash_image(&image))
+}
+
+/// Decode a PNG, JPEG, BMP, PNM (P2/P3/P5/P6), WebP, GIF, or TIFF image,
+/// or a supported audio file (WAV/PCM, MP3, FLAC, Ogg Vorbis, M4A/AAC),
+/// and compute its perceptual fingerprint. Formats are sniffed from
+/// magic bytes first; `extension` is only a fallback for payloads
+/// without a recognized magic. Returns a human error string for
+/// unsupported formats or malformed/oversized inputs.
+pub fn perceptual_hash_bytes(
+    data: &[u8],
+    extension: &str,
+) -> std::result::Result<PerceptualHash, String> {
+    let ext = extension.trim_start_matches('.').to_ascii_lowercase();
+    if let Some(format) = sniff_image_format(data) {
+        return hash_image_format(format, data);
+    }
+    if let Some(hint) = crate::perceptual_audio::sniff_audio_extension(data) {
+        return crate::perceptual_audio::audio_fingerprint(data, hint);
+    }
+    if let Some(format) = format_from_extension(&ext) {
+        return hash_image_format(format, data);
+    }
+    if crate::perceptual_audio::is_audio_extension(&ext) {
+        return crate::perceptual_audio::audio_fingerprint(data, &ext);
+    }
+    Err(format!("unsupported perceptual extension `{ext}`"))
 }
 
 fn perceptual_hash_file(path: &Path, ext: &str, size: u64) -> Result<Option<PerceptualHash>> {
@@ -960,7 +1186,7 @@ fn perceptual_hash_file(path: &Path, ext: &str, size: u64) -> Result<Option<Perc
     }
     if size > PERCEPTUAL_MAX_FILE_BYTES {
         return Err(VaultError::InvalidInput(format!(
-            "image {} is {size} bytes (perceptual decode cap {PERCEPTUAL_MAX_FILE_BYTES})",
+            "perceptual input {} is {size} bytes (decode cap {PERCEPTUAL_MAX_FILE_BYTES})",
             path.display()
         )));
     }
@@ -1115,7 +1341,9 @@ pub struct DuplicateOptions {
     /// Lower-case extensions without a leading dot; empty = all files.
     pub extensions: Vec<String>,
     pub perceptual: bool,
-    /// Combined `aHash` + `dHash` Hamming distance threshold (0..=128).
+    /// Perceptual distance threshold: 128-bit Hamming for images/audio,
+    /// plus twice the image mean-luma delta (0..=128 by option
+    /// validation).
     pub perceptual_max_distance: u32,
     /// Cap on accepted files per source collection (bounded scan).
     pub max_files: Option<usize>,
@@ -2137,14 +2365,14 @@ fn cluster_perceptual(
         return (Vec::new(), 0, false);
     }
     let radius = opts.perceptual_max_distance / (PERCEPTUAL_BANDS as u32);
-    let mut buckets: BTreeMap<(u8, u8), Vec<usize>> = BTreeMap::new();
+    let mut buckets: BTreeMap<(PerceptualKind, u8, u8), Vec<usize>> = BTreeMap::new();
     for (image_idx, &record_idx) in images.iter().enumerate() {
         let hash = records[record_idx].perceptual.expect("filtered image");
         let bytes = hash.as_bytes();
         for (band, &value) in bytes.iter().enumerate() {
             for neighbor in neighbors_within(value, radius) {
                 buckets
-                    .entry((band as u8, neighbor))
+                    .entry((hash.kind, band as u8, neighbor))
                     .or_default()
                     .push(image_idx);
             }
@@ -2172,6 +2400,9 @@ fn cluster_perceptual(
     for (a, b) in pairs {
         let ha = records[images[a]].perceptual.expect("filtered image");
         let hb = records[images[b]].perceptual.expect("filtered image");
+        if ha.kind != hb.kind {
+            continue;
+        }
         let combined = ha.distance(&hb);
         if combined <= opts.perceptual_max_distance {
             let ahash_dist = ha.ahash_distance(&hb);
@@ -2225,12 +2456,24 @@ fn cluster_perceptual(
         potential = potential.saturating_add(reclaimable);
         let (suggested_policy, policy_reason, suggested_keep) =
             suggest_policy(DuplicateKind::Perceptual, &members);
+        let cluster_audio = image_indices
+            .first()
+            .and_then(|&image_idx| records[images[image_idx]].perceptual)
+            .is_some_and(|hash| hash.is_audio());
+        let detail = if cluster_audio {
+            format!(
+                "audio fingerprint Hamming distance max {worst_combined}/128 (threshold {}; max pitch-contour {worst_average}, energy-envelope {worst_difference})",
+                opts.perceptual_max_distance
+            )
+        } else {
+            format!(
+                "aHash+dHash Hamming distance plus 2x mean-luma delta max {worst_combined} (threshold {}; max aHash {worst_average}, dHash {worst_difference})",
+                opts.perceptual_max_distance
+            )
+        };
         let evidence = vec![ClusterEvidence {
             kind: "perceptual".to_string(),
-            detail: format!(
-                "aHash+dHash Hamming distance max {worst_combined}/128 (threshold {}; max aHash {worst_average}, dHash {worst_difference})",
-                opts.perceptual_max_distance
-            ),
+            detail,
         }];
         clusters.push(DuplicateCluster {
             id: cluster_id("perceptual", &members),
@@ -2417,6 +2660,7 @@ pub fn select_exact_cleanup(report: &DuplicateReport, policy: DuplicatePolicy) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::perceptual_audio::sniff_audio_extension;
 
     fn pattern(len: usize, seed: u64) -> Vec<u8> {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -2534,16 +2778,17 @@ mod tests {
     }
 
     #[test]
-    fn perceptual_extension_gate_covers_png_jpeg_webp_and_gif() {
+    fn perceptual_extension_gate_covers_supported_formats() {
         for ext in [
-            "png", "jpg", "jpeg", "webp", "gif", "PNG", "JPG", "WEBP", "GIF",
+            "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "wav", "mp3", "flac", "ogg", "m4a",
+            "aac", "PNG", "JPG", "WEBP", "GIF", "TIFF", "WAV", "MP3", "FLAC", "OGG", "M4A",
         ] {
             assert!(
                 is_perceptual_extension(ext.to_ascii_lowercase().as_str()),
                 "{ext} must be perceptually hashed"
             );
         }
-        for ext in ["heic", "heif", "avif", "tif", "tiff", "mp3", "mp4"] {
+        for ext in ["heic", "heif", "avif", "mp4", "mov", "mkv", "opus"] {
             assert!(
                 !is_perceptual_extension(ext),
                 "{ext} stays outside the perceptual set"
@@ -2744,5 +2989,359 @@ mod tests {
 
         let error = perceptual_hash_bytes(b"not a jpeg", "jpg").expect_err("malformed jpeg");
         assert!(error.contains("JPEG"), "{error}");
+    }
+
+    fn sine_notes(notes_hz: &[f64], note_seconds: f64, sample_rate: u32) -> Vec<f32> {
+        let per_note = (note_seconds * f64::from(sample_rate)).round() as usize;
+        let mut samples = Vec::with_capacity(per_note * notes_hz.len());
+        for &frequency in notes_hz {
+            for index in 0..per_note {
+                let t = index as f64 / f64::from(sample_rate);
+                samples.push((std::f64::consts::TAU * frequency * t).sin() as f32);
+            }
+        }
+        samples
+    }
+
+    fn wav_pcm16(sample_rate: u32, samples: &[f32]) -> Vec<u8> {
+        let data_len = samples.len() * 2;
+        let mut out = Vec::with_capacity(44 + data_len);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for &sample in samples {
+            let value = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn perceptual_hash_audio_wav_melody_variants() {
+        let melody = [261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25];
+        let base_samples = sine_notes(&melody, 0.18, 16_000);
+        let base = perceptual_hash_bytes(&wav_pcm16(16_000, &base_samples), "wav").expect("wav");
+        assert!(base.is_audio(), "WAV must hash as audio");
+        assert_eq!(base.kind, PerceptualKind::Audio);
+
+        let transposed: Vec<f64> = melody.iter().map(|f| f * 2f64.powf(5.0 / 12.0)).collect();
+        let transposed_hash = perceptual_hash_bytes(
+            &wav_pcm16(16_000, &sine_notes(&transposed, 0.18, 16_000)),
+            "wav",
+        )
+        .expect("transposed wav");
+        assert!(
+            transposed_hash.distance(&base) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "transposed melody distance {} exceeds {}",
+            transposed_hash.distance(&base),
+            DEFAULT_PERCEPTUAL_DISTANCE
+        );
+
+        let quieter: Vec<f32> = base_samples.iter().map(|sample| sample * 0.35).collect();
+        let quiet_hash =
+            perceptual_hash_bytes(&wav_pcm16(16_000, &quieter), "wav").expect("quiet wav");
+        assert!(
+            quiet_hash.distance(&base) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "volume-scaled melody distance {} exceeds {}",
+            quiet_hash.distance(&base),
+            DEFAULT_PERCEPTUAL_DISTANCE
+        );
+
+        let different: Vec<f64> = melody.iter().rev().copied().collect();
+        let different_hash = perceptual_hash_bytes(
+            &wav_pcm16(16_000, &sine_notes(&different, 0.18, 16_000)),
+            "wav",
+        )
+        .expect("different wav");
+        assert!(
+            different_hash.distance(&base) > DEFAULT_PERCEPTUAL_DISTANCE,
+            "different melody distance {} should exceed {}",
+            different_hash.distance(&base),
+            DEFAULT_PERCEPTUAL_DISTANCE
+        );
+
+        // Magic wins over a misleading extension, and extensionless WAV dispatches.
+        let as_png =
+            perceptual_hash_bytes(&wav_pcm16(16_000, &base_samples), "png").expect("magic");
+        assert_eq!(as_png.distance(&base), 0);
+        let extensionless =
+            perceptual_hash_bytes(&wav_pcm16(16_000, &base_samples), "").expect("no ext");
+        assert_eq!(extensionless.distance(&base), 0);
+
+        // Malformed audio is a clean error naming the format.
+        let error = perceptual_hash_bytes(b"RIFF\x10\x00\x00\x00WAVEfmt ", "wav")
+            .expect_err("truncated wav");
+        assert!(error.contains("WAV"), "{error}");
+        let error = perceptual_hash_bytes(b"not audio", "mp3").expect_err("bad mp3");
+        assert!(error.contains("MP3"), "{error}");
+
+        // Audio and image fingerprints are never compared with each other.
+        let image_hash = perceptual_hash_bytes(&gradient_ppm(64, 64), "ppm").expect("ppm");
+        assert_eq!(image_hash.kind, PerceptualKind::Image);
+        assert_eq!(base.distance(&image_hash), u32::MAX);
+        assert_eq!(base.ahash_distance(&image_hash), u32::MAX);
+        assert_eq!(base.dhash_distance(&image_hash), u32::MAX);
+    }
+
+    #[test]
+    fn perceptual_hash_tiff_fixtures_and_magic_dispatch() {
+        let rgb = include_bytes!("../tests/fixtures/perceptual/gradient-64.tif");
+        let small = include_bytes!("../tests/fixtures/perceptual/gradient-32.tif");
+        let be = include_bytes!("../tests/fixtures/perceptual/gradient-64-be.tif");
+        let big = include_bytes!("../tests/fixtures/perceptual/gradient-64-big.tif");
+        let gray = include_bytes!("../tests/fixtures/perceptual/gradient-gray-48.tif");
+        let rgba = include_bytes!("../tests/fixtures/perceptual/gradient-rgba-48.tif");
+
+        let rgb_hash = perceptual_hash_bytes(rgb, "tif").expect("tiff rgb");
+        assert_eq!(rgb_hash.kind, PerceptualKind::Image);
+        assert_eq!((rgb_hash.width, rgb_hash.height), (64, 64));
+        let small_hash = perceptual_hash_bytes(small, "tiff").expect("tiff small");
+        assert_eq!((small_hash.width, small_hash.height), (32, 32));
+        assert!(
+            rgb_hash.distance(&small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized TIFF distance {} exceeds threshold",
+            rgb_hash.distance(&small_hash)
+        );
+
+        // LZW TIFF and lossless PNG of the same pixels hash identically.
+        let png = include_bytes!("../tests/fixtures/perceptual/gradient-64.png");
+        let png_hash = perceptual_hash_bytes(png, "png").expect("png");
+        assert_eq!(
+            rgb_hash.distance(&png_hash),
+            0,
+            "lossless TIFF and PNG of the same pixels must hash identically"
+        );
+
+        // Big-endian and BigTIFF TIFFs decode to the same raster.
+        let be_hash = perceptual_hash_bytes(be, "tif").expect("tiff big endian");
+        assert_eq!(be_hash.distance(&rgb_hash), 0);
+        let big_hash = perceptual_hash_bytes(big, "tif").expect("bigtiff");
+        assert_eq!(big_hash.distance(&rgb_hash), 0);
+
+        // Gray and RGBA variants decode (alpha ignored).
+        let gray_hash = perceptual_hash_bytes(gray, "tif").expect("tiff gray");
+        assert_eq!((gray_hash.width, gray_hash.height), (48, 48));
+        let rgba_tiff_hash = perceptual_hash_bytes(rgba, "tif").expect("tiff rgba");
+        assert_eq!((rgba_tiff_hash.width, rgba_tiff_hash.height), (48, 48));
+
+        // Magic wins over a misleading extension and works without one.
+        let as_png = perceptual_hash_bytes(rgb, "png").expect("tiff magic as png");
+        assert_eq!(as_png.distance(&rgb_hash), 0);
+        let extensionless = perceptual_hash_bytes(rgb, "").expect("extensionless tiff");
+        assert_eq!(extensionless.distance(&rgb_hash), 0);
+
+        // Malformed TIFF is a clean error naming the format.
+        let error = perceptual_hash_bytes(b"II\x2A\x00", "tif").expect_err("truncated tiff");
+        assert!(error.contains("TIFF"), "{error}");
+        let error = perceptual_hash_bytes(b"not a tiff", "tiff").expect_err("bad tiff");
+        assert!(error.contains("TIFF"), "{error}");
+    }
+
+    #[test]
+    fn sniff_image_format_recognizes_tiff_magic() {
+        assert_eq!(
+            sniff_image_format(b"II\x2A\x00\x08\x00\x00\x00"),
+            Some(ImageFormat::Tiff)
+        );
+        assert_eq!(
+            sniff_image_format(b"MM\x00\x2A\x00\x00\x00\x08"),
+            Some(ImageFormat::Tiff)
+        );
+        assert_eq!(
+            sniff_image_format(b"II\x2B\x00\x08\x00\x00\x00"),
+            Some(ImageFormat::Tiff)
+        );
+        assert_eq!(
+            sniff_image_format(b"MM\x00\x2B\x00\x08\x00\x00"),
+            Some(ImageFormat::Tiff)
+        );
+        assert_eq!(sniff_image_format(b"II\x2A"), None);
+    }
+
+    #[test]
+    fn perceptual_hash_tiff_rotation_is_canonical() {
+        let ppm = gradient_ppm(64, 64);
+        let base = perceptual_hash_bytes(&ppm, "ppm").expect("base ppm");
+        for rotation in 1..=3u8 {
+            let rotated = rotate_ppm(&ppm, 64, 64, rotation);
+            let rotated_hash = perceptual_hash_bytes(&rotated, "ppm").expect("rotated ppm");
+            assert_eq!(
+                rotated_hash.distance(&base),
+                0,
+                "{rotation}-rotation must hash identically to the original"
+            );
+        }
+    }
+
+    fn rotate_ppm(ppm: &[u8], width: usize, height: usize, rotation: u8) -> Vec<u8> {
+        let body_start = ppm
+            .windows(4)
+            .position(|window| window == b"255\n")
+            .map_or(0, |index| index + 4);
+        let body = &ppm[body_start..];
+        let (out_w, out_h) = if rotation % 2 == 0 {
+            (width, height)
+        } else {
+            (height, width)
+        };
+        let mut out = format!("P6\n{out_w} {out_h}\n255\n").into_bytes();
+        for oy in 0..out_h {
+            for ox in 0..out_w {
+                let (x, y) = match rotation {
+                    0 => (ox, oy),
+                    1 => (oy, height - 1 - ox),
+                    2 => (width - 1 - ox, height - 1 - oy),
+                    _ => (width - 1 - oy, ox),
+                };
+                let at = (y * width + x) * 3;
+                out.extend_from_slice(&body[at..at + 3]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn perceptual_hash_audio_compressed_fixtures_match_wav_melody() {
+        let melody = [261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25];
+        let wav = wav_pcm16(16_000, &sine_notes(&melody, 0.18, 16_000));
+        let base = perceptual_hash_bytes(&wav, "wav").expect("wav melody");
+        let cases: [(&str, &[u8], &str); 5] = [
+            (
+                "mp3",
+                include_bytes!("../tests/fixtures/perceptual/audio/melody.mp3"),
+                "mp3",
+            ),
+            (
+                "flac",
+                include_bytes!("../tests/fixtures/perceptual/audio/melody.flac"),
+                "flac",
+            ),
+            (
+                "ogg",
+                include_bytes!("../tests/fixtures/perceptual/audio/melody.ogg"),
+                "ogg",
+            ),
+            (
+                "m4a",
+                include_bytes!("../tests/fixtures/perceptual/audio/melody.m4a"),
+                "m4a",
+            ),
+            (
+                "aac",
+                include_bytes!("../tests/fixtures/perceptual/audio/melody.aac"),
+                "aac",
+            ),
+        ];
+        for (name, bytes, extension) in cases {
+            let hash = perceptual_hash_bytes(bytes, extension)
+                .unwrap_or_else(|error| panic!("{name} decode failed: {error}"));
+            assert!(hash.is_audio(), "{name} must hash as audio");
+            assert!(
+                hash.distance(&base) <= DEFAULT_PERCEPTUAL_DISTANCE,
+                "{name} distance {} exceeds threshold {}",
+                hash.distance(&base),
+                DEFAULT_PERCEPTUAL_DISTANCE
+            );
+            let sniffed = perceptual_hash_bytes(bytes, "")
+                .unwrap_or_else(|error| panic!("{name} magic dispatch failed: {error}"));
+            assert_eq!(
+                sniffed.distance(&hash),
+                0,
+                "{name} magic dispatch must match extension dispatch"
+            );
+        }
+        assert_eq!(
+            sniff_audio_extension(b"RIFF\x10\x00\x00\x00WAVE"),
+            Some("wav")
+        );
+        assert_eq!(sniff_audio_extension(b"fLaC\x00\x00"), Some("flac"));
+        assert_eq!(sniff_audio_extension(b"OggS\x00\x00"), Some("ogg"));
+        assert_eq!(sniff_audio_extension(b"ID3\x04\x00"), Some("mp3"));
+        assert_eq!(
+            sniff_audio_extension(b"\x00\x00\x00\x18ftypM4A "),
+            Some("m4a")
+        );
+        assert_eq!(
+            sniff_audio_extension(b"\xFF\xF1\x50\x80\x00\x1F\xFC"),
+            Some("aac")
+        );
+        assert_eq!(sniff_audio_extension(b"\xFF\xFB\x90\x64"), Some("mp3"));
+        assert_eq!(sniff_audio_extension(b"not audio"), None);
+        let error =
+            perceptual_hash_bytes(b"fLaC\x00\x00not a flac stream", "").expect_err("bad flac");
+        assert!(error.contains("FLAC"), "{error}");
+    }
+
+    #[test]
+    fn perceptual_hash_tiff_16bit_via_encoder_matches_8bit() {
+        let (width, height) = (16usize, 16usize);
+        let mut data: Vec<u16> = Vec::with_capacity(width * height * 3);
+        let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+        for y in 0..height {
+            for x in 0..width {
+                let r = ((x * 200) / width + 20) as u8;
+                let g = ((y * 180) / height + 30) as u8;
+                let b = (((x + y) * 120) / (width + height) + 40) as u8;
+                data.extend_from_slice(&[u16::from(r) * 257, u16::from(g) * 257]);
+                data.push(u16::from(b) * 257);
+                ppm.extend_from_slice(&[r, g, b]);
+            }
+        }
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut encoder = tiff::encoder::TiffEncoder::new(&mut cursor).expect("tiff encoder");
+            encoder
+                .write_image::<tiff::encoder::colortype::RGB16>(width as u32, height as u32, &data)
+                .expect("write 16-bit tiff");
+        }
+        let bytes = cursor.into_inner();
+        let hash = perceptual_hash_bytes(&bytes, "tif").expect("16-bit tiff");
+        assert_eq!((hash.width, hash.height), (16, 16));
+        let ppm_hash = perceptual_hash_bytes(&ppm, "ppm").expect("ppm");
+        assert_eq!(
+            hash.distance(&ppm_hash),
+            0,
+            "16-bit TIFF must normalize to the same 8-bit raster"
+        );
+    }
+
+    #[test]
+    fn perceptual_hash_serde_defaults_image_kind() {
+        let old: PerceptualHash =
+            serde_json::from_str(r#"{"ahash":1,"dhash":2,"width":3,"height":4}"#)
+                .expect("legacy json");
+        assert_eq!(old.kind, PerceptualKind::Image);
+        let audio = PerceptualHash {
+            ahash: 5,
+            dhash: 6,
+            width: 0,
+            height: 0,
+            kind: PerceptualKind::Audio,
+            mean_luma: None,
+        };
+        let json = serde_json::to_string(&audio).expect("audio json");
+        assert!(json.contains(r#""kind":"audio""#), "{json}");
+        let round_trip: PerceptualHash = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(round_trip, audio);
+        let image = PerceptualHash {
+            ahash: 7,
+            dhash: 8,
+            width: 9,
+            height: 10,
+            kind: PerceptualKind::Image,
+            mean_luma: None,
+        };
+        let image_json = serde_json::to_string(&image).expect("image json");
+        assert!(!image_json.contains("kind"), "{image_json}");
     }
 }
