@@ -6281,6 +6281,7 @@ impl LimniumApp {
         .child(self.settings_sources_card(&settings, cx))
         .child(Self::settings_providers_card(&settings))
         .child(self.settings_alerts_card(cx))
+        .child(Self::settings_updates_card(cx))
         .child(self.settings_keys_card())
         .child(self.settings_diagnostics_card(cx))
     }
@@ -6801,6 +6802,129 @@ impl LimniumApp {
             Ok(Ok(None)) | Err(_) => {}
         })
         .detach();
+    }
+
+    /// Settings → Updates: Sparkle 2 runtime status, manual "Check for
+    /// Updates…" action, and the opt-out automatic weekly checks toggle.
+    /// Sparkle persists the toggle in the app's user defaults; when the
+    /// runtime is not embedded (dev build) only the releases-page fallback
+    /// is offered.
+    #[allow(clippy::too_many_lines)]
+    fn settings_updates_card(cx: &mut Context<Self>) -> Div {
+        use crate::updater::{self, RuntimeStatus};
+
+        let status = updater::runtime_status();
+        let (chip_label, chip_color) = match &status {
+            RuntimeStatus::Active(_) => ("Sparkle 2 runtime active", OK),
+            RuntimeStatus::Failed(_) => ("Sparkle runtime failed", WARN),
+            RuntimeStatus::Unavailable => ("releases-page fallback", FG_MUTED),
+        };
+        let mut card = Self::panel("Updates").child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(Self::chip(chip_label, chip_color))
+                .child(Self::hint(status.summary())),
+        );
+
+        let check_button = Self::button(
+            cx,
+            "updates-check-now",
+            "Check for Updates…",
+            ACCENT,
+            BG,
+            |this, _, _, cx| {
+                updater::check_now(cx);
+                this.toast = Some("Checking for updates…".into());
+                cx.notify();
+            },
+        );
+
+        match &status {
+            RuntimeStatus::Active(info) => {
+                let feed = if info.feed_url.is_empty() {
+                    updater::APPCAST_URL
+                } else {
+                    info.feed_url.as_str()
+                };
+                let interval = info.check_interval_secs.map_or_else(
+                    || "scheduled interval".to_string(),
+                    |seconds| format!("every {seconds} s"),
+                );
+                let enabled = info.automatic_checks.unwrap_or(false);
+                card = card
+                    .child(Self::hint(format!(
+                        "Sparkle {} checks {feed} automatically {interval} (SUScheduledCheckInterval) and prompts before downloading or installing an update (SUAutomaticallyUpdate=false). Disable automatic checks on air-gapped or privacy-sensitive Macs.",
+                        info.version
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_3()
+                            .child(Self::chip(
+                                if enabled {
+                                    "automatic weekly checks: on"
+                                } else {
+                                    "automatic weekly checks: off"
+                                },
+                                if enabled { OK } else { FG_MUTED },
+                            ))
+                            .child(Self::button(
+                                cx,
+                                "updates-auto-toggle",
+                                if enabled {
+                                    "Disable Automatic Checks"
+                                } else {
+                                    "Enable Automatic Checks"
+                                },
+                                MUTED,
+                                FG,
+                                |this, _, _, cx| {
+                                    let next = !updater::automatic_checks_enabled().unwrap_or(false);
+                                    match updater::set_automatic_checks(next) {
+                                        Ok(()) => {
+                                            this.toast = Some(
+                                                if next {
+                                                    "Automatic update checks enabled (weekly)"
+                                                } else {
+                                                    "Automatic update checks disabled"
+                                                }
+                                                .into(),
+                                            );
+                                        }
+                                        Err(error) => {
+                                            this.toast = Some(
+                                                format!(
+                                                    "Could not change automatic update checks: {error}"
+                                                )
+                                                .into(),
+                                            );
+                                        }
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child(check_button),
+                    );
+            }
+            RuntimeStatus::Unavailable | RuntimeStatus::Failed(_) => {
+                card = card
+                    .child(Self::hint(
+                        "Sparkle.framework is not active in this build, so automatic checks do not run and Check for Updates opens the public releases page. The packaged Limnium.app embeds Sparkle 2; automatic weekly checks are opt-out (SUEnableAutomaticChecks) and never install an update without confirmation (SUAutomaticallyUpdate=false)."
+                            .to_string(),
+                    ))
+                    .child(div().flex().items_center().gap_3().child(check_button));
+            }
+        }
+        card.child(Self::hint(format!(
+            "Feed: {} · releases: {}",
+            updater::APPCAST_URL,
+            updater::RELEASES_URL
+        )))
     }
 
     #[allow(clippy::too_many_lines)]

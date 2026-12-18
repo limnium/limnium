@@ -19,6 +19,13 @@
 #                          falls back to hdiutil when absent.
 #   REQUIRE_SIGNING        Set to 1 to fail (instead of warning + ad-hoc) when
 #                          the signing identity is missing.
+#   SPARKLE_PUBLIC_ED_KEY  SUPublicEDKey embedded in Info.plist (placeholder
+#                          when unset).
+#   SPARKLE_VERSION        Sparkle 2 release to fetch/embed (default: 2.11.0).
+#   SPARKLE_CACHE_DIR      Sparkle download cache (default: <repo>/build/sparkle).
+#   SPARKLE_FRAMEWORK      Use this local Sparkle.framework instead of fetching.
+#   SPARKLE_ALLOW_MISSING  Set to 1 to allow packaging without Sparkle (default:
+#                          Sparkle is required for release builds).
 #
 # Flags:
 #   --dry-run              Print the full planned artifact set and exit 0
@@ -45,6 +52,8 @@ AD_HOC=0
 OUTPUT_DIR="${OUTPUT_DIR:-${REPO_ROOT}/dist}"
 BUILD_DIR="${BUILD_DIR:-${REPO_ROOT}/build/macos}"
 HOST_ONLY=0
+SPARKLE_VERSION="${SPARKLE_VERSION:-2.11.0}"
+SPARKLE_ALLOW_MISSING="${SPARKLE_ALLOW_MISSING:-0}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -190,6 +199,12 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "    Contents/Resources/AppIcon.icns         generated lake icon"
     echo "    Contents/Resources/PrivacyInfo.xcprivacy"
     echo "    Contents/Info.plist"
+    if [[ "${SPARKLE_ALLOW_MISSING}" == "1" ]]; then
+        echo "    Contents/Frameworks/Sparkle.framework  optional (SPARKLE_ALLOW_MISSING=1; releases-page fallback)"
+    else
+        echo "    Contents/Frameworks/Sparkle.framework         Sparkle ${SPARKLE_VERSION} (fetched + SHA-256 verified)"
+        echo "    Contents/Frameworks/LimniumSparkle.dylib      Sparkle updater shim (compiled from packaging/macos/sparkle/LimniumSparkle.m)"
+    fi
     echo "  ${OUTPUT_DIR}/Limnium-${VERSION}.dmg       notarized + stapled UDZO DMG with Applications drop link"
     echo "  ${OUTPUT_DIR}/SHA256SUMS                  SHA-256 checksum of Limnium-${VERSION}.dmg"
     echo "  (workflow) dist/sbom.cyclonedx.json       CycloneDX SBOM"
@@ -213,6 +228,9 @@ fi
 if [[ "${SIGNING_MODE}" == "developer-id" ]]; then
     PKG_ARGS+=(--sign-identity "${SIGNING_IDENTITY}")
 fi
+if [[ "${SPARKLE_ALLOW_MISSING}" != "1" ]]; then
+    PKG_ARGS+=(--require-sparkle)
+fi
 "${SCRIPT_DIR}/package-macos-app.sh" "${PKG_ARGS[@]}"
 
 APP="${BUILD_DIR}/Limnium.app"
@@ -223,6 +241,9 @@ APP="${BUILD_DIR}/Limnium.app"
 PREFLIGHT_ARGS=()
 if [[ "${HOST_ONLY}" -eq 0 ]]; then
     PREFLIGHT_ARGS+=(--require-universal)
+fi
+if [[ "${SPARKLE_ALLOW_MISSING}" != "1" ]]; then
+    PREFLIGHT_ARGS+=(--require-sparkle)
 fi
 if [[ ${#PREFLIGHT_ARGS[@]} -gt 0 ]]; then
     "${SCRIPT_DIR}/release-preflight.sh" "${APP}" "${PREFLIGHT_ARGS[@]}"

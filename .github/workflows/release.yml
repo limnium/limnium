@@ -50,6 +50,12 @@ jobs:
     name: Build, sign, notarize, publish
     runs-on: macos-15
     timeout-minutes: 120
+    env:
+      # Pinned Sparkle 2 distribution; scripts/fetch-sparkle.sh verifies
+      # its SHA-256 and caches it so packaging and appcast signing share
+      # one download.
+      SPARKLE_VERSION: "2.11.0"
+      SPARKLE_CACHE_DIR: ${{ github.workspace }}/build/sparkle
     outputs:
       tag: ${{ steps.ver.outputs.tag }}
       version: ${{ steps.ver.outputs.version }}
@@ -221,7 +227,6 @@ jobs:
       - name: Sign DMG with Sparkle and update appcast entry
         env:
           SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
-          SPARKLE_VERSION: "2.11.0"
           RELEASE_TAG: ${{ steps.ver.outputs.tag }}
           VERSION: ${{ steps.ver.outputs.version }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -234,14 +239,10 @@ jobs:
           DMG="dist/Limnium-${VERSION}.dmg"
           SIGN_UPDATE="$(command -v sign_update || true)"
           if [[ -z "${SIGN_UPDATE}" ]]; then
-            SPARKLE_TAR="${RUNNER_TEMP}/Sparkle-${SPARKLE_VERSION}.tar.xz"
-            curl -sSfL -o "${SPARKLE_TAR}" \
-              "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz"
-            mkdir -p "${RUNNER_TEMP}/sparkle"
-            tar -xJf "${SPARKLE_TAR}" -C "${RUNNER_TEMP}/sparkle"
-            SIGN_UPDATE="$(find "${RUNNER_TEMP}/sparkle" -type f -name sign_update | head -n 1)"
+            SPARKLE_DIST="$("${GITHUB_WORKSPACE}/scripts/fetch-sparkle.sh" --dist)"
+            SIGN_UPDATE="${SPARKLE_DIST}/bin/sign_update"
           fi
-          if [[ -z "${SIGN_UPDATE}" ]]; then
+          if [[ ! -x "${SIGN_UPDATE}" ]]; then
             echo "::error::Sparkle sign_update tool not found" >&2
             exit 1
           fi
@@ -316,6 +317,8 @@ jobs:
           hdiutil attach "${DMG}" -nobrowse -quiet -mountpoint "${MNT}"
           APP="${MNT}/Limnium.app"
           test -d "${APP}"
+          test -d "${APP}/Contents/Frameworks/Sparkle.framework"
+          test -f "${APP}/Contents/Frameworks/LimniumSparkle.dylib"
           SIGN_INFO="$(codesign -dv "${APP}" 2>&1 || true)"
           case "${SIGN_INFO}" in
             *"Authority=Developer ID Application"*)

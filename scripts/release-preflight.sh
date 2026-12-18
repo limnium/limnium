@@ -12,8 +12,8 @@
 #   5. codesign --verify --deep --strict + Hardened Runtime flag.
 #   6. otool -L audit over every Mach-O in the bundle: no /usr/local or
 #      /opt/homebrew (or other non-system) linkage.
-#   7. Sparkle.framework embedded (checked when present; --require-sparkle
-#      makes its absence a failure).
+#   7. Sparkle.framework + LimniumSparkle.dylib embedded (checked when
+#      present; --require-sparkle makes their absence a failure).
 #   8. spctl assessment (informational; ad-hoc builds fail pre-notarization).
 #
 # Usage:
@@ -102,10 +102,13 @@ else
     expect_plist SUFeedURL "https://www.limnium.org/updates/appcast.xml"
     expect_plist SUAutomaticallyUpdate "false"
     expect_plist SUShowReleaseNotes "true"
+    expect_plist SUEnableAutomaticChecks "true"
+    expect_plist SUEnableInstallerLauncherService "true"
+    expect_plist SUScheduledCheckInterval "604800"
 
     for key in CFBundleDisplayName CFBundleName CFBundleShortVersionString \
         CFBundleVersion LSMinimumSystemVersion LSApplicationCategoryType \
-        NSHumanReadableCopyright SUPublicEDKey SUEnableAutomaticChecks; do
+        NSHumanReadableCopyright SUPublicEDKey; do
         value="$(plist_get "${PLIST}" "${key}")"
         if [[ -n "${value}" ]]; then
             pass "${key} present"
@@ -284,16 +287,38 @@ fi
 section "Embedded frameworks"
 # ------------------------------------------------------------------
 SPARKLE_FW="${APP_PATH}/Contents/Frameworks/Sparkle.framework"
+SPARKLE_SHIM="${APP_PATH}/Contents/Frameworks/LimniumSparkle.dylib"
 if [[ -d "${SPARKLE_FW}" ]]; then
     if [[ -f "${SPARKLE_FW}/Versions/Current/Sparkle" || -f "${SPARKLE_FW}/Sparkle" || -f "${SPARKLE_FW}/Versions/B/Sparkle" ]]; then
-        pass "Sparkle.framework embedded"
+        SPARKLE_FW_VERSION="$(plist_get "${SPARKLE_FW}/Resources/Info.plist" CFBundleShortVersionString)"
+        pass "Sparkle.framework embedded${SPARKLE_FW_VERSION:+ (Sparkle ${SPARKLE_FW_VERSION})}"
     else
         fail "Sparkle.framework present but missing its binary"
+    fi
+    if [[ -f "${SPARKLE_SHIM}" ]]; then
+        if otool -L "${SPARKLE_SHIM}" 2>/dev/null | grep -F "Sparkle.framework/Versions/" >/dev/null; then
+            pass "LimniumSparkle.dylib embedded and links Sparkle.framework"
+        else
+            fail "LimniumSparkle.dylib does not link Sparkle.framework"
+        fi
+        if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
+            shim_archs="$(lipo -archs "${SPARKLE_SHIM}" 2>/dev/null || true)"
+            if [[ "${shim_archs}" == *arm64* && "${shim_archs}" == *x86_64* ]]; then
+                pass "LimniumSparkle.dylib universal (${shim_archs})"
+            else
+                fail "LimniumSparkle.dylib is not universal: ${shim_archs}"
+            fi
+        fi
+    else
+        fail "LimniumSparkle.dylib missing while Sparkle.framework is embedded"
     fi
 elif [[ "${REQUIRE_SPARKLE}" -eq 1 ]]; then
     fail "Sparkle.framework not embedded (--require-sparkle)"
 else
     info "Sparkle.framework not embedded (optional; see docs/release.md)"
+    if [[ -e "${SPARKLE_SHIM}" ]]; then
+        fail "LimniumSparkle.dylib present without Sparkle.framework"
+    fi
 fi
 
 # ------------------------------------------------------------------
