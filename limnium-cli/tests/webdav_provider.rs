@@ -657,7 +657,7 @@ fn daemon_ipc_provider_requests_and_cli_daemon_parity_over_webdav() {
     assert!(synced.ok, "{synced:?}");
     let report = synced.result.expect("sync report");
     assert_eq!(report["complete"], true, "{report}");
-    assert!(!mock.object_keys().is_empty());
+    assert!(!mock.object_keys().is_empty(), "mock must hold keys");
 
     // ProviderRemove over IPC (after easing the schedule off).
     let cleared = call(&limnium_cli::ipc::Request::CloudSyncSchedule {

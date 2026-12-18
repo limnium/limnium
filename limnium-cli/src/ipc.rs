@@ -969,7 +969,7 @@ mod tests {
             } => {
                 assert!(retention.is_empty(), "retention defaults to empty policy");
                 assert!(source.is_none());
-                assert!(candidates.is_empty());
+                assert!(candidates.is_empty(), "no candidates");
                 assert!(tier_policy.is_none());
                 assert_eq!(free_bytes, None);
                 assert_eq!(capacity_bytes, None);

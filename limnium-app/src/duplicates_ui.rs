@@ -693,10 +693,13 @@ mod tests {
         assert_eq!(request.perceptual_max_distance, 24);
         assert_eq!(request.min_file_size, 0);
         assert_eq!(request.max_file_size, None);
-        assert!(request.extensions.is_empty());
+        assert!(
+            request.extensions.is_empty(),
+            "extensions assembled from input"
+        );
         assert_eq!(request.max_files, None);
         assert!(!request.only_exact);
-        assert!(request.seqs.is_empty());
+        assert!(request.seqs.is_empty(), "seqs assembled from input");
         assert_eq!(request.chunk_kb, None);
     }
 
@@ -750,9 +753,9 @@ mod tests {
         }
         .build_request(None)
         .expect("snapshot-only request");
-        assert!(request.paths.is_empty());
+        assert!(request.paths.is_empty(), "paths assembled from input");
         assert!(request.from_snapshots);
-        assert!(request.seqs.is_empty());
+        assert!(request.seqs.is_empty(), "seqs assembled from input");
     }
 
     #[test]
@@ -836,8 +839,8 @@ mod tests {
         for (index, field) in DuplicatesField::ALL.iter().enumerate() {
             assert_eq!(field.index(), index, "focus-handle index matches order");
             assert_eq!(field.get(&form), format!("v{}", index + 1));
-            assert!(!field.label().is_empty());
-            assert!(!field.placeholder().is_empty());
+            assert!(!field.label().is_empty(), "field label must render");
+            assert!(!field.placeholder().is_empty(), "placeholder must render");
         }
         assert_eq!(append_path("", "/tmp/a"), "/tmp/a");
         assert_eq!(append_path("/tmp/a", "/tmp/b"), "/tmp/a\n/tmp/b");
@@ -942,7 +945,10 @@ mod tests {
         assert!(lines.iter().any(|line| line.starts_with("keep ")));
         assert!(lines.iter().any(|line| line.contains("Trust law")));
         for policy in PREVIEW_POLICIES {
-            assert!(!cleanup_preview_lines(&exact_cleanup_preview(&report, policy)).is_empty());
+            assert!(
+                !cleanup_preview_lines(&exact_cleanup_preview(&report, policy)).is_empty(),
+                "cleanup preview must not be empty"
+            );
         }
         assert_eq!(
             unavailable_message(true, "scan for duplicates"),
