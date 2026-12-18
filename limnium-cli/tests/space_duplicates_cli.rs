@@ -105,6 +105,32 @@ impl Drop for DaemonGuard {
     }
 }
 
+#[cfg(unix)]
+fn start_daemon(vault: &Path, src: &Path) -> (DaemonGuard, PathBuf) {
+    use std::time::{Duration, Instant};
+    let child = DaemonGuard(
+        Command::new(env!("CARGO_BIN_EXE_limniumd"))
+            .args([
+                "--vault",
+                path_str(vault),
+                "--source",
+                path_str(src),
+                "--rpo",
+                "3600",
+            ])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn limniumd"),
+    );
+    let socket = limnium_cli::ipc::socket_path(vault);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "daemon never opened its socket");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    (child, socket)
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn cli_space_scan_and_duplicates_scan_json_and_text() {
@@ -1202,8 +1228,7 @@ fn cli_daemon_space_and_duplicates_ipc() {
         .as_array()
         .is_some_and(Vec::is_empty));
 
-    // Reclaim simulate is read-only and available over daemon IPC;
-    // cleanup/execute/undo stay CLI-only and fail loudly over --daemon.
+    // Reclaim simulate is read-only and available over daemon IPC.
     let simulate = ok_json(
         &vault,
         &[
@@ -1226,20 +1251,584 @@ fn cli_daemon_space_and_duplicates_ipc() {
         Some(total - 1)
     );
 
-    let bad = run_bin(
+    // Safe cleanup is available over daemon IPC: build a plan without
+    // touching files (dry run: no vault snapshot is taken).
+    let plan_path = work.join("daemon-plan.json");
+    let cleanup = ok_json(
         &vault,
-        &["--daemon", "reclaim", "cleanup", "--source", src_s],
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "cleanup",
+            "--source",
+            src_s,
+            "--candidate",
+            "data.bin",
+            "--backup",
+            "--dry-run",
+            "--out",
+            path_str(&plan_path),
+        ],
+        "daemon reclaim cleanup",
     );
+    assert_eq!(cleanup["files"].as_array().map(Vec::len), Some(1));
     assert!(
-        !bad.status.success(),
-        "--daemon reclaim cleanup must fail loudly"
+        cleanup["backup_seq"].is_null(),
+        "dry run skips the snapshot: {cleanup}"
     );
-    assert!(
-        String::from_utf8_lossy(&bad.stderr).contains("no daemon endpoint"),
-        "error must explain the fallback: {}",
-        String::from_utf8_lossy(&bad.stderr)
-    );
+    assert!(src.join("data.bin").is_file(), "plan build touches nothing");
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&plan_path).expect("read daemon plan"))
+            .expect("daemon plan json");
+    assert_eq!(on_disk, cleanup, "daemon written plan matches reply");
 
     let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
     let _ = child.0.wait();
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_daemon_safe_cleanup_plan_execute_undo_ipc() {
+    let work = Work::new("c1");
+    let vault = work.join("vault");
+    let src = work.join("src");
+    let src_s = path_str(&src);
+    write(&src.join("keep.txt"), b"keep me");
+    write(&src.join("victim.txt"), b"victim bytes");
+    write(&src.join("sub/nested.txt"), b"nested victim bytes");
+    assert_ok(&run_bin(&vault, &["init"]), "init");
+    let (mut daemon, _socket) = start_daemon(&vault, &src);
+
+    let plan_path = work.join("plan.json");
+    let trash = work.join("trash");
+    let cleanup = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "cleanup",
+            "--source",
+            src_s,
+            "--candidate",
+            "victim.txt",
+            "--candidate",
+            "sub/nested.txt",
+            "--backup",
+            "--tag",
+            "pre-cleanup",
+            "--out",
+            path_str(&plan_path),
+        ],
+        "daemon reclaim cleanup",
+    );
+    let plan_id = cleanup["plan_id"].as_str().expect("plan id").to_string();
+    let backup_seq = cleanup["backup_seq"]
+        .as_u64()
+        .expect("pre-cleanup backup snapshot");
+    assert!(backup_seq >= 1, "backup snapshot recorded: {cleanup}");
+    assert_eq!(cleanup["backup_tag"].as_str(), Some("pre-cleanup"));
+    assert_eq!(cleanup["total_bytes"].as_u64(), Some(12 + 19));
+    let plan_files: Vec<&str> = cleanup["files"]
+        .as_array()
+        .expect("plan files")
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .collect();
+    assert_eq!(plan_files, vec!["sub/nested.txt", "victim.txt"]);
+    assert!(src.join("victim.txt").is_file(), "plan build moves nothing");
+    assert!(
+        src.join("sub/nested.txt").is_file(),
+        "plan build moves nothing"
+    );
+    assert!(src.join("keep.txt").is_file());
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&plan_path).expect("read plan"))
+            .expect("plan json");
+    assert_eq!(on_disk, cleanup);
+
+    // Missing confirmation is refused; files stay put.
+    let no_confirm = run_bin(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--trash-dir",
+            path_str(&trash),
+        ],
+    );
+    assert!(!no_confirm.status.success(), "missing confirm must fail");
+    let error = String::from_utf8_lossy(&no_confirm.stderr).into_owned();
+    assert!(
+        error.contains("confirmation"),
+        "missing-confirm error must be explained: {error}"
+    );
+    assert!(src.join("victim.txt").is_file());
+    assert!(!trash.exists(), "no trash directory without confirmation");
+
+    // Wrong confirmation token is refused too.
+    let wrong = run_bin(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            "not-the-plan-id",
+            "--trash-dir",
+            path_str(&trash),
+        ],
+    );
+    assert!(!wrong.status.success(), "wrong confirm must fail");
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr).contains("confirmation"),
+        "wrong-confirm error must be explained: {}",
+        String::from_utf8_lossy(&wrong.stderr)
+    );
+    assert!(src.join("victim.txt").is_file());
+
+    // Dry run validates and reports without touching files or trash.
+    let dry = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--trash-dir",
+            path_str(&trash),
+            "--dry-run",
+        ],
+        "daemon execute dry run",
+    );
+    assert_eq!(dry["dry_run"].as_bool(), Some(true));
+    assert_eq!(dry["executed"].as_bool(), Some(false));
+    assert_eq!(dry["moved"].as_array().map(Vec::len), Some(2));
+    assert!(src.join("victim.txt").is_file());
+    assert!(!trash.exists());
+
+    // A tampered plan (contents changed while keeping the old plan id)
+    // is refused before anything moves.
+    let mut tampered = cleanup.clone();
+    tampered["total_bytes"] = serde_json::json!(1);
+    let tampered_path = work.join("tampered.json");
+    fs::write(
+        &tampered_path,
+        serde_json::to_string_pretty(&tampered).expect("tampered json"),
+    )
+    .expect("write tampered");
+    let refused = run_bin(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&tampered_path),
+            "--confirm",
+            &plan_id,
+            "--trash-dir",
+            path_str(&trash),
+        ],
+    );
+    assert!(!refused.status.success(), "tampered plan must fail");
+    let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(
+        error.contains("integrity"),
+        "tampered-plan error must be explained: {error}"
+    );
+    assert!(src.join("victim.txt").is_file());
+    assert!(src.join("sub/nested.txt").is_file());
+
+    // Confirmed execution moves only the listed files to Trash.
+    let executed = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            &plan_id,
+            "--trash-dir",
+            path_str(&trash),
+        ],
+        "daemon execute confirmed",
+    );
+    assert_eq!(executed["executed"].as_bool(), Some(true));
+    assert_eq!(executed["moved"].as_array().map(Vec::len), Some(2));
+    assert_eq!(executed["backup_seq"].as_u64(), Some(backup_seq));
+    assert!(!src.join("victim.txt").exists());
+    assert!(!src.join("sub/nested.txt").exists());
+    assert!(src.join("keep.txt").is_file(), "non-candidate untouched");
+    assert_eq!(
+        fs::read(trash.join("victim.txt")).expect("trashed victim"),
+        b"victim bytes"
+    );
+    assert_eq!(
+        fs::read(trash.join("nested.txt")).expect("trashed nested"),
+        b"nested victim bytes"
+    );
+
+    // Vault-backed undo restores the pre-cleanup snapshot into `--to`.
+    let restored = work.join("restored");
+    let undo = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "undo",
+            "--plan",
+            path_str(&plan_path),
+            "--to",
+            path_str(&restored),
+        ],
+        "daemon reclaim undo",
+    );
+    assert_eq!(undo["plan_id"].as_str(), Some(plan_id.as_str()));
+    assert_eq!(undo["backup_seq"].as_u64(), Some(backup_seq));
+    assert_eq!(
+        fs::read(restored.join("victim.txt")).expect("restored victim"),
+        b"victim bytes"
+    );
+    assert_eq!(
+        fs::read(restored.join("sub/nested.txt")).expect("restored nested"),
+        b"nested victim bytes"
+    );
+    assert_eq!(
+        fs::read(restored.join("keep.txt")).expect("restored keep"),
+        b"keep me"
+    );
+    let undo_text = ok_text(
+        &vault,
+        &[
+            "--daemon",
+            "reclaim",
+            "undo",
+            "--plan",
+            path_str(&plan_path),
+            "--to",
+            path_str(&work.join("restored2")),
+        ],
+        "daemon undo text",
+    );
+    assert!(undo_text.contains("cleanup undo"), "text: {undo_text}");
+
+    // Direct IPC callers can supply a default candidate reason.
+    let direct = limnium_cli::ipc::call(
+        &vault,
+        &limnium_cli::ipc::Request::SpaceCleanupPlan {
+            source: src_s.to_string(),
+            candidates: vec![limnium_core::space::CleanupCandidate::new("keep.txt", "")],
+            reason: Some("scratch".to_string()),
+            selector: None,
+            backup: false,
+            tag: None,
+            dry_run: false,
+        },
+    )
+    .expect("direct cleanup plan ipc");
+    assert!(direct.ok, "direct plan request: {:?}", direct.error);
+    let plan = direct.result.expect("plan result");
+    assert_eq!(plan["files"][0]["reason"].as_str(), Some("scratch"));
+
+    let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
+    let _ = daemon.0.wait();
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_daemon_cleanup_rejects_changed_file_ipc() {
+    let work = Work::new("c2");
+    let vault = work.join("vault");
+    let src = work.join("src");
+    let src_s = path_str(&src);
+    write(&src.join("changed.txt"), b"original content");
+    write(&src.join("steady.txt"), b"steady");
+    assert_ok(&run_bin(&vault, &["init"]), "init");
+    let (mut daemon, _socket) = start_daemon(&vault, &src);
+    let plan_path = work.join("plan.json");
+    let trash = work.join("trash");
+    let cleanup = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "cleanup",
+            "--source",
+            src_s,
+            "--candidate",
+            "changed.txt",
+            "--candidate",
+            "steady.txt",
+            "--out",
+            path_str(&plan_path),
+        ],
+        "daemon plan without backup",
+    );
+    assert!(
+        cleanup["backup_seq"].is_null(),
+        "no backup snapshot without --backup"
+    );
+    let plan_id = cleanup["plan_id"].as_str().expect("plan id").to_string();
+    // Change one listed file after the plan was built.
+    write(&src.join("changed.txt"), b"tampered content!");
+    let refused = run_bin(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            &plan_id,
+            "--trash-dir",
+            path_str(&trash),
+        ],
+    );
+    assert!(!refused.status.success(), "changed file must be refused");
+    let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(
+        error.contains("changed"),
+        "error must explain the change: {error}"
+    );
+    assert!(src.join("changed.txt").is_file(), "changed file not moved");
+    assert!(
+        src.join("steady.txt").is_file(),
+        "no partial batch move before validation"
+    );
+    assert!(!trash.exists(), "nothing moved before validation");
+
+    // Without a pre-cleanup snapshot, vault undo is refused too.
+    let undo = run_bin(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "undo",
+            "--plan",
+            path_str(&plan_path),
+            "--to",
+            path_str(&work.join("restored")),
+        ],
+    );
+    assert!(!undo.status.success(), "undo without backup must fail");
+    let error = String::from_utf8_lossy(&undo.stderr).into_owned();
+    assert!(
+        error.contains("no vault backup snapshot"),
+        "undo error must be explained: {error}"
+    );
+    let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
+    let _ = daemon.0.wait();
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_daemon_duplicates_cleanup_plan_ipc() {
+    let work = Work::new("c3");
+    let vault = work.join("vault");
+    let src = work.join("src");
+    let src_s = path_str(&src);
+    let exact = doc_bytes(1, 40_000);
+    write(&src.join("exact_a.bin"), &exact);
+    write(&src.join("dir/exact_b.bin"), &exact);
+    let base = doc_bytes(2, 200_000);
+    write(&src.join("near_orig.bin"), &base);
+    let mut variant = Vec::with_capacity(196_000);
+    variant.extend_from_slice(&base[..98_000]);
+    variant.extend_from_slice(&base[102_000..]);
+    write(&src.join("near_edit.bin"), &variant);
+    assert_ok(&run_bin(&vault, &["init"]), "init");
+    let (mut daemon, _socket) = start_daemon(&vault, &src);
+
+    // Snapshot flags and multiple paths are rejected before hitting the
+    // daemon (same messages as the direct CLI).
+    let bad = run_bin(
+        &vault,
+        &[
+            "--daemon",
+            "duplicates",
+            "cleanup",
+            "--path",
+            src_s,
+            "--from-snapshots",
+        ],
+    );
+    assert!(!bad.status.success(), "snapshot flags must be rejected");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("snapshot flags are not supported"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    let two = run_bin(
+        &vault,
+        &[
+            "--daemon",
+            "duplicates",
+            "cleanup",
+            "--path",
+            src_s,
+            "--path",
+            src_s,
+        ],
+    );
+    assert!(!two.status.success(), "two paths must be rejected");
+    assert!(
+        String::from_utf8_lossy(&two.stderr).contains("exactly one --path"),
+        "stderr: {}",
+        String::from_utf8_lossy(&two.stderr)
+    );
+
+    let plan_path = work.join("dplan.json");
+    let cleanup = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "duplicates",
+            "cleanup",
+            "--path",
+            src_s,
+            "--policy",
+            "newest-wins",
+            "--chunk-kb",
+            "4",
+            "--min-jaccard",
+            "0.2",
+            "--backup",
+            "--tag",
+            "pre-cleanup",
+            "--out",
+            path_str(&plan_path),
+        ],
+        "daemon duplicates cleanup",
+    );
+    assert_eq!(cleanup["selected"]["policy"].as_str(), Some("newest-wins"));
+    assert_eq!(cleanup["selected"]["clusters_selected"].as_u64(), Some(1));
+    assert_eq!(
+        cleanup["selected"]["review_only_clusters"].as_u64(),
+        Some(1),
+        "near cluster stays review-only"
+    );
+    assert_eq!(
+        cleanup["selected"]["candidates"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let candidate = cleanup["selected"]["candidates"][0]["path"]
+        .as_str()
+        .expect("candidate path");
+    assert!(
+        candidate.ends_with("exact_a.bin") || candidate.ends_with("exact_b.bin"),
+        "unexpected candidate {candidate}"
+    );
+    assert!(!candidate.contains("near_"), "near files never selected");
+    let plan_id = cleanup["plan"]["plan_id"]
+        .as_str()
+        .expect("plan id")
+        .to_string();
+    let backup_seq = cleanup["plan"]["backup_seq"]
+        .as_u64()
+        .expect("pre-cleanup backup snapshot");
+    assert!(backup_seq >= 1, "backup snapshot recorded: {cleanup}");
+    let plan_files: Vec<&str> = cleanup["plan"]["files"]
+        .as_array()
+        .expect("plan files")
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .collect();
+    assert_eq!(plan_files.len(), 1);
+    assert!(
+        !plan_files[0].contains("near_"),
+        "similar files not selected"
+    );
+    // Planning touches nothing.
+    assert!(src.join("exact_a.bin").is_file());
+    assert!(src.join("dir/exact_b.bin").is_file());
+    assert!(src.join("near_orig.bin").is_file());
+    assert!(src.join("near_edit.bin").is_file());
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&plan_path).expect("read dplan"))
+            .expect("dplan json");
+    assert_eq!(
+        on_disk, cleanup["plan"],
+        "written plan file matches the reply plan"
+    );
+
+    let trash = work.join("trash");
+    let executed = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "execute",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            &plan_id,
+            "--trash-dir",
+            path_str(&trash),
+        ],
+        "daemon execute duplicates plan",
+    );
+    assert_eq!(executed["executed"].as_bool(), Some(true));
+    assert_eq!(executed["moved"].as_array().map(Vec::len), Some(1));
+    let remaining_exact = usize::from(src.join("exact_a.bin").exists())
+        + usize::from(src.join("dir/exact_b.bin").exists());
+    assert_eq!(remaining_exact, 1, "one exact copy kept");
+    assert!(src.join("near_orig.bin").is_file());
+    assert!(src.join("near_edit.bin").is_file());
+    assert_eq!(fs::read_dir(&trash).expect("trash").count(), 1);
+
+    let restored = work.join("restored");
+    let undo = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "reclaim",
+            "undo",
+            "--plan",
+            path_str(&plan_path),
+            "--to",
+            path_str(&restored),
+        ],
+        "daemon undo duplicates plan",
+    );
+    assert_eq!(undo["backup_seq"].as_u64(), Some(backup_seq));
+    assert_eq!(
+        fs::read(restored.join("exact_a.bin")).expect("restored exact a"),
+        exact
+    );
+    assert_eq!(
+        fs::read(restored.join("dir/exact_b.bin")).expect("restored exact b"),
+        exact
+    );
+    assert_eq!(
+        fs::read(restored.join("near_orig.bin")).expect("restored near orig"),
+        base
+    );
+
+    let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
+    let _ = daemon.0.wait();
 }

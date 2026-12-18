@@ -6,9 +6,10 @@
 //! assembles the same request the CLI's `limnium duplicates scan` builds
 //! (`Request::DuplicatesScan`) and formats the core `DuplicateReport`.
 //! Under the Trust law only exact content-hash clusters are
-//! auto-selectable; near/perceptual clusters stay review-only, and
-//! cleanup plans are created/confirmed through the CLI/daemon, never
-//! here.
+//! auto-selectable; near/perceptual clusters stay review-only. Safe
+//! cleanup plans are exact-only and explicitly confirmed: build the plan
+//! (`Request::DuplicatesCleanupPlan`) → confirm the exact plan id →
+//! execute → undo from the pre-cleanup vault snapshot.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -18,9 +19,10 @@ use limnium_core::duplicates::{
     select_exact_cleanup, DuplicateCluster, DuplicateKind, DuplicateMember, DuplicatePolicy,
     DuplicateReport, MemberOrigin, SelectedCleanup,
 };
+use limnium_core::space::CleanupPlan;
 
 use crate::geometry::fmt_bytes;
-use crate::model::DuplicatesScanRequest;
+use crate::model::{DuplicatesCleanupOutcome, DuplicatesCleanupPlanRequest, DuplicatesScanRequest};
 
 /// Raw inputs of the live duplicates scan panel.
 #[allow(clippy::struct_excessive_bools)] // independent filter toggles, not a state machine
@@ -334,6 +336,45 @@ impl DuplicatesForm {
             top_clusters: None,
         })
     }
+
+    /// Build an exact-only duplicates cleanup plan request
+    /// (`Request::DuplicatesCleanupPlan`). Requires exactly one live folder
+    /// (snapshot flags are rejected) and a selecting policy; near/perceptual
+    /// clusters are never selected (Trust law). Building the plan never
+    /// moves files.
+    pub fn build_cleanup_plan(
+        &self,
+        policy: DuplicatePolicy,
+        backup: bool,
+        tag: Option<&str>,
+        home: Option<&Path>,
+    ) -> Result<DuplicatesCleanupPlanRequest, String> {
+        let scan = self.build_request(home)?;
+        if scan.from_snapshots || scan.include_snapshots || !scan.seqs.is_empty() {
+            return Err(
+                "cleanup plans scan live folders only — turn off snapshot options".to_string(),
+            );
+        }
+        if scan.paths.len() != 1 {
+            return Err("select exactly one live folder for a cleanup plan".to_string());
+        }
+        if !PREVIEW_POLICIES.contains(&policy) {
+            return Err(
+                "choose newest-wins or largest-wins to select exact duplicates".to_string(),
+            );
+        }
+        let tag = tag
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        Ok(DuplicatesCleanupPlanRequest {
+            scan,
+            policy,
+            backup,
+            tag,
+            dry_run: false,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -514,8 +555,9 @@ pub fn issue_line(issue: &limnium_core::space::ScanIssue) -> String {
 
 /// Exact-only cleanup preview under the Trust law. Only live exact
 /// duplicate losers are ever selected; near/perceptual and snapshot
-/// members stay untouched. This is a read-only preview — the CLI
-/// (`limnium duplicates cleanup`) creates and confirms the plan.
+/// members stay untouched. This is a read-only preview — the plan is
+/// built and confirmed separately (`Request::DuplicatesCleanupPlan` then
+/// the confirmed execute request).
 #[must_use]
 pub fn exact_cleanup_preview(report: &DuplicateReport, policy: DuplicatePolicy) -> SelectedCleanup {
     select_exact_cleanup(report, policy)
@@ -547,6 +589,54 @@ pub fn cleanup_preview_lines(selected: &SelectedCleanup) -> Vec<String> {
         lines.push(note.clone());
     }
     lines
+}
+
+/// Decision-report excerpt + plan summary lines for a duplicates cleanup
+/// plan built over IPC (`Request::DuplicatesCleanupPlan`). The plan is
+/// exact-only; near/perceptual clusters appear only as untouched
+/// review-only counts.
+#[must_use]
+pub fn cleanup_outcome_lines(outcome: &DuplicatesCleanupOutcome) -> Vec<String> {
+    let selected = &outcome.selected;
+    let mut lines = vec![format!(
+        "exact-only selection ({}): {} cluster(s) selected · {} candidate(s) · {} selected · {} review-only cluster(s) untouched",
+        selected.policy.as_str(),
+        selected.clusters_selected,
+        selected.candidates.len(),
+        fmt_bytes(selected.bytes_selected),
+        selected.review_only_clusters
+    )];
+    for kept in &selected.kept {
+        lines.push(format!("keep {kept}"));
+    }
+    lines.extend(selected.notes.iter().cloned());
+    lines.push(format!(
+        "scanned {} file(s) · {} · exact {} · near {} · perceptual {}",
+        outcome.summary.files_scanned,
+        fmt_bytes(outcome.summary.bytes_scanned),
+        outcome.summary.exact_clusters,
+        outcome.summary.near_clusters,
+        outcome.summary.perceptual_clusters
+    ));
+    lines.extend(crate::space_ui::cleanup_plan_summary_lines(&outcome.plan));
+    lines
+}
+
+/// Confirmation gate for a duplicates cleanup plan: the exact plan id
+/// must have been confirmed before any move. Returns the confirmation
+/// token for `SpaceCleanupExecuteRequest::confirm`.
+pub fn confirm_cleanup_plan(
+    plan: &CleanupPlan,
+    confirmed_plan_id: Option<&str>,
+) -> Result<String, String> {
+    crate::space_ui::confirmed_plan_token(plan, confirmed_plan_id)
+}
+
+/// Vault-backed undo availability for a duplicates cleanup plan (only
+/// plans built with `backup` carry a restorable snapshot).
+#[must_use]
+pub fn cleanup_undo_available(plan: &CleanupPlan) -> bool {
+    crate::space_ui::cleanup_undo_available(plan)
 }
 
 /// Honest offline/unavailable sentence.
@@ -953,6 +1043,185 @@ mod tests {
         assert_eq!(
             unavailable_message(true, "scan for duplicates"),
             "Sample data — connect limniumd to scan for duplicates"
+        );
+    }
+
+    fn sample_cleanup_outcome(plan_id: &str, backup_seq: Option<u64>) -> DuplicatesCleanupOutcome {
+        DuplicatesCleanupOutcome {
+            plan: CleanupPlan {
+                plan_id: plan_id.to_string(),
+                source: "/tmp/src".to_string(),
+                selector: "duplicates:exact:newest-wins".to_string(),
+                backup_seq,
+                backup_tag: backup_seq.map(|_| "pre-cleanup".to_string()),
+                files: vec![limnium_core::space::CleanupPlanFile {
+                    path: "/tmp/src/a.bin".to_string(),
+                    size: 1000,
+                    mtime_ms: 1,
+                    fingerprint: "f1".to_string(),
+                    reason: "exact duplicate (newest-wins)".to_string(),
+                }],
+                total_bytes: 1000,
+                notes: vec!["no files are deleted or moved by this plan".to_string()],
+            },
+            selected: SelectedCleanup {
+                policy: DuplicatePolicy::NewestWins,
+                clusters_selected: 1,
+                review_only_clusters: 2,
+                candidates: vec![limnium_core::space::CleanupCandidate::new(
+                    "/tmp/src/a.bin",
+                    "exact duplicate",
+                )],
+                kept: vec!["/tmp/src/b.bin".to_string()],
+                bytes_selected: 1000,
+                notes: vec!["Trust law: only exact duplicates are selected".to_string()],
+            },
+            summary: crate::model::DuplicatesCleanupSummary {
+                files_scanned: 4,
+                bytes_scanned: 3000,
+                exact_clusters: 1,
+                near_clusters: 1,
+                perceptual_clusters: 1,
+                exact_reclaimable_bytes: 1000,
+                similar_potential_bytes: 2400,
+            },
+        }
+    }
+
+    #[test]
+    fn cleanup_plan_request_is_exact_only_single_live_folder() {
+        let home = Path::new("/Users/lake");
+        let empty = DuplicatesForm::default();
+        assert_eq!(
+            empty.build_cleanup_plan(DuplicatePolicy::NewestWins, true, None, Some(home)),
+            Err(
+                "enter at least one folder path, or enable snapshots to scan the vault".to_string()
+            )
+        );
+
+        let form = DuplicatesForm {
+            paths: " ~/Pictures ".to_string(),
+            min_size: "1KB".to_string(),
+            ..DuplicatesForm::default()
+        };
+        let request = form
+            .build_cleanup_plan(
+                DuplicatePolicy::NewestWins,
+                true,
+                Some(" pre-cleanup "),
+                Some(home),
+            )
+            .expect("cleanup plan request");
+        assert_eq!(request.scan.paths, vec!["/Users/lake/Pictures".to_string()]);
+        assert_eq!(request.scan.min_file_size, 1000);
+        assert_eq!(request.policy, DuplicatePolicy::NewestWins);
+        assert!(request.backup);
+        assert_eq!(request.tag.as_deref(), Some("pre-cleanup"));
+        assert!(!request.dry_run);
+
+        let snapshot_only = DuplicatesForm {
+            from_snapshots: true,
+            ..DuplicatesForm::default()
+        };
+        assert_eq!(
+            snapshot_only.build_cleanup_plan(DuplicatePolicy::NewestWins, true, None, None),
+            Err("cleanup plans scan live folders only — turn off snapshot options".to_string())
+        );
+        let including = DuplicatesForm {
+            paths: "/tmp/src".to_string(),
+            include_snapshots: true,
+            ..DuplicatesForm::default()
+        };
+        assert_eq!(
+            including.build_cleanup_plan(DuplicatePolicy::NewestWins, true, None, None),
+            Err("cleanup plans scan live folders only — turn off snapshot options".to_string())
+        );
+        let seqs = DuplicatesForm {
+            paths: "/tmp/src".to_string(),
+            seqs: "2".to_string(),
+            ..DuplicatesForm::default()
+        };
+        assert_eq!(
+            seqs.build_cleanup_plan(DuplicatePolicy::NewestWins, true, None, None),
+            Err("cleanup plans scan live folders only — turn off snapshot options".to_string())
+        );
+        let two_paths = DuplicatesForm {
+            paths: "/tmp/a\n/tmp/b".to_string(),
+            ..DuplicatesForm::default()
+        };
+        assert_eq!(
+            two_paths.build_cleanup_plan(DuplicatePolicy::NewestWins, true, None, None),
+            Err("select exactly one live folder for a cleanup plan".to_string())
+        );
+        for policy in [DuplicatePolicy::KeepAll, DuplicatePolicy::DecideLater] {
+            assert_eq!(
+                form.build_cleanup_plan(policy, true, None, Some(home)),
+                Err("choose newest-wins or largest-wins to select exact duplicates".to_string())
+            );
+        }
+        let no_backup = form
+            .build_cleanup_plan(DuplicatePolicy::LargestWins, false, Some("  "), Some(home))
+            .expect("no backup request");
+        assert!(!no_backup.backup);
+        assert_eq!(no_backup.tag, None);
+        assert_eq!(no_backup.policy, DuplicatePolicy::LargestWins);
+    }
+
+    #[test]
+    fn duplicates_cleanup_outcome_lines_show_selection_and_plan() {
+        let outcome = sample_cleanup_outcome("abcdef0123456789", Some(2));
+        let lines = cleanup_outcome_lines(&outcome);
+        assert!(
+            lines[0].contains("exact-only selection (newest-wins)"),
+            "{lines:?}"
+        );
+        assert!(lines[0].contains("1 cluster(s) selected"), "{lines:?}");
+        assert!(lines[0].contains("1 candidate(s)"), "{lines:?}");
+        assert!(
+            lines[0].contains("2 review-only cluster(s) untouched"),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line == "keep /tmp/src/b.bin"));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("Trust law: only exact duplicates are selected")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("scanned 4 file(s)") && line.contains("near 1")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("cleanup plan abcdef0123456789")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("pre-cleanup vault snapshot #2")));
+        assert!(lines.iter().any(|line| line.contains("/tmp/src/a.bin")));
+        assert!(cleanup_undo_available(&outcome.plan));
+
+        let no_backup = sample_cleanup_outcome("plan-2", None);
+        let lines = cleanup_outcome_lines(&no_backup);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("no pre-cleanup vault snapshot")),
+            "{lines:?}"
+        );
+        assert!(!cleanup_undo_available(&no_backup.plan));
+    }
+
+    #[test]
+    fn duplicates_cleanup_confirmation_gate_requires_plan_id() {
+        let outcome = sample_cleanup_outcome("plan-abc", Some(2));
+        let plan = &outcome.plan;
+        assert_eq!(
+            confirm_cleanup_plan(plan, None),
+            Err("confirm the cleanup plan before moving files to Trash".to_string())
+        );
+        assert!(confirm_cleanup_plan(plan, Some("other"))
+            .expect_err("wrong id")
+            .contains("different plan"));
+        assert_eq!(
+            confirm_cleanup_plan(plan, Some("plan-abc")),
+            Ok("plan-abc".to_string())
         );
     }
 }

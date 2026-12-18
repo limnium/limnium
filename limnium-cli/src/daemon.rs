@@ -763,6 +763,41 @@ fn space_scan_options(
     }
 }
 
+/// Build source `DuplicateOptions` from the shared IPC scan fields.
+#[allow(clippy::too_many_arguments)]
+fn duplicate_options_from_fields(
+    min_jaccard: f64,
+    chunk_kb: Option<u32>,
+    min_file_size: u64,
+    max_file_size: Option<u64>,
+    extensions: &[String],
+    perceptual: bool,
+    perceptual_max_distance: u32,
+    max_files: Option<usize>,
+) -> Result<limnium_core::duplicates::DuplicateOptions, String> {
+    let chunk_sizes = match chunk_kb {
+        Some(kb) => {
+            let Some(avg) = usize::try_from(kb).ok().and_then(|kb| kb.checked_mul(1024)) else {
+                return Err(format!("--chunk-kb {kb} overflows"));
+            };
+            limnium_core::duplicates::ChunkSizes::from_avg(avg)
+                .map_err(|error| error.to_string())?
+        }
+        None => limnium_core::duplicates::ChunkSizes::default(),
+    };
+    Ok(limnium_core::duplicates::DuplicateOptions {
+        min_jaccard,
+        chunk_sizes,
+        min_file_size,
+        max_file_size,
+        extensions: extensions.to_vec(),
+        perceptual,
+        perceptual_max_distance,
+        max_files,
+        ..limnium_core::duplicates::DuplicateOptions::default()
+    })
+}
+
 fn handle_duplicates_scan_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
     let Request::DuplicatesScan {
         paths,
@@ -783,31 +818,18 @@ fn handle_duplicates_scan_request(shared: &Arc<Mutex<Shared>>, request: &Request
     else {
         return Reply::err("internal: not a duplicates scan request");
     };
-    let chunk_sizes = match chunk_kb {
-        Some(kb) => {
-            let Some(avg) = usize::try_from(*kb)
-                .ok()
-                .and_then(|kb| kb.checked_mul(1024))
-            else {
-                return Reply::err(format!("--chunk-kb {kb} overflows"));
-            };
-            match limnium_core::duplicates::ChunkSizes::from_avg(avg) {
-                Ok(sizes) => sizes,
-                Err(error) => return Reply::err(error.to_string()),
-            }
-        }
-        None => limnium_core::duplicates::ChunkSizes::default(),
-    };
-    let opts = limnium_core::duplicates::DuplicateOptions {
-        min_jaccard: *min_jaccard,
-        chunk_sizes,
-        min_file_size: *min_file_size,
-        max_file_size: *max_file_size,
-        extensions: extensions.clone(),
-        perceptual: *perceptual,
-        perceptual_max_distance: *perceptual_max_distance,
-        max_files: *max_files,
-        ..limnium_core::duplicates::DuplicateOptions::default()
+    let opts = match duplicate_options_from_fields(
+        *min_jaccard,
+        *chunk_kb,
+        *min_file_size,
+        *max_file_size,
+        extensions,
+        *perceptual,
+        *perceptual_max_distance,
+        *max_files,
+    ) {
+        Ok(opts) => opts,
+        Err(error) => return Reply::err(error),
     };
     let live_paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     let scan_vault = *from_snapshots || *include_snapshots || !seqs.is_empty();
@@ -846,6 +868,271 @@ fn handle_duplicates_scan_request(shared: &Arc<Mutex<Shared>>, request: &Request
         Ok(value) => Reply::ok(value),
         Err(error) => Reply::err(error.to_string()),
     }
+}
+
+/// Build a safe cleanup plan over IPC (`limnium reclaim cleanup --daemon`).
+/// With `backup` and without `dry_run`, the source is snapshotted into the
+/// vault before the file list is fingerprinted.
+fn handle_space_cleanup_plan_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
+    let Request::SpaceCleanupPlan {
+        source,
+        candidates,
+        reason,
+        selector,
+        backup,
+        tag,
+        dry_run,
+    } = request
+    else {
+        return Reply::err("internal: not a space cleanup plan request");
+    };
+    let default_reason = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let candidates: Vec<limnium_core::space::CleanupCandidate> = candidates
+        .iter()
+        .cloned()
+        .map(|mut candidate| {
+            if candidate.reason.trim().is_empty() {
+                if let Some(text) = default_reason {
+                    candidate.reason = text.to_string();
+                }
+            }
+            candidate
+        })
+        .collect();
+    let selector = selector
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("manual");
+    let tag = tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("pre-cleanup");
+    let plan = if *backup && !*dry_run {
+        match with_vault(shared, |vault| {
+            limnium_core::space::plan_cleanup_with_backup(
+                Some(vault),
+                Path::new(source),
+                &candidates,
+                selector,
+                Some(tag),
+            )
+            .map_err(|error| error.to_string())
+        }) {
+            Ok(plan) => plan,
+            Err(reply) => return reply,
+        }
+    } else {
+        let mut plan = match limnium_core::space::build_cleanup_plan(
+            Path::new(source),
+            &candidates,
+            selector,
+            None,
+            None,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => return Reply::err(error.to_string()),
+        };
+        if *backup && *dry_run {
+            plan.notes
+                .push("dry run: no vault backup snapshot was created".to_string());
+        }
+        plan
+    };
+    match serde_json::to_value(&plan) {
+        Ok(value) => Reply::ok(value),
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
+/// Execute a reviewed cleanup plan over IPC (`limnium reclaim execute
+/// --daemon`). Confirmation, plan digest, and per-file revalidation are
+/// enforced by the core [`limnium_core::space::execute_cleanup_plan`].
+fn handle_space_cleanup_execute_request(request: &Request) -> Reply {
+    let Request::SpaceCleanupExecute {
+        plan,
+        confirm,
+        trash_dir,
+        dry_run,
+    } = request
+    else {
+        return Reply::err("internal: not a space cleanup execute request");
+    };
+    match limnium_core::space::execute_cleanup_plan(
+        plan,
+        confirm.as_deref(),
+        trash_dir.as_deref().map(Path::new),
+        *dry_run,
+    ) {
+        Ok(report) => match serde_json::to_value(&report) {
+            Ok(value) => Reply::ok(value),
+            Err(error) => Reply::err(error.to_string()),
+        },
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
+/// Restore a cleanup plan's pre-cleanup vault snapshot over IPC
+/// (`limnium reclaim undo --daemon`).
+fn handle_space_cleanup_undo_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
+    let Request::SpaceCleanupUndo {
+        plan,
+        to,
+        path,
+        overwrite,
+    } = request
+    else {
+        return Reply::err("internal: not a space cleanup undo request");
+    };
+    let result = with_vault(shared, |vault| {
+        let report = limnium_core::space::restore_cleanup_backup(
+            vault,
+            plan,
+            Path::new(to),
+            path.as_deref(),
+            *overwrite,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut value = serde_json::to_value(&report).map_err(|error| error.to_string())?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "plan_id".to_string(),
+                serde_json::Value::String(plan.plan_id.clone()),
+            );
+            if let Some(seq) = plan.backup_seq {
+                object.insert("backup_seq".to_string(), serde_json::json!(seq));
+            }
+        }
+        Ok(value)
+    });
+    match result {
+        Ok(value) => Reply::ok(value),
+        Err(reply) => reply,
+    }
+}
+
+/// Build an exact-duplicate-only cleanup plan over IPC
+/// (`limnium duplicates cleanup --daemon`). Only live exact-duplicate
+/// losers are selected ([`limnium_core::duplicates::select_exact_cleanup`]);
+/// near/perceptual clusters and snapshot copies are never candidates.
+#[allow(clippy::too_many_lines)] // one IPC handler mirroring the direct CLI flow
+fn handle_duplicates_cleanup_plan_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
+    let Request::DuplicatesCleanupPlan {
+        paths,
+        policy,
+        min_jaccard,
+        chunk_kb,
+        min_file_size,
+        max_file_size,
+        extensions,
+        perceptual,
+        perceptual_max_distance,
+        max_files,
+        backup,
+        tag,
+        dry_run,
+    } = request
+    else {
+        return Reply::err("internal: not a duplicates cleanup plan request");
+    };
+    if paths.len() != 1 {
+        return Reply::err("duplicates cleanup requires exactly one --path");
+    }
+    let policy_text = policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("newest-wins");
+    let Some(policy) = limnium_core::duplicates::DuplicatePolicy::parse(policy_text) else {
+        return Reply::err(format!(
+            "unknown duplicate policy `{policy_text}` (newest-wins | largest-wins | keep-all | decide-later)"
+        ));
+    };
+    let opts = match duplicate_options_from_fields(
+        *min_jaccard,
+        *chunk_kb,
+        *min_file_size,
+        *max_file_size,
+        extensions,
+        *perceptual,
+        *perceptual_max_distance,
+        *max_files,
+    ) {
+        Ok(opts) => opts,
+        Err(error) => return Reply::err(error),
+    };
+    let source = PathBuf::from(&paths[0]);
+    let report = match limnium_core::duplicates::scan_live_duplicates(
+        std::slice::from_ref(&source),
+        &opts,
+    ) {
+        Ok(report) => report,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    let selection = limnium_core::duplicates::select_exact_cleanup(&report, policy);
+    let selector = format!("duplicates:exact:{}", policy.as_str());
+    let tag = tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("pre-cleanup");
+    let plan = if *backup && !*dry_run {
+        let snapshot_options = limnium_core::SnapshotOptions {
+            avg_chunk_size: Some(u32::try_from(opts.chunk_sizes.avg).unwrap_or(u32::MAX)),
+            ..limnium_core::SnapshotOptions::default()
+        };
+        match with_vault(shared, |vault| {
+            limnium_core::space::plan_cleanup_with_backup_options(
+                Some(vault),
+                &source,
+                &selection.candidates,
+                &selector,
+                Some(tag),
+                &snapshot_options,
+            )
+            .map_err(|error| error.to_string())
+        }) {
+            Ok(plan) => plan,
+            Err(reply) => return reply,
+        }
+    } else {
+        let mut plan = match limnium_core::space::build_cleanup_plan(
+            &source,
+            &selection.candidates,
+            &selector,
+            None,
+            None,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => return Reply::err(error.to_string()),
+        };
+        if *backup && *dry_run {
+            plan.notes
+                .push("dry run: no vault backup snapshot was created".to_string());
+        }
+        plan
+    };
+    let plan_value = match serde_json::to_value(&plan) {
+        Ok(value) => value,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    Reply::ok(serde_json::json!({
+        "plan": plan_value,
+        "selected": selection,
+        "summary": {
+            "files_scanned": report.files_scanned,
+            "bytes_scanned": report.bytes_scanned,
+            "exact_clusters": report.exact_clusters.len(),
+            "near_clusters": report.near_clusters.len(),
+            "perceptual_clusters": report.perceptual_clusters.len(),
+            "exact_reclaimable_bytes": report.exact_reclaimable_bytes,
+            "similar_potential_bytes": report.similar_potential_bytes,
+        }
+    }))
 }
 
 #[allow(clippy::too_many_lines)] // single IPC dispatcher over every Request
@@ -1080,6 +1367,12 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             };
             limnium_core::space::simulate_reclaim(vault, &opts).map_err(|error| error.to_string())
         }),
+        Request::SpaceCleanupPlan { .. } => handle_space_cleanup_plan_request(shared, request),
+        Request::SpaceCleanupExecute { .. } => handle_space_cleanup_execute_request(request),
+        Request::SpaceCleanupUndo { .. } => handle_space_cleanup_undo_request(shared, request),
+        Request::DuplicatesCleanupPlan { .. } => {
+            handle_duplicates_cleanup_plan_request(shared, request)
+        }
         Request::DuplicatesScan { .. } => handle_duplicates_scan_request(shared, request),
         Request::Notifications => handle_notifications(shared),
         Request::NotificationsSet {
