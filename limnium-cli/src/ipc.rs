@@ -295,6 +295,81 @@ pub enum Request {
         #[serde(default)]
         now_ms: Option<u64>,
     },
+    /// Safe cleanup plan over the daemon (`limnium reclaim cleanup`; #95,
+    /// #110). Never moves files. With `backup`, the daemon snapshots
+    /// `source` into the vault before fingerprinting candidates so the
+    /// plan stays restorable.
+    SpaceCleanupPlan {
+        source: String,
+        #[serde(default)]
+        candidates: Vec<limnium_core::space::CleanupCandidate>,
+        /// Default reason for candidates that carry none (mirrors
+        /// `limnium reclaim cleanup --reason`).
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        backup: bool,
+        #[serde(default)]
+        tag: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// Execute a reviewed safe cleanup plan (`limnium reclaim execute`).
+    /// `confirm` must equal `plan.plan_id` unless `dry_run`; the daemon
+    /// revalidates the plan digest and every file before moving anything
+    /// to Trash.
+    SpaceCleanupExecute {
+        plan: limnium_core::space::CleanupPlan,
+        #[serde(default)]
+        confirm: Option<String>,
+        #[serde(default)]
+        trash_dir: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// Restore a cleanup plan's pre-cleanup vault backup snapshot
+    /// (`limnium reclaim undo`).
+    SpaceCleanupUndo {
+        plan: limnium_core::space::CleanupPlan,
+        to: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    /// Exact-duplicate-only cleanup plan (`limnium duplicates cleanup`;
+    /// #96, #111). Live paths only; near/perceptual clusters and snapshot
+    /// copies are never selected (Trust law).
+    DuplicatesCleanupPlan {
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        policy: Option<String>,
+        #[serde(default = "default_min_jaccard")]
+        min_jaccard: f64,
+        #[serde(default)]
+        chunk_kb: Option<u32>,
+        #[serde(default)]
+        min_file_size: u64,
+        #[serde(default)]
+        max_file_size: Option<u64>,
+        #[serde(default)]
+        extensions: Vec<String>,
+        #[serde(default = "default_perceptual_enabled")]
+        perceptual: bool,
+        #[serde(default = "default_perceptual_distance")]
+        perceptual_max_distance: u32,
+        #[serde(default)]
+        max_files: Option<usize>,
+        #[serde(default)]
+        backup: bool,
+        #[serde(default)]
+        tag: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
     /// Duplicate/similarity scan over live paths and/or vault snapshots
     /// (`limnium duplicates scan`; #96, #111).
     DuplicatesScan {
@@ -1036,6 +1111,163 @@ mod tests {
                 assert_eq!(now_ms, Some(42));
             }
             other => panic!("expected SpaceReclaim, got {other:?}"),
+        }
+    }
+
+    fn sample_cleanup_plan() -> limnium_core::space::CleanupPlan {
+        limnium_core::space::CleanupPlan {
+            plan_id: "plan-abc123".to_string(),
+            source: "/tmp/src".to_string(),
+            selector: "manual".to_string(),
+            backup_seq: Some(2),
+            backup_tag: Some("pre-cleanup".to_string()),
+            files: vec![limnium_core::space::CleanupPlanFile {
+                path: "big.log".to_string(),
+                size: 12,
+                mtime_ms: 34,
+                fingerprint: "f".to_string(),
+                reason: "scratch".to_string(),
+            }],
+            total_bytes: 12,
+            notes: vec!["review first".to_string()],
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn safe_cleanup_requests_roundtrip_with_defaults() {
+        let plan_request: Request =
+            serde_json::from_str(r#"{"cmd":"space-cleanup-plan","source":"/tmp/src"}"#)
+                .expect("minimal space-cleanup-plan");
+        match plan_request {
+            Request::SpaceCleanupPlan {
+                source,
+                candidates,
+                reason,
+                selector,
+                backup,
+                tag,
+                dry_run,
+            } => {
+                assert_eq!(source, "/tmp/src");
+                assert!(candidates.is_empty(), "no candidates by default");
+                assert!(reason.is_none());
+                assert!(selector.is_none());
+                assert!(!backup);
+                assert!(tag.is_none());
+                assert!(!dry_run);
+            }
+            other => panic!("expected SpaceCleanupPlan, got {other:?}"),
+        }
+        let min_dups: Request =
+            serde_json::from_str(r#"{"cmd":"duplicates-cleanup-plan","paths":["/tmp/x"]}"#)
+                .expect("minimal duplicates-cleanup-plan");
+        match min_dups {
+            Request::DuplicatesCleanupPlan {
+                paths,
+                policy,
+                min_jaccard,
+                perceptual,
+                perceptual_max_distance,
+                backup,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(paths, vec!["/tmp/x".to_string()]);
+                assert!(policy.is_none());
+                assert!((min_jaccard - 0.25).abs() < 1e-12);
+                assert!(perceptual, "perceptual defaults to enabled");
+                assert_eq!(perceptual_max_distance, 24);
+                assert!(!backup);
+                assert!(!dry_run);
+            }
+            other => panic!("expected DuplicatesCleanupPlan, got {other:?}"),
+        }
+
+        let plan = sample_cleanup_plan();
+        let execute = Request::SpaceCleanupExecute {
+            plan: plan.clone(),
+            confirm: Some(plan.plan_id.clone()),
+            trash_dir: Some("/tmp/trash".to_string()),
+            dry_run: false,
+        };
+        let encoded = serde_json::to_string(&execute).expect("serialize space-cleanup-execute");
+        assert!(
+            encoded.contains(r#""cmd":"space-cleanup-execute""#),
+            "{encoded}"
+        );
+        assert!(encoded.contains(r#""confirm":"plan-abc123""#), "{encoded}");
+        match serde_json::from_str::<Request>(&encoded).expect("roundtrip execute") {
+            Request::SpaceCleanupExecute {
+                plan: back,
+                confirm,
+                trash_dir,
+                dry_run,
+            } => {
+                assert_eq!(back, plan);
+                assert_eq!(confirm.as_deref(), Some("plan-abc123"));
+                assert_eq!(trash_dir.as_deref(), Some("/tmp/trash"));
+                assert!(!dry_run);
+            }
+            other => panic!("expected SpaceCleanupExecute, got {other:?}"),
+        }
+        let minimal_execute: Request = serde_json::from_str(&format!(
+            r#"{{"cmd":"space-cleanup-execute","plan":{}}}"#,
+            serde_json::to_string(&plan).expect("plan json")
+        ))
+        .expect("execute with serde defaults");
+        match minimal_execute {
+            Request::SpaceCleanupExecute {
+                confirm,
+                trash_dir,
+                dry_run,
+                ..
+            } => {
+                assert!(confirm.is_none());
+                assert!(trash_dir.is_none());
+                assert!(!dry_run);
+            }
+            other => panic!("expected SpaceCleanupExecute, got {other:?}"),
+        }
+
+        let undo = Request::SpaceCleanupUndo {
+            plan: plan.clone(),
+            to: "/tmp/restored".to_string(),
+            path: None,
+            overwrite: false,
+        };
+        let encoded = serde_json::to_string(&undo).expect("serialize space-cleanup-undo");
+        assert!(
+            encoded.contains(r#""cmd":"space-cleanup-undo""#),
+            "{encoded}"
+        );
+        match serde_json::from_str::<Request>(&encoded).expect("roundtrip undo") {
+            Request::SpaceCleanupUndo {
+                plan: back,
+                to,
+                path,
+                overwrite,
+            } => {
+                assert_eq!(back, plan);
+                assert_eq!(to, "/tmp/restored");
+                assert!(path.is_none());
+                assert!(!overwrite);
+            }
+            other => panic!("expected SpaceCleanupUndo, got {other:?}"),
+        }
+        let minimal_undo: Request = serde_json::from_str(&format!(
+            r#"{{"cmd":"space-cleanup-undo","plan":{},"to":"/tmp/restored"}}"#,
+            serde_json::to_string(&plan).expect("plan json")
+        ))
+        .expect("undo with serde defaults");
+        match minimal_undo {
+            Request::SpaceCleanupUndo {
+                path, overwrite, ..
+            } => {
+                assert!(path.is_none());
+                assert!(!overwrite);
+            }
+            other => panic!("expected SpaceCleanupUndo, got {other:?}"),
         }
     }
 

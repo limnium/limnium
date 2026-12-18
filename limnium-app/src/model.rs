@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use limnium_cli::config::{CloudSyncSchedule, DaemonConfig};
 use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
 use limnium_core::cost::StorageClass;
-use limnium_core::duplicates::DuplicateReport;
+use limnium_core::duplicates::{DuplicatePolicy, DuplicateReport, SelectedCleanup};
 use limnium_core::provider_route::{ProviderEndpoint, ProviderTransport, ProviderUsage};
 use limnium_core::s3::{
     S3CredentialRef, S3Transport, DEFAULT_MAX_ATTEMPTS as S3_DEFAULT_MAX_ATTEMPTS,
@@ -20,7 +20,8 @@ use limnium_core::s3::{
 };
 use limnium_core::search::{PathHistoryReport, SearchQuery, SearchReport};
 use limnium_core::space::{
-    CleanupCandidate, HistoryReport, ReclaimReport, SpaceScanReport, TimeTravelReport,
+    CleanupCandidate, CleanupExecuteReport, CleanupPlan, HistoryReport, ReclaimReport,
+    SpaceScanReport, TimeTravelReport,
 };
 use limnium_core::webdav_client::{
     WebDavCredentialRef, WebDavTransport, DEFAULT_MAX_ATTEMPTS as DAV_DEFAULT_MAX_ATTEMPTS,
@@ -1389,6 +1390,234 @@ impl Default for DuplicatesScanRequest {
     }
 }
 
+/// One daemon-side safe cleanup plan request (`Request::SpaceCleanupPlan`,
+/// #95/#110). Building a plan never moves files; with `backup` the daemon
+/// snapshots `source` into the vault before fingerprinting candidates so
+/// the plan stays restorable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceCleanupPlanRequest {
+    pub source: String,
+    pub candidates: Vec<CleanupCandidate>,
+    /// Default reason applied to candidates that carry none.
+    pub reason: Option<String>,
+    pub selector: Option<String>,
+    pub backup: bool,
+    pub tag: Option<String>,
+    pub dry_run: bool,
+}
+
+impl Default for SpaceCleanupPlanRequest {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            candidates: Vec::new(),
+            reason: None,
+            selector: None,
+            backup: true,
+            tag: None,
+            dry_run: false,
+        }
+    }
+}
+
+/// Exact-duplicate-only cleanup plan request
+/// (`Request::DuplicatesCleanupPlan`, #96/#111). Near/perceptual clusters
+/// and snapshot copies are never selected (Trust law).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DuplicatesCleanupPlanRequest {
+    pub scan: DuplicatesScanRequest,
+    pub policy: DuplicatePolicy,
+    pub backup: bool,
+    pub tag: Option<String>,
+    pub dry_run: bool,
+}
+
+/// Summary counters returned alongside a duplicates cleanup plan (mirrors
+/// the CLI `limnium duplicates cleanup` JSON `summary` object).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct DuplicatesCleanupSummary {
+    #[serde(default)]
+    pub files_scanned: u64,
+    #[serde(default)]
+    pub bytes_scanned: u64,
+    #[serde(default)]
+    pub exact_clusters: u64,
+    #[serde(default)]
+    pub near_clusters: u64,
+    #[serde(default)]
+    pub perceptual_clusters: u64,
+    #[serde(default)]
+    pub exact_reclaimable_bytes: u64,
+    #[serde(default)]
+    pub similar_potential_bytes: u64,
+}
+
+/// Reply of `Request::DuplicatesCleanupPlan`: the reviewed plan, the
+/// exact-only selection, and scan summary counters.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct DuplicatesCleanupOutcome {
+    pub plan: CleanupPlan,
+    pub selected: SelectedCleanup,
+    #[serde(default)]
+    pub summary: DuplicatesCleanupSummary,
+}
+
+/// Explicitly confirmed cleanup execution
+/// (`Request::SpaceCleanupExecute`, #95/#110). `confirm` must equal the
+/// plan id or the daemon refuses to move anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceCleanupExecuteRequest {
+    pub plan: CleanupPlan,
+    pub confirm: Option<String>,
+    pub trash_dir: Option<String>,
+    pub dry_run: bool,
+}
+
+/// Vault-backed cleanup undo (`Request::SpaceCleanupUndo`): restore the
+/// plan's pre-cleanup backup snapshot into `to`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceCleanupUndoRequest {
+    pub plan: CleanupPlan,
+    pub to: String,
+    pub path: Option<String>,
+    pub overwrite: bool,
+}
+
+/// Outcome of restoring a cleanup plan's vault backup snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct CleanupUndoReport {
+    #[serde(default)]
+    pub plan_id: String,
+    #[serde(default)]
+    pub backup_seq: u64,
+    #[serde(default)]
+    pub files: u64,
+    #[serde(default)]
+    pub directories: u64,
+    #[serde(default)]
+    pub symlinks: u64,
+    #[serde(default)]
+    pub hardlinks: u64,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub skipped: Vec<String>,
+}
+
+/// View state for one safe-cleanup flow (plan → confirm → execute →
+/// undo). `confirmed_plan_id` is set only by an explicit user action and
+/// must equal `plan.plan_id`; any new plan clears it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupFlow {
+    /// Snapshot the source into the vault before building the next plan.
+    pub backup: bool,
+    pub plan: Option<CleanupPlan>,
+    pub confirmed_plan_id: Option<String>,
+    pub plan_error: Option<String>,
+    pub execute_error: Option<String>,
+    pub report: Option<CleanupExecuteReport>,
+    pub undo_error: Option<String>,
+    pub undo_report: Option<CleanupUndoReport>,
+    pub undo_destination: Option<String>,
+    /// Duplicates-only decision-report excerpt returned with the plan.
+    pub duplicates_outcome: Option<DuplicatesCleanupOutcome>,
+}
+
+impl Default for CleanupFlow {
+    fn default() -> Self {
+        Self {
+            backup: true,
+            plan: None,
+            confirmed_plan_id: None,
+            plan_error: None,
+            execute_error: None,
+            report: None,
+            undo_error: None,
+            undo_report: None,
+            undo_destination: None,
+            duplicates_outcome: None,
+        }
+    }
+}
+
+impl CleanupFlow {
+    /// True when any plan/error/report is displayed.
+    #[must_use]
+    pub fn has_state(&self) -> bool {
+        self.plan.is_some()
+            || self.confirmed_plan_id.is_some()
+            || self.plan_error.is_some()
+            || self.execute_error.is_some()
+            || self.report.is_some()
+            || self.undo_error.is_some()
+            || self.undo_report.is_some()
+            || self.undo_destination.is_some()
+            || self.duplicates_outcome.is_some()
+    }
+
+    /// Clear the plan, confirmation, reports, and errors (keeps the
+    /// snapshot-before-cleanup preference).
+    pub fn reset_plan(&mut self) {
+        self.plan = None;
+        self.confirmed_plan_id = None;
+        self.plan_error = None;
+        self.execute_error = None;
+        self.report = None;
+        self.undo_error = None;
+        self.undo_report = None;
+        self.undo_destination = None;
+        self.duplicates_outcome = None;
+    }
+
+    /// Install a freshly built plan. Any earlier confirmation/report is
+    /// cleared so a new plan always needs its own confirmation.
+    pub fn set_plan(&mut self, plan: CleanupPlan) {
+        self.reset_plan();
+        self.plan = Some(plan);
+    }
+
+    /// Install an exact-duplicate cleanup plan together with its decision
+    /// report excerpt.
+    pub fn set_duplicates_outcome(&mut self, outcome: DuplicatesCleanupOutcome) {
+        self.reset_plan();
+        self.plan = Some(outcome.plan.clone());
+        self.duplicates_outcome = Some(outcome);
+    }
+
+    /// Clear any plan/report (and its confirmation) and show a
+    /// plan-build error.
+    pub fn set_plan_error(&mut self, error: impl Into<String>) {
+        self.reset_plan();
+        self.plan_error = Some(error.into());
+    }
+
+    /// Explicit confirmation of the currently displayed plan id.
+    pub fn confirm_current_plan(&mut self) {
+        if let Some(plan) = &self.plan {
+            self.confirmed_plan_id = Some(plan.plan_id.clone());
+        }
+    }
+
+    /// True only when the confirmed id equals the displayed plan id.
+    #[must_use]
+    pub fn is_confirmed(&self) -> bool {
+        match (&self.plan, &self.confirmed_plan_id) {
+            (Some(plan), Some(id)) => id == &plan.plan_id,
+            _ => false,
+        }
+    }
+
+    /// Withdraw confirmation (for example after execution).
+    pub fn clear_confirmation(&mut self) {
+        self.confirmed_plan_id = None;
+    }
+
+    /// Clear everything back to the default flow state.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// The client seam: live daemon IPC or the labelled offline sample.
 pub trait VaultClient {
     fn status(&self) -> VaultStatus;
@@ -1554,9 +1783,45 @@ pub trait VaultClient {
         None
     }
     /// Read-only reclaim simulation (#110, IPC `Request::SpaceReclaim`).
-    /// Never mutates the vault; cleanup plan creation/execution stays on
-    /// the CLI (`limnium reclaim cleanup` / `execute`).
+    /// Never mutates the vault; the safe cleanup plan/execute/undo
+    /// requests below drive any mutation.
     fn space_reclaim(&self, request: &ReclaimRequest) -> Option<Result<ReclaimReport, String>> {
+        let _ = request;
+        None
+    }
+    /// Build a vault-backed safe cleanup plan from explicit candidates
+    /// (#95/#110, IPC `Request::SpaceCleanupPlan`). Never moves files.
+    fn space_cleanup_plan(
+        &self,
+        request: &SpaceCleanupPlanRequest,
+    ) -> Option<Result<CleanupPlan, String>> {
+        let _ = request;
+        None
+    }
+    /// Build an exact-duplicate-only cleanup plan (#96/#111, IPC
+    /// `Request::DuplicatesCleanupPlan`). Never moves files.
+    fn duplicates_cleanup_plan(
+        &self,
+        request: &DuplicatesCleanupPlanRequest,
+    ) -> Option<Result<DuplicatesCleanupOutcome, String>> {
+        let _ = request;
+        None
+    }
+    /// Execute a confirmed cleanup plan (IPC `Request::SpaceCleanupExecute`):
+    /// revalidates the plan and files, then moves them to Trash.
+    fn space_cleanup_execute(
+        &self,
+        request: &SpaceCleanupExecuteRequest,
+    ) -> Option<Result<CleanupExecuteReport, String>> {
+        let _ = request;
+        None
+    }
+    /// Restore a plan's pre-cleanup vault backup snapshot (#95/#110, IPC
+    /// `Request::SpaceCleanupUndo`).
+    fn space_cleanup_undo(
+        &self,
+        request: &SpaceCleanupUndoRequest,
+    ) -> Option<Result<CleanupUndoReport, String>> {
         let _ = request;
         None
     }
@@ -1971,6 +2236,38 @@ impl VaultClient for MockClient {
 
     fn offline(&self) -> bool {
         true
+    }
+
+    fn space_cleanup_plan(
+        &self,
+        request: &SpaceCleanupPlanRequest,
+    ) -> Option<Result<CleanupPlan, String>> {
+        let _ = request;
+        None
+    }
+
+    fn duplicates_cleanup_plan(
+        &self,
+        request: &DuplicatesCleanupPlanRequest,
+    ) -> Option<Result<DuplicatesCleanupOutcome, String>> {
+        let _ = request;
+        None
+    }
+
+    fn space_cleanup_execute(
+        &self,
+        request: &SpaceCleanupExecuteRequest,
+    ) -> Option<Result<CleanupExecuteReport, String>> {
+        let _ = request;
+        None
+    }
+
+    fn space_cleanup_undo(
+        &self,
+        request: &SpaceCleanupUndoRequest,
+    ) -> Option<Result<CleanupUndoReport, String>> {
+        let _ = request;
+        None
     }
 
     fn policy(&self) -> PolicyInfo {
@@ -2711,6 +3008,152 @@ mod tests {
         assert_eq!(dups.max_files, None);
         assert!(!dups.only_exact);
         assert_eq!(dups.top_clusters, None);
+
+        let plan = SpaceCleanupPlanRequest::default();
+        assert!(plan.source.is_empty(), "source defaults empty");
+        assert!(plan.candidates.is_empty(), "candidates default empty");
+        assert!(plan.selector.is_none());
+        assert!(plan.backup, "backup-before-cleanup defaults on");
+        assert!(plan.tag.is_none());
+        assert!(!plan.dry_run);
+    }
+
+    fn flow_plan(plan_id: &str, backup_seq: Option<u64>) -> CleanupPlan {
+        CleanupPlan {
+            plan_id: plan_id.to_string(),
+            source: "/tmp/src".to_string(),
+            selector: "manual".to_string(),
+            backup_seq,
+            backup_tag: backup_seq.map(|_| "pre-cleanup".to_string()),
+            files: vec![limnium_core::space::CleanupPlanFile {
+                path: "victim.txt".to_string(),
+                size: 5,
+                mtime_ms: 1,
+                fingerprint: "f".to_string(),
+                reason: "candidate".to_string(),
+            }],
+            total_bytes: 5,
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cleanup_flow_requires_exact_plan_confirmation() {
+        let mut flow = CleanupFlow::default();
+        assert!(flow.backup, "snapshot-first preference defaults on");
+        assert!(!flow.has_state(), "default flow is empty");
+        assert!(!flow.is_confirmed(), "nothing confirmed");
+        flow.confirm_current_plan();
+        assert!(!flow.is_confirmed(), "no plan to confirm");
+
+        flow.set_plan(flow_plan("plan-1", Some(3)));
+        assert!(flow.has_state());
+        assert!(!flow.is_confirmed());
+        flow.confirm_current_plan();
+        assert!(flow.is_confirmed());
+        assert_eq!(flow.confirmed_plan_id.as_deref(), Some("plan-1"));
+
+        // A different plan id never inherits the confirmation.
+        flow.set_plan(flow_plan("plan-2", Some(4)));
+        assert!(!flow.is_confirmed(), "new plan clears confirmation");
+        assert_eq!(flow.confirmed_plan_id, None);
+        flow.confirm_current_plan();
+        assert!(flow.is_confirmed());
+        flow.clear_confirmation();
+        assert!(!flow.is_confirmed());
+
+        flow.plan_error = Some("boom".to_string());
+        flow.reset_plan();
+        assert!(!flow.has_state(), "reset clears plan, errors, reports");
+        assert!(flow.backup, "reset keeps the snapshot-first preference");
+        flow.clear();
+    }
+
+    #[test]
+    fn mock_client_cannot_plan_execute_or_undo_cleanup_offline() {
+        let client = MockClient;
+        assert!(client
+            .space_cleanup_plan(&SpaceCleanupPlanRequest::default())
+            .is_none());
+        let duplicates = DuplicatesCleanupPlanRequest {
+            scan: DuplicatesScanRequest::default(),
+            policy: DuplicatePolicy::NewestWins,
+            backup: true,
+            tag: None,
+            dry_run: false,
+        };
+        assert!(client.duplicates_cleanup_plan(&duplicates).is_none());
+        let plan = flow_plan("plan-1", Some(1));
+        assert!(client
+            .space_cleanup_execute(&SpaceCleanupExecuteRequest {
+                plan: plan.clone(),
+                confirm: Some(plan.plan_id.clone()),
+                trash_dir: None,
+                dry_run: false,
+            })
+            .is_none());
+        assert!(client
+            .space_cleanup_undo(&SpaceCleanupUndoRequest {
+                plan,
+                to: "/tmp/restored".to_string(),
+                path: None,
+                overwrite: false,
+            })
+            .is_none());
+    }
+
+    #[test]
+    fn cleanup_replies_parse_from_daemon_json() {
+        let outcome: DuplicatesCleanupOutcome = serde_json::from_value(serde_json::json!({
+            "plan": {
+                "plan_id": "abc",
+                "source": "/tmp/src",
+                "selector": "duplicates:exact:newest-wins",
+                "files": [],
+                "total_bytes": 0,
+                "notes": []
+            },
+            "selected": {
+                "policy": "newest-wins",
+                "clusters_selected": 0,
+                "review_only_clusters": 1,
+                "candidates": [],
+                "kept": [],
+                "bytes_selected": 0,
+                "notes": ["near cluster untouched"]
+            },
+            "summary": {
+                "files_scanned": 2,
+                "bytes_scanned": 10,
+                "exact_clusters": 0,
+                "near_clusters": 1,
+                "perceptual_clusters": 0,
+                "exact_reclaimable_bytes": 0,
+                "similar_potential_bytes": 5
+            }
+        }))
+        .expect("parse duplicates cleanup outcome");
+        assert_eq!(outcome.plan.plan_id, "abc");
+        assert_eq!(outcome.selected.policy, DuplicatePolicy::NewestWins);
+        assert_eq!(outcome.selected.review_only_clusters, 1);
+        assert_eq!(outcome.summary.files_scanned, 2);
+        assert_eq!(outcome.summary.near_clusters, 1);
+
+        let undo: CleanupUndoReport = serde_json::from_value(serde_json::json!({
+            "plan_id": "abc",
+            "backup_seq": 3,
+            "files": 4,
+            "directories": 2,
+            "symlinks": 0,
+            "hardlinks": 0,
+            "bytes": 4096,
+            "skipped": ["existing.txt"]
+        }))
+        .expect("parse cleanup undo reply");
+        assert_eq!(undo.plan_id, "abc");
+        assert_eq!(undo.backup_seq, 3);
+        assert_eq!(undo.files, 4);
+        assert_eq!(undo.skipped, vec!["existing.txt".to_string()]);
     }
 
     #[test]

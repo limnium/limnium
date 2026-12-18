@@ -5,21 +5,28 @@
 //! The GUI never implements vault logic: `SpaceForm` only assembles the
 //! same requests the CLI builds (`Request::SpaceScan` /
 //! `SpaceHistory` / `SpaceDiff` / `SpaceSnapshot` / `SpaceReclaim`) and
-//! formats the core reports they return. Reclaim simulation is read-only
-//! and cleanup plans are never built or executed from the GUI.
+//! formats the core reports they return. Reclaim simulation is
+//! read-only. Safe cleanup is a two-step, explicitly confirmed flow:
+//! build a plan (optionally snapshotting the source into the vault
+//! first) → confirm the exact plan id → execute (move to Trash) → undo
+//! from the pre-cleanup vault snapshot. The daemon revalidates the plan
+//! digest and every file before moving anything.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use limnium_core::space::{
-    CleanupCandidate, CleanupProjection, FileSizeRow, FileUsage, FolderDelta, HistoryReport,
-    ReclaimReport, SnapshotHistoryRow, SourceHistorySummary, SpaceScanReport, TimeTravelReport,
-    UsageNode,
+    CleanupCandidate, CleanupExecuteReport, CleanupPlan, CleanupProjection, FileSizeRow, FileUsage,
+    FolderDelta, HistoryReport, ReclaimReport, SnapshotHistoryRow, SourceHistorySummary, SpaceKind,
+    SpaceScanReport, TimeTravelReport, UsageNode,
 };
 use limnium_core::{RetentionPolicy, TierPolicy};
 
 use crate::geometry::fmt_bytes;
-use crate::model::{ReclaimRequest, SpaceScanRequest};
+use crate::model::{
+    CleanupUndoReport, NodeKind, ReclaimRequest, SpaceCleanupExecuteRequest,
+    SpaceCleanupPlanRequest, SpaceCleanupUndoRequest, SpaceScanRequest, TreeNode,
+};
 
 /// Raw text inputs of the live disk / space view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -396,6 +403,45 @@ impl SpaceForm {
             free_bytes,
             capacity_bytes,
             growth_window,
+        })
+    }
+
+    /// Build a vault-backed safe cleanup plan request
+    /// (`Request::SpaceCleanupPlan`) from the cleanup source and candidate
+    /// text. Requires an explicit source and at least one candidate;
+    /// `~/` expansion matches the scan request. Building the plan never
+    /// moves files.
+    pub fn build_cleanup_plan(
+        &self,
+        backup: bool,
+        tag: Option<&str>,
+        home: Option<&Path>,
+    ) -> Result<SpaceCleanupPlanRequest, String> {
+        let source = optional_text(&self.cleanup_source)
+            .map(|path| crate::model::expand_home(&path, home))
+            .ok_or_else(|| "enter a cleanup source folder first".to_string())?;
+        let candidates: Vec<CleanupCandidate> = parse_candidates(&self.candidates)
+            .into_iter()
+            .map(|mut candidate| {
+                candidate.path = crate::model::expand_home(&candidate.path, home);
+                candidate
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Err("enter at least one cleanup candidate path first".to_string());
+        }
+        let tag = tag
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        Ok(SpaceCleanupPlanRequest {
+            source,
+            candidates,
+            reason: None,
+            selector: None,
+            backup,
+            tag,
+            dry_run: false,
         })
     }
 }
@@ -791,6 +837,264 @@ pub fn fill_lines(report: &ReclaimReport) -> Vec<String> {
 #[must_use]
 pub fn reclaim_notes(report: &ReclaimReport) -> Vec<String> {
     report.notes.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Live volume sunburst conversion
+// ---------------------------------------------------------------------------
+
+fn usage_node_label(node: &UsageNode) -> String {
+    if !node.name.is_empty() {
+        node.name.clone()
+    } else if !node.path.is_empty() {
+        node.path.clone()
+    } else {
+        "(root)".to_string()
+    }
+}
+
+/// Convert one core `UsageNode` subtree into the sunburst `TreeNode`
+/// shape (`FileNode`). Sizes are `logical_bytes` — the same measure as
+/// the snapshot explorer and the scan headline — and children keep the
+/// report's deterministic order (bytes desc, path asc). Live scans have
+/// no snapshot carry-forward information, so `carried_ratio` is 0.0;
+/// symlinks and other specials become leaf `File` nodes because
+/// `FileNode` has no kind for them.
+#[must_use]
+pub fn usage_tree_to_tree_node(node: &UsageNode) -> TreeNode {
+    let kind = match node.kind {
+        SpaceKind::Dir => NodeKind::Dir,
+        SpaceKind::File | SpaceKind::Symlink | SpaceKind::Other => NodeKind::File,
+    };
+    TreeNode {
+        label: usage_node_label(node),
+        size: node.logical_bytes,
+        kind,
+        carried_ratio: 0.0,
+        children: node.children.iter().map(usage_tree_to_tree_node).collect(),
+    }
+}
+
+/// Plain-language accessible label for the live sunburst map (its
+/// text-labelled twin — state is never carried by color alone).
+#[must_use]
+pub fn sunburst_label(root: &UsageNode) -> String {
+    let name = usage_node_label(root);
+    if root.children.is_empty() {
+        return format!(
+            "Sunburst of {name}: no child items to map (empty folder, summary depth 0, or entry cap reached)"
+        );
+    }
+    let largest = root
+        .children
+        .iter()
+        .max_by(|a, b| {
+            a.logical_bytes
+                .cmp(&b.logical_bytes)
+                .then_with(|| b.path.cmp(&a.path))
+        })
+        .unwrap_or(root);
+    format!(
+        "Sunburst of {name}: {} top-level item(s), largest {} ({}) · {} folder(s), {} file(s), {}",
+        root.children.len(),
+        usage_node_label(largest),
+        fmt_bytes(largest.logical_bytes),
+        root.dirs,
+        root.files,
+        fmt_bytes(root.logical_bytes)
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Safe cleanup: plan summary, confirmation gate, execute/undo formatting
+// ---------------------------------------------------------------------------
+
+/// Short plan id for display/confirmation (first 12 characters).
+#[must_use]
+pub fn short_plan_id(plan: &CleanupPlan) -> String {
+    plan.plan_id.chars().take(12).collect()
+}
+
+fn short_fingerprint(fingerprint: &str) -> String {
+    fingerprint.chars().take(12).collect()
+}
+
+/// Headline for a cleanup plan: id, file count, bytes, source, and
+/// whether a pre-cleanup vault snapshot is attached.
+#[must_use]
+pub fn cleanup_plan_headline(plan: &CleanupPlan) -> String {
+    let snapshot = match (plan.backup_seq, plan.backup_tag.as_deref()) {
+        (Some(seq), Some(tag)) if !tag.is_empty() => {
+            format!("pre-cleanup vault snapshot #{seq} ({tag})")
+        }
+        (Some(seq), _) => format!("pre-cleanup vault snapshot #{seq}"),
+        (None, _) => "no pre-cleanup vault snapshot — vault undo unavailable".to_string(),
+    };
+    format!(
+        "cleanup plan {} · {} file(s) · {} · {snapshot} · source {}",
+        plan.plan_id,
+        plan.files.len(),
+        fmt_bytes(plan.total_bytes),
+        plan.source
+    )
+}
+
+/// Plan summary lines: headline, one row per file, and core notes.
+#[must_use]
+pub fn cleanup_plan_summary_lines(plan: &CleanupPlan) -> Vec<String> {
+    let mut lines = vec![cleanup_plan_headline(plan)];
+    for file in &plan.files {
+        let reason = if file.reason.trim().is_empty() {
+            "selected cleanup candidate"
+        } else {
+            file.reason.as_str()
+        };
+        lines.push(format!(
+            "{} · {} · {reason} · fingerprint {}",
+            file.path,
+            fmt_bytes(file.size),
+            short_fingerprint(&file.fingerprint)
+        ));
+    }
+    lines.extend(plan.notes.iter().cloned());
+    lines
+}
+
+/// True when `confirmed_plan_id` equals this plan's exact id.
+#[must_use]
+pub fn cleanup_confirmed(plan: &CleanupPlan, confirmed_plan_id: Option<&str>) -> bool {
+    confirmed_plan_id.is_some_and(|id| id == plan.plan_id)
+}
+
+/// Confirmation gate: execution requires the exact plan id to have been
+/// confirmed. Returns the confirmation token for
+/// `SpaceCleanupExecuteRequest::confirm`.
+pub fn confirmed_plan_token(
+    plan: &CleanupPlan,
+    confirmed_plan_id: Option<&str>,
+) -> Result<String, String> {
+    match confirmed_plan_id {
+        Some(id) if id == plan.plan_id => Ok(plan.plan_id.clone()),
+        Some(_) => Err(
+            "confirmation is for a different plan — review and confirm this plan again".to_string(),
+        ),
+        None => Err("confirm the cleanup plan before moving files to Trash".to_string()),
+    }
+}
+
+/// Build an execute request from a confirmed plan. One click is never
+/// enough: the caller must first record the exact plan id as confirmed.
+pub fn cleanup_execute_request(
+    plan: &CleanupPlan,
+    confirmed_plan_id: Option<&str>,
+) -> Result<SpaceCleanupExecuteRequest, String> {
+    let confirm = confirmed_plan_token(plan, confirmed_plan_id)?;
+    Ok(SpaceCleanupExecuteRequest {
+        plan: plan.clone(),
+        confirm: Some(confirm),
+        trash_dir: None,
+        dry_run: false,
+    })
+}
+
+/// Vault-backed undo is available only when the plan carries a
+/// pre-cleanup backup snapshot.
+#[must_use]
+pub fn cleanup_undo_available(plan: &CleanupPlan) -> bool {
+    plan.backup_seq.is_some()
+}
+
+/// Deterministic non-destructive restore destination for a plan's
+/// pre-cleanup vault snapshot: `<home>/Limnium Restore/cleanup-<short id>`.
+#[must_use]
+pub fn cleanup_restore_dir(plan: &CleanupPlan, home: Option<&Path>) -> Option<String> {
+    home.map(|home| {
+        home.join("Limnium Restore")
+            .join(format!("cleanup-{}", short_plan_id(plan)))
+            .display()
+            .to_string()
+    })
+}
+
+/// Build a vault-backed undo request (restore the pre-cleanup snapshot).
+pub fn cleanup_undo_request(
+    plan: &CleanupPlan,
+    to: &str,
+    path: Option<&str>,
+    overwrite: bool,
+) -> Result<SpaceCleanupUndoRequest, String> {
+    if !cleanup_undo_available(plan) {
+        return Err("this cleanup plan has no pre-cleanup vault snapshot to restore".to_string());
+    }
+    let destination = to.trim();
+    if destination.is_empty() {
+        return Err("enter a restore destination first".to_string());
+    }
+    Ok(SpaceCleanupUndoRequest {
+        plan: plan.clone(),
+        to: destination.to_string(),
+        path: path.map(str::to_string),
+        overwrite,
+    })
+}
+
+/// Headline for an execute (or dry-run) report.
+#[must_use]
+pub fn cleanup_execute_headline(report: &CleanupExecuteReport) -> String {
+    let state = if report.executed {
+        "moved to Trash"
+    } else if report.dry_run {
+        "dry run — nothing moved"
+    } else {
+        "not executed"
+    };
+    let mut line = format!(
+        "cleanup execute ({state}) · plan {} · {} file(s) · {}",
+        report.plan_id,
+        report.moved.len(),
+        fmt_bytes(report.total_bytes)
+    );
+    if let Some(seq) = report.backup_seq {
+        let _ = write!(line, " · pre-cleanup snapshot #{seq}");
+    }
+    line
+}
+
+/// Execute report lines: headline, each move (`from → to (size)`), notes.
+#[must_use]
+pub fn cleanup_execute_lines(report: &CleanupExecuteReport) -> Vec<String> {
+    let mut lines = vec![cleanup_execute_headline(report)];
+    for item in &report.moved {
+        lines.push(format!(
+            "{} → {} ({})",
+            item.from,
+            item.to,
+            fmt_bytes(item.size)
+        ));
+    }
+    lines.extend(report.notes.iter().cloned());
+    lines
+}
+
+/// Undo report lines: restored snapshot, destination, counts, skipped.
+#[must_use]
+pub fn cleanup_undo_lines(report: &CleanupUndoReport, destination: &str) -> Vec<String> {
+    let mut lines = vec![format!(
+        "cleanup undo · plan {} · restored pre-cleanup snapshot #{} to {destination} · {} file(s), {} dir(s), {} · {} skipped",
+        report.plan_id,
+        report.backup_seq,
+        report.files,
+        report.directories,
+        fmt_bytes(report.bytes),
+        report.skipped.len()
+    )];
+    for skipped in report.skipped.iter().take(5) {
+        lines.push(format!("skipped (already exists): {skipped}"));
+    }
+    if report.skipped.len() > 5 {
+        lines.push(format!("… {} more skipped", report.skipped.len() - 5));
+    }
+    lines
 }
 
 /// Honest offline/unavailable sentence.
@@ -1368,5 +1672,409 @@ mod tests {
             unavailable_message(true, "scan a live directory"),
             "Sample data — connect limniumd to scan a live directory"
         );
+    }
+
+    fn usage_node(
+        path: &str,
+        name: &str,
+        kind: SpaceKind,
+        logical: u64,
+        children: Vec<UsageNode>,
+    ) -> UsageNode {
+        UsageNode {
+            path: path.to_string(),
+            name: name.to_string(),
+            kind,
+            logical_bytes: logical,
+            unique_bytes: logical.saturating_sub(1),
+            allocated_bytes: logical.saturating_add(1),
+            files: children
+                .iter()
+                .filter(|child| child.kind == SpaceKind::File)
+                .count() as u64,
+            dirs: children
+                .iter()
+                .filter(|child| child.kind == SpaceKind::Dir)
+                .count() as u64,
+            symlinks: 0,
+            other: 0,
+            hardlink_duplicates: 0,
+            hardlink_saved_bytes: 0,
+            children,
+        }
+    }
+
+    #[test]
+    fn usage_tree_conversion_preserves_labels_sizes_kinds_and_order() {
+        use crate::model::NodeKind;
+        let tree = usage_node(
+            "",
+            "Lake",
+            SpaceKind::Dir,
+            300,
+            vec![
+                usage_node("z.bin", "z.bin", SpaceKind::File, 120, vec![]),
+                usage_node(
+                    "docs",
+                    "docs",
+                    SpaceKind::Dir,
+                    100,
+                    vec![
+                        usage_node("docs/readme.md", "readme.md", SpaceKind::File, 40, vec![]),
+                        usage_node(
+                            "docs/deep",
+                            "deep",
+                            SpaceKind::Dir,
+                            60,
+                            vec![usage_node(
+                                "docs/deep/raw.dat",
+                                "raw.dat",
+                                SpaceKind::File,
+                                60,
+                                vec![],
+                            )],
+                        ),
+                    ],
+                ),
+                usage_node("link", "link", SpaceKind::Symlink, 0, vec![]),
+                usage_node("fifo", "fifo", SpaceKind::Other, 0, vec![]),
+            ],
+        );
+        let converted = usage_tree_to_tree_node(&tree);
+        assert_eq!(converted.label, "Lake");
+        assert_eq!(
+            converted.size, 300,
+            "size uses logical bytes, not unique/allocated"
+        );
+        assert_eq!(converted.kind, NodeKind::Dir);
+        assert!(
+            converted.carried_ratio.abs() < 1e-12,
+            "live scans carry no snapshot carry-forward ratio"
+        );
+        let labels: Vec<&str> = converted
+            .children
+            .iter()
+            .map(|child| child.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["z.bin", "docs", "link", "fifo"],
+            "report order preserved (no re-sort)"
+        );
+        assert_eq!(converted.children[0].kind, NodeKind::File);
+        assert_eq!(converted.children[0].size, 120);
+        assert_eq!(converted.children[1].kind, NodeKind::Dir);
+        assert_eq!(converted.children[1].size, 100);
+        assert_eq!(converted.children[1].children.len(), 2);
+        assert_eq!(converted.children[1].children[0].label, "readme.md");
+        assert_eq!(converted.children[1].children[1].label, "deep");
+        assert_eq!(
+            converted.children[1].children[1].children[0].label,
+            "raw.dat"
+        );
+        assert_eq!(
+            converted.children[2].kind,
+            NodeKind::File,
+            "symlinks map to leaf files"
+        );
+        assert!(
+            converted.children[2].children.is_empty(),
+            "symlink leaf has no children"
+        );
+        assert_eq!(
+            converted.children[3].kind,
+            NodeKind::File,
+            "other specials map to leaf files"
+        );
+        let segments = crate::geometry::partition(&converted, 0.0, 4);
+        let top: Vec<&str> = segments
+            .iter()
+            .filter(|segment| segment.depth == 0)
+            .map(|segment| segment.label.as_str())
+            .collect();
+        assert_eq!(top.len(), 4, "every reported child becomes a segment");
+        assert_eq!(
+            &top[..2],
+            &["z.bin", "docs"],
+            "partition orders the largest reported children first"
+        );
+        assert_eq!(
+            segments,
+            crate::geometry::partition(&converted, 0.0, 4),
+            "partition is deterministic"
+        );
+    }
+
+    #[test]
+    fn usage_tree_conversion_handles_empty_tree_and_label_fallbacks() {
+        use crate::model::NodeKind;
+        let empty = usage_node("", "Lake", SpaceKind::Dir, 0, vec![]);
+        let converted = usage_tree_to_tree_node(&empty);
+        assert_eq!(converted.label, "Lake");
+        assert_eq!(converted.kind, NodeKind::Dir);
+        assert!(converted.children.is_empty(), "empty tree has no children");
+        assert!(
+            crate::geometry::partition(&converted, 0.05, 4).is_empty(),
+            "empty tree has no sunburst segments"
+        );
+        let label = sunburst_label(&empty);
+        assert!(label.contains("Sunburst of Lake"), "{label}");
+        assert!(label.contains("no child items"), "{label}");
+
+        let unnamed = usage_node("sub/file.bin", "", SpaceKind::File, 7, vec![]);
+        assert_eq!(usage_tree_to_tree_node(&unnamed).label, "sub/file.bin");
+        let root_only = usage_node("", "", SpaceKind::Dir, 9, vec![]);
+        assert_eq!(usage_tree_to_tree_node(&root_only).label, "(root)");
+
+        let report = sample_scan();
+        let converted = usage_tree_to_tree_node(&report.tree);
+        assert_eq!(converted.label, "Lake");
+        assert_eq!(converted.size, report.logical_bytes);
+        assert!(
+            converted.children.is_empty(),
+            "sample scan tree has no children"
+        );
+    }
+
+    #[test]
+    fn sunburst_label_names_the_largest_top_level_item() {
+        let mut root = usage_node(
+            "",
+            "Lake",
+            SpaceKind::Dir,
+            300,
+            vec![
+                usage_node("small.txt", "small.txt", SpaceKind::File, 50, vec![]),
+                usage_node("docs", "docs", SpaceKind::Dir, 250, vec![]),
+            ],
+        );
+        root.files = 1;
+        root.dirs = 1;
+        let label = sunburst_label(&root);
+        assert!(label.contains("Sunburst of Lake"), "{label}");
+        assert!(label.contains("2 top-level item(s)"), "{label}");
+        assert!(label.contains("docs"), "{label}");
+        assert!(label.contains(&fmt_bytes(250)), "{label}");
+        assert!(label.contains("1 folder(s), 1 file(s)"), "{label}");
+    }
+
+    fn sample_cleanup_plan(plan_id: &str, backup_seq: Option<u64>) -> CleanupPlan {
+        CleanupPlan {
+            plan_id: plan_id.to_string(),
+            source: "/tmp/src".to_string(),
+            selector: "manual".to_string(),
+            backup_seq,
+            backup_tag: backup_seq.map(|_| "pre-cleanup".to_string()),
+            files: vec![limnium_core::space::CleanupPlanFile {
+                path: "sub/nested.txt".to_string(),
+                size: 31,
+                mtime_ms: 1,
+                fingerprint: "abcdef0123456789".to_string(),
+                reason: "scratch".to_string(),
+            }],
+            total_bytes: 31,
+            notes: vec!["review first".to_string()],
+        }
+    }
+
+    #[test]
+    fn cleanup_plan_request_validates_source_candidates_and_expands_home() {
+        let home = Path::new("/Users/lake");
+        let empty = SpaceForm::default();
+        assert_eq!(
+            empty.build_cleanup_plan(true, None, Some(home)),
+            Err("enter a cleanup source folder first".to_string())
+        );
+        let no_candidates = SpaceForm {
+            cleanup_source: " ~/scratch ".to_string(),
+            ..SpaceForm::default()
+        };
+        assert_eq!(
+            no_candidates.build_cleanup_plan(true, None, Some(home)),
+            Err("enter at least one cleanup candidate path first".to_string())
+        );
+        let form = SpaceForm {
+            cleanup_source: " ~/scratch ".to_string(),
+            candidates: " a.bin, ~/scratch/b.bin\n# note ".to_string(),
+            ..SpaceForm::default()
+        };
+        let request = form
+            .build_cleanup_plan(true, Some(" pre-cleanup "), Some(home))
+            .expect("plan request");
+        assert_eq!(request.source, "/Users/lake/scratch");
+        let paths: Vec<&str> = request
+            .candidates
+            .iter()
+            .map(|candidate| candidate.path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["a.bin", "/Users/lake/scratch/b.bin"]);
+        assert!(request.backup);
+        assert_eq!(request.tag.as_deref(), Some("pre-cleanup"));
+        assert!(request.selector.is_none());
+        assert!(!request.dry_run);
+        let no_backup = form
+            .build_cleanup_plan(false, Some("  "), Some(home))
+            .expect("no backup request");
+        assert!(!no_backup.backup);
+        assert_eq!(no_backup.tag, None);
+    }
+
+    #[test]
+    fn cleanup_plan_summary_shows_snapshot_and_files() {
+        let with_backup = sample_cleanup_plan("abcdef0123456789ffff", Some(3));
+        let lines = cleanup_plan_summary_lines(&with_backup);
+        assert!(
+            lines[0].contains("cleanup plan abcdef0123456789ffff"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("1 file(s)"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("pre-cleanup vault snapshot #3 (pre-cleanup)"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("source /tmp/src"), "{}", lines[0]);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("sub/nested.txt")
+                    && line.contains("fingerprint abcdef012345")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line == "review first"));
+        assert_eq!(short_plan_id(&with_backup), "abcdef012345");
+        let no_backup = sample_cleanup_plan("plan-2", None);
+        let lines = cleanup_plan_summary_lines(&no_backup);
+        assert!(
+            lines[0].contains("no pre-cleanup vault snapshot"),
+            "{}",
+            lines[0]
+        );
+        assert!(!cleanup_undo_available(&no_backup));
+        assert!(cleanup_undo_available(&with_backup));
+    }
+
+    #[test]
+    fn cleanup_confirmation_requires_the_exact_plan_id() {
+        let plan = sample_cleanup_plan("plan-abc", Some(2));
+        assert!(!cleanup_confirmed(&plan, None));
+        assert!(!cleanup_confirmed(&plan, Some("other")));
+        assert!(cleanup_confirmed(&plan, Some("plan-abc")));
+        assert_eq!(
+            confirmed_plan_token(&plan, None),
+            Err("confirm the cleanup plan before moving files to Trash".to_string())
+        );
+        assert!(confirmed_plan_token(&plan, Some("other"))
+            .expect_err("wrong id")
+            .contains("different plan"));
+        assert_eq!(
+            confirmed_plan_token(&plan, Some("plan-abc")),
+            Ok("plan-abc".to_string())
+        );
+        let request = cleanup_execute_request(&plan, Some("plan-abc")).expect("execute request");
+        assert_eq!(request.plan, plan);
+        assert_eq!(request.confirm.as_deref(), Some("plan-abc"));
+        assert!(request.trash_dir.is_none());
+        assert!(!request.dry_run);
+        assert!(cleanup_execute_request(&plan, None).is_err());
+        assert!(cleanup_execute_request(&plan, Some("plan-other")).is_err());
+    }
+
+    #[test]
+    fn cleanup_undo_request_and_report_lines() {
+        let plan = sample_cleanup_plan("abcdef0123456789", Some(3));
+        let home = Path::new("/Users/lake");
+        assert_eq!(
+            cleanup_restore_dir(&plan, Some(home)).as_deref(),
+            Some("/Users/lake/Limnium Restore/cleanup-abcdef012345")
+        );
+        assert_eq!(cleanup_restore_dir(&plan, None), None);
+        let request = cleanup_undo_request(
+            &plan,
+            " /Users/lake/Limnium Restore/cleanup-abcdef012345 ",
+            None,
+            false,
+        )
+        .expect("undo request");
+        assert_eq!(request.plan, plan);
+        assert_eq!(
+            request.to,
+            "/Users/lake/Limnium Restore/cleanup-abcdef012345"
+        );
+        assert!(request.path.is_none());
+        assert!(!request.overwrite);
+        assert_eq!(
+            cleanup_undo_request(&plan, "  ", None, false),
+            Err("enter a restore destination first".to_string())
+        );
+        let no_backup = sample_cleanup_plan("plan-2", None);
+        assert_eq!(
+            cleanup_undo_request(&no_backup, "/tmp/r", None, false),
+            Err("this cleanup plan has no pre-cleanup vault snapshot to restore".to_string())
+        );
+        let report = CleanupUndoReport {
+            plan_id: "abcdef0123456789".to_string(),
+            backup_seq: 3,
+            files: 4,
+            directories: 2,
+            symlinks: 0,
+            hardlinks: 0,
+            bytes: 4096,
+            skipped: vec!["existing.txt".to_string()],
+        };
+        let lines = cleanup_undo_lines(&report, "/Users/lake/Limnium Restore/cleanup-abcdef012345");
+        assert!(
+            lines[0].contains("restored pre-cleanup snapshot #3"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("4 file(s)"), "{}", lines[0]);
+        assert!(lines[0].contains("1 skipped"), "{}", lines[0]);
+        assert!(
+            lines.iter().any(|line| line.contains("existing.txt")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn cleanup_execute_report_lines_describe_trash_moves() {
+        let report = CleanupExecuteReport {
+            plan_id: "plan-abc".to_string(),
+            source: "/tmp/src".to_string(),
+            executed: true,
+            dry_run: false,
+            moved: vec![limnium_core::space::CleanupMove {
+                path: "victim.txt".to_string(),
+                from: "/tmp/src/victim.txt".to_string(),
+                to: "/tmp/trash/victim.txt".to_string(),
+                size: 11,
+            }],
+            total_bytes: 11,
+            backup_seq: Some(3),
+            notes: vec!["files were moved (not deleted) to Trash".to_string()],
+        };
+        let lines = cleanup_execute_lines(&report);
+        assert!(
+            lines[0].contains("cleanup execute (moved to Trash)"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("pre-cleanup snapshot #3"), "{}", lines[0]);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("/tmp/src/victim.txt → /tmp/trash/victim.txt (11 B)")),
+            "{lines:?}"
+        );
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("moved (not deleted)")));
+        let mut dry = report.clone();
+        dry.executed = false;
+        dry.dry_run = true;
+        assert!(cleanup_execute_headline(&dry).contains("dry run — nothing moved"));
+        dry.dry_run = false;
+        assert!(cleanup_execute_headline(&dry).contains("not executed"));
     }
 }

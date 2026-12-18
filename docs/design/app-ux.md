@@ -214,40 +214,60 @@ Three modes, one screen, a segmented control:
 - Slab table: content id, class, tier, provider, refcount, size,
   last verify — the "what lives where" matrix (#2).
 
-**Live disk** (#95, #110 — "what is using space now"): a read-only
-space explorer over daemon IPC. The panel combines three cards:
+**Live disk** (#95, #110 — "what is using space now"): a live space
+explorer and safe cleanup panel over daemon IPC (scans and simulations
+are read-only; only the explicitly confirmed cleanup moves files). The
+panel combines three cards:
 
-- **Live disk scan** — path text input (`~/` expanded) plus
+- **Live disk scan & sunburst** — path text input (`~/` expanded) plus
   **Choose Folder…** (native picker) and **Scan latest snapshot**;
   `Request::SpaceScan` / `Request::SpaceSnapshot` render the headline
   logical/unique/allocated bytes, files/folders/symlinks/other and
   hardlink-saved counts, `depth limited` / `truncated` / unreadable-path
-  flags, top directories, largest files, and scan errors. Symlinks are
-  never followed; hardlinks count once.
+  flags, top directories, largest files, and scan errors, plus a
+  **sunburst** of the scanned tree (`usage_tree_to_tree_node` →
+  `partition_segments` / `sunburst_map`; logical bytes, deterministic
+  report order, a legend with labels and sizes, and the summary/rollup
+  lists as its accessible text-labelled twin; an empty or depth-0 tree
+  shows an explicit empty state). Symlinks are never followed; hardlinks
+  count once.
 - **Snapshot history & time travel** — source substring + newest-limit
   filters load `Request::SpaceHistory` rows (per-snapshot bytes, delta
   bytes/files, per-source growth); from/to snapshot inputs plus an
   optional subtree path run `Request::SpaceDiff` and show what grew /
   disappeared, folder deltas, and the target snapshot's largest files.
   Manifest-only, zero slab reads.
-- **Reclaim simulator & cleanup plan preview (read-only)** — cleanup
-  source/candidates (`--candidate` list), free/capacity sizes, growth
-  window, GFS retention fields, and optional hot/warm tier horizons
-  run `Request::SpaceReclaim` (`limnium --daemon reclaim simulate`).
+- **Reclaim simulator & safe cleanup** — cleanup source/candidates
+  (`--candidate` list), free/capacity sizes, growth window, GFS
+  retention fields, and optional hot/warm tier horizons run
+  `Request::SpaceReclaim` (`limnium --daemon reclaim simulate`).
   It shows retention keep/delete sets, live+vault reclaimable bytes,
   deferred tombstoned bytes, restore epochs affected/remaining, tier
   and monthly-cost projections, per-source growth/disk-fill forecast,
   the cleanup-candidate projection (eligible/rejected/missing status
   and reclaimable bytes), and the simulation-only notes. **Safe cleanup
-  is CLI-confirmed only**: the panel never creates or executes a plan;
-  it displays the `limnium reclaim cleanup` / `execute --confirm
-  <plan_id>` / `undo` workflow. `Enter` in a field runs its action;
-  `Esc` clears the panel state. Offline sample data never fabricates
-  scan reports and says `limniumd` is needed.
+  is a confirmed flow over the same daemon IPC** (`SpaceCleanupPlan` /
+  `SpaceCleanupExecute` / `SpaceCleanupUndo`, CLI twins `limnium
+  --daemon reclaim cleanup|execute|undo`): **Build cleanup plan** (with
+  an optional "Snapshot source into vault first" toggle, on by default)
+  shows the plan summary — plan id, file list with sizes/fingerprints,
+  and whether a pre-cleanup vault snapshot is attached — then an
+  explicit **Confirm plan \<id\>** click is required before **Move files
+  to Trash (confirmed)** appears; execution shows the report and offers
+  **Undo — restore from vault**, which restores the pre-cleanup snapshot
+  into `<home>/Limnium Restore/cleanup-<short plan id>` and shows the
+  undo report. A rebuilt plan clears confirmation; a plan without a
+  vault snapshot offers no vault undo (files remain in Trash). Errors
+  surface inline; nothing moves without confirmation, and files are
+  moved to Trash (a rename), never deleted. `Enter` in a field runs its
+  action; `Esc` clears the panel state. Offline sample data never
+  fabricates scan reports or plans and says `limniumd` is needed.
 
 CLI parity: `limnium vault usage`, `limnium vault slabs`, `vault cost`,
-`limnium space scan|snapshot|history|diff`, `limnium reclaim simulate`
-(over IPC via `--daemon reclaim simulate`).
+`limnium space scan|snapshot|history|diff`, `limnium reclaim
+simulate|cleanup|execute|undo` (over IPC via `--daemon reclaim …`);
+exact-duplicate cleanup via `limnium duplicates cleanup` (`--daemon
+duplicates cleanup`).
 
 ### 3.4 Restore browser
 
@@ -354,9 +374,10 @@ CLI parity: `limnium consolidate init|import|--analyze|--reconstruct|
 --merge --policy …`, `limnium sync` — the GUI drives exactly these.
 
 **Live duplicates & similarity scan (#96, #111).** The Review screen
-also carries a read-only live-disk panel over `Request::DuplicatesScan`
+also carries a live-disk duplicates panel over `Request::DuplicatesScan`
 (CLI twin `limnium duplicates scan` / `limnium --daemon duplicates
-scan`):
+scan`); the scan is read-only, and the exact-only cleanup plan below
+moves files only after explicit confirmation:
 
 - Scope: live folder list (text input or **Choose Folders…** native
   picker), **From snapshots** (snapshot-only), **Include snapshots**
@@ -375,15 +396,25 @@ scan`):
   aid only; nothing here moves or deletes). Trust-law badges say
   `auto-selectable · exact content match` only for exact clusters and
   `never auto-selected — review only` for similar clusters.
-- **Exact-only cleanup preview (read-only · Trust law)**: policy pills
-  (`newest-wins` / `largest-wins`) compute the same
-  `select_exact_cleanup` selection the CLI uses — exact live losers
-  only, snapshot copies and near/perceptual clusters untouched — and
-  show the decision-report excerpt. Plan creation and confirmation stay
-  on the CLI (`limnium duplicates cleanup --path <dir> --policy … --out
-  plan.json`, then `limnium reclaim execute --confirm <plan_id>` with
-  vault-backed undo). Offline sample data says `limniumd` is needed;
-  no cleanup is ever triggered from the panel.
+- **Exact-only cleanup plan (Trust law)**: policy pills
+  (`newest-wins` / `largest-wins`) compute the same `select_exact_cleanup`
+  selection the CLI uses — exact live losers only, snapshot copies and
+  near/perceptual clusters untouched — and show the decision-report
+  excerpt. **Build exact-duplicate cleanup plan** (`Request::DuplicatesCleanupPlan`;
+  exactly one live folder, snapshot options off, the same "Snapshot
+  source into vault first" toggle on by default) returns the reviewed
+  plan and decision-report excerpt; the plan summary shows the plan id,
+  files/bytes, and whether a pre-cleanup vault snapshot is attached. An
+  explicit **Confirm plan \<id\>** click is required before **Move files
+  to Trash (confirmed)** appears; execution uses the same confirmed
+  `Request::SpaceCleanupExecute` flow (daemon revalidates the plan
+  digest and every file, then moves to Trash — a rename, never a
+  delete), and the report offers **Undo — restore from vault**
+  (`Request::SpaceCleanupUndo`) into the deterministic
+  `~/Limnium Restore/cleanup-<short plan id>` folder. A rebuilt scan or
+  plan clears any prior confirmation; errors surface inline; offline
+  sample data says `limniumd` is needed and never fabricates a plan or
+  report.
 
 ### 3.6 Costs & audit
 
@@ -620,18 +651,25 @@ and the sunburst centre control is 76 pt.
   panel, recent drill alerts from the alert center; pure helpers and
   store tested in `drill_ui`.
 - [x] Explorer Live disk pane (#95, #110): path picker/input, live scan
-  summary + flags + top directories/largest files/errors, snapshot
-  history, time-travel diff, read-only reclaim simulator + cleanup plan
-  preview; read-only daemon IPC (`space-scan`, `space-snapshot`,
-  `space-history`, `space-diff`, `space-reclaim`); Enter submits, Esc
-  clears, every control is text-labelled and focusable; pure helpers
-  tested in `space_ui`.
+  summary + flags + top directories/largest files/errors + live/snapshot
+  sunburst (logical bytes, deterministic tree order, labelled legend and
+  accessible summary, graceful empty state), snapshot history,
+  time-travel diff, read-only reclaim simulator, and the confirmed safe
+  cleanup flow (build plan with optional pre-cleanup vault snapshot →
+  plan summary → explicit plan-id confirm → execute to Trash → report →
+  undo/restore from vault → report); daemon IPC (`space-scan`,
+  `space-snapshot`, `space-history`, `space-diff`, `space-reclaim`,
+  `space-cleanup-plan`, `space-cleanup-execute`, `space-cleanup-undo`);
+  Enter submits, Esc clears, every control is text-labelled and
+  focusable; pure helpers and conversion/gating tested in `space_ui`.
 - [x] Review live duplicates & similarity scan panel (#96, #111): live
   path picker/input, snapshot inclusion toggles, size/extension/Jaccard/
   perceptual/max-files filters, exact/near/perceptual cluster cards with
-  evidence, policy suggestions, keep selection (review aid only), and a
-  read-only exact-only cleanup preview enforcing the Trust law; no GUI
-  cleanup mutation; pure helpers tested in `duplicates_ui`.
+  evidence, policy suggestions, keep selection (review aid only),
+  exact-only cleanup preview and plan build (`duplicates-cleanup-plan`)
+  and the same confirmed execute/undo flow (snapshot-first toggle on by
+  default, exact plan-id confirmation required, undo restores from
+  vault); Trust-law gating and helpers tested in `duplicates_ui`.
 
 ### 6.8 Localization (issue #106)
 
@@ -683,10 +721,11 @@ workflow).
 | Explorer logical/physical | `limnium vault usage`, `limnium vault slabs` |
 | Explorer Live disk scan / snapshot scan | `limnium space scan <path>` / `limnium space snapshot [--seq N]` (`Request::SpaceScan` / `Request::SpaceSnapshot`; `--daemon space scan|snapshot`) |
 | Explorer snapshot history / time-travel diff | `limnium space history [--source S] [--limit N]` / `limnium space diff FROM TO [--path P]` (`Request::SpaceHistory` / `Request::SpaceDiff`) |
-| Explorer reclaim simulator & cleanup plan preview (read-only) | `limnium reclaim simulate …` (`Request::SpaceReclaim`; `--daemon reclaim simulate`) — previews retention/cleanup/tier/cost/fill; never mutates |
+| Explorer reclaim simulator | `limnium reclaim simulate …` (`Request::SpaceReclaim`; `--daemon reclaim simulate`) — previews retention/cleanup/tier/cost/fill; never mutates |
+| Explorer/Review safe cleanup plan | `limnium reclaim cleanup …` / `limnium duplicates cleanup …` (`Request::SpaceCleanupPlan` / `Request::DuplicatesCleanupPlan`; `--daemon reclaim cleanup` / `--daemon duplicates cleanup`): builds a reviewed plan (optional pre-cleanup vault snapshot); never moves files |
+| Explorer/Review safe cleanup execute / undo | `limnium reclaim execute --plan … --confirm <plan_id> [--dry-run] [--trash-dir D]` (`Request::SpaceCleanupExecute`), `limnium reclaim undo --plan … --to <dir>` (`Request::SpaceCleanupUndo`) — same confirmed flow as the GUI; moves to Trash, never deletes |
 | Review live duplicates & similarity scan | `limnium duplicates scan …` (`Request::DuplicatesScan`; `--daemon duplicates scan`): paths/snapshots, min/max size, extensions, Jaccard, perceptual toggle, max-files, only-exact |
-| Review exact-only cleanup preview | `limnium duplicates cleanup --path <dir> --policy <newest-wins\|largest-wins> --out plan.json` (same `select_exact_cleanup`; GUI is read-only) |
-| Safe cleanup plan / confirm / undo | `limnium reclaim cleanup`, `limnium reclaim execute --plan … --confirm <plan_id>`, `limnium reclaim undo --plan … --to <dir>` (CLI-only; never wired to a GUI action) |
+| Review exact-only cleanup plan | `limnium duplicates cleanup --path <dir> --policy <newest-wins\|largest-wins> --out plan.json` (same `select_exact_cleanup`; GUI uses the same exact-only plan request and confirmation gate) |
 | Restore browser rows | `limnium ls <seq> [--path P]` (same `RestoreListing` data) |
 | Restore selected rows + cost preview | `limnium restore <seq> --path <P> --to <dest>` (prints the projected retrieval cost before restoring; GUI destination defaults to `~/Limnium Restore/snapshot-<seq>` and is selectable via the native picker or manual path; Skip/Overwrite maps to `--overwrite`; multiple selected rows = one `--path` restore each into the same root) |
 | Consolidate stages | `limnium consolidate init/import/--analyze/--reconstruct/--merge` |
@@ -753,14 +792,17 @@ Issue #113 added the Timeline snapshot search / time-travel panel over
 drill panel over `Request::Drill` with app-local last-drill persistence and
 JSON/HTML/Text compliance export. Issue #95/#110 added the Explorer
 **Live disk** mode over `Request::SpaceScan` / `SpaceSnapshot` /
-`SpaceHistory` / `SpaceDiff` / `SpaceReclaim` (read-only reclaim
-simulation was added to the daemon IPC as `space-reclaim`, also reachable
-via `limnium --daemon reclaim simulate`; CLI-only cleanup plans remain
-unwired to any GUI mutation). Issue #96/#111 added the Review **Live
-duplicates & similarity scan** panel over `Request::DuplicatesScan` with
-exact-only cleanup preview. Perceptual hashing now covers PNG, JPEG,
-WebP, and GIF in addition to BMP/PNM via pure-Rust crates;
-HEIC/AVIF and audio/video fingerprints remain documented gaps.
+`SpaceHistory` / `SpaceDiff` / `SpaceReclaim` plus the live-volume
+sunburst and the confirmed safe cleanup flow over `SpaceCleanupPlan` /
+`SpaceCleanupExecute` / `SpaceCleanupUndo` (also reachable via
+`limnium --daemon reclaim cleanup|execute|undo`; the GUI requires the
+explicit exact-plan-id confirmation and offers vault-backed undo). Issue
+#96/#111 added the Review **Live duplicates & similarity scan** panel
+over `Request::DuplicatesScan` with the exact-only cleanup plan
+(`Request::DuplicatesCleanupPlan`) and the same confirmed execute/undo
+flow. Perceptual hashing now covers PNG, JPEG, WebP, and GIF in addition
+to BMP/PNM via pure-Rust crates; HEIC/AVIF and audio/video fingerprints
+remain documented gaps.
 Finder File Provider / Spotlight and a
 Quick Look panel API remain GPUI/platform gaps (§6.7). Human visual/pixel
 review is issue #60; GPUI Windows/Linux maturity remains a platform

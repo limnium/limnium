@@ -10,11 +10,13 @@ use limnium_cli::ipc::{self, Request};
 use limnium_core::{AnalyzeReport, FileNode, FileVersion, SnapshotEntry};
 
 use crate::model::{
-    policy_info_from_value, providers_view_from_value, schedule_info, CloudSyncScheduleUpdate,
-    Costs, DrillRequest, DuplicatesScanRequest, Evidence, MockClient, NotificationView, Outcome,
-    Policy, PolicyInfo, Provenance, ProvidersView, ReclaimRequest, RestoreListing, ReviewCluster,
-    ReviewSummary, ScheduleInfo, Settings, SpaceScanRequest, SpendRow, Variant, VaultClient,
-    VaultStatus,
+    policy_info_from_value, providers_view_from_value, schedule_info, CleanupUndoReport,
+    CloudSyncScheduleUpdate, Costs, DrillRequest, DuplicatesCleanupOutcome,
+    DuplicatesCleanupPlanRequest, DuplicatesScanRequest, Evidence, MockClient, NotificationView,
+    Outcome, Policy, PolicyInfo, Provenance, ProvidersView, ReclaimRequest, RestoreListing,
+    ReviewCluster, ReviewSummary, ScheduleInfo, Settings, SpaceCleanupExecuteRequest,
+    SpaceCleanupPlanRequest, SpaceCleanupUndoRequest, SpaceScanRequest, SpendRow, Variant,
+    VaultClient, VaultStatus,
 };
 
 /// Client backed by a running `limniumd`. Every screen is served over
@@ -823,6 +825,115 @@ impl VaultClient for DaemonClient {
             Some(value.and_then(|value| {
                 serde_json::from_value::<limnium_core::space::ReclaimReport>(value)
                     .map_err(|error| format!("malformed reclaim simulation reply: {error}"))
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = request;
+            None
+        }
+    }
+
+    fn space_cleanup_plan(
+        &self,
+        request: &SpaceCleanupPlanRequest,
+    ) -> Option<Result<limnium_core::space::CleanupPlan, String>> {
+        #[cfg(unix)]
+        {
+            let value = self.request_value(&Request::SpaceCleanupPlan {
+                source: request.source.clone(),
+                candidates: request.candidates.clone(),
+                reason: request.reason.clone(),
+                selector: request.selector.clone(),
+                backup: request.backup,
+                tag: request.tag.clone(),
+                dry_run: request.dry_run,
+            })?;
+            Some(value.and_then(|value| {
+                serde_json::from_value::<limnium_core::space::CleanupPlan>(value)
+                    .map_err(|error| format!("malformed cleanup plan reply: {error}"))
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = request;
+            None
+        }
+    }
+
+    fn duplicates_cleanup_plan(
+        &self,
+        request: &DuplicatesCleanupPlanRequest,
+    ) -> Option<Result<DuplicatesCleanupOutcome, String>> {
+        #[cfg(unix)]
+        {
+            let scan = &request.scan;
+            let value = self.request_value(&Request::DuplicatesCleanupPlan {
+                paths: scan.paths.clone(),
+                policy: Some(request.policy.as_str().to_string()),
+                min_jaccard: scan.min_jaccard,
+                chunk_kb: scan.chunk_kb,
+                min_file_size: scan.min_file_size,
+                max_file_size: scan.max_file_size,
+                extensions: scan.extensions.clone(),
+                perceptual: scan.perceptual,
+                perceptual_max_distance: scan.perceptual_max_distance,
+                max_files: scan.max_files,
+                backup: request.backup,
+                tag: request.tag.clone(),
+                dry_run: request.dry_run,
+            })?;
+            Some(value.and_then(|value| {
+                serde_json::from_value::<DuplicatesCleanupOutcome>(value)
+                    .map_err(|error| format!("malformed duplicates cleanup plan reply: {error}"))
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = request;
+            None
+        }
+    }
+
+    fn space_cleanup_execute(
+        &self,
+        request: &SpaceCleanupExecuteRequest,
+    ) -> Option<Result<limnium_core::space::CleanupExecuteReport, String>> {
+        #[cfg(unix)]
+        {
+            let value = self.request_value(&Request::SpaceCleanupExecute {
+                plan: request.plan.clone(),
+                confirm: request.confirm.clone(),
+                trash_dir: request.trash_dir.clone(),
+                dry_run: request.dry_run,
+            })?;
+            Some(value.and_then(|value| {
+                serde_json::from_value::<limnium_core::space::CleanupExecuteReport>(value)
+                    .map_err(|error| format!("malformed cleanup execute reply: {error}"))
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = request;
+            None
+        }
+    }
+
+    fn space_cleanup_undo(
+        &self,
+        request: &SpaceCleanupUndoRequest,
+    ) -> Option<Result<CleanupUndoReport, String>> {
+        #[cfg(unix)]
+        {
+            let value = self.request_value(&Request::SpaceCleanupUndo {
+                plan: request.plan.clone(),
+                to: request.to.clone(),
+                path: request.path.clone(),
+                overwrite: request.overwrite,
+            })?;
+            Some(value.and_then(|value| {
+                serde_json::from_value::<CleanupUndoReport>(value)
+                    .map_err(|error| format!("malformed cleanup undo reply: {error}"))
             }))
         }
         #[cfg(not(unix))]

@@ -2847,8 +2847,62 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             })
         }
         Cmd::Duplicates {
-            action: DuplicatesAction::Cleanup { .. },
-        } => Err(error_text(i18n_keys::CLI_ERROR_DUPLICATES_CLEANUP_DAEMON)),
+            action:
+                DuplicatesAction::Cleanup {
+                    scan,
+                    policy,
+                    backup,
+                    tag,
+                    out: _,
+                    dry_run,
+                },
+        } => {
+            if scan.from_snapshots || scan.include_snapshots || !scan.seqs.is_empty() {
+                return Err(error_line(
+                    "duplicates cleanup scans live --path directories only; snapshot flags are not supported",
+                ));
+            }
+            if scan.paths.len() != 1 {
+                return Err(error_line("duplicates cleanup requires exactly one --path"));
+            }
+            let policy =
+                limnium_core::duplicates::DuplicatePolicy::parse(policy).ok_or_else(|| {
+                    error_line(&format!(
+                        "unknown duplicate policy `{policy}` (newest-wins | largest-wins | keep-all | decide-later)"
+                    ))
+                })?;
+            let min_file_size = match scan.min_size.as_deref() {
+                Some(text) => limnium_core::parse_size(text)
+                    .map_err(|error| error_line(&format!("--min-size: {error}")))?,
+                None => 0,
+            };
+            let max_file_size = match scan.max_size.as_deref() {
+                Some(text) => Some(
+                    limnium_core::parse_size(text)
+                        .map_err(|error| error_line(&format!("--max-size: {error}")))?,
+                ),
+                None => None,
+            };
+            Ok(Request::DuplicatesCleanupPlan {
+                paths: scan
+                    .paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .collect(),
+                policy: Some(policy.as_str().to_string()),
+                min_jaccard: scan.min_jaccard,
+                chunk_kb: scan.chunk_kb,
+                min_file_size,
+                max_file_size,
+                extensions: scan.extensions.clone(),
+                perceptual: !scan.no_perceptual,
+                perceptual_max_distance: scan.perceptual_distance,
+                max_files: scan.max_files,
+                backup: *backup,
+                tag: Some(tag.clone()),
+                dry_run: *dry_run,
+            })
+        }
         Cmd::Reclaim { action } => match action {
             ReclaimAction::Simulate {
                 policy,
@@ -2900,7 +2954,61 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     now_ms: *now_ms,
                 })
             }
-            _ => Err(error_text(i18n_keys::CLI_ERROR_RECLAIM_DAEMON)),
+            ReclaimAction::Cleanup {
+                source,
+                candidates,
+                candidates_file,
+                reason,
+                backup,
+                tag,
+                out: _,
+                dry_run,
+            } => {
+                let candidates =
+                    read_candidate_list(candidates_file.as_deref(), candidates, reason.as_deref())
+                        .map_err(|error| error_line(&error.to_string()))?;
+                Ok(Request::SpaceCleanupPlan {
+                    source: source.to_string_lossy().to_string(),
+                    candidates,
+                    reason: reason.clone(),
+                    selector: None,
+                    backup: *backup,
+                    tag: Some(tag.clone()),
+                    dry_run: *dry_run,
+                })
+            }
+            ReclaimAction::Execute {
+                plan,
+                confirm,
+                trash_dir,
+                dry_run,
+            } => {
+                let plan =
+                    load_cleanup_plan(plan).map_err(|error| error_line(&error.to_string()))?;
+                Ok(Request::SpaceCleanupExecute {
+                    plan,
+                    confirm: confirm.clone(),
+                    trash_dir: trash_dir
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().to_string()),
+                    dry_run: *dry_run,
+                })
+            }
+            ReclaimAction::Undo {
+                plan,
+                to,
+                path,
+                overwrite,
+            } => {
+                let plan =
+                    load_cleanup_plan(plan).map_err(|error| error_line(&error.to_string()))?;
+                Ok(Request::SpaceCleanupUndo {
+                    plan,
+                    to: to.to_string_lossy().to_string(),
+                    path: path.clone(),
+                    overwrite: *overwrite,
+                })
+            }
         },
         Cmd::Notify {
             list: _,
@@ -3083,6 +3191,22 @@ fn policy_daemon_request(action: &PolicyAction) -> Result<Request, String> {
     }
 }
 
+/// Where a daemon-replied cleanup plan should be written (`--out`), and
+/// whether the plan is nested under `plan` in the reply (duplicates
+/// cleanup returns `{plan, selected, summary}`; reclaim cleanup returns
+/// the plan itself).
+fn daemon_plan_out_file(cmd: &Cmd) -> Option<(PathBuf, bool)> {
+    match cmd {
+        Cmd::Reclaim {
+            action: ReclaimAction::Cleanup { out: Some(out), .. },
+        } => Some((out.clone(), false)),
+        Cmd::Duplicates {
+            action: DuplicatesAction::Cleanup { out: Some(out), .. },
+        } => Some((out.clone(), true)),
+        _ => None,
+    }
+}
+
 fn run_via_daemon(
     vault_dir: &Path,
     cmd: &Cmd,
@@ -3106,6 +3230,21 @@ fn run_via_daemon(
             } else {
                 value
             };
+            if let Some((out, nested)) = daemon_plan_out_file(cmd) {
+                let plan_value = if nested {
+                    value.get("plan").unwrap_or(&serde_json::Value::Null)
+                } else {
+                    &value
+                };
+                if plan_value.is_null() {
+                    eprintln!("{}", error_line("daemon reply carried no cleanup plan"));
+                    return std::process::ExitCode::FAILURE;
+                }
+                if let Err(error) = write_plan_file(&out, plan_value) {
+                    eprintln!("{}", error_line(&error.to_string()));
+                    return std::process::ExitCode::FAILURE;
+                }
+            }
             if json {
                 println!("{value}");
             } else {

@@ -15,10 +15,10 @@ use crate::drill_ui::ReportFormat;
 use crate::duplicates_ui::{self, DuplicatesField, DuplicatesForm};
 use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout, truncate_to_width};
 use crate::model::{
-    expand_home, rpo_literal, CloudSyncScheduleUpdate, Decisions, DrillRequest, Health, NodeKind,
-    Outcome, Policy, PolicyInfo, Provenance, ProviderField, ProviderForm, ProviderKind,
-    RestoreListing, ReviewCluster, ReviewSummary, Screen, Settings, SnapshotInfo, TreeNode,
-    Variant, VaultClient, VaultStatus, RPO_CHOICES,
+    expand_home, rpo_literal, CleanupFlow, CloudSyncScheduleUpdate, Decisions, DrillRequest,
+    Health, NodeKind, Outcome, Policy, PolicyInfo, Provenance, ProviderField, ProviderForm,
+    ProviderKind, RestoreListing, ReviewCluster, ReviewSummary, Screen, Settings, SnapshotInfo,
+    TreeNode, Variant, VaultClient, VaultStatus, RPO_CHOICES,
 };
 use crate::onboarding::{
     finish_onboarding, probe_vault, reopen_onboarding, should_show_onboarding, skip_onboarding,
@@ -166,6 +166,8 @@ pub struct LimniumApp {
     space_diff_error: Option<String>,
     space_reclaim_report: Option<limnium_core::space::ReclaimReport>,
     space_reclaim_error: Option<String>,
+    /// Live disk safe-cleanup flow (plan → confirm → execute → undo).
+    space_cleanup: CleanupFlow,
     /// Live duplicates scan panel state (#96, #111).
     duplicates_form: DuplicatesForm,
     duplicates_focus: [FocusHandle; 8],
@@ -173,6 +175,8 @@ pub struct LimniumApp {
     duplicates_error: Option<String>,
     duplicates_keeps: BTreeMap<String, String>,
     duplicates_preview_policy: limnium_core::duplicates::DuplicatePolicy,
+    /// Duplicates exact-only safe-cleanup flow.
+    duplicates_cleanup: CleanupFlow,
     /// Last restore-drill report (app-local store) + export format (#112).
     drill_report: Option<limnium_core::DrillReport>,
     drill_error: Option<String>,
@@ -188,6 +192,22 @@ enum ModePane {
     Timeline,
     Explorer,
     ExplorerLive,
+}
+
+/// Which live panel owns a safe-cleanup flow.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupWhich {
+    Space,
+    Duplicates,
+}
+
+impl CleanupWhich {
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Space => "space",
+            Self::Duplicates => "dups",
+        }
+    }
 }
 
 /// What a search-result preview copy is handed to (#113).
@@ -287,12 +307,14 @@ impl LimniumApp {
             space_diff_error: None,
             space_reclaim_report: None,
             space_reclaim_error: None,
+            space_cleanup: CleanupFlow::default(),
             duplicates_form: DuplicatesForm::default(),
             duplicates_focus,
             duplicates_report: None,
             duplicates_error: None,
             duplicates_keeps: BTreeMap::new(),
             duplicates_preview_policy: limnium_core::duplicates::DuplicatePolicy::NewestWins,
+            duplicates_cleanup: CleanupFlow::default(),
             drill_report,
             drill_error: None,
             drill_format: ReportFormat::Json,
@@ -701,6 +723,7 @@ impl LimniumApp {
             || self.space_diff_error.is_some()
             || self.space_reclaim_report.is_some()
             || self.space_reclaim_error.is_some()
+            || self.space_cleanup.has_state()
     }
 
     fn reset_space(&mut self) {
@@ -715,6 +738,7 @@ impl LimniumApp {
         self.space_diff_error = None;
         self.space_reclaim_report = None;
         self.space_reclaim_error = None;
+        self.space_cleanup.clear();
     }
 
     fn duplicates_has_state(&self) -> bool {
@@ -724,6 +748,7 @@ impl LimniumApp {
             || !self.duplicates_keeps.is_empty()
             || self.duplicates_preview_policy
                 != limnium_core::duplicates::DuplicatePolicy::NewestWins
+            || self.duplicates_cleanup.has_state()
     }
 
     fn reset_duplicates(&mut self) {
@@ -732,6 +757,7 @@ impl LimniumApp {
         self.duplicates_error = None;
         self.duplicates_keeps.clear();
         self.duplicates_preview_policy = limnium_core::duplicates::DuplicatePolicy::NewestWins;
+        self.duplicates_cleanup.clear();
     }
 
     fn submit_search(&mut self) {
@@ -1116,6 +1142,329 @@ impl LimniumApp {
         }
     }
 
+    // ----- safe cleanup: plan → confirm → execute → undo ----------------
+
+    fn cleanup_flow(&self, which: CleanupWhich) -> &CleanupFlow {
+        match which {
+            CleanupWhich::Space => &self.space_cleanup,
+            CleanupWhich::Duplicates => &self.duplicates_cleanup,
+        }
+    }
+
+    fn cleanup_flow_mut(&mut self, which: CleanupWhich) -> &mut CleanupFlow {
+        match which {
+            CleanupWhich::Space => &mut self.space_cleanup,
+            CleanupWhich::Duplicates => &mut self.duplicates_cleanup,
+        }
+    }
+
+    fn submit_space_cleanup_plan(&mut self) {
+        let home = crate::model::home_dir();
+        let backup = self.space_cleanup.backup;
+        let request =
+            match self
+                .space_form
+                .build_cleanup_plan(backup, Some("pre-cleanup"), home.as_deref())
+            {
+                Ok(request) => request,
+                Err(error) => {
+                    self.space_cleanup.set_plan_error(error);
+                    return;
+                }
+            };
+        let offline = self.client.offline();
+        match self.client.space_cleanup_plan(&request) {
+            Some(Ok(plan)) => self.space_cleanup.set_plan(plan),
+            Some(Err(error)) => self.space_cleanup.set_plan_error(error),
+            None => self
+                .space_cleanup
+                .set_plan_error(space_ui::unavailable_message(
+                    offline,
+                    "build a cleanup plan",
+                )),
+        }
+    }
+
+    fn submit_duplicates_cleanup_plan(&mut self) {
+        let home = crate::model::home_dir();
+        let backup = self.duplicates_cleanup.backup;
+        let policy = self.duplicates_preview_policy;
+        let request = match self.duplicates_form.build_cleanup_plan(
+            policy,
+            backup,
+            Some("pre-cleanup"),
+            home.as_deref(),
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                self.duplicates_cleanup.set_plan_error(error);
+                return;
+            }
+        };
+        let offline = self.client.offline();
+        match self.client.duplicates_cleanup_plan(&request) {
+            Some(Ok(outcome)) => self.duplicates_cleanup.set_duplicates_outcome(outcome),
+            Some(Err(error)) => self.duplicates_cleanup.set_plan_error(error),
+            None => self
+                .duplicates_cleanup
+                .set_plan_error(duplicates_ui::unavailable_message(
+                    offline,
+                    "build a duplicate cleanup plan",
+                )),
+        }
+    }
+
+    fn submit_cleanup_execute(&mut self, which: CleanupWhich) {
+        let Some(plan) = self.cleanup_flow(which).plan.clone() else {
+            return;
+        };
+        let confirmed = self.cleanup_flow(which).confirmed_plan_id.clone();
+        let request = match space_ui::cleanup_execute_request(&plan, confirmed.as_deref()) {
+            Ok(request) => request,
+            Err(error) => {
+                self.cleanup_flow_mut(which).execute_error = Some(error);
+                return;
+            }
+        };
+        let offline = self.client.offline();
+        let outcome = self.client.space_cleanup_execute(&request);
+        let flow = self.cleanup_flow_mut(which);
+        match outcome {
+            Some(Ok(report)) => {
+                flow.report = Some(report);
+                flow.execute_error = None;
+                flow.confirmed_plan_id = None;
+                flow.undo_report = None;
+                flow.undo_error = None;
+                flow.undo_destination = None;
+            }
+            Some(Err(error)) => {
+                flow.execute_error = Some(error);
+                flow.report = None;
+            }
+            None => {
+                flow.execute_error = Some(space_ui::unavailable_message(
+                    offline,
+                    "execute the cleanup plan",
+                ));
+                flow.report = None;
+            }
+        }
+    }
+
+    fn submit_cleanup_undo(&mut self, which: CleanupWhich) {
+        let Some(plan) = self.cleanup_flow(which).plan.clone() else {
+            return;
+        };
+        let home = crate::model::home_dir();
+        let Some(destination) = space_ui::cleanup_restore_dir(&plan, home.as_deref()) else {
+            self.cleanup_flow_mut(which).undo_error =
+                Some("cannot locate the home directory for the restore destination".to_string());
+            return;
+        };
+        let request = match space_ui::cleanup_undo_request(&plan, &destination, None, false) {
+            Ok(request) => request,
+            Err(error) => {
+                self.cleanup_flow_mut(which).undo_error = Some(error);
+                return;
+            }
+        };
+        let offline = self.client.offline();
+        let outcome = self.client.space_cleanup_undo(&request);
+        let flow = self.cleanup_flow_mut(which);
+        match outcome {
+            Some(Ok(report)) => {
+                flow.undo_report = Some(report);
+                flow.undo_error = None;
+                flow.undo_destination = Some(destination);
+            }
+            Some(Err(error)) => {
+                flow.undo_error = Some(error);
+                flow.undo_report = None;
+            }
+            None => {
+                flow.undo_error = Some(space_ui::unavailable_message(
+                    offline,
+                    "restore the cleanup backup",
+                ));
+                flow.undo_report = None;
+            }
+        }
+    }
+
+    fn toggle_cleanup_confirmation(&mut self, which: CleanupWhich) {
+        let flow = self.cleanup_flow_mut(which);
+        if flow.is_confirmed() {
+            flow.clear_confirmation();
+        } else {
+            flow.confirm_current_plan();
+        }
+    }
+
+    fn toggle_cleanup_backup(&mut self, which: CleanupWhich) {
+        let flow = self.cleanup_flow_mut(which);
+        flow.backup = !flow.backup;
+    }
+
+    fn clear_cleanup_plan(&mut self, which: CleanupWhich) {
+        self.cleanup_flow_mut(which).reset_plan();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn cleanup_flow_panel(&mut self, which: CleanupWhich, cx: &mut Context<Self>) -> Div {
+        let flow = self.cleanup_flow(which).clone();
+        let id_prefix = which.key();
+        let mut block = div().flex().flex_col().gap_2();
+        if let Some(error) = flow.plan_error.clone() {
+            block = block.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("Cleanup plan failed: {error}")),
+            );
+        }
+        let Some(plan) = flow.plan.clone() else {
+            return block;
+        };
+        block = block.child(Self::section_label("SAFE CLEANUP — REVIEW & CONFIRM"));
+        block = block.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Self::chip("moves files to Trash · never deletes", OK))
+                .child(Self::chip(
+                    &format!("plan {}", space_ui::short_plan_id(&plan)),
+                    FG_MUTED,
+                )),
+        );
+        if let Some(outcome) = flow.duplicates_outcome.as_ref() {
+            block = block.child(Self::render_text_lines(
+                "EXACT-ONLY DECISION REPORT",
+                &duplicates_ui::cleanup_outcome_lines(outcome),
+            ));
+        } else {
+            block = block.child(Self::render_text_lines(
+                "CLEANUP PLAN",
+                &space_ui::cleanup_plan_summary_lines(&plan),
+            ));
+        }
+        let confirmed = flow.is_confirmed();
+        let confirm_label = format!(
+            "Confirm plan {} — {} file(s), {}",
+            space_ui::short_plan_id(&plan),
+            plan.files.len(),
+            fmt_bytes(plan.total_bytes)
+        );
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Self::toggle_pill(
+                cx,
+                format!("{id_prefix}-cleanup-confirm"),
+                confirm_label,
+                confirmed,
+                move |this, _, _, cx| {
+                    this.toggle_cleanup_confirmation(which);
+                    cx.notify();
+                },
+            ))
+            .child(Self::button(
+                cx,
+                format!("{id_prefix}-cleanup-clear"),
+                "Clear plan",
+                MUTED,
+                FG,
+                move |this, _, _, cx| {
+                    this.clear_cleanup_plan(which);
+                    cx.notify();
+                },
+            ));
+        if confirmed {
+            actions = actions.child(Self::button(
+                cx,
+                format!("{id_prefix}-cleanup-execute"),
+                format!("Move {} file(s) to Trash (confirmed)", plan.files.len()),
+                DANGER,
+                DANGER,
+                move |this, _, _, cx| {
+                    this.submit_cleanup_execute(which);
+                    cx.notify();
+                },
+            ));
+        }
+        block = block.child(actions);
+        if confirmed {
+            block = block.child(Self::hint(
+                "Confirmed: executing revalidates the plan digest and every listed file, then moves them to Trash (a rename; nothing is deleted).".to_string(),
+            ));
+        } else {
+            block = block.child(Self::hint(
+                "Review the file list first. Moving files to Trash requires confirming this exact plan id; a rebuilt plan always needs a new confirmation.".to_string(),
+            ));
+        }
+        if let Some(error) = flow.execute_error.clone() {
+            block = block.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("Cleanup execute failed: {error}")),
+            );
+        }
+        if let Some(report) = flow.report.as_ref() {
+            block = block.child(Self::render_text_lines(
+                "EXECUTION REPORT",
+                &space_ui::cleanup_execute_lines(report),
+            ));
+            if space_ui::cleanup_undo_available(&plan) {
+                let home = crate::model::home_dir();
+                let destination = space_ui::cleanup_restore_dir(&plan, home.as_deref())
+                    .unwrap_or_else(|| "<home>/Limnium Restore".to_string());
+                block = block.child(Self::button(
+                    cx,
+                    format!("{id_prefix}-cleanup-undo"),
+                    "Undo — restore from vault",
+                    MUTED,
+                    FG,
+                    move |this, _, _, cx| {
+                        this.submit_cleanup_undo(which);
+                        cx.notify();
+                    },
+                ));
+                block = block.child(Self::hint(format!(
+                    "Vault-backed undo restores the pre-cleanup snapshot #{} into {destination} (existing files skipped).",
+                    plan.backup_seq.unwrap_or(0)
+                )));
+            } else {
+                block = block.child(Self::hint(
+                    "No pre-cleanup vault snapshot is attached to this plan — vault undo is unavailable; moved files are still in Trash.".to_string(),
+                ));
+            }
+            if let Some(error) = flow.undo_error.clone() {
+                block = block.child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(DANGER)
+                        .child(format!("Cleanup undo failed: {error}")),
+                );
+            }
+            if let Some(report) = flow.undo_report.as_ref() {
+                let destination = flow
+                    .undo_destination
+                    .clone()
+                    .unwrap_or_else(|| "<destination>".to_string());
+                block = block.child(Self::render_text_lines(
+                    "UNDO REPORT",
+                    &space_ui::cleanup_undo_lines(report, &destination),
+                ));
+            }
+        }
+        block
+    }
+
     fn on_space_field_key(
         &mut self,
         field: SpaceField,
@@ -1303,6 +1652,92 @@ impl LimniumApp {
         block
     }
 
+    /// Live-volume or snapshot-tree sunburst in the Live disk panel. Uses
+    /// the same pure partition/painting widgets as the snapshot explorer;
+    /// the summary text above and the top-directory/largest-file lists
+    /// below are its accessible text-labelled twin.
+    fn render_live_sunburst(report: &limnium_core::space::SpaceScanReport) -> Div {
+        let tree = space_ui::usage_tree_to_tree_node(&report.tree);
+        let segments = partition_segments(&tree);
+        let scope = match report.snapshot_seq {
+            Some(seq) => format!("snapshot #{seq}"),
+            None => "live volume".to_string(),
+        };
+        let title = if tree.label.is_empty() {
+            "SUNBURST — LIVE VOLUME".to_string()
+        } else {
+            format!("SUNBURST — {}", tree.label)
+        };
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .rounded_xl()
+            .p_4()
+            .bg(card_bg())
+            .border_1()
+            .border_color(BORDER)
+            .shadow_sm()
+            .child(Self::section_label(&title))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(FG_MUTED)
+                    .child(format!(
+                        "{scope} · {}",
+                        space_ui::sunburst_label(&report.tree)
+                    )),
+            );
+        if segments.is_empty() {
+            return card.child(Self::hint(
+                "No child items to draw: the folder is empty, the scan's summary depth is 0, or the entry cap was reached. The scan report below remains the text-labelled twin.".to_string(),
+            ));
+        }
+        let mut legend = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap_3();
+        for (i, child) in tree.children.iter().take(7).enumerate() {
+            let color = if child.kind == NodeKind::Dir {
+                crate::theme::palette(i)
+            } else {
+                crate::theme::FILE_GREY
+            };
+            legend = legend.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(dot(color, 8.))
+                    .child(div().text_size(px(11.)).text_color(FG_MUTED).child(format!(
+                        "{} ({})",
+                        child.label,
+                        fmt_bytes(child.size)
+                    ))),
+            );
+        }
+        let map_id = if report.snapshot_seq.is_some() {
+            "sb-snapshot-up"
+        } else {
+            "sb-live-up"
+        };
+        card = card
+            .child(Self::sunburst_map_with_id(
+                map_id,
+                &segments,
+                &tree,
+                tree.label.clone(),
+            ))
+            .child(legend)
+            .child(Self::hint(
+                "Rings follow the report's deterministic tree order; files are grey, folders use the legend palette, and tiny siblings merge into \"smaller objects\". The scan report's top directories and largest files are the text-labelled twin.".to_string(),
+            ));
+        card
+    }
+
     fn render_reclaim_report(report: &limnium_core::space::ReclaimReport) -> Div {
         let mut block = div().flex().flex_col().gap_2();
         block = block.child(Self::chip("SIMULATION ONLY — nothing changed", OK));
@@ -1402,6 +1837,7 @@ impl LimniumApp {
             );
         }
         if let Some(report) = self.space_scan_report.clone() {
+            scan_panel = scan_panel.child(Self::render_live_sunburst(&report));
             scan_panel = scan_panel.child(Self::render_space_scan_report(&report));
         }
         if let Some(error) = self.space_snapshot_error.clone() {
@@ -1414,6 +1850,7 @@ impl LimniumApp {
         }
         if let Some(report) = self.space_snapshot_report.clone() {
             scan_panel = scan_panel.child(Self::section_label("SNAPSHOT TREE"));
+            scan_panel = scan_panel.child(Self::render_live_sunburst(&report));
             scan_panel = scan_panel.child(Self::render_space_scan_report(&report));
         }
         root = root.child(scan_panel);
@@ -1554,12 +1991,12 @@ impl LimniumApp {
         }
         root = root.child(history_panel);
 
-        let mut reclaim_panel = Self::panel("Reclaim simulator & cleanup plan preview (read-only)");
+        let mut reclaim_panel = Self::panel("Reclaim simulator & safe cleanup");
         reclaim_panel = reclaim_panel.child(Self::hint(
-            "Previews retention policy effects, cleanup candidates, tier schedule, monthly cost delta, and disk-fill forecasts. Simulation only: nothing is pruned, moved, tiered, or deleted.".to_string(),
+            "Simulate reclaim: previews retention policy effects, cleanup candidates, tier schedule, monthly cost delta, and disk-fill forecasts. Simulation only: nothing is pruned, moved, tiered, or deleted.".to_string(),
         ));
         reclaim_panel = reclaim_panel.child(Self::hint(
-            "Safe cleanup is CLI-confirmed: limnium reclaim cleanup --source <dir> --candidate <file> --backup --out plan.json, then limnium reclaim execute --plan plan.json --confirm <plan_id> (moves to Trash), with limnium reclaim undo --plan plan.json --to <dir>.".to_string(),
+            "Safe cleanup: build a reviewed plan from the cleanup source and candidate files, confirm its exact plan id, then move the listed files to Trash (never deleted). With the vault snapshot option on, the source is backed up first so Undo restores it. CLI twin: limnium reclaim cleanup / execute --confirm <plan_id> / undo (also over --daemon).".to_string(),
         ));
         reclaim_panel = reclaim_panel.child(
             div()
@@ -1603,6 +2040,35 @@ impl LimniumApp {
                         if !path.is_empty() {
                             this.space_form.cleanup_source = path;
                         }
+                        cx.notify();
+                    },
+                )),
+        );
+        let backup_label = "Snapshot source into vault first (restorable undo)";
+        reclaim_panel = reclaim_panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Self::toggle_pill(
+                    cx,
+                    "space-cleanup-backup",
+                    backup_label,
+                    self.space_cleanup.backup,
+                    |this, _, _, cx| {
+                        this.toggle_cleanup_backup(CleanupWhich::Space);
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "space-cleanup-plan",
+                    "Build cleanup plan",
+                    ACCENT,
+                    BG,
+                    |this, _, _, cx| {
+                        this.submit_space_cleanup_plan();
                         cx.notify();
                     },
                 )),
@@ -1661,12 +2127,16 @@ impl LimniumApp {
         if let Some(report) = self.space_reclaim_report.clone() {
             reclaim_panel = reclaim_panel.child(Self::render_reclaim_report(&report));
         }
+        if self.space_cleanup.has_state() {
+            reclaim_panel = reclaim_panel.child(self.cleanup_flow_panel(CleanupWhich::Space, cx));
+        }
         root.child(reclaim_panel)
     }
 
     // ----- live duplicates scan (#96, #111) ----------------------------
 
     fn submit_duplicates_scan(&mut self) {
+        self.duplicates_cleanup.reset_plan();
         let home = crate::model::home_dir();
         let request = match self.duplicates_form.build_request(home.as_deref()) {
             Ok(request) => request,
@@ -1999,7 +2469,7 @@ impl LimniumApp {
             .border_color(BORDER)
             .shadow_sm()
             .child(Self::section_label(
-                "EXACT-ONLY CLEANUP PREVIEW (READ-ONLY · TRUST LAW)",
+                "EXACT-ONLY CLEANUP PREVIEW & PLAN (TRUST LAW)",
             ));
         let mut policies = div().flex().flex_wrap().items_center().gap_2();
         for policy in duplicates_ui::PREVIEW_POLICIES {
@@ -2012,6 +2482,7 @@ impl LimniumApp {
                 selected,
                 move |this, _, _, cx| {
                     this.duplicates_preview_policy = policy;
+                    this.duplicates_cleanup.reset_plan();
                     cx.notify();
                 },
             ));
@@ -2022,8 +2493,37 @@ impl LimniumApp {
             "DECISION REPORT PREVIEW",
             &duplicates_ui::cleanup_preview_lines(&preview),
         ));
+        let backup_label = "Snapshot source into vault first (restorable undo)";
+        block = block.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Self::toggle_pill(
+                    cx,
+                    "dups-cleanup-backup",
+                    backup_label,
+                    self.duplicates_cleanup.backup,
+                    |this, _, _, cx| {
+                        this.toggle_cleanup_backup(CleanupWhich::Duplicates);
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "dups-cleanup-plan",
+                    "Build exact-duplicate cleanup plan",
+                    MUTED,
+                    FG,
+                    |this, _, _, cx| {
+                        this.submit_duplicates_cleanup_plan();
+                        cx.notify();
+                    },
+                )),
+        );
         block.child(Self::hint(
-            "Only exact duplicates are ever selected; near/perceptual clusters and snapshot copies stay untouched. The GUI never creates or executes a cleanup plan — use limnium duplicates cleanup and limnium reclaim execute.".to_string(),
+            "Only exact duplicates are ever selected; near/perceptual clusters and snapshot copies stay untouched. Building a plan touches nothing; moving files to Trash requires confirming the exact plan id, and undo restores the pre-cleanup vault snapshot.".to_string(),
         ))
     }
 
@@ -2032,7 +2532,7 @@ impl LimniumApp {
         let offline = self.client.offline();
         let mut panel = Self::panel("Live duplicates & similarity scan");
         panel = panel.child(Self::hint(
-            "Scans live folders and/or vault snapshots: exact content-defined chunk matches, near-duplicate chunk overlap, and pure-Rust perceptual image similarity (PNG, JPEG, BMP, PNM). Read-only — only exact duplicates are auto-selectable; similar clusters always require review (Trust law).".to_string(),
+            "Scans live folders and/or vault snapshots: exact content-defined chunk matches, near-duplicate chunk overlap, and pure-Rust perceptual image similarity (PNG, JPEG, BMP, PNM). Only exact duplicates are auto-selectable; similar clusters always require review (Trust law). Exact-only cleanup plans move files to Trash only after explicit plan-id confirmation; undo restores the pre-cleanup vault snapshot.".to_string(),
         ));
         if offline {
             panel = panel.child(Self::hint(
@@ -2209,9 +2709,12 @@ impl LimniumApp {
                 cx,
             ));
             panel = panel.child(self.duplicate_cleanup_preview(&report, cx));
+            if self.duplicates_cleanup.has_state() {
+                panel = panel.child(self.cleanup_flow_panel(CleanupWhich::Duplicates, cx));
+            }
         }
         panel.child(Self::hint(
-            "Cleanup plans stay on the CLI: limnium duplicates cleanup --path <dir> --policy newest-wins --out plan.json, then limnium reclaim execute --plan plan.json --confirm <plan_id>. Nothing is deleted from this screen.".to_string(),
+            "CLI twin: limnium duplicates cleanup --path <dir> --policy newest-wins --out plan.json, then limnium reclaim execute --plan plan.json --confirm <plan_id> (moves to Trash), with limnium reclaim undo --plan plan.json --to <dir>. Files are never deleted; undo restores from the vault snapshot.".to_string(),
         ))
     }
 
@@ -5459,7 +5962,7 @@ impl LimniumApp {
                 )
                 .child(div().text_size(px(11.5)).text_color(FG_MUTED).child(
                     if self.explorer_live {
-                        "Read-only live scans, snapshot time travel, and reclaim previews"
+                        "Live scans and sunburst, snapshot time travel, reclaim preview, and confirmed vault-backed cleanup"
                     } else if self.explorer_physical {
                         "Where every stored byte is accounted for"
                     } else {
@@ -5576,6 +6079,15 @@ impl LimniumApp {
 
     fn sunburst_map(
         segments: &[crate::geometry::Segment],
+        node: &TreeNode,
+        center_label: String,
+    ) -> Div {
+        Self::sunburst_map_with_id("sb-up", segments, node, center_label)
+    }
+
+    fn sunburst_map_with_id(
+        id: &'static str,
+        segments: &[crate::geometry::Segment],
         _node: &TreeNode,
         center_label: String,
     ) -> Div {
@@ -5609,7 +6121,7 @@ impl LimniumApp {
             )
             .child(
                 div()
-                    .id("sb-up")
+                    .id(id)
                     .cursor_pointer()
                     .absolute()
                     .left(px((SUN_SIZE - 76.) / 2.))

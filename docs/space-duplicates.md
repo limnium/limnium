@@ -4,7 +4,8 @@ Foundation for the "exceed DaisyDisk" and "exceed Gemini 2" issues:
 core modules [`limnium-core/src/space.rs`](../limnium-core/src/space.rs)
 and [`limnium-core/src/duplicates.rs`](../limnium-core/src/duplicates.rs),
 the `limnium space`, `limnium reclaim`, and `limnium duplicates` CLI
-commands, and read-only daemon IPC endpoints for GUI clients.
+commands, and daemon IPC endpoints for GUI clients (including the
+confirmed safe-cleanup workflow).
 
 > **Safety first.** Nothing in these commands deletes data automatically.
 > `reclaim simulate` is read-only; `reclaim cleanup` / `duplicates cleanup`
@@ -12,7 +13,11 @@ commands, and read-only daemon IPC endpoints for GUI clients.
 > that moves files is `reclaim execute`, which requires the plan's
 > confirmation token and moves files to Trash (a same-volume rename),
 > never deletes them. Exact duplicates are the only auto-selectable
-> cleanup candidates (Trust law).
+> cleanup candidates (Trust law). The same flow is available over daemon
+> IPC (`--daemon reclaim cleanup|execute|undo`, `--daemon duplicates
+> cleanup`), where the daemon revalidates the plan digest, confirmation
+> token, and every file before moving anything; the GUI drives that same
+> flow and requires an explicit exact-plan-id confirmation.
 
 ## Live-volume and snapshot space explorer
 
@@ -110,10 +115,36 @@ limnium reclaim undo --plan ~/cleanup-plan.json --to ~/restored
 # 5. Optional second undo path: files moved to Trash are still in Trash.
 ```
 
-`limnium reclaim simulate` is also available read-only over daemon IPC
-(`limnium --daemon reclaim simulate …` / `Request::SpaceReclaim`);
-`cleanup`, `execute`, and `undo` intentionally have no daemon endpoint.
-The GUI's reclaim panel uses the same read-only simulation endpoint.
+`limnium reclaim simulate` is available read-only over daemon IPC
+(`limnium --daemon reclaim simulate …` / `Request::SpaceReclaim`), and the
+full confirmed cleanup workflow is available over daemon IPC too:
+
+- `limnium --daemon reclaim cleanup …` → `Request::SpaceCleanupPlan`
+  (`candidates` with per-candidate or default `reason`, optional
+  pre-cleanup `backup`/`tag`; with `backup` the daemon snapshots the
+  source before fingerprinting candidates; a `dry_run` build adds the
+  same note as the direct CLI and skips the snapshot).
+- `limnium --daemon reclaim execute --plan … --confirm <plan_id> …` →
+  `Request::SpaceCleanupExecute` (the reviewed plan JSON plus the exact
+  confirmation token; `--dry-run` and `--trash-dir` are forwarded). The
+  daemon re-runs the same core validation: plan integrity, exact
+  confirmation, and every listed file's regular-file/size/mtime/content
+  fingerprint before any rename, with rollback on a failed move.
+- `limnium --daemon reclaim undo --plan … --to <dir>` →
+  `Request::SpaceCleanupUndo` (restores the plan's pre-cleanup backup
+  snapshot; the reply carries the restore report plus `plan_id` and
+  `backup_seq`).
+- `limnium --daemon duplicates cleanup …` → `Request::DuplicatesCleanupPlan`
+  (live `--path` only; scans, runs `select_exact_cleanup`, and builds the
+  plan with the scan's chunk size so the backup's drop ids stay comparable;
+  near/perceptual clusters and snapshot copies are never selected).
+
+Plans are stateless JSON: clients pass the reviewed plan back for
+execution/undo. A tampered plan (digest mismatch), wrong/missing
+confirmation token, or changed listed file is refused by the daemon
+exactly as on the direct path, and none of these endpoints delete files
+— Trash moves are renames. The GUI's reclaim panel uses the same
+read-only simulation endpoint plus the confirmed cleanup flow.
 
 Safety properties enforced by code and tests:
 
@@ -245,33 +276,52 @@ limnium duplicates cleanup --path ~/Pictures --policy newest-wins \
 - **No C dependencies added.** Perceptual hashing is implemented in
   pure Rust (`aHash + dHash`) with pure-Rust PNG/JPEG/BMP/PNM/WebP/GIF
   decoding.
-- **GUI (limnium-app) is a read-only IPC client.** The Explorer
+- **GUI (limnium-app) is a thin IPC client.** The Explorer
   **Live disk** mode (`limnium-app/src/screens.rs`, pure helpers in
   `limnium-app/src/space_ui.rs`) drives `SpaceScan` / `SpaceSnapshot` /
   `SpaceHistory` / `SpaceDiff` / `SpaceReclaim` to show the live scan
   summary (files/dirs/symlinks/hardlinks/logical/unique/allocated),
   top directories, largest files, errors/truncated flags, snapshot
   history, time-travel diff, and the read-only reclaim simulator with
-  its cleanup-candidate projection. The Review screen's **Live
+  its cleanup-candidate projection. The live scan and snapshot scan also
+  render a **sunburst** from the report's `UsageNode` tree
+  (`usage_tree_to_tree_node` → the existing partition/paint widgets:
+  logical bytes, deterministic report order, text-labelled summary and
+  legend as the accessible twin, graceful empty state). Safe cleanup is
+  a two-step confirmed flow: **Build cleanup plan** (optional
+  "Snapshot source into vault first" toggle, on by default) shows the
+  plan summary (plan id, files/bytes, whether a pre-cleanup snapshot is
+  attached) → an explicit **Confirm plan \<id\>** click records that exact
+  plan id → only then is **Move files to Trash (confirmed)** offered →
+  the execution report appears → **Undo — restore from vault** restores
+  the pre-cleanup snapshot into `<home>/Limnium Restore/cleanup-<short
+  plan id>` and shows the undo report. Rebuilding a plan always clears
+  the confirmation; plans without a vault snapshot cannot be undone
+  from the vault (the files remain in Trash). The Review screen's **Live
   duplicates & similarity scan** panel (`duplicates_ui.rs`) drives
   `DuplicatesScan` with live path picker/input, snapshot inclusion,
   min/max size, extension, Jaccard, perceptual toggle, and max-files
   filters; it renders exact/near/perceptual clusters with evidence,
   policy suggestions, per-cluster keep selection (review aid only), and
-  a read-only exact-only cleanup preview under the Trust law. Neither
-  panel creates/executes a cleanup plan or moves/deletes a file; safe
-  cleanup stays on the confirmed CLI workflow (`reclaim cleanup` /
-  `reclaim execute --confirm <plan_id>` / `reclaim undo`).
+  a read-only exact-only cleanup preview under the Trust law. Its
+  **Build exact-duplicate cleanup plan** button calls
+  `DuplicatesCleanupPlan` (exact-only `select_exact_cleanup`, one live
+  folder) and runs the same confirm → execute → undo flow. Nothing moves
+  without the explicit plan-id confirmation; execution revalidates the
+  plan and every file in the daemon and moves files to Trash (a rename,
+  never a delete). Offline sample data says `limniumd` is needed and
+  never fabricates a plan or report.
 - **Not in this change (tracked as gaps for #110/#111):**
-  sunburst rendering of a live-volume tree (the live view is a text
-  summary/rollup list), Finder reveal/Quick Look preview, macOS
+  Finder reveal/Quick Look preview for live-disk files, macOS
   admin/root scanning UX, Photos/Music library-specific discovery,
   HEIC/HEIF/AVIF/TIFF image decoding and audio/video fingerprints (WebP
   and GIF are supported), an OS-level move-to-Trash API wrapper (current
   execute renames into the platform Trash directory), and a recurring
-  duplicates monitor/menu-bar watcher. Read-only daemon IPC endpoints are
-  available for GUI clients: `space-scan`, `space-history`,
-  `space-diff`, `space-snapshot`, `space-reclaim`, `duplicates-scan`.
+  duplicates monitor/menu-bar watcher. Daemon IPC endpoints available for
+  GUI clients: `space-scan`, `space-history`, `space-diff`,
+  `space-snapshot`, `space-reclaim`, `space-cleanup-plan`,
+  `space-cleanup-execute`, `space-cleanup-undo`, `duplicates-scan`,
+  `duplicates-cleanup-plan`.
 
 ## 100k-file benchmark
 
@@ -348,10 +398,19 @@ only its own directory):
   end-to-end flows, including backup-before-delete, confirm/dry-run
   refusals, Trash move, vault undo, duplicates cleanup trust law and
   cross-snapshot scan; daemon IPC coverage for `space scan/history/diff/
-  snapshot` and `reclaim simulate` (read-only) plus `duplicates scan`.
+  snapshot` and `reclaim simulate` (read-only) plus `duplicates scan`,
+  and the full daemon-IPC safe cleanup round trip: plan build
+  (with/without backup), missing/wrong-confirmation refusals, tampered-
+  plan refusal, changed-file revalidation refusal, confirmed Trash move,
+  vault undo report, and exact-only `duplicates cleanup` (with backup,
+  execute, undo).
 - `limnium-app` unit tests — `space_ui` / `duplicates_ui` form builders,
-  validation, Trust-law labels, keep selection, and report JSON parsing;
-  `model` request defaults and mock-client offline behaviour.
+  validation, Trust-law labels, keep selection, report JSON parsing,
+  live `UsageNode` → sunburst `TreeNode` conversion / partition order /
+  accessible label, and cleanup plan summary, exact-plan-id confirmation
+  gating, execute/undo request builders and report lines; `model`
+  request defaults, `CleanupFlow` state transitions, and mock-client
+  offline behaviour.
 
 ```sh
 cargo test -p limnium-core -p limnium-cli --all-features
