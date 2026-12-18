@@ -657,8 +657,9 @@ fn duplicate_review_prompt_includes_metadata_but_never_file_contents() {
     );
     let cluster = &report.exact_clusters[0];
     for member in &cluster.members {
+        let path_json = serde_json::to_string(&member.path).expect("path json");
         assert!(
-            prompt.user.contains(&member.path),
+            prompt.user.contains(path_json.trim_matches('"')),
             "member path present in prompt: {}",
             member.path
         );
@@ -730,12 +731,20 @@ fn duplicate_review_dry_run_then_validated_suggestions_with_trust_labels() {
     assert!(!suggestion.reason.is_empty(), "reason must be present");
     assert_eq!(mock.request_count(), 1);
     let request = mock.requests().remove(0);
+    let prompt_text = request.body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let path_json = serde_json::to_string(&paths[0]).expect("path json");
     assert!(
-        request.body_text.contains(&paths[0]),
+        prompt_text.contains(path_json.trim_matches('"')),
         "paths are in the prompt sent to the model"
     );
     assert!(
-        !request.body_text.contains("SECRET-FILE-CONTENT-MARKER"),
+        !prompt_text.contains("SECRET-FILE-CONTENT-MARKER"),
         "file contents never reach the model"
     );
     assert_eq!(request.body["response_format"]["type"], "json_object");
