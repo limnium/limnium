@@ -391,3 +391,113 @@ mod tests {
         assert_eq!(fmt_count(1_234_567), "1,234,567");
     }
 }
+
+/// Approximate display width of `text` in UI columns: East Asian
+/// wide/fullwidth characters (CJK, Hangul, fullwidth forms) count 2,
+/// combining marks count 0, everything else counts 1. Deterministic and
+/// dependency-free, used for localized-label truncation tests.
+#[must_use]
+pub fn display_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+fn char_width(ch: char) -> usize {
+    let code = ch as u32;
+    if (0x0300..=0x036F).contains(&code)
+        || (0x1AB0..=0x1AFF).contains(&code)
+        || (0x1DC0..=0x1DFF).contains(&code)
+        || (0x20D0..=0x20FF).contains(&code)
+        || (0xFE20..=0xFE2F).contains(&code)
+    {
+        return 0;
+    }
+    if code == 0x2329
+        || code == 0x232A
+        || (0x1100..=0x115F).contains(&code)
+        || (0x2E80..=0xA4CF).contains(&code)
+        || (0xAC00..=0xD7A3).contains(&code)
+        || (0xF900..=0xFAFF).contains(&code)
+        || (0xFE30..=0xFE4F).contains(&code)
+        || (0xFF00..=0xFF60).contains(&code)
+        || (0xFFE0..=0xFFE6).contains(&code)
+        || (0x1F300..=0x1FAFF).contains(&code)
+        || (0x20000..=0x3FFFD).contains(&code)
+    {
+        return 2;
+    }
+    1
+}
+
+/// Fit a localized label into `max_cols` display columns, appending an
+/// ellipsis when truncated. Labels that already fit are returned
+/// unchanged so short translations are never altered.
+#[must_use]
+pub fn truncate_to_width(text: &str, max_cols: usize) -> String {
+    if display_width(text) <= max_cols {
+        return text.to_string();
+    }
+    if max_cols == 0 {
+        return String::new();
+    }
+    let target = max_cols.saturating_sub(1);
+    let mut output = String::new();
+    let mut width = 0;
+    for ch in text.chars() {
+        let next = width + char_width(ch);
+        if next > target {
+            break;
+        }
+        output.push(ch);
+        width = next;
+    }
+    output.push('…');
+    output
+}
+
+#[cfg(test)]
+mod i18n_layout_tests {
+    use super::*;
+    use crate::model::Screen;
+    use limnium_cli::i18n::Locale;
+
+    #[test]
+    fn display_width_handles_ascii_cjk_and_combining() {
+        assert_eq!(display_width("Overview"), 8);
+        assert_eq!(display_width("日本語"), 6);
+        assert_eq!(display_width("한국어"), 6);
+        assert_eq!(display_width("Übersicht"), 9);
+        assert_eq!(display_width("e\u{0301}"), 1);
+        assert_eq!(display_width(""), 0);
+    }
+
+    #[test]
+    fn truncate_to_width_fits_short_labels_and_ellipsizes_long_ones() {
+        assert_eq!(truncate_to_width("Overview", 16), "Overview");
+        assert_eq!(truncate_to_width("Übersicht", 9), "Übersicht");
+        assert_eq!(truncate_to_width("Wiederherstellen", 10), "Wiederher…");
+        assert_eq!(
+            display_width(&truncate_to_width("Wiederherstellen", 10)),
+            10
+        );
+        assert_eq!(truncate_to_width("日本語のラベル", 5), "日本…");
+        assert!(display_width(&truncate_to_width("日本語のラベル", 5)) <= 5);
+        assert_eq!(truncate_to_width("abc", 0), "");
+        assert_eq!(truncate_to_width("abc", 1), "…");
+        assert_eq!(display_width(&truncate_to_width("日本語", 1)), 1);
+    }
+
+    #[test]
+    fn every_localized_nav_label_truncates_within_sidebar_budget() {
+        for locale in Locale::ALL {
+            for screen in Screen::ALL {
+                let label = screen.label_localized(locale);
+                let fitted = truncate_to_width(label, 14);
+                assert!(!fitted.is_empty(), "{} {locale:?}", screen.label());
+                assert!(
+                    display_width(&fitted) <= 14,
+                    "nav label over budget: {label} ({locale:?})"
+                );
+            }
+        }
+    }
+}

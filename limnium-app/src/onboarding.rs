@@ -9,6 +9,8 @@
 
 use std::path::Path;
 
+use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
+
 use crate::prefs::AppPrefs;
 
 /// The wizard steps, in order.
@@ -54,30 +56,54 @@ impl OnboardingStep {
         Self::ALL.len()
     }
 
-    /// Short title for the step indicator.
+    /// Catalog key for the step title.
     #[must_use]
-    pub const fn title(self) -> &'static str {
+    pub const fn title_key(self) -> &'static str {
         match self {
-            OnboardingStep::Vault => "Vault",
-            OnboardingStep::Sources => "Sources",
-            OnboardingStep::Schedule => "Schedule",
-            OnboardingStep::Encryption => "Encryption",
-            OnboardingStep::Provider => "Cloud providers",
-            OnboardingStep::Finish => "Finish",
+            OnboardingStep::Vault => i18n_keys::ONBOARDING_STEP_VAULT_TITLE,
+            OnboardingStep::Sources => i18n_keys::ONBOARDING_STEP_SOURCES_TITLE,
+            OnboardingStep::Schedule => i18n_keys::ONBOARDING_STEP_SCHEDULE_TITLE,
+            OnboardingStep::Encryption => i18n_keys::ONBOARDING_STEP_ENCRYPTION_TITLE,
+            OnboardingStep::Provider => i18n_keys::ONBOARDING_STEP_PROVIDER_TITLE,
+            OnboardingStep::Finish => i18n_keys::ONBOARDING_STEP_FINISH_TITLE,
         }
     }
 
-    /// One-line description shown under the step title.
+    /// Catalog key for the step subtitle.
     #[must_use]
-    pub const fn subtitle(self) -> &'static str {
+    pub const fn subtitle_key(self) -> &'static str {
         match self {
-            OnboardingStep::Vault => "Initialize a new vault or open an existing one",
-            OnboardingStep::Sources => "Choose the folders Limnium protects",
-            OnboardingStep::Schedule => "Pick how often snapshots run (RPO)",
-            OnboardingStep::Encryption => "Create or import a recipient identity",
-            OnboardingStep::Provider => "Optional off-site storage (placeholder)",
-            OnboardingStep::Finish => "Review and finish setup",
+            OnboardingStep::Vault => i18n_keys::ONBOARDING_STEP_VAULT_SUBTITLE,
+            OnboardingStep::Sources => i18n_keys::ONBOARDING_STEP_SOURCES_SUBTITLE,
+            OnboardingStep::Schedule => i18n_keys::ONBOARDING_STEP_SCHEDULE_SUBTITLE,
+            OnboardingStep::Encryption => i18n_keys::ONBOARDING_STEP_ENCRYPTION_SUBTITLE,
+            OnboardingStep::Provider => i18n_keys::ONBOARDING_STEP_PROVIDER_SUBTITLE,
+            OnboardingStep::Finish => i18n_keys::ONBOARDING_STEP_FINISH_SUBTITLE,
         }
+    }
+
+    /// Short title for the step indicator (English).
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        i18n::tr(Locale::En, self.title_key())
+    }
+
+    /// Localized short title for the step indicator.
+    #[must_use]
+    pub fn title_localized(self, locale: Locale) -> &'static str {
+        i18n::tr(locale, self.title_key())
+    }
+
+    /// One-line description shown under the step title (English).
+    #[must_use]
+    pub fn subtitle(self) -> &'static str {
+        i18n::tr(Locale::En, self.subtitle_key())
+    }
+
+    /// Localized one-line description shown under the step title.
+    #[must_use]
+    pub fn subtitle_localized(self, locale: Locale) -> &'static str {
+        i18n::tr(locale, self.subtitle_key())
     }
 
     /// The next step, or `None` on the last step.
@@ -117,20 +143,25 @@ pub struct VaultProbe {
 }
 
 impl VaultProbe {
-    /// One-line honest readiness sentence for the wizard.
+    /// One-line honest readiness sentence for the wizard (English).
     #[must_use]
     pub fn readiness_sentence(&self) -> String {
+        self.readiness_sentence_localized(Locale::En)
+    }
+
+    /// Localized one-line honest readiness sentence for the wizard.
+    #[must_use]
+    pub fn readiness_sentence_localized(&self, locale: Locale) -> String {
         if !self.exists {
-            return "No vault directory exists at this path yet — initialize it to begin."
-                .to_string();
+            return i18n::tr(locale, i18n_keys::ONBOARDING_READINESS_NO_VAULT).to_string();
         }
         if !self.initialized {
-            return "This folder is not an initialized Limnium vault yet.".to_string();
+            return i18n::tr(locale, i18n_keys::ONBOARDING_READINESS_NOT_INITIALIZED).to_string();
         }
         if self.daemon_online {
-            "Vault ready · limniumd connected".to_string()
+            i18n::tr(locale, i18n_keys::ONBOARDING_READINESS_READY_ONLINE).to_string()
         } else {
-            "Vault ready · limniumd is not running (settings save to daemon.json and take effect when it starts)".to_string()
+            i18n::tr(locale, i18n_keys::ONBOARDING_READINESS_READY_OFFLINE).to_string()
         }
     }
 }
@@ -312,5 +343,59 @@ mod tests {
         let probe = probe_vault(&empty, false);
         assert!(probe.readiness_sentence().contains("not running"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod i18n_tests {
+    use super::*;
+
+    #[test]
+    fn onboarding_steps_are_localized_in_every_locale() {
+        for locale in Locale::ALL {
+            for step in OnboardingStep::ALL {
+                assert!(
+                    !step.title_localized(locale).is_empty(),
+                    "{step:?} {locale:?}"
+                );
+                assert!(
+                    !step.subtitle_localized(locale).is_empty(),
+                    "{step:?} {locale:?}"
+                );
+            }
+        }
+        assert_eq!(
+            OnboardingStep::Encryption.title_localized(Locale::En),
+            "Encryption"
+        );
+        assert_eq!(
+            OnboardingStep::Encryption.title_localized(Locale::Fr),
+            "Chiffrement"
+        );
+        assert_eq!(
+            OnboardingStep::Sources.title_localized(Locale::ZhHans),
+            "来源"
+        );
+    }
+
+    #[test]
+    fn readiness_sentence_localizes_with_english_fallback() {
+        let probe = VaultProbe::default();
+        assert!(probe
+            .readiness_sentence_localized(Locale::En)
+            .contains("No vault directory"));
+        assert!(probe
+            .readiness_sentence_localized(Locale::De)
+            .contains("Vault-Verzeichnis"));
+        let ready = VaultProbe {
+            exists: true,
+            initialized: true,
+            encrypted: false,
+            daemon_online: true,
+        };
+        assert_eq!(
+            ready.readiness_sentence_localized(Locale::Ja),
+            "ボールト準備完了 · limniumd 接続済み"
+        );
     }
 }

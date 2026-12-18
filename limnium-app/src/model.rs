@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use limnium_cli::config::DaemonConfig;
+use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
 use limnium_core::search::{PathHistoryReport, SearchQuery, SearchReport};
 use limnium_core::{DiffReport, DrillReport, RetentionPolicy};
 
@@ -24,17 +25,47 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub fn label(self) -> &'static str {
+    /// Catalog key for the sidebar/screen title.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
         match self {
-            Screen::Overview => "Overview",
-            Screen::Timeline => "Timeline",
-            Screen::Explorer => "Explore",
-            Screen::Restore => "Restore",
-            Screen::Review => "Review",
-            Screen::Costs => "Costs",
-            Screen::Policy => "Policy",
-            Screen::Settings => "Settings",
+            Screen::Overview => i18n_keys::NAV_OVERVIEW,
+            Screen::Timeline => i18n_keys::NAV_TIMELINE,
+            Screen::Explorer => i18n_keys::NAV_EXPLORER,
+            Screen::Restore => i18n_keys::NAV_RESTORE,
+            Screen::Review => i18n_keys::NAV_REVIEW,
+            Screen::Costs => i18n_keys::NAV_COSTS,
+            Screen::Policy => i18n_keys::NAV_POLICY,
+            Screen::Settings => i18n_keys::NAV_SETTINGS,
         }
+    }
+
+    /// Catalog key for the one-line screen subtitle.
+    #[must_use]
+    pub const fn subtitle_key(self) -> &'static str {
+        match self {
+            Screen::Overview => i18n_keys::SUBTITLE_OVERVIEW,
+            Screen::Timeline => i18n_keys::SUBTITLE_TIMELINE,
+            Screen::Explorer => i18n_keys::SUBTITLE_EXPLORER,
+            Screen::Restore => i18n_keys::SUBTITLE_RESTORE,
+            Screen::Review => i18n_keys::SUBTITLE_REVIEW,
+            Screen::Costs => i18n_keys::SUBTITLE_COSTS,
+            Screen::Policy => i18n_keys::SUBTITLE_POLICY,
+            Screen::Settings => i18n_keys::SUBTITLE_SETTINGS,
+        }
+    }
+
+    /// English screen title (catalog lookup keeps the tests and keys in
+    /// one place).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        i18n::tr(Locale::En, self.label_key())
+    }
+
+    /// Localized screen title.
+    #[must_use]
+    pub fn label_localized(self, locale: Locale) -> &'static str {
+        i18n::tr(locale, self.label_key())
     }
 
     pub const ALL: [Screen; 8] = [
@@ -68,16 +99,13 @@ impl Screen {
 
     /// One-line description shown under the screen title.
     pub fn subtitle(self) -> &'static str {
-        match self {
-            Screen::Overview => "Protection at a glance",
-            Screen::Timeline => "Every snapshot, every version",
-            Screen::Explorer => "What lives in your vault",
-            Screen::Restore => "Browse and restore any snapshot",
-            Screen::Review => "Consolidate duplicates and near-duplicates",
-            Screen::Costs => "Spend, audit coverage, and retrieval cost",
-            Screen::Policy => "Declarative policy, guardrails, and forecast",
-            Screen::Settings => "Schedule, sources, retention, providers",
-        }
+        i18n::tr(Locale::En, self.subtitle_key())
+    }
+
+    /// Localized one-line description shown under the screen title.
+    #[must_use]
+    pub fn subtitle_localized(self, locale: Locale) -> &'static str {
+        i18n::tr(locale, self.subtitle_key())
     }
 }
 
@@ -173,13 +201,22 @@ impl VaultStatus {
     /// Status-chip sentence while a snapshot runs (#57): the live
     /// `Backing up · 4,213 / 18,002 files` form when progress is known.
     pub fn backup_sentence(&self) -> String {
+        self.backup_sentence_localized(Locale::En)
+    }
+
+    /// Localized status-chip sentence while a snapshot runs (#57).
+    #[must_use]
+    pub fn backup_sentence_localized(&self, locale: Locale) -> String {
         match self.backup_progress {
-            Some(progress) if progress.files_total > 0 => format!(
-                "Backing up · {} / {} files",
-                crate::geometry::fmt_count(progress.files_done),
-                crate::geometry::fmt_count(progress.files_total)
+            Some(progress) if progress.files_total > 0 => i18n::format(
+                locale,
+                i18n_keys::STATUS_BACKING_UP_FILES,
+                &[
+                    ("done", &crate::geometry::fmt_count(progress.files_done)),
+                    ("total", &crate::geometry::fmt_count(progress.files_total)),
+                ],
             ),
-            _ => "Backing up now · snapshot running".to_string(),
+            _ => i18n::tr(locale, i18n_keys::STATUS_BACKING_UP_NOW).to_string(),
         }
     }
     pub fn health(&self) -> Health {
@@ -1612,5 +1649,61 @@ mod tests {
             .restore_version(1, "docs/thesis.ch", Path::new("/tmp/preview"), true)
             .is_none());
         assert!(client.run_drill(&DrillRequest::default()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod i18n_integration_tests {
+    use super::*;
+
+    #[test]
+    fn localized_screen_metadata_is_present_in_every_locale() {
+        for locale in Locale::ALL {
+            for screen in Screen::ALL {
+                let label = screen.label_localized(locale);
+                let subtitle = screen.subtitle_localized(locale);
+                assert!(!label.is_empty(), "{screen:?} {locale:?}");
+                assert!(!subtitle.is_empty(), "{screen:?} {locale:?}");
+            }
+        }
+        assert_eq!(Screen::Policy.label_localized(Locale::En), "Policy");
+        assert_eq!(Screen::Policy.label_localized(Locale::De), "Richtlinie");
+        assert_eq!(Screen::Policy.label_localized(Locale::Ja), "ポリシー");
+        assert_eq!(Screen::Restore.label_localized(Locale::ZhHant), "還原");
+    }
+
+    #[test]
+    fn unknown_locale_keys_fall_back_deterministically() {
+        assert_eq!(
+            limnium_cli::i18n::tr(Locale::De, "not.a.real.key"),
+            "not.a.real.key"
+        );
+        assert_eq!(
+            limnium_cli::i18n::lookup_with_source(Locale::De, "not.a.real.key").1,
+            limnium_cli::i18n::LookupSource::Missing
+        );
+    }
+
+    #[test]
+    fn backup_sentence_is_localized_and_matches_english() {
+        let mut status = VaultStatus::offline();
+        assert_eq!(
+            status.backup_sentence_localized(Locale::En),
+            "Backing up now · snapshot running"
+        );
+        status.backup_progress = Some(limnium_core::SnapshotProgress {
+            files_done: 4_213,
+            files_total: 18_002,
+            bytes_done: 10,
+            bytes_total: 100,
+        });
+        assert_eq!(
+            status.backup_sentence_localized(Locale::En),
+            "Backing up · 4,213 / 18,002 files"
+        );
+        let german = status.backup_sentence_localized(Locale::De);
+        assert!(german.contains("4,213"), "{german}");
+        assert!(german.contains("18,002"), "{german}");
+        assert_ne!(german, status.backup_sentence_localized(Locale::En));
     }
 }

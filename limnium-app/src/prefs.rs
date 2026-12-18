@@ -25,6 +25,9 @@ pub struct AppPrefs {
     /// Explicit opt-in consent for crash reporting. Off by default;
     /// this build has no uploader — consent only records the choice.
     pub crash_reports_consent: bool,
+    /// Saved interface locale tag (`None` = follow the environment /
+    /// system locale, then English). See `limnium_cli::i18n`.
+    pub locale: Option<String>,
 }
 
 impl AppPrefs {
@@ -107,6 +110,7 @@ mod tests {
         assert!(!prefs.onboarding_dismissed);
         assert!(!prefs.crash_reports_consent, "crash reporting is opt-in");
         assert_eq!(prefs.vault_path, None);
+        assert_eq!(prefs.locale, None);
     }
 
     #[test]
@@ -119,6 +123,7 @@ mod tests {
             onboarding_completed: true,
             onboarding_dismissed: true,
             crash_reports_consent: true,
+            locale: Some("de".to_string()),
         };
         prefs.save_to(&path).expect("save");
         assert_eq!(AppPrefs::load_from(&path), prefs);

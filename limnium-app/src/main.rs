@@ -9,6 +9,10 @@
 //! Headless flags used by packaging/release smoke tests:
 //!   `--version`    print `Limnium X.Y.Z` and exit
 //!   `--self-test`  verify the app bundle (Info.plist, icon, helpers)
+//!
+//! Interface localization: `--locale <tag>` overrides `$LIMNIUM_LOCALE`,
+//! the saved preference, and the system locale (see
+//! `limnium_cli::i18n` and docs/i18n.md).
 
 use gpui::{prelude::*, px, size, App, Application, Bounds, WindowBounds, WindowOptions};
 
@@ -26,8 +30,9 @@ fn main() {
     if args.iter().any(|arg| arg == "--self-test") {
         std::process::exit(self_test::run());
     }
+    let cli_locale = limnium_cli::i18n::locale_flag_value(&args);
 
-    Application::new().run(|cx: &mut App| {
+    Application::new().run(move |cx: &mut App| {
         updater::install(cx);
         let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
         cx.open_window(
@@ -39,7 +44,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(LimniumApp::new),
+            move |_, cx| cx.new(move |cx| LimniumApp::new_with_locale(cx, cli_locale.as_deref())),
         )
         .unwrap();
         cx.activate(true);
