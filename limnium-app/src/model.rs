@@ -2375,7 +2375,10 @@ mod tests {
         // Provider setup is daemon-only: the sample client exposes no
         // view and cannot mutate endpoints, test, bootstrap, sync, or
         // change the schedule.
-        assert!(client.providers_view().providers.is_empty());
+        assert!(
+            client.providers_view().providers.is_empty(),
+            "empty providers list"
+        );
         let endpoint = ProviderForm::default().build_endpoint().unwrap_err();
         assert!(!endpoint.is_empty(), "expected validation error");
         let sample = ProviderEndpoint {
@@ -2500,7 +2503,7 @@ mod tests {
         assert_eq!(schedule.bytes_per_second, Some(52_428_800));
 
         let empty = providers_view_from_value(&serde_json::json!({}));
-        assert!(empty.providers.is_empty());
+        assert!(empty.providers.is_empty(), "empty providers list");
         assert!(empty.cloud_sync.is_none());
         assert!(!empty.allow_archive);
     }
@@ -2675,7 +2678,7 @@ mod tests {
     #[test]
     fn space_and_duplicates_request_defaults_match_cli_and_core() {
         let scan = SpaceScanRequest::default();
-        assert!(scan.path.is_empty());
+        assert!(scan.path.is_empty(), "path defaults empty");
         assert_eq!(scan.summary_depth, None);
         assert_eq!(scan.top, limnium_core::space::DEFAULT_TOP);
         assert_eq!(scan.max_depth, None);
@@ -2684,22 +2687,22 @@ mod tests {
         let reclaim = ReclaimRequest::default();
         assert!(reclaim.retention.is_empty(), "empty policy keeps all");
         assert!(reclaim.source.is_none());
-        assert!(reclaim.candidates.is_empty());
+        assert!(reclaim.candidates.is_empty(), "no candidates");
         assert!(reclaim.tier_policy.is_none());
         assert_eq!(reclaim.free_bytes, None);
         assert_eq!(reclaim.capacity_bytes, None);
         assert_eq!(reclaim.growth_window, None);
 
         let dups = DuplicatesScanRequest::default();
-        assert!(dups.paths.is_empty());
+        assert!(dups.paths.is_empty(), "paths default empty");
         assert!(!dups.from_snapshots);
         assert!(!dups.include_snapshots);
-        assert!(dups.seqs.is_empty());
+        assert!(dups.seqs.is_empty(), "seqs default empty");
         assert!((dups.min_jaccard - limnium_core::duplicates::DEFAULT_MIN_JACCARD).abs() < 1e-12);
         assert_eq!(dups.chunk_kb, None);
         assert_eq!(dups.min_file_size, 0);
         assert_eq!(dups.max_file_size, None);
-        assert!(dups.extensions.is_empty());
+        assert!(dups.extensions.is_empty(), "extensions default empty");
         assert!(dups.perceptual);
         assert_eq!(
             dups.perceptual_max_distance,

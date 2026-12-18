@@ -1072,7 +1072,7 @@ mod tests {
             .expect("default reclaim request");
         assert!(request.retention.is_empty(), "empty policy keeps all");
         assert!(request.source.is_none());
-        assert!(request.candidates.is_empty());
+        assert!(request.candidates.is_empty(), "no candidates");
         assert!(request.tier_policy.is_none());
         assert_eq!(request.free_bytes, None);
         assert_eq!(request.capacity_bytes, None);
@@ -1168,8 +1168,8 @@ mod tests {
         for (index, field) in SpaceField::ALL.iter().enumerate() {
             assert_eq!(field.index(), index, "focus-handle index matches order");
             assert_eq!(field.get(&form), format!("v{}", index + 1));
-            assert!(!field.label().is_empty());
-            assert!(!field.placeholder().is_empty());
+            assert!(!field.label().is_empty(), "field label must render");
+            assert!(!field.placeholder().is_empty(), "placeholder must render");
         }
         assert_eq!(submit_target(SpaceField::Path), SpaceSubmit::Scan);
         assert_eq!(
@@ -1245,7 +1245,7 @@ mod tests {
         clean.depth_limited = false;
         clean.truncated = false;
         clean.errors.clear();
-        assert!(scan_flags(&clean).is_empty());
+        assert!(scan_flags(&clean).is_empty(), "clean form has no flags");
     }
 
     #[test]

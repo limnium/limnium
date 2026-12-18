@@ -1070,7 +1070,7 @@ mod tests {
     #[test]
     fn catalogs_are_valid_and_match_english_key_sets() {
         let english = catalog(Locale::En);
-        assert!(!english.is_empty());
+        assert!(!english.is_empty(), "english catalog non-empty");
         let en_keys: BTreeSet<&str> = english.keys().collect();
         assert_eq!(en_keys.len(), english.len());
         for locale in Locale::ALL {

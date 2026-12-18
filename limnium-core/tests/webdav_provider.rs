@@ -144,10 +144,13 @@ fn webdav_client_crud_ranges_listing_and_retries() {
         payload[10..30]
     );
     // Range beyond the object maps 416 to an empty byte range.
-    assert!(client
-        .get_object_range("slab-0.bin", 5000, 10)
-        .expect("416 empty")
-        .is_empty());
+    assert!(
+        client
+            .get_object_range("slab-0.bin", 5000, 10)
+            .expect("416 empty")
+            .is_empty(),
+        "416 range must be empty"
+    );
     assert_eq!(
         client.head_object("slab-0.bin").expect("head"),
         Some(payload.len() as u64)
@@ -471,7 +474,7 @@ fn webdav_cloud_sync_cost_preview_placement_routing_and_restore() {
     .expect("sync");
     assert!(report.complete, "{report:?}");
     assert_eq!(report.replicas_written as usize, names.len());
-    assert!(report.failures.is_empty());
+    assert!(report.failures.is_empty(), "{report:?}");
     let keys = mock.object_keys();
     assert_eq!(keys.len(), names.len());
     for key in &keys {
@@ -549,7 +552,7 @@ fn webdav_sync_failure_report_and_resume() {
     config.save(&vault_dir).expect("save providers");
     vault.set_provider_config(&config).expect("config router");
     let names = slab_names(&vault);
-    assert!(!names.is_empty());
+    assert!(!names.is_empty(), "fixture must have slabs");
 
     // Exhaust the first slab's PUT retries (3 attempts); the rest upload.
     mock.fail_next(500, 3);
@@ -591,7 +594,7 @@ fn webdav_sync_failure_report_and_resume() {
     )
     .expect("resume");
     assert!(resumed.complete, "{resumed:?}");
-    assert!(resumed.failures.is_empty());
+    assert!(resumed.failures.is_empty(), "{resumed:?}");
     assert_eq!(resumed.replicas_written, 1, "{resumed:?}");
     assert_eq!(
         mock.object_keys().len(),
@@ -613,7 +616,7 @@ fn webdav_resume_falls_back_to_head_probes_without_propfind() {
     vault.set_provider_config(&config).expect("config router");
 
     let names = slab_names(&vault);
-    assert!(!names.is_empty());
+    assert!(!names.is_empty(), "fixture must have slabs");
     // Pretend the first slab was uploaded by an interrupted run.
     let first = &names[0];
     let first_bytes = std::fs::read(vault_dir.join(first)).expect("first slab");
