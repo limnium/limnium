@@ -13,9 +13,7 @@ use gpui::{
 
 use crate::drill_ui::ReportFormat;
 use crate::duplicates_ui::{self, DuplicatesField, DuplicatesForm};
-use crate::geometry::{
-    fmt_bytes, fmt_count, reduction_ratio, timeline_layout, truncate_to_width,
-};
+use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout, truncate_to_width};
 use crate::model::{
     expand_home, rpo_literal, CloudSyncScheduleUpdate, Decisions, DrillRequest, Health, NodeKind,
     Outcome, Policy, PolicyInfo, Provenance, ProviderField, ProviderForm, ProviderKind,
