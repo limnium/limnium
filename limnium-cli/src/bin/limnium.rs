@@ -5,9 +5,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use limnium_cli::config::{self, DaemonConfig};
 use limnium_cli::fmtutil::fmt_bytes;
+use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
 use limnium_cli::ipc::{self, Request};
 use limnium_core::duplicates::{ChunkSizes, DuplicateOptions, DuplicatePolicy, DuplicateReport};
 use limnium_core::space::{CleanupCandidate, CleanupPlan, ReclaimOptions, ScanOptions};
@@ -44,6 +45,10 @@ struct Cli {
     /// (`--identity` / `$LIMNIUM_IDENTITY`).
     #[arg(long, global = true, env = "LIMNIUM_IDENTITY")]
     identity: Option<PathBuf>,
+
+    /// Interface language (BCP-47 tag, e.g. `de`, `zh-Hans`); overrides `$LIMNIUM_LOCALE`.
+    #[arg(long, global = true)]
+    locale: Option<String>,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -1507,6 +1512,26 @@ impl PolicyArgs {
     }
 }
 
+fn error_text_for(key: &'static str, args: &[(&str, &str)]) -> String {
+    i18n::format_active(key, args)
+}
+
+fn error_line(message: &str) -> String {
+    error_text_for(i18n_keys::CLI_ERROR_LINE, &[("error", message)])
+}
+
+fn error_text(key: &'static str) -> String {
+    i18n::tr_active(key).to_string()
+}
+
+fn daemon_error_line(message: &str) -> String {
+    error_text_for(i18n_keys::CLI_DAEMON_ERROR, &[("error", message)])
+}
+
+fn daemon_not_reachable_line(error: &str) -> String {
+    error_text_for(i18n_keys::CLI_DAEMON_NOT_REACHABLE, &[("error", error)])
+}
+
 fn main() -> ExitCode {
     #[cfg(windows)]
     {
@@ -1519,7 +1544,13 @@ fn main() -> ExitCode {
         {
             Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),
             Err(error) => {
-                eprintln!("error: could not start CLI thread: {error}");
+                eprintln!(
+                    "{}",
+                    error_text_for(
+                        i18n_keys::CLI_ERROR_CLI_THREAD,
+                        &[("error", &error.to_string())]
+                    )
+                );
                 ExitCode::FAILURE
             }
         }
@@ -1530,8 +1561,23 @@ fn main() -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_cli() -> ExitCode {
-    let cli = Cli::parse();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let flag_locale = i18n::locale_flag_value(&raw_args);
+    let requested_locale = i18n::resolve_app_locale(flag_locale.as_deref(), None);
+    i18n::set_active_locale(requested_locale);
+    let matches = i18n::localize_command(Cli::command(), requested_locale).get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(error) => error.exit(),
+    };
+    let locale = cli
+        .locale
+        .as_deref()
+        .and_then(Locale::parse_preferred)
+        .unwrap_or(requested_locale);
+    i18n::set_active_locale(locale);
     let vault_dir = cli.vault.clone().unwrap_or_else(default_vault_dir);
     let json = cli.json;
     let identity = cli.identity.clone();
@@ -1574,7 +1620,7 @@ fn run_cli() -> ExitCode {
         return match limnium_cli::serve::serve_blocking(&args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("error: {e}");
+                eprintln!("{}", error_line(&e.to_string()));
                 ExitCode::FAILURE
             }
         };
@@ -1629,7 +1675,7 @@ fn run_cli() -> ExitCode {
                     serde_json::json!({"ok": false, "error": e.to_string()})
                 );
             } else {
-                eprintln!("error: {e}");
+                eprintln!("{}", error_line(&e.to_string()));
             }
             ExitCode::FAILURE
         }
@@ -1683,14 +1729,12 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
             .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()));
     }
     let seq = args.seq.ok_or_else(|| {
-        limnium_core::VaultError::Corrupt(
-            "restore requires a snapshot sequence number (or --from)".to_string(),
-        )
+        limnium_core::VaultError::Corrupt(error_text(i18n_keys::CLI_ERROR_RESTORE_NEEDS_SEQ))
     })?;
     if args.manifest.is_some() {
-        return Err(limnium_core::VaultError::Corrupt(
-            "--manifest requires --from".to_string(),
-        ));
+        return Err(limnium_core::VaultError::Corrupt(error_text(
+            i18n_keys::CLI_ERROR_MANIFEST_NEEDS_FROM,
+        )));
     }
     let ceiling = parse_ceiling(args.max_retrieval_tier.as_deref())?;
     let opts = RestoreOptions {
@@ -1751,9 +1795,9 @@ fn agent_cmd(vault_dir: &Path, json: bool, args: &AgentCliArgs) -> CmdResult {
 }
 
 fn cancel_cmd() -> CmdResult {
-    Err(limnium_core::VaultError::Unavailable(
-        "cancel drives the running daemon — rerun with --daemon".to_string(),
-    ))
+    Err(limnium_core::VaultError::Unavailable(error_text(
+        i18n_keys::CLI_ERROR_CANCEL_NEEDS_DAEMON,
+    )))
 }
 
 fn serve_handled_before_dispatch() -> CmdResult {
@@ -1770,9 +1814,9 @@ fn versions_cmd(
     tag: Option<&str>,
 ) -> CmdResult {
     if !history && (source.is_some() || tag.is_some()) {
-        return Err(limnium_core::VaultError::InvalidSearch(
-            "--source and --tag require --history".to_string(),
-        ));
+        return Err(limnium_core::VaultError::InvalidSearch(error_text(
+            i18n_keys::CLI_ERROR_SOURCE_TAG_HISTORY,
+        )));
     }
     with_vault(vault_dir, |vault| -> CmdResult {
         if history {
@@ -2413,7 +2457,9 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     tag: tag.clone(),
                 })
             } else if source.is_some() || tag.is_some() {
-                Err("error: --source and --tag require --history".to_string())
+                Err(error_line(&error_text(
+                    i18n_keys::CLI_ERROR_SOURCE_TAG_HISTORY,
+                )))
             } else {
                 Ok(Request::FileVersions { path: path.clone() })
             }
@@ -2422,7 +2468,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             .map(|query| Request::Search {
                 query: Box::new(query),
             })
-            .map_err(|error| format!("error: {error}")),
+            .map_err(|error| error_line(&error.to_string())),
         Cmd::Verify {
             seq: None,
             sample,
@@ -2454,23 +2500,20 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             rto_target,
         } => {
             if scratch_dir.is_some() || *keep_scratch {
-                return Err(
-                    "error: --scratch-dir/--keep-scratch are not supported with --daemon"
-                        .to_string(),
-                );
+                return Err(error_text(i18n_keys::CLI_ERROR_SCRATCH_DAEMON));
             }
             Ok(Request::Drill {
                 seq: *seq,
                 seed: *seed,
                 sample: *sample,
                 rpo_target_ms: parse_target_ms("rpo-target", rpo_target.as_deref())
-                    .map_err(|e| format!("error: {e}"))?,
+                    .map_err(|e| error_line(&e.to_string()))?,
                 rto_target_ms: parse_target_ms("rto-target", rto_target.as_deref())
-                    .map_err(|e| format!("error: {e}"))?,
+                    .map_err(|e| error_line(&e.to_string()))?,
             })
         }
         Cmd::Restore { .. } | Cmd::Ls { .. } | Cmd::Diff { .. } | Cmd::Sync { .. } => {
-            pit_daemon_request(cmd).map_err(|message| format!("error: {message}"))
+            pit_daemon_request(cmd).map_err(|message| error_line(&message))
         }
         Cmd::Schedule {
             source,
@@ -2502,7 +2545,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                         *burst_bytes,
                         pause_windows,
                     )
-                    .map_err(|e| format!("error: {e}"))?,
+                    .map_err(|e| error_line(&e.to_string()))?,
                 )
             } else {
                 None
@@ -2541,7 +2584,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 signing_key.as_deref(),
                 limits,
             )
-            .map_err(|message| format!("error: {message}"))
+            .map_err(|message| error_line(&message))
         }
         Cmd::Consolidate {
             action: ConsolidateAction::Analyze { seqs, min_jaccard },
@@ -2555,10 +2598,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             },
         } => {
             if !seqs.is_empty() {
-                return Err(
-                    "error: daemon merge covers every snapshot; --seq is not supported with --daemon"
-                        .to_string(),
-                );
+                return Err(error_text(i18n_keys::CLI_ERROR_MERGE_SEQ_DAEMON));
             }
             Ok(Request::ConsolidateMerge {
                 policy: policy.clone(),
@@ -2603,23 +2643,22 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 summary_depth: *summary_depth,
                 top: *top,
             }),
-            SpaceAction::Overview { .. } => Err(
-                "error: space overview has no daemon endpoint — run it without --daemon"
-                    .to_string(),
-            ),
+            SpaceAction::Overview { .. } => {
+                Err(error_text(i18n_keys::CLI_ERROR_SPACE_OVERVIEW_DAEMON))
+            }
         },
         Cmd::Duplicates {
             action: DuplicatesAction::Scan { args },
         } => {
             let min_file_size = match args.min_size.as_deref() {
                 Some(text) => limnium_core::parse_size(text)
-                    .map_err(|error| format!("error: --min-size: {error}"))?,
+                    .map_err(|error| error_line(&format!("--min-size: {error}")))?,
                 None => 0,
             };
             let max_file_size = match args.max_size.as_deref() {
                 Some(text) => Some(
                     limnium_core::parse_size(text)
-                        .map_err(|error| format!("error: --max-size: {error}"))?,
+                        .map_err(|error| error_line(&format!("--max-size: {error}")))?,
                 ),
                 None => None,
             };
@@ -2646,14 +2685,8 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
         }
         Cmd::Duplicates {
             action: DuplicatesAction::Cleanup { .. },
-        } => Err(
-            "error: duplicates cleanup has no daemon endpoint — run it without --daemon (it may create a vault snapshot)"
-                .to_string(),
-        ),
-        Cmd::Reclaim { .. } => Err(
-            "error: reclaim has no daemon endpoint — run it without --daemon (simulate is read-only; cleanup/execute touch files or the vault)"
-                .to_string(),
-        ),
+        } => Err(error_text(i18n_keys::CLI_ERROR_DUPLICATES_CLEANUP_DAEMON)),
+        Cmd::Reclaim { .. } => Err(error_text(i18n_keys::CLI_ERROR_RECLAIM_DAEMON)),
         Cmd::Notify {
             list: _,
             webhook,
@@ -2670,24 +2703,20 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             *test,
             event.as_deref(),
         )
-        .map_err(|message| format!("error: {message}")),
+        .map_err(|message| error_line(&message)),
         Cmd::Policy { action } => policy_daemon_request(action),
-        Cmd::Hold { action } => hold_daemon_request(action.as_ref())
-            .map_err(|message| format!("error: {message}")),
-        Cmd::Worm { .. } => Err(
-            "error: worm has no daemon endpoint — run it without --daemon".to_string(),
-        ),
-        _ => Err(
-            "error: this command has no daemon endpoint — run it without --daemon (stop limniumd first if the vault is locked)"
-                .to_string(),
-        ),
+        Cmd::Hold { action } => {
+            hold_daemon_request(action.as_ref()).map_err(|message| error_line(&message))
+        }
+        Cmd::Worm { .. } => Err(error_text(i18n_keys::CLI_ERROR_WORM_DAEMON)),
+        _ => Err(error_text(i18n_keys::CLI_ERROR_NO_DAEMON_ENDPOINT)),
     }
 }
 
 /// Map `limnium policy ...` onto the daemon IPC policy requests.
 fn policy_daemon_request(action: &PolicyAction) -> Result<Request, String> {
     let parse_size = |text: &str| -> Result<u64, String> {
-        limnium_core::cost::parse_size(text).map_err(|error| format!("error: {error}"))
+        limnium_core::cost::parse_size(text).map_err(|error| error_line(&error))
     };
     match action {
         PolicyAction::Show {
@@ -2793,13 +2822,11 @@ fn run_via_daemon(
             }
         }
         Ok(reply) => {
-            eprintln!("daemon error: {}", reply.error.unwrap_or_default());
+            eprintln!("{}", daemon_error_line(&reply.error.unwrap_or_default()));
             std::process::ExitCode::FAILURE
         }
         Err(e) => {
-            eprintln!(
-                "error: daemon not reachable ({e}); run without --daemon for direct vault access"
-            );
+            eprintln!("{}", daemon_not_reachable_line(&e.to_string()));
             std::process::ExitCode::FAILURE
         }
     }
@@ -2836,13 +2863,11 @@ fn run_cat(
                 decoded
             }
             Ok(reply) => {
-                eprintln!("daemon error: {}", reply.error.unwrap_or_default());
+                eprintln!("{}", daemon_error_line(&reply.error.unwrap_or_default()));
                 return ExitCode::FAILURE;
             }
             Err(e) => {
-                eprintln!(
-                    "error: daemon not reachable ({e}); run without --daemon for direct vault access"
-                );
+                eprintln!("{}", daemon_not_reachable_line(&e.to_string()));
                 return ExitCode::FAILURE;
             }
         }
@@ -2850,28 +2875,28 @@ fn run_cat(
         let mut vault = match Vault::open(vault_dir) {
             Ok(vault) => vault,
             Err(e) => {
-                eprintln!("error: {e}");
+                eprintln!("{}", error_line(&e.to_string()));
                 return ExitCode::FAILURE;
             }
         };
         if let Err(e) = unlock_vault(&mut vault, identity) {
-            eprintln!("error: {e}");
+            eprintln!("{}", error_line(&e.to_string()));
             return ExitCode::FAILURE;
         }
         let mut buffer = Vec::new();
         if let Err(e) = vault.cat(seq, path, &mut buffer) {
-            eprintln!("error: {e}");
+            eprintln!("{}", error_line(&e.to_string()));
             return ExitCode::FAILURE;
         }
         if let Err(e) = vault.checkpoint() {
-            eprintln!("error: {e}");
+            eprintln!("{}", error_line(&e.to_string()));
             return ExitCode::FAILURE;
         }
         buffer
     };
     let mut stdout = std::io::stdout().lock();
     if let Err(e) = stdout.write_all(&bytes).and_then(|()| stdout.flush()) {
-        eprintln!("error: {e}");
+        eprintln!("{}", error_line(&e.to_string()));
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -7837,5 +7862,62 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Anomalies(_) => "anomalies",
         Cmd::Hold { .. } => "hold",
         Cmd::Worm { .. } => "worm",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn english_catalog_command_descriptions_match_clap() {
+        let command = Cli::command();
+        let english = i18n::catalog(Locale::En);
+        assert_eq!(
+            command.get_about().map(ToString::to_string),
+            english.get(i18n_keys::CLI_ABOUT).map(str::to_string)
+        );
+        assert_eq!(
+            command.get_after_help().map(ToString::to_string),
+            english.get(i18n_keys::CLI_AFTER_HELP).map(str::to_string)
+        );
+        let names: BTreeSet<String> = command
+            .get_subcommands()
+            .map(|sub| sub.get_name().to_string())
+            .collect();
+        let declared: BTreeSet<String> = i18n_keys::CLI_COMMAND_NAMES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        assert_eq!(names, declared, "top-level CLI command names drifted");
+        for sub in command.get_subcommands() {
+            let key = i18n_keys::cli_command_about_key(sub.get_name());
+            assert_eq!(
+                sub.get_about().map(ToString::to_string).as_deref(),
+                english.get(&key),
+                "English catalog about drift for `{}`",
+                sub.get_name()
+            );
+        }
+    }
+
+    #[test]
+    fn localized_command_tree_uses_translations() {
+        let command = i18n::localize_command(Cli::command(), Locale::De);
+        assert_eq!(
+            command.get_about().map(ToString::to_string),
+            Some(i18n::tr(Locale::De, i18n_keys::CLI_ABOUT).to_string())
+        );
+        let backup = command
+            .get_subcommands()
+            .find(|sub| sub.get_name() == "backup")
+            .expect("backup subcommand");
+        assert_eq!(
+            backup.get_about().map(ToString::to_string),
+            Some(i18n::tr(Locale::De, "cli.cmd.backup.about").to_string())
+        );
+        let english_backup = i18n::tr(Locale::En, "cli.cmd.backup.about");
+        assert_ne!(i18n::tr(Locale::De, "cli.cmd.backup.about"), english_backup);
     }
 }

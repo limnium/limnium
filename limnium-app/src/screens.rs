@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use crate::drill_ui::ReportFormat;
-use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout};
+use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout, truncate_to_width};
 use crate::model::{
     expand_home, rpo_literal, Decisions, DrillRequest, Health, NodeKind, Outcome, Policy,
     PolicyInfo, Provenance, RestoreListing, ReviewCluster, ReviewSummary, Screen, Settings,
@@ -35,18 +35,16 @@ use crate::theme::{
 use crate::widgets::{
     dot, glyph, logo, paint, partition_segments, progress_bar, ring, Glyph, SUN_SIZE,
 };
-
-const PICK_SOURCE_PROMPT: &str = "Choose Folder";
-const PICK_RESTORE_PROMPT: &str = "Choose Destination";
-const PICK_VAULT_PROMPT: &str = "Choose Vault Folder";
-const PICK_IDENTITY_PROMPT: &str = "Choose Identity File";
+use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
 
 /// Keyboard hint shown in the status bar (macOS shows ⌘, elsewhere Ctrl).
-const KEYBOARD_HINT: &str = if cfg!(target_os = "macos") {
-    "⌘1…8 screens · ⌘F search · Tab focus · Esc close"
-} else {
-    "Ctrl+1…8 screens · Ctrl+F search · Tab focus · Esc close"
-};
+fn keyboard_hint(locale: Locale) -> &'static str {
+    if cfg!(target_os = "macos") {
+        i18n::tr(locale, i18n_keys::APP_KEYBOARD_HINT_MAC)
+    } else {
+        i18n::tr(locale, i18n_keys::APP_KEYBOARD_HINT_OTHER)
+    }
+}
 
 /// Mutable state of the first-run onboarding wizard (#91).
 struct OnboardingUi {
@@ -84,6 +82,8 @@ pub struct LimniumApp {
     /// chosen in onboarding).
     vault_dir: PathBuf,
     prefs: AppPrefs,
+    /// Active interface locale (CLI flag > env > prefs > system > EN).
+    locale: Locale,
     /// The first-run wizard while it is open.
     onboarding: Option<OnboardingUi>,
     tl_file_mode: bool,
@@ -154,7 +154,13 @@ enum PreviewAction {
 
 impl LimniumApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        Self::new_with_locale(cx, None)
+    }
+
+    /// Construct the shell with an optional `--locale` CLI override.
+    pub fn new_with_locale(cx: &mut Context<Self>, cli_locale: Option<&str>) -> Self {
         let prefs = AppPrefs::load();
+        let locale = i18n::resolve_app_locale(cli_locale, prefs.locale.as_deref());
         let vault_dir = crate::client::resolve_vault_dir(prefs.vault_path.as_deref());
         let client = crate::client::connect_vault(&vault_dir);
         let probe = probe_vault(&vault_dir, !client.offline());
@@ -179,6 +185,7 @@ impl LimniumApp {
             screen,
             vault_dir,
             prefs,
+            locale,
             onboarding,
             tl_file_mode: false,
             tl_path: None,
@@ -220,6 +227,22 @@ impl LimniumApp {
             policy_confirm: false,
             toast: None,
         }
+    }
+
+    fn text(&self, key: &'static str) -> &'static str {
+        i18n::tr(self.locale, key)
+    }
+
+    fn format_text(&self, key: &'static str, args: &[(&str, &str)]) -> String {
+        i18n::format(self.locale, key, args)
+    }
+
+    /// Switch the interface language at runtime and remember the choice
+    /// in app preferences. Layout is re-rendered on the next `cx.notify()`.
+    pub fn set_locale(&mut self, locale: Locale) {
+        self.locale = locale;
+        self.prefs.locale = Some(locale.code().to_string());
+        let _ = self.prefs.save();
     }
 
     // ----- shared bits -------------------------------------------------
@@ -304,51 +327,67 @@ impl LimniumApp {
             )
     }
 
-    fn status_sentence(status: &VaultStatus) -> (&'static str, Rgba, String) {
+    fn status_sentence(status: &VaultStatus, locale: Locale) -> (&'static str, Rgba, String) {
         if !status.online() {
             return (
-                "Offline",
+                i18n::tr(locale, i18n_keys::STATUS_OFFLINE),
                 WARN,
-                "Offline · limniumd unreachable".to_string(),
+                i18n::tr(locale, i18n_keys::STATUS_OFFLINE_SENTENCE).to_string(),
             );
         }
         if !status.protected {
             return (
-                "Paused",
+                i18n::tr(locale, i18n_keys::STATUS_PAUSED),
                 WARN,
-                "Paused · backups will resume on your schedule".to_string(),
+                i18n::tr(locale, i18n_keys::STATUS_PAUSED_SENTENCE).to_string(),
             );
         }
         if status.backup_in_progress {
-            return ("Backing up", ACCENT, status.backup_sentence());
+            return (
+                i18n::tr(locale, i18n_keys::STATUS_BACKING_UP),
+                ACCENT,
+                status.backup_sentence_localized(locale),
+            );
         }
         match status.health() {
-            Health::Good => (
-                "Protected",
-                OK,
-                format!(
-                    "Protected · last snapshot {} m ago · next in {} m",
-                    status.last_snapshot_secs_ago / 60,
-                    status.next_snapshot_secs / 60
-                ),
-            ),
-            Health::Warn => (
-                "Delayed",
-                WARN,
-                format!(
-                    "Delayed · last snapshot {} m ago (RPO {} m)",
-                    status.last_snapshot_secs_ago / 60,
-                    status.rpo_secs / 60
-                ),
-            ),
-            Health::Bad => (
-                "At risk",
-                DANGER,
-                format!(
-                    "At risk · last snapshot {} h ago",
-                    status.last_snapshot_secs_ago / 3600
-                ),
-            ),
+            Health::Good => {
+                let minutes = (status.last_snapshot_secs_ago / 60).to_string();
+                let next = (status.next_snapshot_secs / 60).to_string();
+                (
+                    i18n::tr(locale, i18n_keys::STATUS_PROTECTED),
+                    OK,
+                    i18n::format(
+                        locale,
+                        i18n_keys::STATUS_PROTECTED_SENTENCE,
+                        &[("minutes", &minutes), ("next", &next)],
+                    ),
+                )
+            }
+            Health::Warn => {
+                let minutes = (status.last_snapshot_secs_ago / 60).to_string();
+                let rpo = (status.rpo_secs / 60).to_string();
+                (
+                    i18n::tr(locale, i18n_keys::STATUS_DELAYED),
+                    WARN,
+                    i18n::format(
+                        locale,
+                        i18n_keys::STATUS_DELAYED_SENTENCE,
+                        &[("minutes", &minutes), ("rpo", &rpo)],
+                    ),
+                )
+            }
+            Health::Bad => {
+                let hours = (status.last_snapshot_secs_ago / 3600).to_string();
+                (
+                    i18n::tr(locale, i18n_keys::STATUS_AT_RISK),
+                    DANGER,
+                    i18n::format(
+                        locale,
+                        i18n_keys::STATUS_AT_RISK_SENTENCE,
+                        &[("hours", &hours)],
+                    ),
+                )
+            }
         }
     }
 
@@ -883,12 +922,12 @@ impl LimniumApp {
         }
     }
 
-    fn wizard_pick_vault_folder(cx: &mut Context<Self>) {
+    fn wizard_pick_vault_folder(cx: &mut Context<Self>, locale: Locale) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(PICK_VAULT_PROMPT.into()),
+            prompt: Some(i18n::tr(locale, i18n_keys::ACTION_CHOOSE_VAULT_PROMPT).into()),
         });
         cx.spawn(async move |this, cx| match receiver.await {
             Ok(Ok(Some(paths))) => {
@@ -953,12 +992,12 @@ impl LimniumApp {
         self.wizard_add_source(&path.display().to_string());
     }
 
-    fn wizard_pick_source_folder(cx: &mut Context<Self>) {
+    fn wizard_pick_source_folder(cx: &mut Context<Self>, locale: Locale) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(PICK_SOURCE_PROMPT.into()),
+            prompt: Some(i18n::tr(locale, i18n_keys::ACTION_CHOOSE_FOLDER_PROMPT).into()),
         });
         cx.spawn(async move |this, cx| match receiver.await {
             Ok(Ok(Some(paths))) => {
@@ -1083,12 +1122,12 @@ impl LimniumApp {
         self.wizard_use_identity();
     }
 
-    fn wizard_pick_identity_file(cx: &mut Context<Self>) {
+    fn wizard_pick_identity_file(cx: &mut Context<Self>, locale: Locale) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(PICK_IDENTITY_PROMPT.into()),
+            prompt: Some(i18n::tr(locale, i18n_keys::ACTION_CHOOSE_IDENTITY_PROMPT).into()),
         });
         cx.spawn(async move |this, cx| match receiver.await {
             Ok(Ok(Some(paths))) => {
@@ -1322,11 +1361,11 @@ impl LimniumApp {
             cx,
         );
         let (tone, label) = if probe.initialized {
-            (OK, "vault initialized")
+            (OK, self.text(i18n_keys::ONBOARDING_VAULT_INITIALIZED))
         } else if probe.exists {
-            (WARN, "not initialized")
+            (WARN, self.text(i18n_keys::ONBOARDING_NOT_INITIALIZED))
         } else {
-            (FG_MUTED, "missing")
+            (FG_MUTED, self.text(i18n_keys::ONBOARDING_MISSING))
         };
         let daemon_note = if probe.daemon_online {
             "limniumd is answering on this vault's IPC socket."
@@ -1343,14 +1382,16 @@ impl LimniumApp {
                     .items_center()
                     .gap_2()
                     .child(Self::chip(label, tone))
-                    .child(Self::hint(probe.readiness_sentence())),
+                    .child(Self::hint(probe.readiness_sentence_localized(self.locale))),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(Self::section_label("VAULT LOCATION"))
+                    .child(Self::section_label(
+                        self.text(i18n_keys::ONBOARDING_VAULT_LOCATION),
+                    ))
                     .child(field),
             )
             .child(
@@ -1362,7 +1403,7 @@ impl LimniumApp {
                     .child(Self::button(
                         cx,
                         "wizard-init",
-                        "Initialize Vault",
+                        self.text(i18n_keys::ACTION_INITIALIZE_VAULT),
                         ACCENT,
                         BG,
                         |this, _, _, cx| {
@@ -1373,11 +1414,11 @@ impl LimniumApp {
                     .child(Self::button(
                         cx,
                         "wizard-open",
-                        "Open Existing Vault…",
+                        self.text(i18n_keys::ACTION_OPEN_EXISTING_VAULT),
                         MUTED,
                         FG,
-                        |_this, _, _, cx| {
-                            Self::wizard_pick_vault_folder(cx);
+                        |this, _, _, cx| {
+                            Self::wizard_pick_vault_folder(cx, this.locale);
                         },
                     )),
             )
@@ -1406,7 +1447,7 @@ impl LimniumApp {
                 div()
                     .text_size(px(13.))
                     .text_color(FG_MUTED)
-                    .child("No sources yet — add at least one folder to protect."),
+                    .child(self.text(i18n_keys::ONBOARDING_NO_SOURCES)),
             );
         }
         for source in &config.sources {
@@ -1472,8 +1513,8 @@ impl LimniumApp {
                         "Choose Folder…",
                         MUTED,
                         FG,
-                        |_this, _, _, cx| {
-                            Self::wizard_pick_source_folder(cx);
+                        |this, _, _, cx| {
+                            Self::wizard_pick_source_folder(cx, this.locale);
                         },
                     )),
             )
@@ -1612,7 +1653,7 @@ impl LimniumApp {
                     .child(Self::button(
                         cx,
                         "wizard-identity-create",
-                        "Create Identity & Enable",
+                        self.text(i18n_keys::ACTION_CREATE_IDENTITY),
                         ACCENT,
                         BG,
                         |this, _, _, cx| {
@@ -1623,7 +1664,7 @@ impl LimniumApp {
                     .child(Self::button(
                         cx,
                         "wizard-identity-use",
-                        "Use Identity File",
+                        self.text(i18n_keys::ACTION_USE_IDENTITY),
                         MUTED,
                         FG,
                         |this, _, _, cx| {
@@ -1634,11 +1675,11 @@ impl LimniumApp {
                     .child(Self::button(
                         cx,
                         "wizard-identity-pick",
-                        "Choose Identity File…",
+                        self.text(i18n_keys::ACTION_CHOOSE_IDENTITY_PROMPT),
                         MUTED,
                         FG,
-                        |_this, _, _, cx| {
-                            Self::wizard_pick_identity_file(cx);
+                        |this, _, _, cx| {
+                            Self::wizard_pick_identity_file(cx, this.locale);
                         },
                     )),
             )
@@ -1652,7 +1693,7 @@ impl LimniumApp {
                     .child(Self::button(
                         cx,
                         "wizard-signing",
-                        "Generate Signing Key",
+                        self.text(i18n_keys::ACTION_GENERATE_SIGNING_KEY),
                         MUTED,
                         FG,
                         |this, _, _, cx| {
@@ -1771,7 +1812,7 @@ impl LimniumApp {
             left = left.child(Self::button(
                 cx,
                 "wizard-back",
-                "Back",
+                self.text(i18n_keys::ACTION_BACK),
                 MUTED,
                 FG,
                 |this, _, _, cx| {
@@ -1784,7 +1825,7 @@ impl LimniumApp {
             Self::button(
                 cx,
                 "wizard-finish",
-                "Finish",
+                self.text(i18n_keys::ACTION_FINISH),
                 ACCENT,
                 BG,
                 |this, _, _, cx| {
@@ -1794,10 +1835,17 @@ impl LimniumApp {
             )
             .into_any_element()
         } else {
-            Self::button(cx, "wizard-next", "Next", ACCENT, BG, |this, _, _, cx| {
-                this.wizard_next();
-                cx.notify();
-            })
+            Self::button(
+                cx,
+                "wizard-next",
+                self.text(i18n_keys::ACTION_NEXT),
+                ACCENT,
+                BG,
+                |this, _, _, cx| {
+                    this.wizard_next();
+                    cx.notify();
+                },
+            )
             .into_any_element()
         };
         let footer = div()
@@ -1844,14 +1892,16 @@ impl LimniumApp {
                                         .text_size(px(20.))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(FG)
-                                        .child("Set up Limnium"),
+                                        .child(self.text(i18n_keys::ONBOARDING_SETUP_TITLE)),
                                 )
                                 .child(div().text_size(px(11.5)).text_color(FG_MUTED).child(
-                                    format!(
-                                        "Step {} of {} · {}",
-                                        step.number(),
-                                        OnboardingStep::total(),
-                                        step.title()
+                                    self.format_text(
+                                        i18n_keys::ONBOARDING_STEP_INDICATOR,
+                                        &[
+                                            ("current", &step.number().to_string()),
+                                            ("total", &OnboardingStep::total().to_string()),
+                                            ("title", step.title_localized(self.locale)),
+                                        ],
                                     ),
                                 )),
                         ),
@@ -1859,7 +1909,7 @@ impl LimniumApp {
                     .child(Self::button(
                         cx,
                         "wizard-skip",
-                        "Skip",
+                        self.text(i18n_keys::ACTION_SKIP),
                         MUTED,
                         FG,
                         |this, _, _, cx| {
@@ -1874,13 +1924,13 @@ impl LimniumApp {
                     .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(FG)
-                    .child(step.title().to_string()),
+                    .child(step.title_localized(self.locale).to_string()),
             )
             .child(
                 div()
                     .text_size(px(12.5))
                     .text_color(FG_MUTED)
-                    .child(step.subtitle().to_string()),
+                    .child(step.subtitle_localized(self.locale).to_string()),
             )
             .child(body);
         if let Some((ok, text)) = message {
@@ -1927,7 +1977,7 @@ impl LimniumApp {
     #[allow(clippy::too_many_lines)]
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> Div {
         let status = self.client.status();
-        let (state_label, dot_color, _) = Self::status_sentence(&status);
+        let (state_label, dot_color, _) = Self::status_sentence(&status, self.locale);
         let undecided = {
             let clusters = self.client.review_clusters();
             clusters
@@ -1974,7 +2024,13 @@ impl LimniumApp {
                     if selected { ACCENT } else { FG_FAINT },
                     16.,
                 ))
-                .child(div().flex_grow().child(screen.label().to_string()));
+                .child(
+                    div()
+                        .flex_grow()
+                        .flex_shrink()
+                        .truncate()
+                        .child(truncate_to_width(screen.label_localized(self.locale), 14)),
+                );
             if screen == Screen::Review && undecided > 0 {
                 row = row.child(Self::chip(&undecided.to_string(), SIMILAR));
             }
@@ -2019,7 +2075,7 @@ impl LimniumApp {
                                         div()
                                             .text_size(px(10.))
                                             .text_color(FG_FAINT)
-                                            .child("calm, deep backup"),
+                                            .child(self.text(i18n_keys::APP_TAGLINE)),
                                     ),
                             ),
                     )
@@ -2035,7 +2091,7 @@ impl LimniumApp {
                                     .text_size(px(10.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(FG_FAINT)
-                                    .child("WORKSPACE"),
+                                    .child(self.text(i18n_keys::APP_WORKSPACE)),
                             )
                             .child(nav),
                     ),
@@ -2087,7 +2143,7 @@ impl LimniumApp {
                                         div()
                                             .text_size(px(10.))
                                             .text_color(FG_FAINT)
-                                            .child("· local vault"),
+                                            .child(self.text(i18n_keys::APP_LOCAL_VAULT)),
                                     ),
                             ),
                     )
@@ -2096,14 +2152,14 @@ impl LimniumApp {
                             .px_1()
                             .text_size(px(10.))
                             .text_color(FG_FAINT)
-                            .child("the place of the lake"),
+                            .child(self.text(i18n_keys::APP_LAKE_PHRASE)),
                     ),
             )
     }
 
     fn render_status_bar(&mut self) -> Div {
         let status = self.client.status();
-        let (_, dot_color, sentence) = Self::status_sentence(&status);
+        let (_, dot_color, sentence) = Self::status_sentence(&status, self.locale);
         div()
             .flex()
             .items_center()
@@ -2136,14 +2192,14 @@ impl LimniumApp {
                         div()
                             .text_size(px(11.))
                             .text_color(FG_FAINT)
-                            .child(KEYBOARD_HINT),
+                            .child(keyboard_hint(self.locale)),
                     )
                     .child(dot(if self.client.offline() { WARN } else { OK }, 6.))
                     .child(div().text_size(px(11.)).text_color(FG_FAINT).child(
                         if self.client.offline() {
-                            "Sample data — daemon offline".to_string()
+                            self.text(i18n_keys::APP_STATUS_OFFLINE)
                         } else {
-                            "Live — via limniumd IPC".to_string()
+                            self.text(i18n_keys::APP_STATUS_LIVE)
                         },
                     )),
             )
@@ -2194,7 +2250,13 @@ impl LimniumApp {
             }
             Some(Err(error)) => {
                 self.drill_error = Some(error.clone());
-                self.toast = Some(format!("Restore drill failed to run: {error}").into());
+                self.toast = Some(
+                    self.format_text(
+                        i18n_keys::MESSAGE_DRILL_FAILED,
+                        &[("error", error.as_str())],
+                    )
+                    .into(),
+                );
             }
             None => {
                 let message = crate::search_ui::unavailable_message(
@@ -2211,7 +2273,7 @@ impl LimniumApp {
     /// (`prompt_for_new_path`) in the selected format (#112).
     fn export_drill_report(&mut self, cx: &mut Context<Self>) {
         let Some(report) = self.drill_report.clone() else {
-            self.toast = Some("Run a drill first — no report to export".into());
+            self.toast = Some(self.text(i18n_keys::MESSAGE_DRILL_EXPORT_EMPTY).into());
             return;
         };
         let format = self.drill_format;
@@ -2238,7 +2300,14 @@ impl LimniumApp {
             }
             Ok(Err(error)) => {
                 let _ = this.update(cx, |this, cx| {
-                    this.toast = Some(format!("Save panel failed: {error}").into());
+                    this.toast = Some(
+                        i18n::format(
+                            this.locale,
+                            i18n_keys::MESSAGE_SAVE_PANEL_FAILED,
+                            &[("error", &error.to_string())],
+                        )
+                        .into(),
+                    );
                     cx.notify();
                 });
             }
@@ -2252,13 +2321,14 @@ impl LimniumApp {
         let offline = self.client.offline();
         let alerts = crate::drill_ui::drill_alerts(&self.client.notifications().alerts);
         let rpo_secs = self.client.status().rpo_secs;
-        let mut panel = Self::panel("Restore fire drill");
+        let mut panel = Self::panel(self.text(i18n_keys::MESSAGE_DRILL_PANEL_TITLE));
         panel = panel.child(Self::hint(
-            "Restores a deterministic sample of files into an isolated scratch directory outside the vault, verifies BLAKE3 content and metadata against the snapshot manifest, reports RPO/RTO timing, and removes the scratch copy. The drill never mutates the vault.".to_string(),
+            self.text(i18n_keys::MESSAGE_DRILL_PANEL_DESCRIPTION)
+                .to_string(),
         ));
         if offline {
             panel = panel.child(Self::hint(
-                "Sample data — connect limniumd to run a restore drill and export compliance evidence.".to_string(),
+                self.text(i18n_keys::MESSAGE_CONNECT_DRILL).to_string(),
             ));
         }
         let mut actions = div()
@@ -2269,7 +2339,7 @@ impl LimniumApp {
             .child(Self::button(
                 cx,
                 "drill-run",
-                "Run Drill Now",
+                self.text(i18n_keys::ACTION_RUN_DRILL_NOW),
                 ACCENT,
                 BG,
                 move |this, _, _, cx| {
@@ -2292,7 +2362,7 @@ impl LimniumApp {
         actions = actions.child(Self::button(
             cx,
             "drill-export",
-            "Export Report…",
+            self.text(i18n_keys::ACTION_EXPORT_REPORT),
             MUTED,
             FG,
             |this, _, _, cx| {
@@ -2596,7 +2666,7 @@ impl LimniumApp {
     #[allow(clippy::too_many_lines)]
     fn render_search_panel(&mut self, cx: &mut Context<Self>) -> Div {
         let offline = self.client.offline();
-        let mut panel = Self::panel("Search snapshots & time travel");
+        let mut panel = Self::panel(self.text(i18n_keys::MESSAGE_SEARCH_PANEL_TITLE));
         panel = panel.child(Self::hint(
             "Search filenames and paths across every snapshot; enable Metadata or Content to widen the match. Hits show every snapshot and version run that contains a match.".to_string(),
         ));
@@ -2958,7 +3028,7 @@ impl LimniumApp {
                 .child(Self::button(
                     cx,
                     "search-restore-latest",
-                    "Restore…",
+                    self.text(i18n_keys::ACTION_RESTORE),
                     ACCENT,
                     BG,
                     move |this, _, window, cx| {
@@ -2989,7 +3059,13 @@ impl LimniumApp {
         if let Some(history) = self.history_report.clone() {
             panel = panel.child(Self::hint(crate::search_ui::history_summary(&history)));
             for (index, version) in history.versions.iter().enumerate() {
-                panel = panel.child(Self::search_version_row(&history.path, index, version, cx));
+                panel = panel.child(Self::search_version_row(
+                    &history.path,
+                    index,
+                    version,
+                    self.locale,
+                    cx,
+                ));
             }
         }
         if let Some(diff) = self.diff_report.clone() {
@@ -3014,6 +3090,7 @@ impl LimniumApp {
         path: &str,
         index: usize,
         version: &limnium_core::PathVersion,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> Div {
         let tone = match version.change {
@@ -3033,7 +3110,7 @@ impl LimniumApp {
             .child(Self::button(
                 cx,
                 SharedString::from(format!("search-restore-{index}")),
-                "Restore…",
+                i18n::tr(locale, i18n_keys::ACTION_RESTORE),
                 ACCENT,
                 BG,
                 move |this, _, window, cx| {
@@ -3179,116 +3256,123 @@ impl LimniumApp {
     #[allow(clippy::too_many_lines)]
     fn render_overview(&mut self, cx: &mut Context<Self>) -> Div {
         let status = self.client.status();
-        let (state_label, dot_color, sentence) = Self::status_sentence(&status);
+        let (state_label, dot_color, sentence) = Self::status_sentence(&status, self.locale);
         let ratio = reduction_ratio(status.logical_bytes, status.stored_bytes);
         let snapshots = self.client.snapshots().len();
         let coverage = status.scrub_coverage.clamp(0.0, 1.0);
 
-        let hero =
-            div()
-                .relative()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .w_full()
-                .rounded_xl()
-                .p(px(26.))
-                .bg(hero_bg())
-                .border_1()
-                .border_color(dim(ACCENT, 0.22))
-                .shadow_md()
-                .overflow_hidden()
-                .child(lake_ripples())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(glyph(Glyph::Shield, ACCENT, 15.))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ACCENT)
-                                .child("VAULT PROTECTION"),
-                        )
-                        .child(dot(dot_color, 7.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(FG_SOFT)
-                                .child(state_label.to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(FG_FAINT)
-                                .child(format!("· {}", status.name)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_end()
-                        .justify_between()
-                        .gap_6()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(29.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(FG)
-                                        .child(format!(
-                                            "{} logical → {} stored",
-                                            fmt_bytes(status.logical_bytes),
-                                            fmt_bytes(status.stored_bytes)
-                                        )),
-                                )
-                                .child(div().text_size(px(12.5)).text_color(FG_MUTED).child(
-                                    format!(
-                                        "{} snapshot{} · deduplicated, compressed, verified",
-                                        snapshots,
-                                        if snapshots == 1 { "" } else { "s" }
-                                    ),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .items_end()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(42.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(ACCENT)
-                                        .child(format!("{ratio:.1}×")),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(FG_MUTED)
-                                        .child("space saved"),
+        let hero = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .rounded_xl()
+            .p(px(26.))
+            .bg(hero_bg())
+            .border_1()
+            .border_color(dim(ACCENT, 0.22))
+            .shadow_md()
+            .overflow_hidden()
+            .child(lake_ripples())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(glyph(Glyph::Shield, ACCENT, 15.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ACCENT)
+                            .child(self.text(i18n_keys::OVERVIEW_VAULT_PROTECTION)),
+                    )
+                    .child(dot(dot_color, 7.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(FG_SOFT)
+                            .child(state_label.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(FG_FAINT)
+                            .child(format!("· {}", status.name)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .gap_6()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(29.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(FG)
+                                    .child(self.format_text(
+                                        i18n_keys::OVERVIEW_LOGICAL_STORED,
+                                        &[
+                                            ("logical", &fmt_bytes(status.logical_bytes)),
+                                            ("stored", &fmt_bytes(status.stored_bytes)),
+                                        ],
+                                    )),
+                            )
+                            .child(div().text_size(px(12.5)).text_color(FG_MUTED).child(
+                                self.format_text(
+                                    if snapshots == 1 {
+                                        i18n_keys::OVERVIEW_SNAPSHOTS_SUMMARY_ONE
+                                    } else {
+                                        i18n_keys::OVERVIEW_SNAPSHOTS_SUMMARY_OTHER
+                                    },
+                                    &[("count", &snapshots.to_string())],
                                 ),
-                        ),
-                );
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(42.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(ACCENT)
+                                    .child(format!("{ratio:.1}×")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(FG_MUTED)
+                                    .child(self.text(i18n_keys::OVERVIEW_SPACE_SAVED)),
+                            ),
+                    ),
+            );
 
         let rpo_value = if status.backup_in_progress {
-            "Backing up now".to_string()
+            self.text(i18n_keys::OVERVIEW_RPO_BACKING_UP).to_string()
         } else if status.rpo_secs == 0 {
-            "Manual".to_string()
+            self.text(i18n_keys::OVERVIEW_RPO_MANUAL).to_string()
         } else {
-            format!("every {}", rpo_literal(status.rpo_secs))
+            self.format_text(
+                i18n_keys::OVERVIEW_RPO_EVERY,
+                &[("rpo", &rpo_literal(status.rpo_secs))],
+            )
         };
         let rpo_card = Self::stat_card(
-            "RPO SCHEDULE",
+            self.text(i18n_keys::OVERVIEW_RPO_SCHEDULE),
             Glyph::Clock,
             dot_color,
             rpo_value,
@@ -3296,32 +3380,40 @@ impl LimniumApp {
         );
 
         let mut health_card = Self::stat_card(
-            "VAULT HEALTH",
+            self.text(i18n_keys::OVERVIEW_VAULT_HEALTH),
             Glyph::Shield,
             OK,
-            format!("{:.0}% verified", coverage * 100.0),
-            format!("last audit {} h ago", status.audit_hours_ago),
+            self.format_text(
+                i18n_keys::OVERVIEW_VERIFIED_PERCENT,
+                &[("percent", &format!("{:.0}", coverage * 100.0))],
+            ),
+            self.format_text(
+                i18n_keys::OVERVIEW_LAST_AUDIT,
+                &[("hours", &status.audit_hours_ago.to_string())],
+            ),
         );
         health_card = health_card
             .child(progress_bar(220., coverage as f32, OK))
             .child(div().flex().items_center().gap_2().child(Self::chip(
                 if status.redundancy_ok {
-                    "3-2-1 redundancy ✓"
+                    self.text(i18n_keys::OVERVIEW_REDUNDANCY_OK)
                 } else {
-                    "redundancy incomplete"
+                    self.text(i18n_keys::OVERVIEW_REDUNDANCY_INCOMPLETE)
                 },
                 if status.redundancy_ok { OK } else { WARN },
             )));
 
         let storage_card = Self::stat_card(
-            "SNAPSHOTS",
+            self.text(i18n_keys::OVERVIEW_SNAPSHOTS),
             Glyph::Folder,
             ACCENT,
             format!("{snapshots}"),
-            format!(
-                "{} on disk · {} logical",
-                fmt_bytes(status.stored_bytes),
-                fmt_bytes(status.logical_bytes)
+            self.format_text(
+                i18n_keys::OVERVIEW_STORAGE_SUMMARY,
+                &[
+                    ("stored", &fmt_bytes(status.stored_bytes)),
+                    ("logical", &fmt_bytes(status.logical_bytes)),
+                ],
             ),
         );
 
@@ -3335,10 +3427,14 @@ impl LimniumApp {
         );
 
         if status.backup_in_progress {
-            root = root.child(Self::backup_progress_panel(&status, cx));
+            root = root.child(Self::backup_progress_panel(&status, self.locale, cx));
         }
 
-        root = root.child(Self::overview_actions(cx, status.backup_in_progress));
+        root = root.child(Self::overview_actions(
+            cx,
+            status.backup_in_progress,
+            self.locale,
+        ));
         root.child(self.render_drill_panel(cx))
     }
 
@@ -3387,7 +3483,7 @@ impl LimniumApp {
             .child(div().text_size(px(12.)).text_color(FG_MUTED).child(sub))
     }
 
-    fn backup_progress_panel(status: &VaultStatus, cx: &mut Context<Self>) -> Div {
+    fn backup_progress_panel(status: &VaultStatus, locale: Locale, cx: &mut Context<Self>) -> Div {
         let progress = status.backup_progress;
         let fraction = progress.as_ref().map_or(0.0, |p| {
             if p.bytes_total > 0 {
@@ -3399,7 +3495,7 @@ impl LimniumApp {
             }
         });
         let detail = progress.as_ref().map_or_else(
-            || status.backup_sentence(),
+            || status.backup_sentence_localized(locale),
             |p| {
                 format!(
                     "{} / {} files · {} / {}",
@@ -3436,21 +3532,25 @@ impl LimniumApp {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(FG)
-                                    .child("Snapshot in flight"),
+                                    .child(i18n::tr(
+                                        locale,
+                                        i18n_keys::OVERVIEW_SNAPSHOT_IN_FLIGHT,
+                                    )),
                             ),
                     )
                     .child(Self::button(
                         cx,
                         "backup-stop",
-                        "Stop",
+                        i18n::tr(locale, i18n_keys::ACTION_STOP),
                         DANGER,
                         BG,
-                        |this, _, _, cx| {
+                        move |this, _, _, cx| {
                             this.toast = Some(
                                 this.client
                                     .cancel_backup()
                                     .unwrap_or_else(|| {
-                                        "Cancel is unavailable for this client".to_string()
+                                        i18n::tr(locale, i18n_keys::MESSAGE_CANCEL_UNAVAILABLE)
+                                            .to_string()
                                     })
                                     .into(),
                             );
@@ -3464,21 +3564,18 @@ impl LimniumApp {
 
     /// Overview action row: Back Up Now through daemon IPC, plus Stop
     /// while a snapshot is in flight (#57).
-    fn overview_actions(cx: &mut Context<Self>, backup_in_progress: bool) -> Div {
+    fn overview_actions(cx: &mut Context<Self>, backup_in_progress: bool, locale: Locale) -> Div {
         let mut actions = div().flex().items_center().gap_3().child(Self::button(
             cx,
             "backup-now",
-            "Back Up Now",
+            i18n::tr(locale, i18n_keys::ACTION_BACK_UP_NOW),
             ACCENT,
             BG,
-            |this, _, _, cx| {
+            move |this, _, _, cx| {
                 let outcome = this.client.trigger_backup();
                 this.toast = Some(
-                    outcome_message(
-                        outcome,
-                        "Sample data — connect limniumd to request a backup",
-                    )
-                    .into(),
+                    outcome_message(outcome, i18n::tr(locale, i18n_keys::MESSAGE_CONNECT_BACKUP))
+                        .into(),
                 );
                 cx.notify();
             },
@@ -3487,14 +3584,16 @@ impl LimniumApp {
             actions = actions.child(Self::button(
                 cx,
                 "backup-stop",
-                "Stop",
+                i18n::tr(locale, i18n_keys::ACTION_STOP),
                 DANGER,
                 BG,
-                |this, _, _, cx| {
+                move |this, _, _, cx| {
                     this.toast = Some(
                         this.client
                             .cancel_backup()
-                            .unwrap_or_else(|| "Cancel is unavailable for this client".to_string())
+                            .unwrap_or_else(|| {
+                                i18n::tr(locale, i18n_keys::MESSAGE_CANCEL_UNAVAILABLE).to_string()
+                            })
                             .into(),
                     );
                     cx.notify();
@@ -3901,7 +4000,7 @@ impl LimniumApp {
                     .child(Self::button(
                         cx,
                         "tl-restore",
-                        "Restore this snapshot",
+                        self.text(i18n_keys::ACTION_RESTORE_THIS_SNAPSHOT),
                         ACCENT,
                         BG,
                         move |this, _, window, cx| {
@@ -3915,7 +4014,7 @@ impl LimniumApp {
                     .child(Self::button(
                         cx,
                         "tl-browse",
-                        "Browse →",
+                        self.text(i18n_keys::ACTION_BROWSE),
                         MUTED,
                         FG,
                         |this, _, window, cx| {
@@ -4497,7 +4596,7 @@ impl LimniumApp {
             .child(Self::button(
                 cx,
                 "restore-btn",
-                "Restore…",
+                self.text(i18n_keys::ACTION_RESTORE),
                 ACCENT,
                 BG,
                 |this, _, _, cx| {
@@ -4526,6 +4625,7 @@ impl LimniumApp {
                 costs.cold_restore_per_tb_usd,
                 &costs.cold_restore_time,
                 snap_id,
+                self.locale,
                 cx,
             ));
         }
@@ -4583,8 +4683,8 @@ impl LimniumApp {
             "Choose Folder…",
             MUTED,
             FG,
-            |_this, _, _, cx| {
-                Self::pick_restore_destination(cx);
+            |this, _, _, cx| {
+                Self::pick_restore_destination(cx, this.locale);
             },
         ));
         if custom {
@@ -4666,12 +4766,12 @@ impl LimniumApp {
     /// Native folder picker for the restore destination. The GPUI modal
     /// relays its result asynchronously through a oneshot channel; the
     /// spawned future updates the view on the entity and notifies.
-    fn pick_restore_destination(cx: &mut Context<Self>) {
+    fn pick_restore_destination(cx: &mut Context<Self>, locale: Locale) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(PICK_RESTORE_PROMPT.into()),
+            prompt: Some(i18n::tr(locale, i18n_keys::ACTION_CHOOSE_DESTINATION_PROMPT).into()),
         });
         cx.spawn(async move |this, cx| match receiver.await {
             Ok(Ok(Some(paths))) => {
@@ -4940,6 +5040,7 @@ impl LimniumApp {
     }
 
     #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     fn render_cost_sheet(
         plan: &RestoreSelection,
         dest_root: &Path,
@@ -4947,6 +5048,7 @@ impl LimniumApp {
         cold_restore_per_tb_usd: f64,
         cold_restore_time: &str,
         seq: u64,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> Div {
         let cold_bytes = plan.cold_bytes;
@@ -5166,7 +5268,7 @@ impl LimniumApp {
                             .child(Self::button(
                                 cx,
                                 "sheet-cancel",
-                                "Cancel",
+                                i18n::tr(locale, i18n_keys::ACTION_CANCEL),
                                 MUTED,
                                 FG,
                                 |this, _, _, cx| {
@@ -5177,7 +5279,7 @@ impl LimniumApp {
                             .child(Self::button(
                                 cx,
                                 "sheet-confirm",
-                                "Restore now",
+                                i18n::tr(locale, i18n_keys::ACTION_RESTORE_NOW),
                                 ACCENT,
                                 BG,
                                 move |this, _, _, cx| {
@@ -5251,7 +5353,7 @@ impl LimniumApp {
             match self.client.restore(seq, Some(&target.path), &to, overwrite) {
                 Some(message) => messages.push(message),
                 None => {
-                    return "Restore unavailable offline — sample data only; connect limniumd"
+                    return i18n::tr(self.locale, i18n_keys::MESSAGE_RESTORE_UNAVAILABLE_OFFLINE)
                         .to_string()
                 }
             }
@@ -6128,7 +6230,7 @@ impl LimniumApp {
                     .child(Self::button(
                         cx,
                         "policy-apply-confirm",
-                        "Confirm apply",
+                        self.text(i18n_keys::ACTION_CONFIRM_APPLY),
                         ACCENT,
                         BG,
                         |this, _, _, cx| {
@@ -6147,7 +6249,7 @@ impl LimniumApp {
                     .child(Self::button(
                         cx,
                         "policy-apply-cancel",
-                        "Cancel",
+                        self.text(i18n_keys::ACTION_CANCEL),
                         MUTED,
                         FG,
                         |this, _, _, cx| {
@@ -6164,7 +6266,7 @@ impl LimniumApp {
                     .child(Self::button(
                         cx,
                         "policy-apply-open",
-                        "Apply policy…",
+                        self.text(i18n_keys::ACTION_APPLY_POLICY),
                         ACCENT,
                         BG,
                         |this, _, _, cx| {
@@ -6175,7 +6277,7 @@ impl LimniumApp {
                     .child(Self::button(
                         cx,
                         "policy-reload",
-                        "Reload",
+                        self.text(i18n_keys::ACTION_RELOAD),
                         MUTED,
                         FG,
                         |this, _, _, cx| {
@@ -6214,9 +6316,12 @@ impl LimniumApp {
                     .border_1()
                     .border_color(dim(WARN, 0.35))
                     .child(dot(WARN, 8.))
-                    .child(div().text_size(px(12.5)).text_color(WARN).child(
-                        "Sample data — daemon offline; policy changes need a running limniumd",
-                    )),
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(WARN)
+                            .child(self.text(i18n_keys::MESSAGE_POLICY_OFFLINE)),
+                    ),
             );
         }
         root.child(
@@ -6244,55 +6349,101 @@ impl LimniumApp {
         let offline = self.client.offline();
         let mut root = div().flex().flex_col().gap_4();
         if offline {
-            root =
-                root.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .rounded_lg()
-                        .px_4()
-                        .py_3()
-                        .bg(dim(WARN, 0.10))
-                        .border_1()
-                        .border_color(dim(WARN, 0.35))
-                        .child(dot(WARN, 8.))
-                        .child(div().text_size(px(12.5)).text_color(WARN).child(
-                            "Sample data — daemon offline; changes need a running limniumd",
-                        )),
-                );
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .rounded_lg()
+                    .px_4()
+                    .py_3()
+                    .bg(dim(WARN, 0.10))
+                    .border_1()
+                    .border_color(dim(WARN, 0.35))
+                    .child(dot(WARN, 8.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(WARN)
+                            .child(self.text(i18n_keys::SETTINGS_OFFLINE_BANNER)),
+                    ),
+            );
         }
         root.child(
             div()
                 .flex()
                 .items_start()
                 .gap_4()
-                .child(Self::settings_vault_card(&settings))
-                .child(Self::settings_daemon_card(&settings, offline)),
+                .child(Self::settings_vault_card(&settings, self.locale))
+                .child(Self::settings_daemon_card(&settings, offline, self.locale)),
         )
         .child(
             div()
                 .flex()
                 .items_start()
                 .gap_4()
-                .child(Self::settings_schedule_card(&settings, cx))
-                .child(Self::settings_retention_card(&settings)),
+                .child(Self::settings_schedule_card(&settings, self.locale, cx))
+                .child(Self::settings_retention_card(&settings, self.locale)),
         )
         .child(self.settings_sources_card(&settings, cx))
-        .child(Self::settings_providers_card(&settings))
+        .child(Self::settings_providers_card(&settings, self.locale))
+        .child(self.settings_language_card(cx))
         .child(self.settings_alerts_card(cx))
         .child(Self::settings_updates_card(cx))
         .child(self.settings_keys_card())
         .child(self.settings_diagnostics_card(cx))
     }
 
-    fn settings_vault_card(settings: &Settings) -> Div {
+    /// Interface-language selector in Settings: switches the whole app at
+    /// runtime and persists the choice in app preferences.
+    fn settings_language_card(&self, cx: &mut Context<Self>) -> Div {
+        let mut card = Self::panel(self.text(i18n_keys::SETTINGS_LANGUAGE));
+        card = card.child(Self::hint(
+            self.text(i18n_keys::SETTINGS_LANGUAGE_HINT).to_string(),
+        ));
+        let mut row = div().flex().flex_wrap().items_center().gap_2();
+        for locale in Locale::ALL {
+            let selected = locale == self.locale;
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("locale-{}", locale.code())))
+                    .focusable()
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .rounded_full()
+                    .px_3()
+                    .py(px(6.))
+                    .min_h(px(MIN_HIT))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+                    .border_1()
+                    .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
+                    .text_color(if selected { FG } else { FG_MUTED })
+                    .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
+                    .focus(|s| s.border_color(ACCENT).text_color(FG))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_locale(locale);
+                        cx.notify();
+                    }))
+                    .child(locale.native_name()),
+            );
+        }
+        card.child(row).child(Self::hint(self.format_text(
+            i18n_keys::SETTINGS_LANGUAGE_CURRENT,
+            &[("locale", self.locale.native_name())],
+        )))
+    }
+
+    fn settings_vault_card(settings: &Settings, locale: Locale) -> Div {
         let vault_path = if settings.vault_path.is_empty() {
-            "unknown"
+            i18n::tr(locale, i18n_keys::SETTINGS_UNKNOWN)
         } else {
             &settings.vault_path
         };
-        Self::panel("Vault")
+        Self::panel(i18n::tr(locale, i18n_keys::SETTINGS_VAULT))
             .flex_1()
             .child(
                 div()
@@ -6304,7 +6455,7 @@ impl LimniumApp {
                             .text_size(px(10.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(FG_FAINT)
-                            .child("VAULT PATH"),
+                            .child(i18n::tr(locale, i18n_keys::SETTINGS_VAULT_PATH)),
                     )
                     .child(
                         div()
@@ -6322,37 +6473,47 @@ impl LimniumApp {
                     .gap_2()
                     .child(Self::chip(&settings.encryption_profile, ACCENT))
                     .child(Self::chip(
-                        &format!("locator: {}", settings.locator_class),
+                        &i18n::format(
+                            locale,
+                            i18n_keys::SETTINGS_LOCATOR,
+                            &[("class", &settings.locator_class)],
+                        ),
                         FG_MUTED,
                     )),
             )
             .child(Self::hint("CLI: limnium status".to_string()))
     }
 
-    fn settings_schedule_card(settings: &Settings, cx: &mut Context<Self>) -> Div {
+    fn settings_schedule_card(settings: &Settings, locale: Locale, cx: &mut Context<Self>) -> Div {
         let current_rpo = settings.schedule.rpo_secs;
         let rpo_text = if current_rpo == 0 {
-            "unknown".to_string()
+            i18n::tr(locale, i18n_keys::SETTINGS_UNKNOWN).to_string()
         } else {
             rpo_literal(current_rpo)
         };
-        let mut card = Self::panel("Schedule (RPO)").flex_1().child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .text_size(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(FG)
-                        .child(format!("RPO {rpo_text}")),
-                )
-                .child(Self::chip(
-                    &format!("power policy {}", settings.schedule.power_policy),
-                    ACCENT,
-                )),
-        );
+        let mut card = Self::panel(i18n::tr(locale, i18n_keys::SETTINGS_SCHEDULE))
+            .flex_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FG)
+                            .child(format!("RPO {rpo_text}")),
+                    )
+                    .child(Self::chip(
+                        &i18n::format(
+                            locale,
+                            i18n_keys::SETTINGS_POWER_POLICY,
+                            &[("policy", &settings.schedule.power_policy)],
+                        ),
+                        ACCENT,
+                    )),
+            );
         let mut choices_row = div().flex().flex_wrap().items_center().gap_2();
         for (label, secs) in RPO_CHOICES {
             let selected = current_rpo == secs;
@@ -6381,7 +6542,7 @@ impl LimniumApp {
                         this.toast = Some(
                             outcome_message(
                                 outcome,
-                                "Sample data — connect limniumd to change the schedule",
+                                i18n::tr(locale, i18n_keys::MESSAGE_CONNECT_SCHEDULE),
                             )
                             .into(),
                         );
@@ -6392,7 +6553,14 @@ impl LimniumApp {
         }
         card = card.child(choices_row);
         if !RPO_CHOICES.iter().any(|(_, secs)| *secs == current_rpo) && current_rpo > 0 {
-            card = card.child(Self::chip(&format!("custom {rpo_text}"), WARN));
+            card = card.child(Self::chip(
+                &i18n::format(
+                    locale,
+                    i18n_keys::SETTINGS_CUSTOM_RPO,
+                    &[("rpo", &rpo_text)],
+                ),
+                WARN,
+            ));
         }
         card.child(Self::hint(format!(
             "CLI: limnium --daemon schedule --rpo {}",
@@ -6406,11 +6574,15 @@ impl LimniumApp {
 
     #[allow(clippy::too_many_lines)]
     fn settings_sources_card(&mut self, settings: &Settings, cx: &mut Context<Self>) -> Div {
-        let mut card = Self::panel("Sources");
+        let locale = self.locale;
+        let mut card = Self::panel(self.text(i18n_keys::SETTINGS_SOURCES));
         if settings.schedule.sources.is_empty() {
-            card = card.child(div().text_size(px(13.)).text_color(FG_MUTED).child(
-                "no sources configured — add one below or run `limnium schedule --source <dir>`",
-            ));
+            card = card.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(FG_MUTED)
+                    .child(self.text(i18n_keys::SETTINGS_NO_SOURCES)),
+            );
         }
         for source in &settings.schedule.sources {
             let path = source.path.clone();
@@ -6444,12 +6616,13 @@ impl LimniumApp {
                                             .text_color(FG)
                                             .child(source.path.clone()),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(FG_FAINT)
-                                            .child(format!("tag {}", source.tag)),
-                                    ),
+                                    .child(div().text_size(px(10.5)).text_color(FG_FAINT).child(
+                                        i18n::format(
+                                            locale,
+                                            i18n_keys::SETTINGS_TAG,
+                                            &[("tag", &source.tag)],
+                                        ),
+                                    )),
                             ),
                     )
                     .child(
@@ -6480,20 +6653,21 @@ impl LimniumApp {
                                 this.toast = Some(
                                     outcome_message(
                                         outcome,
-                                        "Sample data — connect limniumd to change sources",
+                                        i18n::tr(locale, i18n_keys::MESSAGE_CONNECT_SOURCES),
                                     )
                                     .into(),
                                 );
                                 cx.notify();
                             }))
-                            .child("Remove"),
+                            .child(self.text(i18n_keys::ACTION_REMOVE)),
                     ),
             );
         }
         let focus = self.source_focus.clone();
         let focus_click = focus.clone();
         let field_text = if self.source_input.is_empty() {
-            "path to a directory — e.g. ~/Documents".to_string()
+            self.text(i18n_keys::SETTINGS_SOURCE_PLACEHOLDER)
+                .to_string()
         } else {
             self.source_input.clone()
         };
@@ -6530,7 +6704,7 @@ impl LimniumApp {
             .child(Self::button(
                 cx,
                 "source-add",
-                "Add",
+                self.text(i18n_keys::ACTION_ADD),
                 ACCENT,
                 BG,
                 |this, _, _, cx| {
@@ -6541,11 +6715,11 @@ impl LimniumApp {
             .child(Self::button(
                 cx,
                 "source-pick",
-                "Choose Folder…",
+                self.text(i18n_keys::ACTION_CHOOSE_FOLDER),
                 MUTED,
                 FG,
-                |_this, _, _, cx| {
-                    Self::pick_source_folder(cx);
+                |this, _, _, cx| {
+                    Self::pick_source_folder(cx, this.locale);
                 },
             ));
         card.child(add_row).child(Self::hint(
@@ -6553,14 +6727,14 @@ impl LimniumApp {
         ))
     }
 
-    fn settings_retention_card(settings: &Settings) -> Div {
+    fn settings_retention_card(settings: &Settings, locale: Locale) -> Div {
         let configured = settings.schedule.retention.is_some();
         let retention = settings
             .schedule
             .retention
             .as_deref()
-            .unwrap_or("none configured");
-        Self::panel("Retention")
+            .unwrap_or_else(|| i18n::tr(locale, i18n_keys::SETTINGS_RETENTION_NONE));
+        Self::panel(i18n::tr(locale, i18n_keys::SETTINGS_RETENTION))
             .flex_1()
             .child(
                 div()
@@ -6585,14 +6759,14 @@ impl LimniumApp {
             ))
     }
 
-    fn settings_providers_card(settings: &Settings) -> Div {
-        let mut card = Self::panel("Providers & costs");
+    fn settings_providers_card(settings: &Settings, locale: Locale) -> Div {
+        let mut card = Self::panel(i18n::tr(locale, i18n_keys::SETTINGS_PROVIDERS));
         if settings.providers.is_empty() {
             card = card.child(
                 div()
                     .text_size(px(13.))
                     .text_color(FG_MUTED)
-                    .child("no provider costs recorded yet"),
+                    .child(i18n::tr(locale, i18n_keys::SETTINGS_NO_PROVIDERS)),
             );
         }
         for row in &settings.providers {
@@ -6652,7 +6826,7 @@ impl LimniumApp {
                     div()
                         .text_size(px(12.))
                         .text_color(FG_MUTED)
-                        .child("Projected this month"),
+                        .child(i18n::tr(locale, i18n_keys::SETTINGS_PROJECTED_MONTH)),
                 )
                 .child(
                     div()
@@ -6662,19 +6836,20 @@ impl LimniumApp {
                         .child(format!("${:.2}/mo", settings.projected_month_usd)),
                 ),
         )
-        .child(Self::hint(format!(
-            "cold restore ${:.2}/TB · CLI: limnium costs",
-            settings.cold_restore_per_tb_usd
+        .child(Self::hint(i18n::format(
+            locale,
+            i18n_keys::SETTINGS_COLD_RESTORE_CLI,
+            &[("usd", &format!("{:.2}", settings.cold_restore_per_tb_usd))],
         )))
     }
 
-    fn settings_daemon_card(settings: &Settings, offline: bool) -> Div {
+    fn settings_daemon_card(settings: &Settings, offline: bool, locale: Locale) -> Div {
         let (tone, label) = if offline {
             (WARN, "sample data — daemon offline")
         } else {
             (OK, "connected · live via limniumd IPC")
         };
-        Self::panel("Daemon")
+        Self::panel(i18n::tr(locale, i18n_keys::SETTINGS_DAEMON))
             .flex_1()
             .child(
                 div()
@@ -6726,14 +6901,13 @@ impl LimniumApp {
     fn submit_webhook(&mut self) {
         let raw = self.webhook_input.trim().to_string();
         if raw.is_empty() {
-            self.toast = Some("Enter a webhook URL first".into());
+            self.toast = Some(self.text(i18n_keys::MESSAGE_ENTER_WEBHOOK_URL).into());
             return;
         }
         let outcome = self.client.add_webhook(&raw);
         let ok = outcome.as_ref().is_some_and(|outcome| outcome.ok);
-        self.toast = Some(
-            outcome_message(outcome, "Sample data — connect limniumd to change alerts").into(),
-        );
+        let offline = self.text(i18n_keys::MESSAGE_CONNECT_ALERTS);
+        self.toast = Some(outcome_message(outcome, offline).into());
         if ok {
             self.webhook_input.clear();
         }
@@ -6795,7 +6969,14 @@ impl LimniumApp {
             }
             Ok(Err(error)) => {
                 let _ = this.update(cx, |this, cx| {
-                    this.toast = Some(format!("Save panel failed: {error}").into());
+                    this.toast = Some(
+                        i18n::format(
+                            this.locale,
+                            i18n_keys::MESSAGE_SAVE_PANEL_FAILED,
+                            &[("error", &error.to_string())],
+                        )
+                        .into(),
+                    );
                     cx.notify();
                 });
             }
@@ -6929,9 +7110,10 @@ impl LimniumApp {
 
     #[allow(clippy::too_many_lines)]
     fn settings_alerts_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let locale = self.locale;
         let offline = self.client.offline();
         let view = self.client.notifications();
-        let mut card = Self::panel("Alerts & notifications");
+        let mut card = Self::panel(self.text(i18n_keys::SETTINGS_ALERTS));
         card = card.child(Self::hint(
             "Webhook alerts fire on snapshot success/failure, at-risk RPO, low disk space, and audit anomalies. Webhooks are opt-in — with none configured nothing leaves this machine."
                 .to_string(),
@@ -6951,7 +7133,7 @@ impl LimniumApp {
                 div()
                     .text_size(px(13.))
                     .text_color(FG_MUTED)
-                    .child("no webhooks configured"),
+                    .child(i18n::tr(locale, i18n_keys::SETTINGS_NO_WEBHOOKS)),
             );
         }
         for (index, webhook) in view.webhooks.iter().enumerate() {
@@ -7029,20 +7211,21 @@ impl LimniumApp {
                                 this.toast = Some(
                                     outcome_message(
                                         outcome,
-                                        "Sample data — connect limniumd to change alerts",
+                                        i18n::tr(locale, i18n_keys::MESSAGE_CONNECT_ALERTS),
                                     )
                                     .into(),
                                 );
                                 cx.notify();
                             }))
-                            .child("Remove"),
+                            .child(i18n::tr(locale, i18n_keys::ACTION_REMOVE)),
                     ),
             );
         }
         let focus = self.webhook_focus.clone();
         let focus_click = focus.clone();
         let field_text = if self.webhook_input.is_empty() {
-            "http://host:port/path webhook URL".to_string()
+            self.text(i18n_keys::SETTINGS_WEBHOOK_PLACEHOLDER)
+                .to_string()
         } else {
             self.webhook_input.clone()
         };
@@ -7080,7 +7263,7 @@ impl LimniumApp {
                 .child(Self::button(
                     cx,
                     "webhook-add",
-                    "Add Webhook",
+                    self.text(i18n_keys::ACTION_ADD_WEBHOOK),
                     ACCENT,
                     BG,
                     |this, _, _, cx| {
@@ -7091,7 +7274,7 @@ impl LimniumApp {
                 .child(Self::button(
                     cx,
                     "webhook-test",
-                    "Send Test Alert",
+                    self.text(i18n_keys::ACTION_SEND_TEST_ALERT),
                     MUTED,
                     FG,
                     |this, _, _, cx| {
@@ -7165,7 +7348,7 @@ impl LimniumApp {
             .as_ref()
             .map_or(0, |listing| listing.recipients.len());
         let config = limnium_cli::config::DaemonConfig::load(&self.vault_dir).unwrap_or_default();
-        let mut card = Self::panel("Encryption & keys");
+        let mut card = Self::panel(self.text(i18n_keys::SETTINGS_KEYS));
         card = card.child(
             div()
                 .flex()
@@ -7201,7 +7384,7 @@ impl LimniumApp {
 
     #[allow(clippy::too_many_lines)]
     fn settings_diagnostics_card(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut card = Self::panel("Help & diagnostics");
+        let mut card = Self::panel(self.text(i18n_keys::SETTINGS_DIAGNOSTICS));
         card = card.child(
             div()
                 .flex()
@@ -7211,7 +7394,7 @@ impl LimniumApp {
                 .child(Self::button(
                     cx,
                     "diag-export",
-                    "Export Diagnostics…",
+                    self.text(i18n_keys::ACTION_EXPORT_DIAGNOSTICS),
                     ACCENT,
                     BG,
                     |this, _, _, cx| {
@@ -7221,7 +7404,7 @@ impl LimniumApp {
                 .child(Self::button(
                     cx,
                     "diag-refresh",
-                    "Refresh Logs",
+                    self.text(i18n_keys::ACTION_REFRESH_LOGS),
                     MUTED,
                     FG,
                     |this, _, _, cx| {
@@ -7233,7 +7416,7 @@ impl LimniumApp {
                 .child(Self::button(
                     cx,
                     "diag-copy",
-                    "Copy Redacted Logs",
+                    self.text(i18n_keys::ACTION_COPY_REDACTED_LOGS),
                     MUTED,
                     FG,
                     |this, _, _, cx| {
@@ -7251,7 +7434,7 @@ impl LimniumApp {
                 .child(Self::button(
                     cx,
                     "diag-wizard",
-                    "Setup Wizard…",
+                    self.text(i18n_keys::ACTION_SETUP_WIZARD),
                     MUTED,
                     FG,
                     |this, _, _, cx| {
@@ -7338,7 +7521,7 @@ impl LimniumApp {
             }
         } else {
             card = card.child(Self::hint(
-                "No diagnostics loaded yet — use Refresh Logs or Export Diagnostics.".to_string(),
+                self.text(i18n_keys::SETTINGS_NO_DIAGNOSTICS).to_string(),
             ));
         }
         let consent = self.prefs.crash_reports_consent;
@@ -7399,12 +7582,12 @@ impl LimniumApp {
     /// modal result asynchronously over a oneshot channel; the spawned
     /// future updates the view on the entity and notifies. Cancelling the
     /// modal is a silent no-op; platform errors surface as a toast.
-    fn pick_source_folder(cx: &mut Context<Self>) {
+    fn pick_source_folder(cx: &mut Context<Self>, locale: Locale) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(PICK_SOURCE_PROMPT.into()),
+            prompt: Some(i18n::tr(locale, i18n_keys::ACTION_CHOOSE_FOLDER_PROMPT).into()),
         });
         cx.spawn(async move |this, cx| match receiver.await {
             Ok(Ok(Some(paths))) => {
@@ -7482,10 +7665,10 @@ impl LimniumApp {
     // ----- root --------------------------------------------------------
 
     fn render_screen(&mut self, cx: &mut Context<Self>) -> Div {
-        let title = self.screen.label();
-        let subtitle = self.screen.subtitle();
+        let title = self.screen.label_localized(self.locale);
+        let subtitle = self.screen.subtitle_localized(self.locale);
         let status = self.client.status();
-        let (state_label, dot_color, _) = Self::status_sentence(&status);
+        let (state_label, dot_color, _) = Self::status_sentence(&status, self.locale);
         let body = match self.screen {
             Screen::Overview => self.render_overview(cx),
             Screen::Timeline => self.render_timeline(cx),
@@ -7521,6 +7704,7 @@ impl LimniumApp {
                                 div()
                                     .text_size(px(13.))
                                     .text_color(FG_MUTED)
+                                    .truncate()
                                     .child(subtitle.to_string()),
                             ),
                     )
@@ -7560,9 +7744,9 @@ impl LimniumApp {
                                     .text_size(px(11.))
                                     .text_color(FG_FAINT)
                                     .child(if self.client.offline() {
-                                        "Sample data"
+                                        self.text(i18n_keys::APP_SAMPLE_DATA)
                                     } else {
-                                        "Live"
+                                        self.text(i18n_keys::APP_LIVE)
                                     }),
                             ),
                     ),
@@ -7769,5 +7953,34 @@ mod tests {
             .collect();
         assert_eq!(glyphs.len(), Screen::ALL.len());
         assert!(glyphs.contains(&"shield"));
+    }
+}
+
+#[cfg(test)]
+mod i18n_tests {
+    use super::*;
+    use crate::model::Connection;
+
+    #[test]
+    fn status_sentences_localize_and_interpolate() {
+        let offline = VaultStatus::offline();
+        let (label, _, sentence) = LimniumApp::status_sentence(&offline, Locale::De);
+        assert_eq!(label, "Offline");
+        assert_eq!(sentence, "Offline · limniumd nicht erreichbar");
+        let (_, _, english) = LimniumApp::status_sentence(&offline, Locale::En);
+        assert_eq!(english, "Offline · limniumd unreachable");
+
+        let mut live = VaultStatus::offline();
+        live.connection = Connection::Live;
+        live.protected = true;
+        live.rpo_secs = 300;
+        live.last_snapshot_secs_ago = 60;
+        live.next_snapshot_secs = 240;
+        let (label, _, sentence) = LimniumApp::status_sentence(&live, Locale::En);
+        assert_eq!(label, "Protected");
+        assert_eq!(sentence, "Protected · last snapshot 1 m ago · next in 4 m");
+        let (label_de, _, sentence_de) = LimniumApp::status_sentence(&live, Locale::De);
+        assert_eq!(label_de, "Geschützt");
+        assert!(sentence_de.contains('1') && sentence_de.contains('4'));
     }
 }

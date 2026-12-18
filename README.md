@@ -11,7 +11,10 @@ cold tiers.
 
 See [docs/use-cases.md](docs/use-cases.md) for the use-case catalog
 (U1–U10, [#29](https://github.com/limnium/limnium/issues/29)), from a
-single-laptop backup to recovery forensics.
+single-laptop backup to recovery forensics. Interface localization
+(EN, DE, ES, FR, IT, JA, KO, PT, RU, ZH-Hans, ZH-Hant; app + CLI) and the
+translation workflow are documented in
+[docs/i18n.md](docs/i18n.md).
 
 ## Repository topology
 

@@ -355,6 +355,10 @@ Grouped, Disk-Utility-class, no hidden pref panes:
    providers, with the cost delta shown next to each option.
 7. **Daemon** — connection status, install/uninstall as a system
    service, logs, IPC socket path, version.
+8. **Language** — the 11 RNP-for-Mail locales (EN, DE, ES, FR, IT, JA,
+   KO, PT, RU, ZH-Hans, ZH-Hant) as a wrapped row of native-name pills;
+   switching applies immediately and persists `locale` in
+   `app-settings.json`. Missing translations fall back to English.
 
 CLI parity: every setting is a `limnium` flag/config key; the pane
 prints the equivalent command on change ("this sets
@@ -551,6 +555,45 @@ and the sunburst centre control is 76 pt.
   panel, recent drill alerts from the alert center; pure helpers and
   store tested in `drill_ui`.
 
+### 6.8 Localization (issue #106)
+
+The app is localized through the shared `limnium_cli::i18n` catalogs
+(`locales/<tag>.json`, embedded at build time; see
+[../i18n.md](../i18n.md) for the full architecture and translation
+workflow).
+
+- **Coverage** — sidebar navigation labels, screen titles/subtitles,
+  shell/status-bar labels and status sentences, Overview cards and key
+  actions (Back Up Now, Stop, Restore, Run Drill Now, Export Report…),
+  onboarding step titles/subtitles and readiness sentences, Settings
+  card titles/actions, the Language selector, native picker prompts,
+  and core offline/error toasts. Long-form helper copy, detailed
+  report/diagnostics body rows, and CLI per-argument help remain
+  English fallback candidates.
+- **Runtime selection** — `--locale <tag>` (app/CLI global flag) >
+  `$LIMNIUM_LOCALE` > saved `AppPrefs::locale` > system
+  `LC_ALL`/`LC_MESSAGES`/`LANG`/`LANGUAGE` > English. Selecting a pill
+  in **Settings → Language** calls `LimniumApp::set_locale`, updates
+  the UI without a restart, and saves the canonical tag.
+- **Fallback** — missing or empty translation → English; missing in
+  English too → the key; interpolation replaces `{name}` placeholders
+  and leaves unknown ones intact. Behaviour is deterministic and unit
+  tested.
+- **Layout / truncation** — `geometry::display_width` counts CJK and
+  fullwidth characters as 2 columns and combining marks as 0;
+  `geometry::truncate_to_width` caps labels with a trailing ellipsis.
+  Sidebar nav labels have a 14-column budget plus GPUI `.truncate()`
+  (`flex_grow` + `flex_shrink`) so long German/Russian/French labels
+  shrink rather than push badges/status out; subtitles truncate; the
+  language pills wrap; all interactive pills keep the 28 pt hit target
+  and focus ring.
+- **Tests** — catalog sync (key set + placeholder parity across all 11
+  locales), locale parsing/selection, interpolation/fallback, sidebar
+  truncation for every locale/screen, onboarding/status localization,
+  preferences round-trip, and CLI `--locale`/`$LIMNIUM_LOCALE` help +
+  error tests. `scripts/i18n-status.sh --strict` is the coverage/status
+  gate.
+
 ## 7. CLI parity table (feature-parity law)
 
 | GUI surface | CLI |
@@ -583,6 +626,7 @@ and the sunburst centre control is 76 pt.
 | Settings — encryption & keys (read-only) | `limnium key list` |
 | Settings — alert webhooks / test | `limnium notify [--list] [--webhook URL [--events …]] [--remove-webhook URL] [--clear] [--test [--event KIND]]` |
 | Settings — Help & diagnostics export / log view | `limnium diagnostics [--out <file\|dir>] [--json] [--log-lines N]` |
+| Settings — Language (app) | `limnium --locale <tag> …`, `$LIMNIUM_LOCALE` (shared locale list: EN, DE, ES, FR, IT, JA, KO, PT, RU, ZH-Hans, ZH-Hant) |
 
 Every GUI action goes through a daemon request that the CLI also
 issues: `Backup`, `CancelBackup`, `Restore`, `Schedule` /

@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod diagnostics;
 pub mod fmtutil;
 pub mod health;
+pub mod i18n;
 pub mod ipc;
 pub mod maintenance;
 #[cfg(windows)]
