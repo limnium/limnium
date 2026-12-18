@@ -58,17 +58,18 @@ limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 # iteration for extract/create throughput, 0.3.73 introduces the
 # xz-preset-5 + 40% ratio short-circuit for max-ratio source-tree groups,
 # and 0.3.74 overlaps max-ratio metadata xz-5 compression with the
-# solid-group pass (#380-#386).
+# solid-group pass; 0.3.75 sets max-ratio xz nice_match 64 for preset-6-level
+# ratio at preset-5 cost (#380-#386).
 # `http` enables the engine's range-streaming HttpLocator (#2 tiered
 # locator); it is pure std TCP, no new dependency.
 # `key-wrap` + `signing` are the product-side vault encryption
 # primitives for issue #5 (HPKE X25519 envelopes, Ed25519 manifests).
-limnifs-core = { version = "0.3.74", features = ["http", "key-wrap", "signing"] }
+limnifs-core = { version = "0.3.75", features = ["http", "key-wrap", "signing"] }
 # `xattr` turns on host extended-attribute capture (macOS com.apple.*
 # resource forks/FinderInfo, user.* xattrs) during snapshot surveys
 # (#19, #23). The crate is MIT/Apache-2.0 and pure Rust.
-limnifs-write = { version = "0.3.74", features = ["xattr"] }
-limnifs-format = "0.3.74"
+limnifs-write = { version = "0.3.75", features = ["xattr"] }
+limnifs-format = "0.3.75"
 clap = { version = "4.5", features = ["derive", "string", "env"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -93,3 +94,7 @@ notify = "8"
 # stay on 0.2.2; re-pin to 0.3.x once a stable toolchain compiles it
 # (that tree needs Zlib + MPL-2.0 allowed — already approved).
 gpui = "0.2.2"
+# Cargo.lock pins getrandom 0.4.3 / libc 0.2.189 / mio 1.2.4 / socket2 0.6.5:
+# gpui's zed-async-tar pulls xattr 0.2.3, whose Linux build needs
+# libc::ENOATTR (removed from libc 0.2.190). Update those together only
+# with a verified Linux app build (app-linux.yml).
