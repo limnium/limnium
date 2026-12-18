@@ -16,6 +16,7 @@ pub mod search_ui;
 pub mod self_test;
 pub mod shortcuts;
 pub mod space_ui;
+pub mod statusbar;
 pub mod theme;
 pub mod updater;
 pub mod widgets;

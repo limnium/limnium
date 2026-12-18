@@ -170,6 +170,7 @@ pub enum Connection {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct VaultStatus {
     pub name: String,
     /// Live daemon vs offline placeholder/sample.
@@ -187,6 +188,10 @@ pub struct VaultStatus {
     pub backup_in_progress: bool,
     /// Live progress of the in-flight snapshot (`in_progress.progress`, #57).
     pub backup_progress: Option<limnium_core::SnapshotProgress>,
+    /// Scheduled snapshot cycles are paused by the user
+    /// (`limnium schedule --pause` / menu-bar Pause). Manual backups
+    /// still run.
+    pub schedule_paused: bool,
 }
 
 impl VaultStatus {
@@ -212,6 +217,7 @@ impl VaultStatus {
             redundancy_ok: false,
             backup_in_progress: false,
             backup_progress: None,
+            schedule_paused: false,
         }
     }
 
@@ -1647,6 +1653,13 @@ pub trait VaultClient {
         let _ = rpo_secs;
         None
     }
+    /// Pause or resume the daemon's scheduled snapshot cycles through
+    /// IPC (`Request::PauseSchedule`). Manual backups still run while
+    /// paused; `None` when this client cannot reach the daemon.
+    fn set_schedule_paused(&self, paused: bool) -> Option<Outcome> {
+        let _ = paused;
+        None
+    }
     /// Add/replace a protected source through IPC.
     fn add_source(&self, path: &str) -> Option<Outcome> {
         let _ = path;
@@ -1899,6 +1912,7 @@ impl VaultClient for MockClient {
             redundancy_ok: true,
             backup_in_progress: false,
             backup_progress: None,
+            schedule_paused: false,
         }
     }
 

@@ -125,6 +125,12 @@ pub struct DaemonConfig {
     /// default (serde-defaulted so older configs load off).
     #[serde(default)]
     pub duplicates_monitor: DuplicatesMonitorConfig,
+    /// User-paused scheduled snapshot cycles (`limnium schedule --pause`,
+    /// menu-bar Pause). Off by default so older configs load running.
+    /// Manual backups (`Request::Backup`, `limnium backup`, `--once`)
+    /// still run while paused.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 fn default_rpo() -> u64 {
@@ -150,6 +156,7 @@ impl Default for DaemonConfig {
             continuous: ContinuousSyncConfig::default(),
             apfs_snapshot: false,
             duplicates_monitor: DuplicatesMonitorConfig::default(),
+            paused: false,
         }
     }
 }
@@ -230,6 +237,12 @@ impl DaemonConfig {
         monitor: DuplicatesMonitorConfig,
     ) -> DuplicatesMonitorConfig {
         std::mem::replace(&mut self.duplicates_monitor, monitor)
+    }
+
+    /// Pause or resume scheduled snapshot cycles, returning the previous
+    /// value.
+    pub fn set_paused(&mut self, paused: bool) -> bool {
+        std::mem::replace(&mut self.paused, paused)
     }
 }
 
@@ -386,6 +399,22 @@ mod tests {
         assert!(json.contains("\"power_policy\":\"always\""));
         let back: DaemonConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.power_policy, "always");
+    }
+
+    #[test]
+    fn paused_defaults_off_and_roundtrips() {
+        // Pre-pause configs load running; the default is not paused.
+        let legacy: DaemonConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.paused, "paused must default off");
+        let mut cfg = DaemonConfig::default();
+        assert!(!cfg.set_paused(true), "previous value was running");
+        assert!(cfg.paused);
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"paused\":true"), "{json}");
+        let back: DaemonConfig = serde_json::from_str(&json).unwrap();
+        assert!(back.paused);
+        assert!(cfg.set_paused(false), "previous value was paused");
+        assert!(!cfg.paused);
     }
 
     #[test]

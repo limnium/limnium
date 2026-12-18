@@ -1888,6 +1888,174 @@ fn daemon_schedule_config_roundtrip_over_ipc() {
     shutdown_daemon(&vault, &socket, child);
 }
 
+/// `limnium schedule --pause/--resume` works directly on `daemon.json`,
+/// shows in `limnium status`, and pairs with the `--daemon` IPC twin.
+#[test]
+fn schedule_pause_and_resume_direct_cli_roundtrip() {
+    let work = workdir("pausedirect");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    run_bin(&["init"], &vault, None);
+    run_bin(
+        &[
+            "schedule",
+            "--source",
+            src.to_str().expect("utf8"),
+            "--rpo",
+            "10m",
+        ],
+        &vault,
+        None,
+    );
+
+    let out = run_bin(&["schedule", "--pause", "--json"], &vault, None);
+    let paused = json_output(&out);
+    assert_eq!(paused["paused"], true, "{paused}");
+    let persisted: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vault.join("daemon.json")).expect("daemon.json"),
+    )
+    .expect("daemon config json");
+    assert_eq!(persisted["paused"], true, "{persisted}");
+    assert_eq!(persisted["rpo_secs"], 600, "{persisted}");
+    let out = run_bin(&["status"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(
+        text.contains("scheduled snapshots: paused"),
+        "human status output: {text}"
+    );
+    let out = run_bin(&["status", "--json"], &vault, None);
+    assert_eq!(json_output(&out)["schedule_paused"], true);
+    let out = run_bin(&["schedule", "--list"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(
+        text.contains("scheduled snapshots: paused"),
+        "human schedule output: {text}"
+    );
+
+    let out = run_bin(&["schedule", "--resume"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(
+        text.contains("schedule: every 600 s"),
+        "resume summary: {text}"
+    );
+    assert!(
+        !text.contains("scheduled snapshots: paused"),
+        "resumed summary is not paused: {text}"
+    );
+    let out = run_bin(&["status", "--json"], &vault, None);
+    assert_eq!(json_output(&out)["schedule_paused"], false);
+    let both = Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args(["schedule", "--pause", "--resume"])
+        .env("LIMNIUM_VAULT", &vault)
+        .output()
+        .expect("spawn limnium");
+    assert!(
+        !both.status.success(),
+        "--pause --resume must be mutually exclusive"
+    );
+    let error = String::from_utf8_lossy(both.stderr.as_slice());
+    assert!(
+        error.contains("mutually exclusive"),
+        "unexpected error: {error}"
+    );
+}
+
+/// Pause/Resume over daemon IPC: the CLI twin persists `paused`, Status
+/// reflects it, manual Backup still runs while paused, and Resume clears
+/// the paused reason everywhere.
+#[cfg(unix)]
+#[test]
+fn daemon_schedule_pause_resume_cli_and_manual_backup() {
+    let work = workdir("dpause");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("a.bin"), payload(30_000, 9)).expect("write");
+    let (child, socket) = spawn_daemon_with_source(&vault, &src, "3600");
+    let base = snapshot_count(&vault);
+
+    let out = run_bin(&["--daemon", "schedule", "--pause", "--json"], &vault, None);
+    let paused = json_output(&out);
+    assert_eq!(paused["paused"], true, "{paused}");
+    assert_eq!(paused["rpo_secs"], 3600, "{paused}");
+    let persisted: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vault.join("daemon.json")).expect("daemon.json"),
+    )
+    .expect("daemon config json");
+    assert_eq!(persisted["paused"], true, "{persisted}");
+    let status =
+        limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Status).expect("status request");
+    let value = status.result.expect("status result");
+    assert_eq!(value["schedule_paused"], true, "{value}");
+    assert_eq!(value["paused"]["reason"], "user", "{value}");
+    let out = run_bin(&["--daemon", "status", "--json"], &vault, None);
+    assert_eq!(
+        json_output(&out)["schedule_paused"],
+        true,
+        "daemon Status carries schedule_paused"
+    );
+    let out = run_bin(&["--daemon", "status"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(
+        text.contains("scheduled snapshots: paused"),
+        "human daemon status output: {text}"
+    );
+    let out = run_bin(&["--daemon", "schedule", "--list"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(
+        text.contains("scheduled snapshots: paused"),
+        "human daemon schedule output: {text}"
+    );
+
+    // Manual Backup still works while the schedule is paused.
+    let backup =
+        limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Backup).expect("backup");
+    assert!(backup.ok, "{backup:?}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while snapshot_count(&vault) < base + 1 {
+        assert!(
+            Instant::now() < deadline,
+            "manual backup must run while the schedule is paused"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let out = run_bin(
+        &["--daemon", "schedule", "--resume", "--json"],
+        &vault,
+        None,
+    );
+    let resumed = json_output(&out);
+    assert_eq!(resumed["paused"], false, "{resumed}");
+    let status =
+        limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Status).expect("status request");
+    let value = status.result.expect("status result");
+    assert_eq!(value["schedule_paused"], false, "{value}");
+    assert!(value.get("paused").is_none(), "{value}");
+
+    // Mutually exclusive flags and mixed edit flags are refused over IPC.
+    let both = Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args(["--daemon", "schedule", "--pause", "--resume"])
+        .env("LIMNIUM_VAULT", &vault)
+        .output()
+        .expect("spawn limnium");
+    assert!(!both.status.success(), "--pause --resume must fail");
+    let mixed = Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args(["--daemon", "schedule", "--pause", "--rpo", "15m"])
+        .env("LIMNIUM_VAULT", &vault)
+        .output()
+        .expect("spawn limnium");
+    assert!(
+        !mixed.status.success(),
+        "--pause with --rpo must fail over daemon IPC"
+    );
+
+    shutdown_daemon(&vault, &socket, child);
+}
+
 /// Adding a source through the raw `ScheduleSet` request (what the GUI
 /// sends) updates the scheduler: a requested backup covers both sources.
 #[cfg(unix)]

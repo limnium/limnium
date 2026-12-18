@@ -1749,6 +1749,12 @@ enum Cmd {
         /// Disable the APFS local snapshot hook.
         #[arg(long = "no-apfs-snapshot")]
         no_apfs_snapshot: bool,
+        /// Pause scheduled snapshot cycles (manual backups still run).
+        #[arg(long)]
+        pause: bool,
+        /// Resume scheduled snapshot cycles after a pause.
+        #[arg(long)]
+        resume: bool,
         /// Show the current schedule.
         #[arg(long)]
         list: bool,
@@ -3155,6 +3161,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             duplicates_max_files,
             apfs_snapshot,
             no_apfs_snapshot,
+            pause,
+            resume,
             list,
         } => {
             let limits = if upload_bps.is_some()
@@ -3192,6 +3200,16 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 (false, true) => Some(false),
                 (false, false) => None,
             };
+            let paused = match (pause, resume) {
+                (true, true) => {
+                    return Err(limnium_core::VaultError::Corrupt(
+                        "--pause and --resume are mutually exclusive".to_string(),
+                    ));
+                }
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                (false, false) => None,
+            };
             schedule(
                 vault_dir,
                 source.as_deref(),
@@ -3204,6 +3222,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 continuous,
                 monitor,
                 apfs,
+                paused,
                 &ScheduleCloudArgs {
                     providers: cloud_sync_providers,
                     clear: clear_cloud_sync,
@@ -3342,6 +3361,8 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             duplicates_max_files,
             apfs_snapshot,
             no_apfs_snapshot,
+            pause,
+            resume,
             ..
         } => {
             let apfs = match (apfs_snapshot, no_apfs_snapshot) {
@@ -3391,6 +3412,31 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 || cloud_sync_bytes_per_second.is_some()
                 || *cloud_sync_no_resume
                 || *cloud_sync_allow_archive;
+            let paused = match (pause, resume) {
+                (true, true) => {
+                    return Err(error_line("--pause and --resume are mutually exclusive"));
+                }
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                (false, false) => None,
+            };
+            if let Some(paused) = paused {
+                if source.is_some()
+                    || remove_source.is_some()
+                    || rpo.is_some()
+                    || signing_key.is_some()
+                    || limits.is_some()
+                    || continuous.is_some()
+                    || duplicates_monitor.is_some()
+                    || apfs.is_some()
+                    || cloud_touched
+                {
+                    return Err(error_line(
+                        "--pause/--resume cannot be combined with other schedule options over daemon IPC",
+                    ));
+                }
+                return Ok(Request::PauseSchedule { paused });
+            }
             if cloud_touched {
                 if source.is_some()
                     || remove_source.is_some()
@@ -4674,6 +4720,7 @@ fn schedule(
     continuous: Option<limnium_core::ContinuousSyncConfig>,
     duplicates_monitor: Option<limnium_core::duplicates_monitor::DuplicatesMonitorPatch>,
     apfs: Option<bool>,
+    paused: Option<bool>,
     cloud: &ScheduleCloudArgs,
 ) -> CmdResult {
     Vault::open(vault_dir)?;
@@ -4686,8 +4733,10 @@ fn schedule(
         || duplicates_monitor.is_some();
     let limits_changed = limits.is_some();
     let apfs_changed = apfs.is_some();
+    let paused_changed = paused.is_some();
     let cloud_changed = cloud.touched();
-    let show = list || (!changed && !limits_changed && !cloud_changed && !apfs_changed);
+    let show =
+        list || (!changed && !limits_changed && !cloud_changed && !apfs_changed && !paused_changed);
     let mut cfg = if changed {
         let rpo_secs = rpo.map(config::parse_rpo).transpose()?;
         limnium_cli::setup::apply_schedule_update(
@@ -4711,6 +4760,9 @@ fn schedule(
     }
     if let Some(value) = apfs {
         cfg.apfs_snapshot = value;
+    }
+    if let Some(value) = paused {
+        cfg.set_paused(value);
     }
     if cloud.clear {
         cfg.set_cloud_sync(None);
@@ -4748,7 +4800,7 @@ fn schedule(
         }
         cfg.set_cloud_sync(Some(next));
     }
-    if limits_changed || cloud_changed || apfs_changed {
+    if limits_changed || cloud_changed || apfs_changed || paused_changed {
         cfg.save(vault_dir)?;
     }
     if show {
@@ -4763,6 +4815,7 @@ fn schedule(
         "continuous": cfg.continuous,
         "duplicates_monitor": cfg.duplicates_monitor,
         "apfs_snapshot": cfg.apfs_snapshot,
+        "paused": cfg.paused,
     }))
 }
 
@@ -5529,6 +5582,8 @@ fn status_cmd(vault_dir: &Path) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
         let mut value = serde_json::to_value(vault.status()?)
             .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+        let paused = DaemonConfig::load(vault.dir()).is_ok_and(|cfg| cfg.paused);
+        value["schedule_paused"] = serde_json::json!(paused);
         if let Some(config) = limnium_core::redundancy::load_config(vault.dir())? {
             let keys = slab_keys(vault)?;
             let audit = limnium_core::redundancy::audit(&config, &keys);
@@ -7334,6 +7389,9 @@ fn print_status(value: &serde_json::Value) {
             value["tombstones"],
         );
     }
+    if value["schedule_paused"].as_bool().unwrap_or(false) {
+        println!("scheduled snapshots: paused (run `limnium schedule --resume` to resume)");
+    }
     let latest = &value["latest"];
     print_status_tiers(value);
     if !latest.is_object() {
@@ -9097,6 +9155,9 @@ fn print_schedule(value: &serde_json::Value) {
     let sources = value["sources"].as_array();
     let count = sources.map_or(value["sources"].as_u64().unwrap_or(0), |a| a.len() as u64);
     println!("schedule: every {} s, {count} source(s)", value["rpo_secs"]);
+    if value["paused"].as_bool().unwrap_or(false) {
+        println!("scheduled snapshots: paused (run `limnium schedule --resume` to resume)");
+    }
     if let Some(cloud) = value.get("cloud_sync").filter(|cloud| !cloud.is_null()) {
         let providers = cloud["providers"]
             .as_array()

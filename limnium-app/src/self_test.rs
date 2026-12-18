@@ -12,6 +12,8 @@ use std::process::Command;
 #[cfg(target_os = "macos")]
 use crate::notify::NOTIFY_SHIM_FILE;
 #[cfg(target_os = "macos")]
+use crate::statusbar::STATUS_SHIM_FILE;
+#[cfg(target_os = "macos")]
 use crate::updater::{APPCAST_URL, SPARKLE_SHIM_FILE};
 
 #[cfg(target_os = "macos")]
@@ -104,6 +106,7 @@ fn check_bundle(contents: &Path, failures: &mut Vec<String>) {
 
     check_sparkle(contents, failures);
     check_notify_shim(contents, failures);
+    check_status_shim(contents, failures);
 }
 
 /// The packaged app always embeds the native notification shim; a bundle
@@ -116,6 +119,20 @@ fn check_notify_shim(contents: &Path, failures: &mut Vec<String>) {
     } else {
         failures.push(format!(
             "missing or empty Contents/Frameworks/{NOTIFY_SHIM_FILE}"
+        ));
+    }
+}
+
+/// The packaged app always embeds the menu-bar extra shim; a bundle
+/// without it would silently lose the macOS status item.
+#[cfg(target_os = "macos")]
+fn check_status_shim(contents: &Path, failures: &mut Vec<String>) {
+    let shim = contents.join("Frameworks").join(STATUS_SHIM_FILE);
+    if shim.is_file() && std::fs::metadata(&shim).is_ok_and(|meta| meta.len() > 0) {
+        println!("ok: Frameworks/{STATUS_SHIM_FILE}");
+    } else {
+        failures.push(format!(
+            "missing or empty Contents/Frameworks/{STATUS_SHIM_FILE}"
         ));
     }
 }

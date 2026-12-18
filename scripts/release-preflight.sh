@@ -14,7 +14,8 @@
 #      /opt/homebrew (or other non-system) linkage.
 #   7. Sparkle.framework + LimniumSparkle.dylib embedded (checked when
 #      present; --require-sparkle makes their absence a failure), and
-#      LimniumNotify.dylib embedded (always built by package-macos-app.sh).
+#      LimniumNotify.dylib / LimniumStatus.dylib embedded (always built
+#      by package-macos-app.sh).
 #   8. spctl assessment (informational; ad-hoc builds fail pre-notarization).
 #
 # Usage:
@@ -290,6 +291,7 @@ section "Embedded frameworks"
 SPARKLE_FW="${APP_PATH}/Contents/Frameworks/Sparkle.framework"
 SPARKLE_SHIM="${APP_PATH}/Contents/Frameworks/LimniumSparkle.dylib"
 NOTIFY_SHIM="${APP_PATH}/Contents/Frameworks/LimniumNotify.dylib"
+STATUS_SHIM="${APP_PATH}/Contents/Frameworks/LimniumStatus.dylib"
 if [[ -f "${NOTIFY_SHIM}" ]]; then
     pass "LimniumNotify.dylib embedded"
     if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
@@ -302,6 +304,19 @@ if [[ -f "${NOTIFY_SHIM}" ]]; then
     fi
 else
     fail "LimniumNotify.dylib missing (Contents/Frameworks)"
+fi
+if [[ -f "${STATUS_SHIM}" ]]; then
+    pass "LimniumStatus.dylib embedded"
+    if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
+        status_archs="$(lipo -archs "${STATUS_SHIM}" 2>/dev/null || true)"
+        if [[ "${status_archs}" == *arm64* && "${status_archs}" == *x86_64* ]]; then
+            pass "LimniumStatus.dylib universal (${status_archs})"
+        else
+            fail "LimniumStatus.dylib is not universal: ${status_archs}"
+        fi
+    fi
+else
+    fail "LimniumStatus.dylib missing (Contents/Frameworks)"
 fi
 if [[ -d "${SPARKLE_FW}" ]]; then
     if [[ -f "${SPARKLE_FW}/Versions/Current/Sparkle" || -f "${SPARKLE_FW}/Sparkle" || -f "${SPARKLE_FW}/Versions/B/Sparkle" ]]; then

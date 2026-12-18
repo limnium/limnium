@@ -516,6 +516,7 @@ jobs:
           test -d "${APP}/Contents/Frameworks/Sparkle.framework"
           test -f "${APP}/Contents/Frameworks/LimniumSparkle.dylib"
           test -f "${APP}/Contents/Frameworks/LimniumNotify.dylib"
+          test -f "${APP}/Contents/Frameworks/LimniumStatus.dylib"
           SIGN_INFO="$(codesign -dv "${APP}" 2>&1 || true)"
           case "${SIGN_INFO}" in
             *"Authority=Developer ID Application"*)

@@ -16,6 +16,8 @@
 #                                               packaging/macos/sparkle/LimniumSparkle.m
 #   Contents/Frameworks/LimniumNotify.dylib     native notification shim compiled from
 #                                               packaging/macos/notify/LimniumNotify.m
+#   Contents/Frameworks/LimniumStatus.dylib     menu-bar extra shim compiled from
+#                                               packaging/macos/status/LimniumStatus.m
 #
 # Sparkle 2 is fetched from its pinned GitHub release, verified against a
 # checked-in SHA-256, and cached in $SPARKLE_CACHE_DIR (default
@@ -435,6 +437,39 @@ build_notify_shim() {
 
 build_notify_shim "${APP}"
 
+# Compile the macOS menu-bar extra (NSStatusItem) shim and embed it in
+# Contents/Frameworks. The Rust app loads it at runtime with dlopen()
+# (limnium-app/src/statusbar.rs), so the cargo build has no link-time
+# dependency on AppKit and dev builds keep working without it.
+build_status_shim() {
+    local app="$1"
+    app="$(cd "${app}" && pwd)"
+    local src="${REPO_ROOT}/packaging/macos/status/LimniumStatus.m"
+    local dest="${app}/Contents/Frameworks/LimniumStatus.dylib"
+    if [[ ! -f "${src}" ]]; then
+        echo "error: missing status shim source: ${src}" >&2
+        exit 1
+    fi
+    if ! command -v "${XCODE_BIN:-xcrun}" >/dev/null 2>&1; then
+        echo "error: ${XCODE_BIN:-xcrun} is required to compile the status shim (${src}); install the Xcode command line tools" >&2
+        exit 1
+    fi
+    mkdir -p "${app}/Contents/Frameworks"
+    echo "=== Compiling menu-bar status shim (${SHIM_ARCH_FLAGS[*]}) ==="
+    "${XCODE_BIN:-xcrun}" --sdk macosx clang -fobjc-arc -dynamiclib -Wall \
+        "${SHIM_ARCH_FLAGS[@]}" \
+        -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
+        -framework Foundation -framework AppKit \
+        -install_name "@rpath/LimniumStatus.dylib" \
+        "-Wl,-rpath,@loader_path" \
+        "-Wl,-rpath,@executable_path/../Frameworks" \
+        -o "${dest}" "${src}"
+    chmod 0755 "${dest}"
+    echo "  $(lipo -archs "${dest}")  Frameworks/LimniumStatus.dylib"
+}
+
+build_status_shim "${APP}"
+
 # Sparkle 2 framework + shim (resolved above).
 if [[ -n "${SPARKLE_FRAMEWORK}" ]]; then
     mkdir -p "${APP}/Contents/Frameworks"
@@ -497,7 +532,7 @@ elif [[ -n "${SIGN_IDENTITY}" ]]; then
 else
     echo "=== Ad-hoc codesigning (Hardened Runtime; no Developer ID identity) ==="
     SIGN_ENTITLEMENTS="${ENTITLEMENTS}"
-    if [[ -n "${SPARKLE_FRAMEWORK}" || -f "${APP}/Contents/Frameworks/LimniumNotify.dylib" ]]; then
+    if [[ -n "${SPARKLE_FRAMEWORK}" || -f "${APP}/Contents/Frameworks/LimniumNotify.dylib" || -f "${APP}/Contents/Frameworks/LimniumStatus.dylib" ]]; then
         # Ad-hoc signatures carry no Team ID, so dyld's library validation
         # rejects loading the in-bundle shims/framework into the hardened
         # process ("mapping process and mapped file have different Team

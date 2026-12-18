@@ -72,7 +72,7 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
 
 | Platform | Artifact | Install |
 |---|---|---|
-| macOS 14+ | `Limnium-X.Y.Z.dmg` — signed + notarized `Limnium.app` (GPUI app + embedded `limnium`/`limniumd` helpers, Sparkle auto-update, native alert notifications) | Open the DMG, drag `Limnium` to `/Applications`; verify with `shasum -a 256 -c SHA256SUMS`. Homebrew cask/formula templates live in `packaging/homebrew-*`. |
+| macOS 14+ | `Limnium-X.Y.Z.dmg` — signed + notarized `Limnium.app` (GPUI app + embedded `limnium`/`limniumd` helpers, Sparkle auto-update, native alert notifications, macOS menu-bar extra via the embedded `NSStatusItem` shim) | Open the DMG, drag `Limnium` to `/Applications`; verify with `shasum -a 256 -c SHA256SUMS`. Homebrew cask/formula templates live in `packaging/homebrew-*`. |
 | Linux (`x86_64`, `aarch64`) | `limnium-X.Y.Z-<arch>-linux.tar.gz` (CLI, `limniumd`, GPUI app when built, README, sample systemd user unit, inner `SHA256SUMS`) and optional `limnium_X.Y.Z_<deb-arch>.deb` | `tar -xzf ...` then install `bin/limnium`, `bin/limniumd` (and `bin/limnium-app` when present) into `~/.local/bin` or `/usr/local/bin`; `limnium daemon install` installs the systemd **user** service (`~/.config/systemd/user/limniumd.service`). Verify with `sha256sum -c SHA256SUMS-linux` and the inner `SHA256SUMS`. |
 | Windows (`x86_64`) | `limnium-X.Y.Z-x86_64-windows.zip` (`limnium.exe`, `limniumd.exe`, README, inner `SHA256SUMS`) | Unpack to a directory on `PATH`; from an elevated prompt `limnium.exe daemon install` registers `limniumd` with the Windows Service Control Manager (`sc.exe`). Verify with `Get-FileHash`/`certutil` against `SHA256SUMS-windows`. |
 
@@ -85,9 +85,20 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
   (Wayland/X11 with Vulkan; runtime libraries are listed in the Linux
   archive README). **Windows has no desktop app** under the pinned GPUI
   0.2.2 — the CLI and daemon are fully supported over named-pipe IPC
-  and the service installer. GPUI 0.2.2 exposes no tray/menu-bar-extra
-  API: there is no tray icon on macOS or Linux, and the Linux backend
-  ignores menus; use `limniumd` for background operation. The macOS app
+  and the service installer. GPUI 0.2.2 exposes no Linux/Windows
+  tray/menu-bar-extra API (the Linux backend ignores menus; there is no
+  Windows desktop app), so those platforms keep the in-app status bar
+  and `limniumd` for background operation. The packaged macOS app adds a
+  **menu-bar extra** through its audited `LimniumStatus.dylib`
+  `NSStatusItem` shim: status title (`Limnium`, at risk, paused,
+  backing up, offline), status line, live `Backing up · N / M files`
+  progress, and actions Open Limnium, Back Up Now, and Pause/Resume
+  scheduled snapshots (a persisted Settings → Alerts toggle; dev builds
+  without the bundled shim show it unavailable, and tests never create
+  real status items). Pause/Resume is `limnium schedule --pause` /
+  `--resume`: scheduled cycles and continuous triggers skip while
+  paused, manual backups still run, and status/telemetry report
+  `schedule_paused` / `paused.reason = "user"`. The macOS app also
   posts native OS notifications for new daemon alerts through its
   embedded notification shim (Settings → Alerts toggle; Linux/Windows
   keep alerts in-app and in opt-in webhooks).
@@ -365,6 +376,8 @@ and residual gaps: [`docs/ai.md`](docs/ai.md).
 
 ```sh
 limnium schedule --source ~/Documents --rpo 5m  # what to protect, how often
+limnium schedule --pause                        # pause scheduled cycles (manual backups still run)
+limnium schedule --resume                       # resume scheduled cycles
 limnium daemon install                          # launchd (macOS) / systemd (Linux) / SCM (Windows):
                                                 # starts at login/boot, kept alive
 limnium daemon status                           # installed? loaded?
