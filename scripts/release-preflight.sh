@@ -13,7 +13,8 @@
 #   6. otool -L audit over every Mach-O in the bundle: no /usr/local or
 #      /opt/homebrew (or other non-system) linkage.
 #   7. Sparkle.framework + LimniumSparkle.dylib embedded (checked when
-#      present; --require-sparkle makes their absence a failure).
+#      present; --require-sparkle makes their absence a failure), and
+#      LimniumNotify.dylib embedded (always built by package-macos-app.sh).
 #   8. spctl assessment (informational; ad-hoc builds fail pre-notarization).
 #
 # Usage:
@@ -288,6 +289,20 @@ section "Embedded frameworks"
 # ------------------------------------------------------------------
 SPARKLE_FW="${APP_PATH}/Contents/Frameworks/Sparkle.framework"
 SPARKLE_SHIM="${APP_PATH}/Contents/Frameworks/LimniumSparkle.dylib"
+NOTIFY_SHIM="${APP_PATH}/Contents/Frameworks/LimniumNotify.dylib"
+if [[ -f "${NOTIFY_SHIM}" ]]; then
+    pass "LimniumNotify.dylib embedded"
+    if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
+        notify_archs="$(lipo -archs "${NOTIFY_SHIM}" 2>/dev/null || true)"
+        if [[ "${notify_archs}" == *arm64* && "${notify_archs}" == *x86_64* ]]; then
+            pass "LimniumNotify.dylib universal (${notify_archs})"
+        else
+            fail "LimniumNotify.dylib is not universal: ${notify_archs}"
+        fi
+    fi
+else
+    fail "LimniumNotify.dylib missing (Contents/Frameworks)"
+fi
 if [[ -d "${SPARKLE_FW}" ]]; then
     if [[ -f "${SPARKLE_FW}/Versions/Current/Sparkle" || -f "${SPARKLE_FW}/Sparkle" || -f "${SPARKLE_FW}/Versions/B/Sparkle" ]]; then
         SPARKLE_FW_VERSION="$(plist_get "${SPARKLE_FW}/Resources/Info.plist" CFBundleShortVersionString)"

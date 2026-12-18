@@ -7,6 +7,7 @@ pub mod drill_ui;
 pub mod duplicates_ui;
 pub mod geometry;
 pub mod model;
+pub mod notify;
 pub mod onboarding;
 pub mod plan;
 pub mod prefs;

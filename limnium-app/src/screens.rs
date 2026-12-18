@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui::{
     div, point, prelude::*, px, ClickEvent, ClipboardItem, Context, CursorStyle, Div, FocusHandle,
     FontWeight, IntoElement, KeyDownEvent, PathBuilder, PathPromptOptions, Rgba, SharedString,
-    Window,
+    Timer, Window,
 };
 
 use crate::drill_ui::ReportFormat;
@@ -44,6 +45,8 @@ use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
 
 const PICK_SPACE_PROMPT: &str = "Choose Folder or Volume to Scan";
 const PICK_DUPLICATES_PROMPT: &str = "Choose Folders to Scan";
+/// How often the app polls daemon alert history for new native notifications.
+const ALERT_POLL_INTERVAL_SECS: u64 = 15;
 
 /// Keyboard hint shown in the status bar (macOS shows ⌘, elsewhere Ctrl).
 fn keyboard_hint(locale: Locale) -> &'static str {
@@ -126,6 +129,8 @@ pub struct LimniumApp {
     /// Alert webhook URL input (Settings → Alerts).
     webhook_input: String,
     webhook_focus: FocusHandle,
+    /// Deduplication ledger for native macOS alert notifications (#91).
+    native_alerts: crate::notify::AlertTracker,
     /// Settings → Providers setup form state (#90).
     provider_form: ProviderForm,
     provider_editing: bool,
@@ -223,6 +228,7 @@ impl LimniumApp {
     }
 
     /// Construct the shell with an optional `--locale` CLI override.
+    #[allow(clippy::too_many_lines)]
     pub fn new_with_locale(cx: &mut Context<Self>, cli_locale: Option<&str>) -> Self {
         let prefs = AppPrefs::load();
         let locale = i18n::resolve_app_locale(cli_locale, prefs.locale.as_deref());
@@ -250,7 +256,12 @@ impl LimniumApp {
             std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let drill_report = crate::drill_ui::load_last_drill(&vault_dir);
         let onboarding = show_onboarding.then(|| OnboardingUi::new(&vault_dir));
-        Self {
+        let mut native_alerts = crate::notify::AlertTracker::default();
+        if !client.offline() {
+            let existing = client.notifications();
+            native_alerts.baseline(&existing.alerts);
+        }
+        let app = Self {
             client,
             screen,
             vault_dir,
@@ -275,6 +286,7 @@ impl LimniumApp {
             source_focus,
             webhook_input: String::new(),
             webhook_focus,
+            native_alerts,
             provider_form: ProviderForm::default(),
             provider_editing: false,
             provider_active_field: ProviderField::Id,
@@ -321,7 +333,47 @@ impl LimniumApp {
             decisions: BTreeMap::new(),
             policy_confirm: false,
             toast: None,
+        };
+        if !app.client.offline() && crate::notify::runtime_status().is_active() {
+            Self::spawn_alert_poll(cx);
         }
+        app
+    }
+
+    /// Poll the daemon's alert history while the app runs; every new alert
+    /// after the startup baseline becomes one native notification.
+    fn spawn_alert_poll(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            Timer::after(Duration::from_secs(ALERT_POLL_INTERVAL_SECS)).await;
+            let updated = this.update(cx, |this, cx| {
+                if this.poll_native_alerts() {
+                    cx.notify();
+                }
+            });
+            if updated.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn poll_native_alerts(&mut self) -> bool {
+        if self.client.offline() || !crate::notify::runtime_status().is_active() {
+            return false;
+        }
+        let alerts = self.client.notifications().alerts;
+        let fresh = self.native_alerts.observe(&alerts);
+        let observed = !fresh.is_empty();
+        if self.prefs.native_notifications {
+            for notification in fresh {
+                let _ = crate::notify::post(
+                    &notification.title,
+                    &notification.body,
+                    &notification.identifier,
+                );
+            }
+        }
+        observed
     }
 
     fn text(&self, key: &'static str) -> &'static str {
@@ -9918,6 +9970,114 @@ impl LimniumApp {
         )))
     }
 
+    /// Settings → Alerts: native notification runtime status, the persisted
+    /// opt-out toggle, and a test button when the shim is active.
+    #[allow(clippy::too_many_lines)]
+    fn native_notifications_row(&mut self, cx: &mut Context<Self>) -> Div {
+        use crate::notify::{self, RuntimeStatus};
+
+        let status = notify::runtime_status();
+        let mut row = div().flex().flex_col().gap_2();
+        match &status {
+            RuntimeStatus::Active => {
+                let enabled = self.prefs.native_notifications;
+                let mut controls = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(Self::chip(
+                        if enabled {
+                            "native notifications: on"
+                        } else {
+                            "native notifications: off"
+                        },
+                        if enabled { OK } else { FG_MUTED },
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "native-notifications-toggle",
+                        if enabled {
+                            "Disable Native Notifications"
+                        } else {
+                            "Enable Native Notifications"
+                        },
+                        MUTED,
+                        FG,
+                        |this, _, _, cx| {
+                            let next = !this.prefs.native_notifications;
+                            this.prefs.native_notifications = next;
+                            let saved = this.prefs.save();
+                            if next {
+                                let _ = crate::notify::request_authorization();
+                                let alerts = this.client.notifications().alerts;
+                                this.native_alerts.baseline(&alerts);
+                            }
+                            let message = match saved {
+                                Ok(()) if next => {
+                                    "Native notifications enabled — allow Limnium in macOS notifications if prompted".to_string()
+                                }
+                                Ok(()) => "Native notifications disabled".to_string(),
+                                Err(error) => {
+                                    format!("Native notifications preference not saved: {error}")
+                                }
+                            };
+                            this.toast = Some(message.into());
+                            cx.notify();
+                        },
+                    ));
+                if enabled {
+                    controls = controls.child(Self::button(
+                        cx,
+                        "native-notifications-test",
+                        "Send Test Notification",
+                        MUTED,
+                        FG,
+                        |this, _, _, cx| {
+                            let message = match crate::notify::post(
+                                "Limnium",
+                                "Native notifications are working. New alerts will appear here.",
+                                "limnium.test",
+                            ) {
+                                Ok(()) => "Test notification posted — allow Limnium in macOS notifications if prompted",
+                                Err(_) => "Test notification failed — check notification permission in System Settings",
+                            };
+                            this.toast = Some(message.into());
+                            cx.notify();
+                        },
+                    ));
+                }
+                row = row
+                    .child(Self::hint(status.summary()))
+                    .child(controls)
+                    .child(Self::hint(
+                        "New alerts trigger one notification each; the startup baseline is never replayed. Toggle off to keep alerts in the in-app history and webhooks only."
+                            .to_string(),
+                    ));
+            }
+            RuntimeStatus::Failed(error) => {
+                row = row
+                    .child(Self::chip("native notifications unavailable", FG_MUTED))
+                    .child(Self::hint(format!(
+                        "The notification shim is present but not usable ({error}). Alerts stay in the in-app history below and are delivered by webhooks."
+                    )));
+            }
+            RuntimeStatus::Unavailable => {
+                row = row
+                    .child(Self::chip("native notifications unavailable", FG_MUTED))
+                    .child(Self::hint(
+                        if cfg!(target_os = "macos") {
+                            "Native notifications need the packaged Limnium.app with its embedded notification shim; this build has none. Alerts stay in the in-app history below and are delivered by webhooks."
+                        } else {
+                            "Native OS notifications are macOS-only in this build; alerts stay in the in-app history below and are delivered by webhooks."
+                        }
+                        .to_string(),
+                    ));
+            }
+        }
+        row
+    }
+
     #[allow(clippy::too_many_lines)]
     fn settings_alerts_card(&mut self, cx: &mut Context<Self>) -> Div {
         let locale = self.locale;
@@ -9929,13 +10089,10 @@ impl LimniumApp {
                 .to_string(),
         ));
         card = card.child(Self::hint(
-            if cfg!(target_os = "macos") {
-                "Native macOS notifications are not exposed by GPUI 0.2.2, so alerts appear in the in-app history below and are delivered by webhooks."
-            } else {
-                "Native OS notifications are not exposed by GPUI 0.2.2, so alerts appear in the in-app history below and are delivered by webhooks."
-            }
+            "Native notifications post one macOS notification per new daemon alert (snapshot success/failure, at-risk RPO, low disk space, audit anomalies, and duplicates found when the duplicates monitor is configured). They stay on this machine; macOS asks for permission the first time."
                 .to_string(),
         ));
+        card = card.child(self.native_notifications_row(cx));
         if offline {
             card = card.child(Self::hint(
                 "Sample data — limniumd is offline; webhook settings and alert history need a running daemon."

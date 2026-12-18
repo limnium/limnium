@@ -14,6 +14,8 @@
 #   Contents/Frameworks/Sparkle.framework       Sparkle 2 auto-updater (embedded by default)
 #   Contents/Frameworks/LimniumSparkle.dylib    Sparkle shim compiled from
 #                                               packaging/macos/sparkle/LimniumSparkle.m
+#   Contents/Frameworks/LimniumNotify.dylib     native notification shim compiled from
+#                                               packaging/macos/notify/LimniumNotify.m
 #
 # Sparkle 2 is fetched from its pinned GitHub release, verified against a
 # checked-in SHA-256, and cached in $SPARKLE_CACHE_DIR (default
@@ -257,6 +259,25 @@ if [[ "${TARGET_DIR}" != /* ]]; then
     TARGET_DIR="${REPO_ROOT}/${TARGET_DIR}"
 fi
 
+# Architecture flags shared by the Objective-C shims (host-only -> one
+# -arch; universal -> both slices when the Rust targets are available).
+SHIM_ARCH_FLAGS=()
+SHIM_ARCH_SEEN=" "
+for target in "${TARGETS[@]}"; do
+    case "${target}" in
+        aarch64-apple-darwin) shim_arch="arm64" ;;
+        x86_64-apple-darwin) shim_arch="x86_64" ;;
+        *) shim_arch="$(uname -m)" ;;
+    esac
+    if [[ "${SHIM_ARCH_SEEN}" != *" ${shim_arch} "* ]]; then
+        SHIM_ARCH_FLAGS+=(-arch "${shim_arch}")
+        SHIM_ARCH_SEEN="${SHIM_ARCH_SEEN}${shim_arch} "
+    fi
+done
+if [[ ${#SHIM_ARCH_FLAGS[@]} -eq 0 ]]; then
+    SHIM_ARCH_FLAGS+=(-arch "$(uname -m)")
+fi
+
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${REPO_ROOT}" log -1 --format=%ct 2>/dev/null || echo 0)}"
 export ZERO_AR_DATE=1
 export TZ=UTC
@@ -367,26 +388,9 @@ build_sparkle_shim() {
         echo "error: ${XCODE_BIN:-xcrun} is required to compile the Sparkle shim (${src}); install the Xcode command line tools" >&2
         exit 1
     fi
-    local arch_flags=()
-    local seen=" "
-    for target in "${TARGETS[@]}"; do
-        local arch
-        case "${target}" in
-            aarch64-apple-darwin) arch="arm64" ;;
-            x86_64-apple-darwin) arch="x86_64" ;;
-            *) arch="$(uname -m)" ;;
-        esac
-        if [[ "${seen}" != *" ${arch} "* ]]; then
-            arch_flags+=(-arch "${arch}")
-            seen="${seen}${arch} "
-        fi
-    done
-    if [[ ${#arch_flags[@]} -eq 0 ]]; then
-        arch_flags+=(-arch "$(uname -m)")
-    fi
-    echo "=== Compiling Sparkle shim (${arch_flags[*]}) ==="
+    echo "=== Compiling Sparkle shim (${SHIM_ARCH_FLAGS[*]}) ==="
     "${XCODE_BIN:-xcrun}" --sdk macosx clang -fobjc-arc -dynamiclib -Wall \
-        "${arch_flags[@]}" \
+        "${SHIM_ARCH_FLAGS[@]}" \
         -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
         -F "${app}/Contents/Frameworks" -framework Sparkle \
         -framework Foundation \
@@ -397,6 +401,39 @@ build_sparkle_shim() {
     chmod 0755 "${dest}"
     echo "  $(lipo -archs "${dest}")  Frameworks/LimniumSparkle.dylib"
 }
+
+# Compile the native notification shim and embed it in Contents/Frameworks.
+# The Rust app loads it at runtime with dlopen() (limnium-app/src/notify.rs),
+# so the cargo build has no link-time dependency on UserNotifications and dev
+# builds keep working without it.
+build_notify_shim() {
+    local app="$1"
+    app="$(cd "${app}" && pwd)"
+    local src="${REPO_ROOT}/packaging/macos/notify/LimniumNotify.m"
+    local dest="${app}/Contents/Frameworks/LimniumNotify.dylib"
+    if [[ ! -f "${src}" ]]; then
+        echo "error: missing notification shim source: ${src}" >&2
+        exit 1
+    fi
+    if ! command -v "${XCODE_BIN:-xcrun}" >/dev/null 2>&1; then
+        echo "error: ${XCODE_BIN:-xcrun} is required to compile the notification shim (${src}); install the Xcode command line tools" >&2
+        exit 1
+    fi
+    mkdir -p "${app}/Contents/Frameworks"
+    echo "=== Compiling notification shim (${SHIM_ARCH_FLAGS[*]}) ==="
+    "${XCODE_BIN:-xcrun}" --sdk macosx clang -fobjc-arc -dynamiclib -Wall \
+        "${SHIM_ARCH_FLAGS[@]}" \
+        -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
+        -framework Foundation -framework UserNotifications \
+        -install_name "@rpath/LimniumNotify.dylib" \
+        "-Wl,-rpath,@loader_path" \
+        "-Wl,-rpath,@executable_path/../Frameworks" \
+        -o "${dest}" "${src}"
+    chmod 0755 "${dest}"
+    echo "  $(lipo -archs "${dest}")  Frameworks/LimniumNotify.dylib"
+}
+
+build_notify_shim "${APP}"
 
 # Sparkle 2 framework + shim (resolved above).
 if [[ -n "${SPARKLE_FRAMEWORK}" ]]; then
@@ -460,13 +497,13 @@ elif [[ -n "${SIGN_IDENTITY}" ]]; then
 else
     echo "=== Ad-hoc codesigning (Hardened Runtime; no Developer ID identity) ==="
     SIGN_ENTITLEMENTS="${ENTITLEMENTS}"
-    if [[ -n "${SPARKLE_FRAMEWORK}" ]]; then
+    if [[ -n "${SPARKLE_FRAMEWORK}" || -f "${APP}/Contents/Frameworks/LimniumNotify.dylib" ]]; then
         # Ad-hoc signatures carry no Team ID, so dyld's library validation
-        # rejects loading the in-bundle shim/Sparkle.framework into the
-        # hardened process ("mapping process and mapped file have different
-        # Team IDs"). Add disable-library-validation for this local ad-hoc
-        # build only; Developer ID builds (same Team ID on every slice) keep
-        # the strict entitlements.
+        # rejects loading the in-bundle shims/framework into the hardened
+        # process ("mapping process and mapped file have different Team
+        # IDs"). Add disable-library-validation for this local ad-hoc build
+        # only; Developer ID builds (same Team ID on every slice) keep the
+        # strict entitlements.
         ADHOC_ENTITLEMENTS="$(mktemp "${TMPDIR:-/tmp}/limnium-adhoc-entitlements.XXXXXX.plist")"
         cp "${ENTITLEMENTS}" "${ADHOC_ENTITLEMENTS}"
         if ! /usr/libexec/PlistBuddy -c "Add :com.apple.security.cs.disable-library-validation bool true" "${ADHOC_ENTITLEMENTS}" >/dev/null 2>&1; then

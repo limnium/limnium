@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// App-local settings. Every field defaults to the safe first-run
-/// state: onboarding not yet handled, no vault override, crash
-/// reporting **off** (no consent, nothing uploaded).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// App-local settings. Every field defaults to a safe first-run state:
+/// onboarding not yet handled, no vault override, crash reporting
+/// **off** (no consent, nothing uploaded), and native macOS alert
+/// notifications **on** when the bundled shim is available.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AppPrefs {
     /// Vault directory the user chose (`None` = default vault dir).
     pub vault_path: Option<String>,
@@ -28,6 +30,23 @@ pub struct AppPrefs {
     /// Saved interface locale tag (`None` = follow the environment /
     /// system locale, then English). See `limnium_cli::i18n`.
     pub locale: Option<String>,
+    /// Post native OS notifications for new daemon alerts (macOS shim;
+    /// off/unavailable elsewhere). Default on; the OS permission prompt
+    /// still gates delivery.
+    pub native_notifications: bool,
+}
+
+impl Default for AppPrefs {
+    fn default() -> Self {
+        Self {
+            vault_path: None,
+            onboarding_completed: false,
+            onboarding_dismissed: false,
+            crash_reports_consent: false,
+            locale: None,
+            native_notifications: true,
+        }
+    }
 }
 
 impl AppPrefs {
@@ -111,6 +130,10 @@ mod tests {
         assert!(!prefs.crash_reports_consent, "crash reporting is opt-in");
         assert_eq!(prefs.vault_path, None);
         assert_eq!(prefs.locale, None);
+        assert!(
+            prefs.native_notifications,
+            "native notifications default on when the shim is available"
+        );
     }
 
     #[test]
@@ -124,6 +147,7 @@ mod tests {
             onboarding_dismissed: true,
             crash_reports_consent: true,
             locale: Some("de".to_string()),
+            native_notifications: false,
         };
         prefs.save_to(&path).expect("save");
         assert_eq!(AppPrefs::load_from(&path), prefs);
@@ -141,6 +165,14 @@ mod tests {
         assert!(prefs.onboarding_completed);
         assert!(!prefs.crash_reports_consent);
         assert!(!prefs.onboarding_dismissed);
+        assert!(
+            prefs.native_notifications,
+            "older settings files keep native notifications on by default"
+        );
+        std::fs::write(&path, r#"{"native_notifications": false}"#).expect("write");
+        let prefs = AppPrefs::load_from(&path);
+        assert!(!prefs.native_notifications);
+        assert!(!prefs.onboarding_completed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

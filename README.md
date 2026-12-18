@@ -72,7 +72,7 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
 
 | Platform | Artifact | Install |
 |---|---|---|
-| macOS 14+ | `Limnium-X.Y.Z.dmg` — signed + notarized `Limnium.app` (GPUI app + embedded `limnium`/`limniumd` helpers, Sparkle auto-update) | Open the DMG, drag `Limnium` to `/Applications`; verify with `shasum -a 256 -c SHA256SUMS`. Homebrew cask/formula templates live in `packaging/homebrew-*`. |
+| macOS 14+ | `Limnium-X.Y.Z.dmg` — signed + notarized `Limnium.app` (GPUI app + embedded `limnium`/`limniumd` helpers, Sparkle auto-update, native alert notifications) | Open the DMG, drag `Limnium` to `/Applications`; verify with `shasum -a 256 -c SHA256SUMS`. Homebrew cask/formula templates live in `packaging/homebrew-*`. |
 | Linux (`x86_64`, `aarch64`) | `limnium-X.Y.Z-<arch>-linux.tar.gz` (CLI, `limniumd`, GPUI app when built, README, sample systemd user unit, inner `SHA256SUMS`) and optional `limnium_X.Y.Z_<deb-arch>.deb` | `tar -xzf ...` then install `bin/limnium`, `bin/limniumd` (and `bin/limnium-app` when present) into `~/.local/bin` or `/usr/local/bin`; `limnium daemon install` installs the systemd **user** service (`~/.config/systemd/user/limniumd.service`). Verify with `sha256sum -c SHA256SUMS-linux` and the inner `SHA256SUMS`. |
 | Windows (`x86_64`) | `limnium-X.Y.Z-x86_64-windows.zip` (`limnium.exe`, `limniumd.exe`, README, inner `SHA256SUMS`) | Unpack to a directory on `PATH`; from an elevated prompt `limnium.exe daemon install` registers `limniumd` with the Windows Service Control Manager (`sc.exe`). Verify with `Get-FileHash`/`certutil` against `SHA256SUMS-windows`. |
 
@@ -87,7 +87,10 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
   0.2.2 — the CLI and daemon are fully supported over named-pipe IPC
   and the service installer. GPUI 0.2.2 exposes no tray/menu-bar-extra
   API: there is no tray icon on macOS or Linux, and the Linux backend
-  ignores menus; use `limniumd` for background operation.
+  ignores menus; use `limniumd` for background operation. The macOS app
+  posts native OS notifications for new daemon alerts through its
+  embedded notification shim (Settings → Alerts toggle; Linux/Windows
+  keep alerts in-app and in opt-in webhooks).
 - **Services**: `limnium daemon install|status|uninstall` is the single
   service command across platforms — launchd agent on macOS, systemd
   user unit on Linux, `sc.exe` service on Windows (the SCM shows a
