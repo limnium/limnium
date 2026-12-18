@@ -4,10 +4,7 @@ name: App CI (Linux)
 # and X11 on Linux). Same path filters as app.yml so the heavy build
 # only runs for app-relevant changes.
 #
-# Informational until the job has a green history on CI:
-# `continue-on-error: true` keeps a fresh apt/GPUI breakage from blocking
-# PRs while the package list beds in. Drop it once green to make this a
-# blocking gate alongside app.yml.
+# Blocking gate alongside app.yml (green on CI since wave 5).
 
 on:
   push:
@@ -41,7 +38,6 @@ jobs:
     name: Linux build
     runs-on: ubuntu-22.04
     timeout-minutes: 60
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
