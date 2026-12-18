@@ -59,17 +59,19 @@ limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 # xz-preset-5 + 40% ratio short-circuit for max-ratio source-tree groups,
 # and 0.3.74 overlaps max-ratio metadata xz-5 compression with the
 # solid-group pass; 0.3.75 sets max-ratio xz nice_match 64 for preset-6-level
-# ratio at preset-5 cost (#380-#386).
+# ratio at preset-5 cost, and 0.3.76 adds the high-entropy compressibility
+# probe, FLAC container/padding round-trip fix, and max-ratio xz lc 4/pb 0
+# with 32 MiB solid groups (#380-#386).
 # `http` enables the engine's range-streaming HttpLocator (#2 tiered
 # locator); it is pure std TCP, no new dependency.
 # `key-wrap` + `signing` are the product-side vault encryption
 # primitives for issue #5 (HPKE X25519 envelopes, Ed25519 manifests).
-limnifs-core = { version = "0.3.75", features = ["http", "key-wrap", "signing"] }
+limnifs-core = { version = "0.3.76", features = ["http", "key-wrap", "signing"] }
 # `xattr` turns on host extended-attribute capture (macOS com.apple.*
 # resource forks/FinderInfo, user.* xattrs) during snapshot surveys
 # (#19, #23). The crate is MIT/Apache-2.0 and pure Rust.
-limnifs-write = { version = "0.3.75", features = ["xattr"] }
-limnifs-format = "0.3.75"
+limnifs-write = { version = "0.3.76", features = ["xattr"] }
+limnifs-format = "0.3.76"
 clap = { version = "4.5", features = ["derive", "string", "env"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
