@@ -20,6 +20,9 @@ use crate::config::{CloudSyncSchedule, DaemonConfig, Source};
 #[cfg(unix)]
 use crate::ipc;
 use crate::ipc::{Reply, Request};
+use limnium_core::continuous::{
+    decide_continuous_snapshot, ContinuousDecision, ContinuousSyncConfig,
+};
 use limnium_core::notify::{
     deliver_record, is_low_space_error, load_alerts, push_alert, save_alerts, AlertEvent,
     AlertKind, AlertRecord, HttpWebhookTransport, WebhookConfig,
@@ -122,6 +125,9 @@ struct Shared {
     maintenance: MaintenanceState,
     /// Serializes policy maintenance passes (scheduler + IPC).
     maintenance_gate: Arc<Mutex<()>>,
+    /// OS event watchers kept alive for the daemon's lifetime (#94).
+    #[cfg(all(any(unix, windows), feature = "watch"))]
+    watchers: Vec<notify::RecommendedWatcher>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -244,6 +250,8 @@ fn try_run(opts: &Options) -> Result<i32, String> {
         resolved_policy,
         maintenance,
         maintenance_gate: Arc::new(Mutex::new(())),
+        #[cfg(all(any(unix, windows), feature = "watch"))]
+        watchers: Vec::new(),
     }));
     let stop = Arc::new(AtomicBool::new(false));
     // The listener: a Unix socket on macOS/Linux, a named pipe on
@@ -253,15 +261,23 @@ fn try_run(opts: &Options) -> Result<i32, String> {
     #[cfg(windows)]
     start_ipc(opts, &shared, &stop);
 
-    #[cfg(feature = "watch")]
-    let _watchers = if opts.watch {
-        Some(start_watchers(&shared, &config.sources))
-    } else {
-        None
-    };
+    // The watcher records the OS event journal. Continuous sync (#94)
+    // needs journal activity, so enabling it also starts the watchers
+    // when this build has the `watch` feature.
+    #[cfg(all(any(unix, windows), feature = "watch"))]
+    ensure_watchers(&shared, opts.watch);
     #[cfg(not(feature = "watch"))]
     if opts.watch {
         return Err("this build has no `watch` feature; rebuild with --features watch".to_string());
+    }
+    #[cfg(not(feature = "watch"))]
+    if config.continuous.enabled {
+        telemetry(
+            "error",
+            serde_json::json!({
+                "message": "continuous sync needs a `watch` feature build; periodic RPO snapshots continue",
+            }),
+        );
     }
 
     telemetry(
@@ -271,6 +287,7 @@ fn try_run(opts: &Options) -> Result<i32, String> {
             "sources": config.sources.len(),
             "rpo_secs": config.rpo_secs,
             "watch": opts.watch,
+            "continuous": config.continuous.enabled,
             "once": opts.once,
         }),
     );
@@ -853,12 +870,14 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             add_source,
             remove_source,
             limits,
+            continuous,
         } => handle_schedule_set(
             shared,
             *rpo_secs,
             add_source.as_deref(),
             remove_source.as_deref(),
             limits.as_ref(),
+            continuous.as_ref(),
         ),
         Request::Snapshots => with_vault_json(shared, |vault| {
             serde_json::to_value(vault.snapshots()).map_err(|e| e.to_string())
@@ -1264,10 +1283,16 @@ fn handle_schedule_set(
     add_source: Option<&str>,
     remove_source: Option<&str>,
     limits: Option<&limnium_core::RateLimitConfig>,
+    continuous: Option<&ContinuousSyncConfig>,
 ) -> Reply {
     if let Some(limits) = limits {
         if let Err(e) = limits.validate() {
             return Reply::err(format!("invalid limits: {e}"));
+        }
+    }
+    if let Some(continuous) = continuous {
+        if let Err(e) = continuous.validate() {
+            return Reply::err(format!("invalid continuous sync: {e}"));
         }
     }
     let Ok(mut state) = shared.lock() else {
@@ -1315,6 +1340,9 @@ fn handle_schedule_set(
     if let Some(limits) = limits {
         next.set_limits(limits.clone());
     }
+    if let Some(continuous) = continuous {
+        next.set_continuous(continuous.clone());
+    }
     if let Err(e) = next.save(&state.vault_dir) {
         return Reply::err(format!("save daemon config: {e}"));
     }
@@ -1330,6 +1358,10 @@ fn handle_schedule_set(
     // Shared lock (lock order: vault -> Shared).
     let vault = Arc::clone(&state.vault);
     drop(state);
+    // Enabling continuous sync at runtime starts the watchers (watch
+    // feature builds) against the current source list.
+    #[cfg(all(any(unix, windows), feature = "watch"))]
+    ensure_watchers(shared, false);
     if let Some(limits) = limits {
         let Ok(mut vault) = vault.lock() else {
             return Reply::err("vault state poisoned");
@@ -2782,9 +2814,31 @@ fn run_scheduled_maintenance(shared: &Arc<Mutex<Shared>>) {
     }
 }
 
+/// Pure continuous-sync trigger evaluation over the daemon's current
+/// journal, last snapshot time, and continuous config (#94). A prior
+/// continuous attempt (even a failed one) counts as the interval floor
+/// so a failing snapshot is not retried every poll tick.
+fn continuous_decision_for_state(
+    state: &Shared,
+    now: u64,
+    last_attempt_ms: u64,
+) -> ContinuousDecision {
+    let input = limnium_core::continuous::ContinuousInput {
+        pending_changes: state.journal.pending(),
+        first_pending_ms: state.journal.first_pending_ms(),
+        last_change_ms: state.journal.last_pending_ms(),
+        last_snapshot_ms: state.last_snapshot_ms.max(last_attempt_ms),
+        now_ms: now,
+    };
+    decide_continuous_snapshot(input, &state.config.continuous)
+}
+
 /// The RPO loop: snapshot every source when due or on request.
 /// Scheduled passes hold while the power policy says the host can't
-/// take them (#56); explicit requests always run.
+/// take them (#56); explicit requests always run. With continuous sync
+/// enabled (#94) pending OS event journal activity also triggers a
+/// snapshot once the debounce/idle window elapses.
+#[allow(clippy::too_many_lines)]
 fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
     const AUDIT_EVERY_CYCLES: u64 = 12;
     /// How long a held schedule waits before re-polling power.
@@ -2796,19 +2850,27 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
     let mut paused: Option<&'static str> = None;
     // Until the first due cycle runs, power comes from `try_run`.
     let mut first_cycle = true;
+    // Time of the last continuous-triggered attempt (interval floor).
+    let mut continuous_attempt_ms: u64 = 0;
     loop {
-        let (due, manual, shutdown, sources) = match shared.lock() {
+        let (due, manual, shutdown, sources, continuous) = match shared.lock() {
             Ok(mut state) => {
                 if state.shutdown {
-                    (false, false, true, Vec::new())
+                    (false, false, true, Vec::new(), ContinuousDecision::Idle)
                 } else {
                     if let Some(changed_ms) = state.reschedule_ms.take() {
                         next_due = changed_ms + state.config.rpo_secs * 1_000;
                     }
                     let manual = state.backup_requested;
-                    let due = manual || now_ms() >= next_due;
+                    let now = now_ms();
+                    let due = manual || now >= next_due;
                     state.backup_requested = false;
-                    (due, manual, false, state.config.sources.clone())
+                    let continuous = if due {
+                        ContinuousDecision::Idle
+                    } else {
+                        continuous_decision_for_state(&state, now, continuous_attempt_ms)
+                    };
+                    (due, manual, false, state.config.sources.clone(), continuous)
                 }
             }
             Err(_) => return 1,
@@ -2853,6 +2915,36 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
                 run_scheduled_maintenance(shared);
                 if cycle % AUDIT_EVERY_CYCLES == 0 {
                     run_periodic_audit(shared, cycle);
+                }
+                let rpo = shared.lock().map_or(300, |s| s.config.rpo_secs);
+                next_due = now_ms() + rpo * 1_000;
+            }
+        } else if let ContinuousDecision::Snapshot { pending, reason } = continuous {
+            continuous_attempt_ms = now_ms();
+            let hold = hold_reason(shared, &mut first_cycle);
+            if let Some(reason_text) = hold {
+                if paused != Some(reason_text) {
+                    telemetry("paused", serde_json::json!({"reason": reason_text}));
+                }
+                paused = Some(reason_text);
+                if let Ok(mut state) = shared.lock() {
+                    state.paused = Some(reason_text);
+                }
+                next_due = now_ms() + HOLD_RECHECK_MS;
+            } else {
+                paused = None;
+                if let Ok(mut state) = shared.lock() {
+                    state.paused = None;
+                }
+                telemetry(
+                    "continuous-trigger",
+                    serde_json::json!({
+                        "pending": pending,
+                        "reason": reason.as_str(),
+                    }),
+                );
+                for source in &sources {
+                    run_source_snapshot(shared, source);
                 }
                 let rpo = shared.lock().map_or(300, |s| s.config.rpo_secs);
                 next_due = now_ms() + rpo * 1_000;
@@ -2909,6 +3001,30 @@ fn start_watchers(
         }
     });
     watchers
+}
+
+/// Start the OS event watchers once if `--watch` was requested or
+/// continuous sync is enabled (#94). Idempotent: an already-started
+/// watcher set stays in place, and enabling continuous sync over IPC
+/// starts watching against the current source list.
+#[cfg(all(any(unix, windows), feature = "watch"))]
+fn ensure_watchers(shared: &Arc<Mutex<Shared>>, watch_flag: bool) {
+    let sources = {
+        let Ok(state) = shared.lock() else {
+            return;
+        };
+        if !state.watchers.is_empty() || !(watch_flag || state.config.continuous.enabled) {
+            return;
+        }
+        state.config.sources.clone()
+    };
+    if sources.is_empty() {
+        return;
+    }
+    let watchers = start_watchers(shared, &sources);
+    if let Ok(mut state) = shared.lock() {
+        state.watchers = watchers;
+    }
 }
 
 fn telemetry(event: &str, value: serde_json::Value) {
@@ -2985,6 +3101,8 @@ mod tests {
             }),
             maintenance: MaintenanceState::load(vault_dir),
             maintenance_gate: Arc::new(Mutex::new(())),
+            #[cfg(all(any(unix, windows), feature = "watch"))]
+            watchers: Vec::new(),
         }))
     }
 
@@ -3184,6 +3302,110 @@ mod tests {
         assert_eq!(value["alerts"].as_array().map(Vec::len), Some(1), "{value}");
         assert_eq!(value["alerts"][0]["kind"], "at_risk", "{value}");
 
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn continuous_sync_trigger_reads_journal_and_config() {
+        let dir = temp_dir("continuous");
+        let shared = test_shared(&dir.join("vault"));
+        {
+            let mut state = shared.lock().expect("lock");
+            state
+                .journal
+                .record(&[dir.join("src/a.txt")])
+                .expect("record");
+            state.last_snapshot_ms = 0;
+            // Disabled by default: pending activity stays idle.
+            assert_eq!(
+                continuous_decision_for_state(&state, now_ms(), 0),
+                ContinuousDecision::Idle
+            );
+            state.config.continuous = ContinuousSyncConfig::from_secs(5);
+            let first = state.journal.first_pending_ms().expect("first change");
+            let last = state.journal.last_pending_ms().expect("last change");
+            assert!(first <= last);
+            assert_eq!(
+                continuous_decision_for_state(&state, last, 0),
+                ContinuousDecision::Wait {
+                    remaining_ms: 5_000
+                }
+            );
+            assert_eq!(
+                continuous_decision_for_state(&state, last + 60_000, 0),
+                ContinuousDecision::Snapshot {
+                    pending: 1,
+                    reason: limnium_core::continuous::ContinuousTriggerReason::Debounced,
+                }
+            );
+            // Draining the journal (a committed snapshot) returns idle.
+            state.journal.drain().expect("drain");
+            assert_eq!(
+                continuous_decision_for_state(&state, last + 60_000, 0),
+                ContinuousDecision::Idle
+            );
+        }
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schedule_set_continuous_config_persists() {
+        let dir = temp_dir("continuous-ipc");
+        let shared = test_shared(&dir.join("vault"));
+        let enabled = ContinuousSyncConfig::from_secs(12);
+        let reply = handle_request(
+            &Request::ScheduleSet {
+                rpo_secs: None,
+                add_source: None,
+                remove_source: None,
+                limits: None,
+                continuous: Some(enabled.clone()),
+            },
+            &shared,
+        );
+        assert!(reply.ok, "{reply:?}");
+        let value = reply.result.expect("result");
+        assert_eq!(value["continuous"]["enabled"], true);
+        assert_eq!(value["continuous"]["debounce_secs"], 12);
+        assert_eq!(
+            DaemonConfig::load(&dir.join("vault"))
+                .expect("load")
+                .continuous,
+            enabled
+        );
+        // Omitted continuous leaves the setting untouched.
+        let reply = handle_request(
+            &Request::ScheduleSet {
+                rpo_secs: Some(600),
+                add_source: None,
+                remove_source: None,
+                limits: None,
+                continuous: None,
+            },
+            &shared,
+        );
+        assert!(reply.ok, "{reply:?}");
+        assert_eq!(shared.lock().expect("lock").config.continuous, enabled);
+        // Disabling persists.
+        let reply = handle_request(
+            &Request::ScheduleSet {
+                rpo_secs: None,
+                add_source: None,
+                remove_source: None,
+                limits: None,
+                continuous: Some(ContinuousSyncConfig::disabled()),
+            },
+            &shared,
+        );
+        assert!(reply.ok, "{reply:?}");
+        assert_eq!(
+            DaemonConfig::load(&dir.join("vault"))
+                .expect("load")
+                .continuous,
+            ContinuousSyncConfig::disabled()
+        );
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);
     }

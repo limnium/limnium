@@ -53,6 +53,8 @@ The deterministic two-Mac acceptance corpus lives in
 ## Where to go next
 
 - [README](../README.md) — quickstart and repository topology.
+- [Exceeding iCloud](icloud.md) — iPhone/iPad backup import, Photos
+  library backup/export, and continuous encrypted sync (#94).
 - [App UX specification](design/app-ux.md) — how the desktop client
   drives the same CLI/daemon operations.
 - [Issue tree](https://github.com/limnium/limnium/issues) — roadmap

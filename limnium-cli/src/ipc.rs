@@ -43,6 +43,9 @@ pub enum Request {
         /// leaves the daemon's current limits untouched.
         #[serde(default)]
         limits: Option<limnium_core::RateLimitConfig>,
+        /// Continuous sync config (#94); omitted leaves it untouched.
+        #[serde(default)]
+        continuous: Option<limnium_core::continuous::ContinuousSyncConfig>,
     },
     Snapshots,
     /// The nested file tree of a snapshot (GUI explorer).
@@ -727,14 +730,17 @@ mod tests {
                 add_source,
                 remove_source,
                 limits,
+                continuous,
             } => {
                 assert_eq!(rpo_secs, Some(900));
                 assert!(add_source.is_none(), "add_source defaults to None");
                 assert!(remove_source.is_none(), "remove_source defaults to None");
                 assert!(limits.is_none(), "limits defaults to None");
+                assert!(continuous.is_none(), "continuous defaults to None");
             }
             other => panic!("expected ScheduleSet, got {other:?}"),
         }
+        let continuous = limnium_core::continuous::ContinuousSyncConfig::from_secs(45);
         let full = Request::ScheduleSet {
             rpo_secs: None,
             add_source: Some("/data".to_string()),
@@ -745,18 +751,23 @@ mod tests {
                 burst_bytes: Some(1024),
                 pause_windows: vec![limnium_core::parse_pause_window("22:00-06:00").unwrap()],
             }),
+            continuous: Some(continuous.clone()),
         };
         let line = serde_json::to_string(&full).expect("serialize");
         assert!(line.contains(r#""cmd":"schedule-set""#), "{line}");
         assert!(line.contains(r#""add_source":"/data""#), "{line}");
         assert!(line.contains(r#""upload_bps":4096"#), "{line}");
+        assert!(line.contains(r#""debounce_secs":45"#), "{line}");
         let back: Request = serde_json::from_str(&line).expect("roundtrip");
         match back {
             Request::ScheduleSet {
-                limits: Some(l), ..
+                limits: Some(l),
+                continuous: Some(c),
+                ..
             } => {
                 assert_eq!(l.upload_bps, Some(4096));
                 assert_eq!(l.pause_windows.len(), 1);
+                assert_eq!(c, continuous);
             }
             other => panic!("expected ScheduleSet with limits, got {other:?}"),
         }

@@ -217,6 +217,8 @@
     "cli.cmd.policy.about": "Das deklarative Richtliniendokument `<vault>/policy.json` validieren, erklären, planen (Was-wäre-wenn) oder migrieren (#114)",
     "cli.cmd.anomalies.about": "Ransomware-/Anomalie-Scan von Snapshot-Deltas, Vorfalls-Snapshot-Pinning, sichere Wiederherstellung und Scan von Wiederherstellungszielen (#115)",
     "cli.cmd.hold.about": "Rechtliche Aufbewahrungen auf Snapshots verwalten (`daemon.json` `retention.hold`)",
-    "cli.cmd.worm.about": "WORM-/Object-Lock-Prüfung und signierte Audit-Chain-Verifikation (#115)"
+    "cli.cmd.worm.about": "WORM-/Object-Lock-Prüfung und signierte Audit-Chain-Verifikation (#115)",
+    "cli.cmd.device.about": "iPhone/iPad-Gerätesicherung: lokale Sicherung prüfen oder importieren; Geräte-Snapshots verifizieren (#94)",
+    "cli.cmd.photos.about": "Fotos-Mediathek (`.photoslibrary`) prüfen, als Snapshot sichern und exportieren (#94)"
   }
 }

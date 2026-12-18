@@ -217,6 +217,8 @@
     "cli.cmd.policy.about": "Validate, explain, plan (what-if), or migrate the declarative policy document `<vault>/policy.json` (#114)",
     "cli.cmd.anomalies.about": "Ransomware / anomaly scan of snapshot deltas, pre-incident snapshot pinning, safe restore, and restore-target scanning (#115)",
     "cli.cmd.hold.about": "Manage legal holds on snapshots (`daemon.json` `retention.hold`)",
-    "cli.cmd.worm.about": "WORM / Object Lock audit and signed audit-chain verification (#115)"
+    "cli.cmd.worm.about": "WORM / Object Lock audit and signed audit-chain verification (#115)",
+    "cli.cmd.device.about": "iPhone/iPad device backup: inspect or import a local backup; verify device snapshots (#94)",
+    "cli.cmd.photos.about": "Inspect, snapshot, and export a Photos library (`.photoslibrary`) (#94)"
   }
 }

@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
+use limnium_core::continuous::ContinuousSyncConfig;
 use limnium_core::vaultkeys::{
     parse_public_key, KeyListing, RecipientIdentity, SigningIdentity, VaultKeyStore,
 };
@@ -223,6 +224,8 @@ pub struct ScheduleUpdate<'a> {
     pub remove_source: Option<&'a Path>,
     pub signing_key: Option<&'a Path>,
     pub identity_key: Option<&'a Path>,
+    /// Continuous sync config (#94); `None` leaves it untouched.
+    pub continuous: Option<ContinuousSyncConfig>,
 }
 
 /// Apply and persist a partial schedule update.
@@ -257,6 +260,10 @@ pub fn apply_schedule_update(
     if let Some(path) = update.identity_key {
         RecipientIdentity::load(path)?;
         config.set_identity_key(Some(path.to_path_buf()));
+    }
+    if let Some(continuous) = &update.continuous {
+        continuous.validate().map_err(VaultError::Corrupt)?;
+        config.set_continuous(continuous.clone());
     }
     let had_remove = update.remove_source.is_some();
     if let Some(remove) = update.remove_source {
@@ -504,6 +511,29 @@ mod tests {
         )
         .expect_err("zero rpo");
         assert!(err.to_string().contains("greater than zero"), "{err}");
+
+        // Continuous sync config persists and can be disabled again.
+        let on = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                continuous: Some(ContinuousSyncConfig::from_secs(15)),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect("continuous on");
+        assert!(on.continuous.enabled);
+        assert_eq!(on.continuous.debounce_secs, 15);
+        let loaded = DaemonConfig::load(&vault).expect("reload continuous");
+        assert_eq!(loaded.continuous.debounce_secs, 15);
+        let off = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                continuous: Some(ContinuousSyncConfig::disabled()),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect("continuous off");
+        assert!(!off.continuous.enabled);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -217,6 +217,8 @@
     "cli.cmd.policy.about": "선언적 정책 문서 `<vault>/policy.json`을 검증, 설명, 계획(what-if) 또는 마이그레이션합니다 (#114)",
     "cli.cmd.anomalies.about": "스냅샷 델타의 랜섬웨어/이상 스캔, 사고 전 스냅샷 고정, 안전한 복원, 복원 대상 스캔 (#115)",
     "cli.cmd.hold.about": "스냅샷에 대한 법적 보존을 관리합니다 (`daemon.json` `retention.hold`)",
-    "cli.cmd.worm.about": "WORM / Object Lock 감사 및 서명된 감사 체인 검증 (#115)"
+    "cli.cmd.worm.about": "WORM / Object Lock 감사 및 서명된 감사 체인 검증 (#115)",
+    "cli.cmd.device.about": "iPhone/iPad 기기 백업: 로컬 백업 검사 또는 가져오기, 기기 스냅샷 검증 (#94)",
+    "cli.cmd.photos.about": "사진 라이브러리(`.photoslibrary`) 검사, 스냅샷, 내보내기 (#94)"
   }
 }

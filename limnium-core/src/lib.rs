@@ -10,6 +10,7 @@ pub mod anomaly;
 pub mod cloud;
 pub mod coldbudget;
 pub mod consolidate;
+pub mod continuous;
 pub mod cost;
 pub mod diagnostics;
 pub mod drill;
@@ -21,9 +22,11 @@ pub mod hydrate;
 mod journal;
 pub mod locator;
 mod lock;
+pub mod mobile_backup;
 mod multihost;
 pub mod notify;
 pub mod parity;
+pub mod photos;
 pub mod pit;
 pub mod policy;
 pub mod por;
@@ -38,6 +41,7 @@ pub mod scrub;
 pub mod search;
 pub mod serve;
 pub mod sigv4;
+pub mod snapshot_verify;
 pub mod space;
 pub mod sparse;
 pub mod tier;
@@ -59,6 +63,11 @@ pub use coldbudget::ColdRestoreBudgetRow;
 pub use consolidate::{
     analyze, merge, reconstruct, AnalyzeReport, ClusterDecision, ExactGroup, FileMember,
     MergePolicy, MergeReport, NearCluster, Provenance, ReconstructEntry, ReconstructPlan,
+};
+pub use continuous::{
+    decide_continuous_snapshot, ContinuousDecision, ContinuousInput, ContinuousSyncConfig,
+    ContinuousTriggerReason, DEFAULT_CONTINUOUS_DEBOUNCE_SECS, DEFAULT_CONTINUOUS_MAX_DELAY_SECS,
+    DEFAULT_CONTINUOUS_MIN_INTERVAL_SECS,
 };
 pub use cost::{
     build_costs_report, estimate_providers, parse_size, rank_replicas, read_cost_usd, route_read,
@@ -83,6 +92,10 @@ pub use locator::{
     LocatorStatsSnapshot, MockDeepArchiveLocator, MockDeepArchiveStats, RestoreJobState,
     RestoreJournal, RestoreJournalEntry, TieredLocator,
 };
+pub use mobile_backup::{
+    import_ios_backup, inspect_ios_backup, IosBackupInfo, IosImportOptions, IosImportReport,
+    DEFAULT_IOS_BACKUP_TAG,
+};
 pub use notify::{
     deliver_record, is_low_space_error, load_alerts, push_alert, redact_webhook_url, save_alerts,
     summarize_webhooks, validate_webhook_url, webhook_body, webhook_payload, AlertEvent, AlertKind,
@@ -91,6 +104,11 @@ pub use notify::{
     WEBHOOK_SCHEMA,
 };
 pub use parity::{ParityCreateReport, RepairReport};
+pub use photos::{
+    backup_photos_library, export_photos, export_photos_with, inspect_photos_library,
+    PhotosBackupOptions, PhotosBackupReport, PhotosExportOptions, PhotosExportReport,
+    PhotosLibraryInfo, DEFAULT_PHOTOS_TAG, NO_EXTENSION,
+};
 pub use pit::{DiffChange, DiffEntry, DiffReport, LsReport, SyncReport};
 pub use policy::{
     migrate_from_vault, resolve_policy, GuardrailEvaluation, PlanOptions, Policy,
@@ -123,6 +141,10 @@ pub use search::{
     SearchHit, SearchKind, SearchQuery, SearchReport,
 };
 pub use serve::{HostConfig, ServeConfig, Server};
+pub use snapshot_verify::{
+    verify_restored_tree, verify_snapshot_from_source, RestoreVerification, VerifyMode,
+    DEFAULT_VERIFY_SAMPLE,
+};
 pub use sparse::{ExportSlab, SparsebundleReport};
 pub use tier::{
     CostEstimate, CostLine, Horizons, RetrievalCostModel, RetrievalPrice, RetrievalTier,

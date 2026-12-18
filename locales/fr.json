@@ -217,6 +217,8 @@
     "cli.cmd.policy.about": "Valide, explique, planifie (simulation) ou migre le document de politique déclarative `<vault>/policy.json` (#114)",
     "cli.cmd.anomalies.about": "Analyse de rançongiciels/anomalies des deltas d'instantanés, épinglage d'instantané pré-incident, restauration sûre et analyse des cibles de restauration (#115)",
     "cli.cmd.hold.about": "Gère les conservations légales sur les instantanés (`daemon.json` `retention.hold`)",
-    "cli.cmd.worm.about": "Audit WORM/Object Lock et vérification signée de la chaîne d'audit (#115)"
+    "cli.cmd.worm.about": "Audit WORM/Object Lock et vérification signée de la chaîne d'audit (#115)",
+    "cli.cmd.device.about": "Sauvegarde d'appareil iPhone/iPad : inspecter ou importer une sauvegarde locale ; vérifier les instantanés de l'appareil (#94)",
+    "cli.cmd.photos.about": "Inspecter, sauvegarder et exporter une photothèque (`.photoslibrary`) (#94)"
   }
 }
