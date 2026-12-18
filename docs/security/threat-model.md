@@ -268,7 +268,7 @@ Secrets in process memory are not locked or zeroized by the product.
   server) in front of it. Clients (`limnium agent` / remote restore)
   accept both `http://` and `https://` endpoints and verify a proxy's
   certificate in-process (rustls + pure-Rust RustCrypto provider +
-  bundled Mozilla roots). Tokens and vault bytes travel in cleartext on
+  OS native trust store). Tokens and vault bytes travel in cleartext on
   the wire when plain `http://` is used; use `https://` to the proxy or
   a private network.
 - **Bearer tokens** are configured per client host in
@@ -335,8 +335,8 @@ Secrets in process memory are not locked or zeroized by the product.
   `Debug` output and error messages name variables/paths only. S3,
   `WebDAV`, and read-only HTTP-range provider clients accept both
   `http://` and `https://`; HTTPS runs in-process over rustls 0.23 with
-  the pure-Rust RustCrypto provider and the bundled Mozilla root store
-  (`webpki-roots`), verifying the endpoint host via SNI/hostname (or IP
+  the pure-Rust RustCrypto provider and the OS native trust store
+  (`rustls-native-certs`), verifying the endpoint host via SNI/hostname (or IP
   SAN) checks. There is no skip-verify switch and no private/enterprise
   CA root override in this pass; plain `http://` remains accepted.
 - **Handling**: prefer `https://` endpoints (verified in-process) or
@@ -521,7 +521,7 @@ CI runners.
 | Key freshness | `vault.key`/`state.json` rollback/replay not authenticated | Offline/immutable key-state backups; future signed state |
 | Daemon IPC | No app-level auth or peer-credential check; same-UID trust | Socket `0600` + `0700` vault dir; never share vault dir across users |
 | `serve` transport | No TLS in-process; token/bytes plaintext on wire | TLS reverse proxy / Tailscale / loopback; constant-time token compare |
-| Provider transport | `serve` itself and the engine `http:` locator are plain HTTP; S3/WebDAV/HTTP-provider clients support in-process HTTPS (rustls + pure-Rust RustCrypto provider + bundled Mozilla roots; no private CA override) | Use `https://` for S3/WebDAV/HTTP providers; TLS proxy for `serve` and the engine `http:` locator; no secrets in `providers.json` |
+| Provider transport | `serve` itself and the engine `http:` locator are plain HTTP; S3/WebDAV/HTTP-provider clients support in-process HTTPS (rustls + pure-Rust RustCrypto provider + OS native trust store) | Use `https://` for S3/WebDAV/HTTP providers; TLS proxy for `serve` and the engine `http:` locator; no secrets in `providers.json` |
 | `serve` authz | Token grants whole served vault within quota; no per-host ACL | Trusted-device model; per-host tokens + quotas; rotate |
 | Provider credentials | References only: S3/WebDAV store env var names / credentials-file path (never values), redacted `Debug`/errors; HTTP range has no auth | Out-of-band env/file with least privilege; never put secrets in `providers.json` |
 | Ransomware / local tampering | Local vault mutable; no local WORM | Offsite append-only `serve`, multi-provider redundancy, Object Lock (operator/provider-enforced) |

@@ -463,8 +463,8 @@ GLACIER|DEEP_ARCHIVE`) use journaled `RestoreObject` + `HeadObject`
 polling before ranged GETs. `https://` endpoints are supported
 in-process: the std HTTP/1.1 stream is wrapped in rustls 0.23 with the
 pure-Rust RustCrypto provider (`rustls-rustcrypto`) and server
-certificates are verified against the bundled Mozilla roots
-(`webpki-roots`) — no C crypto dependency and no skip-verify switch;
+certificates are verified against the OS native trust store
+(`rustls-native-certs`) — no C crypto dependency and no skip-verify switch;
 `http://` remains supported for local proxies/gateways. Details and
 examples: [`docs/providers.md`](docs/providers.md).
 

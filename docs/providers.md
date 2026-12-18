@@ -303,31 +303,30 @@ list/put/ranged-get/head/delete/restore and WebDAV
 PUT/GET/PROPFIND/MKCOL/DELETE), so `https://` changes only the stream
 layer.
 
-- **Server verification**: certificates are verified against the
-  bundled Mozilla root store (`webpki-roots`, pinned at 0.26.7, the last
-  MPL-2.0 release before the CDLA relicense; the `rustls-rustcrypto`
-  0.0.2-alpha pin is the newest release compatible with MSRV 1.85).
-  The endpoint host is used for SNI and hostname/IP verification;
-  invalid server names are rejected at configuration time.
-- **No insecure mode**: there is no skip-verify switch. Private/enterprise
-  CA root stores are not configurable in this pass — use `http://` to a
-  local TLS-terminating proxy/gateway when a private CA is required.
+- **Server verification**: certificates are verified against the OS
+  native trust store via `rustls-native-certs` 0.8.5 (macOS Keychain,
+  Linux CA directories, Windows SChannel store) — no bundled root list
+  and no CDLA-licensed root data. The endpoint host is used for SNI and
+  hostname/IP verification; invalid server names are rejected at
+  configuration time. Private/enterprise CAs work by installing them in
+  the OS trust store.
+- **No insecure mode**: there is no skip-verify switch.
 - **`http://` stays supported** for local proxies/gateways and private
   networks, unchanged from before.
 - A failed TLS handshake (unknown issuer, wrong host, expired cert) is
   reported as a transport error and is not retried.
 
 The pinned versions are deliberate: `rustls-rustcrypto` 0.1.0-pre.0
-declares MSRV 1.87, and `webpki-roots` 0.26.8+/1.x relicense to
-CDLA-Permissive-2.0, which is outside `deny.toml`'s allow list.
+replaces the vulnerable `rsa 0.9`/`webpki 0.102` dependencies of the
+older 0.0.2-alpha provider and compiles on MSRV 1.85 (CI-verified);
+`rustls` and `rustls-native-certs` are pinned exact.
 
 The opt-in AI model endpoint (`limnium ai config`, see
 [`docs/ai.md`](ai.md)) follows the same rules: `http://` is accepted for
 loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) or with an explicit
-`allow_insecure_http` opt-in for a trusted LAN server, `https://`
-validates and stores but surfaces the same in-process TLS gap at call
-time, and credentials are stored only as `env:VAR` / `file:PATH`
-references resolved in memory at call time.
+`allow_insecure_http` opt-in for a trusted LAN server, `https://` uses
+the same in-process TLS client, and credentials are stored only as
+`env:VAR` / `file:PATH` references resolved in memory at call time.
 
 ## WebDAV provider (#105)
 
