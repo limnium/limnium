@@ -61,7 +61,7 @@ temp+fsync+rename):
 
 * `http://localhost`, `http://127.0.0.1`, `http://[::1]` — allowed by
   default (local model servers).
-* `https://<any host>` — stored and validated; see the TLS gap below.
+* `https://<any host>` — supported in-process via the pure-Rust TLS client (see below).
 * Plain `http://` to any other host — **refused** unless
   `limnium ai config --allow-insecure-http` is set explicitly (trusted
   LAN model server). Turn it back off with `--no-allow-insecure-http`.
@@ -101,15 +101,16 @@ limnium ai config --endpoint http://127.0.0.1:8080/v1/chat/completions \
   --model my-model --key-env MY_GATEWAY_TOKEN
 ```
 
-### TLS gap (honest status)
+### HTTPS / TLS
 
-`limnium-core`'s HTTP client is std-only and has no in-process TLS (same
-constraint as providers; see [`docs/providers.md`](providers.md)). An
-`https://` endpoint validates and stores, and the HTTP layer reports a
-clear error at call time telling you to put a local TLS-terminating
-proxy in front and point `endpoint` at `http://127.0.0.1:<port>` (or to
-run a local model server). Plain `http://` to a remote host is refused
-unless explicitly opted in.
+`limnium-core` now ships an in-process pure-Rust TLS client (rustls 0.23
+with the RustCrypto provider, Mozilla roots via `webpki-roots`, no C or
+assembly; see [`docs/providers.md`](providers.md)). Remote OpenAI-
+compatible endpoints (`https://api.openai.com/...`, gateways) work
+directly: full certificate + hostname verification with no skip-verify
+switch, and no plaintext fallback. Local model servers stay on loopback
+`http://`; plain `http://` to a remote host is refused unless explicitly
+opted in with `--allow-insecure-http`.
 
 ## Commands
 
@@ -295,9 +296,6 @@ when `status: "failed"`; `ai organize undo` fails when
 
 ## Residual gaps (honest)
 
-* No in-process TLS: `https://` endpoints need a local TLS-terminating
-  proxy (or a local model server) until the HTTP client gains a
-  pure-Rust TLS path.
 * No streaming, conversation history, or multi-request tool loops;
   one prompt in, one structured answer out.
 * No GUI surface yet; commands are CLI/IPC-drivable only (not wired into

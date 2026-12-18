@@ -178,8 +178,8 @@ fn is_loopback_host(host: &str) -> bool {
 
 /// Validate an `OpenAI`-compatible endpoint URL.
 ///
-/// `https://` is accepted for any host (stored and validated; the HTTP
-/// layer reports the in-process TLS gap at call time). Plain `http://`
+/// `https://` is accepted for any host and served by the in-process
+/// pure-Rust TLS client. Plain `http://`
 /// is accepted only for loopback hosts (`localhost`, `127.0.0.1`,
 /// `[::1]`) unless `allow_insecure_http` is explicitly set for a
 /// trusted LAN endpoint. URL userinfo is refused so credentials never
