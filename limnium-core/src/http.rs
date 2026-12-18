@@ -96,6 +96,12 @@ impl Endpoint {
     pub fn has_base_path(&self) -> bool {
         !self.base_path.is_empty()
     }
+
+    /// The endpoint's path prefix (empty when none, no trailing slash).
+    #[must_use]
+    pub fn base_path(&self) -> &str {
+        &self.base_path
+    }
 }
 
 fn parse_authority(authority: &str) -> Result<(String, u16)> {

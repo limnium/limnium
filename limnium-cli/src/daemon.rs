@@ -577,6 +577,109 @@ fn handle_cloud_sync_schedule(
     }
 }
 
+/// Configured providers, counters, egress ledger, and the daemon's
+/// cloud-sync schedule (#90 GUI Settings / `limnium --daemon provider
+/// list`).
+fn handle_provider_list(shared: &Arc<Mutex<Shared>>) -> Reply {
+    let cloud_sync = match shared.lock() {
+        Ok(state) => state.config.cloud_sync.clone(),
+        Err(_) => return Reply::err("daemon state poisoned"),
+    };
+    with_vault_json(shared, |vault| {
+        let config = vault.provider_config().map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({
+            "providers": config.providers,
+            "allow_archive": config.allow_archive,
+            "limits": config.limits,
+            "stats": vault.provider_stats(),
+            "egress": vault.provider_ledger(),
+            "cloud_sync": cloud_sync,
+        }))
+    })
+}
+
+/// Add or replace one provider endpoint in `providers.json` (#90).
+fn handle_provider_set(
+    shared: &Arc<Mutex<Shared>>,
+    endpoint: &limnium_core::provider_route::ProviderEndpoint,
+    allow_archive: bool,
+) -> Reply {
+    let endpoint = endpoint.clone();
+    with_vault_json(shared, |vault| {
+        let config = limnium_core::cloud::set_provider_endpoint(vault, endpoint, allow_archive)
+            .map_err(|error| error.to_string())?;
+        serde_json::to_value(&config).map_err(|error| error.to_string())
+    })
+}
+
+/// Remove one provider endpoint from `providers.json` (#90).
+fn handle_provider_remove(shared: &Arc<Mutex<Shared>>, id: &str) -> Reply {
+    with_vault_json(shared, |vault| {
+        let config = limnium_core::cloud::remove_provider_endpoint(vault, id)
+            .map_err(|error| error.to_string())?;
+        serde_json::to_value(&config).map_err(|error| error.to_string())
+    })
+}
+
+fn configured_endpoint(
+    shared: &Arc<Mutex<Shared>>,
+    id: &str,
+) -> Result<(PathBuf, limnium_core::provider_route::ProviderEndpoint), Reply> {
+    let vault_dir = match shared.lock() {
+        Ok(state) => state.vault_dir.clone(),
+        Err(_) => return Err(Reply::err("daemon state poisoned")),
+    };
+    let config = limnium_core::provider_route::ProviderConfig::load(&vault_dir)
+        .map_err(|error| Reply::err(format!("provider config: {error}")))?;
+    config
+        .validate()
+        .map_err(|error| Reply::err(format!("provider config: {error}")))?;
+    let endpoint = config.endpoint(id).cloned().ok_or_else(|| {
+        Reply::err(format!(
+            "provider `{id}` is not configured in providers.json"
+        ))
+    })?;
+    Ok((vault_dir, endpoint))
+}
+
+/// Test connectivity and credentials for a configured provider (#90).
+fn handle_provider_test(shared: &Arc<Mutex<Shared>>, id: &str, write_probe: bool) -> Reply {
+    let (vault_dir, endpoint) = match configured_endpoint(shared, id) {
+        Ok(found) => found,
+        Err(reply) => return reply,
+    };
+    match limnium_core::cloud::test_provider_endpoint(&vault_dir, &endpoint, write_probe) {
+        Ok(report) => match serde_json::to_value(&report) {
+            Ok(value) => Reply::ok(value),
+            Err(error) => Reply::err(error.to_string()),
+        },
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
+/// Validate/bootstrap a provider's bucket/collection layout (#90).
+fn handle_provider_bootstrap(shared: &Arc<Mutex<Shared>>, id: &str, create_bucket: bool) -> Reply {
+    let (vault_dir, endpoint) = match configured_endpoint(shared, id) {
+        Ok(found) => found,
+        Err(reply) => return reply,
+    };
+    match limnium_core::cloud::bootstrap_provider(&vault_dir, &endpoint, create_bucket) {
+        Ok(report) => {
+            if !report.layout_ok {
+                return Reply::err(format!(
+                    "layout validation failed for provider `{id}`: {}",
+                    report.warnings.join("; ")
+                ));
+            }
+            match serde_json::to_value(&report) {
+                Ok(value) => Reply::ok(value),
+                Err(error) => Reply::err(error.to_string()),
+            }
+        }
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
 /// Scheduled cloud sync after a successful snapshot (+ retention
 /// prune). Never holds the outer `Shared` lock while taking the vault
 /// lock.
@@ -861,6 +964,16 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             resume.unwrap_or(true),
             allow_archive.unwrap_or(false),
         ),
+        Request::ProviderList => handle_provider_list(shared),
+        Request::ProviderSet {
+            endpoint,
+            allow_archive,
+        } => handle_provider_set(shared, endpoint, *allow_archive),
+        Request::ProviderRemove { id } => handle_provider_remove(shared, id),
+        Request::ProviderTest { id, write_probe } => handle_provider_test(shared, id, *write_probe),
+        Request::ProviderBootstrap { id, create_bucket } => {
+            handle_provider_bootstrap(shared, id, *create_bucket)
+        }
         Request::Verify { .. } => {
             with_vault_json(shared, |vault| verify_request_value(vault, request))
         }

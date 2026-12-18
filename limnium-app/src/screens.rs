@@ -2,6 +2,7 @@
 //! docs/design/app-ux.md, fed by a `VaultClient` (`MockClient` today).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use gpui::{
@@ -16,9 +17,10 @@ use crate::geometry::{
     fmt_bytes, fmt_count, reduction_ratio, timeline_layout, truncate_to_width,
 };
 use crate::model::{
-    expand_home, rpo_literal, Decisions, DrillRequest, Health, NodeKind, Outcome, Policy,
-    PolicyInfo, Provenance, RestoreListing, ReviewCluster, ReviewSummary, Screen, Settings,
-    SnapshotInfo, TreeNode, Variant, VaultClient, VaultStatus, RPO_CHOICES,
+    expand_home, rpo_literal, CloudSyncScheduleUpdate, Decisions, DrillRequest, Health, NodeKind,
+    Outcome, Policy, PolicyInfo, Provenance, ProviderField, ProviderForm, ProviderKind,
+    RestoreListing, ReviewCluster, ReviewSummary, Screen, Settings, SnapshotInfo, TreeNode,
+    Variant, VaultClient, VaultStatus, RPO_CHOICES,
 };
 use crate::onboarding::{
     finish_onboarding, probe_vault, reopen_onboarding, should_show_onboarding, skip_onboarding,
@@ -117,6 +119,11 @@ pub struct LimniumApp {
     /// Alert webhook URL input (Settings → Alerts).
     webhook_input: String,
     webhook_focus: FocusHandle,
+    /// Settings → Providers setup form state (#90).
+    provider_form: ProviderForm,
+    provider_editing: bool,
+    provider_active_field: ProviderField,
+    provider_focus: FocusHandle,
     /// Shared text-input focus for the onboarding wizard.
     wizard_focus: FocusHandle,
     /// Diagnostics panel cache (#107): collected on first Settings open
@@ -204,6 +211,7 @@ impl LimniumApp {
         let nav_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let source_focus = cx.focus_handle().tab_stop(true);
         let webhook_focus = cx.focus_handle().tab_stop(true);
+        let provider_focus = cx.focus_handle().tab_stop(true);
         let wizard_focus = cx.focus_handle().tab_stop(true);
         let restore_dest_focus = cx.focus_handle().tab_stop(true);
         let search_focus = cx.focus_handle().tab_stop(true);
@@ -240,6 +248,10 @@ impl LimniumApp {
             source_focus,
             webhook_input: String::new(),
             webhook_focus,
+            provider_form: ProviderForm::default(),
+            provider_editing: false,
+            provider_active_field: ProviderField::Id,
+            provider_focus,
             wizard_focus,
             diag_panel: None,
             diag_attempted: false,
@@ -7757,6 +7769,7 @@ impl LimniumApp {
         .child(self.settings_sources_card(&settings, cx))
         .child(Self::settings_providers_card(&settings, self.locale))
         .child(self.settings_language_card(cx))
+        .child(self.settings_provider_setup_card(cx))
         .child(self.settings_alerts_card(cx))
         .child(Self::settings_updates_card(cx))
         .child(self.settings_keys_card())
@@ -8210,6 +8223,786 @@ impl LimniumApp {
             i18n_keys::SETTINGS_COLD_RESTORE_CLI,
             &[("usd", &format!("{:.2}", settings.cold_restore_per_tb_usd))],
         )))
+    }
+
+    // ----- Settings: provider setup (#90, #105) ------------------------
+
+    fn provider_text_field(
+        &mut self,
+        cx: &mut Context<Self>,
+        field: ProviderField,
+        label: &str,
+        placeholder: &str,
+    ) -> Div {
+        let value = self.provider_form.field(field).to_string();
+        let active = self.provider_active_field == field;
+        let focus = self.provider_focus.clone();
+        let focus_click = focus.clone();
+        let field_text = if value.is_empty() {
+            placeholder.to_string()
+        } else {
+            value.clone()
+        };
+        let input = div()
+            .id(SharedString::from(format!(
+                "provider-field-{}",
+                provider_field_key(field)
+            )))
+            .track_focus(&focus)
+            .cursor(CursorStyle::IBeam)
+            .flex_grow()
+            .min_h(px(MIN_HIT))
+            .rounded_lg()
+            .px_3()
+            .py(px(7.))
+            .text_size(px(12.))
+            .bg(BG)
+            .border_1()
+            .border_color(if active { ACCENT } else { BORDER_HI })
+            .text_color(if value.is_empty() { FG_FAINT } else { FG })
+            .focus(|s| s.border_color(ACCENT))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.provider_active_field = field;
+                window.focus(&focus_click);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(Self::on_provider_key))
+            .child(field_text);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_grow()
+            .min_w(px(220.))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(FG_FAINT)
+                    .child(label.to_string()),
+            )
+            .child(input)
+    }
+
+    fn on_provider_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        let field = self.provider_active_field;
+        let current = self.provider_form.field(field).to_string();
+        match edit_path_input(
+            &current,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                *self.provider_form.field_mut(field) = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                self.submit_provider();
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
+        }
+    }
+
+    fn submit_provider(&mut self) {
+        match self.provider_form.build_endpoint() {
+            Ok(endpoint) => {
+                let allow_archive = self.provider_form.allow_archive;
+                let outcome = self.client.save_provider(&endpoint, allow_archive);
+                let ok = outcome.as_ref().is_some_and(|outcome| outcome.ok);
+                self.toast = Some(
+                    outcome_message(
+                        outcome,
+                        "Sample data — connect limniumd to configure providers",
+                    )
+                    .into(),
+                );
+                if ok {
+                    self.provider_editing = false;
+                    self.provider_form = ProviderForm::default();
+                    self.provider_active_field = ProviderField::Id;
+                }
+            }
+            Err(error) => {
+                self.toast = Some(format!("Provider form: {error}").into());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn settings_provider_setup_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let offline = self.client.offline();
+        let view = self.client.providers_view();
+        let mut card = Self::panel("Provider setup");
+        card = card.child(Self::hint(
+            "Add, edit, test, bootstrap, and sync cloud/NAS providers over limniumd IPC. \
+             Credentials are environment-variable names or a credentials-file path only — \
+             raw secrets are never stored or sent over IPC."
+                .to_string(),
+        ));
+        if offline {
+            card = card.child(Self::hint(
+                "Sample data — limniumd is offline; provider setup needs a running daemon."
+                    .to_string(),
+            ));
+        }
+
+        let schedule = view.cloud_sync.clone();
+        let schedule_enabled = schedule.as_ref().is_some_and(|schedule| schedule.enabled);
+        let schedule_line = match &schedule {
+            Some(schedule) if schedule.enabled => {
+                let providers = if schedule.providers.is_empty() {
+                    "none".to_string()
+                } else {
+                    schedule.providers.join(", ")
+                };
+                let caps = match (schedule.max_objects_per_run, schedule.bytes_per_second) {
+                    (Some(max), Some(rate)) => format!(" · max {max} objects/run · {rate} B/s"),
+                    (Some(max), None) => format!(" · max {max} objects/run"),
+                    (None, Some(rate)) => format!(" · {rate} B/s"),
+                    (None, None) => String::new(),
+                };
+                format!("Scheduled cloud sync: on after snapshots · providers {providers}{caps}")
+            }
+            _ => "Scheduled cloud sync: off".to_string(),
+        };
+        let mut schedule_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(dot(if schedule_enabled { OK } else { FG_MUTED }, 8.))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(FG_SOFT)
+                    .child(schedule_line),
+            );
+        let all_ids: Vec<String> = view
+            .providers
+            .iter()
+            .map(|entry| entry.id().to_string())
+            .collect();
+        let all_ids_sync = all_ids.clone();
+        let allow_archive = view.allow_archive;
+        schedule_row = schedule_row.child(Self::button(
+            cx,
+            "provider-sync-all",
+            "Sync all now",
+            ACCENT,
+            BG,
+            move |this, _, _, cx| {
+                let outcome =
+                    this.client
+                        .cloud_sync(false, &all_ids_sync, true, allow_archive, None);
+                this.toast = Some(
+                    outcome_message(outcome, "Sample data — connect limniumd to sync providers")
+                        .into(),
+                );
+                cx.notify();
+            },
+        ));
+        let all_ids_dry = all_ids.clone();
+        schedule_row = schedule_row.child(Self::button(
+            cx,
+            "provider-dry-run-all",
+            "Dry run all",
+            MUTED,
+            FG,
+            move |this, _, _, cx| {
+                let outcome = this
+                    .client
+                    .cloud_sync(true, &all_ids_dry, true, allow_archive, None);
+                this.toast = Some(
+                    outcome_message(outcome, "Sample data — connect limniumd to preview sync")
+                        .into(),
+                );
+                cx.notify();
+            },
+        ));
+        if schedule_enabled {
+            schedule_row = schedule_row.child(Self::button(
+                cx,
+                "provider-schedule-off",
+                "Disable schedule",
+                MUTED,
+                FG,
+                |this, _, _, cx| {
+                    let update = CloudSyncScheduleUpdate::default();
+                    let outcome = this.client.set_cloud_sync_schedule(&update);
+                    this.toast = Some(
+                        outcome_message(
+                            outcome,
+                            "Sample data — connect limniumd to change the schedule",
+                        )
+                        .into(),
+                    );
+                    cx.notify();
+                },
+            ));
+        }
+        card = card.child(schedule_row);
+
+        if view.providers.is_empty() {
+            card = card.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(FG_MUTED)
+                    .child("no providers configured — add one below"),
+            );
+        }
+        for entry in &view.providers {
+            let id = entry.id().to_string();
+            let endpoint = entry.endpoint.clone();
+            let stats = view.stats.get(&id).cloned().unwrap_or_default();
+            let scheduled =
+                schedule_enabled && schedule.as_ref().is_some_and(|s| s.providers.contains(&id));
+            let mut meta = format!("{} · {}", entry.kind, entry.location);
+            if !entry.detail.is_empty() {
+                let _ = write!(meta, " · {}", entry.detail);
+            }
+            if !entry.credential_summary.is_empty() {
+                let _ = write!(meta, " · creds {}", entry.credential_summary);
+            }
+            if endpoint.latency_ms > 0 {
+                let _ = write!(meta, " · {} ms", endpoint.latency_ms);
+            }
+            let stats_line = format!(
+                "{} uploaded ({}), {} read ({}), {} failure(s) · scheduled {}",
+                stats.objects_written,
+                fmt_bytes(stats.bytes_written),
+                stats.requests,
+                fmt_bytes(stats.bytes_fetched),
+                stats.failures,
+                if scheduled { "yes" } else { "no" },
+            );
+
+            let edit_id = id.clone();
+            let test_id = id.clone();
+            let probe_id = id.clone();
+            let bootstrap_id = id.clone();
+            let sync_id = id.clone();
+            let schedule_id = id.clone();
+            let schedule_existing = schedule.clone();
+            let remove_id = id.clone();
+            let allow_archive_row = allow_archive;
+
+            let mut buttons = div().flex().flex_wrap().items_center().gap_2();
+            buttons = buttons
+                .child(Self::button(
+                    cx,
+                    SharedString::from(format!("provider-edit-{edit_id}")),
+                    "Edit",
+                    MUTED,
+                    FG,
+                    move |this, _, _, cx| {
+                        this.provider_form = ProviderForm::from_endpoint(&endpoint);
+                        this.provider_editing = true;
+                        this.provider_active_field = ProviderField::Id;
+                        this.toast = Some(
+                            format!("Editing provider `{edit_id}` — update fields and save").into(),
+                        );
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    SharedString::from(format!("provider-test-{test_id}")),
+                    "Test",
+                    MUTED,
+                    FG,
+                    move |this, _, _, cx| {
+                        let outcome = this.client.test_provider(&test_id, false);
+                        this.toast = Some(
+                            outcome_message(
+                                outcome,
+                                "Sample data — connect limniumd to test providers",
+                            )
+                            .into(),
+                        );
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    SharedString::from(format!("provider-probe-{probe_id}")),
+                    "Test + write probe",
+                    MUTED,
+                    FG,
+                    move |this, _, _, cx| {
+                        let outcome = this.client.test_provider(&probe_id, true);
+                        this.toast = Some(
+                            outcome_message(
+                                outcome,
+                                "Sample data — connect limniumd to test providers",
+                            )
+                            .into(),
+                        );
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    SharedString::from(format!("provider-bootstrap-{bootstrap_id}")),
+                    "Bootstrap",
+                    MUTED,
+                    FG,
+                    move |this, _, _, cx| {
+                        let outcome = this.client.bootstrap_provider(&bootstrap_id, true);
+                        this.toast = Some(
+                            outcome_message(
+                                outcome,
+                                "Sample data — connect limniumd to bootstrap providers",
+                            )
+                            .into(),
+                        );
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    SharedString::from(format!("provider-sync-{sync_id}")),
+                    "Sync now",
+                    ACCENT,
+                    BG,
+                    move |this, _, _, cx| {
+                        let outcome = this.client.cloud_sync(
+                            false,
+                            std::slice::from_ref(&sync_id),
+                            true,
+                            allow_archive_row,
+                            None,
+                        );
+                        this.toast = Some(
+                            outcome_message(
+                                outcome,
+                                "Sample data — connect limniumd to sync providers",
+                            )
+                            .into(),
+                        );
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    SharedString::from(format!("provider-schedule-{schedule_id}")),
+                    if scheduled { "Unschedule" } else { "Schedule" },
+                    MUTED,
+                    FG,
+                    move |this, _, _, cx| {
+                        let mut update = if scheduled {
+                            let mut base = schedule_existing
+                                .as_ref()
+                                .map(CloudSyncScheduleUpdate::from_schedule)
+                                .unwrap_or_default();
+                            base.providers.retain(|provider| provider != &schedule_id);
+                            if base.providers.is_empty() {
+                                base.enabled = false;
+                            }
+                            base
+                        } else {
+                            let mut base = schedule_existing
+                                .as_ref()
+                                .filter(|existing| existing.enabled)
+                                .map_or_else(
+                                    || CloudSyncScheduleUpdate {
+                                        enabled: true,
+                                        providers: Vec::new(),
+                                        max_objects_per_run: None,
+                                        bytes_per_second: None,
+                                        resume: true,
+                                        allow_archive: allow_archive_row,
+                                    },
+                                    CloudSyncScheduleUpdate::from_schedule,
+                                );
+                            if !base.providers.contains(&schedule_id) {
+                                base.providers.push(schedule_id.clone());
+                            }
+                            base.enabled = true;
+                            base
+                        };
+                        if update.providers.is_empty() {
+                            update.enabled = false;
+                        }
+                        let outcome = this.client.set_cloud_sync_schedule(&update);
+                        this.toast = Some(
+                            outcome_message(
+                                outcome,
+                                "Sample data — connect limniumd to change the schedule",
+                            )
+                            .into(),
+                        );
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    SharedString::from(format!("provider-remove-{remove_id}")),
+                    "Remove",
+                    DANGER,
+                    FG,
+                    move |this, _, _, cx| {
+                        let outcome = this.client.remove_provider(&remove_id);
+                        this.toast = Some(
+                            outcome_message(
+                                outcome,
+                                "Sample data — connect limniumd to configure providers",
+                            )
+                            .into(),
+                        );
+                        cx.notify();
+                    },
+                ));
+
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .rounded_lg()
+                    .px_4()
+                    .py_3()
+                    .bg(dim(BG, 0.4))
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(FG)
+                                    .child(id.clone()),
+                            )
+                            .child(Self::chip(&entry.kind, ACCENT))
+                            .child(div().text_size(px(11.5)).text_color(FG_MUTED).child(meta)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(FG_FAINT)
+                            .child(stats_line),
+                    )
+                    .child(buttons),
+            );
+        }
+
+        // Add/edit form.
+        card = card.child(Self::section_label(if self.provider_editing {
+            "EDIT PROVIDER"
+        } else {
+            "ADD PROVIDER"
+        }));
+        let mut kinds_row = div().flex().flex_wrap().items_center().gap_2();
+        for kind in ProviderKind::ALL {
+            let selected = self.provider_form.kind == kind;
+            kinds_row = kinds_row.child(
+                div()
+                    .id(SharedString::from(format!("provider-kind-{}", kind.key())))
+                    .focusable()
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .rounded_full()
+                    .px_3()
+                    .py(px(6.))
+                    .min_h(px(MIN_HIT))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+                    .border_1()
+                    .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
+                    .text_color(if selected { FG } else { FG_MUTED })
+                    .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
+                    .focus(|s| s.border_color(ACCENT).text_color(FG))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.provider_form.kind = kind;
+                        cx.notify();
+                    }))
+                    .child(kind.label()),
+            );
+        }
+        card = card.child(kinds_row);
+
+        let kind = self.provider_form.kind;
+        let mut form_rows: Vec<Div> = Vec::new();
+        let id_field = self.provider_text_field(cx, ProviderField::Id, "Provider id", "b2");
+        match kind {
+            ProviderKind::LocalDir => {
+                let path = self.provider_text_field(
+                    cx,
+                    ProviderField::Path,
+                    "Local directory root",
+                    "/mnt/provider/slabs",
+                );
+                form_rows.push(div().flex().flex_wrap().gap_3().child(id_field).child(path));
+            }
+            ProviderKind::Http => {
+                let url = self.provider_text_field(
+                    cx,
+                    ProviderField::BaseUrl,
+                    "HTTP range base URL",
+                    "http://127.0.0.1:8080/slabs",
+                );
+                form_rows.push(div().flex().flex_wrap().gap_3().child(id_field).child(url));
+            }
+            ProviderKind::S3 => {
+                let endpoint = self.provider_text_field(
+                    cx,
+                    ProviderField::Endpoint,
+                    "S3 endpoint URL",
+                    "http://127.0.0.1:9000",
+                );
+                let bucket = self.provider_text_field(
+                    cx,
+                    ProviderField::Bucket,
+                    "Bucket",
+                    "limnium-backups",
+                );
+                let prefix =
+                    self.provider_text_field(cx, ProviderField::Prefix, "Key prefix", "slabs/");
+                let region =
+                    self.provider_text_field(cx, ProviderField::Region, "Region", "us-east-1");
+                let access_env = self.provider_text_field(
+                    cx,
+                    ProviderField::AccessKeyEnv,
+                    "Access key env var",
+                    "AWS_ACCESS_KEY_ID",
+                );
+                let secret_env = self.provider_text_field(
+                    cx,
+                    ProviderField::SecretKeyEnv,
+                    "Secret key env var",
+                    "AWS_SECRET_ACCESS_KEY",
+                );
+                let session_env = self.provider_text_field(
+                    cx,
+                    ProviderField::SessionTokenEnv,
+                    "Session token env var (optional)",
+                    "",
+                );
+                let creds_file = self.provider_text_field(
+                    cx,
+                    ProviderField::CredentialsFile,
+                    "Credentials file path (optional)",
+                    "~/.aws/credentials",
+                );
+                let creds_profile = self.provider_text_field(
+                    cx,
+                    ProviderField::CredentialsProfile,
+                    "Credentials profile (optional)",
+                    "default",
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(id_field)
+                        .child(endpoint)
+                        .child(bucket)
+                        .child(prefix)
+                        .child(region),
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(access_env)
+                        .child(secret_env)
+                        .child(session_env),
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(creds_file)
+                        .child(creds_profile),
+                );
+            }
+            ProviderKind::WebDav => {
+                let endpoint = self.provider_text_field(
+                    cx,
+                    ProviderField::Endpoint,
+                    "WebDAV endpoint URL",
+                    "http://127.0.0.1:8080/dav",
+                );
+                let prefix = self.provider_text_field(
+                    cx,
+                    ProviderField::Prefix,
+                    "Key prefix",
+                    "limnium/slabs/",
+                );
+                let user_env = self.provider_text_field(
+                    cx,
+                    ProviderField::UsernameEnv,
+                    "Username env var",
+                    "WEBDAV_USERNAME",
+                );
+                let pass_env = self.provider_text_field(
+                    cx,
+                    ProviderField::PasswordEnv,
+                    "Password env var",
+                    "WEBDAV_PASSWORD",
+                );
+                let creds_file = self.provider_text_field(
+                    cx,
+                    ProviderField::CredentialsFile,
+                    "Credentials file path (optional)",
+                    "~/.config/limnium/webdav.credentials",
+                );
+                let creds_profile = self.provider_text_field(
+                    cx,
+                    ProviderField::CredentialsProfile,
+                    "Credentials profile (optional)",
+                    "default",
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(id_field)
+                        .child(endpoint)
+                        .child(prefix),
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(user_env)
+                        .child(pass_env),
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(creds_file)
+                        .child(creds_profile),
+                );
+            }
+        }
+        let latency =
+            self.provider_text_field(cx, ProviderField::LatencyMs, "Tie-break latency (ms)", "0");
+        form_rows.push(div().flex().flex_wrap().gap_3().child(latency));
+
+        for row in form_rows {
+            card = card.child(row);
+        }
+
+        // Storage class + allow archive controls.
+        let mut class_row = div().flex().flex_wrap().items_center().gap_2();
+        for (label, value) in [
+            ("Default tier", ""),
+            ("Hot", "hot"),
+            ("Warm", "warm"),
+            ("Cold", "cold"),
+        ] {
+            let selected = self.provider_form.storage_class == value;
+            let stored = value.to_string();
+            class_row = class_row.child(
+                div()
+                    .id(SharedString::from(format!("provider-class-{label}")))
+                    .focusable()
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .rounded_full()
+                    .px_3()
+                    .py(px(5.))
+                    .min_h(px(MIN_HIT))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+                    .border_1()
+                    .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
+                    .text_color(if selected { FG } else { FG_MUTED })
+                    .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
+                    .focus(|s| s.border_color(ACCENT).text_color(FG))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.provider_form.storage_class.clone_from(&stored);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        let allow_label = if self.provider_form.allow_archive {
+            "Allow cold replicas: on"
+        } else {
+            "Allow cold replicas: off"
+        };
+        class_row = class_row.child(Self::button(
+            cx,
+            "provider-allow-archive",
+            allow_label,
+            MUTED,
+            FG,
+            |this, _, _, cx| {
+                this.provider_form.allow_archive = !this.provider_form.allow_archive;
+                cx.notify();
+            },
+        ));
+        card = card.child(class_row);
+
+        let selected_id = self.provider_form.id.trim().to_string();
+        let mut action_row = div().flex().items_center().gap_2();
+        action_row = action_row.child(Self::button(
+            cx,
+            "provider-save",
+            if self.provider_editing {
+                "Save changes"
+            } else {
+                "Add provider"
+            },
+            ACCENT,
+            BG,
+            |this, _, _, cx| {
+                this.submit_provider();
+                cx.notify();
+            },
+        ));
+        action_row = action_row.child(Self::button(
+            cx,
+            "provider-form-clear",
+            "Clear",
+            MUTED,
+            FG,
+            |this, _, _, cx| {
+                this.provider_form = ProviderForm::default();
+                this.provider_editing = false;
+                this.provider_active_field = ProviderField::Id;
+                cx.notify();
+            },
+        ));
+        if !selected_id.is_empty() {
+            action_row = action_row.child(Self::hint(format!(
+                "Editing/saving provider id `{selected_id}` replaces any existing endpoint with that id"
+            )));
+        }
+        card = card.child(action_row);
+        card.child(Self::hint(
+            "CLI: limnium provider add --webdav-url … · provider test/bootstrap/sync · \
+             limnium schedule --cloud-sync-providers …"
+                .to_string(),
+        ))
     }
 
     fn settings_daemon_card(settings: &Settings, offline: bool, locale: Locale) -> Div {
@@ -9180,6 +9973,26 @@ fn cold_preview_line(cold_bytes: u64, per_tb_usd: f64, cold_time: &str) -> Strin
             "{} on the cold tier — ~${cost_usd:.2} to restore, {cold_time}",
             fmt_bytes(cold_bytes)
         )
+    }
+}
+
+fn provider_field_key(field: ProviderField) -> &'static str {
+    match field {
+        ProviderField::Id => "id",
+        ProviderField::Path => "path",
+        ProviderField::BaseUrl => "base-url",
+        ProviderField::Endpoint => "endpoint",
+        ProviderField::Bucket => "bucket",
+        ProviderField::Prefix => "prefix",
+        ProviderField::Region => "region",
+        ProviderField::AccessKeyEnv => "access-key-env",
+        ProviderField::SecretKeyEnv => "secret-key-env",
+        ProviderField::SessionTokenEnv => "session-token-env",
+        ProviderField::UsernameEnv => "username-env",
+        ProviderField::PasswordEnv => "password-env",
+        ProviderField::CredentialsFile => "credentials-file",
+        ProviderField::CredentialsProfile => "credentials-profile",
+        ProviderField::LatencyMs => "latency-ms",
     }
 }
 

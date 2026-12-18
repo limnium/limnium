@@ -224,11 +224,12 @@ Evaluated setups and their status:
 
 | Setup | Status | Notes |
 |---|---|---|
-| WebDAV **read bridge** (`serve --webdav`) | **Supported + tested** | Read-only snapshot/version browsing, ranges, Finder/curl; refused writes. No WebDAV *client* push target is implemented. |
+| WebDAV **read bridge** (`serve --webdav`) | **Supported + tested** | Read-only snapshot/version browsing, ranges, Finder/curl; refused writes. |
+| WebDAV **provider target** (`provider add --webdav-url`, #105) | **Supported + tested** | Opt-in client push target: Basic auth from env/file refs (redacted), `PUT`/ranged `GET`/`HEAD`/`DELETE`, `PROPFIND` listing with `HEAD` probe fallback, `MKCOL` bootstrap, retries; see [`providers.md`](providers.md#webdav-provider-105). |
 | Remote agent → `limnium serve` over HTTP | **Supported + tested** | The existing append-only serve protocol (`/slabs`, `/manifests`, `/catalog`, `/locate`) is the writable target; agents push idempotently. A TLS-terminating reverse proxy in front of it is the "bring your own WebDAV-ish endpoint" story. |
 | NAS/local share mounted as a filesystem | **Supported via OS mount** | Put the vault directory on the mounted share; slab/snapshot files are ordinary immutable files and `file:` locators read them. Advisory single-writer locking (`limnium.lock` / `vault.lock`) depends on the share honoring POSIX/Windows advisory locks; SMB/NFS lock semantics vary, so run one writer (daemon) per share and avoid concurrent writers across hosts. Not covered by an automated SMB/NFS test harness in this repo. |
 | SMB provider transport | **Not implemented** | No SMB client in-tree; use an OS-mounted SMB share as a vault/provider `LocalDir` root. |
-| SFTP/SSH target | **Not implemented** | Out of scope for #97; no subprocesses in product paths means no `ssh`/`sftp` CLI shim. |
+| SFTP/SSH target | **Not implemented** | Out of scope for #97; no subprocesses in product paths means no `ssh`/`sftp` CLI shim, and no pure-Rust SSH/SFTP client dependency is in-tree (#105). |
 | macOS File Provider native extension | **Planned / documented** | See the File Provider plan above; requires the Swift/Apple-SDK app extension, not pure-Rust core. |
 
 ## Tests
@@ -238,6 +239,13 @@ Evaluated setups and their status:
   fairness, simulated-clock throttle/pause timing (no real sleeps),
   path decoding/traversal rejection, href encoding, range parsing,
   PROPFIND property parsing, HTTP/ISO date formatting.
+- `limnium-core/tests/webdav_provider.rs` and
+  `limnium-cli/tests/webdav_provider.rs` (#105): the WebDAV *provider
+  client* against the local mock server — Basic-auth credential refs +
+  redaction, `PUT`/ranged `GET`/`HEAD`/`DELETE`/`PROPFIND`/`MKCOL`,
+  retries, bootstrap/test/layout validation, cloud sync cost preview +
+  resume + HEAD fallback, placement/routing/restore, CLI setup and
+  daemon IPC + scheduled daemon sync.
 - `limnium-cli/tests/webdav.rs` (local HTTP/WebDAV integration):
   `OPTIONS`, `PROPFIND` depth 0/1 and `infinity` refusal, `GET`/`HEAD`
   full + ranged + suffix + `416`, auth (bearer, basic, anonymous

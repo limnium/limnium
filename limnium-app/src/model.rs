@@ -6,13 +6,25 @@
 //! only when the daemon is unreachable — labelled as sample data.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
-use limnium_cli::config::DaemonConfig;
+use limnium_cli::config::{CloudSyncSchedule, DaemonConfig};
 use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
+use limnium_core::cost::StorageClass;
 use limnium_core::duplicates::DuplicateReport;
+use limnium_core::provider_route::{ProviderEndpoint, ProviderTransport, ProviderUsage};
+use limnium_core::s3::{
+    S3CredentialRef, S3Transport, DEFAULT_MAX_ATTEMPTS as S3_DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_MULTIPART_THRESHOLD, DEFAULT_PART_SIZE, DEFAULT_REGION,
+    DEFAULT_RETRY_DELAY_MS as S3_DEFAULT_RETRY_DELAY_MS,
+};
 use limnium_core::search::{PathHistoryReport, SearchQuery, SearchReport};
 use limnium_core::space::{
     CleanupCandidate, HistoryReport, ReclaimReport, SpaceScanReport, TimeTravelReport,
+};
+use limnium_core::webdav_client::{
+    WebDavCredentialRef, WebDavTransport, DEFAULT_MAX_ATTEMPTS as DAV_DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_RETRY_DELAY_MS as DAV_DEFAULT_RETRY_DELAY_MS,
 };
 use limnium_core::{DiffReport, DrillReport, RetentionPolicy, TierPolicy};
 
@@ -613,6 +625,532 @@ pub fn policy_info_from_value(value: &serde_json::Value) -> PolicyInfo {
     }
 }
 
+/// Provider backend kinds the Settings provider form can configure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderKind {
+    LocalDir,
+    Http,
+    S3,
+    WebDav,
+}
+
+impl ProviderKind {
+    pub const ALL: [ProviderKind; 4] = [
+        ProviderKind::LocalDir,
+        ProviderKind::Http,
+        ProviderKind::S3,
+        ProviderKind::WebDav,
+    ];
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            ProviderKind::LocalDir => "Local directory",
+            ProviderKind::Http => "HTTP range (read-only)",
+            ProviderKind::S3 => "S3-compatible",
+            ProviderKind::WebDav => "WebDAV",
+        }
+    }
+
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            ProviderKind::LocalDir => "local-dir",
+            ProviderKind::Http => "http",
+            ProviderKind::S3 => "s3",
+            ProviderKind::WebDav => "webdav",
+        }
+    }
+}
+
+/// Every editable field of the provider form (one active text input at a
+/// time in the Settings UI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderField {
+    Id,
+    Path,
+    BaseUrl,
+    Endpoint,
+    Bucket,
+    Prefix,
+    Region,
+    AccessKeyEnv,
+    SecretKeyEnv,
+    SessionTokenEnv,
+    UsernameEnv,
+    PasswordEnv,
+    CredentialsFile,
+    CredentialsProfile,
+    LatencyMs,
+}
+
+/// Settings → Providers setup form. Credentials are environment-variable
+/// names or a credentials-file path only — raw secrets are never fields
+/// of this struct and never leave the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderForm {
+    pub id: String,
+    pub kind: ProviderKind,
+    pub path: String,
+    pub base_url: String,
+    pub endpoint: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub region: String,
+    pub access_key_env: String,
+    pub secret_key_env: String,
+    pub session_token_env: String,
+    pub username_env: String,
+    pub password_env: String,
+    pub credentials_file: String,
+    pub credentials_profile: String,
+    pub latency_ms: String,
+    /// `default` (empty), `hot`, `warm`, or `cold`.
+    pub storage_class: String,
+    pub allow_archive: bool,
+}
+
+impl Default for ProviderForm {
+    fn default() -> Self {
+        let s3 = S3CredentialRef::default();
+        let dav = WebDavCredentialRef::default();
+        Self {
+            id: String::new(),
+            kind: ProviderKind::LocalDir,
+            path: String::new(),
+            base_url: String::new(),
+            endpoint: String::new(),
+            bucket: String::new(),
+            prefix: String::new(),
+            region: DEFAULT_REGION.to_string(),
+            access_key_env: s3.access_key_env,
+            secret_key_env: s3.secret_key_env,
+            session_token_env: String::new(),
+            username_env: dav.username_env,
+            password_env: dav.password_env,
+            credentials_file: String::new(),
+            credentials_profile: String::new(),
+            latency_ms: "0".to_string(),
+            storage_class: String::new(),
+            allow_archive: false,
+        }
+    }
+}
+
+impl ProviderForm {
+    #[must_use]
+    pub fn field(&self, field: ProviderField) -> &str {
+        match field {
+            ProviderField::Id => &self.id,
+            ProviderField::Path => &self.path,
+            ProviderField::BaseUrl => &self.base_url,
+            ProviderField::Endpoint => &self.endpoint,
+            ProviderField::Bucket => &self.bucket,
+            ProviderField::Prefix => &self.prefix,
+            ProviderField::Region => &self.region,
+            ProviderField::AccessKeyEnv => &self.access_key_env,
+            ProviderField::SecretKeyEnv => &self.secret_key_env,
+            ProviderField::SessionTokenEnv => &self.session_token_env,
+            ProviderField::UsernameEnv => &self.username_env,
+            ProviderField::PasswordEnv => &self.password_env,
+            ProviderField::CredentialsFile => &self.credentials_file,
+            ProviderField::CredentialsProfile => &self.credentials_profile,
+            ProviderField::LatencyMs => &self.latency_ms,
+        }
+    }
+
+    pub fn field_mut(&mut self, field: ProviderField) -> &mut String {
+        match field {
+            ProviderField::Id => &mut self.id,
+            ProviderField::Path => &mut self.path,
+            ProviderField::BaseUrl => &mut self.base_url,
+            ProviderField::Endpoint => &mut self.endpoint,
+            ProviderField::Bucket => &mut self.bucket,
+            ProviderField::Prefix => &mut self.prefix,
+            ProviderField::Region => &mut self.region,
+            ProviderField::AccessKeyEnv => &mut self.access_key_env,
+            ProviderField::SecretKeyEnv => &mut self.secret_key_env,
+            ProviderField::SessionTokenEnv => &mut self.session_token_env,
+            ProviderField::UsernameEnv => &mut self.username_env,
+            ProviderField::PasswordEnv => &mut self.password_env,
+            ProviderField::CredentialsFile => &mut self.credentials_file,
+            ProviderField::CredentialsProfile => &mut self.credentials_profile,
+            ProviderField::LatencyMs => &mut self.latency_ms,
+        }
+    }
+
+    /// Populate the form from an existing provider endpoint (Edit).
+    #[must_use]
+    pub fn from_endpoint(endpoint: &ProviderEndpoint) -> Self {
+        let mut form = Self {
+            id: endpoint.id.clone(),
+            latency_ms: endpoint.latency_ms.to_string(),
+            storage_class: endpoint
+                .storage_class
+                .map_or_else(String::new, |class| class.as_str().to_string()),
+            ..Self::default()
+        };
+        match &endpoint.transport {
+            ProviderTransport::LocalDir { root } => {
+                form.kind = ProviderKind::LocalDir;
+                form.path = root.display().to_string();
+            }
+            ProviderTransport::Http { base_url } => {
+                form.kind = ProviderKind::Http;
+                form.base_url.clone_from(base_url);
+            }
+            ProviderTransport::S3(s3) => {
+                form.kind = ProviderKind::S3;
+                form.endpoint.clone_from(&s3.endpoint);
+                form.bucket.clone_from(&s3.bucket);
+                form.prefix.clone_from(&s3.prefix);
+                form.region.clone_from(&s3.region);
+                form.access_key_env
+                    .clone_from(&s3.credentials.access_key_env);
+                form.secret_key_env
+                    .clone_from(&s3.credentials.secret_key_env);
+                if let Some(env) = &s3.credentials.session_token_env {
+                    form.session_token_env.clone_from(env);
+                }
+                if let Some(path) = &s3.credentials.credentials_file {
+                    form.credentials_file = path.display().to_string();
+                }
+                if let Some(profile) = &s3.credentials.profile {
+                    form.credentials_profile.clone_from(profile);
+                }
+            }
+            ProviderTransport::WebDav(dav) => {
+                form.kind = ProviderKind::WebDav;
+                form.endpoint.clone_from(&dav.endpoint);
+                form.prefix.clone_from(&dav.prefix);
+                form.username_env.clone_from(&dav.credentials.username_env);
+                form.password_env.clone_from(&dav.credentials.password_env);
+                if let Some(path) = &dav.credentials.credentials_file {
+                    form.credentials_file = path.display().to_string();
+                }
+                if let Some(profile) = &dav.credentials.profile {
+                    form.credentials_profile.clone_from(profile);
+                }
+            }
+        }
+        form
+    }
+
+    /// Validate the form and construct the endpoint for `ProviderSet`.
+    /// Credentials stay references (env names/file path) — never values.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_endpoint(&self) -> Result<ProviderEndpoint, String> {
+        let id = self.id.trim();
+        if id.is_empty() {
+            return Err("Provider id is required".to_string());
+        }
+        if id == "."
+            || id == ".."
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(
+                "Provider id may contain only letters, digits, '-', '_', and '.'".to_string(),
+            );
+        }
+        let latency_ms = parse_latency(self.latency_ms.trim())?;
+        let storage_class = match self.storage_class.trim().to_ascii_lowercase().as_str() {
+            "" | "default" => None,
+            text => Some(StorageClass::parse(text).ok_or_else(|| {
+                format!("Unknown storage class `{text}` (use default, hot, warm, or cold)")
+            })?),
+        };
+        let transport = match self.kind {
+            ProviderKind::LocalDir => {
+                let path = self.path.trim();
+                if path.is_empty() {
+                    return Err("Local directory path is required".to_string());
+                }
+                ProviderTransport::LocalDir {
+                    root: std::path::PathBuf::from(path),
+                }
+            }
+            ProviderKind::Http => {
+                let url = self.base_url.trim();
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    return Err("HTTP base URL must start with http:// or https://".to_string());
+                }
+                ProviderTransport::Http {
+                    base_url: url.to_string(),
+                }
+            }
+            ProviderKind::S3 => {
+                let endpoint = self.endpoint.trim();
+                if endpoint.is_empty() {
+                    return Err("S3 endpoint URL is required".to_string());
+                }
+                if endpoint.starts_with("https://") {
+                    return Err(
+                        "HTTPS S3 endpoints are not supported in-process: terminate TLS in a \
+                         local proxy/gateway and use its http:// endpoint"
+                            .to_string(),
+                    );
+                }
+                let bucket = self.bucket.trim();
+                if bucket.is_empty() {
+                    return Err("S3 bucket name is required".to_string());
+                }
+                let credentials_file = optional_path(&self.credentials_file);
+                let session_token_env = env_name(&self.session_token_env);
+                let transport = S3Transport {
+                    endpoint: endpoint.to_string(),
+                    bucket: bucket.to_string(),
+                    region: default_if_empty(&self.region, DEFAULT_REGION),
+                    prefix: self.prefix.trim().to_string(),
+                    path_style: true,
+                    object_class: None,
+                    credentials: S3CredentialRef {
+                        access_key_env: default_if_empty(&self.access_key_env, "AWS_ACCESS_KEY_ID"),
+                        secret_key_env: default_if_empty(
+                            &self.secret_key_env,
+                            "AWS_SECRET_ACCESS_KEY",
+                        ),
+                        session_token_env,
+                        credentials_file,
+                        profile: optional_trimmed(&self.credentials_profile),
+                    },
+                    max_attempts: S3_DEFAULT_MAX_ATTEMPTS,
+                    retry_delay_ms: S3_DEFAULT_RETRY_DELAY_MS,
+                    multipart_threshold: DEFAULT_MULTIPART_THRESHOLD,
+                    part_size: DEFAULT_PART_SIZE,
+                    restore: None,
+                };
+                transport.validate().map_err(|error| error.to_string())?;
+                ProviderTransport::S3(transport)
+            }
+            ProviderKind::WebDav => {
+                let endpoint = self.endpoint.trim();
+                if endpoint.is_empty() {
+                    return Err("WebDAV endpoint URL is required".to_string());
+                }
+                let transport = WebDavTransport {
+                    endpoint: endpoint.to_string(),
+                    prefix: self.prefix.trim().to_string(),
+                    credentials: WebDavCredentialRef {
+                        username_env: default_if_empty(&self.username_env, "WEBDAV_USERNAME"),
+                        password_env: default_if_empty(&self.password_env, "WEBDAV_PASSWORD"),
+                        credentials_file: optional_path(&self.credentials_file),
+                        profile: optional_trimmed(&self.credentials_profile),
+                    },
+                    max_attempts: DAV_DEFAULT_MAX_ATTEMPTS,
+                    retry_delay_ms: DAV_DEFAULT_RETRY_DELAY_MS,
+                };
+                transport.validate().map_err(|error| error.to_string())?;
+                ProviderTransport::WebDav(transport)
+            }
+        };
+        Ok(ProviderEndpoint {
+            id: id.to_string(),
+            transport,
+            latency_ms,
+            storage_class,
+        })
+    }
+}
+
+fn parse_latency(text: &str) -> Result<u32, String> {
+    if text.is_empty() {
+        return Ok(0);
+    }
+    text.parse::<u32>()
+        .map_err(|_| "Latency must be a whole number of milliseconds".to_string())
+}
+
+fn default_if_empty(value: &str, default: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        default.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn optional_trimmed(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn optional_path(value: &str) -> Option<std::path::PathBuf> {
+    optional_trimmed(value).map(std::path::PathBuf::from)
+}
+
+fn env_name(value: &str) -> Option<String> {
+    optional_trimmed(value)
+}
+
+/// One configured provider endpoint as the Settings screen shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderEntry {
+    pub endpoint: ProviderEndpoint,
+    /// `local-dir`, `http`, `s3`, or `webdav`.
+    pub kind: String,
+    /// Human location (root, URL, or endpoint).
+    pub location: String,
+    /// Extra detail such as bucket/region/prefix.
+    pub detail: String,
+    /// Credential reference summary — env variable names or file path
+    /// only, never secret values.
+    pub credential_summary: String,
+}
+
+impl ProviderEntry {
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.endpoint.id
+    }
+}
+
+/// Cloud-sync schedule + provider view parsed from `Request::ProviderList`.
+#[derive(Debug, Clone, Default)]
+pub struct ProvidersView {
+    pub providers: Vec<ProviderEntry>,
+    pub allow_archive: bool,
+    pub stats: BTreeMap<String, ProviderUsage>,
+    pub cloud_sync: Option<CloudSyncSchedule>,
+}
+
+/// Update payload for `Request::CloudSyncSchedule` (Settings UI).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct CloudSyncScheduleUpdate {
+    pub enabled: bool,
+    pub providers: Vec<String>,
+    pub max_objects_per_run: Option<usize>,
+    pub bytes_per_second: Option<u64>,
+    pub resume: bool,
+    pub allow_archive: bool,
+}
+
+impl CloudSyncScheduleUpdate {
+    /// Update from an existing schedule, preserving its bounds.
+    #[must_use]
+    pub fn from_schedule(schedule: &CloudSyncSchedule) -> Self {
+        Self {
+            enabled: schedule.enabled,
+            providers: schedule.providers.clone(),
+            max_objects_per_run: schedule.max_objects_per_run,
+            bytes_per_second: schedule.bytes_per_second,
+            resume: schedule.resume,
+            allow_archive: schedule.allow_archive,
+        }
+    }
+}
+
+/// Parse one provider endpoint JSON object into a display entry.
+#[must_use]
+pub fn provider_entry_from_value(value: &serde_json::Value) -> Option<ProviderEntry> {
+    let endpoint: ProviderEndpoint = serde_json::from_value(value.clone()).ok()?;
+    let (kind, location, detail, credential_summary) = match &endpoint.transport {
+        ProviderTransport::LocalDir { root } => (
+            "local-dir".to_string(),
+            root.display().to_string(),
+            String::new(),
+            String::new(),
+        ),
+        ProviderTransport::Http { base_url } => (
+            "http".to_string(),
+            base_url.clone(),
+            "read-only".to_string(),
+            String::new(),
+        ),
+        ProviderTransport::S3(s3) => (
+            "s3".to_string(),
+            s3.endpoint.clone(),
+            format!(
+                "bucket {} · prefix {} · region {}",
+                s3.bucket,
+                if s3.prefix.is_empty() {
+                    "—"
+                } else {
+                    &s3.prefix
+                },
+                s3.region
+            ),
+            s3_credential_summary(&s3.credentials),
+        ),
+        ProviderTransport::WebDav(dav) => (
+            "webdav".to_string(),
+            dav.endpoint.clone(),
+            format!(
+                "prefix {}",
+                if dav.prefix.is_empty() {
+                    "—"
+                } else {
+                    &dav.prefix
+                }
+            ),
+            dav_credential_summary(&dav.credentials),
+        ),
+    };
+    Some(ProviderEntry {
+        endpoint,
+        kind,
+        location,
+        detail,
+        credential_summary,
+    })
+}
+
+fn s3_credential_summary(credentials: &S3CredentialRef) -> String {
+    if let Some(path) = &credentials.credentials_file {
+        let profile = credentials.profile.as_deref().unwrap_or("default");
+        return format!("file {} [profile {profile}]", path.display());
+    }
+    let mut summary = format!(
+        "env {} / {}",
+        credentials.access_key_env, credentials.secret_key_env
+    );
+    if let Some(token) = &credentials.session_token_env {
+        let _ = write!(summary, " / {token}");
+    }
+    summary
+}
+
+fn dav_credential_summary(credentials: &WebDavCredentialRef) -> String {
+    if let Some(path) = &credentials.credentials_file {
+        let profile = credentials.profile.as_deref().unwrap_or("default");
+        return format!("file {} [profile {profile}]", path.display());
+    }
+    format!(
+        "env {} / {}",
+        credentials.username_env, credentials.password_env
+    )
+}
+
+/// Parse a daemon `Request::ProviderList` reply into the Settings
+/// provider view.
+#[must_use]
+pub fn providers_view_from_value(value: &serde_json::Value) -> ProvidersView {
+    let mut view = ProvidersView {
+        allow_archive: value["allow_archive"].as_bool().unwrap_or(false),
+        ..ProvidersView::default()
+    };
+    if let Some(list) = value.get("providers").and_then(serde_json::Value::as_array) {
+        for item in list {
+            if let Some(entry) = provider_entry_from_value(item) {
+                view.providers.push(entry);
+            }
+        }
+    }
+    if let Some(stats) = value.get("stats").and_then(serde_json::Value::as_object) {
+        for (id, usage) in stats {
+            if let Ok(parsed) = serde_json::from_value::<ProviderUsage>(usage.clone()) {
+                view.stats.insert(id.clone(), parsed);
+            }
+        }
+    }
+    if let Some(cloud) = value.get("cloud_sync").filter(|cloud| !cloud.is_null()) {
+        view.cloud_sync = serde_json::from_value::<CloudSyncSchedule>(cloud.clone()).ok();
+    }
+    view
+}
+
 /// Real config values for the Settings screen (no fixtures when the
 /// daemon is reachable; the offline sample client labels its own).
 #[derive(Debug, Clone, Default)]
@@ -1029,6 +1567,51 @@ pub trait VaultClient {
         request: &DuplicatesScanRequest,
     ) -> Option<Result<DuplicateReport, String>> {
         let _ = request;
+        None
+    }
+    /// Configured providers, counters, and cloud-sync schedule (#90,
+    /// IPC `Request::ProviderList`).
+    fn providers_view(&self) -> ProvidersView {
+        ProvidersView::default()
+    }
+    /// Add or replace a provider endpoint over daemon IPC
+    /// (`Request::ProviderSet`).
+    fn save_provider(&self, endpoint: &ProviderEndpoint, allow_archive: bool) -> Option<Outcome> {
+        let _ = (endpoint, allow_archive);
+        None
+    }
+    /// Remove a provider endpoint over daemon IPC
+    /// (`Request::ProviderRemove`).
+    fn remove_provider(&self, id: &str) -> Option<Outcome> {
+        let _ = id;
+        None
+    }
+    /// Test connectivity/credentials for a provider (`Request::ProviderTest`).
+    fn test_provider(&self, id: &str, write_probe: bool) -> Option<Outcome> {
+        let _ = (id, write_probe);
+        None
+    }
+    /// Validate/bootstrap a provider's bucket/collection layout
+    /// (`Request::ProviderBootstrap`).
+    fn bootstrap_provider(&self, id: &str, create_bucket: bool) -> Option<Outcome> {
+        let _ = (id, create_bucket);
+        None
+    }
+    /// Run a cloud sync through the daemon (`Request::CloudSync`).
+    fn cloud_sync(
+        &self,
+        dry_run: bool,
+        providers: &[String],
+        resume: bool,
+        allow_archive: bool,
+        max_objects: Option<usize>,
+    ) -> Option<Outcome> {
+        let _ = (dry_run, providers, resume, allow_archive, max_objects);
+        None
+    }
+    /// Persist the scheduled cloud-sync policy (`Request::CloudSyncSchedule`).
+    fn set_cloud_sync_schedule(&self, update: &CloudSyncScheduleUpdate) -> Option<Outcome> {
+        let _ = update;
         None
     }
     /// True when this client serves sample data (daemon unreachable).
@@ -1789,6 +2372,304 @@ mod tests {
             .restore_version(1, "docs/thesis.ch", Path::new("/tmp/preview"), true)
             .is_none());
         assert!(client.run_drill(&DrillRequest::default()).is_none());
+        // Provider setup is daemon-only: the sample client exposes no
+        // view and cannot mutate endpoints, test, bootstrap, sync, or
+        // change the schedule.
+        assert!(client.providers_view().providers.is_empty());
+        let endpoint = ProviderForm::default().build_endpoint().unwrap_err();
+        assert!(!endpoint.is_empty(), "expected validation error");
+        let sample = ProviderEndpoint {
+            id: "b2".to_string(),
+            transport: ProviderTransport::LocalDir {
+                root: std::path::PathBuf::from("/tmp/prov"),
+            },
+            latency_ms: 0,
+            storage_class: None,
+        };
+        assert!(client.save_provider(&sample, false).is_none());
+        assert!(client.remove_provider("b2").is_none());
+        assert!(client.test_provider("b2", false).is_none());
+        assert!(client.bootstrap_provider("b2", true).is_none());
+        assert!(client
+            .cloud_sync(false, &["b2".to_string()], true, false, None)
+            .is_none());
+        assert!(client
+            .set_cloud_sync_schedule(&CloudSyncScheduleUpdate::default())
+            .is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn providers_view_parses_endpoints_stats_and_schedule_without_secrets() {
+        let reply = serde_json::json!({
+            "providers": [
+                {
+                    "id": "b2",
+                    "transport": {
+                        "s3": {
+                            "endpoint": "http://127.0.0.1:9000",
+                            "bucket": "limnium-backups",
+                            "region": "us-east-1",
+                            "prefix": "slabs/",
+                            "credentials": {
+                                "access_key_env": "B2_ACCESS_KEY_ID",
+                                "secret_key_env": "B2_SECRET_ACCESS_KEY",
+                                "session_token_env": null,
+                                "credentials_file": null,
+                                "profile": null
+                            }
+                        }
+                    },
+                    "latency_ms": 5,
+                    "storage_class": null
+                },
+                {
+                    "id": "nas",
+                    "transport": {
+                        "webdav": {
+                            "endpoint": "http://127.0.0.1:8080/dav",
+                            "prefix": "limnium/slabs/",
+                            "credentials": {
+                                "username_env": "NAS_USERNAME",
+                                "password_env": "NAS_PASSWORD",
+                                "credentials_file": null,
+                                "profile": null
+                            },
+                            "max_attempts": 3,
+                            "retry_delay_ms": 200
+                        }
+                    },
+                    "latency_ms": 12,
+                    "storage_class": "warm"
+                },
+                {
+                    "id": "local",
+                    "transport": {"local-dir": {"root": "/mnt/slabs"}},
+                    "latency_ms": 0,
+                    "storage_class": null
+                }
+            ],
+            "allow_archive": true,
+            "stats": {
+                "nas": {
+                    "requests": 3,
+                    "bytes_fetched": 4096,
+                    "failures": 1,
+                    "objects_written": 7,
+                    "bytes_written": 8192
+                }
+            },
+            "cloud_sync": {
+                "enabled": true,
+                "providers": ["nas"],
+                "after_snapshot": true,
+                "max_objects_per_run": 64,
+                "bytes_per_second": 52_428_800,
+                "resume": true,
+                "allow_archive": false
+            }
+        });
+        let view = providers_view_from_value(&reply);
+        assert!(view.allow_archive);
+        assert_eq!(view.providers.len(), 3);
+        let b2 = &view.providers[0];
+        assert_eq!(b2.id(), "b2");
+        assert_eq!(b2.kind, "s3");
+        assert_eq!(b2.location, "http://127.0.0.1:9000");
+        assert!(b2.detail.contains("limnium-backups"), "{}", b2.detail);
+        assert!(b2.credential_summary.contains("B2_ACCESS_KEY_ID"));
+        assert!(b2.credential_summary.contains("B2_SECRET_ACCESS_KEY"));
+        let nas = &view.providers[1];
+        assert_eq!(nas.kind, "webdav");
+        assert_eq!(nas.endpoint.latency_ms, 12);
+        assert_eq!(
+            nas.endpoint.storage_class,
+            Some(limnium_core::cost::StorageClass::Warm)
+        );
+        assert!(nas.credential_summary.contains("NAS_USERNAME"));
+        assert!(nas.credential_summary.contains("NAS_PASSWORD"));
+        assert_eq!(view.providers[2].kind, "local-dir");
+        let stats = view.stats.get("nas").expect("nas stats");
+        assert_eq!(stats.objects_written, 7);
+        assert_eq!(stats.bytes_written, 8192);
+        assert_eq!(stats.failures, 1);
+        let schedule = view.cloud_sync.expect("schedule");
+        assert!(schedule.enabled);
+        assert_eq!(schedule.providers, vec!["nas".to_string()]);
+        assert_eq!(schedule.max_objects_per_run, Some(64));
+        assert_eq!(schedule.bytes_per_second, Some(52_428_800));
+
+        let empty = providers_view_from_value(&serde_json::json!({}));
+        assert!(empty.providers.is_empty());
+        assert!(empty.cloud_sync.is_none());
+        assert!(!empty.allow_archive);
+    }
+
+    #[test]
+    fn provider_form_builds_and_roundtrips_every_transport() {
+        // Local directory.
+        let mut form = ProviderForm {
+            id: "local".to_string(),
+            kind: ProviderKind::LocalDir,
+            path: "/mnt/slabs".to_string(),
+            ..ProviderForm::default()
+        };
+        let endpoint = form.build_endpoint().expect("local endpoint");
+        assert_eq!(endpoint.id, "local");
+        assert!(matches!(
+            endpoint.transport,
+            ProviderTransport::LocalDir { .. }
+        ));
+        assert_eq!(ProviderForm::from_endpoint(&endpoint), form);
+
+        // HTTP range.
+        form = ProviderForm {
+            id: "http".to_string(),
+            kind: ProviderKind::Http,
+            base_url: "http://127.0.0.1:7070/slabs".to_string(),
+            ..ProviderForm::default()
+        };
+        let endpoint = form.build_endpoint().expect("http endpoint");
+        assert!(matches!(endpoint.transport, ProviderTransport::Http { .. }));
+        assert_eq!(ProviderForm::from_endpoint(&endpoint), form);
+
+        // S3-compatible: credential references only, never values.
+        form = ProviderForm {
+            id: "b2".to_string(),
+            kind: ProviderKind::S3,
+            endpoint: "http://127.0.0.1:9000".to_string(),
+            bucket: "limnium-backups".to_string(),
+            prefix: "slabs/".to_string(),
+            access_key_env: "B2_ACCESS_KEY_ID".to_string(),
+            secret_key_env: "B2_SECRET_ACCESS_KEY".to_string(),
+            session_token_env: "B2_SESSION_TOKEN".to_string(),
+            credentials_profile: "backup".to_string(),
+            latency_ms: "7".to_string(),
+            storage_class: "warm".to_string(),
+            allow_archive: true,
+            ..ProviderForm::default()
+        };
+        let endpoint = form.build_endpoint().expect("s3 endpoint");
+        assert_eq!(endpoint.latency_ms, 7);
+        assert_eq!(
+            endpoint.storage_class,
+            Some(limnium_core::cost::StorageClass::Warm)
+        );
+        let ProviderTransport::S3(s3) = &endpoint.transport else {
+            panic!("expected S3 transport");
+        };
+        assert_eq!(s3.bucket, "limnium-backups");
+        assert_eq!(s3.region, DEFAULT_REGION);
+        assert_eq!(s3.credentials.access_key_env, "B2_ACCESS_KEY_ID");
+        assert_eq!(s3.credentials.secret_key_env, "B2_SECRET_ACCESS_KEY");
+        assert_eq!(
+            s3.credentials.session_token_env.as_deref(),
+            Some("B2_SESSION_TOKEN")
+        );
+        assert_eq!(s3.credentials.profile.as_deref(), Some("backup"));
+        assert!(s3.credentials.credentials_file.is_none());
+        let roundtrip = ProviderForm::from_endpoint(&endpoint);
+        assert_eq!(roundtrip.kind, ProviderKind::S3);
+        assert_eq!(roundtrip.id, "b2");
+        assert_eq!(roundtrip.bucket, "limnium-backups");
+        assert_eq!(roundtrip.endpoint, "http://127.0.0.1:9000");
+        assert_eq!(roundtrip.access_key_env, "B2_ACCESS_KEY_ID");
+        assert_eq!(roundtrip.storage_class, "warm");
+
+        // WebDAV: Basic credential refs (env names or file path).
+        form = ProviderForm {
+            id: "nas".to_string(),
+            kind: ProviderKind::WebDav,
+            endpoint: "http://127.0.0.1:8080/dav".to_string(),
+            prefix: "limnium/slabs/".to_string(),
+            username_env: "NAS_USERNAME".to_string(),
+            password_env: "NAS_PASSWORD".to_string(),
+            credentials_file: "/keys/webdav.credentials".to_string(),
+            credentials_profile: "nas".to_string(),
+            ..ProviderForm::default()
+        };
+        let endpoint = form.build_endpoint().expect("webdav endpoint");
+        let ProviderTransport::WebDav(dav) = &endpoint.transport else {
+            panic!("expected WebDAV transport");
+        };
+        assert_eq!(dav.endpoint, "http://127.0.0.1:8080/dav");
+        assert_eq!(dav.prefix, "limnium/slabs/");
+        assert_eq!(dav.credentials.username_env, "NAS_USERNAME");
+        assert_eq!(dav.credentials.password_env, "NAS_PASSWORD");
+        assert_eq!(
+            dav.credentials
+                .credentials_file
+                .as_deref()
+                .map(Path::to_path_buf),
+            Some(std::path::PathBuf::from("/keys/webdav.credentials"))
+        );
+        assert_eq!(dav.credentials.profile.as_deref(), Some("nas"));
+        assert_eq!(ProviderForm::from_endpoint(&endpoint), form);
+    }
+
+    #[test]
+    fn provider_form_validation_errors_are_friendly_and_redacted() {
+        // Missing / malformed id.
+        let mut form = ProviderForm::default();
+        assert!(form.build_endpoint().unwrap_err().contains("id"));
+        form.id = "bad/id".to_string();
+        assert!(form.build_endpoint().unwrap_err().contains("Provider id"));
+
+        // Empty local dir.
+        form = ProviderForm {
+            id: "local".to_string(),
+            ..ProviderForm::default()
+        };
+        assert!(form
+            .build_endpoint()
+            .unwrap_err()
+            .contains("directory path"));
+
+        // Bad HTTP scheme.
+        form = ProviderForm {
+            id: "http".to_string(),
+            kind: ProviderKind::Http,
+            base_url: "ftp://nope".to_string(),
+            ..ProviderForm::default()
+        };
+        assert!(form.build_endpoint().unwrap_err().contains("http://"));
+
+        // S3 requires bucket and refuses HTTPS (documented gap).
+        form = ProviderForm {
+            id: "b2".to_string(),
+            kind: ProviderKind::S3,
+            endpoint: "https://s3.example.com".to_string(),
+            ..ProviderForm::default()
+        };
+        let error = form.build_endpoint().unwrap_err();
+        assert!(error.contains("HTTPS"), "{error}");
+        form.endpoint = "http://127.0.0.1:9000".to_string();
+        assert!(form.build_endpoint().unwrap_err().contains("bucket"));
+        form.bucket = "limnium".to_string();
+        form.latency_ms = "fast".to_string();
+        assert!(form.build_endpoint().unwrap_err().contains("Latency"));
+        form.latency_ms = "0".to_string();
+        form.storage_class = "lukewarm".to_string();
+        assert!(form.build_endpoint().unwrap_err().contains("storage class"));
+
+        // WebDAV requires endpoint and refuses HTTPS with an actionable message.
+        form = ProviderForm {
+            id: "nas".to_string(),
+            kind: ProviderKind::WebDav,
+            ..ProviderForm::default()
+        };
+        assert!(form
+            .build_endpoint()
+            .unwrap_err()
+            .contains("WebDAV endpoint"));
+        form.endpoint = "https://nas.example.com/dav".to_string();
+        let error = form.build_endpoint().unwrap_err();
+        assert!(error.contains("HTTPS"), "{error}");
+        assert!(error.contains("http://"), "{error}");
+        // The form has no raw password/secret field at all.
+        let debug = format!("{form:?}");
+        assert!(!debug.to_lowercase().contains("secret_value"));
+        assert!(!debug.to_lowercase().contains("raw_password"));
     }
 
     #[test]

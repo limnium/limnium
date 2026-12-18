@@ -286,14 +286,107 @@ require `allow_archive` / `--max-retrieval-tier` in routing, and
 `provider sync` refuses to upload slabs to a retrieval-class pricing
 tier unless `--allow-archive` is given.
 
-### HTTPS gap (honest status)
+### HTTPS gap (honest status, #89)
 
-This pass implements `http://` S3 endpoints. `https://` endpoints are
+This pass implements `http://` S3 and WebDAV endpoints. `https://` endpoints are
 refused with a clear error: terminate TLS in a local proxy/gateway
 (MinIO/Ceph RGW, nginx, stunnel) in front of the bucket and configure
 its `http://` endpoint, exactly like `limnium serve`'s reverse-proxy
 story. A native in-process TLS client (pure Rust, no C crypto) is the
 remaining gap versus the issue's "SigV4 + HTTPS" acceptance.
+
+Why no opt-in TLS feature was added in this pass: `limnium-core` is
+dependency-minimal and pure Rust. `rustls 0.23` does appear in the
+workspace `Cargo.lock`, but only through the GPUI app's
+`gpui_http_client` tree, and its crypto provider is `ring` — a
+C/assembly implementation (OpenSSL-derived, with a `deny.toml` license
+clarification). Adding `rustls`/`ring` (or a C provider such as
+`aws-lc-rs`) to `limnium-core` would bring a C-backed crypto dependency
+into the core library and the CLI/daemon dependency surface; `rustls`
+0.23 has no complete pure-Rust crypto provider. So there is no clean
+no-C path using the already-licensed dependency set: TLS termination
+remains an operator reverse-proxy / gateway concern, and the transport
+connects over `http://` to that terminator.
+
+## WebDAV provider (#105)
+
+A `WebDAV` collection (self-hosted NAS, Nextcloud/ownCloud, Apache
+mod_dav, nginx dav) can be a provider endpoint alongside S3-compatible
+buckets, local directories, and read-only HTTP range endpoints. The
+client is pure Rust over the same std HTTP/1.1 primitives (no new
+dependencies, no C, no subprocesses) and is opt-in: nothing is
+contacted until an endpoint is configured and an operation is
+requested.
+
+```sh
+# Environment-variable credential references
+limnium provider add --id nas \
+  --webdav-url http://127.0.0.1:8080/dav --webdav-prefix limnium/slabs/ \
+  --webdav-username-env WEBDAV_USERNAME --webdav-password-env WEBDAV_PASSWORD
+
+# Or an INI credentials file (only its path is stored)
+limnium provider add --id nas --webdav-url http://nas.lan:8080/dav \
+  --webdav-prefix limnium/slabs/ \
+  --webdav-credentials-file ~/.config/limnium/webdav.credentials \
+  --webdav-credentials-profile backup
+
+# One-command onboarding works for WebDAV too
+limnium provider setup --id nas --webdav-url http://127.0.0.1:8080/dav \
+  --webdav-prefix limnium/slabs/ \
+  --webdav-username-env WEBDAV_USERNAME --webdav-password-env WEBDAV_PASSWORD \
+  --create-bucket --write-probe --schedule
+```
+
+- **Configuration**: `providers.json` stores
+  `"transport": {"webdav": {"endpoint": "http://host:port[/base]", "prefix": "…",
+  "credentials": {"username_env": "…", "password_env": "…",
+  "credentials_file": null, "profile": null}, "max_attempts": 3,
+  "retry_delay_ms": 200}}`. The endpoint URL (explicit `--webdav-url` /
+  `Endpoint` config) may carry a base path such as `/dav`. The
+  credentials-file syntax is INI with `[profile]` sections and
+  `username` / `password` keys (`$WEBDAV_PROFILE` or `default` selects a
+  profile when `profile` is unset).
+- **Credentials are references only**: environment variable names
+  and/or a credentials-file path are stored — never secret values.
+  Values resolve at call time, `Debug` output for resolved credentials
+  is redacted, and errors/logs name variables/paths only. Basic auth is
+  sent per request (`Authorization: Basic …`), never URL-embedded.
+- **Operations**: `PUT` (whole object), `GET` (whole or `Range: bytes=a-b`
+  ranged, honoring `206`, `200`, and `416`), `HEAD` (length; `None` on
+  404), `DELETE` (404 is idempotent success), and `PROPFIND` with
+  `Depth: 1` asking for `resourcetype`/`getcontentlength` (a
+  namespace-agnostic multistatus parser; percent-encoded hrefs are
+  decoded and stripped of the endpoint base path and configured
+  prefix). A server that refuses `PROPFIND` (`405`/`501`) returns a
+  listing-unsupported error; `provider sync` resume then falls back to
+  `HEAD` probes for the planned slab names instead of failing.
+- **Bootstrap**: `provider bootstrap` lists the prefix collection;
+  when it is missing and `--create-bucket` is given, the collection
+  (and parents) are created with idempotent `MKCOL` (`405` on an
+  existing collection counts as success). The same metadata-on-cold
+  layout validation as S3 applies.
+- **Test**: `provider test` lists the collection; `--write-probe` adds
+  a `PUT` + `HEAD` + `DELETE` round-trip of a tiny probe object.
+- **Retries**: connection errors and `408/429/5xx` statuses retry with
+  exponential backoff (`--webdav-max-attempts`, default 3;
+  `--webdav-retry-delay-ms`, default 200).
+- **Routing/placement/sync/restore**: WebDAV endpoints go through the
+  same provider router, placement, `provider sync`, cost preview,
+  resume/failure reports, usage counters, egress ledger, and ranged
+  restore path as S3/local providers. `provider place`/`provider sync`
+  upload slab objects only. Object Lock is refused for WebDAV providers
+  (WebDAV has no Object Lock API) with an explicit policy error.
+- **TLS**: `https://` WebDAV endpoints are refused with the same clear
+  message as S3 — terminate TLS in a local reverse proxy/gateway and
+  use its `http://` endpoint.
+- **Remaining #105 backends**: SFTP/SSH and the OAuth
+  consumer storages (Dropbox, Google Drive, OneDrive) are **not**
+  implemented. SFTP would need a new pure-Rust SSH/SFTP client
+  dependency (or an `ssh`/`sftp` subprocess, which violates the
+  no-subprocess product law); the OAuth backends need device/loopback
+  flows, token storage in the OS keychain, and refresh/quota handling.
+  Both remain tracked in #105; the default build stays air-gapped until
+  configured.
 
 ## Guided onboarding and cloud sync (#90)
 
@@ -365,22 +458,74 @@ resume, allow_archive, max_objects }` runs sync on demand and
 schedule; `--daemon` maps the `limnium schedule --cloud-sync-*` flags
 onto it.
 
+### GUI Settings → Provider setup (#90, #105)
+
+The GPUI app's Settings screen has a **Provider setup** card driven
+entirely over daemon IPC (IPC-first law — no second vault
+implementation in the GUI):
+
+- **List**: configured endpoints (`ProviderList`), transport kind
+  (`local-dir` / `http` / `s3` / `webdav`), location/prefix/detail,
+  credential-reference summary (env var names or credentials-file path
+  only), latency, per-provider upload/read counters, and the current
+  cloud-sync schedule.
+- **Add / edit**: a provider form with kind selection and fields for
+  every transport (`ProviderSet`; saving an existing id replaces it).
+  S3 and WebDAV fields are **credential references only** (env var
+  names or credentials-file path); the form has no raw secret inputs,
+  and validation errors (missing id, empty bucket/path, bad scheme,
+  `https://` gap, invalid latency/storage class) appear as toasts.
+- **Test / test + write probe / Bootstrap**: `ProviderTest` (list +
+  optional PUT/HEAD/DELETE probe), `ProviderBootstrap` (bucket or
+  WebDAV collection plus layout validation, creating it if needed).
+- **Sync / dry-run**: `CloudSync` for one provider or all configured
+  providers, with a dry-run cost preview that performs no uploads, and
+  a result toast reporting uploads, skips, deferrals, projected cost, or
+  the first failure.
+- **Status / schedule controls**: toggle scheduled cloud sync per
+  provider (`CloudSyncSchedule`, preserving max-objects/bytes-per-second
+  bounds), disable the schedule, and see the schedule state inline.
+- **Remove**: `ProviderRemove`.
+
+CLI parity for the new IPC requests: `limnium --daemon provider list`,
+`provider add …` (mapped to `ProviderSet`), `provider remove --id …`,
+`provider test`, `provider bootstrap`, and `provider sync` (mapped to
+`CloudSync`). `provider setup` remains a direct multi-step CLI command
+and reports that it is not available over `--daemon`.
+
 ### Tests and the local mock
 
-The S3 transport and sync flow are covered by integration tests
-against a std-TCP mock S3 server (`limnium-core/tests/common/mod.rs`)
-covering SigV4 request shape (including the published AWS GET Object
-test vector), list/put/ranged-get/head/delete, multipart, retry and
-exhaustion, credential redaction, archive restore request/poll
-journaling, air-gapped defaults, provider-router placement/routing,
-cost-preview math, failure/resume, and the daemon's scheduled sync.
+- **S3**: the transport and sync flow are covered by integration tests
+  against a std-TCP mock S3 server (`limnium-core/tests/common/mod.rs`)
+  covering SigV4 request shape (including the published AWS GET Object
+  test vector), list/put/ranged-get/head/delete, multipart, retry and
+  exhaustion, credential redaction, archive restore request/poll
+  journaling, air-gapped defaults, provider-router placement/routing,
+  cost-preview math, failure/resume, and the daemon's scheduled sync.
+- **WebDAV**: a std-TCP mock WebDAV server (`MockWebDav` in the same
+  common module) speaks Basic auth, `PROPFIND` depth 0/1, `MKCOL`,
+  `PUT`, ranged/full `GET`, `HEAD`, `DELETE`, optional `PROPFIND`
+  refusal, and failure injection. Tests cover CRUD/ranges/auth/retries,
+  credential-reference redaction, bootstrap/test/write-probe, layout
+  validation, cloud sync cost preview + uploads + failure/resume,
+  HEAD-fallback resume when `PROPFIND` is unsupported, provider
+  placement/routing, restore through the WebDAV replica, CLI setup/add/
+  test/bootstrap/sync/remove, daemon IPC provider requests, CLI
+  `--daemon` parity, and scheduled daemon sync after a snapshot.
+- **GUI**: app model tests cover provider form validation/endpoint
+  building/round-tripping for all four transports, provider-list reply
+  parsing (locations, credential-reference summaries, stats, schedule),
+  and offline sample-client behavior.
 
 ### Consumer/object backends beyond S3 (#105) — status
 
 The provider layer (`SlabProvider` / provider router + `ProviderTransport`
 enum) remains the extension point, and `cloud_sync` operates on the
 router's list/write/head interface so any future transport plugs into
-the same onboarding/sync workflow. WebDAV/SFTP and the OAuth device-flow
-backends (Dropbox, Google Drive, OneDrive) are **not** implemented in
-this pass; they remain tracked in #105.
+the same onboarding/sync workflow. **WebDAV is implemented and tested**
+(see above). **Not implemented**: SFTP/SSH (needs a pure-Rust SSH/SFTP
+client dependency or a subprocess shim, both out of policy), and the
+OAuth device/loopback backends Dropbox, Google Drive, and OneDrive
+(need token storage in the OS keychain, refresh/quota handling, and
+recorded OAuth flow fixtures). Those remain tracked in #105.
 

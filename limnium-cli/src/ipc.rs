@@ -166,6 +166,37 @@ pub enum Request {
         #[serde(default)]
         allow_archive: Option<bool>,
     },
+    /// Configured providers, counters, egress ledger, and the daemon's
+    /// cloud-sync schedule (#90 GUI Settings).
+    ProviderList,
+    /// Add or replace a provider endpoint in `<vault>/providers.json`
+    /// (#90 GUI Settings). Only endpoint config and credential
+    /// references travel over IPC — never secret values.
+    ProviderSet {
+        endpoint: Box<limnium_core::provider_route::ProviderEndpoint>,
+        /// Allow cold/archive replicas in routed reads.
+        #[serde(default)]
+        allow_archive: bool,
+    },
+    /// Remove a provider endpoint from `<vault>/providers.json`.
+    ProviderRemove {
+        id: String,
+    },
+    /// Test connectivity and credentials for a configured provider (#90).
+    ProviderTest {
+        id: String,
+        /// Round-trip a tiny probe object (PUT + HEAD + DELETE).
+        #[serde(default)]
+        write_probe: bool,
+    },
+    /// Validate the bucket/collection layout, optionally creating the
+    /// bucket/collection (#90).
+    ProviderBootstrap {
+        id: String,
+        /// Create the bucket/collection when it does not exist.
+        #[serde(default)]
+        create_bucket: bool,
+    },
     /// Run a BLAKE3 drop verification (all drops or a deterministic sample)
     /// and persist the result in `<vault>/health.json` (#6, #26).
     /// With `frames: true`, run the frame-level LMSK v2 audit instead (#58).
@@ -729,6 +760,79 @@ mod tests {
             }
             other => panic!("expected ScheduleSet with limits, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn provider_requests_roundtrip() {
+        let list = Request::ProviderList;
+        let line = serde_json::to_string(&list).expect("serialize");
+        assert!(line.contains(r#""cmd":"provider-list""#), "{line}");
+        assert!(matches!(
+            serde_json::from_str::<Request>(&line).expect("parse"),
+            Request::ProviderList
+        ));
+
+        let set = Request::ProviderSet {
+            endpoint: Box::new(limnium_core::provider_route::ProviderEndpoint {
+                id: "b2".to_string(),
+                transport: limnium_core::provider_route::ProviderTransport::WebDav(
+                    limnium_core::webdav_client::WebDavTransport::new("http://127.0.0.1:8080/dav"),
+                ),
+                latency_ms: 5,
+                storage_class: None,
+            }),
+            allow_archive: true,
+        };
+        let line = serde_json::to_string(&set).expect("serialize set");
+        assert!(line.contains(r#""webdav""#), "{line}");
+        match serde_json::from_str::<Request>(&line).expect("parse set") {
+            Request::ProviderSet { endpoint, .. } => {
+                assert_eq!(endpoint.id, "b2");
+                assert_eq!(endpoint.latency_ms, 5);
+                assert!(matches!(
+                    endpoint.transport,
+                    limnium_core::provider_route::ProviderTransport::WebDav(_)
+                ));
+            }
+            other => panic!("expected ProviderSet, got {other:?}"),
+        }
+
+        let test = Request::ProviderTest {
+            id: "b2".to_string(),
+            write_probe: true,
+        };
+        let line = serde_json::to_string(&test).expect("serialize test");
+        match serde_json::from_str::<Request>(&line).expect("parse test") {
+            Request::ProviderTest { id, write_probe } => {
+                assert_eq!(id, "b2");
+                assert!(write_probe);
+            }
+            other => panic!("expected ProviderTest, got {other:?}"),
+        }
+
+        let bootstrap = Request::ProviderBootstrap {
+            id: "b2".to_string(),
+            create_bucket: true,
+        };
+        let line = serde_json::to_string(&bootstrap).expect("serialize bootstrap");
+        match serde_json::from_str::<Request>(&line).expect("parse bootstrap") {
+            Request::ProviderBootstrap { id, create_bucket } => {
+                assert_eq!(id, "b2");
+                assert!(create_bucket);
+            }
+            other => panic!("expected ProviderBootstrap, got {other:?}"),
+        }
+
+        // Defaulted fields keep minimal requests forward compatible.
+        let minimal: Request =
+            serde_json::from_str(r#"{"cmd":"provider-test","id":"b2"}"#).expect("parse minimal");
+        match minimal {
+            Request::ProviderTest { write_probe, .. } => assert!(!write_probe),
+            other => panic!("expected ProviderTest, got {other:?}"),
+        }
+        let remove: Request =
+            serde_json::from_str(r#"{"cmd":"provider-remove","id":"b2"}"#).expect("parse remove");
+        assert!(matches!(remove, Request::ProviderRemove { id } if id == "b2"));
     }
 
     #[test]

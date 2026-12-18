@@ -21,6 +21,7 @@ use crate::provider_route::{
 };
 use crate::s3::S3Client;
 use crate::vault::Vault;
+use crate::webdav_client::{WebDavClient, WebDavError};
 use crate::worm::{WormObjectKind, WormUploadContext};
 
 /// Result of a provider connection test.
@@ -56,9 +57,14 @@ fn map_s3_error(provider: &str, error: &crate::s3::S3Error) -> VaultError {
     VaultError::Corrupt(format!("provider `{provider}`: {error}"))
 }
 
+fn map_webdav_error(provider: &str, error: &WebDavError) -> VaultError {
+    VaultError::Corrupt(format!("provider `{provider}`: {error}"))
+}
+
 /// Test connectivity and credentials for one configured endpoint.
 /// S3: lists the configured prefix (and optionally round-trips a
 /// probe object). Local-dir: verifies the root is usable.
+#[allow(clippy::too_many_lines)]
 pub fn test_provider_endpoint(
     vault_dir: &Path,
     endpoint: &ProviderEndpoint,
@@ -146,6 +152,60 @@ pub fn test_provider_endpoint(
                 objects_seen,
                 latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 message: format!("local directory {} is ready", root.display()),
+                warnings,
+            })
+        }
+        ProviderTransport::WebDav(transport) => {
+            let started = Instant::now();
+            let client = WebDavClient::from_transport(transport)
+                .map_err(|error| map_webdav_error(&endpoint.id, &error))?;
+            let mut warnings = Vec::new();
+            let listed = match client.list_objects("") {
+                Ok(listed) => listed,
+                Err(WebDavError::ListingUnsupported) => {
+                    warnings.push(
+                        "server does not support PROPFIND listing; sync resume falls back to \
+                         HEAD probes"
+                            .to_string(),
+                    );
+                    Vec::new()
+                }
+                Err(error) => return Err(map_webdav_error(&endpoint.id, &error)),
+            };
+            if write_probe {
+                let probe = format!(
+                    ".limnium-probe-{}-{}",
+                    std::process::id(),
+                    crate::vault::now_ms()
+                );
+                let probe_bytes = b"limnium connection probe";
+                client
+                    .put_object(&probe, probe_bytes)
+                    .map_err(|error| map_webdav_error(&endpoint.id, &error))?;
+                let len = client
+                    .head_object(&probe)
+                    .map_err(|error| map_webdav_error(&endpoint.id, &error))?;
+                let expected = Some(probe_bytes.len() as u64);
+                if len != expected {
+                    warnings.push(format!(
+                        "write probe length mismatch: expected {expected:?}, got {len:?}"
+                    ));
+                }
+                if let Err(error) = client.delete_object(&probe) {
+                    warnings.push(format!("write probe cleanup failed: {error}"));
+                }
+            }
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Ok(ConnectionTestReport {
+                provider: endpoint.id.clone(),
+                transport: "webdav".to_string(),
+                ok: true,
+                objects_seen: listed.len(),
+                latency_ms,
+                message: format!(
+                    "connected to {} (prefix {})",
+                    transport.endpoint, transport.prefix
+                ),
                 warnings,
             })
         }
@@ -318,8 +378,77 @@ pub fn bootstrap_provider(
                 warnings,
             })
         }
+        ProviderTransport::WebDav(transport) => {
+            let client = WebDavClient::from_transport(transport)
+                .map_err(|error| map_webdav_error(&endpoint.id, &error))?;
+            let mut bucket_existed = true;
+            let mut bucket_created = false;
+            let listed = match client.list_objects("") {
+                Ok(listed) => listed,
+                Err(error) if error.is_not_found() => {
+                    bucket_existed = false;
+                    if !create_bucket {
+                        return Err(VaultError::Corrupt(format!(
+                            "provider `{}` WebDAV collection `{}` does not exist; pass \
+                             --create-bucket to create it",
+                            endpoint.id,
+                            transport.prefix.trim_matches('/')
+                        )));
+                    }
+                    bucket_created = client
+                        .ensure_collection("")
+                        .map_err(|error| map_webdav_error(&endpoint.id, &error))?;
+                    match client.list_objects("") {
+                        Ok(listed) => listed,
+                        Err(error) if error.is_not_found() => Vec::new(),
+                        Err(error) => return Err(map_webdav_error(&endpoint.id, &error)),
+                    }
+                }
+                Err(error) => return Err(map_webdav_error(&endpoint.id, &error)),
+            };
+            let existing_bytes: u64 = listed.iter().map(|object| object.size).sum();
+            let retrieval_class = endpoint.storage_class == Some(StorageClass::Cold);
+            let mut warnings = Vec::new();
+            let mut layout_ok = true;
+            for object in &listed {
+                if looks_like_metadata(&object.name) {
+                    if retrieval_class {
+                        layout_ok = false;
+                        warnings.push(format!(
+                            "metadata-like object `{}` found on a retrieval-class tier; \
+                             manifests and the vault index must stay on a hot tier",
+                            object.name
+                        ));
+                    } else {
+                        warnings.push(format!(
+                            "metadata-like object `{}` found under the slab prefix; Limnium \
+                             sync uploads slab objects only",
+                            object.name
+                        ));
+                    }
+                }
+            }
+            if bucket_created {
+                warnings.push(format!(
+                    "created WebDAV collection `{}`",
+                    transport.prefix.trim_matches('/')
+                ));
+            }
+            Ok(BootstrapReport {
+                provider: endpoint.id.clone(),
+                transport: "webdav".to_string(),
+                bucket: transport.endpoint.clone(),
+                prefix: transport.prefix.clone(),
+                bucket_existed,
+                bucket_created,
+                existing_objects: listed.len(),
+                existing_bytes,
+                layout_ok,
+                warnings,
+            })
+        }
         ProviderTransport::Http { .. } => Err(VaultError::Unavailable(format!(
-            "provider `{}` uses the read-only http transport; bootstrap supports s3 and local-dir",
+            "provider `{}` uses the read-only http transport; bootstrap supports s3, webdav, and local-dir",
             endpoint.id
         ))),
     }
@@ -327,6 +456,67 @@ pub fn bootstrap_provider(
 
 fn is_missing_bucket(error: &crate::s3::S3Error) -> bool {
     error.is_no_such_bucket()
+}
+
+/// True when a provider-list error is a `WebDAV` server refusing `PROPFIND`
+/// (405/501): resume falls back to `HEAD` probes for planned slab names.
+fn is_webdav_listing_unsupported(
+    transport: &ProviderTransport,
+    error: &crate::locator::LocateError,
+) -> bool {
+    if !matches!(transport, ProviderTransport::WebDav(_)) {
+        return false;
+    }
+    matches!(
+        error,
+        crate::locator::LocateError::Locator(limnifs_core::fetch::LocatorError::Status {
+            code: 405 | 501,
+            ..
+        })
+    )
+}
+
+/// Add or replace one provider endpoint in `<vault>/providers.json`
+/// (validates that the id has a price row and persists atomically).
+pub fn set_provider_endpoint(
+    vault: &mut Vault,
+    endpoint: ProviderEndpoint,
+    allow_archive: bool,
+) -> Result<ProviderConfig> {
+    let cost = crate::cost::CostConfig::load(vault.dir())?;
+    if cost.price_book().provider(&endpoint.id).is_none() {
+        return Err(VaultError::Corrupt(format!(
+            "unknown provider `{}`: add a price row to cost.json first",
+            endpoint.id
+        )));
+    }
+    let mut config = vault.provider_config()?;
+    config
+        .providers
+        .retain(|existing| existing.id != endpoint.id);
+    config.providers.push(endpoint);
+    config.providers.sort_by(|a, b| a.id.cmp(&b.id));
+    if allow_archive {
+        config.allow_archive = true;
+    }
+    config.validate()?;
+    vault.set_provider_config(&config)?;
+    Ok(config)
+}
+
+/// Remove one provider endpoint from `<vault>/providers.json`.
+pub fn remove_provider_endpoint(vault: &mut Vault, id: &str) -> Result<ProviderConfig> {
+    let mut config = vault.provider_config()?;
+    let before = config.providers.len();
+    config.providers.retain(|existing| existing.id != id);
+    if config.providers.len() == before {
+        return Err(VaultError::Corrupt(format!(
+            "provider `{id}` is not configured in providers.json"
+        )));
+    }
+    config.validate()?;
+    vault.set_provider_config(&config)?;
+    Ok(config)
 }
 
 /// Options for [`cloud_sync`].
@@ -504,29 +694,53 @@ pub fn cloud_sync(
         targets.push((endpoint, class));
     }
 
-    // Resume: list remote objects for each target before planning.
+    let slabs = vault.slab_locators();
+    let slab_names: Vec<String> = slabs
+        .iter()
+        .map(|(slab_id, locators, _)| crate::provider_route::slab_object_name(slab_id, locators))
+        .collect();
+
+    // Resume: list remote objects for each target before planning. A
+    // WebDAV server that refuses PROPFIND falls back to HEAD probes for
+    // the planned slab names.
     let mut remote_existing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     if options.resume && !options.dry_run {
         for (endpoint, _) in &targets {
-            let listed = vault
-                .registry()
-                .list_provider_objects(&endpoint.id, "")
-                .map_err(|error| {
-                    VaultError::Locator(format!(
+            let listed = match vault.registry().list_provider_objects(&endpoint.id, "") {
+                Ok(listed) => Some(listed),
+                Err(error) if is_webdav_listing_unsupported(&endpoint.transport, &error) => None,
+                Err(error) => {
+                    return Err(VaultError::Locator(format!(
                         "provider `{}` list for resume: {error}",
                         endpoint.id
-                    ))
-                })?;
-            remote_existing.insert(
-                endpoint.id.clone(),
-                listed.into_iter().map(|object| object.name).collect(),
-            );
+                    )));
+                }
+            };
+            let mut names = BTreeSet::new();
+            if let Some(listed) = listed {
+                names.extend(listed.into_iter().map(|object| object.name));
+            } else {
+                for name in &slab_names {
+                    let uri = provider_locator(&endpoint.id, name)?;
+                    match vault.registry().length(&uri) {
+                        Ok(Some(_)) => {
+                            names.insert(name.clone());
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            return Err(VaultError::Locator(format!(
+                                "provider `{}` HEAD probe for resume: {error}",
+                                endpoint.id
+                            )));
+                        }
+                    }
+                }
+            }
+            remote_existing.insert(endpoint.id.clone(), names);
         }
     }
 
-    let slabs = vault.slab_locators();
     // Plan per slab/provider.
-    let mut slab_names: Vec<String> = Vec::with_capacity(slabs.len());
     let mut uploads: Vec<PlannedUpload> = Vec::new();
     let mut recovered: Vec<Vec<String>> = vec![Vec::new(); slabs.len()];
     let mut per_provider_bytes: BTreeMap<String, u64> = BTreeMap::new();
@@ -534,9 +748,8 @@ pub fn cloud_sync(
     let mut replicas_skipped: u64 = 0;
     let mut has_upload = false;
 
-    for (slab_index, (slab_id, locators, _class)) in slabs.iter().enumerate() {
-        let name = crate::provider_route::slab_object_name(slab_id, locators);
-        slab_names.push(name.clone());
+    for (slab_index, (_, locators, _)) in slabs.iter().enumerate() {
+        let name = &slab_names[slab_index];
         for (endpoint, _) in &targets {
             let already = locators.iter().any(|uri| {
                 parse_provider_locator(uri).is_some_and(|(provider, _)| provider == endpoint.id)
@@ -547,7 +760,7 @@ pub fn cloud_sync(
             }
             let remote_has = remote_existing
                 .get(&endpoint.id)
-                .is_some_and(|set| set.contains(&name));
+                .is_some_and(|set| set.contains(name));
             if remote_has {
                 // Present remotely from an interrupted run: record the
                 // locator without re-uploading.

@@ -322,27 +322,30 @@ Secrets in process memory are not locked or zeroized by the product.
 
 ## 6. Provider credentials and remote endpoints
 
-- **Current state**: Limnium ships no cloud provider SDK and stores no
-  cloud credentials. Provider endpoints in `<vault>/providers.json` are
-  either local-directory roots (`LocalDir`) or HTTP(S) range base URLs
-  (`Http`) used for read routing; the engine's HTTP locator issues
-  plain range GETs over TCP with **no in-process TLS** (an `https://`
-  base URL parses but is not encrypted in transit) and Limnium attaches
-  **no authentication headers** to provider requests. There is no
-  token/credential field in `providers.json` by design.
-- **Handling**: put authenticated/encrypted provider access in front
-  of the endpoint (private network/VPN/Tailscale, reverse proxy
-  injecting credentials and TLS, or object-store gateway). Never embed
-  credentials in URLs or `providers.json` — the file is plaintext vault
-  metadata. Credentials for manual object-store uploads (e.g. sync
-  tools) live outside Limnium.
+- **Current state**: `providers.json` endpoints are local-directory
+  roots (`LocalDir`), read-only HTTP(S) range base URLs (`Http`),
+  S3-compatible buckets (`S3`, SigV4 — #89), or `WebDAV` collections
+  (`WebDav`, Basic auth — #105). Credentials are stored **only as
+  references** — environment variable names and/or a credentials-file
+  path — never as secret values; resolved credentials have redacted
+  `Debug` output and error messages name variables/paths only. S3 and
+  `WebDAV` clients speak plain `http://` in-process (no TLS); `https://`
+  endpoints are refused with an actionable message.
+- **Handling**: terminate TLS and any additional provider auth in front
+  of the endpoint (private network/VPN/Tailscale, reverse proxy, or
+  object-store gateway), or rely on the reference-based env/file
+  credentials for S3/WebDAV. Never embed credentials in URLs or
+  `providers.json` — the file is plaintext vault metadata. Limit env
+  files and the credentials file to the API user (vault metadata never
+  contains the values).
 - **Remote restore / agent**: the only Limnium-managed credential is
   the `serve` bearer token (§5); it is not persisted in the vault and
   not logged. TLS for provider HTTP endpoints is the operator's
   responsibility: neither the product HTTP client (`serve` / agent /
   remote restore) nor the engine's provider HTTP locator implements TLS
   in-process, so terminate TLS in a proxy, Tailscale, or a private
-  network (provider `https://` URLs parse but remain plain TCP).
+  network (provider `https://` URLs are refused by S3/WebDAV validation
+  and remain plain TCP in the engine's HTTP locator).
 - **Threats**: `providers.json` is operator-controlled and plaintext;
   an attacker with vault write access can repoint a provider at a
   malicious server. Content addressing, BLAKE3 drop verification, AEAD
@@ -354,7 +357,9 @@ Secrets in process memory are not locked or zeroized by the product.
 - **Future requirement**: any future provider credential storage must
   use the OS keychain or environment references (never vault metadata,
   manifests, or logs), with least privilege and rotation; document it
-  here before shipping.
+  here before shipping. (S3/WebDAV credential references already follow
+  this rule: env var names / credentials-file path only, redacted
+  `Debug`/errors.)
 
 ## 7. Supply chain, SBOM, and release integrity
 
@@ -507,9 +512,9 @@ CI runners.
 | Key freshness | `vault.key`/`state.json` rollback/replay not authenticated | Offline/immutable key-state backups; future signed state |
 | Daemon IPC | No app-level auth or peer-credential check; same-UID trust | Socket `0600` + `0700` vault dir; never share vault dir across users |
 | `serve` transport | No TLS in-process; token/bytes plaintext on wire | TLS reverse proxy / Tailscale / loopback; constant-time token compare |
-| Provider transport | No TLS in-process; provider HTTP range fetches are plain TCP with no auth headers | Private network / TLS-terminating proxy; no secrets in `providers.json` |
+| Provider transport | No TLS in-process; S3/WebDAV (and HTTP range) provider requests are plain TCP (`https://` refused by S3/WebDAV validation) | Private network / TLS-terminating proxy; no secrets in `providers.json` |
 | `serve` authz | Token grants whole served vault within quota; no per-host ACL | Trusted-device model; per-host tokens + quotas; rotate |
-| Provider credentials | No built-in credential store; provider HTTP has no auth headers | Out-of-band credentials/proxy; never put secrets in `providers.json` |
+| Provider credentials | References only: S3/WebDAV store env var names / credentials-file path (never values), redacted `Debug`/errors; HTTP range has no auth | Out-of-band env/file with least privilege; never put secrets in `providers.json` |
 | Ransomware / local tampering | Local vault mutable; no local WORM | Offsite append-only `serve`, multi-provider redundancy, Object Lock (operator/provider-enforced) |
 | Rollback | Catalog/index unsigned; old state replay possible | Immutable/offsite copies; signed manifests; future signed catalog |
 | Process memory | No mlock/zeroize guarantee for secrets | Accepted pre-1.0; review item |
