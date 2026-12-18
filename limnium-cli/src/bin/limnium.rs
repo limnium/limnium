@@ -1023,7 +1023,7 @@ struct DuplicatesScanArgs {
     /// Only include these extensions (repeatable or comma-separated).
     #[arg(long = "extension", value_delimiter = ',')]
     extensions: Vec<String>,
-    /// Disable pure-Rust perceptual image clustering (PNG/JPEG/BMP/PNM/WebP/GIF).
+    /// Disable pure-Rust perceptual clustering (images: PNG/JPEG/BMP/PNM/WebP/GIF/TIFF; audio: WAV/MP3/FLAC/OGG/M4A/AAC).
     #[arg(long)]
     no_perceptual: bool,
     /// Maximum combined aHash+dHash Hamming distance (of 128 bits).
