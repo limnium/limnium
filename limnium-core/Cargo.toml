@@ -56,12 +56,12 @@ rustfft = { version = "6.4.1", default-features = false }
 # (RustCrypto), already present in Cargo.lock through the app tree.
 sha2 = "0.10"
 # In-process HTTPS for S3/WebDAV/provider endpoints (#89, #105):
-# rustls + the pure-Rust RustCrypto provider + Mozilla roots. Pure Rust
+# rustls + the pure-Rust RustCrypto provider + OS native roots. Pure Rust
 # only — no aws-lc-rs/ring/openssl/native-tls. See workspace Cargo.toml
 # for why each version is pinned.
 rustls.workspace = true
 rustls-rustcrypto.workspace = true
-webpki-roots.workspace = true
+rustls-native-certs.workspace = true
 
 # Restore-side xattr materialization (#19, #23). `xattr` is
 # MIT/Apache-2.0, pure Rust, Unix-only; non-Unix targets report host

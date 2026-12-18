@@ -18,7 +18,7 @@
 //!
 //! TLS: `http://` and `https://` endpoints are both accepted. HTTPS
 //! runs in-process over rustls with the pure-Rust `RustCrypto` provider
-//! and the Mozilla root store (see [`crate::http`]); `http://` remains
+//! and the OS native trust store (see [`crate::http`]); `http://` remains
 //! available for a local proxy/gateway or a private-network endpoint.
 
 use std::fmt::{self, Write as _};

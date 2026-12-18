@@ -276,7 +276,7 @@ After each successful snapshot the daemon runs
    providers fall back to the ledger refusal guard. `http` providers are
    refused (`PolicyRefused`) when a WORM policy requires enforcement.
 5. TLS is in-process for `https://` S3 endpoints (rustls + pure-Rust
-   RustCrypto provider + bundled Mozilla roots); private/enterprise CA
+   RustCrypto provider + OS native trust store); private/enterprise CA
    roots are not configurable yet — use `http://` to a local TLS proxy
    when a private CA is required.
 6. GUI hold-management screens are not added; the daemon `status` JSON

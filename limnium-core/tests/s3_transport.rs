@@ -177,7 +177,7 @@ fn https_transport_roundtrip_and_certificate_verification() {
     );
 
     // Before the test CA is trusted, the handshake must fail: the
-    // self-signed test fixture is not chained to a Mozilla root.
+    // self-signed test fixture is not chained to an OS trust-store root.
     let untrusted = S3Client::from_transport(&transport).expect("client config");
     let error = untrusted
         .list_objects("")

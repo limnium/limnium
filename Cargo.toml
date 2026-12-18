@@ -101,14 +101,15 @@ gpui = "0.2.2"
 # ring, so default features are off and the pure-Rust RustCrypto
 # provider is used instead (explicitly installed per client). Versions
 # are pinned exact:
-# - rustls-rustcrypto 0.1.0-pre.0 declares MSRV 1.87; 0.0.2-alpha
-#   has MSRV 1.75 and is MIT OR Apache-2.0.
-# - webpki-roots 0.26.8+ (including 1.x) relicense to
-#   CDLA-Permissive-2.0, which is outside deny.toml's allow list;
-#   0.26.7 is the MPL-2.0 release.
+# - rustls-rustcrypto 0.0.2-alpha declares MSRV 1.75 and is
+#   MIT OR Apache-2.0; its old rsa 0.9 / webpki 0.102 deps carry
+#   advisories, so 0.1.0-pre.0 (MSRV 1.87 declared) is used instead.
+# - Roots come from the OS native trust store via rustls-native-certs
+#   (Apache-2.0/ISC/MIT) instead of a bundled root crate: no CDLA data
+#   license, and the host's CA policy is respected.
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12"] }
-rustls-rustcrypto = "=0.0.2-alpha"
-webpki-roots = "=0.26.7"
+rustls-rustcrypto = "=0.1.0-pre.0"
+rustls-native-certs = "=0.8.5"
 # Cargo.lock pins getrandom 0.4.3 / libc 0.2.189 / mio 1.2.4 / socket2 0.6.5:
 # gpui's zed-async-tar pulls xattr 0.2.3, whose Linux build needs
 # libc::ENOATTR (removed from libc 0.2.190). Update those together only

@@ -27,7 +27,7 @@ pub const TEST_TLS_LEAF_KEY_DER: &[u8] = include_bytes!("../fixtures/tls/leaf-ke
 
 /// Trust the local TLS mock's test CA for subsequent HTTPS clients in
 /// this test process via the doc-hidden root-store hook. Verification
-/// stays enabled; only this test CA is added to the Mozilla roots.
+/// stays enabled; only this test CA is added to the TLS roots.
 pub fn trust_test_tls_ca() {
     limnium_core::http::install_test_root_certificate(TEST_TLS_CA_DER)
         .expect("install test root CA");

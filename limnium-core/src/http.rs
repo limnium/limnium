@@ -5,7 +5,7 @@
 //! Both `http://` and `https://` endpoints are supported. HTTPS wraps
 //! the TCP stream with rustls 0.23 and the pure-Rust `RustCrypto`
 //! provider (`rustls-rustcrypto`), verifying the server certificate
-//! against the Mozilla root store (`webpki-roots`) with the endpoint
+//! against the OS native trust store (`rustls-native-certs`) with the endpoint
 //! host as the TLS server name (SNI). There is no insecure-skip-verify
 //! switch.
 
@@ -222,13 +222,20 @@ impl HttpResponse {
 /// [`install_test_root_certificate`]).
 static EXTRA_TLS_ROOTS: Mutex<Vec<CertificateDer<'static>>> = Mutex::new(Vec::new());
 
-/// Cached client config built from the Mozilla roots plus any installed
+/// Cached client config built from the OS native roots plus any installed
 /// extra anchors. Cleared whenever an extra anchor is installed.
 static TLS_CONFIG_CACHE: Mutex<Option<Arc<ClientConfig>>> = Mutex::new(None);
 
 fn build_tls_config(extra: &[CertificateDer<'static>]) -> Result<Arc<ClientConfig>> {
     let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let native = rustls_native_certs::load_native_certs();
+    let (added, _invalid) = roots.add_parsable_certificates(native.certs);
+    if added == 0 && extra.is_empty() {
+        return Err(VaultError::Corrupt(format!(
+            "no usable native TLS root certificates found ({} load error(s)); install/update the OS trust store",
+            native.errors.len()
+        )));
+    }
     for cert in extra {
         roots.add(cert.clone()).map_err(|error| {
             VaultError::Corrupt(format!("invalid extra TLS root certificate: {error}"))
@@ -260,8 +267,7 @@ fn default_tls_config() -> Result<Arc<ClientConfig>> {
 }
 
 /// Test-only trust extension: add a DER-encoded CA certificate to the
-/// process-wide TLS root store in addition to the built-in Mozilla
-/// roots. Verification stays on — this only adds a trust anchor.
+/// process-wide TLS root store in addition to the OS native roots. Verification stays on — this only adds a trust anchor.
 ///
 /// Hidden from the documented API: the integration test suite uses it
 /// so the local TLS mock server (self-signed test CA) is trusted.

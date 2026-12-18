@@ -104,8 +104,8 @@ limnium ai config --endpoint http://127.0.0.1:8080/v1/chat/completions \
 ### HTTPS / TLS
 
 `limnium-core` now ships an in-process pure-Rust TLS client (rustls 0.23
-with the RustCrypto provider, Mozilla roots via `webpki-roots`, no C or
-assembly; see [`docs/providers.md`](providers.md)). Remote OpenAI-
+with the RustCrypto provider and the OS native trust store via
+`rustls-native-certs`, no C or assembly; see [`docs/providers.md`](providers.md)). Remote OpenAI-
 compatible endpoints (`https://api.openai.com/...`, gateways) work
 directly: full certificate + hostname verification with no skip-verify
 switch, and no plaintext fallback. Local model servers stay on loopback

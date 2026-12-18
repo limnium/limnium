@@ -12,6 +12,7 @@ use limnium_core::duplicates_monitor::{
     DuplicatesMonitorState, MIN_MONITOR_INTERVAL_SECS,
 };
 use limnium_core::notify::AlertKind;
+#[cfg(unix)]
 use limnium_core::space::ScanIssue;
 use limnium_core::DUPLICATES_MONITOR_FILE;
 
