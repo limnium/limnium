@@ -826,7 +826,7 @@ mod tests {
         let vault = root.join("vault");
         fs::create_dir_all(&vault).expect("vault");
         let mut config = TargetConfig::load(&vault).expect("default");
-        assert!(config.targets.is_empty());
+        assert!(config.targets.is_empty(), "default config has no targets");
         config.upsert(TargetEntry::serve(
             "z-nas",
             "http://nas.local:7878/",
@@ -958,10 +958,13 @@ mod tests {
 
         let removed = remove_target(&vault, "timecapsule").expect("remove");
         assert!(removed.provider_removed);
-        assert!(ProviderConfig::load(&vault)
-            .expect("providers")
-            .providers
-            .is_empty());
+        assert!(
+            ProviderConfig::load(&vault)
+                .expect("providers")
+                .providers
+                .is_empty(),
+            "provider removed"
+        );
         let err = test_target(&vault, "timecapsule").expect_err("gone");
         assert!(err.to_string().contains("not configured"), "{err}");
         let _ = fs::remove_dir_all(&root);
@@ -1027,7 +1030,10 @@ mod tests {
         let root = temp_dir("sched");
         let vault = root.join("vault");
         fs::create_dir_all(&vault).expect("vault");
-        assert!(scheduled_provider_ids(&vault).is_empty());
+        assert!(
+            scheduled_provider_ids(&vault).is_empty(),
+            "no scheduled providers"
+        );
         fs::write(
             vault.join("daemon.json"),
             br#"{"cloud_sync":{"enabled":true,"providers":["b2","timecapsule","b2"]}}"#,

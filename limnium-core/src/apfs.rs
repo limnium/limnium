@@ -381,7 +381,10 @@ mod tests {
                 "com.apple.TimeMachine.2026-12-18-090000.local".to_string(),
             ]
         );
-        assert!(parse_list_output("No local snapshots.\n").is_empty());
+        assert!(
+            parse_list_output("No local snapshots.\n").is_empty(),
+            "no snapshots means an empty list"
+        );
     }
 
     #[test]
@@ -410,7 +413,7 @@ mod tests {
         assert_eq!(runner.calls(), 0);
         let listed = list_local_snapshots_with(Platform::Other, &runner);
         assert_eq!(listed.status, "unsupported");
-        assert!(listed.snapshots.is_empty());
+        assert!(listed.snapshots.is_empty(), "no snapshots listed");
         assert_eq!(runner.calls(), 0);
     }
 
@@ -453,7 +456,7 @@ mod tests {
         );
         let listed = list_local_snapshots_with(Platform::MacOs, &FakeRunner::failed("denied"));
         assert_eq!(listed.status, "failed");
-        assert!(listed.snapshots.is_empty());
+        assert!(listed.snapshots.is_empty(), "no snapshots listed");
         assert!(listed.warning.is_some(), "{listed:?}");
     }
 
