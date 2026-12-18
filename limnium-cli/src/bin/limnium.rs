@@ -2783,7 +2783,8 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 })
             }
             _ => Err(error_text(i18n_keys::CLI_ERROR_RECLAIM_DAEMON)),
-        },        Cmd::Notify {
+        },
+        Cmd::Notify {
             list: _,
             webhook,
             events,
