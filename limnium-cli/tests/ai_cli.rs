@@ -924,13 +924,21 @@ fn ai_duplicates_dry_run_review_and_review_out() {
     // The prompt carried paths and metadata but never file contents.
     let requests = mock.requests();
     let last = requests.last().expect("request");
+    let body: serde_json::Value = serde_json::from_str(&last.body_text).expect("request json");
+    let prompt_text = body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     let member_json = serde_json::to_string(&members[0]).expect("member json");
     assert!(
-        last.body_text.contains(member_json.trim_matches('"')),
+        prompt_text.contains(member_json.trim_matches('"')),
         "path sent to model"
     );
     assert!(
-        !last.body_text.contains("CLI-SECRET-FILE-CONTENT-MARKER"),
+        !prompt_text.contains("CLI-SECRET-FILE-CONTENT-MARKER"),
         "file contents never sent"
     );
 
