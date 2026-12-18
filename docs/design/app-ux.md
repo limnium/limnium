@@ -51,10 +51,17 @@ macOS split-view pattern):
 └────────────┴──────────────────────────────────────────┘
 ```
 
-Plus a **menu bar extra** (macOS): status icon (protected / at-risk /
-paused / in-progress pie), next-snapshot countdown, last snapshot age,
-quick actions (Back Up Now, Pause 1 h, Open Limnium). This is the
-daemon's Duplicates-Monitor analogue (#16 watch, #25 telemetry).
+Plus a **menu bar extra** on macOS, delivered through the audited
+`LimniumStatus.dylib` `NSStatusItem` shim (see
+[../onboarding-alerts-diagnostics.md](../onboarding-alerts-diagnostics.md)):
+the status title reflects protected / at-risk / paused / backing up /
+offline, the menu shows a status line (last snapshot age, next-snapshot
+countdown), **Open Limnium**, **Back Up Now**, a **Pause/Resume**
+toggle for scheduled snapshots (manual backups still run), and a live
+progress line (`Backing up · N / M files`) while a snapshot runs.
+Linux and Windows have no tray/menu-bar extra under GPUI 0.2.2; they
+keep the in-app status bar and the CLI `limnium schedule --pause` /
+`--resume`.
 
 Navigation is two-way consistent: every screen is reachable by keyboard
 (`⌘1…⌘7`), and the sidebar remembers the last visited vault.
@@ -92,8 +99,8 @@ The screen you never have to open — glanceable protection status.
 - Primary action: **Back Up Now** (`Request::Backup`; runs the daemon's
   snapshot immediately; empty feedback "connect limniumd" if offline).
   The power policy (`ac-only` / `always`) is shown read-only in Settings;
-  a pause control stays deferred until the daemon exposes it over IPC
-  (CLI parity first).
+  scheduled snapshots pause/resume through `Request::PauseSchedule`
+  (CLI `limnium schedule --pause` / `--resume`, macOS menu-bar extra).
 - Live progress replaces the hero while a snapshot runs (P6): phase
   (prefilter → journal → chunking → commit), files/s, bytes in/out,
   ETA — the same RateLimitedReporter stream the CLI prints (#25).
@@ -467,7 +474,7 @@ GUI.
 |---|---|
 | First run | One screen, one CTA: choose what to protect → "Protect this Mac" (Gemini entry). Limnium setup shows the reduction estimate before the first snapshot. |
 | Daemon offline | Status bar reads "Sample data — daemon offline"; every screen renders the labelled offline sample (`MockClient`) or an honest empty state — never fixtures presented as live data. Settings shows an offline banner. |
-| Scanning/snapshot in progress | The Overview hero becomes the progress panel; menu-bar icon shows a pie; other screens stay usable. |
+| Scanning/snapshot in progress | The Overview hero becomes the progress panel; the menu-bar extra shows `Limnium (backing up)` with `Backing up · N / M files`; other screens stay usable. |
 | Empty states | The lake ripple illustration + one sentence + the next action. Never a blank pane. |
 | Errors | Inline at the point of action, with the retry and the underlying cause (DaisyDisk's error taxonomy: permission / network / read-only / missing). |
 | Cold-tier touched | Cost sheet, always (Cost honesty). |
@@ -838,19 +845,36 @@ crash-reporting consent defaulting off with no uploader). See
 [../onboarding-alerts-diagnostics.md](../onboarding-alerts-diagnostics.md)
 for the support workflow, manual checklist, and acceptance gaps.
 
-**Native notifications and GPUI 0.2.2 API limits (documented, not
-faked)**: the pinned GPUI has no public menu-bar extra / status-item /
+**Native notifications, the macOS menu-bar extra, and GPUI 0.2.2 API
+limits**: the pinned GPUI has no public menu-bar extra / status-item /
 system-tray API (an internal macOS `StatusItem` module exists but is
-unexported), so the menu-bar extra above remains an unimplemented
-platform gap; the shipped fallback is the status-bar sentence with live
-snapshot progress (`Backing up · N / M files`), the Overview quick
-actions, and the in-app alert history. The pinned GPUI also has no
-notification API; macOS native notifications are delivered through the
-same audited shim pattern as Sparkle: `packaging/macos/notify/LimniumNotify.m`
-compiles to `Contents/Frameworks/LimniumNotify.dylib`, loaded with
-`dlopen()` by `limnium-app/src/notify.rs` with raw FFI isolated in one
-`#[allow(unsafe_code)]` module. Without the bundled shim (dev
-builds) the app degrades to in-app history and webhooks; non-macOS
-builds compile the unavailable stub and Linux/Windows keep alerts
-in-app and in webhooks. Other OSes degrade to the same shell and the
-CLI/daemon path is cross-platform.
+unexported), so macOS uses audited native shims instead of GPUI
+surfaces. The **menu-bar extra** is `packaging/macos/status/LimniumStatus.m`
+compiled to `Contents/Frameworks/LimniumStatus.dylib` (one `NSStatusItem`
+with an `NSMenu`: status line, Open Limnium, Back Up Now, Pause/Resume,
+separator, progress line), loaded with `dlopen()` by
+`limnium-app/src/statusbar.rs` with raw FFI isolated in one
+`#[allow(unsafe_code)]` module. Menu actions enqueue codes polled every
+1 s: Open activates the app (`NSApp activateIgnoringOtherApps` /
+`App::activate(true)`), Back Up Now rides `Request::Backup`, and
+Pause/Resume sends `Request::PauseSchedule` (`limnium schedule --pause`
+/ `--resume` persists `daemon.json` `paused`; scheduled cycles and
+continuous triggers skip while paused, manual backups still run,
+status/telemetry report `schedule_paused` / `paused.reason = "user"`).
+The persisted `menu_bar_status` pref (default on) and a Settings →
+Alerts toggle control it; dev builds without the dylib show
+`menu-bar extra unavailable`, non-macOS builds compile the unavailable
+stub, and tests never create real status items (pure helpers/prefs
+only). Linux/Windows still have no tray/menu-bar extra under GPUI
+0.2.2; they keep the in-app status bar and CLI pause/resume.
+
+The pinned GPUI also has no notification API; macOS native notifications
+are delivered through the same audited shim pattern as Sparkle:
+`packaging/macos/notify/LimniumNotify.m` compiles to
+`Contents/Frameworks/LimniumNotify.dylib`, loaded with `dlopen()` by
+`limnium-app/src/notify.rs` with raw FFI isolated in one
+`#[allow(unsafe_code)]` module. Without the bundled shim (dev builds)
+the app degrades to in-app history and webhooks; non-macOS builds compile
+the unavailable stub and Linux/Windows keep alerts in-app and in
+webhooks. Other OSes degrade to the same shell and the CLI/daemon path
+is cross-platform.

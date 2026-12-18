@@ -21,7 +21,8 @@ in `limnium-cli/src/setup.rs` — the same code paths `limnium init`,
   `~/.limnium/app-settings.json` (`limnium-app/src/prefs.rs`):
   `vault_path`, `onboarding_completed`, `onboarding_dismissed`,
   `crash_reports_consent` (default `false`), `native_notifications`
-  (default `true`; see §2).
+  (default `true`; see §2), and `menu_bar_status` (default `true`; the
+  macOS menu-bar extra, see §2).
 * The wizard opens at launch when `onboarding_dismissed` is false and
   either onboarding has not been completed (first launch) or the active
   vault is missing/uninitialized (`catalog.json` absent).
@@ -203,17 +204,85 @@ notifications use the same audited native-shim pattern as Sparkle:
 * **No tests post OS notifications**: unit tests cover the pure
   payload/dedup/baseline helpers and prefs only.
 
-### Menu-bar extra — GPUI 0.2.2 API limit
+### macOS menu-bar extra (delivered)
 
-GPUI **0.2.2** (the pinned version) exposes no menu-bar extra /
-status-item API and no system tray API; the macOS backend contains an
-internal, unexported `StatusItem` module that is not wired to any
-public GPUI surface. Per "do not fake functionality", no menu-bar extra
-is installed: the Overview screen keeps the quick actions (Back Up Now
-/ Stop), the status bar carries the protected/at-risk/offline sentence
-and live `Backing up · N / M files` progress, and the process degrades
-gracefully on other OSes (the GPUI app is macOS-first; the CLI/daemon
-path is cross-platform).
+GPUI 0.2.2 has no public status-item/tray API, so the macOS menu-bar
+extra uses the same audited native-shim pattern as Sparkle and
+notifications:
+
+* **Shim**: `packaging/macos/status/LimniumStatus.m` is a small
+  Objective-C C ABI (`limnium_status_abi_version`,
+  `limnium_status_available`, `limnium_status_create`,
+  `limnium_status_update`, `limnium_status_take_action`,
+  `limnium_status_destroy`, `limnium_status_last_error`). It creates one
+  `NSStatusItem` (`[NSStatusBar systemStatusBar]
+  statusItemWithLength:NSVariableStatusItemLength`) with an `NSMenu`: a
+  disabled status/state line, **Open Limnium**, **Back Up Now**, a
+  **Pause**/**Resume** toggle item (title updated from the paused flag),
+  a separator, and a disabled progress line (for example
+  `Backing up · 4,213 / 18,002 files`). Menu callbacks enqueue action
+  codes (1 open, 2 backup_now, 3 toggle_pause) into a lock-protected
+  bounded queue (capacity 32, oldest dropped); **Open Limnium** also
+  calls `NSApp activateIgnoringOtherApps:YES`. AppKit work is
+  marshalled to the main thread, AppKit exceptions become negative error
+  codes, and a missing status bar degrades cleanly without crashing.
+* **Packaging**: `scripts/package-macos-app.sh` compiles the shim with
+  `xcrun --sdk macosx clang -fobjc-arc -dynamiclib -Wall` for the same
+  host/universal `-arch` slices as the app and links only system
+  frameworks (`Foundation`, `AppKit`) into
+  `Contents/Frameworks/LimniumStatus.dylib`; the generic inside-out
+  signature covers it like the other shims (ad-hoc builds add
+  `com.apple.security.cs.disable-library-validation`).
+  `release-preflight.sh` requires the dylib (universal when
+  `--require-universal`), `Limnium --self-test` checks it is present and
+  non-empty, and the release workflow smoke checks the file in the
+  mounted DMG.
+* **Runtime**: `limnium-app/src/statusbar.rs` mirrors `notify.rs`:
+  `dlopen()`s `Contents/MacOS/../Frameworks/LimniumStatus.dylib` (raw
+  FFI isolated in one audited `unsafe` module), probes availability, and
+  defers creating the status item to the persisted `menu_bar_status`
+  preference (default on; older settings files default on). Pure helpers
+  derive the title, status line, progress line, tooltip, and
+  `FLAG_PAUSED` / `FLAG_BACKING_UP` / `FLAG_OFFLINE` / `FLAG_AT_RISK`
+  flags from `VaultStatus` (priority offline > backing up > paused > at
+  risk > delayed > protected; every string is length-bounded) and map
+  action codes to `StatusAction::{Open, BackupNow, TogglePause}`. A
+  missing or broken shim degrades to `Unavailable`; non-macOS builds
+  compile the unavailable stub.
+* **App behavior**: the app polls the action queue every 1 s (bounded to
+  8 actions per poll) and dispatches **Open** → `App::activate(true)`
+  (the shim already calls `NSApp activateIgnoringOtherApps`), **Back Up
+  Now** → the existing `client.trigger_backup()` (`Request::Backup`)
+  path plus a toast, and **Pause/Resume** → `Request::PauseSchedule`
+  plus a toast. Title, status line, tooltip, and live backup progress
+  follow `VaultStatus` on each poll and render (offline sample data
+  shows the offline state). **Settings → Alerts** shows the runtime
+  status and a persisted **menu-bar extra** on/off toggle; enabling
+  creates the status item, disabling removes it.
+* **Pause semantics**: `daemon.json` gains `paused` (serde default
+  `false`); `Request::PauseSchedule { paused }` (CLI `limnium schedule
+  --pause` / `--resume`, with `--daemon` parity) persists it. While
+  paused the daemon skips due scheduled snapshot cycles and
+  continuous-sync triggers; **manual backups still run** (`limnium
+  backup`, `Request::Backup` / menu-bar Back Up Now, `--once`). Status
+  carries `schedule_paused` and `paused.reason = "user"`; the daemon
+  logs a `schedule-paused` telemetry event and `paused` with reason
+  `user`; `limnium status`, `limnium --daemon status`, and `limnium
+  schedule --list` print the paused state. Resume catches up within the
+  5 s hold re-check because a paused cycle stays due.
+* **No tests create real status items**: unit tests cover the pure
+  display/flag/action/drain/prefs helpers only; live menu clicks are a
+  manual checklist item.
+
+### Linux and Windows tray / menu-bar extra — GPUI 0.2.2 API limit
+
+GPUI **0.2.2** still exposes no Linux or Windows system-tray /
+menu-bar-extra API (the Linux backend ignores `set_menus`; there is no
+Windows desktop app under the pinned GPUI). Those platforms keep the
+in-app status bar and the CLI `limnium schedule --pause` / `--resume`;
+no tray icon is installed. The macOS menu-bar extra above is delivered
+through the audited `NSStatusItem` shim and requires the packaged
+`Limnium.app` (dev builds show `menu-bar extra unavailable`).
 
 ### Linux and Windows native notifications
 
@@ -274,6 +343,8 @@ FFI pattern.
 | Settings → Alerts: list / add / remove / clear | `limnium notify [--list] [--webhook URL [--events …]] [--remove-webhook URL] [--clear]` (add `--daemon` for the daemon IPC path) |
 | Settings → Alerts: test button | `limnium notify --test [--event KIND]` |
 | Settings → Alerts: Native notifications toggle / test | app-local (`native_notifications` in `app-settings.json`); daemon alerting stays `limnium notify …` |
+| Menu-bar extra: Open / Back Up Now / Pause-Resume | app-local on macOS (packaged `Limnium.app` + `LimniumStatus.dylib`); Back Up Now = `limnium backup` / daemon `Backup`, Pause/Resume = `limnium schedule --pause` / `--resume` (add `--daemon` for the running daemon) |
+| Settings → Alerts: menu-bar extra toggle | app-local (`menu_bar_status` in `app-settings.json`); pause state on disk = `limnium schedule --pause` / `--resume` |
 | Settings → Encryption & keys (read-only) | `limnium key list` |
 | Settings → Help & diagnostics: export | `limnium diagnostics --out <file\|dir>` |
 | In-app log viewer / copy | `limnium diagnostics [--json] [--log-lines N]` |
@@ -317,21 +388,42 @@ FFI pattern.
    setting persists in `app-settings.json` and no further banners post;
    dev build (`cargo run` / no dylib) shows `native notifications
    unavailable` and stays usable.
-9. Diagnostics: click Export Diagnostics… → save panel → file written
+9. Menu-bar extra (packaged `Limnium.app` only): launch the bundle →
+   the macOS menu bar shows the Limnium status item (`Limnium` while
+   protected, `Limnium (paused)` when paused, `Limnium (backing up)`
+   with a live progress line during a snapshot; offline shows
+   `Limnium (offline)`). Open the menu → status line, Open Limnium,
+   Back Up Now, Pause/Resume, separator, progress line. Back Up Now
+   triggers a daemon snapshot and a toast; Pause flips the item to
+   Resume, persists `"paused": true` in `daemon.json`, shows
+   `schedule_paused` / `paused.reason = "user"` in `limnium --daemon
+   status`, and skips scheduled cycles while manual backups still run;
+   Resume clears it; `limnium schedule --list` shows the paused line;
+   toggle the Settings → Alerts menu-bar extra switch off → the status
+   item disappears and `menu_bar_status: false` persists; dev build
+   (`cargo run` / no dylib) shows `menu-bar extra unavailable` and
+   stays usable.
+10. Diagnostics: click Export Diagnostics… → save panel → file written
    containing redacted logs/errors, no secrets/paths/URLs; Refresh Logs
    updates the panel; Copy Redacted Logs copies the excerpt; crash
    reporting consent defaults off, toggles and persists across
    relaunch; no upload happens.
-10. `cargo test -p limnium-core -p limnium-cli --all-features`,
+11. `cargo test -p limnium-core -p limnium-cli --all-features`,
     `cargo test -p limnium-app` are green; `limnium --self-test` checks
-    `Contents/Frameworks/LimniumNotify.dylib` and passes in a bundle.
+    `Contents/Frameworks/LimniumNotify.dylib` and
+    `Contents/Frameworks/LimniumStatus.dylib` and passes in a bundle.
 
 ## 6. Acceptance gaps (honest status)
 
-* **macOS menu-bar extra** — not implementable on GPUI 0.2.2 (no public
-  status-item/tray API; internal `StatusItem` unexported). Fallback:
-  status-bar status/progress sentence + Overview quick actions; other
-  OSes are unaffected and the CLI/daemon is cross-platform.
+* **Linux / Windows tray / menu-bar extra** — the macOS menu-bar extra
+  is delivered through the audited `LimniumStatus.dylib` Objective-C
+  shim (`NSStatusItem` + `NSMenu`; actions Open, Back Up Now,
+  Pause/Resume; persisted `menu_bar_status` toggle; CLI `limnium
+  schedule --pause`/`--resume` pause semantics). GPUI 0.2.2 still
+  exposes no Linux or Windows tray API and Windows has no GPUI desktop
+  app; those platforms keep the in-app status bar and CLI pause/resume.
+  No tests create real status items (pure helpers/prefs only; live menu
+  clicks are a manual checklist item, and the bundled dylib is required).
 * **OS-native notifications** — delivered on macOS through the audited
   `LimniumNotify.dylib` Objective-C shim (`UNUserNotificationCenter`
   with `NSUserNotificationCenter` fallback), with a persisted

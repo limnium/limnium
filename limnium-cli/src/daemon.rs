@@ -1312,6 +1312,7 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             duplicates_monitor.as_ref(),
         ),
         Request::SetApfsSnapshot { enabled } => handle_set_apfs_snapshot(shared, *enabled),
+        Request::PauseSchedule { paused } => handle_pause_schedule(shared, *paused),
         Request::Snapshots => with_vault_json(shared, |vault| {
             serde_json::to_value(vault.snapshots()).map_err(|e| e.to_string())
         }),
@@ -1618,9 +1619,11 @@ fn handle_shutdown_request(shared: &Arc<Mutex<Shared>>) -> Reply {
 
 /// The vault status plus schedule context for GUI clients (#25, #56,
 /// #57): `rpo_secs`, `health`, `in_progress` (with live `progress`),
-/// and `paused` when the power policy is holding the schedule.
+/// `schedule_paused`, and `paused` when the power policy or the user is
+/// holding the schedule (`reason`: `battery`, `thermal`, or `user`).
 /// While a snapshot holds the vault lock, the last cached status is
 /// served so progress stays observable.
+#[allow(clippy::too_many_lines)]
 fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
     let (
         vault,
@@ -1628,6 +1631,7 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
         rpo_secs,
         in_progress,
         paused,
+        schedule_paused,
         maintenance,
         policy_source,
         policy_file,
@@ -1644,6 +1648,7 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
             state.config.rpo_secs,
             state.in_progress.clone(),
             state.paused,
+            state.config.paused,
             state.maintenance.clone(),
             state.resolved_policy.source,
             policy_file,
@@ -1706,9 +1711,17 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
                         "policy_file": policy_file,
                     }),
                 );
-                if let Some(reason) = paused {
+                if let Some(reason) = if schedule_paused {
+                    Some("user")
+                } else {
+                    paused
+                } {
                     obj.insert("paused".to_string(), serde_json::json!({"reason": reason}));
                 }
+                obj.insert(
+                    "schedule_paused".to_string(),
+                    serde_json::json!(schedule_paused),
+                );
                 obj.insert(
                     "holds".to_string(),
                     serde_json::json!(
@@ -1723,6 +1736,37 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
         }
         Err(e) => Reply::err(e.to_string()),
     }
+}
+
+/// Pause or resume scheduled snapshot cycles (`Request::PauseSchedule`):
+/// persist `<vault>/daemon.json`, update the live schedule, and emit
+/// telemetry on change. Manual backups (`Request::Backup`, `--once`)
+/// still run while paused; the schedule loop skips due cycles and
+/// continuous triggers until resumed.
+fn handle_pause_schedule(shared: &Arc<Mutex<Shared>>, paused: bool) -> Reply {
+    let Ok(mut state) = shared.lock() else {
+        return Reply::err("daemon state poisoned");
+    };
+    let mut next = state.config.clone();
+    let previous = next.set_paused(paused);
+    if let Err(e) = next.save(&state.vault_dir) {
+        return Reply::err(format!("save daemon config: {e}"));
+    }
+    state.config = next;
+    if paused {
+        state.paused = Some("user");
+    } else if state.paused == Some("user") {
+        state.paused = None;
+    }
+    let value = match serde_json::to_value(&state.config) {
+        Ok(value) => value,
+        Err(e) => return Reply::err(e.to_string()),
+    };
+    drop(state);
+    if previous != paused {
+        telemetry("schedule-paused", serde_json::json!({"paused": paused}));
+    }
+    Reply::ok(value)
 }
 
 /// The daemon's live schedule config: sources, RPO, retention, power
@@ -3440,11 +3484,53 @@ fn continuous_decision_for_state(
     decide_continuous_snapshot(input, &state.config.continuous)
 }
 
+/// What one schedule-loop wake should do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScheduleWake {
+    /// Daemon shutdown was requested.
+    Shutdown,
+    /// Nothing is due yet.
+    Idle,
+    /// An explicit `Backup` request (or `--once`) runs regardless of pause.
+    RunManual,
+    /// The RPO clock is due and the schedule is running.
+    RunScheduled,
+    /// The RPO clock is due but the user paused scheduled snapshots.
+    Paused,
+}
+
+/// Pure wake decision for the RPO loop with an injectable clock.
+/// Manual requests always run (even while paused); a user pause skips
+/// only scheduled cycles; `next_due_ms` is compared with `now_ms`.
+fn schedule_wake(
+    now_ms: u64,
+    next_due_ms: u64,
+    manual: bool,
+    paused: bool,
+    shutdown: bool,
+) -> ScheduleWake {
+    if shutdown {
+        return ScheduleWake::Shutdown;
+    }
+    if manual {
+        return ScheduleWake::RunManual;
+    }
+    if now_ms < next_due_ms {
+        return ScheduleWake::Idle;
+    }
+    if paused {
+        ScheduleWake::Paused
+    } else {
+        ScheduleWake::RunScheduled
+    }
+}
+
 /// The RPO loop: snapshot every source when due or on request.
 /// Scheduled passes hold while the power policy says the host can't
-/// take them (#56); explicit requests always run. With continuous sync
-/// enabled (#94) pending OS event journal activity also triggers a
-/// snapshot once the debounce/idle window elapses.
+/// take them (#56) or while the user paused the schedule
+/// (`limnium schedule --pause`); explicit requests always run. With
+/// continuous sync enabled (#94) pending OS event journal activity also
+/// triggers a snapshot once the debounce/idle window elapses.
 #[allow(clippy::too_many_lines)]
 fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
     const AUDIT_EVERY_CYCLES: u64 = 12;
@@ -3460,38 +3546,50 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
     // Time of the last continuous-triggered attempt (interval floor).
     let mut continuous_attempt_ms: u64 = 0;
     loop {
-        let (due, manual, shutdown, sources, continuous) = match shared.lock() {
+        let (wake, sources, continuous, schedule_paused) = match shared.lock() {
             Ok(mut state) => {
                 if state.shutdown {
-                    (false, false, true, Vec::new(), ContinuousDecision::Idle)
+                    (
+                        ScheduleWake::Shutdown,
+                        Vec::new(),
+                        ContinuousDecision::Idle,
+                        false,
+                    )
                 } else {
                     if let Some(changed_ms) = state.reschedule_ms.take() {
                         next_due = changed_ms + state.config.rpo_secs * 1_000;
                     }
                     let manual = state.backup_requested;
                     let now = now_ms();
-                    let due = manual || now >= next_due;
+                    let paused = state.config.paused;
+                    let wake = schedule_wake(now, next_due, manual, paused, false);
                     state.backup_requested = false;
+                    let due = !matches!(wake, ScheduleWake::Idle);
                     let continuous = if due {
                         ContinuousDecision::Idle
                     } else {
                         continuous_decision_for_state(&state, now, continuous_attempt_ms)
                     };
-                    (due, manual, false, state.config.sources.clone(), continuous)
+                    (wake, state.config.sources.clone(), continuous, paused)
                 }
             }
             Err(_) => return 1,
         };
-        if shutdown {
+        if wake == ScheduleWake::Shutdown {
             telemetry("daemon-stop", serde_json::json!({}));
             return 0;
         }
-        if due {
+        if wake != ScheduleWake::Idle {
             // Manual passes (`Backup` request, `--once`) always run:
-            // an explicit user action beats the schedule pause. Only
-            // the RPO schedule defers on battery / thermal.
-            let hold = if manual {
+            // an explicit user action beats both the power policy and
+            // the user pause. A paused schedule skips its due cycle;
+            // like a power hold the cycle stays due and is re-checked
+            // every HOLD_RECHECK_MS so Resume catches up promptly.
+            let hold = if matches!(wake, ScheduleWake::RunManual) {
                 None
+            } else if matches!(wake, ScheduleWake::Paused) {
+                let _ = hold_reason(shared, &mut first_cycle);
+                Some("user")
             } else {
                 hold_reason(shared, &mut first_cycle)
             };
@@ -3529,7 +3627,12 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
             }
         } else if let ContinuousDecision::Snapshot { pending, reason } = continuous {
             continuous_attempt_ms = now_ms();
-            let hold = hold_reason(shared, &mut first_cycle);
+            let hold = if schedule_paused {
+                let _ = hold_reason(shared, &mut first_cycle);
+                Some("user")
+            } else {
+                hold_reason(shared, &mut first_cycle)
+            };
             if let Some(reason_text) = hold {
                 if paused != Some(reason_text) {
                     telemetry("paused", serde_json::json!({"reason": reason_text}));
@@ -4228,6 +4331,96 @@ mod tests {
             &shared,
         );
         assert!(!refused.ok, "{refused:?}");
+
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schedule_wake_decision_honors_manual_pause_and_clock() {
+        // Shutdown wins over everything.
+        assert_eq!(
+            schedule_wake(0, 0, true, false, true),
+            ScheduleWake::Shutdown
+        );
+        // Before the due clock: idle, even while paused.
+        assert_eq!(
+            schedule_wake(10, 20, false, false, false),
+            ScheduleWake::Idle
+        );
+        assert_eq!(
+            schedule_wake(10, 20, false, true, false),
+            ScheduleWake::Idle
+        );
+        // Due on the clock (>=): scheduled run when running, paused when paused.
+        assert_eq!(
+            schedule_wake(20, 20, false, false, false),
+            ScheduleWake::RunScheduled
+        );
+        assert_eq!(
+            schedule_wake(25, 20, false, false, false),
+            ScheduleWake::RunScheduled
+        );
+        assert_eq!(
+            schedule_wake(20, 20, false, true, false),
+            ScheduleWake::Paused
+        );
+        // Manual requests (Backup / --once) always run, even early or paused.
+        assert_eq!(
+            schedule_wake(5, 20, true, true, false),
+            ScheduleWake::RunManual
+        );
+        assert_eq!(
+            schedule_wake(20, 20, true, true, false),
+            ScheduleWake::RunManual
+        );
+    }
+
+    #[test]
+    fn pause_schedule_ipc_persists_and_status_reflects_paused() {
+        let dir = temp_dir("pause-ipc");
+        let vault_dir = dir.join("vault");
+        let shared = test_shared(&vault_dir);
+        assert!(!shared.lock().expect("lock").config.paused);
+
+        let reply = handle_request(&Request::PauseSchedule { paused: true }, &shared);
+        assert!(reply.ok, "{reply:?}");
+        let value = reply.result.expect("result");
+        assert_eq!(value["paused"], true, "{value}");
+        assert!(shared.lock().expect("lock").config.paused);
+        assert!(
+            DaemonConfig::load(&vault_dir).expect("load").paused,
+            "paused persists to daemon.json"
+        );
+        assert_eq!(shared.lock().expect("lock").paused, Some("user"));
+
+        let status = handle_status(&shared);
+        let value = status.result.expect("status result");
+        assert_eq!(value["schedule_paused"], true, "{value}");
+        assert_eq!(value["paused"]["reason"], "user", "{value}");
+        let schedule = handle_request(&Request::Schedule, &shared)
+            .result
+            .expect("schedule result");
+        assert_eq!(schedule["paused"], true, "{schedule}");
+        // Manual backups remain requestable while paused.
+        let backup = handle_request(&Request::Backup, &shared);
+        assert!(backup.ok, "{backup:?}");
+        assert!(shared.lock().expect("lock").backup_requested);
+
+        let reply = handle_request(&Request::PauseSchedule { paused: false }, &shared);
+        assert!(reply.ok, "{reply:?}");
+        let value = reply.result.expect("result");
+        assert_eq!(value["paused"], false, "{value}");
+        assert!(!shared.lock().expect("lock").config.paused);
+        assert!(!DaemonConfig::load(&vault_dir).expect("load").paused);
+        assert_eq!(shared.lock().expect("lock").paused, None);
+        let status = handle_status(&shared);
+        let value = status.result.expect("status result");
+        assert_eq!(value["schedule_paused"], false, "{value}");
+        assert!(
+            value.get("paused").is_none(),
+            "resume clears the user paused reason: {value}"
+        );
 
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);

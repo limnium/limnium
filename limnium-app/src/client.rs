@@ -188,6 +188,7 @@ impl VaultClient for DaemonClient {
             } else {
                 None
             };
+            let schedule_paused = value["schedule_paused"].as_bool().unwrap_or(false);
             return VaultStatus {
                 name: std::path::Path::new(&dir)
                     .file_name()
@@ -204,6 +205,7 @@ impl VaultClient for DaemonClient {
                 redundancy_ok,
                 backup_in_progress,
                 backup_progress,
+                schedule_paused,
             };
         }
         VaultStatus::offline()
@@ -485,6 +487,40 @@ impl VaultClient for DaemonClient {
         }
         #[cfg(not(unix))]
         {
+            None
+        }
+    }
+
+    fn set_schedule_paused(&self, paused: bool) -> Option<Outcome> {
+        #[cfg(unix)]
+        {
+            let reply = ipc::call(&self.vault, &Request::PauseSchedule { paused }).ok()?;
+            Some(if reply.ok {
+                let mut outcome = Outcome::done(if paused {
+                    "Scheduled backups paused — manual Back Up Now still works"
+                } else {
+                    "Scheduled backups resumed"
+                });
+                if let Some(value) = reply.result {
+                    if let Some(mode) = value["paused"].as_bool() {
+                        outcome = Outcome::done(if mode {
+                            "Scheduled backups paused — manual Back Up Now still works"
+                        } else {
+                            "Scheduled backups resumed"
+                        });
+                    }
+                }
+                outcome
+            } else {
+                Outcome::failed(format!(
+                    "pause schedule failed: {}",
+                    reply.error.unwrap_or_else(|| "unknown".to_string())
+                ))
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = paused;
             None
         }
     }

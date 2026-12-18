@@ -34,6 +34,7 @@ Limnium.app/
       Sparkle.framework                pinned Sparkle 2.11.0 (fetched + SHA-256 verified)
       LimniumSparkle.dylib             Objective-C Sparkle shim compiled at package time
       LimniumNotify.dylib              Objective-C notification shim compiled at package time
+      LimniumStatus.dylib              Objective-C menu-bar extra (NSStatusItem) shim compiled at package time
 ```
 
 - **Universal binary**: `aarch64-apple-darwin` + `x86_64-apple-darwin`
@@ -88,8 +89,8 @@ Limnium.app/
 |---|---|
 | `scripts/generate-app-icon.py` | Regenerate `packaging/macos/AppIcon.icns` (local only, Pillow + `iconutil`). |
 | `scripts/fetch-sparkle.sh` | Download, SHA-256-verify, and cache the pinned Sparkle 2 distribution (framework + `sign_update`) under `build/sparkle/`. |
-| `scripts/package-macos-app.sh` | Build universal release binaries, assemble `Limnium.app`, render Info.plist, fetch/embed `Sparkle.framework`, compile the `LimniumSparkle.dylib` and `LimniumNotify.dylib` shims, codesign inside-out, run `Limnium --self-test`. |
-| `scripts/release-preflight.sh <app>` | Local audit: plist keys, entitlements/privacy lint, icon, helpers, `codesign --verify --deep --strict`, Hardened Runtime flag, `otool -L` audit, Sparkle framework + shim presence/linkage, `LimniumNotify.dylib` presence, informational `spctl`. |
+| `scripts/package-macos-app.sh` | Build universal release binaries, assemble `Limnium.app`, render Info.plist, fetch/embed `Sparkle.framework`, compile the `LimniumSparkle.dylib`, `LimniumNotify.dylib`, and `LimniumStatus.dylib` shims, codesign inside-out, run `Limnium --self-test`. |
+| `scripts/release-preflight.sh <app>` | Local audit: plist keys, entitlements/privacy lint, icon, helpers, `codesign --verify --deep --strict`, Hardened Runtime flag, `otool -L` audit, Sparkle framework + shim presence/linkage, `LimniumNotify.dylib` and `LimniumStatus.dylib` presence, informational `spctl`. |
 | `scripts/release-macos.sh` | Package -> preflight -> notarize+staple app -> DMG (create-dmg or hdiutil with Applications link) -> notarize+staple DMG -> `spctl` -> `SHA256SUMS`. `--dry-run` prints the plan without writing anything. Sparkle embedding is required unless `SPARKLE_ALLOW_MISSING=1`. |
 | `scripts/ci-release-dry-run.sh` | No-secret dry-run used by PR CI: plan + ad-hoc package + DMG + preflight + checksum verification. |
 | `scripts/package-linux.sh` | Build/collect the Linux release binaries (CLI, daemon, app) and write the deterministic `limnium-<version>-<arch>-linux.tar.gz`, optional `.deb`, and `SHA256SUMS` (see below). |
@@ -496,17 +497,24 @@ The Windows README (`packaging/windows/README.md.in`) documents:
 
 - GPUI 0.2.2 exposes no system-tray, menu-bar-extra, or status-item
   API on any platform (the internal macOS `StatusItem` module is
-  unexported; see `docs/onboarding-alerts-diagnostics.md`).
+  unexported). The macOS menu-bar extra is delivered through the
+  `LimniumStatus.dylib` `NSStatusItem` shim (see
+  `docs/onboarding-alerts-diagnostics.md` §2); it requires the packaged
+  `Limnium.app`.
 - **Linux**: the GPUI backend ignores `set_menus` (no in-app menu bar)
   and there is no tray icon; the app is a plain Wayland/X11 window.
-  Background operation is via `limniumd` / `limnium`.
+  Background operation is via `limniumd` / `limnium`. Pause/resume
+  scheduled snapshots via `limnium schedule --pause` / `--resume`.
 - **Windows**: not supported by the pinned GPUI 0.2.2 at all — there is
   no Windows desktop app, only CLI + daemon (named-pipe IPC + service
   installer).
-- **macOS**: app menu (Check for Updates…, Quit) and menu bar only; no
-  menu-bar extra either. Native macOS alert notifications are delivered
-  through the `LimniumNotify.dylib` shim; Linux/Windows builds have no
-  native notification shim and keep alerts in-app and in webhooks.
+- **macOS**: app menu (Check for Updates…, Quit), menu bar, and the
+  menu-bar extra (`LimniumStatus.dylib`: status title/menu, Open
+  Limnium, Back Up Now, Pause/Resume scheduled snapshots, live progress;
+  persisted `menu_bar_status` toggle in Settings → Alerts). Native
+  macOS alert notifications are delivered through the
+  `LimniumNotify.dylib` shim; Linux/Windows builds have no native
+  notification or tray shim and keep alerts in-app and in webhooks.
 
 ## Reproducible builds
 
@@ -673,12 +681,13 @@ Owner setup (one-time):
   shares the same Team ID. `release-preflight.sh`
   requires `Sparkle.framework` + `LimniumSparkle.dylib` with
   `--require-sparkle`, checks the shim links Sparkle, checks universal
-  slices for universal builds, requires `LimniumNotify.dylib`
-  (universal when `--require-universal`), and audits all Mach-O
-  dependencies with `otool -L`. `Limnium --self-test` verifies the
-  Sparkle framework/shim when present (printing a note when Sparkle is
-  absent, still passing) and requires `Contents/Frameworks/LimniumNotify.dylib`
-  in a bundle.
+  slices for universal builds, requires `LimniumNotify.dylib` and
+  `LimniumStatus.dylib` (both universal when `--require-universal`), and
+  audits all Mach-O dependencies with `otool -L`. `Limnium --self-test`
+  verifies the Sparkle framework/shim when present (printing a note when
+  Sparkle is absent, still passing) and requires
+  `Contents/Frameworks/LimniumNotify.dylib` and
+  `Contents/Frameworks/LimniumStatus.dylib` in a bundle.
   `release-macos.sh` passes `--require-sparkle` by default
   (`SPARKLE_ALLOW_MISSING=1` restores optional packaging).
 - **Privacy / air-gapped**: automatic checks are opt-out and can be turned
@@ -754,6 +763,49 @@ Sparkle (see `docs/onboarding-alerts-diagnostics.md` §2):
 - **Manual verification**: the live macOS permission prompt and banner
   delivery were not exercised automatically (tests never post OS
   notifications); use the checklist in
+  `docs/onboarding-alerts-diagnostics.md` §5 on a packaged bundle.
+
+## Native menu-bar extra shim
+
+The macOS menu-bar extra uses a third Objective-C shim next to Sparkle
+and notifications (see `docs/onboarding-alerts-diagnostics.md` §2):
+
+- **Source**: `packaging/macos/status/LimniumStatus.m` owns one
+  `NSStatusItem` (`NSStatusBar systemStatusBar
+  statusItemWithLength:NSVariableStatusItemLength`) with an `NSMenu`
+  (disabled status line, Open Limnium, Back Up Now, Pause/Resume,
+  separator, disabled progress line) behind a C ABI:
+  `limnium_status_abi_version`, `limnium_status_available`,
+  `limnium_status_create`, `limnium_status_destroy`,
+  `limnium_status_update`, `limnium_status_take_action`,
+  `limnium_status_last_error`. Menu callbacks enqueue bounded action
+  codes (32-slot lock-protected queue; 1 open, 2 backup_now, 3
+  toggle_pause); Open also calls `NSApp activateIgnoringOtherApps:YES`.
+  AppKit work runs on the main thread and exceptions return negative
+  codes instead of crashing.
+- **Packaging**: `scripts/package-macos-app.sh` compiles it with
+  `xcrun --sdk macosx clang -fobjc-arc -dynamiclib -Wall` for the same
+  host/universal `-arch` slices and links only system frameworks
+  (`Foundation`, `AppKit`) into
+  `Contents/Frameworks/LimniumStatus.dylib`; the generic inside-out
+  signing loop covers it like the other shims.
+- **Runtime**: `limnium-app/src/statusbar.rs` `dlopen()`s
+  `Contents/MacOS/../Frameworks/LimniumStatus.dylib`, verifies ABI 1,
+  probes availability, and creates/destroys the status item from the
+  persisted `menu_bar_status` preference (Settings → Alerts toggle;
+  default on). The app polls actions every 1 s (bounded to 8 per poll)
+  and refreshes title/status/tooltip/progress from `VaultStatus`: Open
+  activates the app, Back Up Now sends `Request::Backup`, Pause/Resume
+  sends `Request::PauseSchedule` (`limnium schedule --pause`/`--resume`;
+  scheduled cycles and continuous triggers skip while paused, manual
+  backups still run).
+- **Preflight / self-test**: `release-preflight.sh` fails when
+  `LimniumStatus.dylib` is missing (and when non-universal under
+  `--require-universal`); `Limnium --self-test` checks it is present and
+  non-empty; `release.yml` smoke also checks the file in the mounted
+  DMG.
+- **Manual verification**: tests never create real status items (pure
+  helpers/prefs only); use the checklist in
   `docs/onboarding-alerts-diagnostics.md` §5 on a packaged bundle.
 
 ## Homebrew packaging
@@ -847,9 +899,10 @@ Use these instructions when updating it:
   `release.yml` `linux-package` / `windows-package` jobs.
 - `app-linux.yml` is informational (`continue-on-error: true`) until it
   has a green CI history; promote it to blocking once verified.
-- No Windows desktop app under the pinned GPUI 0.2.2; no tray/menu-bar
-  extra on any platform (GPUI API limitation), and the Linux GPUI
-  backend ignores `set_menus`.
+- No Windows desktop app under the pinned GPUI 0.2.2. GPUI exposes no
+  Linux/Windows tray/menu-bar-extra API (the Linux GPUI backend ignores
+  `set_menus`); the macOS menu-bar extra ships through the
+  `LimniumStatus.dylib` shim.
 - The Windows service uses `sc.exe`; `limniumd` has no SCM dispatcher
   handshake, so `sc query` can show a start timeout (1053) while the
   daemon runs (documented tradeoff in `limnium-cli/src/service.rs`).

@@ -33,6 +33,7 @@ use crate::prefs::AppPrefs;
 use crate::search_ui::{SearchField, SearchForm};
 use crate::shortcuts::{shortcut_for, KeyChord, Shortcut};
 use crate::space_ui::{self, SpaceField, SpaceForm, SpaceSubmit};
+use crate::statusbar::StatusAction;
 use crate::theme::{
     accent_gradient, backdrop, card_bg, dim, hero_bg, ACCENT, BG, BORDER, BORDER_HI, CARD, DANGER,
     EXACT, FG, FG_FAINT, FG_MUTED, FG_SOFT, MIN_HIT, MUTED, MUTED_HI, OK, PALETTE, SIDEBAR,
@@ -47,6 +48,8 @@ const PICK_SPACE_PROMPT: &str = "Choose Folder or Volume to Scan";
 const PICK_DUPLICATES_PROMPT: &str = "Choose Folders to Scan";
 /// How often the app polls daemon alert history for new native notifications.
 const ALERT_POLL_INTERVAL_SECS: u64 = 15;
+/// How often the app drains menu-bar actions and refreshes the status item.
+const STATUS_POLL_INTERVAL_SECS: u64 = 1;
 
 /// Keyboard hint shown in the status bar (macOS shows ⌘, elsewhere Ctrl).
 fn keyboard_hint(locale: Locale) -> &'static str {
@@ -131,6 +134,9 @@ pub struct LimniumApp {
     webhook_focus: FocusHandle,
     /// Deduplication ledger for native macOS alert notifications (#91).
     native_alerts: crate::notify::AlertTracker,
+    /// Last display pushed to the macOS menu-bar extra; avoids redundant
+    /// shim updates when neither status nor progress changed.
+    last_status_display: Option<crate::statusbar::StatusDisplay>,
     /// Settings → Providers setup form state (#90).
     provider_form: ProviderForm,
     provider_editing: bool,
@@ -261,7 +267,7 @@ impl LimniumApp {
             let existing = client.notifications();
             native_alerts.baseline(&existing.alerts);
         }
-        let app = Self {
+        let mut app = Self {
             client,
             screen,
             vault_dir,
@@ -287,6 +293,7 @@ impl LimniumApp {
             webhook_input: String::new(),
             webhook_focus,
             native_alerts,
+            last_status_display: None,
             provider_form: ProviderForm::default(),
             provider_editing: false,
             provider_active_field: ProviderField::Id,
@@ -337,6 +344,13 @@ impl LimniumApp {
         if !app.client.offline() && crate::notify::runtime_status().is_active() {
             Self::spawn_alert_poll(cx);
         }
+        if crate::statusbar::runtime_status().is_active() {
+            if app.prefs.menu_bar_status && crate::statusbar::set_enabled(true).is_ok() {
+                let status = app.client.status();
+                app.apply_statusbar_display(&status);
+            }
+            Self::spawn_status_poll(cx);
+        }
         app
     }
 
@@ -374,6 +388,100 @@ impl LimniumApp {
             }
         }
         observed
+    }
+
+    /// Poll the menu-bar action queue every second and keep the status
+    /// item's title/status/tooltip/progress in sync with `VaultStatus`.
+    fn spawn_status_poll(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            Timer::after(Duration::from_secs(STATUS_POLL_INTERVAL_SECS)).await;
+            let updated = this.update(cx, |this, cx| {
+                if this.poll_statusbar(cx) {
+                    cx.notify();
+                }
+            });
+            if updated.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// Push `status` to the menu-bar extra when the pref is on and the
+    /// shim is active. Returns true when the rendered display changed.
+    fn apply_statusbar_display(&mut self, status: &VaultStatus) -> bool {
+        if !self.prefs.menu_bar_status || !crate::statusbar::runtime_status().is_active() {
+            return false;
+        }
+        let display = crate::statusbar::display_for(status, status.schedule_paused);
+        if self.last_status_display.as_ref() == Some(&display) {
+            return false;
+        }
+        if crate::statusbar::update(&display).is_ok() {
+            self.last_status_display = Some(display);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn refresh_statusbar(&mut self) -> bool {
+        if !self.prefs.menu_bar_status || !crate::statusbar::runtime_status().is_active() {
+            return false;
+        }
+        let status = self.client.status();
+        self.apply_statusbar_display(&status)
+    }
+
+    /// Dispatch one menu-bar action: Open activates the app/window,
+    /// Back Up Now rides the existing daemon `Request::Backup` path, and
+    /// Pause/Resume toggles the daemon's scheduled snapshot pause.
+    fn dispatch_status_action(&mut self, action: StatusAction, cx: &mut Context<Self>) -> bool {
+        match action {
+            StatusAction::Open => {
+                cx.activate(true);
+                false
+            }
+            StatusAction::BackupNow => {
+                let outcome = self.client.trigger_backup();
+                self.toast = Some(
+                    outcome_message(
+                        outcome,
+                        i18n::tr(self.locale, i18n_keys::MESSAGE_CONNECT_BACKUP),
+                    )
+                    .into(),
+                );
+                true
+            }
+            StatusAction::TogglePause => {
+                let paused = self.client.status().schedule_paused;
+                let next = !paused;
+                let message = match self.client.set_schedule_paused(next) {
+                    Some(outcome) => outcome.message,
+                    None => {
+                        "Connect to limniumd to pause or resume scheduled snapshots".to_string()
+                    }
+                };
+                self.toast = Some(message.into());
+                true
+            }
+        }
+    }
+
+    fn poll_statusbar(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.prefs.menu_bar_status || !crate::statusbar::runtime_status().is_active() {
+            return false;
+        }
+        let mut changed = false;
+        let actions = crate::statusbar::drain_actions(
+            crate::statusbar::take_action,
+            crate::statusbar::MAX_ACTIONS_PER_POLL,
+        );
+        for action in actions {
+            changed |= self.dispatch_status_action(action, cx);
+        }
+        changed |= self.refresh_statusbar();
+        changed
     }
 
     fn text(&self, key: &'static str) -> &'static str {
@@ -482,7 +590,7 @@ impl LimniumApp {
                 i18n::tr(locale, i18n_keys::STATUS_OFFLINE_SENTENCE).to_string(),
             );
         }
-        if !status.protected {
+        if !status.protected || status.schedule_paused {
             return (
                 i18n::tr(locale, i18n_keys::STATUS_PAUSED),
                 WARN,
@@ -4210,6 +4318,7 @@ impl LimniumApp {
 
     fn render_status_bar(&mut self) -> Div {
         let status = self.client.status();
+        self.apply_statusbar_display(&status);
         let (_, dot_color, sentence) = Self::status_sentence(&status, self.locale);
         div()
             .flex()
@@ -10078,6 +10187,96 @@ impl LimniumApp {
         row
     }
 
+    /// Settings → Alerts: macOS menu-bar extra runtime status, the
+    /// persisted `menu_bar_status` toggle, and honest unavailable copy.
+    #[allow(clippy::too_many_lines)]
+    fn menu_bar_status_row(&mut self, cx: &mut Context<Self>) -> Div {
+        use crate::statusbar::{self, RuntimeStatus};
+
+        let status = statusbar::runtime_status();
+        let mut row = div().flex().flex_col().gap_2();
+        match &status {
+            RuntimeStatus::Active => {
+                let enabled = self.prefs.menu_bar_status;
+                let controls = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(Self::chip(
+                        if enabled {
+                            "menu-bar extra: on"
+                        } else {
+                            "menu-bar extra: off"
+                        },
+                        if enabled { OK } else { FG_MUTED },
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "menu-bar-status-toggle",
+                        if enabled {
+                            "Disable Menu-Bar Extra"
+                        } else {
+                            "Enable Menu-Bar Extra"
+                        },
+                        MUTED,
+                        FG,
+                        |this, _, _, cx| {
+                            let next = !this.prefs.menu_bar_status;
+                            let message = match statusbar::set_enabled(next) {
+                                Ok(()) => {
+                                    this.prefs.menu_bar_status = next;
+                                    if next {
+                                        let status = this.client.status();
+                                        this.apply_statusbar_display(&status);
+                                    } else {
+                                        this.last_status_display = None;
+                                    }
+                                    match this.prefs.save() {
+                                        Ok(()) if next => "Menu-bar extra enabled".to_string(),
+                                        Ok(()) => "Menu-bar extra disabled".to_string(),
+                                        Err(error) => {
+                                            format!("Menu-bar extra preference not saved: {error}")
+                                        }
+                                    }
+                                }
+                                Err(error) => format!("Menu-bar extra unavailable: {error}"),
+                            };
+                            this.toast = Some(message.into());
+                            cx.notify();
+                        },
+                    ));
+                row = row
+                    .child(Self::hint(status.summary()))
+                    .child(controls)
+                    .child(Self::hint(
+                        "The menu-bar extra shows Protected / At risk / Paused / backing-up state and live `Backing up · N / M files` progress. Actions: Open Limnium, Back Up Now, and Pause/Resume scheduled snapshots (manual backups still run while paused)."
+                            .to_string(),
+                    ));
+            }
+            RuntimeStatus::Failed(error) => {
+                row = row
+                    .child(Self::chip("menu-bar extra unavailable", FG_MUTED))
+                    .child(Self::hint(format!(
+                        "The menu-bar shim is present but not usable ({error}). The in-app status bar and `limnium schedule --pause`/`--resume` stay available."
+                    )));
+            }
+            RuntimeStatus::Unavailable => {
+                row = row
+                    .child(Self::chip("menu-bar extra unavailable", FG_MUTED))
+                    .child(Self::hint(
+                        if cfg!(target_os = "macos") {
+                            "The menu-bar extra needs the packaged Limnium.app with its embedded LimniumStatus.dylib; this build has none. Pause/Resume scheduled snapshots with `limnium schedule --pause` / `--resume`."
+                        } else {
+                            "The menu-bar extra is macOS-only in this build (GPUI 0.2.2 exposes no Linux/Windows tray API); pause/resume scheduled snapshots with `limnium schedule --pause` / `--resume`."
+                        }
+                        .to_string(),
+                    ));
+            }
+        }
+        row
+    }
+
     #[allow(clippy::too_many_lines)]
     fn settings_alerts_card(&mut self, cx: &mut Context<Self>) -> Div {
         let locale = self.locale;
@@ -10093,6 +10292,7 @@ impl LimniumApp {
                 .to_string(),
         ));
         card = card.child(self.native_notifications_row(cx));
+        card = card.child(self.menu_bar_status_row(cx));
         if offline {
             card = card.child(Self::hint(
                 "Sample data — limniumd is offline; webhook settings and alert history need a running daemon."

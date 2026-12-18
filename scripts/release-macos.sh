@@ -200,6 +200,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "    Contents/Resources/PrivacyInfo.xcprivacy"
     echo "    Contents/Info.plist"
     echo "    Contents/Frameworks/LimniumNotify.dylib        native notification shim (compiled from packaging/macos/notify/LimniumNotify.m)"
+    echo "    Contents/Frameworks/LimniumStatus.dylib        menu-bar extra shim (compiled from packaging/macos/status/LimniumStatus.m)"
     if [[ "${SPARKLE_ALLOW_MISSING}" == "1" ]]; then
         echo "    Contents/Frameworks/Sparkle.framework  optional (SPARKLE_ALLOW_MISSING=1; releases-page fallback)"
     else

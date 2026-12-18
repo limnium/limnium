@@ -51,6 +51,16 @@ pub enum Request {
         #[serde(default)]
         duplicates_monitor: Option<limnium_core::duplicates_monitor::DuplicatesMonitorPatch>,
     },
+    /// Pause or resume the daemon's scheduled snapshot cycles
+    /// (`limnium schedule --pause` / `--resume`, menu-bar Pause/Resume).
+    /// Persisted in `<vault>/daemon.json`; manual `Backup` requests and
+    /// `--once` runs still execute while paused. The reply is the full
+    /// updated config. Separate from `ScheduleSet` so older peers that
+    /// do not know the command fail loudly instead of silently ignoring
+    /// a field.
+    PauseSchedule {
+        paused: bool,
+    },
     /// Enable/disable the opt-in macOS APFS local-snapshot hook (#93)
     /// in `<vault>/daemon.json` and the running daemon.
     SetApfsSnapshot {
@@ -964,6 +974,19 @@ mod tests {
         assert!(
             apfs_line.contains(r#""cmd":"set-apfs-snapshot""#),
             "{apfs_line}"
+        );
+        let pause: Request = serde_json::from_str(r#"{"cmd":"pause-schedule","paused":true}"#)
+            .expect("pause schedule");
+        match pause {
+            Request::PauseSchedule { paused } => assert!(paused),
+            other => panic!("expected PauseSchedule, got {other:?}"),
+        }
+        let resume_line = serde_json::to_string(&Request::PauseSchedule { paused: false })
+            .expect("serialize resume");
+        assert!(
+            resume_line.contains(r#""cmd":"pause-schedule""#)
+                && resume_line.contains(r#""paused":false"#),
+            "{resume_line}"
         );
     }
 

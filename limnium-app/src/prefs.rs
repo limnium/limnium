@@ -34,6 +34,9 @@ pub struct AppPrefs {
     /// off/unavailable elsewhere). Default on; the OS permission prompt
     /// still gates delivery.
     pub native_notifications: bool,
+    /// Show the macOS menu-bar extra (`NSStatusItem`) when its shim is
+    /// available. Default on; the Settings → Alerts toggle persists it.
+    pub menu_bar_status: bool,
 }
 
 impl Default for AppPrefs {
@@ -45,6 +48,7 @@ impl Default for AppPrefs {
             crash_reports_consent: false,
             locale: None,
             native_notifications: true,
+            menu_bar_status: true,
         }
     }
 }
@@ -134,6 +138,10 @@ mod tests {
             prefs.native_notifications,
             "native notifications default on when the shim is available"
         );
+        assert!(
+            prefs.menu_bar_status,
+            "menu-bar extra defaults on when the shim is available"
+        );
     }
 
     #[test]
@@ -148,6 +156,7 @@ mod tests {
             crash_reports_consent: true,
             locale: Some("de".to_string()),
             native_notifications: false,
+            menu_bar_status: false,
         };
         prefs.save_to(&path).expect("save");
         assert_eq!(AppPrefs::load_from(&path), prefs);
@@ -169,10 +178,19 @@ mod tests {
             prefs.native_notifications,
             "older settings files keep native notifications on by default"
         );
+        assert!(
+            prefs.menu_bar_status,
+            "older settings files keep the menu-bar extra on by default"
+        );
         std::fs::write(&path, r#"{"native_notifications": false}"#).expect("write");
         let prefs = AppPrefs::load_from(&path);
         assert!(!prefs.native_notifications);
         assert!(!prefs.onboarding_completed);
+        assert!(prefs.menu_bar_status, "missing menu_bar_status defaults on");
+        std::fs::write(&path, r#"{"menu_bar_status": false}"#).expect("write");
+        let prefs = AppPrefs::load_from(&path);
+        assert!(!prefs.menu_bar_status);
+        assert!(prefs.native_notifications, "other fields stay default");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
