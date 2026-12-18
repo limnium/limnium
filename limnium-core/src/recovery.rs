@@ -1284,6 +1284,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn bundle_writes_expected_files_verifies_and_detects_tamper() {
         let root = temp_dir("bundle");
         let vault = root.join("vault");
