@@ -758,9 +758,9 @@ simulation was added to the daemon IPC as `space-reclaim`, also reachable
 via `limnium --daemon reclaim simulate`; CLI-only cleanup plans remain
 unwired to any GUI mutation). Issue #96/#111 added the Review **Live
 duplicates & similarity scan** panel over `Request::DuplicatesScan` with
-exact-only cleanup preview. Perceptual hashing now covers PNG and JPEG
-in addition to BMP/PNM via pure-Rust crates; HEIC/WebP/AVIF and audio/
-video fingerprints remain documented gaps.
+exact-only cleanup preview. Perceptual hashing now covers PNG, JPEG,
+WebP, and GIF in addition to BMP/PNM via pure-Rust crates;
+HEIC/AVIF and audio/video fingerprints remain documented gaps.
 Finder File Provider / Spotlight and a
 Quick Look panel API remain GPUI/platform gaps (§6.7). Human visual/pixel
 review is issue #60; GPUI Windows/Linux maturity remains a platform
