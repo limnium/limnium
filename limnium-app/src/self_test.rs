@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::updater::APPCAST_URL;
+use crate::updater::{APPCAST_URL, SPARKLE_SHIM_FILE};
 
 const BUNDLE_ID: &str = "com.limnium.Limnium";
 const EXECUTABLE_NAME: &str = "Limnium";
@@ -82,6 +82,52 @@ fn check_bundle(contents: &Path, failures: &mut Vec<String>) {
         println!("ok: Resources/PrivacyInfo.xcprivacy");
     } else {
         failures.push("missing Resources/PrivacyInfo.xcprivacy".to_string());
+    }
+
+    check_sparkle(contents, failures);
+}
+
+/// Check the embedded Sparkle 2 runtime. A bundle without Sparkle still
+/// passes (the app falls back to the releases page); a bundle that carries
+/// the framework must also carry the shim that drives it.
+fn check_sparkle(contents: &Path, failures: &mut Vec<String>) {
+    let frameworks = contents.join("Frameworks");
+    let sparkle = frameworks.join("Sparkle.framework");
+    let shim = frameworks.join(SPARKLE_SHIM_FILE);
+    if !sparkle.is_dir() {
+        if shim.exists() {
+            failures.push(format!(
+                "Frameworks/{SPARKLE_SHIM_FILE} present without Sparkle.framework"
+            ));
+        } else {
+            println!(
+                "note: Sparkle.framework not embedded; Check for Updates uses the releases-page fallback"
+            );
+        }
+        return;
+    }
+    let binary = sparkle.join("Sparkle");
+    if binary.is_file() {
+        let version = plist_info(&sparkle.join("Resources/Info.plist"))
+            .ok()
+            .and_then(|info| {
+                info.get("CFBundleShortVersionString")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            });
+        match version {
+            Some(version) => println!("ok: Frameworks/Sparkle.framework (Sparkle {version})"),
+            None => println!("ok: Frameworks/Sparkle.framework"),
+        }
+    } else {
+        failures.push("Contents/Frameworks/Sparkle.framework missing its binary".to_string());
+    }
+    if shim.is_file() && std::fs::metadata(&shim).is_ok_and(|meta| meta.len() > 0) {
+        println!("ok: Frameworks/{SPARKLE_SHIM_FILE}");
+    } else {
+        failures.push(format!(
+            "missing or empty Contents/Frameworks/{SPARKLE_SHIM_FILE}"
+        ));
     }
 }
 
@@ -164,6 +210,36 @@ fn check_plist(info: &serde_json::Value, failures: &mut Vec<String>) {
             "Info.plist SUShowReleaseNotes = {value}, expected true"
         )),
         None => failures.push("Info.plist missing SUShowReleaseNotes".to_string()),
+    }
+    match info
+        .get("SUEnableAutomaticChecks")
+        .and_then(serde_json::Value::as_bool)
+    {
+        Some(true) => println!("ok: Info.plist SUEnableAutomaticChecks = true"),
+        Some(value) => failures.push(format!(
+            "Info.plist SUEnableAutomaticChecks = {value}, expected true"
+        )),
+        None => failures.push("Info.plist missing SUEnableAutomaticChecks".to_string()),
+    }
+    match info
+        .get("SUEnableInstallerLauncherService")
+        .and_then(serde_json::Value::as_bool)
+    {
+        Some(true) => println!("ok: Info.plist SUEnableInstallerLauncherService = true"),
+        Some(value) => failures.push(format!(
+            "Info.plist SUEnableInstallerLauncherService = {value}, expected true"
+        )),
+        None => failures.push("Info.plist missing SUEnableInstallerLauncherService".to_string()),
+    }
+    match info
+        .get("SUScheduledCheckInterval")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(604_800) => println!("ok: Info.plist SUScheduledCheckInterval = 604800"),
+        Some(value) => failures.push(format!(
+            "Info.plist SUScheduledCheckInterval = {value}, expected 604800"
+        )),
+        None => failures.push("Info.plist missing SUScheduledCheckInterval".to_string()),
     }
 }
 

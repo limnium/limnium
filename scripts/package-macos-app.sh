@@ -11,7 +11,15 @@
 #   Contents/Resources/AppIcon.icns
 #   Contents/Resources/PrivacyInfo.xcprivacy
 #   Contents/Info.plist             from packaging/macos/Info.plist.in
-#   Contents/Frameworks/            Sparkle.framework when provided
+#   Contents/Frameworks/Sparkle.framework       Sparkle 2 auto-updater (embedded by default)
+#   Contents/Frameworks/LimniumSparkle.dylib    Sparkle shim compiled from
+#                                               packaging/macos/sparkle/LimniumSparkle.m
+#
+# Sparkle 2 is fetched from its pinned GitHub release, verified against a
+# checked-in SHA-256, and cached in $SPARKLE_CACHE_DIR (default
+# <repo>/build/sparkle) by scripts/fetch-sparkle.sh. Pass
+# --sparkle-framework DIR to use a local framework instead, or --no-sparkle
+# to skip embedding (Check for Updates then opens the releases page).
 #
 # Signs every Mach-O with Hardened Runtime + packaging/macos/Limnium.entitlements
 # when --sign-identity / SIGNING_IDENTITY is given; otherwise ad-hoc signs
@@ -30,13 +38,18 @@
 #   --unsigned                Do not codesign at all (no ad-hoc signature)
 #   --entitlements FILE       Entitlements plist (default: packaging/macos/Limnium.entitlements)
 #   --sparkle-public-key KEY  SUPublicEDKey (default: $SPARKLE_PUBLIC_ED_KEY or placeholder)
-#   --sparkle-framework DIR   Sparkle.framework to embed (default: $SPARKLE_FRAMEWORK or
-#                             packaging/macos/Sparkle.framework when present)
+#   --sparkle-framework DIR   Sparkle.framework to embed (default: $SPARKLE_FRAMEWORK,
+#                             packaging/macos/Sparkle.framework when present, else
+#                             fetched/cached via scripts/fetch-sparkle.sh)
+#   --no-sparkle              Do not embed Sparkle.framework or the shim
+#   --require-sparkle         Fail if Sparkle.framework cannot be embedded
 #   --no-self-test            Skip the `Limnium --self-test` smoke at the end
 #   -h, --help                Show this help
 #
 # Environment:
 #   SIGNING_IDENTITY, SPARKLE_PUBLIC_ED_KEY, SPARKLE_FRAMEWORK,
+#   SPARKLE_VERSION (default 2.11.0), SPARKLE_CACHE_DIR, SPARKLE_TARBALL_FILE,
+#   SPARKLE_TARBALL_SHA256, XCODE_BIN (default xcrun),
 #   CARGO (default: cargo), CARGO_TARGET_DIR, SOURCE_DATE_EPOCH
 
 set -euo pipefail
@@ -59,6 +72,8 @@ SIGN_IDENTITY="${SIGNING_IDENTITY:-}"
 ENTITLEMENTS="${REPO_ROOT}/packaging/macos/Limnium.entitlements"
 SPARKLE_PUBLIC_ED_KEY="${SPARKLE_PUBLIC_ED_KEY:-}"
 SPARKLE_FRAMEWORK="${SPARKLE_FRAMEWORK:-}"
+SPARKLE_DISABLE=0
+SPARKLE_REQUIRE=0
 PLACEHOLDER_SPARKLE_KEY="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 while [[ $# -gt 0 ]]; do
@@ -84,6 +99,8 @@ while [[ $# -gt 0 ]]; do
         --sparkle-framework)
             [[ $# -ge 2 ]] || { echo "error: --sparkle-framework needs a value" >&2; exit 2; }
             SPARKLE_FRAMEWORK="$2"; shift 2 ;;
+        --no-sparkle) SPARKLE_DISABLE=1; shift ;;
+        --require-sparkle) SPARKLE_REQUIRE=1; shift ;;
         --host-only) HOST_ONLY=1; shift ;;
         --skip-build) SKIP_BUILD=1; shift ;;
         --unsigned) UNSIGNED=1; shift ;;
@@ -154,6 +171,50 @@ for required in "${TEMPLATE}" "${ICON}" "${PRIVACY}" "${ENTITLEMENTS}"; do
         exit 1
     fi
 done
+
+# ------------------------------------------------------------------
+# Sparkle 2 runtime resolution (before the heavy cargo build, so a
+# required-but-unreachable Sparkle fails fast)
+# ------------------------------------------------------------------
+if [[ "${SPARKLE_DISABLE}" -eq 1 && "${SPARKLE_REQUIRE}" -eq 1 ]]; then
+    echo "error: --no-sparkle conflicts with --require-sparkle" >&2
+    exit 2
+fi
+if [[ "${SPARKLE_DISABLE}" -eq 1 ]]; then
+    if [[ -n "${SPARKLE_FRAMEWORK}" ]]; then
+        echo "note: --no-sparkle set — ignoring SPARKLE_FRAMEWORK/--sparkle-framework" >&2
+    fi
+    SPARKLE_FRAMEWORK=""
+else
+    if [[ -n "${SPARKLE_FRAMEWORK}" ]]; then
+        if [[ ! -d "${SPARKLE_FRAMEWORK}" ]]; then
+            echo "error: --sparkle-framework is not a directory: ${SPARKLE_FRAMEWORK}" >&2
+            exit 1
+        fi
+        SPARKLE_FRAMEWORK="$(cd "${SPARKLE_FRAMEWORK}" && pwd)"
+    elif [[ -d "${REPO_ROOT}/packaging/macos/Sparkle.framework" ]]; then
+        SPARKLE_FRAMEWORK="${REPO_ROOT}/packaging/macos/Sparkle.framework"
+        echo "using local Sparkle.framework at packaging/macos/Sparkle.framework" >&2
+    else
+        SPARKLE_DIST=""
+        if ! SPARKLE_DIST="$("${SCRIPT_DIR}/fetch-sparkle.sh" --dist)"; then
+            SPARKLE_DIST=""
+        fi
+        if [[ -n "${SPARKLE_DIST}" && -d "${SPARKLE_DIST}/Sparkle.framework" ]]; then
+            SPARKLE_FRAMEWORK="${SPARKLE_DIST}/Sparkle.framework"
+        fi
+    fi
+    if [[ -z "${SPARKLE_FRAMEWORK}" ]]; then
+        if [[ "${SPARKLE_REQUIRE}" -eq 1 ]]; then
+            echo "error: Sparkle.framework is required (--require-sparkle) but could not be resolved" >&2
+            exit 1
+        fi
+        echo "warning: Sparkle.framework unavailable — building without Sparkle; Check for Updates will open the releases page" >&2
+    elif [[ ! -d "${SPARKLE_FRAMEWORK}" ]]; then
+        echo "error: Sparkle.framework directory not found: ${SPARKLE_FRAMEWORK}" >&2
+        exit 1
+    fi
+fi
 
 # ------------------------------------------------------------------
 # Architecture / target selection
@@ -289,18 +350,60 @@ with open(dest, "w", encoding="utf-8") as fh:
 PY
 plutil -lint "${APP}/Contents/Info.plist" >/dev/null
 
-# Optional Sparkle.framework embedding.
-if [[ -z "${SPARKLE_FRAMEWORK}" && -d "${REPO_ROOT}/packaging/macos/Sparkle.framework" ]]; then
-    SPARKLE_FRAMEWORK="${REPO_ROOT}/packaging/macos/Sparkle.framework"
-fi
-if [[ -n "${SPARKLE_FRAMEWORK}" ]]; then
-    if [[ ! -d "${SPARKLE_FRAMEWORK}" ]]; then
-        echo "error: --sparkle-framework is not a directory: ${SPARKLE_FRAMEWORK}" >&2
+# Compile the Objective-C Sparkle shim and embed it next to the framework.
+# The Rust app loads it at runtime with dlopen() (see
+# limnium-app/src/updater/sparkle.rs), so the cargo build has no link-time
+# dependency on Sparkle and dev builds keep working without it.
+build_sparkle_shim() {
+    local app="$1"
+    app="$(cd "${app}" && pwd)"
+    local src="${REPO_ROOT}/packaging/macos/sparkle/LimniumSparkle.m"
+    local dest="${app}/Contents/Frameworks/LimniumSparkle.dylib"
+    if [[ ! -f "${src}" ]]; then
+        echo "error: missing Sparkle shim source: ${src}" >&2
         exit 1
     fi
+    if ! command -v "${XCODE_BIN:-xcrun}" >/dev/null 2>&1; then
+        echo "error: ${XCODE_BIN:-xcrun} is required to compile the Sparkle shim (${src}); install the Xcode command line tools" >&2
+        exit 1
+    fi
+    local arch_flags=()
+    local seen=" "
+    for target in "${TARGETS[@]}"; do
+        local arch
+        case "${target}" in
+            aarch64-apple-darwin) arch="arm64" ;;
+            x86_64-apple-darwin) arch="x86_64" ;;
+            *) arch="$(uname -m)" ;;
+        esac
+        if [[ "${seen}" != *" ${arch} "* ]]; then
+            arch_flags+=(-arch "${arch}")
+            seen="${seen}${arch} "
+        fi
+    done
+    if [[ ${#arch_flags[@]} -eq 0 ]]; then
+        arch_flags+=(-arch "$(uname -m)")
+    fi
+    echo "=== Compiling Sparkle shim (${arch_flags[*]}) ==="
+    "${XCODE_BIN:-xcrun}" --sdk macosx clang -fobjc-arc -dynamiclib -Wall \
+        "${arch_flags[@]}" \
+        -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
+        -F "${app}/Contents/Frameworks" -framework Sparkle \
+        -framework Foundation \
+        -install_name "@rpath/LimniumSparkle.dylib" \
+        "-Wl,-rpath,@loader_path" \
+        "-Wl,-rpath,@executable_path/../Frameworks" \
+        -o "${dest}" "${src}"
+    chmod 0755 "${dest}"
+    echo "  $(lipo -archs "${dest}")  Frameworks/LimniumSparkle.dylib"
+}
+
+# Sparkle 2 framework + shim (resolved above).
+if [[ -n "${SPARKLE_FRAMEWORK}" ]]; then
     mkdir -p "${APP}/Contents/Frameworks"
     ditto "${SPARKLE_FRAMEWORK}" "${APP}/Contents/Frameworks/Sparkle.framework"
     echo "embedded Sparkle.framework from ${SPARKLE_FRAMEWORK}"
+    build_sparkle_shim "${APP}"
 fi
 
 # ------------------------------------------------------------------
@@ -315,11 +418,23 @@ sign_app_bundle() {
     # Embedded frameworks / XPC services / helper apps: inside-out.
     local frameworks="${app}/Contents/Frameworks"
     if [[ -d "${frameworks}" ]]; then
-        while IFS= read -r nested; do
+        # 1) Every standalone Mach-O file: dylibs (including the Sparkle
+        #    shim), loose helper executables (Sparkle's Autoupdate), and
+        #    binaries nested in XPC services/Updater.app/Sparkle.framework.
+        while IFS= read -r -d '' macho; do
+            "${sign_cmd[@]}" "${macho}"
+        done < <(find "${frameworks}" -type f -print0 | while IFS= read -r -d '' file; do
+            case "$(file -b "${file}" 2>/dev/null || true)" in
+                *Mach-O*) printf '%s\0' "${file}" ;;
+            esac
+        done)
+        # 2) Nested bundles, deepest first (XPC services, Updater.app, then
+        #    the framework bundle itself) so each seal covers signed inner code.
+        while IFS= read -r -d '' nested; do
             [[ -n "${nested}" ]] || continue
             "${sign_cmd[@]}" "${nested}"
-        done < <(find "${frameworks}" -depth \
-            \( -name '*.app' -o -name '*.xpc' -o -name '*.framework' -o -name '*.dylib' \) -print)
+        done < <(find "${frameworks}" -depth -type d \
+            \( -name '*.xpc' -o -name '*.app' -o -name '*.framework' \) -print0)
     fi
 
     # Helpers and the main executable carry the explicit entitlements.
@@ -344,8 +459,24 @@ elif [[ -n "${SIGN_IDENTITY}" ]]; then
     sign_app_bundle "${APP}" "${ENTITLEMENTS}" "${SIGN_CMD[@]}"
 else
     echo "=== Ad-hoc codesigning (Hardened Runtime; no Developer ID identity) ==="
+    SIGN_ENTITLEMENTS="${ENTITLEMENTS}"
+    if [[ -n "${SPARKLE_FRAMEWORK}" ]]; then
+        # Ad-hoc signatures carry no Team ID, so dyld's library validation
+        # rejects loading the in-bundle shim/Sparkle.framework into the
+        # hardened process ("mapping process and mapped file have different
+        # Team IDs"). Add disable-library-validation for this local ad-hoc
+        # build only; Developer ID builds (same Team ID on every slice) keep
+        # the strict entitlements.
+        ADHOC_ENTITLEMENTS="$(mktemp "${TMPDIR:-/tmp}/limnium-adhoc-entitlements.XXXXXX.plist")"
+        cp "${ENTITLEMENTS}" "${ADHOC_ENTITLEMENTS}"
+        if ! /usr/libexec/PlistBuddy -c "Add :com.apple.security.cs.disable-library-validation bool true" "${ADHOC_ENTITLEMENTS}" >/dev/null 2>&1; then
+            /usr/libexec/PlistBuddy -c "Set :com.apple.security.cs.disable-library-validation true" "${ADHOC_ENTITLEMENTS}" >/dev/null
+        fi
+        trap 'rm -f "${ADHOC_ENTITLEMENTS}"' EXIT
+        SIGN_ENTITLEMENTS="${ADHOC_ENTITLEMENTS}"
+    fi
     SIGN_CMD=(codesign --force --options runtime --sign -)
-    sign_app_bundle "${APP}" "${ENTITLEMENTS}" "${SIGN_CMD[@]}"
+    sign_app_bundle "${APP}" "${SIGN_ENTITLEMENTS}" "${SIGN_CMD[@]}"
 fi
 
 # Deterministic timestamps across the bundle (applied after signing so the

@@ -1,4 +1,5 @@
 /target
 /dist
 /build
+/packaging/macos/Sparkle.framework
 .DS_Store

@@ -11,6 +11,7 @@ on:
   pull_request:
     paths:
       - "scripts/package-macos-app.sh"
+      - "scripts/fetch-sparkle.sh"
       - "scripts/release-macos.sh"
       - "scripts/release-preflight.sh"
       - "scripts/reproduce-release.sh"
