@@ -6,6 +6,7 @@
 //! GUI consumes the daemon's IPC, never this crate directly.
 
 pub mod agent;
+pub mod ai;
 pub mod anomaly;
 pub mod apfs;
 pub mod cloud;
@@ -27,6 +28,7 @@ mod lock;
 pub mod mobile_backup;
 mod multihost;
 pub mod notify;
+pub mod organize;
 pub mod parity;
 pub mod photos;
 pub mod pit;
@@ -59,6 +61,15 @@ pub mod webdav_client;
 pub mod worm;
 
 pub use agent::{run_agent, AgentOptions, AgentReport};
+pub use ai::{
+    answer_question, ask_space_context, ask_vault_context, build_ask_prompt,
+    build_duplicate_review_prompt, complete_json, preview_request, prompt_digest, redact_endpoint,
+    review_duplicates, test_connection, validate_ai_endpoint, validate_duplicate_review_response,
+    AiAskReport, AiClient, AiCompletion, AiConfig, AiDuplicateReviewOptions,
+    AiDuplicateReviewReport, AiDuplicateSuggestion, AiRequestPreview, AiTestReport, AiUsage,
+    AskContext, AskPrompt, AskSpaceContext, AskVaultContext, DuplicateReviewPrompt, SentCluster,
+    SentMember, AI_CONFIG_FILE, AI_REPORT_SCHEMA,
+};
 pub use anomaly::{
     analyze_vault as analyze_anomalies, AnomalyKind, AnomalyReport, AnomalyThresholds,
     DeltaAssessment, Evidence as AnomalyEvidence, Severity as AnomalySeverity,
@@ -110,6 +121,14 @@ pub use notify::{
     AlertRecord, DeliveryOutcome, HttpWebhookTransport, NotificationConfig, WebhookConfig,
     WebhookSummary, WebhookTransport, ALERTS_FILE, ALERTS_SCHEMA, MAX_ALERT_HISTORY,
     WEBHOOK_SCHEMA,
+};
+pub use organize::{
+    apply_organize_plan, build_organize_plan, build_organize_prompt, inventory_directory,
+    organize_journal_path, organize_plan_digest, plan_organize, undo_organize_plan,
+    validate_move_set, validate_organize_filesystem, validate_relative_path, verify_organize_plan,
+    DirectoryInventory, InventoryFile, OrganizeAppliedMove, OrganizeApplyOptions,
+    OrganizeApplyReport, OrganizeApplyStatus, OrganizeJournal, OrganizeMove, OrganizePlan,
+    OrganizePlanReport, OrganizePrompt, OrganizeUndoReport, OrganizeUndoStatus,
 };
 pub use parity::{ParityCreateReport, RepairReport};
 pub use photos::{
