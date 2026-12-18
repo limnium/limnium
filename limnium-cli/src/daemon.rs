@@ -697,6 +697,70 @@ fn handle_provider_bootstrap(shared: &Arc<Mutex<Shared>>, id: &str, create_bucke
     }
 }
 
+/// Scheduled push to paired `limnium serve` targets whose `scheduled`
+/// flag is set (#93). Credential references are resolved in memory;
+/// failures are telemetry only and never fail the snapshot.
+fn run_scheduled_serve_sync(shared: &Arc<Mutex<Shared>>) {
+    let vault_dir = match shared.lock() {
+        Ok(state) => state.vault_dir.clone(),
+        Err(_) => return,
+    };
+    let config = match limnium_core::target::TargetConfig::load(&vault_dir) {
+        Ok(config) => config,
+        Err(error) => {
+            telemetry(
+                "serve-sync-error",
+                serde_json::json!({"error": error.to_string()}),
+            );
+            return;
+        }
+    };
+    for target in config.targets {
+        if !target.scheduled {
+            continue;
+        }
+        let limnium_core::target::TargetKind::Serve { url, token_ref } = &target.kind else {
+            continue;
+        };
+        let token = match token_ref {
+            Some(reference) => match limnium_core::target::resolve_token_ref(reference) {
+                Ok(token) => Some(token),
+                Err(error) => {
+                    telemetry(
+                        "serve-sync-error",
+                        serde_json::json!({"target": target.id, "error": error.to_string()}),
+                    );
+                    continue;
+                }
+            },
+            None => None,
+        };
+        match limnium_core::agent::push_vault_to_serve(
+            &vault_dir,
+            url,
+            token.as_deref(),
+            &limnium_core::RateLimitConfig::default(),
+        ) {
+            Ok(report) => telemetry(
+                "serve-sync",
+                serde_json::json!({
+                    "target": target.id,
+                    "remote": report.remote,
+                    "latest_seq": report.latest_seq,
+                    "pushed_manifests": report.pushed_manifests,
+                    "skipped_manifests": report.skipped_manifests,
+                    "uploaded_slabs": report.uploaded_slabs,
+                    "uploaded_bytes": report.uploaded_bytes,
+                }),
+            ),
+            Err(error) => telemetry(
+                "serve-sync-error",
+                serde_json::json!({"target": target.id, "error": error.to_string()}),
+            ),
+        }
+    }
+}
+
 /// Scheduled cloud sync after a successful snapshot (+ retention
 /// prune). Never holds the outer `Shared` lock while taking the vault
 /// lock.
@@ -1166,6 +1230,7 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             limits.as_ref(),
             continuous.as_ref(),
         ),
+        Request::SetApfsSnapshot { enabled } => handle_set_apfs_snapshot(shared, *enabled),
         Request::Snapshots => with_vault_json(shared, |vault| {
             serde_json::to_value(vault.snapshots()).map_err(|e| e.to_string())
         }),
@@ -1664,6 +1729,24 @@ fn handle_schedule_set(
         }
     }
     Reply::ok(value)
+}
+
+/// Toggle the opt-in macOS APFS local-snapshot hook (#93) in
+/// `daemon.json` and the running daemon.
+fn handle_set_apfs_snapshot(shared: &Arc<Mutex<Shared>>, enabled: bool) -> Reply {
+    let Ok(mut state) = shared.lock() else {
+        return Reply::err("daemon state poisoned");
+    };
+    let mut next = state.config.clone();
+    next.apfs_snapshot = enabled;
+    if let Err(error) = next.save(&state.vault_dir) {
+        return Reply::err(format!("save daemon config: {error}"));
+    }
+    state.config = next;
+    match serde_json::to_value(&state.config) {
+        Ok(value) => Reply::ok(value),
+        Err(error) => Reply::err(error.to_string()),
+    }
 }
 
 /// Cancel the in-flight snapshot (#57): sets the cancel flag the
@@ -2590,6 +2673,29 @@ where
         &mut dyn FnMut(SnapshotProgress) -> bool,
     ) -> limnium_core::Result<SnapshotEntry>,
 {
+    // Opt-in macOS APFS local-snapshot consistency hook (#93): runs
+    // before the snapshot so the backup reads a consistent filesystem
+    // point-in-time. Never fails the snapshot; the outcome (including
+    // the snapshot name) is recorded in the daemon telemetry event.
+    let apfs_requested = match shared.lock() {
+        Ok(state) => state.config.apfs_snapshot,
+        Err(_) => return false,
+    };
+    let apfs = if apfs_requested {
+        let outcome = limnium_core::apfs::create_local_snapshot(true);
+        telemetry(
+            "apfs-snapshot",
+            serde_json::json!({
+                "tag": source.tag,
+                "status": outcome.status,
+                "snapshot": outcome.snapshot,
+                "warning": outcome.warning,
+            }),
+        );
+        Some(outcome)
+    } else {
+        None
+    };
     let vault = match shared.lock() {
         Ok(mut state) => {
             state.in_progress = Some(InFlight {
@@ -2659,25 +2765,31 @@ where
                     .and_then(|mut guard| guard.prune_with_policy(&policy).ok())
                     .map(|report| report.pruned_snapshots)
             });
-            telemetry(
-                "snapshot",
-                serde_json::json!({
-                    "seq": entry.seq,
-                    "tag": entry.tag,
-                    "new_drops": entry.new_drops,
-                    "new_slabs": entry.new_slabs,
-                    "logical_bytes": entry.logical_bytes,
-                    "duration_ms": entry.duration_ms,
-                    "journal_paths_seen": seen,
-                    "pruned_snapshots": pruned,
-                }),
-            );
+            let mut snapshot_event = serde_json::json!({
+                "seq": entry.seq,
+                "tag": entry.tag,
+                "new_drops": entry.new_drops,
+                "new_slabs": entry.new_slabs,
+                "logical_bytes": entry.logical_bytes,
+                "duration_ms": entry.duration_ms,
+                "journal_paths_seen": seen,
+                "pruned_snapshots": pruned,
+            });
+            if let Some(outcome) = &apfs {
+                snapshot_event["apfs_snapshot"] =
+                    serde_json::to_value(outcome).unwrap_or(serde_json::Value::Null);
+            }
+            telemetry("snapshot", snapshot_event);
             // Scheduled cloud sync (#90): after the snapshot (and its
             // prune), sync new slabs to the configured providers. Fail-open:
             // a sync error is telemetry and never fails the snapshot.
             if let Some(schedule) = cloud_sync {
                 run_scheduled_cloud_sync(shared, &schedule);
             }
+            // Scheduled `limnium serve` target pushes (#93): pair-once
+            // serve targets marked `scheduled` receive the vault's new
+            // slabs + manifests. Fail-open like cloud sync.
+            run_scheduled_serve_sync(shared);
             // A successful snapshot resets the at-risk timer.
             if let Ok(mut state) = shared.lock() {
                 state.last_snapshot_ms = now_ms();
@@ -2704,6 +2816,9 @@ where
             .with_detail("duration_ms", entry.duration_ms);
             if let Some(pruned) = pruned {
                 event = event.with_detail("pruned_snapshots", pruned);
+            }
+            if let Some(name) = apfs.as_ref().and_then(|outcome| outcome.snapshot.as_ref()) {
+                event = event.with_detail("apfs_snapshot", name.clone());
             }
             raise_alert(shared, &event);
             true
@@ -3699,6 +3814,27 @@ mod tests {
                 .continuous,
             ContinuousSyncConfig::disabled()
         );
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apfs_snapshot_toggle_updates_daemon_config_and_disk() {
+        let dir = temp_dir("apfs-toggle");
+        let vault_dir = dir.join("vault");
+        let shared = test_shared(&vault_dir);
+        assert!(!shared.lock().expect("lock").config.apfs_snapshot);
+        let reply = handle_request(&Request::SetApfsSnapshot { enabled: true }, &shared);
+        assert!(reply.ok, "{reply:?}");
+        assert!(shared.lock().expect("lock").config.apfs_snapshot);
+        let persisted: DaemonConfig = serde_json::from_str(
+            &std::fs::read_to_string(vault_dir.join("daemon.json")).expect("daemon.json"),
+        )
+        .expect("daemon json");
+        assert!(persisted.apfs_snapshot);
+        let off = handle_request(&Request::SetApfsSnapshot { enabled: false }, &shared);
+        assert!(off.ok, "{off:?}");
+        assert!(!shared.lock().expect("lock").config.apfs_snapshot);
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);
     }

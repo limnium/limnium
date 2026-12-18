@@ -28,6 +28,9 @@ png = "0.18"
 zune-jpeg = "0.5"
 image-webp = "0.2.5"
 gif = "0.14.2"
+# SHA-256 for recovery-kit SHA256SUMS (#93). Pure Rust, MIT/Apache-2.0
+# (RustCrypto), already present in Cargo.lock through the app tree.
+sha2 = "0.10"
 
 # Restore-side xattr materialization (#19, #23). `xattr` is
 # MIT/Apache-2.0, pure Rust, Unix-only; non-Unix targets report host

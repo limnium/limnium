@@ -12,10 +12,11 @@
 use std::path::{Path, PathBuf};
 
 use limnium_core::continuous::ContinuousSyncConfig;
+use limnium_core::notify::{AlertKind, WebhookConfig};
 use limnium_core::vaultkeys::{
     parse_public_key, KeyListing, RecipientIdentity, SigningIdentity, VaultKeyStore,
 };
-use limnium_core::{Result, Vault, VaultConfig, VaultError};
+use limnium_core::{Result, RetentionPolicy, Vault, VaultConfig, VaultError};
 
 use crate::config::{DaemonConfig, Source};
 
@@ -304,6 +305,156 @@ pub fn apply_schedule_update(
     Ok(config)
 }
 
+/// Default RPO for the local-only "set and forget" preset (1 hour).
+pub const LOCAL_PRESET_RPO_SECS: u64 = 3_600;
+
+/// Options for [`apply_local_preset`].
+#[derive(Clone, Debug, Default)]
+pub struct LocalPresetOptions<'a> {
+    /// Base directory probed for common sources when `sources` is
+    /// empty (`None` falls back to `$HOME`).
+    pub home: Option<&'a Path>,
+    /// Explicit source trees; when non-empty the home probe is skipped
+    /// (tests pass temp dirs here so no real home directory is read).
+    pub sources: &'a [PathBuf],
+    /// RPO override in seconds (default [`LOCAL_PRESET_RPO_SECS`]).
+    pub rpo_secs: Option<u64>,
+    /// Optional plain-`http://` alert webhook for health notifications.
+    pub webhook: Option<&'a str>,
+}
+
+/// Default GFS retention for the local-only preset: 24 hourly,
+/// 7 daily, 4 weekly, 12 monthly buckets plus at least 3 latest.
+#[must_use]
+pub fn default_local_retention() -> RetentionPolicy {
+    RetentionPolicy {
+        hourly: Some(24),
+        daily: Some(7),
+        weekly: Some(4),
+        monthly: Some(12),
+        yearly: None,
+        keep_latest: Some(3),
+        hold: Vec::new(),
+        paths: Vec::new(),
+    }
+}
+
+/// Existing common user directories under `home`, in fixed order.
+#[must_use]
+pub fn common_source_dirs(home: &Path) -> Vec<PathBuf> {
+    ["Documents", "Desktop", "Pictures"]
+        .iter()
+        .map(|name| home.join(name))
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+fn preset_sources(options: &LocalPresetOptions<'_>) -> Result<Vec<PathBuf>> {
+    let mut selected: Vec<PathBuf> = Vec::new();
+    if !options.sources.is_empty() {
+        for source in options.sources {
+            if !source.is_dir() {
+                return Err(VaultError::InvalidInput(format!(
+                    "source is not a directory: {}",
+                    source.display()
+                )));
+            }
+            let canonical = std::fs::canonicalize(source).unwrap_or_else(|_| source.clone());
+            if !selected.contains(&canonical) {
+                selected.push(canonical);
+            }
+        }
+        return Ok(selected);
+    }
+    let home = match options.home {
+        Some(home) => home.to_path_buf(),
+        None => home_dir(),
+    };
+    selected = common_source_dirs(&home);
+    if selected.is_empty() {
+        return Err(VaultError::InvalidInput(format!(
+            "no common source directories (Documents, Desktop, Pictures) found under {}; \
+             pass --source <dir>",
+            home.display()
+        )));
+    }
+    Ok(selected
+        .into_iter()
+        .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
+        .collect())
+}
+
+/// Apply the local-only "set and forget" onboarding preset (#93):
+/// initialize the vault when needed, add the resolved sources, set the
+/// RPO and retention defaults, and configure health notifications
+/// (alert-center events plus an optional webhook). Deterministic and
+/// testable with temp directories.
+pub fn apply_local_preset(
+    vault_dir: &Path,
+    options: &LocalPresetOptions<'_>,
+) -> Result<serde_json::Value> {
+    let sources = preset_sources(options)?;
+    let vault_created = !vault_initialized(vault_dir);
+    if vault_created {
+        init_vault(vault_dir, &[])?;
+    }
+    let rpo_secs = options.rpo_secs.unwrap_or(LOCAL_PRESET_RPO_SECS);
+    if rpo_secs == 0 {
+        return Err(VaultError::Corrupt(
+            "rpo_secs must be greater than zero".to_string(),
+        ));
+    }
+    let mut config = DaemonConfig::load(vault_dir)?;
+    config.sources = sources
+        .iter()
+        .map(|path| Source {
+            path: path.clone(),
+            tag: path.file_name().map_or_else(
+                || "auto".to_string(),
+                |name| name.to_string_lossy().to_string(),
+            ),
+        })
+        .collect();
+    config.set_rpo(rpo_secs);
+    config.retention = Some(default_local_retention());
+    if let Some(url) = options.webhook {
+        config.notifications.add_webhook(WebhookConfig::new(
+            url.trim(),
+            vec![
+                AlertKind::SnapshotFailure,
+                AlertKind::AtRisk,
+                AlertKind::LowSpace,
+                AlertKind::AuditAnomaly,
+            ],
+        ))?;
+    }
+    config.save(vault_dir)?;
+    let webhooks = limnium_core::notify::summarize_webhooks(&config.notifications);
+    let source_rows: Vec<serde_json::Value> = config
+        .sources
+        .iter()
+        .map(|source| {
+            serde_json::json!({
+                "path": source.path.to_string_lossy(),
+                "tag": source.tag,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "preset": "local",
+        "vault": vault_dir.to_string_lossy(),
+        "vault_created": vault_created,
+        "sources": source_rows,
+        "rpo_secs": config.rpo_secs,
+        "retention": config.retention,
+        "notifications": {
+            "webhooks": webhooks.len(),
+            "webhooks_summary": webhooks,
+        },
+        "apfs_snapshot": config.apfs_snapshot,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,6 +685,96 @@ mod tests {
         )
         .expect("continuous off");
         assert!(!off.continuous.enabled);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_preset_initializes_sources_defaults_and_notifications() {
+        let root = temp_dir("local-preset");
+        let vault = root.join("vault");
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join("Documents")).expect("documents");
+        std::fs::create_dir_all(home.join("Pictures")).expect("pictures");
+        // Desktop is absent: the preset only selects existing directories.
+        let report = apply_local_preset(
+            &vault,
+            &LocalPresetOptions {
+                home: Some(&home),
+                sources: &[],
+                rpo_secs: None,
+                webhook: Some("http://alerts.local:9000/hook"),
+            },
+        )
+        .expect("preset");
+        assert_eq!(report["preset"], "local");
+        assert_eq!(report["vault_created"], true);
+        assert_eq!(report["rpo_secs"], LOCAL_PRESET_RPO_SECS);
+        let sources: Vec<String> = report["sources"]
+            .as_array()
+            .expect("sources")
+            .iter()
+            .map(|source| source["path"].as_str().expect("path").to_string())
+            .collect();
+        assert_eq!(sources.len(), 2, "{sources:?}");
+        assert!(sources[0].ends_with("Documents"), "{sources:?}");
+        assert!(sources[1].ends_with("Pictures"), "{sources:?}");
+        assert_eq!(report["retention"]["hourly"], 24);
+        assert_eq!(report["retention"]["daily"], 7);
+        assert_eq!(report["retention"]["keep_latest"], 3);
+        assert_eq!(report["notifications"]["webhooks"], 1);
+        // Webhook URL is redacted in reports; the token-bearing path is not echoed.
+        let summary = report["notifications"]["webhooks_summary"].to_string();
+        assert!(!summary.contains("/hook"), "{summary}");
+        let config = DaemonConfig::load(&vault).expect("daemon config");
+        assert_eq!(config.rpo_secs, LOCAL_PRESET_RPO_SECS);
+        assert_eq!(config.sources.len(), 2);
+        assert_eq!(config.notifications.webhooks.len(), 1);
+        assert_eq!(config.retention, Some(default_local_retention()));
+        // Re-running is idempotent (no duplicate sources) and preserves
+        // explicit source overrides without touching the home probe.
+        let explicit = root.join("explicit");
+        std::fs::create_dir_all(&explicit).expect("explicit source");
+        let again = apply_local_preset(
+            &vault,
+            &LocalPresetOptions {
+                home: Some(&root.join("missing-home")),
+                sources: std::slice::from_ref(&explicit),
+                rpo_secs: Some(900),
+                webhook: None,
+            },
+        )
+        .expect("explicit preset");
+        assert_eq!(again["vault_created"], false);
+        assert_eq!(again["rpo_secs"], 900);
+        let config = DaemonConfig::load(&vault).expect("daemon config");
+        assert_eq!(config.sources.len(), 1);
+        assert_eq!(
+            config.sources[0].path,
+            std::fs::canonicalize(&explicit).expect("canon")
+        );
+
+        // Missing sources are refused instead of silently doing nothing.
+        let missing = apply_local_preset(
+            &vault,
+            &LocalPresetOptions {
+                home: Some(&root.join("empty-home")),
+                sources: &[],
+                rpo_secs: None,
+                webhook: None,
+            },
+        );
+        assert!(missing.is_err());
+        let err = apply_local_preset(
+            &vault,
+            &LocalPresetOptions {
+                home: None,
+                sources: std::slice::from_ref(&root.join("nope")),
+                rpo_secs: None,
+                webhook: None,
+            },
+        )
+        .expect_err("missing explicit source");
+        assert!(err.to_string().contains("not a directory"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

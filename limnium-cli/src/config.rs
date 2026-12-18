@@ -116,6 +116,10 @@ pub struct DaemonConfig {
     /// (serde-defaulted so older configs load off).
     #[serde(default)]
     pub continuous: ContinuousSyncConfig,
+    /// Opt-in macOS APFS local-snapshot consistency hook (#93). Off by
+    /// default; a no-op warning on non-macOS hosts.
+    #[serde(default)]
+    pub apfs_snapshot: bool,
 }
 
 fn default_rpo() -> u64 {
@@ -139,6 +143,7 @@ impl Default for DaemonConfig {
             limits: RateLimitConfig::default(),
             notifications: limnium_core::notify::NotificationConfig::default(),
             continuous: ContinuousSyncConfig::default(),
+            apfs_snapshot: false,
         }
     }
 }
@@ -326,6 +331,20 @@ mod tests {
         assert!(json.contains("\"power_policy\":\"always\""));
         let back: DaemonConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.power_policy, "always");
+    }
+
+    #[test]
+    fn apfs_snapshot_defaults_off_and_roundtrips() {
+        let legacy: DaemonConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.apfs_snapshot, "APFS hook must default off");
+        let cfg = DaemonConfig {
+            apfs_snapshot: true,
+            ..DaemonConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"apfs_snapshot\":true"), "{json}");
+        let back: DaemonConfig = serde_json::from_str(&json).unwrap();
+        assert!(back.apfs_snapshot);
     }
 
     #[test]
