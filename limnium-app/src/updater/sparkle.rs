@@ -12,6 +12,7 @@
 //! permits `unsafe`, matching the workspace lint's audited-allow policy).
 
 #[cfg(not(target_os = "macos"))]
+#[allow(clippy::unused_self)]
 mod imp {
     use std::path::Path;
 

@@ -174,14 +174,15 @@ fn cli_recovery_plan_bundle_verify_and_tamper() {
     assert!(files.contains(&"recovery.json"), "{files:?}");
     assert!(files.contains(&"restore.sh"), "{files:?}");
     assert!(files.contains(&"restore.ps1"), "{files:?}");
+    let [limnium_bin, daemon_bin] = limnium_core::recovery::bundle_binary_names();
     for name in [
         "RECOVERY.md",
         "recovery.json",
         "restore.sh",
         "restore.ps1",
         "SHA256SUMS",
-        "limnium",
-        "limniumd",
+        limnium_bin,
+        daemon_bin,
     ] {
         assert!(bundle.join(name).is_file(), "missing {name}");
     }
