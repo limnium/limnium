@@ -308,16 +308,104 @@ fn webdav_credentials_are_references_never_secrets_and_errors_redact() {
 }
 
 #[test]
-fn webdav_https_is_refused_with_actionable_message() {
+fn webdav_https_endpoint_is_accepted() {
     let mut transport = WebDavTransport::new("https://dav.example.com");
-    let error = transport.validate().unwrap_err().to_string();
-    assert!(error.contains("HTTPS"), "{error}");
-    assert!(error.contains("http://"), "{error}");
+    transport.validate().expect("https accepted");
     transport.endpoint = "ftp://dav.example.com".to_string();
-    assert!(transport.validate().is_err());
+    let error = transport.validate().unwrap_err().to_string();
+    assert!(error.contains("http:// or https://"), "{error}");
     transport.endpoint = "http://127.0.0.1:1/dav".to_string();
     transport.prefix = "../escape".to_string();
     assert!(transport.validate().is_err());
+}
+
+#[test]
+fn https_webdav_client_roundtrip_and_certificate_verification() {
+    let mock = MockWebDav::start_tls();
+    let (user_env, pass_env) = set_credentials("TLS", "davuser", "davsecret");
+    let transport = dav_transport(&mock, "slabs/", &user_env, &pass_env);
+    assert!(
+        transport.endpoint.starts_with("https://"),
+        "expected TLS endpoint: {}",
+        transport.endpoint
+    );
+
+    // Before the test CA is trusted, the handshake must fail.
+    let untrusted = WebDavClient::from_transport(&transport).expect("client config");
+    let error = untrusted
+        .list_objects("")
+        .expect_err("untrusted certificate refused");
+    let message = error.to_string();
+    assert!(
+        message.contains("TLS handshake") || message.contains("certificate"),
+        "expected a TLS verification error, got: {message}"
+    );
+
+    // Trust only the local test CA; verification stays enabled.
+    common::trust_test_tls_ca();
+    let client = WebDavClient::from_transport(&transport).expect("client");
+
+    // MKCOL collection setup over TLS, then PUT, GET, ranged GET,
+    // HEAD, PROPFIND, DELETE and the not-found error path.
+    assert!(
+        client.ensure_collection("").expect("MKCOL over HTTPS"),
+        "collection created over HTTPS"
+    );
+    assert!(mock.collection_exists("slabs"), "collection exists in mock");
+
+    let payload = noise(1024, 11);
+    client
+        .put_object("tls.bin", &payload)
+        .expect("PUT over HTTPS");
+    assert_eq!(mock.get_object("slabs/tls.bin"), Some(payload.clone()));
+    assert_eq!(
+        client.get_object("tls.bin").expect("GET over HTTPS"),
+        payload
+    );
+    assert_eq!(
+        client
+            .get_object_range("tls.bin", 10, 20)
+            .expect("ranged GET over HTTPS"),
+        payload[10..30]
+    );
+    assert_eq!(
+        client.head_object("tls.bin").expect("HEAD over HTTPS"),
+        Some(payload.len() as u64)
+    );
+    let listed = client.list_objects("").expect("PROPFIND over HTTPS");
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].name, "tls.bin");
+    assert_eq!(listed[0].size, payload.len() as u64);
+
+    let missing = client.get_object("missing.bin").unwrap_err();
+    assert!(missing.is_not_found(), "{missing}");
+    assert_eq!(
+        client.head_object("missing.bin").expect("HEAD missing"),
+        None
+    );
+
+    client.delete_object("tls.bin").expect("DELETE over HTTPS");
+    assert!(client.get_object("tls.bin").unwrap_err().is_not_found());
+
+    let requests = mock.requests();
+    assert!(
+        requests.iter().any(|request| request.method == "MKCOL"),
+        "MKCOL recorded over TLS: {requests:?}"
+    );
+    assert!(
+        requests.iter().any(|request| request.method == "PROPFIND"),
+        "PROPFIND recorded over TLS: {requests:?}"
+    );
+    assert!(
+        requests.iter().any(|request| request.method == "DELETE"),
+        "DELETE recorded over TLS: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method == "GET" && request.range.is_some()),
+        "ranged GET recorded over TLS: {requests:?}"
+    );
 }
 
 #[test]

@@ -2,12 +2,16 @@
 //! egress-aware replica routing with fallback, and a two-provider cost
 //! bill that matches a hand-computed total within 5%.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use limnium_core::cost::{CostConfig, ProviderPricing, StorageClass};
-use limnium_core::provider_route::{ProviderConfig, ProviderEndpoint, ProviderTransport};
+use limnium_core::cost::{CostConfig, PriceBook, ProviderPricing, StorageClass};
+use limnium_core::provider_route::{
+    ProviderConfig, ProviderEndpoint, ProviderRouter, ProviderTransport,
+};
 use limnium_core::{SnapshotOptions, Vault};
 
 fn workdir(name: &str) -> PathBuf {
@@ -389,4 +393,61 @@ fn provider_limits_throttle_uploads_from_config() {
         std::fs::read(work.join("provider/obj.bin")).expect("written object"),
         payload
     );
+}
+
+#[test]
+fn https_http_provider_reads_use_tls() {
+    let mock = common::MockS3::start_tls();
+    let payload = noise(512, 23);
+    // The S3 mock serves plain object GET (with Range support) for the
+    // configured bucket/key, so it doubles as the HTTPS range endpoint.
+    mock.put_object("limnium-test", "slabs/obj.bin", &payload);
+    common::trust_test_tls_ca();
+
+    let vault_dir = workdir("https-http");
+    let config = ProviderConfig {
+        providers: vec![ProviderEndpoint {
+            id: "r2".to_string(),
+            transport: ProviderTransport::Http {
+                base_url: format!("{}/limnium-test/slabs", mock.endpoint()),
+            },
+            latency_ms: 0,
+            storage_class: None,
+        }],
+        allow_archive: false,
+        limits: limnium_core::RateLimitConfig::default(),
+    };
+    config.validate().expect("https provider config accepted");
+    let book = PriceBook::default_2026();
+    let router = ProviderRouter::from_config(&vault_dir, &config, &book).expect("router");
+    let locators = vec!["provider:r2/obj.bin".to_string()];
+
+    let full = router
+        .fetch(&locators, None, None, false)
+        .expect("full fetch")
+        .expect("route");
+    assert_eq!(full.provider, "r2");
+    assert_eq!(full.bytes, payload);
+
+    let range = router
+        .fetch(&locators, Some((100, 48)), None, false)
+        .expect("range fetch")
+        .expect("route");
+    assert_eq!(range.provider, "r2");
+    assert_eq!(range.bytes, payload[100..148]);
+
+    let missing = router.fetch(&["provider:r2/missing.bin".to_string()], None, None, false);
+    assert!(
+        missing.is_err(),
+        "missing object over HTTPS fails: {missing:?}"
+    );
+
+    let requests = mock.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.range.as_deref() == Some("bytes=100-147")),
+        "ranged GET over TLS recorded: {requests:?}"
+    );
+    let _ = std::fs::remove_dir_all(&vault_dir);
 }

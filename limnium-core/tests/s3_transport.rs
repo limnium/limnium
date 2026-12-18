@@ -165,6 +165,105 @@ fn sigv4_request_shape_on_local_mock() {
 }
 
 #[test]
+fn https_transport_roundtrip_and_certificate_verification() {
+    let mock = MockS3::start_tls();
+    mock.create_bucket("limnium-test");
+    let (access, secret) = set_credentials("TLS");
+    let transport = transport(&mock, "limnium-test", "slabs/", &access, &secret);
+    assert!(
+        transport.endpoint.starts_with("https://"),
+        "expected TLS endpoint: {}",
+        transport.endpoint
+    );
+
+    // Before the test CA is trusted, the handshake must fail: the
+    // self-signed test fixture is not chained to a Mozilla root.
+    let untrusted = S3Client::from_transport(&transport).expect("client config");
+    let error = untrusted
+        .list_objects("")
+        .expect_err("untrusted certificate refused");
+    let message = error.to_string();
+    assert!(
+        message.contains("TLS handshake") || message.contains("certificate"),
+        "expected a TLS verification error, got: {message}"
+    );
+
+    // Trust only the local test CA; verification stays enabled.
+    common::trust_test_tls_ca();
+    let client = S3Client::from_transport(&transport).expect("client");
+
+    // Full HTTP/1.1 method surface over TLS: list, PUT, HEAD, ranged
+    // and full GET, DELETE, and the 404 error path.
+    assert!(
+        client.list_objects("").expect("list").is_empty(),
+        "expected empty bucket"
+    );
+    let payload = noise(2048, 9);
+    client
+        .put_object("tls.bin", &payload)
+        .expect("PUT over HTTPS");
+    assert_eq!(
+        mock.get_object("limnium-test", "slabs/tls.bin"),
+        Some(payload.clone())
+    );
+    assert_eq!(
+        client.head_object("tls.bin").expect("HEAD over HTTPS"),
+        Some(payload.len() as u64)
+    );
+    assert_eq!(
+        client.get_object("tls.bin").expect("GET over HTTPS"),
+        payload
+    );
+    assert_eq!(
+        client
+            .get_object_range("tls.bin", 100, 64)
+            .expect("ranged GET over HTTPS"),
+        payload[100..164]
+    );
+    let listed = client.list_objects("").expect("list over HTTPS");
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].name, "tls.bin");
+
+    let missing = client
+        .get_object("missing.bin")
+        .expect_err("404 over HTTPS");
+    assert!(missing.is_not_found(), "{missing}");
+    assert_eq!(
+        client.head_object("missing.bin").expect("HEAD missing"),
+        None
+    );
+
+    client.delete_object("tls.bin").expect("DELETE over HTTPS");
+    assert!(
+        client
+            .get_object("tls.bin")
+            .expect_err("deleted")
+            .is_not_found(),
+        "object deleted over HTTPS"
+    );
+
+    // Every recorded request arrived over the TLS listener and carried
+    // SigV4 auth; the ranged GET recorded the Range header.
+    let requests = mock.requests();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.authorization.is_some()),
+        "all requests signed: {requests:?}"
+    );
+    assert!(
+        requests.iter().any(|request| request.method == "DELETE"),
+        "DELETE recorded over TLS"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.range.as_deref() == Some("bytes=100-163")),
+        "ranged GET recorded over TLS: {requests:?}"
+    );
+}
+
+#[test]
 fn list_put_ranged_get_head_and_delete_roundtrip() {
     let mock = MockS3::start();
     mock.create_bucket("limnium-test");

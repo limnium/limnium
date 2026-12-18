@@ -33,5 +33,12 @@ windows = { version = "0.58", features = [
     "Win32_System_Pipes",
 ] }
 
+# Test-only: the shared mock servers (`limnium-core/tests/common`)
+# include a local TLS mock using the same pure-Rust provider as the
+# product client. Dev-dependencies only; not in the CLI/daemon build.
+[dev-dependencies]
+rustls.workspace = true
+rustls-rustcrypto.workspace = true
+
 [lints]
 workspace = true

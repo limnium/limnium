@@ -128,12 +128,12 @@ redacted `alert` telemetry line in `limniumd.log`.
 * Each webhook receives a deterministic JSON POST:
   `{schema: 1, event, title, message, timestamp_ms, source: "limnium",
   app_version, details}`.
-* Transport is the existing std-only HTTP/1.1 client
-  (`limnium_core::http`) — **plain `http://` only**. TLS is not
-  implemented in-process (same rule as `limnium serve`): terminate TLS
-  at a local relay/reverse proxy and point the webhook at the `http://`
-  endpoint. `https://` URLs are rejected at configuration time with a
-  clear message.
+* Transport is the existing HTTP/1.1 client
+  (`limnium_core::http`) — webhook URLs are accepted as **plain
+  `http://` only** in this pass: terminate TLS at a local
+  relay/reverse proxy and point the webhook at the `http://` endpoint.
+  `https://` URLs are rejected at configuration time with a clear
+  message.
 * Secrets: webhook URLs commonly embed tokens. Raw URLs are stored only
   in `daemon.json`; every label/display/error/telemetry/diagnostics
   path uses `redact_webhook_url` (scheme + host/port + `/…`), transport
@@ -272,8 +272,8 @@ paths already cover the functional acceptance.
   + opt-in webhook alerts (with test button); `limniumd` raises all
   listed event kinds, with low-space detection scoped to snapshot
   error text.
-* **Webhook TLS** — plain `http://` only in-process (existing HTTP
-  primitive); use a local relay/reverse proxy for HTTPS endpoints.
+* **Webhook TLS** — webhook URLs stay plain `http://` only in this
+  pass; use a local relay/reverse proxy for HTTPS endpoints.
 * **Providers step** — placeholder only in the wizard; full provider
   setup lives in Settings → Provider setup (daemon IPC) and the CLI
   (`limnium provider add/test/bootstrap/sync/remove`, `--daemon` parity).

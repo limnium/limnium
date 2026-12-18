@@ -407,20 +407,20 @@ fn cli_s3_add_test_bootstrap_dry_run_failure_and_resume() {
 }
 
 #[test]
-fn cli_https_gap_and_missing_credentials_are_honest_and_redacted() {
+fn cli_https_endpoint_and_missing_credentials_are_honest_and_redacted() {
     let work = workdir("errors");
     let _guard = BinGuard(work.clone());
     let mock = MockS3::start();
     let vault = work.join("vault");
     run_ok(&["init"], &vault, &[]);
 
-    // HTTPS is refused with an actionable message (documented gap).
-    let out = run_cli(
+    // HTTPS S3 endpoints are accepted; TLS runs in-process.
+    let out = run_ok(
         &[
             "provider",
             "add",
             "--id",
-            "b2",
+            "r2",
             "--s3-endpoint",
             "https://s3.us-east-1.amazonaws.com",
             "--bucket",
@@ -429,10 +429,16 @@ fn cli_https_gap_and_missing_credentials_are_honest_and_redacted() {
         &vault,
         &[],
     );
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("HTTPS"), "{stderr}");
-    assert!(stderr.contains("http://"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("https://s3.us-east-1.amazonaws.com"),
+        "{stdout}"
+    );
+    let providers = std::fs::read_to_string(vault.join("providers.json")).expect("providers.json");
+    assert!(
+        providers.contains("https://s3.us-east-1.amazonaws.com"),
+        "{providers}"
+    );
 
     // Configure with env-var names that only partially exist: access
     // key is missing, secret is set to a sensitive value. The error

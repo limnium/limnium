@@ -402,8 +402,8 @@ fn cli_webdav_add_test_bootstrap_dry_run_and_redaction() {
     .into_owned();
     assert!(human.contains("complete"), "{human}");
 
-    // HTTPS WebDAV endpoints are refused with an actionable message.
-    let out = run_cli(
+    // HTTPS WebDAV endpoints are accepted; TLS runs in-process.
+    let out = run_ok(
         &[
             "provider",
             "add",
@@ -415,10 +415,10 @@ fn cli_webdav_add_test_bootstrap_dry_run_and_redaction() {
         &vault,
         &envs,
     );
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("HTTPS"), "{stderr}");
-    assert!(stderr.contains("http://"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("https://dav.example.com"), "{stdout}");
+    let providers = std::fs::read_to_string(vault.join("providers.json")).expect("providers.json");
+    assert!(providers.contains("https://dav.example.com"), "{providers}");
 
     // Wrong credentials fail with a redacted auth error.
     let out = run_cli(

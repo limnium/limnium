@@ -96,6 +96,19 @@ notify = "8"
 # stay on 0.2.2; re-pin to 0.3.x once a stable toolchain compiles it
 # (that tree needs Zlib + MPL-2.0 allowed — already approved).
 gpui = "0.2.2"
+# TLS for HTTPS S3/WebDAV/provider endpoints (#89, #105). Pure Rust,
+# no C/asm crypto: rustls with default features would pull aws-lc-rs /
+# ring, so default features are off and the pure-Rust RustCrypto
+# provider is used instead (explicitly installed per client). Versions
+# are pinned exact:
+# - rustls-rustcrypto 0.1.0-pre.0 declares MSRV 1.87; 0.0.2-alpha
+#   has MSRV 1.75 and is MIT OR Apache-2.0.
+# - webpki-roots 0.26.8+ (including 1.x) relicense to
+#   CDLA-Permissive-2.0, which is outside deny.toml's allow list;
+#   0.26.7 is the MPL-2.0 release.
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "=0.0.2-alpha"
+webpki-roots = "=0.26.7"
 # Cargo.lock pins getrandom 0.4.3 / libc 0.2.189 / mio 1.2.4 / socket2 0.6.5:
 # gpui's zed-async-tar pulls xattr 0.2.3, whose Linux build needs
 # libc::ENOATTR (removed from libc 0.2.190). Update those together only

@@ -18,6 +18,83 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+/// Static test-only CA + localhost leaf certificate/key (DER) used by
+/// the TLS mock servers. Valid 2020-2040, SAN `localhost` and
+/// `127.0.0.1`. Generated once with OpenSSL; see `tests/fixtures/tls`.
+pub const TEST_TLS_CA_DER: &[u8] = include_bytes!("../fixtures/tls/ca.der");
+pub const TEST_TLS_LEAF_DER: &[u8] = include_bytes!("../fixtures/tls/leaf.der");
+pub const TEST_TLS_LEAF_KEY_DER: &[u8] = include_bytes!("../fixtures/tls/leaf-key.der");
+
+/// Trust the local TLS mock's test CA for subsequent HTTPS clients in
+/// this test process via the doc-hidden root-store hook. Verification
+/// stays enabled; only this test CA is added to the Mozilla roots.
+pub fn trust_test_tls_ca() {
+    limnium_core::http::install_test_root_certificate(TEST_TLS_CA_DER)
+        .expect("install test root CA");
+}
+
+/// Server config using the same pure-Rust provider as the client.
+fn test_tls_server_config() -> Arc<rustls::ServerConfig> {
+    let provider = rustls_rustcrypto::provider();
+    let cert = rustls::pki_types::CertificateDer::from(TEST_TLS_LEAF_DER.to_vec());
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+        TEST_TLS_LEAF_KEY_DER.to_vec(),
+    ));
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .expect("test TLS protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("test TLS server config");
+    Arc::new(config)
+}
+
+/// Serve one TLS connection for the S3 mock: run `handle_connection`
+/// over the decrypted stream, then send `close_notify` so the client
+/// sees a clean EOF.
+fn serve_s3_tls(
+    stream: TcpStream,
+    config: Arc<rustls::ServerConfig>,
+    state: &Arc<Mutex<MockState>>,
+) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let conn = rustls::ServerConnection::new(config)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    let outcome = handle_connection(&mut tls, state);
+    tls.conn.send_close_notify();
+    while tls.conn.wants_write() {
+        if tls.conn.write_tls(&mut tls.sock).is_err() {
+            break;
+        }
+    }
+    let _ = tls.sock.flush();
+    outcome
+}
+
+/// Same for the `WebDAV` mock.
+fn serve_dav_tls(
+    stream: TcpStream,
+    config: Arc<rustls::ServerConfig>,
+    state: &Arc<Mutex<MockDavState>>,
+) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let conn = rustls::ServerConnection::new(config)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    let outcome = handle_dav_connection(&mut tls, state);
+    tls.conn.send_close_notify();
+    while tls.conn.wants_write() {
+        if tls.conn.write_tls(&mut tls.sock).is_err() {
+            break;
+        }
+    }
+    let _ = tls.sock.flush();
+    outcome
+}
+
 /// One request observed by the mock server.
 #[derive(Clone, Debug)]
 pub struct RecordedRequest {
@@ -102,6 +179,17 @@ pub struct MockS3 {
 
 impl MockS3 {
     pub fn start() -> Self {
+        Self::start_with_tls(false)
+    }
+
+    /// TLS mock: same S3 API over HTTPS (rustls with the pure-Rust
+    /// provider and the static test certificate fixture). Call
+    /// [`trust_test_tls_ca`] before creating a client.
+    pub fn start_tls() -> Self {
+        Self::start_with_tls(true)
+    }
+
+    fn start_with_tls(tls: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock s3");
         let addr = listener.local_addr().expect("mock s3 addr");
         let state = Arc::new(Mutex::new(MockState {
@@ -121,16 +209,29 @@ impl MockS3 {
             clock_ms: None,
         }));
         let thread_state = Arc::clone(&state);
+        let server_config = if tls {
+            Some(test_tls_server_config())
+        } else {
+            None
+        };
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let state = Arc::clone(&thread_state);
+                let config = server_config.clone();
                 thread::spawn(move || {
-                    let _ = handle_connection(stream, &state);
+                    if let Some(config) = config {
+                        let _ = serve_s3_tls(stream, config, &state);
+                    } else {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        let _ = handle_connection(stream, &state);
+                    }
                 });
             }
         });
+        let scheme = if tls { "https" } else { "http" };
         Self {
-            endpoint: format!("http://{addr}"),
+            endpoint: format!("{scheme}://{addr}"),
             state,
         }
     }
@@ -286,9 +387,10 @@ impl MockS3 {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<MockState>>) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+fn handle_connection<S: Read + Write>(
+    mut stream: S,
+    state: &Arc<Mutex<MockState>>,
+) -> std::io::Result<()> {
     let request = read_request(&mut stream)?;
     let Some(request) = request else {
         return Ok(());
@@ -309,7 +411,7 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<MockState>>) -> st
     dispatch(&mut stream, &mut state, &request)
 }
 
-fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<RecordedRequest>> {
+fn read_request(stream: &mut dyn Read) -> std::io::Result<Option<RecordedRequest>> {
     let mut reader = BufReader::new(&mut *stream);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
@@ -395,7 +497,7 @@ fn percent_decode(input: &str) -> String {
 
 #[allow(clippy::too_many_lines)]
 fn dispatch(
-    stream: &mut TcpStream,
+    stream: &mut dyn Write,
     state: &mut MockState,
     request: &RecordedRequest,
 ) -> std::io::Result<()> {
@@ -884,7 +986,7 @@ fn is_archive_state(state: &MockState, bucket: &str, key: &str) -> bool {
 
 #[allow(clippy::too_many_lines)]
 fn dispatch_bucket(
-    stream: &mut TcpStream,
+    stream: &mut dyn Write,
     state: &mut MockState,
     request: &RecordedRequest,
     bucket: &str,
@@ -1172,7 +1274,7 @@ fn reason(status: u16) -> &'static str {
 }
 
 fn respond(
-    stream: &mut TcpStream,
+    stream: &mut dyn Write,
     status: u16,
     mut headers: Vec<(String, String)>,
     body: &[u8],
@@ -1194,7 +1296,7 @@ fn respond(
 }
 
 fn respond_head(
-    stream: &mut TcpStream,
+    stream: &mut dyn Write,
     status: u16,
     content_length: usize,
     mut headers: Vec<(String, String)>,
@@ -1241,10 +1343,21 @@ pub struct MockWebDav {
 
 impl MockWebDav {
     pub fn start() -> Self {
-        Self::start_with_auth("davuser", "davsecret")
+        Self::start_with_auth_mode("davuser", "davsecret", false)
+    }
+
+    /// TLS mock: same `WebDAV` API over HTTPS (rustls with the
+    /// pure-Rust provider and the static test certificate fixture).
+    /// Call [`trust_test_tls_ca`] before creating a client.
+    pub fn start_tls() -> Self {
+        Self::start_with_auth_mode("davuser", "davsecret", true)
     }
 
     pub fn start_with_auth(username: &str, password: &str) -> Self {
+        Self::start_with_auth_mode(username, password, false)
+    }
+
+    fn start_with_auth_mode(username: &str, password: &str, tls: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock dav");
         let addr = listener.local_addr().expect("mock dav addr");
         let state = Arc::new(Mutex::new(MockDavState {
@@ -1260,16 +1373,29 @@ impl MockWebDav {
             listing_disabled: false,
         }));
         let thread_state = Arc::clone(&state);
+        let server_config = if tls {
+            Some(test_tls_server_config())
+        } else {
+            None
+        };
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let state = Arc::clone(&thread_state);
+                let config = server_config.clone();
                 thread::spawn(move || {
-                    let _ = handle_dav_connection(stream, &state);
+                    if let Some(config) = config {
+                        let _ = serve_dav_tls(stream, config, &state);
+                    } else {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        let _ = handle_dav_connection(stream, &state);
+                    }
                 });
             }
         });
+        let scheme = if tls { "https" } else { "http" };
         Self {
-            endpoint: format!("http://{addr}/dav"),
+            endpoint: format!("{scheme}://{addr}/dav"),
             state,
         }
     }
@@ -1426,12 +1552,10 @@ fn dav_encode_path(path: &str) -> String {
         .join("/")
 }
 
-fn handle_dav_connection(
-    mut stream: TcpStream,
+fn handle_dav_connection<S: Read + Write>(
+    mut stream: S,
     state: &Arc<Mutex<MockDavState>>,
 ) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let request = read_request(&mut stream)?;
     let Some(request) = request else {
         return Ok(());
@@ -1471,7 +1595,7 @@ fn dav_relative_path(path: &str, base_prefix: &str) -> Option<String> {
 
 #[allow(clippy::too_many_lines)]
 fn dispatch_dav(
-    stream: &mut TcpStream,
+    stream: &mut dyn Write,
     state: &mut MockDavState,
     request: &RecordedRequest,
     relative: &str,

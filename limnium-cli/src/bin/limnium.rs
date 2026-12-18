@@ -174,8 +174,8 @@ enum RedundancyAction {
 /// setup` (#89).
 #[derive(Clone, Debug, Default, clap::Args)]
 struct S3AddArgs {
-    /// S3-compatible endpoint URL (`http://host:port`: AWS S3, B2, R2,
-    /// `MinIO`, Ceph RGW, Garage). HTTPS terminates at a local proxy.
+    /// S3-compatible endpoint URL (`http://` or `https://` host[:port]:
+    /// AWS S3, B2, R2, `MinIO`, Ceph RGW, Garage).
     #[arg(long = "s3-endpoint")]
     endpoint: Option<String>,
     /// Bucket name (required with `--s3-endpoint`).
@@ -233,8 +233,8 @@ struct S3AddArgs {
 #[derive(Clone, Debug, Default, clap::Args)]
 #[allow(clippy::struct_field_names)]
 struct WebDavAddArgs {
-    /// `WebDAV` endpoint base URL (`http://host:port[/dav]`; HTTPS
-    /// terminates at a local proxy).
+    /// `WebDAV` endpoint base URL (`http://` or `https://`
+    /// host[:port][/dav]).
     #[arg(long = "webdav-url")]
     webdav_url: Option<String>,
     /// Key prefix inside the `WebDAV` collection (e.g. `limnium/slabs/`).
@@ -5298,7 +5298,7 @@ fn build_provider_transport(
         (None, Some(base_url), None, None) => {
             if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
                 return Err(limnium_core::VaultError::Corrupt(format!(
-                    "provider URL must start with http://: {base_url}"
+                    "provider URL must start with http:// or https://: {base_url}"
                 )));
             }
             Ok(limnium_core::provider_route::ProviderTransport::Http {
