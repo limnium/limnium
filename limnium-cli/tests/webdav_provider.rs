@@ -39,8 +39,10 @@ impl Drop for BinGuard {
 
 /// Kills and reaps the daemon on test panic too, so a failed assertion
 /// never leaves a `limniumd` process behind holding the test pipe open.
+#[cfg(unix)]
 struct ChildGuard(Option<std::process::Child>);
 
+#[cfg(unix)]
 impl ChildGuard {
     fn new(child: std::process::Child) -> Self {
         Self(Some(child))
@@ -53,6 +55,7 @@ impl ChildGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
