@@ -555,20 +555,17 @@ fn request_budget_and_free_wrapper_are_enforced() {
 }
 
 #[test]
-fn https_endpoint_is_stored_and_validation_passes_but_the_http_layer_reports_the_tls_gap() {
+fn https_endpoint_is_stored_validated_and_uses_the_tls_http_layer() {
     let config = base_config("https://api.example.invalid/v1/chat/completions");
     config.validate().expect("https validates");
     preview_request(&config, "test", "s", "u", true).expect("preview works without network");
     let mut client = AiClient::new(&config).expect("client");
     let err = client
         .complete_json("s", "u")
-        .expect_err("https unsupported in HTTP layer");
+        .expect_err("unresolvable https host fails at the HTTP layer");
     let text = err.to_string();
-    assert!(text.contains("https"), "{text}");
-    assert!(
-        text.contains("TLS") || text.contains("reverse proxy"),
-        "{text}"
-    );
+    assert!(text.contains("api.example.invalid"), "{text}");
+    assert!(!text.to_lowercase().contains("unsupported"), "{text}");
 }
 
 #[test]
