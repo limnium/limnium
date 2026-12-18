@@ -371,21 +371,45 @@ below). Configuration, privacy scope, cost reporting and gaps live in
   range, size range.
 - **Perceptual** (pure Rust, no C dependency) — 128-bit
   `aHash + dHash` over PNG, JPEG, BMP, PNM (`P2`/`P3`/`P5`/`P6`), WebP,
-  and GIF images. PNG (palette/grayscale/RGB/RGBA, 8-bit normalized)
-  decodes through the pure-Rust `png` crate, JPEG (baseline/progressive)
-  through `zune-jpeg`, WebP (lossy VP8, lossless VP8L, and the first
-  frame of extended/animated containers) through `image-webp`, and GIF
-  (first frame of static or animated GIF87a/GIF89a) through `gif`. All
-  four crates are MIT/Apache-2.0(-or-Zlib), were already in `Cargo.lock`
-  via the app's gpui tree, and pull no C dependencies. Formats are
-  detected from magic bytes (`RIFF....WEBP`, `GIF87a`/`GIF89a`, PNG,
-  JPEG, BMP, PNM); the file extension is only a fallback for missing or
-  malformed magic. Animated WebP/GIF hash their first frame only.
-  Pigeonhole band bucketing finds candidates within the combined Hamming
-  threshold (`--perceptual-distance`, default 24/128); decode caps:
-  64 MiB file, 16M pixels, plus decoder allocation limits. Disable
-  with `--no-perceptual`. **Still out of scope (honest gaps):** HEIC/HEIF,
-  AVIF, TIFF, audio fingerprints, and video fingerprints.
+  GIF, and TIFF images, plus a 128-bit pitch-contour + loudness-envelope
+  fingerprint over audio. PNG (palette/grayscale/RGB/RGBA, 8-bit
+  normalized) decodes through the pure-Rust `png` crate, JPEG
+  (baseline/progressive) through `zune-jpeg`, WebP (lossy VP8, lossless
+  VP8L, and the first frame of extended/animated containers) through
+  `image-webp`, GIF (first frame of static or animated GIF87a/GIF89a)
+  through `gif`, and TIFF (first page of classic little/big-endian or
+  BigTIFF: gray, gray+alpha, RGB, RGBA; 8/16/32-bit unsigned or
+  32/64-bit float; LZW, Deflate, PackBits, and JPEG-in-TIFF compression)
+  through `tiff` 0.11.3 (MIT, MSRV 1.85). TIFF magic bytes (`II*\0`,
+  `MM\0*`, BigTIFF `II+\0`/`MM\0+`) and the extension `.tif`/`.tiff`
+  dispatch into the same grayscale-grid hasher. Image hashes are
+  canonicalized over the four 90-degree rotations (the minimum
+  fingerprint wins), so rotated copies hash identically and small
+  resizes remain near; a mean-luma penalty (twice the absolute luma
+  delta) keeps inverted images distinct. Audio decodes through
+  `symphonia` 0.6.1 (MPL-2.0, MSRV 1.85, pure Rust, SIMD features off)
+  and `rustfft` 6.4.1 (MIT/Apache-2.0, pure Rust): WAV/PCM, MP3, FLAC,
+  Ogg Vorbis, and M4A/AAC (`isomp4`), sniffed from `RIFF....WAVE`,
+  `fLaC`, `OggS`, `ID3`/MPEG sync, `ftyp`, and ADTS magic with
+  extension fallback (`.wav`/`.wave`, `.mp3`, `.flac`, `.ogg`/`.oga`,
+  `.m4a`, `.aac`). Audio is downmixed to mono, linearly resampled to
+  8 kHz, cut into 16 segments, and analyzed with 1024-point Hann FFTs
+  to derive 64 bits of transposition- and volume-invariant pitch
+  contour plus 64 bits of normalized loudness and interval direction.
+  Audio and image fingerprints carry a media kind and never cluster
+  with each other (`distance` is `u32::MAX` across kinds). All image
+  crates are MIT/Apache-2.0(-or-Zlib), were already in `Cargo.lock` via
+  the app's gpui tree (except symphonia/rustfft), and pull no C
+  dependencies. Formats are detected from magic bytes first; the file
+  extension is only a fallback for malformed payloads. Animated
+  WebP/GIF hash their first frame only. Pigeonhole band bucketing finds
+  candidates within `--perceptual-distance` (default 24; 128-bit
+  Hamming plus the image mean-luma penalty); decode caps: 64 MiB file,
+  16M pixels, audio analysis capped at 30 s / 2M decoded samples /
+  384 kHz / 32 channels, plus decoder allocation limits. Disable with
+  `--no-perceptual`. **Still out of scope (honest gaps):** HEIC/HEIF,
+  AVIF, Ogg Opus, AIFF/CAF/ALAC, palette/planar TIFF layouts, and video
+  fingerprints.
 - **Members/ordering** — deterministic: members sorted by path/source/
   sequence; exact clusters by reclaimable bytes desc then path; near by
   max Jaccard desc; perceptual by max Hamming asc. Each report has a
@@ -528,8 +552,10 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
   streaming (bounded per-chunk memory) and progress callbacks report
   files/bytes done with cancellation.
 - **No C dependencies added.** Perceptual hashing is implemented in
-  pure Rust (`aHash + dHash`) with pure-Rust PNG/JPEG/BMP/PNM/WebP/GIF
-  decoding.
+  pure Rust (`aHash + dHash`, rotation-canonical images; spectral pitch
+  contour + loudness envelope for audio) with pure-Rust PNG/JPEG/BMP/PNM/
+  WebP/GIF/TIFF decoding and pure-Rust WAV/PCM/MP3/FLAC/Ogg Vorbis/M4A/AAC
+  audio decoding (`tiff`, `symphonia`, `rustfft`).
 - **GUI (limnium-app) is a thin IPC client.** The Explorer
   **Live disk** mode (`limnium-app/src/screens.rs`, pure helpers in
   `limnium-app/src/space_ui.rs`) drives `SpaceScan` / `SpaceSnapshot` /
@@ -600,17 +626,19 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
 - **Still out of scope (honest remaining gaps for #110/#111):** Quick
   Look preview in GPUI 0.2.2 (Reveal/Open are wired for live-disk rows,
   but "Open" uses the system default app), macOS admin/root scanning UX,
-  HEIC/HEIF/AVIF/TIFF image decoding and audio/video fingerprints (WebP
-  and GIF are supported), an OS-level move-to-Trash API wrapper (current
-  execute renames into the platform Trash directory), a menu-bar
-  watcher / native OS notifications (GPUI 0.2.2 exposes neither; alerts
-  are the in-app alert center + webhooks, and the recurring scan is the
-  daemon's duplicates monitor), and a full 100k release benchmark run
-  (the harness exists; see below). Daemon IPC endpoints available for
-  GUI clients: `space-scan`, `space-history`, `space-diff`,
-  `space-snapshot`, `space-libraries`, `space-junk`, `space-reclaim`,
-  `space-cleanup-plan`, `space-cleanup-execute`, `space-cleanup-undo`,
-  `duplicates-scan`, `duplicates-cleanup-plan`, `duplicates-monitor-run`.
+  HEIC/HEIF/AVIF image decoding, Ogg Opus / AIFF / CAF / ALAC audio,
+  palette/planar TIFF layouts, and video fingerprints (TIFF, WAV/MP3/
+  FLAC/Ogg Vorbis/M4A/AAC audio, WebP, and GIF are supported), an
+  OS-level move-to-Trash API wrapper (current execute renames into the
+  platform Trash directory), a menu-bar watcher / native OS notifications
+  (GPUI 0.2.2 exposes neither; alerts are the in-app alert center +
+  webhooks, and the recurring scan is the daemon's duplicates monitor),
+  and a full 100k release benchmark run (the harness exists; see below).
+  Daemon IPC endpoints available for GUI clients: `space-scan`,
+  `space-history`, `space-diff`, `space-snapshot`, `space-libraries`,
+  `space-junk`, `space-reclaim`, `space-cleanup-plan`,
+  `space-cleanup-execute`, `space-cleanup-undo`, `duplicates-scan`,
+  `duplicates-cleanup-plan`, `duplicates-monitor-run`.
 
 ## 100k-file benchmark
 
@@ -679,9 +707,13 @@ only its own directory):
 - `limnium-core/tests/duplicates_acceptance.rs` — exact/near/empty
   clusters, symlink/hardlink skipping, deterministic ids, policy
   suggestions, Trust-law selection, cross-snapshot and live+vault
-  clusters, multi-host open, perceptual PPM/PNG/JPEG/WebP/GIF clustering
-  (`tests/fixtures/perceptual/`, including animated GIF first-frame
-  handling and malformed WebP/GIF per-file errors), filters, bounds,
+  clusters, multi-host open, perceptual PPM/PNG/JPEG/WebP/GIF/TIFF
+  clustering (`tests/fixtures/perceptual/`, including LZW/Deflate/
+  PackBits/big-endian/BigTIFF fixtures, rotated-image clustering, and
+  malformed WebP/GIF/TIFF per-file errors), synthetic-WAV audio
+  clustering (transposed, volume-scaled, reversed melody; compressed
+  fixtures under `tests/fixtures/perceptual/audio/` for MP3/FLAC/Ogg
+  Vorbis/M4A/AAC; audio never clusters with images), filters, bounds,
   progress/cancellation.
 - `limnium-core` unit tests — `libraries::discover_media_libraries`
   synthetic-home discovery (existing only, deterministic path order,

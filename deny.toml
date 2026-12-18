@@ -17,13 +17,15 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "CC0-1.0",
-    # Owner-approved for the gpui tree (limnium-app). Zlib and
-    # MPL-2.0 on 2026-12-12; NCSA on 2026-12-13 with the gpui 0.2.2
-    # pin. All permissive or file-level weak copyleft, usable in an
+    # Owner-approved for the gpui tree (limnium-app) and the pure-Rust
+    # audio decoder (symphonia, MPL-2.0) in limnium-core duplicates.
+    # Zlib and MPL-2.0 on 2026-12-12; NCSA on 2026-12-13 with the gpui
+    # 0.2.2 pin. All permissive or file-level weak copyleft, usable in an
     # Apache-2.0 product — the boundary's purpose (no GPL anywhere)
-    # is intact. Prune these if the app ever drops gpui.
+    # is intact. Prune these if the app ever drops gpui (and core drops
+    # symphonia).
     "Zlib",       # foldhash
-    "MPL-2.0",    # dwrote, cbindgen (gpui 0.3.x build-dep)
+    "MPL-2.0",    # dwrote, cbindgen (gpui 0.3.x build-dep), symphonia (core audio)
     "NCSA",       # LLVM-style permissive, via gpui 0.2.2
 ]
 confidence-threshold = 0.93
