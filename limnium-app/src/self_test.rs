@@ -3,12 +3,14 @@
 //! packaging verification; it exits before any window is created.
 //!
 //! The macOS build audits the `Limnium.app` bundle (Info.plist,
-//! resources, Sparkle). Other platforms check the `limnium` and
-//! `limniumd` helpers next to the executable.
+//! resources, Sparkle, notification shim). Other platforms check the
+//! `limnium` and `limniumd` helpers next to the executable.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "macos")]
+use crate::notify::NOTIFY_SHIM_FILE;
 #[cfg(target_os = "macos")]
 use crate::updater::{APPCAST_URL, SPARKLE_SHIM_FILE};
 
@@ -101,6 +103,21 @@ fn check_bundle(contents: &Path, failures: &mut Vec<String>) {
     }
 
     check_sparkle(contents, failures);
+    check_notify_shim(contents, failures);
+}
+
+/// The packaged app always embeds the native notification shim; a bundle
+/// without it would silently lose native alerts.
+#[cfg(target_os = "macos")]
+fn check_notify_shim(contents: &Path, failures: &mut Vec<String>) {
+    let shim = contents.join("Frameworks").join(NOTIFY_SHIM_FILE);
+    if shim.is_file() && std::fs::metadata(&shim).is_ok_and(|meta| meta.len() > 0) {
+        println!("ok: Frameworks/{NOTIFY_SHIM_FILE}");
+    } else {
+        failures.push(format!(
+            "missing or empty Contents/Frameworks/{NOTIFY_SHIM_FILE}"
+        ));
+    }
 }
 
 /// Check the embedded Sparkle 2 runtime. A bundle without Sparkle still

@@ -19,7 +19,7 @@
 use gpui::{prelude::*, px, size, App, Application, Bounds, WindowBounds, WindowOptions};
 
 use limnium_app::screens::LimniumApp;
-use limnium_app::{self_test, updater};
+use limnium_app::{notify, self_test, updater};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -41,6 +41,7 @@ fn main() {
     let cli_locale = limnium_cli::i18n::locale_flag_value(&args);
 
     Application::new().run(move |cx: &mut App| {
+        notify::start_runtime();
         updater::install(cx);
         let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
         cx.open_window(

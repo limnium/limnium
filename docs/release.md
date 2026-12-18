@@ -30,9 +30,10 @@ Limnium.app/
     Resources/
       AppIcon.icns                     scripts/generate-app-icon.py
       PrivacyInfo.xcprivacy
-    Frameworks/                        Sparkle 2 auto-updater runtime
+    Frameworks/                        native runtime shims + Sparkle 2
       Sparkle.framework                pinned Sparkle 2.11.0 (fetched + SHA-256 verified)
-      LimniumSparkle.dylib             Objective-C shim compiled at package time
+      LimniumSparkle.dylib             Objective-C Sparkle shim compiled at package time
+      LimniumNotify.dylib              Objective-C notification shim compiled at package time
 ```
 
 - **Universal binary**: `aarch64-apple-darwin` + `x86_64-apple-darwin`
@@ -87,8 +88,8 @@ Limnium.app/
 |---|---|
 | `scripts/generate-app-icon.py` | Regenerate `packaging/macos/AppIcon.icns` (local only, Pillow + `iconutil`). |
 | `scripts/fetch-sparkle.sh` | Download, SHA-256-verify, and cache the pinned Sparkle 2 distribution (framework + `sign_update`) under `build/sparkle/`. |
-| `scripts/package-macos-app.sh` | Build universal release binaries, assemble `Limnium.app`, render Info.plist, fetch/embed `Sparkle.framework` and compile the `LimniumSparkle.dylib` shim, codesign inside-out, run `Limnium --self-test`. |
-| `scripts/release-preflight.sh <app>` | Local audit: plist keys, entitlements/privacy lint, icon, helpers, `codesign --verify --deep --strict`, Hardened Runtime flag, `otool -L` audit, Sparkle framework + shim presence/linkage, informational `spctl`. |
+| `scripts/package-macos-app.sh` | Build universal release binaries, assemble `Limnium.app`, render Info.plist, fetch/embed `Sparkle.framework`, compile the `LimniumSparkle.dylib` and `LimniumNotify.dylib` shims, codesign inside-out, run `Limnium --self-test`. |
+| `scripts/release-preflight.sh <app>` | Local audit: plist keys, entitlements/privacy lint, icon, helpers, `codesign --verify --deep --strict`, Hardened Runtime flag, `otool -L` audit, Sparkle framework + shim presence/linkage, `LimniumNotify.dylib` presence, informational `spctl`. |
 | `scripts/release-macos.sh` | Package -> preflight -> notarize+staple app -> DMG (create-dmg or hdiutil with Applications link) -> notarize+staple DMG -> `spctl` -> `SHA256SUMS`. `--dry-run` prints the plan without writing anything. Sparkle embedding is required unless `SPARKLE_ALLOW_MISSING=1`. |
 | `scripts/ci-release-dry-run.sh` | No-secret dry-run used by PR CI: plan + ad-hoc package + DMG + preflight + checksum verification. |
 | `scripts/package-linux.sh` | Build/collect the Linux release binaries (CLI, daemon, app) and write the deterministic `limnium-<version>-<arch>-linux.tar.gz`, optional `.deb`, and `SHA256SUMS` (see below). |
@@ -503,7 +504,9 @@ The Windows README (`packaging/windows/README.md.in`) documents:
   no Windows desktop app, only CLI + daemon (named-pipe IPC + service
   installer).
 - **macOS**: app menu (Check for Updates…, Quit) and menu bar only; no
-  menu-bar extra either.
+  menu-bar extra either. Native macOS alert notifications are delivered
+  through the `LimniumNotify.dylib` shim; Linux/Windows builds have no
+  native notification shim and keep alerts in-app and in webhooks.
 
 ## Reproducible builds
 
@@ -621,7 +624,8 @@ Owner setup (one-time):
   / `SPARKLE_FRAMEWORK` uses a local copy instead, `SPARKLE_TARBALL_FILE`
   uses a local tarball, and `--no-sparkle` skips embedding.
 - **Shim**: `packaging/macos/sparkle/LimniumSparkle.m` is a small
-  Objective-C shim (the only C/Objective-C code in the product) wrapping
+  Objective-C shim (one of the two C/Objective-C shims in the product,
+  with `packaging/macos/notify/LimniumNotify.m`) wrapping
   `SPUStandardUpdaterController` / `SPUUpdater` behind a C ABI:
   start, check, automatic-checks get/set, check interval, version, feed
   URL, last error. `package-macos-app.sh` compiles it at package time
@@ -657,21 +661,24 @@ Owner setup (one-time):
   browser. No automatic network requests are made without the embedded
   runtime.
 - **Signing / preflight / self-test**: `package-macos-app.sh` signs every
-  Mach-O inside `Contents/Frameworks` (the shim, Sparkle's `Autoupdate`,
+  Mach-O inside `Contents/Frameworks` (the shims, Sparkle's `Autoupdate`,
   XPC services, `Updater.app`, and `Sparkle.framework` itself) inside-out
   with Hardened Runtime + Developer ID (or ad-hoc locally), then the
   helpers/main executable and the app seal. Ad-hoc signatures have no
   Team ID, so the local ad-hoc path adds
   `com.apple.security.cs.disable-library-validation` to a temporary copy
   of the entitlements (otherwise dyld rejects loading the in-bundle
-  shim/framework into the hardened process); Developer ID builds keep the
-  strict `packaging/macos/Limnium.entitlements` because every slice shares
-  the same Team ID. `release-preflight.sh`
+  shims/framework into the hardened process); Developer ID builds keep
+  the strict `packaging/macos/Limnium.entitlements` because every slice
+  shares the same Team ID. `release-preflight.sh`
   requires `Sparkle.framework` + `LimniumSparkle.dylib` with
   `--require-sparkle`, checks the shim links Sparkle, checks universal
-  slices for universal builds, and audits all Mach-O dependencies with
-  `otool -L`. `Limnium --self-test` verifies the framework/shim when
-  present and prints a note when Sparkle is absent (still passing).
+  slices for universal builds, requires `LimniumNotify.dylib`
+  (universal when `--require-universal`), and audits all Mach-O
+  dependencies with `otool -L`. `Limnium --self-test` verifies the
+  Sparkle framework/shim when present (printing a note when Sparkle is
+  absent, still passing) and requires `Contents/Frameworks/LimniumNotify.dylib`
+  in a bundle.
   `release-macos.sh` passes `--require-sparkle` by default
   (`SPARKLE_ALLOW_MISSING=1` restores optional packaging).
 - **Privacy / air-gapped**: automatic checks are opt-out and can be turned
@@ -708,6 +715,46 @@ Manual end-to-end checklist (owner, once keys exist):
    and confirm the weekly schedule returns. A workflow run without
    `SPARKLE_EDDSA_PRIVATE_KEY` should warn and skip the appcast step
    without failing.
+
+## Native notification shim
+
+macOS native alert notifications use a second Objective-C shim next to
+Sparkle (see `docs/onboarding-alerts-diagnostics.md` §2):
+
+- **Source**: `packaging/macos/notify/LimniumNotify.m` wraps
+  `UNUserNotificationCenter` (with a legacy `NSUserNotificationCenter`
+  fallback) behind a C ABI: `limnium_notify_abi_version`,
+  `limnium_notify_available`, `limnium_notify_request_authorization`,
+  `limnium_notify_post`, `limnium_notify_last_error`. Center work is
+  marshalled to the main thread; authorization state is lock-protected;
+  processes without a bundle identifier report unavailable instead of
+  raising.
+- **Packaging**: `scripts/package-macos-app.sh` compiles it with
+  `xcrun --sdk macosx clang -fobjc-arc -dynamiclib -Wall` for the same
+  host/universal `-arch` slices as the app and links only system
+  frameworks (`Foundation`, `UserNotifications`) into
+  `Contents/Frameworks/LimniumNotify.dylib`. It is built regardless of
+  `--no-sparkle`. The generic inside-out signing loop signs it with the
+  same Hardened Runtime flags; local ad-hoc builds add
+  `com.apple.security.cs.disable-library-validation` so the hardened
+  process can load the in-bundle dylib.
+- **Runtime**: `limnium-app/src/notify.rs` `dlopen()`s
+  `Contents/MacOS/../Frameworks/LimniumNotify.dylib`, verifies ABI 1,
+  probes availability, requests authorization once at launch, and posts
+  new daemon alerts once each (15 s poll, startup baseline, max 3 per
+  poll, 200 remembered identities). Dev builds without the dylib show
+  "native notifications unavailable"; non-macOS builds use the
+  unavailable stub. `Settings → Alerts` has the persisted
+  `native_notifications` toggle (default on) and a test button.
+- **Preflight / self-test**: `release-preflight.sh` fails when
+  `LimniumNotify.dylib` is missing (and when non-universal under
+  `--require-universal`); `Limnium --self-test` checks it is present and
+  non-empty; `release.yml` smoke also checks the file in the mounted
+  DMG.
+- **Manual verification**: the live macOS permission prompt and banner
+  delivery were not exercised automatically (tests never post OS
+  notifications); use the checklist in
+  `docs/onboarding-alerts-diagnostics.md` §5 on a packaged bundle.
 
 ## Homebrew packaging
 

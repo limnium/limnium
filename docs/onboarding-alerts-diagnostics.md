@@ -20,7 +20,8 @@ in `limnium-cli/src/setup.rs` — the same code paths `limnium init`,
 * App-local preferences are JSON at `$LIMNIUM_APP_PREFS`, else
   `~/.limnium/app-settings.json` (`limnium-app/src/prefs.rs`):
   `vault_path`, `onboarding_completed`, `onboarding_dismissed`,
-  `crash_reports_consent` (default `false`).
+  `crash_reports_consent` (default `false`), `native_notifications`
+  (default `true`; see §2).
 * The wizard opens at launch when `onboarding_dismissed` is false and
   either onboarding has not been completed (first launch) or the active
   vault is missing/uninitialized (`catalog.json` absent).
@@ -89,7 +90,8 @@ config in the wizard (it reads `daemon.json` / key state directly).
 
 `limnium-core/src/notify.rs` defines `AlertKind`:
 `snapshot_success`, `snapshot_failure`, `at_risk`, `low_space`,
-`audit_anomaly`, `duplicates_found`, and `test`.
+`audit_anomaly`, `duplicates_found`, and `test` (the app's native
+notifications match kinds by wire name).
 
 * **snapshot_success / snapshot_failure** — raised by the daemon's
   per-source snapshot run (`run_source_snapshot_with`). Cancellation is
@@ -146,30 +148,81 @@ redacted `alert` telemetry line in `limniumd.log`.
   is synchronous and returns per-webhook outcomes (`ok`, HTTP status,
   redacted error).
 
-### Native macOS notifications and the menu-bar extra — API limit
+### Native macOS notifications (delivered)
 
-GPUI **0.2.2** (the pinned version) exposes no notification API, no
-menu-bar extra / status-item API, and no system tray API. The macOS
-backend contains an internal, unexported `StatusItem` module that is
-not wired to any public GPUI surface, and posting a user notification
-would require either Objective-C FFI (`unsafe`, denied by workspace
-lints) or an `osascript` subprocess (forbidden in product paths).
+The GPUI 0.2.2 API has no notification surface, so native macOS
+notifications use the same audited native-shim pattern as Sparkle:
 
-Per "do not fake functionality":
+* **Shim**: `packaging/macos/notify/LimniumNotify.m` is a small
+  Objective-C C ABI (`limnium_notify_abi_version`,
+  `limnium_notify_available`, `limnium_notify_request_authorization`,
+  `limnium_notify_post`, `limnium_notify_last_error`). It uses
+  `UNUserNotificationCenter` (the supported macOS 14 local-notification
+  API) and falls back to the deprecated `NSUserNotificationCenter` when
+  UserNotifications cannot be used. It installs a foreground
+  presentation delegate so banners appear even while Limnium is
+  frontmost. It refuses to touch a center when
+  the process has no bundle identifier (`cargo run`, tests) and
+  reports 0 from `available()` instead of raising; all center work is
+  marshalled to the main thread and authorization state is lock
+  protected.
+* **Packaging**: `scripts/package-macos-app.sh` compiles the shim at
+  package time (host or universal `-arch`, `-mmacosx-version-min`
+  matching the app) into `Contents/Frameworks/LimniumNotify.dylib`,
+  alongside the Sparkle shim but independent of `--no-sparkle`. Every
+  Mach-O in `Contents/Frameworks` is signed inside-out like the other
+  frameworks/dylibs; local ad-hoc builds add
+  `com.apple.security.cs.disable-library-validation` so hardened runtime
+  can load the in-bundle dylib. `release-preflight.sh` and
+  `Limnium --self-test` check the dylib is present (and universal when
+  required).
+* **Runtime**: `limnium-app/src/notify.rs` mirrors
+  `updater/sparkle.rs`: it `dlopen()`s
+  `Contents/MacOS/../Frameworks/LimniumNotify.dylib` (raw FFI isolated
+  in one audited `unsafe` module), probes availability, requests
+  authorization once at launch, and exposes `post(title, body,
+  identifier)`. A missing/broken shim leaves the app usable; non-macOS
+  builds compile a stub that reports unavailable.
+* **App behavior**: while running, the app polls
+  `VaultClient::notifications()` every 15 s (`screens.rs`). Alerts
+  present at startup form a baseline and are never replayed; each new
+  alert is identified by `ts_ms + kind + FNV-1a(message)` and notified
+  once, bounded to the newest 3 per poll and 200 remembered identities.
+  Title/body come from the record's redacted `title`/`message` with
+  kind fallbacks for `snapshot_success`, `snapshot_failure`, `at_risk`,
+  `low_space`, `audit_anomaly`, and `duplicates_found`; bodies are
+  capped at 400 chars. Offline sample data never posts notifications.
+* **Toggle**: **Settings → Alerts** shows the live runtime status (and
+  an unavailable explanation in dev builds) plus a **Native
+  notifications** on/off toggle persisted as `native_notifications` in
+  `app-settings.json` (default on; older settings files default on).
+  Enabling asks macOS for permission again and re-baselines the current
+  history so old alerts are not replayed. A **Send Test Notification**
+  button posts a local test notification when enabled. Toggling off
+  leaves the in-app alert history and opt-in webhooks unchanged.
+* **No tests post OS notifications**: unit tests cover the pure
+  payload/dedup/baseline helpers and prefs only.
 
-* **No OS-native notifications** are sent. The app instead shows an
-  in-app alert center (Settings → Alerts & notifications → recent
-  alerts, plus a status-bar sentence with live snapshot progress) and
-  delivers opt-in webhook alerts from the daemon.
-* **No menu-bar extra** is installed. The Overview screen keeps the
-  quick actions (Back Up Now / Stop), the status bar carries the
-  protected/at-risk/offline sentence and live `Backing up · N / M
-  files` progress, and the process degrades gracefully on other OSes
-  (the GPUI app is macOS-first; the CLI/daemon path is cross-platform).
+### Menu-bar extra — GPUI 0.2.2 API limit
 
-Closing these gaps needs a GPUI release with public status-item and
-notification APIs (or an approved native helper); the CLI and webhook
-paths already cover the functional acceptance.
+GPUI **0.2.2** (the pinned version) exposes no menu-bar extra /
+status-item API and no system tray API; the macOS backend contains an
+internal, unexported `StatusItem` module that is not wired to any
+public GPUI surface. Per "do not fake functionality", no menu-bar extra
+is installed: the Overview screen keeps the quick actions (Back Up Now
+/ Stop), the status bar carries the protected/at-risk/offline sentence
+and live `Backing up · N / M files` progress, and the process degrades
+gracefully on other OSes (the GPUI app is macOS-first; the CLI/daemon
+path is cross-platform).
+
+### Linux and Windows native notifications
+
+Native OS notifications remain macOS-only in this build. Linux and
+Windows builds compile the non-macOS stub (`RuntimeStatus::Unavailable`)
+and keep alerts in the in-app alert center plus opt-in daemon webhooks.
+Closing that gap needs a platform shim per OS (Linux D-Bus
+`org.freedesktop.Notifications`, Windows toast API) on the same audited
+FFI pattern.
 
 ## 3. Diagnostics and log viewer (#107)
 
@@ -220,6 +273,7 @@ paths already cover the functional acceptance.
 | Onboarding encryption identity / signing key | `limnium key generate [--out]`, `limnium key generate-signing [--out]`, `limnium key add <pub> --identity <file>`, `limnium schedule --signing-key <pem>` |
 | Settings → Alerts: list / add / remove / clear | `limnium notify [--list] [--webhook URL [--events …]] [--remove-webhook URL] [--clear]` (add `--daemon` for the daemon IPC path) |
 | Settings → Alerts: test button | `limnium notify --test [--event KIND]` |
+| Settings → Alerts: Native notifications toggle / test | app-local (`native_notifications` in `app-settings.json`); daemon alerting stays `limnium notify …` |
 | Settings → Encryption & keys (read-only) | `limnium key list` |
 | Settings → Help & diagnostics: export | `limnium diagnostics --out <file\|dir>` |
 | In-app log viewer / copy | `limnium diagnostics [--json] [--log-lines N]` |
@@ -252,14 +306,25 @@ paths already cover the functional acceptance.
    daemon snapshot success adds a `Snapshot succeeded` row to Recent
    alerts; an unknown/removed URL errors without the token; with no
    webhook, `--test` reports `matched: 0` and sends nothing.
-8. Diagnostics: click Export Diagnostics… → save panel → file written
+8. Native notifications (packaged `Limnium.app` only): launch the
+   ad-hoc/Developer ID bundle → macOS asks for notification permission
+   once; Settings → Alerts shows `native notifications: on` and a
+   Send Test Notification button (posts a local test banner). Generate
+   a new daemon alert (a real snapshot success/failure or at-risk event;
+   `limnium notify --test` is not recorded) → one banner appears;
+   restart the app with existing alerts in `alerts.json` → no banners
+   are replayed for the baseline; toggle Native notifications off →
+   setting persists in `app-settings.json` and no further banners post;
+   dev build (`cargo run` / no dylib) shows `native notifications
+   unavailable` and stays usable.
+9. Diagnostics: click Export Diagnostics… → save panel → file written
    containing redacted logs/errors, no secrets/paths/URLs; Refresh Logs
    updates the panel; Copy Redacted Logs copies the excerpt; crash
    reporting consent defaults off, toggles and persists across
    relaunch; no upload happens.
-9. `cargo test -p limnium-core -p limnium-cli --all-features`,
-   `cargo test -p limnium-app` are green; `limnium --self-test` still
-   passes in a bundle.
+10. `cargo test -p limnium-core -p limnium-cli --all-features`,
+    `cargo test -p limnium-app` are green; `limnium --self-test` checks
+    `Contents/Frameworks/LimniumNotify.dylib` and passes in a bundle.
 
 ## 6. Acceptance gaps (honest status)
 
@@ -267,11 +332,14 @@ paths already cover the functional acceptance.
   status-item/tray API; internal `StatusItem` unexported). Fallback:
   status-bar status/progress sentence + Overview quick actions; other
   OSes are unaffected and the CLI/daemon is cross-platform.
-* **OS-native notifications** — not implementable without an unsafe
-  Objective-C FFI layer or a subprocess. Fallback: in-app alert history
-  + opt-in webhook alerts (with test button); `limniumd` raises all
-  listed event kinds, with low-space detection scoped to snapshot
-  error text.
+* **OS-native notifications** — delivered on macOS through the audited
+  `LimniumNotify.dylib` Objective-C shim (`UNUserNotificationCenter`
+  with `NSUserNotificationCenter` fallback), with a persisted
+  `native_notifications` toggle and test button. Linux / Windows native
+  notifications are not implemented; those platforms stay in-app alert
+  history + opt-in webhook alerts. A dev build without the dylib or
+  bundle identity reports unavailable; tests cover selection/prefs/Pure
+  helpers only (live banners are a manual checklist item).
 * **Webhook TLS** — webhook URLs stay plain `http://` only in this
   pass; use a local relay/reverse proxy for HTTPS endpoints.
 * **Providers step** — placeholder only in the wizard; full provider

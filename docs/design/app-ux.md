@@ -748,6 +748,7 @@ workflow).
 | First-run onboarding — encryption identity / signing key | `limnium key generate [--out]`, `limnium key generate-signing [--out]`, `limnium key add <pub> --identity <file>`, `limnium schedule --signing-key <pem>` |
 | Settings — encryption & keys (read-only) | `limnium key list` |
 | Settings — alert webhooks / test | `limnium notify [--list] [--webhook URL [--events …]] [--remove-webhook URL] [--clear] [--test [--event KIND]]` |
+| Settings — Native notifications toggle / test | app-local (`native_notifications` in `~/.limnium/app-settings.json`, `$LIMNIUM_APP_PREFS` override); daemon-side alerting remains `limnium notify …` |
 | Settings — Help & diagnostics export / log view | `limnium diagnostics [--out <file\|dir>] [--json] [--log-lines N]` |
 | Settings — Language (app) | `limnium --locale <tag> …`, `$LIMNIUM_LOCALE` (shared locale list: EN, DE, ES, FR, IT, JA, KO, PT, RU, ZH-Hans, ZH-Hant) |
 
@@ -819,11 +820,16 @@ and RPO edits use `Request::ScheduleSet`; offline they use the shared
 `limnium_cli::setup::apply_schedule_update` direct path and say plainly
 that changes apply when the daemon starts. Settings gains **Alerts &
 notifications** (webhook add/remove, Send Test Alert, recent in-app
-alert history; `limnium notify` CLI twin over the new
-`Notifications` / `NotificationsSet` / `NotifyTest` IPC requests; the
-daemon raises `snapshot_success`, `snapshot_failure`, `at_risk`,
-`low_space`, `audit_anomaly`, and `duplicates_found` alerts, with opt-in `http://` webhooks
-over the std-only HTTP client and redacted URL labels everywhere),
+alert history, and native macOS notifications: the app polls
+`VaultClient::notifications()` every 15 s, baselines existing alerts at
+startup, and posts one `UNUserNotificationCenter` notification per new
+alert through the audited `LimniumNotify.dylib` Objective-C shim, with
+a persisted `native_notifications` toggle and test button; `limnium
+notify` CLI twin over the new `Notifications` / `NotificationsSet` /
+`NotifyTest` IPC requests; the daemon raises `snapshot_success`,
+`snapshot_failure`, `at_risk`, `low_space`, `audit_anomaly`, and
+`duplicates_found` alerts, with opt-in `http://` webhooks over the
+std-only HTTP client and redacted URL labels everywhere),
 **Encryption & keys** (read-only status), and **Help & diagnostics**
 (Export Diagnostics via the native `prompt_for_new_path` save panel →
 existing `limnium diagnostics` bundle collector/writer, in-app redacted
@@ -832,12 +838,19 @@ crash-reporting consent defaulting off with no uploader). See
 [../onboarding-alerts-diagnostics.md](../onboarding-alerts-diagnostics.md)
 for the support workflow, manual checklist, and acceptance gaps.
 
-**GPUI 0.2.2 API limits (documented, not faked)**: the pinned GPUI has
-no public menu-bar extra / status-item / system-tray API (an internal
-macOS `StatusItem` module exists but is unexported) and no notification
-API; posting OS notifications would require unsafe Objective-C FFI or a
-subprocess, both disallowed in product paths. The shipped fallback is
-the status-bar sentence with live snapshot progress (`Backing up ·
-N / M files`), the Overview quick actions, the in-app alert history,
-and daemon webhook alerts; other OSes degrade to the same shell and the
+**Native notifications and GPUI 0.2.2 API limits (documented, not
+faked)**: the pinned GPUI has no public menu-bar extra / status-item /
+system-tray API (an internal macOS `StatusItem` module exists but is
+unexported), so the menu-bar extra above remains an unimplemented
+platform gap; the shipped fallback is the status-bar sentence with live
+snapshot progress (`Backing up · N / M files`), the Overview quick
+actions, and the in-app alert history. The pinned GPUI also has no
+notification API; macOS native notifications are delivered through the
+same audited shim pattern as Sparkle: `packaging/macos/notify/LimniumNotify.m`
+compiles to `Contents/Frameworks/LimniumNotify.dylib`, loaded with
+`dlopen()` by `limnium-app/src/notify.rs` with raw FFI isolated in one
+`#[allow(unsafe_code)]` module. Without the bundled shim (dev
+builds) the app degrades to in-app history and webhooks; non-macOS
+builds compile the unavailable stub and Linux/Windows keep alerts
+in-app and in webhooks. Other OSes degrade to the same shell and the
 CLI/daemon path is cross-platform.
