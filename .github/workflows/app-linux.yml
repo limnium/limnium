@@ -1,0 +1,77 @@
+name: App CI (Linux)
+
+# Linux desktop-app build for limnium-app (GPUI 0.2.2 supports Wayland
+# and X11 on Linux). Same path filters as app.yml so the heavy build
+# only runs for app-relevant changes.
+#
+# Informational until the job has a green history on CI:
+# `continue-on-error: true` keeps a fresh apt/GPUI breakage from blocking
+# PRs while the package list beds in. Drop it once green to make this a
+# blocking gate alongside app.yml.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "limnium-app/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/app-linux.yml"
+  pull_request:
+    paths:
+      - "limnium-app/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/app-linux.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install GPUI 0.2.2 Linux dependencies
+        # Build needs: xkbcommon (+x11) and libxcb dev symlinks, freetype2
+        # via pkg-config, pkg-config itself, and a C compiler
+        # (wayland-backend's log shim, ring). wayland-sys is built with
+        # `dlopen` and ash with `loaded`, so libwayland/libvulkan headers
+        # are not needed at link time; the runtime packages are installed
+        # for the packaged-app smoke path.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libfreetype6-dev libfontconfig1-dev \
+            libxkbcommon0 libxkbcommon-x11-0 libxcb1 libfreetype6 \
+            libfontconfig1 libwayland-client0 libwayland-cursor0 \
+            libvulkan1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: app-linux
+      - name: cargo clippy
+        run: cargo clippy -p limnium-app --all-targets -- -D warnings
+      - name: cargo test
+        # Pure geometry/view-model tests only — no window/display required.
+        run: cargo test -p limnium-app
+      - name: cargo build
+        run: cargo build -p limnium-app

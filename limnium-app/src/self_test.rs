@@ -1,13 +1,20 @@
 //! `Limnium --self-test` — headless smoke checks over the packaged app
 //! bundle. Used by the release workflow's smoke job and by local
 //! packaging verification; it exits before any window is created.
+//!
+//! The macOS build audits the `Limnium.app` bundle (Info.plist,
+//! resources, Sparkle). Other platforms check the `limnium` and
+//! `limniumd` helpers next to the executable.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "macos")]
 use crate::updater::{APPCAST_URL, SPARKLE_SHIM_FILE};
 
+#[cfg(target_os = "macos")]
 const BUNDLE_ID: &str = "com.limnium.Limnium";
+#[cfg(target_os = "macos")]
 const EXECUTABLE_NAME: &str = "Limnium";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -24,28 +31,36 @@ pub fn run() -> i32 {
             return 1;
         }
     };
-    let macos_dir = exe
+    let exe_dir = exe
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let contents_dir = macos_dir
-        .parent()
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let in_bundle = macos_dir.file_name().is_some_and(|name| name == "MacOS")
-        && contents_dir
-            .file_name()
-            .is_some_and(|name| name == "Contents");
 
     println!("executable: {}", exe.display());
-    let helper_dir = if in_bundle {
-        check_bundle(&contents_dir, &mut failures);
-        // Helpers live in Contents/Helpers: Contents/MacOS is case-insensitive
-        // on APFS, so a `limnium` helper there would collide with `Limnium`.
-        contents_dir.join("Helpers")
-    } else {
-        println!(
-            "note: not running from a Limnium.app bundle; skipping Info.plist/Resources checks"
-        );
-        macos_dir
+    #[cfg(target_os = "macos")]
+    let helper_dir = {
+        let contents_dir = exe_dir
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let in_bundle = exe_dir.file_name().is_some_and(|name| name == "MacOS")
+            && contents_dir
+                .file_name()
+                .is_some_and(|name| name == "Contents");
+        if in_bundle {
+            check_bundle(&contents_dir, &mut failures);
+            // Helpers live in Contents/Helpers: Contents/MacOS is case-insensitive
+            // on APFS, so a `limnium` helper there would collide with `Limnium`.
+            contents_dir.join("Helpers")
+        } else {
+            println!(
+                "note: not running from a Limnium.app bundle; skipping Info.plist/Resources checks"
+            );
+            exe_dir
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let helper_dir = {
+        println!("note: non-macOS build; checking helpers next to the executable");
+        exe_dir
     };
 
     check_helper(&helper_dir, "limnium", &mut failures);
@@ -63,6 +78,7 @@ pub fn run() -> i32 {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn check_bundle(contents: &Path, failures: &mut Vec<String>) {
     let plist = contents.join("Info.plist");
     match plist_info(&plist) {
@@ -90,6 +106,7 @@ fn check_bundle(contents: &Path, failures: &mut Vec<String>) {
 /// Check the embedded Sparkle 2 runtime. A bundle without Sparkle still
 /// passes (the app falls back to the releases page); a bundle that carries
 /// the framework must also carry the shim that drives it.
+#[cfg(target_os = "macos")]
 fn check_sparkle(contents: &Path, failures: &mut Vec<String>) {
     let frameworks = contents.join("Frameworks");
     let sparkle = frameworks.join("Sparkle.framework");
@@ -131,6 +148,7 @@ fn check_sparkle(contents: &Path, failures: &mut Vec<String>) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn plist_info(path: &Path) -> Result<serde_json::Value, String> {
     if !path.is_file() {
         return Err(format!("missing {}", path.display()));
@@ -152,6 +170,7 @@ fn plist_info(path: &Path) -> Result<serde_json::Value, String> {
         .map_err(|error| format!("cannot parse plutil JSON output: {error}"))
 }
 
+#[cfg(target_os = "macos")]
 fn check_plist(info: &serde_json::Value, failures: &mut Vec<String>) {
     let string = |key: &str| info.get(key).and_then(serde_json::Value::as_str);
     let expect = |key: &str, want: &str, failures: &mut Vec<String>| match string(key) {

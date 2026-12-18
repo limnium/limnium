@@ -1342,9 +1342,7 @@ impl VaultClient for DaemonClient {
 pub fn default_vault_dir() -> PathBuf {
     std::env::var_os("LIMNIUM_VAULT")
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| Path::new(&home).join(".limnium").join("vault"))
-        })
+        .or_else(|| crate::model::home_dir().map(|home| home.join(".limnium").join("vault")))
         .unwrap_or_else(|| PathBuf::from("limnium.vault"))
 }
 
