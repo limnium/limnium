@@ -263,11 +263,14 @@ Secrets in process memory are not locked or zeroized by the product.
 ### Protocol and authentication
 
 - `limnium serve` is a std-only HTTP/1.1 server (default bind
-  `127.0.0.1:7878`). **There is no TLS in-process**; `https://`
-  endpoints are rejected by the client with instructions to terminate
-  TLS in a reverse proxy (ACME/Let's Encrypt, Tailscale, or the
-  platform web server). Tokens and vault bytes travel in cleartext on
-  the wire unless a TLS proxy or private network is used.
+  `127.0.0.1:7878`). The server itself has **no TLS in-process**; put a
+  TLS reverse proxy (ACME/Let's Encrypt, Tailscale, or the platform web
+  server) in front of it. Clients (`limnium agent` / remote restore)
+  accept both `http://` and `https://` endpoints and verify a proxy's
+  certificate in-process (rustls + pure-Rust RustCrypto provider +
+  bundled Mozilla roots). Tokens and vault bytes travel in cleartext on
+  the wire when plain `http://` is used; use `https://` to the proxy or
+  a private network.
 - **Bearer tokens** are configured per client host in
   `<vault>/serve.json` (`hosts` map: name → `{token, quota_bytes}`) or
   via `limnium serve --token name=token[:quota]` (repeatable). Every
@@ -312,8 +315,9 @@ Secrets in process memory are not locked or zeroized by the product.
   Use high-entropy per-host tokens, rotate them, and scope network
   exposure (loopback/private network or TLS proxy with access
   controls).
-- No TLS in-process means a network attacker (A3) can steal tokens and
-  read/modify traffic; always terminate TLS in a trusted reverse proxy
+- The serve listener has no TLS in-process, so a network attacker (A3)
+  can steal tokens and read/modify traffic on plain `http://`; front it
+  with a trusted TLS reverse proxy (`https://` is verified by clients)
   or use Tailscale/loopback.
 - The HTTP server is a small custom std implementation; fuzzing and
   external review are planned before 1.0. Do not expose it directly to
@@ -328,11 +332,16 @@ Secrets in process memory are not locked or zeroized by the product.
   (`WebDav`, Basic auth — #105). Credentials are stored **only as
   references** — environment variable names and/or a credentials-file
   path — never as secret values; resolved credentials have redacted
-  `Debug` output and error messages name variables/paths only. S3 and
-  `WebDAV` clients speak plain `http://` in-process (no TLS); `https://`
-  endpoints are refused with an actionable message.
-- **Handling**: terminate TLS and any additional provider auth in front
-  of the endpoint (private network/VPN/Tailscale, reverse proxy, or
+  `Debug` output and error messages name variables/paths only. S3,
+  `WebDAV`, and read-only HTTP-range provider clients accept both
+  `http://` and `https://`; HTTPS runs in-process over rustls 0.23 with
+  the pure-Rust RustCrypto provider and the bundled Mozilla root store
+  (`webpki-roots`), verifying the endpoint host via SNI/hostname (or IP
+  SAN) checks. There is no skip-verify switch and no private/enterprise
+  CA root override in this pass; plain `http://` remains accepted.
+- **Handling**: prefer `https://` endpoints (verified in-process) or
+  terminate TLS and any additional provider auth in front of the
+  endpoint (private network/VPN/Tailscale, reverse proxy, or
   object-store gateway), or rely on the reference-based env/file
   credentials for S3/WebDAV. Never embed credentials in URLs or
   `providers.json` — the file is plaintext vault metadata. Limit env
@@ -340,12 +349,12 @@ Secrets in process memory are not locked or zeroized by the product.
   contains the values).
 - **Remote restore / agent**: the only Limnium-managed credential is
   the `serve` bearer token (§5); it is not persisted in the vault and
-  not logged. TLS for provider HTTP endpoints is the operator's
-  responsibility: neither the product HTTP client (`serve` / agent /
-  remote restore) nor the engine's provider HTTP locator implements TLS
-  in-process, so terminate TLS in a proxy, Tailscale, or a private
-  network (provider `https://` URLs are refused by S3/WebDAV validation
-  and remain plain TCP in the engine's HTTP locator).
+  not logged. The product HTTP client (`serve` clients / agent / remote
+  restore) and the S3/WebDAV/HTTP-range provider transports implement
+  TLS in-process for `https://` endpoints. The engine's tiered `http:`
+  locator (`limnifs_core::http_locator`) still speaks plain HTTP;
+  terminate TLS in a proxy, Tailscale, or a private network for that
+  locator.
 - **Threats**: `providers.json` is operator-controlled and plaintext;
   an attacker with vault write access can repoint a provider at a
   malicious server. Content addressing, BLAKE3 drop verification, AEAD
@@ -512,7 +521,7 @@ CI runners.
 | Key freshness | `vault.key`/`state.json` rollback/replay not authenticated | Offline/immutable key-state backups; future signed state |
 | Daemon IPC | No app-level auth or peer-credential check; same-UID trust | Socket `0600` + `0700` vault dir; never share vault dir across users |
 | `serve` transport | No TLS in-process; token/bytes plaintext on wire | TLS reverse proxy / Tailscale / loopback; constant-time token compare |
-| Provider transport | No TLS in-process; S3/WebDAV (and HTTP range) provider requests are plain TCP (`https://` refused by S3/WebDAV validation) | Private network / TLS-terminating proxy; no secrets in `providers.json` |
+| Provider transport | `serve` itself and the engine `http:` locator are plain HTTP; S3/WebDAV/HTTP-provider clients support in-process HTTPS (rustls + pure-Rust RustCrypto provider + bundled Mozilla roots; no private CA override) | Use `https://` for S3/WebDAV/HTTP providers; TLS proxy for `serve` and the engine `http:` locator; no secrets in `providers.json` |
 | `serve` authz | Token grants whole served vault within quota; no per-host ACL | Trusted-device model; per-host tokens + quotas; rotate |
 | Provider credentials | References only: S3/WebDAV store env var names / credentials-file path (never values), redacted `Debug`/errors; HTTP range has no auth | Out-of-band env/file with least privilege; never put secrets in `providers.json` |
 | Ransomware / local tampering | Local vault mutable; no local WORM | Offsite append-only `serve`, multi-provider redundancy, Object Lock (operator/provider-enforced) |

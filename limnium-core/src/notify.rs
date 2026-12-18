@@ -258,9 +258,9 @@ pub fn redact_webhook_url(url: &str) -> String {
 }
 
 /// Validate a webhook URL: plain `http://host[:port][/path[?query]]`
-/// only. `https://` is refused with the same in-process TLS rule as
-/// `limnium serve` — put a local relay / reverse proxy in front of
-/// the HTTPS endpoint and point the webhook at it.
+/// only. `https://` webhooks stay refused in this pass: put a local
+/// relay / reverse proxy in front of the HTTPS endpoint and point the
+/// webhook at its `http://` address.
 ///
 /// # Errors
 ///
@@ -422,8 +422,8 @@ pub trait WebhookTransport {
     fn post_json(&self, url: &str, body: &[u8]) -> std::result::Result<u16, String>;
 }
 
-/// Production transport over [`crate::http::HttpClient`] — std-only,
-/// plain `http://`, no TLS in-process.
+/// Production transport over [`crate::http::HttpClient`] — webhook URLs
+/// are validated as plain `http://` only (see [`validate_webhook_url`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HttpWebhookTransport;
 

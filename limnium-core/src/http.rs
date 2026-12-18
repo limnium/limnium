@@ -1,18 +1,23 @@
 //! Minimal HTTP/1.1 client for the serve/agent/remote-restore path
-//! (#30) — std only, blocking, `Connection: close`, bearer auth and
-//! byte-range GETs.
+//! (#30) and the S3/WebDAV provider transports (#89, #105) — blocking,
+//! `Connection: close`, bearer auth and byte-range GETs.
 //!
-//! No TLS in-process: HTTPS is terminated by a reverse proxy
-//! (ACME/Let's Encrypt, Tailscale, or the platform's web server) in
-//! front of `limnium serve`; clients talk `http://` to the proxy or
-//! over the private network.
+//! Both `http://` and `https://` endpoints are supported. HTTPS wraps
+//! the TCP stream with rustls 0.23 and the pure-Rust `RustCrypto`
+//! provider (`rustls-rustcrypto`), verifying the server certificate
+//! against the Mozilla root store (`webpki-roots`) with the endpoint
+//! host as the TLS server name (SNI). There is no insecure-skip-verify
+//! switch.
 
-use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Write};
+use std::fmt::{self, Write as _};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore};
 
 use crate::error::{Result, VaultError};
 use crate::ratelimit::{RateLimiter, TransferDirection};
@@ -20,57 +25,75 @@ use crate::ratelimit::{RateLimiter, TransferDirection};
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HEADER_LINE: usize = 64 * 1024;
 
-/// A parsed `http://host[:port][/base]` endpoint.
+/// A parsed `http://host[:port][/base]` or `https://host[:port][/base]`
+/// endpoint. The default port is 80 for `http` and 443 for `https`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
+    https: bool,
     /// Value sent in the `Host` header.
     host_header: String,
-    /// Host to connect to.
+    /// Host to connect to (IPv6 literals keep their brackets).
     connect_host: String,
     port: u16,
     /// Optional path prefix (no trailing slash, empty when none).
     base_path: String,
+    /// TLS server name (SNI) derived from the host for `https://`.
+    server_name: Option<ServerName<'static>>,
 }
 
 impl Endpoint {
-    /// Parse an `http://` endpoint URL. `https://` is refused with a
-    /// clear message: terminate TLS in a reverse proxy in front of
-    /// `limnium serve` and use `http://` to reach it.
+    /// Parse an `http://` or `https://` endpoint URL.
+    ///
+    /// For `https://` the host must be a valid TLS server name
+    /// (DNS name or IP address); malformed names are rejected here.
     ///
     /// # Errors
     ///
-    /// Returns [`VaultError::Corrupt`] for malformed URLs or `https`.
+    /// Returns [`VaultError::Corrupt`] for malformed URLs, other
+    /// schemes, or invalid TLS server names.
     pub fn parse(url: &str) -> Result<Self> {
         let trimmed = url.trim().trim_end_matches('/');
-        if trimmed.starts_with("https://") {
-            return Err(VaultError::Corrupt(
-                "https is not supported in-process: terminate TLS with a reverse proxy \
-                 (ACME/Let's Encrypt, Tailscale, or the platform web server) in front of \
-                 `limnium serve` and connect over http://"
-                    .to_string(),
-            ));
-        }
-        let rest = trimmed
-            .strip_prefix("http://")
-            .ok_or_else(|| VaultError::Corrupt(format!("not an http:// URL: {url}")))?;
+        let (https, rest) = if let Some(rest) = trimmed.strip_prefix("http://") {
+            (false, rest)
+        } else if let Some(rest) = trimmed.strip_prefix("https://") {
+            (true, rest)
+        } else {
+            return Err(VaultError::Corrupt(format!(
+                "not an http:// or https:// URL: {url}"
+            )));
+        };
         let (authority, base_path) = match rest.find('/') {
             Some(pos) => (&rest[..pos], rest[pos..].to_string()),
             None => (rest, String::new()),
         };
         if authority.is_empty() {
-            return Err(VaultError::Corrupt(format!("http URL has no host: {url}")));
+            return Err(VaultError::Corrupt(format!("URL has no host: {url}")));
         }
-        let (host, port) = parse_authority(authority)?;
-        let host_header = if port == 80 {
+        let default_port = if https { 443 } else { 80 };
+        let (host, port) = parse_authority(authority, default_port)?;
+        let host_header = if port == default_port {
             host.clone()
         } else {
             format!("{host}:{port}")
         };
+        let server_name = if https {
+            let sni = host
+                .strip_prefix('[')
+                .and_then(|inner| inner.strip_suffix(']'))
+                .unwrap_or(host.as_str());
+            Some(ServerName::try_from(sni.to_string()).map_err(|error| {
+                VaultError::Corrupt(format!("invalid TLS server name `{sni}` in {url}: {error}"))
+            })?)
+        } else {
+            None
+        };
         Ok(Self {
+            https,
             host_header,
             connect_host: host,
             port,
             base_path,
+            server_name,
         })
     }
 
@@ -102,9 +125,27 @@ impl Endpoint {
     pub fn base_path(&self) -> &str {
         &self.base_path
     }
+
+    /// Whether this endpoint uses TLS (`https://`).
+    #[must_use]
+    pub fn is_https(&self) -> bool {
+        self.https
+    }
+
+    /// TCP port to connect to (80 for `http`, 443 for `https`).
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Host to connect to (IPv6 literals keep their brackets).
+    #[must_use]
+    pub fn connect_host(&self) -> &str {
+        &self.connect_host
+    }
 }
 
-fn parse_authority(authority: &str) -> Result<(String, u16)> {
+fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16)> {
     // Bracketed IPv6 literal: [::1]:8080 or [::1].
     if let Some(rest) = authority.strip_prefix('[') {
         let Some((host, after)) = rest.split_once(']') else {
@@ -116,7 +157,7 @@ fn parse_authority(authority: &str) -> Result<(String, u16)> {
             Some(p) => p
                 .parse::<u16>()
                 .map_err(|_| VaultError::Corrupt(format!("invalid port: {p}")))?,
-            None => 80,
+            None => default_port,
         };
         return Ok((format!("[{host}]"), port));
     }
@@ -130,7 +171,7 @@ fn parse_authority(authority: &str) -> Result<(String, u16)> {
                 .map_err(|_| VaultError::Corrupt(format!("invalid port: {port}")))?;
             Ok((host.to_string(), port))
         }
-        None => Ok((authority.to_string(), 80)),
+        None => Ok((authority.to_string(), default_port)),
     }
 }
 
@@ -177,9 +218,117 @@ impl HttpResponse {
     }
 }
 
+/// Extra trust anchors installed for the test suite (doc-hidden, see
+/// [`install_test_root_certificate`]).
+static EXTRA_TLS_ROOTS: Mutex<Vec<CertificateDer<'static>>> = Mutex::new(Vec::new());
+
+/// Cached client config built from the Mozilla roots plus any installed
+/// extra anchors. Cleared whenever an extra anchor is installed.
+static TLS_CONFIG_CACHE: Mutex<Option<Arc<ClientConfig>>> = Mutex::new(None);
+
+fn build_tls_config(extra: &[CertificateDer<'static>]) -> Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for cert in extra {
+        roots.add(cert.clone()).map_err(|error| {
+            VaultError::Corrupt(format!("invalid extra TLS root certificate: {error}"))
+        })?;
+    }
+    let provider = rustls_rustcrypto::provider();
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| VaultError::Corrupt(format!("TLS client config: {error}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+fn default_tls_config() -> Result<Arc<ClientConfig>> {
+    let mut cache = TLS_CONFIG_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(config) = cache.as_ref() {
+        return Ok(Arc::clone(config));
+    }
+    let extra = EXTRA_TLS_ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let config = build_tls_config(&extra)?;
+    *cache = Some(Arc::clone(&config));
+    Ok(config)
+}
+
+/// Test-only trust extension: add a DER-encoded CA certificate to the
+/// process-wide TLS root store in addition to the built-in Mozilla
+/// roots. Verification stays on — this only adds a trust anchor.
+///
+/// Hidden from the documented API: the integration test suite uses it
+/// so the local TLS mock server (self-signed test CA) is trusted.
+/// There is no insecure-skip-verify mode and production callers never
+/// call this.
+///
+/// # Errors
+///
+/// Returns [`VaultError::Corrupt`] when the certificate is not a valid
+/// trust anchor.
+#[doc(hidden)]
+pub fn install_test_root_certificate(cert_der: &[u8]) -> Result<()> {
+    {
+        let mut extra = EXTRA_TLS_ROOTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cert = CertificateDer::from(cert_der.to_vec());
+        if !extra.contains(&cert) {
+            extra.push(cert);
+        }
+    }
+    let extra = EXTRA_TLS_ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let config = build_tls_config(&extra)?;
+    let mut cache = TLS_CONFIG_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *cache = Some(config);
+    Ok(())
+}
+
+/// One connected transport: plain TCP or a rustls TLS session.
+enum HttpStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Read for HttpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for HttpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
 /// Blocking HTTP/1.1 client bound to one endpoint plus optional bearer
 /// token. Counts response body bytes and requests issued.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HttpClient {
     endpoint: Endpoint,
     token: Option<String>,
@@ -187,23 +336,45 @@ pub struct HttpClient {
     requests: Arc<AtomicU64>,
     limiter: Option<Arc<RateLimiter>>,
     timeout: Duration,
+    /// TLS client config for `https://` endpoints (None for `http://`).
+    tls: Option<Arc<ClientConfig>>,
+}
+
+impl fmt::Debug for HttpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpClient")
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("bytes_in", &self.bytes_in.load(Ordering::Relaxed))
+            .field("requests", &self.requests.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpClient {
-    /// Create a client for `url` (`http://host:port[/base]`).
+    /// Create a client for `url` (`http://` or `https://` host with
+    /// optional `:port` and `/base` path).
     ///
     /// # Errors
     ///
     /// Returns [`VaultError::Corrupt`] when the URL is malformed or
-    /// uses an unsupported scheme.
+    /// uses an unsupported scheme, or when the TLS client config cannot
+    /// be built.
     pub fn new(url: &str, token: Option<String>) -> Result<Self> {
+        let endpoint = Endpoint::parse(url)?;
+        let tls = if endpoint.is_https() {
+            Some(default_tls_config()?)
+        } else {
+            None
+        };
         Ok(Self {
-            endpoint: Endpoint::parse(url)?,
+            endpoint,
             token,
             bytes_in: Arc::new(AtomicU64::new(0)),
             requests: Arc::new(AtomicU64::new(0)),
             limiter: None,
             timeout: HTTP_TIMEOUT,
+            tls,
         })
     }
 
@@ -212,6 +383,46 @@ impl HttpClient {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    fn connect(&self) -> Result<HttpStream> {
+        let endpoint = &self.endpoint;
+        let target = format!("{}:{}", endpoint.connect_host, endpoint.port);
+        let addr = target
+            .to_socket_addrs()
+            .map_err(|e| VaultError::Corrupt(format!("resolve {target}: {e}")))?
+            .next()
+            .ok_or_else(|| VaultError::Corrupt(format!("cannot resolve {target}")))?;
+        let mut tcp = TcpStream::connect_timeout(&addr, self.timeout)?;
+        tcp.set_read_timeout(Some(self.timeout))?;
+        tcp.set_write_timeout(Some(self.timeout))?;
+        if !endpoint.is_https() {
+            return Ok(HttpStream::Plain(tcp));
+        }
+        let config = self.tls.as_ref().ok_or_else(|| {
+            VaultError::Corrupt(format!(
+                "missing TLS client config for {}",
+                endpoint.host_header
+            ))
+        })?;
+        let server_name = endpoint.server_name.clone().ok_or_else(|| {
+            VaultError::Corrupt(format!(
+                "missing TLS server name for {}",
+                endpoint.host_header
+            ))
+        })?;
+        let mut conn = ClientConnection::new(Arc::clone(config), server_name).map_err(|error| {
+            VaultError::Corrupt(format!("TLS client for {}: {error}", endpoint.host_header))
+        })?;
+        conn.complete_io(&mut tcp).map_err(|error| {
+            VaultError::Io(io::Error::new(
+                error.kind(),
+                format!("TLS handshake with {}: {error}", endpoint.host_header),
+            ))
+        })?;
+        Ok(HttpStream::Tls(Box::new(rustls::StreamOwned::new(
+            conn, tcp,
+        ))))
     }
 
     /// Attach shared upload/download rate limits and pause windows
@@ -345,15 +556,7 @@ impl HttpClient {
         headers: &[(String, String)],
         body: Option<&[u8]>,
     ) -> Result<HttpResponse> {
-        let target = format!("{}:{}", self.endpoint.connect_host, self.endpoint.port);
-        let addr = target
-            .to_socket_addrs()
-            .map_err(|e| VaultError::Corrupt(format!("resolve {target}: {e}")))?
-            .next()
-            .ok_or_else(|| VaultError::Corrupt(format!("cannot resolve {target}")))?;
-        let mut stream = TcpStream::connect_timeout(&addr, self.timeout)?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
+        let mut stream = self.connect()?;
 
         let mut target_path = self.endpoint.path(path);
         if target_path.is_empty() {
@@ -572,13 +775,53 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_rejects_https() {
-        let err = Endpoint::parse("https://example.com").unwrap_err();
-        assert!(err.to_string().contains("reverse proxy"), "{err}");
+    fn endpoint_parse_https_default_port_and_base_path() {
+        let ep = Endpoint::parse("https://example.com/base/").unwrap();
+        assert!(ep.is_https(), "https scheme");
+        assert_eq!(ep.port(), 443);
+        assert_eq!(ep.connect_host(), "example.com");
+        assert_eq!(ep.host_header(), "example.com");
+        assert_eq!(ep.path("/catalog"), "/base/catalog");
+        assert_eq!(
+            ep.server_name,
+            Some(ServerName::try_from("example.com".to_string()).unwrap())
+        );
+    }
+
+    #[test]
+    fn endpoint_parse_https_explicit_port_and_ipv6() {
+        let ep = Endpoint::parse("https://example.com:8443/slabs").unwrap();
+        assert!(ep.is_https(), "https scheme");
+        assert_eq!(ep.port(), 8443);
+        assert_eq!(ep.host_header(), "example.com:8443");
+
+        let ipv6 = Endpoint::parse("https://[::1]:9443/x").unwrap();
+        assert_eq!(ipv6.port(), 9443);
+        assert_eq!(ipv6.connect_host(), "[::1]");
+        assert_eq!(ipv6.host_header(), "[::1]:9443");
+        assert_eq!(
+            ipv6.server_name,
+            Some(ServerName::try_from("::1".to_string()).unwrap())
+        );
+    }
+
+    #[test]
+    fn endpoint_rejects_invalid_tls_server_name() {
+        let err = Endpoint::parse("https://-bad.example").unwrap_err();
+        assert!(err.to_string().contains("TLS server name"), "{err}");
+    }
+
+    #[test]
+    fn endpoint_parse_http_has_no_tls_server_name() {
+        let ep = Endpoint::parse("http://example.com").unwrap();
+        assert!(!ep.is_https(), "plain http");
+        assert!(ep.server_name.is_none(), "no TLS server name for http");
+        assert_eq!(ep.port(), 80);
     }
 
     #[test]
     fn endpoint_rejects_other_schemes() {
         assert!(Endpoint::parse("file:///tmp/x").is_err());
+        assert!(Endpoint::parse("ftp://example.com").is_err());
     }
 }

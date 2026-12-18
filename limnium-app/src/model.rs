@@ -886,13 +886,6 @@ impl ProviderForm {
                 if endpoint.is_empty() {
                     return Err("S3 endpoint URL is required".to_string());
                 }
-                if endpoint.starts_with("https://") {
-                    return Err(
-                        "HTTPS S3 endpoints are not supported in-process: terminate TLS in a \
-                         local proxy/gateway and use its http:// endpoint"
-                            .to_string(),
-                    );
-                }
                 let bucket = self.bucket.trim();
                 if bucket.is_empty() {
                     return Err("S3 bucket name is required".to_string());
@@ -2934,7 +2927,7 @@ mod tests {
         };
         assert!(form.build_endpoint().unwrap_err().contains("http://"));
 
-        // S3 requires bucket and refuses HTTPS (documented gap).
+        // S3 requires bucket and accepts HTTPS endpoints.
         form = ProviderForm {
             id: "b2".to_string(),
             kind: ProviderKind::S3,
@@ -2942,17 +2935,30 @@ mod tests {
             ..ProviderForm::default()
         };
         let error = form.build_endpoint().unwrap_err();
-        assert!(error.contains("HTTPS"), "{error}");
-        form.endpoint = "http://127.0.0.1:9000".to_string();
-        assert!(form.build_endpoint().unwrap_err().contains("bucket"));
+        assert!(error.contains("bucket"), "{error}");
         form.bucket = "limnium".to_string();
+        let s3 = form.build_endpoint().expect("https S3 endpoint accepted");
+        assert!(
+            matches!(
+                s3.transport,
+                ProviderTransport::S3(ref transport) if transport.endpoint == "https://s3.example.com"
+            ),
+            "https endpoint kept: {:?}",
+            s3.transport
+        );
+        form.endpoint = "ftp://127.0.0.1:9000".to_string();
+        assert!(form
+            .build_endpoint()
+            .unwrap_err()
+            .contains("http:// or https://"));
+        form.endpoint = "http://127.0.0.1:9000".to_string();
         form.latency_ms = "fast".to_string();
         assert!(form.build_endpoint().unwrap_err().contains("Latency"));
         form.latency_ms = "0".to_string();
         form.storage_class = "lukewarm".to_string();
         assert!(form.build_endpoint().unwrap_err().contains("storage class"));
 
-        // WebDAV requires endpoint and refuses HTTPS with an actionable message.
+        // WebDAV requires endpoint and accepts HTTPS endpoints.
         form = ProviderForm {
             id: "nas".to_string(),
             kind: ProviderKind::WebDav,
@@ -2963,9 +2969,17 @@ mod tests {
             .unwrap_err()
             .contains("WebDAV endpoint"));
         form.endpoint = "https://nas.example.com/dav".to_string();
-        let error = form.build_endpoint().unwrap_err();
-        assert!(error.contains("HTTPS"), "{error}");
-        assert!(error.contains("http://"), "{error}");
+        let dav = form
+            .build_endpoint()
+            .expect("https WebDAV endpoint accepted");
+        assert!(
+            matches!(
+                dav.transport,
+                ProviderTransport::WebDav(ref transport) if transport.endpoint == "https://nas.example.com/dav"
+            ),
+            "https endpoint kept: {:?}",
+            dav.transport
+        );
         // The form has no raw password/secret field at all.
         let debug = format!("{form:?}");
         assert!(!debug.to_lowercase().contains("secret_value"));

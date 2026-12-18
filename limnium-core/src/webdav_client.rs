@@ -17,10 +17,10 @@
 //! names and/or a credentials-file path), resolved at call time, and
 //! [`WebDavCredentials`] has a redacted `Debug` implementation.
 //!
-//! TLS note: this build speaks `http://` to a `WebDAV` endpoint.
-//! `https://` endpoints are refused with a clear message: terminate TLS
-//! in a local proxy/gateway (or front the `WebDAV` server with one) and
-//! point the endpoint at its `http://` address.
+//! TLS: `http://` and `https://` endpoints are both accepted. HTTPS
+//! runs in-process over rustls with the pure-Rust `RustCrypto` provider
+//! and the Mozilla root store (see [`crate::http`]); `http://` remains
+//! available for a local proxy/gateway or a private-network endpoint.
 
 use std::fmt;
 use std::io;
@@ -272,17 +272,9 @@ impl WebDavTransport {
     /// Validate configuration without touching credentials or network.
     pub fn validate(&self) -> Result<(), WebDavError> {
         let endpoint = self.endpoint.trim();
-        if endpoint.starts_with("https://") {
-            return Err(WebDavError::Config(
-                "HTTPS WebDAV endpoints are not supported in-process in this build (no TLS \
-                 client compiled into limnium-core); terminate TLS in a local proxy/gateway \
-                 and use its http:// endpoint"
-                    .to_string(),
-            ));
-        }
-        if !endpoint.starts_with("http://") {
+        if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
             return Err(WebDavError::Config(format!(
-                "WebDAV endpoint must start with http://: {endpoint}"
+                "WebDAV endpoint must start with http:// or https://: {endpoint}"
             )));
         }
         Endpoint::parse(endpoint).map_err(|error| WebDavError::Config(error.to_string()))?;
@@ -1014,13 +1006,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_endpoints_prefixes_and_https_gap() {
+    fn validates_endpoints_prefixes_and_schemes() {
         let transport = WebDavTransport::new("http://127.0.0.1:8080/dav");
         transport.validate().expect("valid transport");
         let mut https = transport.clone();
         https.endpoint = "https://dav.example.com".to_string();
-        let err = https.validate().unwrap_err().to_string();
-        assert!(err.contains("HTTPS"), "{err}");
+        https.validate().expect("https endpoint accepted");
+        let mut bad_scheme = transport.clone();
+        bad_scheme.endpoint = "ftp://dav.example.com".to_string();
+        let err = bad_scheme.validate().unwrap_err().to_string();
+        assert!(err.contains("http:// or https://"), "{err}");
         let mut bad = transport.clone();
         bad.prefix = "../escape/".to_string();
         assert!(bad.validate().is_err());

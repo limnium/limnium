@@ -231,13 +231,13 @@ splits the storage-class bytes across replica providers by slab weight).
 ## S3-compatible transport (#89)
 
 Providers can also be an S3-compatible bucket. The client is pure Rust
-(std TCP HTTP/1.1 + AWS SigV4; no new dependencies, no C, no
-subprocesses) and speaks to AWS S3, Backblaze B2's S3 gateway,
-Cloudflare R2, MinIO, Ceph RGW, and Garage through a path-style
-`http://host:port` endpoint. **Default builds stay air-gapped**: nothing
-is contacted until an S3 provider is configured and an explicit
-operation (`provider test`, `bootstrap`, `sync`, or a restore read) is
-requested.
+(std TCP HTTP/1.1 + AWS SigV4 + in-process TLS; no C, no subprocesses)
+and speaks to AWS S3, Backblaze B2's S3 gateway, Cloudflare R2, MinIO,
+Ceph RGW, and Garage through a path-style `http://host[:port]` or
+`https://host[:port]` endpoint (`https://` defaults to port 443).
+**Default builds stay air-gapped**: nothing is contacted until an S3
+provider is configured and an explicit operation (`provider test`,
+`bootstrap`, `sync`, or a restore read) is requested.
 
 ```sh
 # AWS S3 / B2 / R2 / MinIO / Ceph RGW / Garage
@@ -291,27 +291,35 @@ require `allow_archive` / `--max-retrieval-tier` in routing, and
 `provider sync` refuses to upload slabs to a retrieval-class pricing
 tier unless `--allow-archive` is given.
 
-### HTTPS gap (honest status, #89)
+### HTTPS and the TLS root store (#89, #105)
 
-This pass implements `http://` S3 and WebDAV endpoints. `https://` endpoints are
-refused with a clear error: terminate TLS in a local proxy/gateway
-(MinIO/Ceph RGW, nginx, stunnel) in front of the bucket and configure
-its `http://` endpoint, exactly like `limnium serve`'s reverse-proxy
-story. A native in-process TLS client (pure Rust, no C crypto) is the
-remaining gap versus the issue's "SigV4 + HTTPS" acceptance.
+S3-compatible, `WebDAV`, and read-only HTTP-range provider endpoints
+accept both `http://` and `https://`. HTTPS runs in-process over
+rustls 0.23 with the pure-Rust RustCrypto crypto provider
+(`rustls-rustcrypto`) — no C/assembly crypto (`aws-lc-rs`, `ring`,
+`openssl`, `native-tls` are not in the core/CLI dependency tree). The
+same HTTP/1.1 code path handles every method (SigV4-signed S3
+list/put/ranged-get/head/delete/restore and WebDAV
+PUT/GET/PROPFIND/MKCOL/DELETE), so `https://` changes only the stream
+layer.
 
-Why no opt-in TLS feature was added in this pass: `limnium-core` is
-dependency-minimal and pure Rust. `rustls 0.23` does appear in the
-workspace `Cargo.lock`, but only through the GPUI app's
-`gpui_http_client` tree, and its crypto provider is `ring` — a
-C/assembly implementation (OpenSSL-derived, with a `deny.toml` license
-clarification). Adding `rustls`/`ring` (or a C provider such as
-`aws-lc-rs`) to `limnium-core` would bring a C-backed crypto dependency
-into the core library and the CLI/daemon dependency surface; `rustls`
-0.23 has no complete pure-Rust crypto provider. So there is no clean
-no-C path using the already-licensed dependency set: TLS termination
-remains an operator reverse-proxy / gateway concern, and the transport
-connects over `http://` to that terminator.
+- **Server verification**: certificates are verified against the
+  bundled Mozilla root store (`webpki-roots`, pinned at 0.26.7, the last
+  MPL-2.0 release before the CDLA relicense; the `rustls-rustcrypto`
+  0.0.2-alpha pin is the newest release compatible with MSRV 1.85).
+  The endpoint host is used for SNI and hostname/IP verification;
+  invalid server names are rejected at configuration time.
+- **No insecure mode**: there is no skip-verify switch. Private/enterprise
+  CA root stores are not configurable in this pass — use `http://` to a
+  local TLS-terminating proxy/gateway when a private CA is required.
+- **`http://` stays supported** for local proxies/gateways and private
+  networks, unchanged from before.
+- A failed TLS handshake (unknown issuer, wrong host, expired cert) is
+  reported as a transport error and is not retried.
+
+The pinned versions are deliberate: `rustls-rustcrypto` 0.1.0-pre.0
+declares MSRV 1.87, and `webpki-roots` 0.26.8+/1.x relicense to
+CDLA-Permissive-2.0, which is outside `deny.toml`'s allow list.
 
 The opt-in AI model endpoint (`limnium ai config`, see
 [`docs/ai.md`](ai.md)) follows the same rules: `http://` is accepted for
@@ -389,9 +397,10 @@ limnium provider setup --id nas --webdav-url http://127.0.0.1:8080/dav \
   restore path as S3/local providers. `provider place`/`provider sync`
   upload slab objects only. Object Lock is refused for WebDAV providers
   (WebDAV has no Object Lock API) with an explicit policy error.
-- **TLS**: `https://` WebDAV endpoints are refused with the same clear
-  message as S3 — terminate TLS in a local reverse proxy/gateway and
-  use its `http://` endpoint.
+- **TLS**: `https://` WebDAV endpoints are supported in-process
+  through the same rustls + pure-Rust RustCrypto provider + Mozilla
+  root store as S3 (see "HTTPS and the TLS root store" above);
+  `http://` remains accepted for local proxies/gateways.
 - **Remaining #105 backends**: SFTP/SSH and the OAuth
   consumer storages (Dropbox, Google Drive, OneDrive) are **not**
   implemented. SFTP would need a new pure-Rust SSH/SFTP client
@@ -487,7 +496,8 @@ implementation in the GUI):
   S3 and WebDAV fields are **credential references only** (env var
   names or credentials-file path); the form has no raw secret inputs,
   and validation errors (missing id, empty bucket/path, bad scheme,
-  `https://` gap, invalid latency/storage class) appear as toasts.
+  invalid endpoint/TLS host, invalid latency/storage class) appear as
+  toasts.
 - **Test / test + write probe / Bootstrap**: `ProviderTest` (list +
   optional PUT/HEAD/DELETE probe), `ProviderBootstrap` (bucket or
   WebDAV collection plus layout validation, creating it if needed).
@@ -515,6 +525,13 @@ and reports that it is not available over `--daemon`.
   exhaustion, credential redaction, archive restore request/poll
   journaling, air-gapped defaults, provider-router placement/routing,
   cost-preview math, failure/resume, and the daemon's scheduled sync.
+- **TLS**: local TLS mocks (`MockS3::start_tls` / `MockWebDav::start_tls`)
+  reuse the same mock servers through rustls with a static test CA/leaf
+  fixture (`limnium-core/tests/fixtures/tls`). Tests cover untrusted-CA
+  handshake failure (verification stays on), S3
+  list/PUT/HEAD/ranged-GET/full-GET/DELETE and 404 over HTTPS, WebDAV
+  MKCOL/PUT/ranged-GET/HEAD/PROPFIND/DELETE and not-found over HTTPS,
+  and HTTPS provider-range routing.
 - **WebDAV**: a std-TCP mock WebDAV server (`MockWebDav` in the same
   common module) speaks Basic auth, `PROPFIND` depth 0/1, `MKCOL`,
   `PUT`, ranged/full `GET`, `HEAD`, `DELETE`, optional `PROPFIND`

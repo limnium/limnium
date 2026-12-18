@@ -16,11 +16,10 @@
 //! and/or a credentials-file path), resolved at call time, and
 //! [`S3Credentials`] has a redacted `Debug` implementation.
 //!
-//! TLS note: this build speaks `http://` to an S3-compatible endpoint.
-//! `https://` endpoints are refused with a clear message: terminate TLS
-//! in a local proxy/gateway (or MinIO/Ceph RGW TLS terminator) and point
-//! the endpoint at it. That is the documented gap versus a full
-//! in-process TLS client.
+//! TLS: `http://` and `https://` endpoints are both accepted. HTTPS
+//! runs in-process over rustls with the pure-Rust `RustCrypto` provider
+//! and the Mozilla root store (see [`crate::http`]); `http://` remains
+//! available for a local proxy/gateway or a private-network endpoint.
 
 use std::fmt::{self, Write as _};
 use std::io;
@@ -373,17 +372,9 @@ impl S3Transport {
     /// Validate configuration without touching credentials or network.
     pub fn validate(&self) -> Result<(), S3Error> {
         let endpoint = self.endpoint.trim();
-        if endpoint.starts_with("https://") {
-            return Err(S3Error::Config(
-                "HTTPS S3 endpoints are not supported in-process in this build (no TLS \
-                 client compiled into limnium-core); terminate TLS in a local proxy/gateway \
-                 (MinIO, Ceph RGW, stunnel, nginx) and use its http:// endpoint"
-                    .to_string(),
-            ));
-        }
-        if !endpoint.starts_with("http://") {
+        if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
             return Err(S3Error::Config(format!(
-                "S3 endpoint must start with http://: {endpoint}"
+                "S3 endpoint must start with http:// or https://: {endpoint}"
             )));
         }
         let parsed =
@@ -1634,13 +1625,16 @@ mod tests {
     }
 
     #[test]
-    fn validates_endpoints_buckets_prefixes_and_https_gap() {
+    fn validates_endpoints_buckets_prefixes_and_schemes() {
         let good = transport();
         good.validate().expect("valid transport");
         let mut https = good.clone();
         https.endpoint = "https://s3.example.com".to_string();
-        let err = https.validate().unwrap_err().to_string();
-        assert!(err.contains("HTTPS"), "{err}");
+        https.validate().expect("https endpoint accepted");
+        let mut bad_scheme = good.clone();
+        bad_scheme.endpoint = "ftp://s3.example.com".to_string();
+        let err = bad_scheme.validate().unwrap_err().to_string();
+        assert!(err.contains("http:// or https://"), "{err}");
         let mut bad_bucket = good.clone();
         bad_bucket.bucket = "bad/bucket".to_string();
         assert!(bad_bucket.validate().is_err());

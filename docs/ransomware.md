@@ -202,8 +202,9 @@ via `map_s3_worm_error`.
 **Prerequisites.** Create the bucket with Object Lock enabled (AWS S3
 requires this at creation; versioning is implied; B2 has its own Object
 Lock buckets) and flag it `object_lock: true` in `policy.placement.providers`.
-The transport is plain `http://` in-process: terminate TLS in a local
-proxy/gateway (same rule as the rest of the S3 client). Bucket default
+The S3 transport accepts `http://` and `https://` endpoints; HTTPS
+runs in-process over rustls with the pure-Rust RustCrypto provider
+(`http://` remains available for a local proxy/gateway). Bucket default
 retention is set best-effort when absent; per-object retention is
 always applied explicitly.
 
@@ -274,7 +275,10 @@ After each successful snapshot the daemon runs
 4. Local-dir providers have no remote Object Lock API: eligible local
    providers fall back to the ledger refusal guard. `http` providers are
    refused (`PolicyRefused`) when a WORM policy requires enforcement.
-5. TLS is terminated out-of-process (existing S3 transport gap).
+5. TLS is in-process for `https://` S3 endpoints (rustls + pure-Rust
+   RustCrypto provider + bundled Mozilla roots); private/enterprise CA
+   roots are not configurable yet — use `http://` to a local TLS proxy
+   when a private CA is required.
 6. GUI hold-management screens are not added; the daemon `status` JSON
    (`holds`, `anomaly`) and IPC `holds`/`holds-set` give the GUI the
    full data surface.

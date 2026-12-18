@@ -460,17 +460,19 @@ Sync uploads slab objects only (manifests/index stay hot), prints the
 projected upload cost first, resumes from remote objects after a crash,
 and reports per-slab failures. Archive classes (`--s3-object-class
 GLACIER|DEEP_ARCHIVE`) use journaled `RestoreObject` + `HeadObject`
-polling before ranged GETs. `https://` endpoints require TLS
-termination in a local proxy/gateway in this pass (documented gap:
-there is no pure-Rust/no-C TLS client path with the existing
-dependency set — `rustls` in the lockfile is app-only via GPUI and uses
-the C/assembly `ring` provider). Details and examples:
-[`docs/providers.md`](docs/providers.md).
+polling before ranged GETs. `https://` endpoints are supported
+in-process: the std HTTP/1.1 stream is wrapped in rustls 0.23 with the
+pure-Rust RustCrypto provider (`rustls-rustcrypto`) and server
+certificates are verified against the bundled Mozilla roots
+(`webpki-roots`) — no C crypto dependency and no skip-verify switch;
+`http://` remains supported for local proxies/gateways. Details and
+examples: [`docs/providers.md`](docs/providers.md).
 
 ### WebDAV providers and Settings provider setup (#105, #90)
 
 Self-hosted NAS/WebDAV collections are a first-class opt-in provider
-transport (pure Rust over the std HTTP/1.1 client, no new dependencies,
+transport (pure Rust over the std HTTP/1.1 client; `http://` and
+`https://` endpoints use the same in-process rustls TLS layer as S3,
 no C): Basic auth from environment variable names or an INI credentials
 file (only references are stored; resolved credentials are redacted),
 `PUT`/whole+ranged `GET`/`HEAD`/`DELETE`, `PROPFIND` listing with a

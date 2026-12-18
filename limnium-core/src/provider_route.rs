@@ -9,24 +9,26 @@
 //! then cheapest paid egress, with deterministic latency/id tie-breaks).
 //!
 //! Transport is deliberately dependency-free: local-directory object
-//! stores (`<root>/<name>`), the engine's plain-HTTP range locator
-//! (`<base_url>/<name>`), or a custom in-process [`SlabProvider`]
-//! (tests, mocks). The ledger and counters record what was actually
-//! fetched so restores are billable line by line.
+//! stores (`<root>/<name>`), an HTTP(S) range endpoint
+//! (`<base_url>/<name>` over [`crate::http::HttpClient`], so `https://`
+//! works through the same pure-Rust TLS layer as S3/WebDAV), or a
+//! custom in-process [`SlabProvider`] (tests, mocks). The ledger and
+//! counters record what was actually fetched so restores are billable
+//! line by line.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use limnifs_core::fetch::{Locator as _, LocatorError};
-use limnifs_core::http_locator::HttpLocator;
+use limnifs_core::fetch::LocatorError;
 use serde::{Deserialize, Serialize};
 
 use crate::cost::{
     self, EgressLedger, PriceBook, ProviderPricing, Replica, SlabProvider, StorageClass,
 };
 use crate::error::{Result, VaultError};
+use crate::http::HttpClient;
 use crate::locator::{LocateError, RestoreJobState, RestoreJournal};
 use crate::ratelimit::{RateLimitConfig, RateLimiter, TransferDirection};
 use crate::s3::{RestoreProgress, S3Client, S3Error, S3ObjectInfo, S3Transport};
@@ -54,7 +56,7 @@ pub const PROVIDER_LOCATOR_SCHEME: &str = "provider";
 pub enum ProviderTransport {
     /// Local-directory object store: objects live at `<root>/<name>`.
     LocalDir { root: PathBuf },
-    /// Plain-HTTP range endpoint: object `name` lives at `<base_url>/<name>`.
+    /// HTTP(S) range endpoint: object `name` lives at `<base_url>/<name>`.
     Http { base_url: String },
     /// S3-compatible object store (AWS S3, B2, R2, `MinIO`, Ceph RGW,
     /// Garage): SigV4-signed list/put/ranged-get/delete (#89).
@@ -142,7 +144,7 @@ impl ProviderConfig {
                 ProviderTransport::Http { base_url } => {
                     if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
                         return Err(VaultError::Corrupt(format!(
-                            "provider `{}` http base_url must start with http://: {base_url}",
+                            "provider `{}` http base_url must start with http:// or https://: {base_url}",
                             endpoint.id
                         )));
                     }
@@ -377,7 +379,7 @@ impl Backend {
         }
         match self {
             Self::LocalDir(root) => std::fs::read(root.join(name)).map_err(io_to_locator),
-            Self::Http(base) => HttpLocator::new().fetch(&http_url(base, name)),
+            Self::Http(base) => http_fetch(base, name),
             Self::S3(s3) => {
                 let client = s3.client()?;
                 s3.ensure_restored(&client, name)?;
@@ -402,9 +404,7 @@ impl Backend {
         }
         match self {
             Self::LocalDir(root) => local_range(&root.join(name), offset, length),
-            Self::Http(base) => {
-                HttpLocator::new().fetch_range(&http_url(base, name), offset, length)
-            }
+            Self::Http(base) => http_fetch_range(base, name, offset, length),
             Self::S3(s3) => {
                 let client = s3.client()?;
                 s3.ensure_restored(&client, name)?;
@@ -561,8 +561,73 @@ impl Backend {
     }
 }
 
-fn http_url(base: &str, name: &str) -> String {
-    format!("{}/{}", base.trim_end_matches('/'), name)
+fn http_request_error(error: VaultError) -> LocatorError {
+    match error {
+        VaultError::Io(io) => LocatorError::Io(io::Error::new(io.kind(), io.to_string())),
+        other => LocatorError::Io(io::Error::other(other.to_string())),
+    }
+}
+
+fn http_fetch(base: &str, name: &str) -> std::result::Result<Vec<u8>, LocatorError> {
+    let client = HttpClient::new(base, None).map_err(|error| match error {
+        VaultError::Io(io) => LocatorError::Io(io),
+        other => LocatorError::InvalidUri {
+            reason: other.to_string(),
+        },
+    })?;
+    let response = client
+        .get(&format!("/{name}"))
+        .map_err(http_request_error)?;
+    match response.status {
+        200 | 206 => Ok(response.body),
+        404 => Err(LocatorError::NotFound),
+        code => Err(LocatorError::Status {
+            code,
+            body: response.body_text(),
+        }),
+    }
+}
+
+fn http_fetch_range(
+    base: &str,
+    name: &str,
+    offset: u64,
+    length: u64,
+) -> std::result::Result<Vec<u8>, LocatorError> {
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| LocatorError::InvalidUri {
+            reason: format!("offset ({offset}) + length ({length}) overflows u64"),
+        })?
+        .saturating_sub(1);
+    let client = HttpClient::new(base, None).map_err(|error| match error {
+        VaultError::Io(io) => LocatorError::Io(io),
+        other => LocatorError::InvalidUri {
+            reason: other.to_string(),
+        },
+    })?;
+    let response = client
+        .get_range(&format!("/{name}"), offset, end)
+        .map_err(http_request_error)?;
+    // 206 Partial Content is expected for a range request; a server
+    // that ignores Range (returning 200) is tolerated and sliced in
+    // memory, and 416 (past EOF) returns empty per the Locator contract.
+    match response.status {
+        200 => {
+            let body = response.body;
+            let start = offset.min(body.len() as u64);
+            let end = start.saturating_add(length).min(body.len() as u64);
+            let s = usize::try_from(start).unwrap_or(usize::MAX);
+            let e = usize::try_from(end).unwrap_or(usize::MAX);
+            Ok(body[s..e].to_vec())
+        }
+        206 => Ok(response.body),
+        416 => Ok(Vec::new()),
+        code => Err(LocatorError::Status {
+            code,
+            body: response.body_text(),
+        }),
+    }
 }
 
 fn local_range(
