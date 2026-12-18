@@ -10,12 +10,13 @@
 //!   union-find, bounded candidate pairs) and explain the evidence
 //!   (shared chunks, Jaccard range, size delta).
 //! * **Perceptual similarity** is a pure-Rust, no-C-dependency
-//!   `aHash` + `dHash` (128 bits) over PNG, JPEG, BMP, and PNM
-//!   (`P2`/`P3`/`P5`/`P6`) images with a pigeonhole-bucketed candidate
-//!   search. PNG and JPEG decode through the pure-Rust `png` and
-//!   `zune-jpeg` crates (both already in the workspace lock file);
-//!   HEIC/HEIF, WebP, AVIF, audio, and video remain out of scope (see
-//!   the module docs in `docs/space-duplicates.md`).
+//!   `aHash` + `dHash` (128 bits) over PNG, JPEG, BMP, PNM
+//!   (`P2`/`P3`/`P5`/`P6`), WebP (first frame), and GIF (first frame)
+//!   images with a pigeonhole-bucketed candidate search. Decoding uses
+//!   pure-Rust crates (`png`, `zune-jpeg`, `image-webp`, `gif`); formats
+//!   are sniffed from magic bytes, with the extension as a fallback for
+//!   malformed payloads. HEIC/HEIF, AVIF, audio, and video remain out of
+//!   scope (see the module docs in `docs/space-duplicates.md`).
 //! * The scanner accepts live directories, vault snapshots (reusing
 //!   manifest drop lists; multi-host catalogs work through the shared
 //!   `Vault`), or both together for cross live↔snapshot clusters.
@@ -297,8 +298,51 @@ struct RgbImage {
 fn is_perceptual_extension(ext_lower: &str) -> bool {
     matches!(
         ext_lower,
-        "bmp" | "ppm" | "pgm" | "pnm" | "png" | "jpg" | "jpeg"
+        "bmp" | "ppm" | "pgm" | "pnm" | "png" | "jpg" | "jpeg" | "webp" | "gif"
     )
+}
+
+/// Image formats understood by the perceptual hasher. Formats are
+/// detected from magic bytes first; the file extension is only a
+/// fallback for payloads whose magic is missing or malformed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageFormat {
+    Bmp,
+    Pnm,
+    Png,
+    Jpeg,
+    WebP,
+    Gif,
+}
+
+fn sniff_image_format(data: &[u8]) -> Option<ImageFormat> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(ImageFormat::Png)
+    } else if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(ImageFormat::Jpeg)
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some(ImageFormat::Gif)
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some(ImageFormat::WebP)
+    } else if data.starts_with(b"BM") {
+        Some(ImageFormat::Bmp)
+    } else if data.len() >= 2 && data[0] == b'P' && matches!(data[1], b'2' | b'3' | b'5' | b'6') {
+        Some(ImageFormat::Pnm)
+    } else {
+        None
+    }
+}
+
+fn format_from_extension(ext_lower: &str) -> Option<ImageFormat> {
+    match ext_lower {
+        "bmp" => Some(ImageFormat::Bmp),
+        "ppm" | "pgm" | "pnm" => Some(ImageFormat::Pnm),
+        "png" => Some(ImageFormat::Png),
+        "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
+        "webp" => Some(ImageFormat::WebP),
+        "gif" => Some(ImageFormat::Gif),
+        _ => None,
+    }
 }
 
 fn extension_lower(path: &Path) -> Option<String> {
@@ -749,20 +793,163 @@ fn decode_jpeg(data: &[u8]) -> std::result::Result<RgbImage, String> {
     Ok(RgbImage { width, height, rgb })
 }
 
-/// Decode a PNG, JPEG, BMP, or PNM (P2/P3/P5/P6) image and compute its
-/// perceptual hash. Returns a human error string for unsupported
+/// Decode the first frame of a WebP image (lossy VP8, lossless VP8L, or
+/// an extended/animated container) into an RGB raster. Dimensions are
+/// validated before the pixel decode; alpha is ignored like PNG/JPEG.
+fn decode_webp(data: &[u8]) -> std::result::Result<RgbImage, String> {
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(data))
+        .map_err(|error| format!("invalid WebP header: {error}"))?;
+    let (raw_width, raw_height) = decoder.dimensions();
+    if raw_width == 0 || raw_height == 0 {
+        return Err("WebP image has zero dimension".to_string());
+    }
+    let width = raw_width as usize;
+    let height = raw_height as usize;
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| "WebP dimensions overflow".to_string())?;
+    if pixels > PERCEPTUAL_MAX_PIXELS {
+        return Err(format!(
+            "WebP image too large: {pixels} pixels (max {PERCEPTUAL_MAX_PIXELS})"
+        ));
+    }
+    decoder.set_memory_limit(
+        PERCEPTUAL_MAX_PIXELS
+            .saturating_mul(4)
+            .saturating_add(16 * 1024 * 1024),
+    );
+    let has_alpha = decoder.has_alpha();
+    let components = if has_alpha { 4 } else { 3 };
+    let expected = pixels
+        .checked_mul(components)
+        .ok_or_else(|| "WebP output size overflow".to_string())?;
+    let buffer_size = decoder
+        .output_buffer_size()
+        .ok_or_else(|| "WebP output buffer size overflow".to_string())?;
+    if buffer_size != expected {
+        return Err(format!(
+            "WebP output buffer mismatch: {buffer_size} bytes for {pixels} pixels"
+        ));
+    }
+    let mut buffer = vec![0u8; buffer_size];
+    decoder
+        .read_image(&mut buffer)
+        .map_err(|error| format!("WebP decode failed: {error}"))?;
+    let mut rgb = Vec::with_capacity(pixels);
+    if has_alpha {
+        for pixel in buffer.chunks_exact(4) {
+            rgb.push([pixel[0], pixel[1], pixel[2]]);
+        }
+    } else {
+        for pixel in buffer.chunks_exact(3) {
+            rgb.push([pixel[0], pixel[1], pixel[2]]);
+        }
+    }
+    if rgb.len() != pixels {
+        return Err(format!(
+            "WebP pixel data truncated: got {} of {pixels} pixels",
+            rgb.len()
+        ));
+    }
+    Ok(RgbImage { width, height, rgb })
+}
+
+/// Decode the first frame of a GIF87a/GIF89a image into an RGB raster.
+/// Frames smaller than the logical screen are blitted at their offset
+/// on a black canvas; alpha is ignored like PNG/JPEG.
+fn decode_gif(data: &[u8]) -> std::result::Result<RgbImage, String> {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    let limit = PERCEPTUAL_MAX_PIXELS
+        .saturating_mul(4)
+        .saturating_add(16 * 1024 * 1024);
+    let limit_bytes = u64::try_from(limit).unwrap_or(u64::MAX);
+    if let Some(non_zero) = std::num::NonZeroU64::new(limit_bytes) {
+        options.set_memory_limit(gif::MemoryLimit::Bytes(non_zero));
+    }
+    let mut decoder = options
+        .read_info(std::io::Cursor::new(data))
+        .map_err(|error| format!("invalid GIF header: {error}"))?;
+    let width = usize::from(decoder.width());
+    let height = usize::from(decoder.height());
+    if width == 0 || height == 0 {
+        return Err("GIF image has zero dimension".to_string());
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| "GIF dimensions overflow".to_string())?;
+    if pixels > PERCEPTUAL_MAX_PIXELS {
+        return Err(format!(
+            "GIF image too large: {pixels} pixels (max {PERCEPTUAL_MAX_PIXELS})"
+        ));
+    }
+    let frame = decoder
+        .read_next_frame()
+        .map_err(|error| format!("GIF decode failed: {error}"))?
+        .ok_or_else(|| "GIF image has no frames".to_string())?;
+    let frame_width = usize::from(frame.width);
+    let frame_height = usize::from(frame.height);
+    if frame_width == 0 || frame_height == 0 {
+        return Err("GIF frame has zero dimension".to_string());
+    }
+    let frame_pixels = frame_width
+        .checked_mul(frame_height)
+        .ok_or_else(|| "GIF frame dimensions overflow".to_string())?;
+    if frame_pixels > PERCEPTUAL_MAX_PIXELS {
+        return Err(format!(
+            "GIF frame too large: {frame_pixels} pixels (max {PERCEPTUAL_MAX_PIXELS})"
+        ));
+    }
+    let expected = frame_pixels
+        .checked_mul(4)
+        .ok_or_else(|| "GIF frame output size overflow".to_string())?;
+    if frame.buffer.len() != expected {
+        return Err(format!(
+            "GIF frame pixel data truncated: got {} of {expected} bytes",
+            frame.buffer.len()
+        ));
+    }
+    let left = usize::from(frame.left);
+    let top = usize::from(frame.top);
+    let mut rgb = vec![[0u8; 3]; pixels];
+    for y in 0..frame_height {
+        let dest_y = top + y;
+        if dest_y >= height {
+            break;
+        }
+        for x in 0..frame_width {
+            let dest_x = left + x;
+            if dest_x >= width {
+                continue;
+            }
+            let at = (y * frame_width + x) * 4;
+            rgb[dest_y * width + dest_x] =
+                [frame.buffer[at], frame.buffer[at + 1], frame.buffer[at + 2]];
+        }
+    }
+    Ok(RgbImage { width, height, rgb })
+}
+
+/// Decode a PNG, JPEG, BMP, PNM (P2/P3/P5/P6), WebP, or GIF image and
+/// compute its perceptual hash. Formats are sniffed from magic bytes
+/// first; `extension` is only a fallback for payloads without a
+/// recognized magic. Returns a human error string for unsupported
 /// formats or malformed/oversized images.
 pub fn perceptual_hash_bytes(
     data: &[u8],
     extension: &str,
 ) -> std::result::Result<PerceptualHash, String> {
     let ext = extension.trim_start_matches('.').to_ascii_lowercase();
-    let image = match ext.as_str() {
-        "bmp" => decode_bmp(data)?,
-        "ppm" | "pgm" | "pnm" => decode_pnm(data)?,
-        "png" => decode_png(data)?,
-        "jpg" | "jpeg" => decode_jpeg(data)?,
-        other => return Err(format!("unsupported image extension `{other}`")),
+    let format = sniff_image_format(data)
+        .or_else(|| format_from_extension(&ext))
+        .ok_or_else(|| format!("unsupported image extension `{ext}`"))?;
+    let image = match format {
+        ImageFormat::Bmp => decode_bmp(data)?,
+        ImageFormat::Pnm => decode_pnm(data)?,
+        ImageFormat::Png => decode_png(data)?,
+        ImageFormat::Jpeg => decode_jpeg(data)?,
+        ImageFormat::WebP => decode_webp(data)?,
+        ImageFormat::Gif => decode_gif(data)?,
     };
     Ok(perceptual_hash_image(&image))
 }
@@ -2347,19 +2534,154 @@ mod tests {
     }
 
     #[test]
-    fn perceptual_extension_gate_covers_png_and_jpeg() {
-        for ext in ["png", "jpg", "jpeg", "PNG", "JPG"] {
+    fn perceptual_extension_gate_covers_png_jpeg_webp_and_gif() {
+        for ext in [
+            "png", "jpg", "jpeg", "webp", "gif", "PNG", "JPG", "WEBP", "GIF",
+        ] {
             assert!(
                 is_perceptual_extension(ext.to_ascii_lowercase().as_str()),
                 "{ext} must be perceptually hashed"
             );
         }
-        for ext in ["heic", "heif", "webp", "avif", "mp3", "mp4"] {
+        for ext in ["heic", "heif", "avif", "tif", "tiff", "mp3", "mp4"] {
             assert!(
                 !is_perceptual_extension(ext),
                 "{ext} stays outside the perceptual set"
             );
         }
+    }
+
+    #[test]
+    fn sniff_image_format_recognizes_magic_bytes() {
+        assert_eq!(
+            sniff_image_format(b"\x89PNG\r\n\x1a\nrest"),
+            Some(ImageFormat::Png)
+        );
+        assert_eq!(
+            sniff_image_format(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(
+            sniff_image_format(b"GIF87a\x01\x00"),
+            Some(ImageFormat::Gif)
+        );
+        assert_eq!(
+            sniff_image_format(b"GIF89a\x01\x00"),
+            Some(ImageFormat::Gif)
+        );
+        assert_eq!(
+            sniff_image_format(b"RIFF\x12\x00\x00\x00WEBPVP8L"),
+            Some(ImageFormat::WebP)
+        );
+        assert_eq!(sniff_image_format(b"BM\x00\x00"), Some(ImageFormat::Bmp));
+        assert_eq!(
+            sniff_image_format(b"P6\n1 1\n255\n"),
+            Some(ImageFormat::Pnm)
+        );
+        assert_eq!(sniff_image_format(b"not an image"), None);
+        // RIFF containers that are not WebP are not misclassified.
+        assert_eq!(sniff_image_format(b"RIFF\x12\x00\x00\x00WAVE"), None);
+        assert_eq!(sniff_image_format(b"RIFF\x12\x00\x00\x00WEB"), None);
+    }
+
+    #[test]
+    fn perceptual_hash_webp_fixtures_and_magic_dispatch() {
+        let full = include_bytes!("../tests/fixtures/perceptual/gradient-64.webp");
+        let small = include_bytes!("../tests/fixtures/perceptual/gradient-32.webp");
+        let full_hash = perceptual_hash_bytes(full, "webp").expect("webp 64");
+        let small_hash = perceptual_hash_bytes(small, "webp").expect("webp 32");
+        assert_eq!((full_hash.width, full_hash.height), (64, 64));
+        assert_eq!((small_hash.width, small_hash.height), (32, 32));
+        assert!(
+            full_hash.distance(&small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized WebP distance {} exceeds threshold",
+            full_hash.distance(&small_hash)
+        );
+        // Lossless WebP and lossless PNG of the same gradient hash identically.
+        let png = include_bytes!("../tests/fixtures/perceptual/gradient-64.png");
+        let png_hash = perceptual_hash_bytes(png, "png").expect("png");
+        assert_eq!(full_hash.distance(&png_hash), 0);
+
+        // Alpha is ignored (RGB channels only), matching PNG/JPEG.
+        let alpha = include_bytes!("../tests/fixtures/perceptual/gradient-64-alpha.webp");
+        let alpha_hash = perceptual_hash_bytes(alpha, "webp").expect("alpha webp");
+        assert_eq!(
+            alpha_hash.distance(&full_hash),
+            0,
+            "WebP alpha must not change the RGB perceptual hash"
+        );
+
+        // Animated WebP containers hash their first frame only.
+        let animated = include_bytes!("../tests/fixtures/perceptual/gradient-64-anim.webp");
+        let anim_hash = perceptual_hash_bytes(animated, "webp").expect("animated webp");
+        assert_eq!(
+            anim_hash.distance(&full_hash),
+            0,
+            "animated WebP first frame must match the static gradient"
+        );
+
+        // Lossy WebP stays close to the lossless gradient.
+        let lossy = perceptual_hash_bytes(
+            include_bytes!("../tests/fixtures/perceptual/gradient-64-lossy.webp"),
+            "webp",
+        )
+        .expect("lossy webp");
+        assert!(
+            lossy.distance(&full_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "lossy WebP distance {} exceeds threshold",
+            lossy.distance(&full_hash)
+        );
+
+        // Magic bytes win over a misleading extension, and extensionless
+        // payloads still sniff correctly.
+        let as_png = perceptual_hash_bytes(full, "png").expect("webp magic as png");
+        assert_eq!(as_png.distance(&full_hash), 0);
+        let extensionless = perceptual_hash_bytes(full, "").expect("extensionless webp");
+        assert_eq!(extensionless.distance(&full_hash), 0);
+
+        // Malformed input is a clean error, never a panic.
+        let error = perceptual_hash_bytes(b"not a webp", "webp").expect_err("malformed webp");
+        assert!(error.contains("WebP"), "{error}");
+        let truncated =
+            perceptual_hash_bytes(b"RIFF\x10\x00\x00\x00WEBPVP8L", "webp").expect_err("truncated");
+        assert!(truncated.contains("WebP"), "{truncated}");
+    }
+
+    #[test]
+    fn perceptual_hash_gif_fixtures_and_magic_dispatch() {
+        let full = include_bytes!("../tests/fixtures/perceptual/gradient-48.gif");
+        let small = include_bytes!("../tests/fixtures/perceptual/gradient-24.gif");
+        let full_hash = perceptual_hash_bytes(full, "gif").expect("gif 48");
+        let small_hash = perceptual_hash_bytes(small, "gif").expect("gif 24");
+        assert_eq!((full_hash.width, full_hash.height), (48, 48));
+        assert_eq!((small_hash.width, small_hash.height), (24, 24));
+        assert!(
+            full_hash.distance(&small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized GIF distance {} exceeds threshold",
+            full_hash.distance(&small_hash)
+        );
+
+        // GIF magic wins over a misleading extension and works without one.
+        let as_jpeg = perceptual_hash_bytes(full, "jpg").expect("gif magic as jpg");
+        assert_eq!(as_jpeg.distance(&full_hash), 0);
+        let extensionless = perceptual_hash_bytes(full, "").expect("extensionless gif");
+        assert_eq!(extensionless.distance(&full_hash), 0);
+
+        // Animated GIFs hash their first frame (static gradient) only.
+        let animated = include_bytes!("../tests/fixtures/perceptual/gradient-48-anim.gif");
+        let anim_hash = perceptual_hash_bytes(animated, "gif").expect("animated gif");
+        assert!(
+            anim_hash.distance(&full_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "animated GIF first frame distance {} exceeds threshold",
+            anim_hash.distance(&full_hash)
+        );
+
+        // Malformed input is a clean error, never a panic.
+        let error = perceptual_hash_bytes(b"not a gif", "gif").expect_err("malformed gif");
+        assert!(error.contains("GIF"), "{error}");
+        let truncated = perceptual_hash_bytes(b"GIF89a\x01\x00\x01\x00", "gif")
+            .expect_err("truncated gif header");
+        assert!(truncated.contains("GIF"), "{truncated}");
     }
 
     #[test]

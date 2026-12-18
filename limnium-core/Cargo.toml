@@ -19,11 +19,15 @@ fs2.workspace = true
 getrandom.workspace = true
 x25519-dalek.workspace = true
 # Pure-Rust image decoders for perceptual duplicate hashing (#96, #111):
-# PNG (MIT OR Apache-2.0) and JPEG (zune-jpeg, MIT OR Apache-2.0 OR
-# Zlib). Both are already in Cargo.lock through the app's gpui tree and
-# pull no C dependencies (flate2 resolves to miniz_oxide/zlib-rs).
+# PNG (MIT OR Apache-2.0), JPEG (zune-jpeg, MIT OR Apache-2.0 OR
+# Zlib), WebP (image-webp, MIT OR Apache-2.0), and GIF (gif, MIT OR
+# Apache-2.0). All are already in Cargo.lock through the app's gpui
+# tree and pull no C dependencies (flate2 resolves to
+# miniz_oxide/zlib-rs).
 png = "0.18"
 zune-jpeg = "0.5"
+image-webp = "0.2.5"
+gif = "0.14.2"
 
 # Restore-side xattr materialization (#19, #23). `xattr` is
 # MIT/Apache-2.0, pure Rust, Unix-only; non-Unix targets report host

@@ -436,6 +436,98 @@ fn perceptual_clusters_png_and_jpeg_images() {
     assert!(png_plain.perceptual_clusters.is_empty(), "expected empty");
 }
 
+#[test]
+#[allow(clippy::too_many_lines)]
+fn perceptual_clusters_webp_and_gif_images() {
+    let work = workdir("perceptual-webp-gif");
+
+    // WebP: lossless 64px and 32px gradients cluster; an inverted PPM does
+    // not; a malformed WebP is a clean per-file error, not a panic.
+    let webp_root = work.join("webp");
+    write(
+        &webp_root.join("photo1.webp"),
+        &physical("gradient-64.webp"),
+    );
+    write(
+        &webp_root.join("photo2.webp"),
+        &physical("gradient-32.webp"),
+    );
+    write(&webp_root.join("other.ppm"), &ppm(64, 64, true));
+    write(
+        &webp_root.join("broken.webp"),
+        b"RIFF\x10\x00\x00\x00WEBPVP8L",
+    );
+    let webp_canon = fs::canonicalize(&webp_root).expect("canonical webp root");
+    let webp_report =
+        scan_live_duplicates(std::slice::from_ref(&webp_root), &options(true)).expect("webp scan");
+    assert_eq!(webp_report.perceptual_clusters.len(), 1, "{webp_report:?}");
+    let webp_cluster = &webp_report.perceptual_clusters[0];
+    assert_eq!(webp_cluster.kind, DuplicateKind::Perceptual);
+    assert!(!webp_cluster.auto_selectable, "perceptual is review-only");
+    assert_eq!(
+        rel_member_paths(webp_cluster, &webp_canon),
+        vec!["photo1.webp".to_string(), "photo2.webp".to_string()]
+    );
+    assert!(
+        webp_report
+            .errors
+            .iter()
+            .any(|issue| issue.path.ends_with("broken.webp") && issue.error.contains("WebP")),
+        "malformed WebP must surface as a per-file error: {:?}",
+        webp_report.errors
+    );
+
+    // GIF: 48px, 24px and the first frame of an animated GIF cluster;
+    // the inverted PPM does not; malformed GIF is a clean error.
+    let gif_root = work.join("gif");
+    write(&gif_root.join("photo1.gif"), &physical("gradient-48.gif"));
+    write(&gif_root.join("photo2.gif"), &physical("gradient-24.gif"));
+    write(
+        &gif_root.join("anim.gif"),
+        &physical("gradient-48-anim.gif"),
+    );
+    write(&gif_root.join("other.ppm"), &ppm(64, 64, true));
+    write(&gif_root.join("broken.gif"), b"GIF89a");
+    let gif_canon = fs::canonicalize(&gif_root).expect("canonical gif root");
+    let gif_report =
+        scan_live_duplicates(std::slice::from_ref(&gif_root), &options(true)).expect("gif scan");
+    assert_eq!(gif_report.perceptual_clusters.len(), 1, "{gif_report:?}");
+    let gif_cluster = &gif_report.perceptual_clusters[0];
+    assert_eq!(gif_cluster.kind, DuplicateKind::Perceptual);
+    assert!(!gif_cluster.auto_selectable, "perceptual is review-only");
+    assert_eq!(
+        rel_member_paths(gif_cluster, &gif_canon),
+        vec![
+            "anim.gif".to_string(),
+            "photo1.gif".to_string(),
+            "photo2.gif".to_string()
+        ]
+    );
+    assert!(
+        gif_report
+            .errors
+            .iter()
+            .any(|issue| issue.path.ends_with("broken.gif") && issue.error.contains("GIF")),
+        "malformed GIF must surface as a per-file error: {:?}",
+        gif_report.errors
+    );
+
+    // Disabling perceptual scanning drops both clusters; only the
+    // malformed-input errors remain.
+    let webp_plain =
+        scan_live_duplicates(std::slice::from_ref(&webp_root), &options(false)).expect("plain");
+    assert!(
+        webp_plain.perceptual_clusters.is_empty(),
+        "perceptual clusters must be empty when disabled"
+    );
+    let gif_plain =
+        scan_live_duplicates(std::slice::from_ref(&gif_root), &options(false)).expect("plain");
+    assert!(
+        gif_plain.perceptual_clusters.is_empty(),
+        "perceptual clusters must be empty when disabled"
+    );
+}
+
 fn build_cross_snapshot_vault(work: &Path) -> (Vault, PathBuf, PathBuf, Vec<u8>, Vec<u8>) {
     let vault_dir = work.join("vault");
     let src_a = work.join("host-a");

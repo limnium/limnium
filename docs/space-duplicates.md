@@ -169,16 +169,22 @@ limnium duplicates cleanup --path ~/Pictures --policy newest-wins \
   `max_candidate_pairs` cap. Evidence: shared chunk count, Jaccard
   range, size range.
 - **Perceptual** (pure Rust, no C dependency) — 128-bit
-  `aHash + dHash` over PNG, JPEG, BMP, and PNM (`P2`/`P3`/`P5`/`P6`)
-  images. PNG (palette/grayscale/RGB/RGBA, 8-bit normalized) decodes
-  through the pure-Rust `png` crate and JPEG (baseline/progressive) through
-  `zune-jpeg`; both crates are MIT/Apache-2.0(-or-Zlib), were already in
-  `Cargo.lock` via the app's gpui tree, and pull no C dependencies.
+  `aHash + dHash` over PNG, JPEG, BMP, PNM (`P2`/`P3`/`P5`/`P6`), WebP,
+  and GIF images. PNG (palette/grayscale/RGB/RGBA, 8-bit normalized)
+  decodes through the pure-Rust `png` crate, JPEG (baseline/progressive)
+  through `zune-jpeg`, WebP (lossy VP8, lossless VP8L, and the first
+  frame of extended/animated containers) through `image-webp`, and GIF
+  (first frame of static or animated GIF87a/GIF89a) through `gif`. All
+  four crates are MIT/Apache-2.0(-or-Zlib), were already in `Cargo.lock`
+  via the app's gpui tree, and pull no C dependencies. Formats are
+  detected from magic bytes (`RIFF....WEBP`, `GIF87a`/`GIF89a`, PNG,
+  JPEG, BMP, PNM); the file extension is only a fallback for missing or
+  malformed magic. Animated WebP/GIF hash their first frame only.
   Pigeonhole band bucketing finds candidates within the combined Hamming
   threshold (`--perceptual-distance`, default 24/128); decode caps:
-  64 MiB file, 16M pixels, plus an explicit PNG allocation limit. Disable
+  64 MiB file, 16M pixels, plus decoder allocation limits. Disable
   with `--no-perceptual`. **Still out of scope (honest gaps):** HEIC/HEIF,
-  WebP, AVIF, TIFF, audio fingerprints, and video fingerprints.
+  AVIF, TIFF, audio fingerprints, and video fingerprints.
 - **Members/ordering** — deterministic: members sorted by path/source/
   sequence; exact clusters by reclaimable bytes desc then path; near by
   max Jaccard desc; perceptual by max Hamming asc. Each report has a
@@ -237,7 +243,8 @@ limnium duplicates cleanup --path ~/Pictures --policy newest-wins \
   streaming (bounded per-chunk memory) and progress callbacks report
   files/bytes done with cancellation.
 - **No C dependencies added.** Perceptual hashing is implemented in
-  pure Rust (`aHash + dHash`) with pure-Rust PNG/JPEG/BMP/PNM decoding.
+  pure Rust (`aHash + dHash`) with pure-Rust PNG/JPEG/BMP/PNM/WebP/GIF
+  decoding.
 - **GUI (limnium-app) is a read-only IPC client.** The Explorer
   **Live disk** mode (`limnium-app/src/screens.rs`, pure helpers in
   `limnium-app/src/space_ui.rs`) drives `SpaceScan` / `SpaceSnapshot` /
@@ -259,12 +266,65 @@ limnium duplicates cleanup --path ~/Pictures --policy newest-wins \
   sunburst rendering of a live-volume tree (the live view is a text
   summary/rollup list), Finder reveal/Quick Look preview, macOS
   admin/root scanning UX, Photos/Music library-specific discovery,
-  HEIC/WebP/AVIF image decoding and audio/video fingerprints, an
-  OS-level move-to-Trash API wrapper (current execute renames into the
-  platform Trash directory), recurring duplicates monitor/menu-bar
-  watcher, and a 100k-file benchmark harness. Read-only daemon IPC
-  endpoints are available for GUI clients: `space-scan`, `space-history`,
+  HEIC/HEIF/AVIF/TIFF image decoding and audio/video fingerprints (WebP
+  and GIF are supported), an OS-level move-to-Trash API wrapper (current
+  execute renames into the platform Trash directory), and a recurring
+  duplicates monitor/menu-bar watcher. Read-only daemon IPC endpoints are
+  available for GUI clients: `space-scan`, `space-history`,
   `space-diff`, `space-snapshot`, `space-reclaim`, `duplicates-scan`.
+
+## 100k-file benchmark
+
+`scripts/bench-space-100k.sh` is the opt-in 100k-file performance
+harness (#95, #96, #110, #111). It is not part of default CI: creating
+the synthetic tree is intentionally heavy (~0.35 GB of temp disk). The
+script is bash 3.2-compatible (macOS `/bin/bash` and Linux), creates a
+deterministic tree **only** inside a fresh `mktemp -d` directory, and
+its EXIT trap removes only that directory. The tree mixes formats:
+
+| format | count at 100k | content |
+|---|---|---|
+| `text` | 80,600 | ~500 B text files (every 500th shares content in a 10-group rotation for deterministic exact clusters) |
+| `binary` | 15,000 | ~4 KiB binary files |
+| `large` | 4,000 | ~60 KiB files (below the 64 KiB FastCDC minimum, one unique chunk each) |
+| `images` | 400 | 100 each of PNG/JPEG/WebP/GIF fixtures (`tests/fixtures/perceptual/`) |
+
+```sh
+# Build release and run space scan (per-format + whole-tree budgets):
+scripts/bench-space-100k.sh
+
+# Also run `limnium duplicates scan` (exact + near + perceptual):
+scripts/bench-space-100k.sh --duplicates
+
+# Smoke-test the harness cheaply, or use an existing debug binary:
+scripts/bench-space-100k.sh --files 2000 --debug --no-build
+
+# Options: --files N, --duplicates, --debug, --no-build, --bin PATH,
+# --keep, --strict (exit 1 when over budget), --help.
+```
+
+Documented latency budgets (release build, local SSD, 100k files;
+generous ceilings rather than tuned targets):
+
+| workload / format | budget |
+|---|---|
+| `space scan` text (80,600 files) | 8 s |
+| `space scan` binary (15,000 files) | 4 s |
+| `space scan` large (4,000 files) | 4 s |
+| `space scan` images (400 files) | 2 s |
+| `space scan` whole tree, `--json` | 15 s |
+| `space scan` whole tree, text | 15 s |
+| `duplicates scan` whole tree (`--duplicates`, exact + near + perceptual) | 180 s |
+| `duplicates scan` images/png (100 files, `--duplicates`) | 5 s |
+| `duplicates scan` images/jpg (100 files, `--duplicates`) | 5 s |
+| `duplicates scan` images/webp (100 files, `--duplicates`) | 5 s |
+| `duplicates scan` images/gif (100 files, `--duplicates`) | 5 s |
+
+Each row prints measured milliseconds, its budget, and `PASS`/`OVER`.
+The script exits non-zero only when a limnium command fails (or when
+`--strict` is passed and a budget is exceeded). A debug build or cold
+cache can exceed these release-budget ceilings; use the release build
+for acceptance runs.
 
 ## Tests
 
@@ -280,8 +340,10 @@ only its own directory):
 - `limnium-core/tests/duplicates_acceptance.rs` — exact/near/empty
   clusters, symlink/hardlink skipping, deterministic ids, policy
   suggestions, Trust-law selection, cross-snapshot and live+vault
-  clusters, multi-host open, perceptual PPM/PNG/JPEG clustering
-  (`tests/fixtures/perceptual/`), filters, bounds, progress/cancellation.
+  clusters, multi-host open, perceptual PPM/PNG/JPEG/WebP/GIF clustering
+  (`tests/fixtures/perceptual/`, including animated GIF first-frame
+  handling and malformed WebP/GIF per-file errors), filters, bounds,
+  progress/cancellation.
 - `limnium-cli/tests/space_duplicates_cli.rs` — JSON + text CLI
   end-to-end flows, including backup-before-delete, confirm/dry-run
   refusals, Trash move, vault undo, duplicates cleanup trust law and
