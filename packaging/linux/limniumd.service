@@ -1,0 +1,29 @@
+# Sample systemd *user* unit for the Limnium daemon (limniumd).
+#
+# `limnium daemon install` writes an equivalent unit to
+# ~/.config/systemd/user/limniumd.service and enables it. Use this file
+# for a manual, system-wide or custom-prefix installation:
+#
+#   install -Dm0644 limniumd.service ~/.config/systemd/user/limniumd.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now limniumd.service
+#
+# Edit ExecStart if `limniumd` is not installed in /usr/local/bin;
+# `%h` expands to the user's home directory.
+# Remove the service with `limnium daemon uninstall` (or
+# `systemctl --user disable --now limniumd.service`); vaults and keys
+# under ~/.limnium are never touched by install/uninstall.
+
+[Unit]
+Description=Limnium backup daemon
+Documentation=https://github.com/limnium/limnium
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/limniumd --vault %h/.limnium/vault
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

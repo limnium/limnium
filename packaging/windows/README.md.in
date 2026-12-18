@@ -1,0 +1,59 @@
+# Limnium @VERSION@ for Windows (@ARCH@)
+
+Limnium backup client and daemon for Windows, built from the same
+workspace as the macOS and Linux releases. This archive contains:
+
+    limnium.exe     command-line client (limnium --help)
+    limniumd.exe    resident daemon (schedules, snapshots, named-pipe IPC)
+    README.md       this file
+    SHA256SUMS      SHA-256 checksums for the files above
+
+## Desktop app status
+
+The desktop app is not available for Windows under the pinned GPUI
+0.2.2: that release does not support Windows as a build target. The CLI
+and daemon are fully supported and speak the same JSON-RPC protocol over
+a named pipe (`\\.\pipe\limnium-<vault-hash>`); the macOS and Linux apps
+are clients of the same daemon and vault format.
+
+## Install
+
+Unpack the zip to a directory on `PATH`, for example
+`%LOCALAPPDATA%\Programs\Limnium`, and add it to `PATH`, or run the
+executables from the unpacked directory:
+
+    .\limnium.exe --version
+    .\limnium.exe --help
+
+## Service install
+
+`limniumd.exe` runs as a Windows service registered with the Service
+Control Manager. From an elevated (Administrator) prompt:
+
+    .\limnium.exe daemon install     # sc.exe create limniumd (auto start) + start
+    .\limnium.exe daemon status
+    .\limnium.exe daemon uninstall
+
+The default vault is `%USERPROFILE%\.limnium\vault`; `--vault <dir>` or
+`$env:LIMNIUM_VAULT` overrides it. `limniumd.exe --once` runs a single
+snapshot pass for Task Scheduler. Note: `limniumd` does not implement
+the SCM dispatcher handshake, so `sc query` can report a start timeout
+(error 1053) while the daemon process runs; this is a documented
+cosmetic limitation (see docs/release.md).
+
+## Verify
+
+    Get-FileHash -Algorithm SHA256 .\limnium-@VERSION@-@ARCH@-windows.zip
+    certutil -hashfile .\limnium-@VERSION@-@ARCH@-windows.zip SHA256
+
+Compare with the `SHA256SUMS-windows` release asset, or verify the
+extracted files:
+
+    certutil -hashfile .\limnium.exe SHA256
+    certutil -hashfile .\limniumd.exe SHA256
+
+## Signing status
+
+Windows artifacts are currently unsigned; integrity comes from the
+SHA-256 checksums and the GitHub Actions build provenance of the release
+workflow. Authenticode signing is a follow-up.

@@ -1,0 +1,71 @@
+# Limnium @VERSION@ for Linux (@ARCH@)
+
+This archive ships the Limnium command-line client (`limnium`), the
+resident daemon (`limniumd`), and the GPUI desktop app when built for
+this release. The CLI and the app are clients of `limniumd` over a
+local Unix-domain socket in the vault directory.
+
+## Contents
+
+    bin/limnium                          command-line client (limnium --help)
+    bin/limniumd                         resident daemon (schedules, snapshots, local IPC)
+@APP_CONTENT@
+    share/systemd/user/limniumd.service  sample systemd user unit
+    share/doc/limnium/README.md          this file
+    SHA256SUMS                           checksums for the files above
+
+## Install
+
+Unpack into a prefix, for example `/usr/local` or `~/.local`:
+
+    tar -xzf limnium-@VERSION@-@ARCH@-linux.tar.gz
+    cd limnium-@VERSION@-@ARCH@-linux
+    install -Dm0755 bin/limnium  ~/.local/bin/limnium
+    install -Dm0755 bin/limniumd ~/.local/bin/limniumd
+@APP_INSTALL@
+
+Install the daemon as a systemd user service:
+
+    limnium daemon install      # writes ~/.config/systemd/user/limniumd.service
+    limnium daemon status
+
+Or copy the sample unit and adjust `ExecStart` for your install prefix:
+
+    install -Dm0644 share/systemd/user/limniumd.service \
+        ~/.config/systemd/user/limniumd.service
+    systemctl --user daemon-reload
+    systemctl --user enable --now limniumd.service
+
+`limnium daemon uninstall` removes the unit; vaults and keys live under
+`~/.limnium` (or `$LIMNIUM_VAULT`) and are never deleted by the installer.
+
+## Runtime libraries for the desktop app
+
+The CLI and daemon are pure Rust binaries with no non-system runtime
+dependencies. The GPUI app uses Vulkan plus X11 or Wayland and loads
+xkbcommon, fontconfig, FreeType, and the X/Wayland client libraries at
+runtime. On Debian/Ubuntu (22.04 or newer):
+
+    sudo apt-get install libxkbcommon0 libxkbcommon-x11-0 libxcb1 \
+        libfreetype6 libfontconfig1 libwayland-client0 \
+        libwayland-cursor0 libvulkan1
+
+The app has no tray/menu-bar integration on Linux: GPUI 0.2.2 exposes no
+system-tray API and its Linux backend ignores menus, so use `limnium` /
+`limniumd` for background operation.
+
+## Verify
+
+    sha256sum -c SHA256SUMS
+
+Verify the archive itself against the `SHA256SUMS-linux` release asset
+from the directory containing the downloaded tarball:
+
+    sha256sum -c SHA256SUMS-linux
+
+## Signing status
+
+Linux artifacts are currently unsigned; integrity comes from the
+SHA-256 checksums and the GitHub Actions build provenance of the release
+workflow. macOS releases are Developer ID signed, notarized, and
+distributed with Sparkle updates.
