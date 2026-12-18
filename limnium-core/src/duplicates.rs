@@ -9,11 +9,13 @@
 //!   have a Jaccard overlap at or above `min_jaccard` (inverted index +
 //!   union-find, bounded candidate pairs) and explain the evidence
 //!   (shared chunks, Jaccard range, size delta).
-//! * **Perceptual similarity** is a pure-Rust, no-dependency
-//!   `aHash` + `dHash` (128 bits) over BMP and PNM
+//! * **Perceptual similarity** is a pure-Rust, no-C-dependency
+//!   `aHash` + `dHash` (128 bits) over PNG, JPEG, BMP, and PNM
 //!   (`P2`/`P3`/`P5`/`P6`) images with a pigeonhole-bucketed candidate
-//!   search. JPEG/PNG/HEIC are deliberately out of scope in this
-//!   foundation (see the module docs in `docs/space-duplicates.md`).
+//!   search. PNG and JPEG decode through the pure-Rust `png` and
+//!   `zune-jpeg` crates (both already in the workspace lock file);
+//!   HEIC/HEIF, WebP, AVIF, audio, and video remain out of scope (see
+//!   the module docs in `docs/space-duplicates.md`).
 //! * The scanner accepts live directories, vault snapshots (reusing
 //!   manifest drop lists; multi-host catalogs work through the shared
 //!   `Vault`), or both together for cross live↔snapshot clusters.
@@ -293,7 +295,10 @@ struct RgbImage {
 }
 
 fn is_perceptual_extension(ext_lower: &str) -> bool {
-    matches!(ext_lower, "bmp" | "ppm" | "pgm" | "pnm")
+    matches!(
+        ext_lower,
+        "bmp" | "ppm" | "pgm" | "pnm" | "png" | "jpg" | "jpeg"
+    )
 }
 
 fn extension_lower(path: &Path) -> Option<String> {
@@ -588,9 +593,165 @@ fn perceptual_hash_image(image: &RgbImage) -> PerceptualHash {
     }
 }
 
-/// Decode a BMP or PNM (P2/P3/P5/P6) image and compute its perceptual
-/// hash. Returns a human error string for unsupported formats or
-/// malformed/oversized images.
+/// Decode a PNG image (palette, grayscale, RGB, RGBA; any bit depth
+/// normalized to 8-bit) into an RGB raster. Bounded by
+/// [`PERCEPTUAL_MAX_PIXELS`] and the decoder's allocation limit.
+fn decode_png(data: &[u8]) -> std::result::Result<RgbImage, String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    // The decoder's own intermediate allocations stay near the pixel
+    // cap; the RGB raster below is checked separately.
+    decoder.set_limits(png::Limits {
+        bytes: PERCEPTUAL_MAX_PIXELS
+            .saturating_mul(4)
+            .saturating_add(16 * 1024 * 1024),
+    });
+    {
+        let header = decoder
+            .read_header_info()
+            .map_err(|error| format!("invalid PNG header: {error}"))?;
+        let width = header.width as usize;
+        let height = header.height as usize;
+        if width == 0 || height == 0 {
+            return Err("PNG image has zero dimension".to_string());
+        }
+        let pixels = width
+            .checked_mul(height)
+            .ok_or_else(|| "PNG dimensions overflow".to_string())?;
+        if pixels > PERCEPTUAL_MAX_PIXELS {
+            return Err(format!(
+                "PNG image too large: {pixels} pixels (max {PERCEPTUAL_MAX_PIXELS})"
+            ));
+        }
+    }
+    let mut reader = decoder
+        .read_info()
+        .map_err(|error| format!("invalid PNG: {error}"))?;
+    let buffer_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| "PNG output buffer size overflow".to_string())?;
+    let mut buffer = vec![0u8; buffer_size];
+    let frame = reader
+        .next_frame(&mut buffer)
+        .map_err(|error| format!("PNG decode failed: {error}"))?;
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| "PNG dimensions overflow".to_string())?;
+    if pixels > PERCEPTUAL_MAX_PIXELS {
+        return Err(format!(
+            "PNG image too large: {pixels} pixels (max {PERCEPTUAL_MAX_PIXELS})"
+        ));
+    }
+    let bytes = &buffer[..frame.buffer_size()];
+    let mut rgb = Vec::with_capacity(pixels);
+    match frame.color_type {
+        png::ColorType::Rgb => {
+            for pixel in bytes.chunks_exact(3) {
+                rgb.push([pixel[0], pixel[1], pixel[2]]);
+            }
+        }
+        png::ColorType::Rgba => {
+            for pixel in bytes.chunks_exact(4) {
+                rgb.push([pixel[0], pixel[1], pixel[2]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &value in bytes {
+                rgb.push([value, value, value]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for pixel in bytes.chunks_exact(2) {
+                rgb.push([pixel[0], pixel[0], pixel[0]]);
+            }
+        }
+        png::ColorType::Indexed => {
+            return Err("PNG palette was not expanded to RGB".to_string());
+        }
+    }
+    if rgb.len() != pixels {
+        return Err(format!(
+            "PNG pixel data truncated: got {} of {pixels} pixels",
+            rgb.len()
+        ));
+    }
+    Ok(RgbImage { width, height, rgb })
+}
+
+/// Decode a JPEG image into an RGB raster. Baseline and progressive
+/// JPEGs are supported through `zune-jpeg`; dimensions are validated
+/// before the pixel decode so an oversized header cannot allocate.
+fn decode_jpeg(data: &[u8]) -> std::result::Result<RgbImage, String> {
+    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(data));
+    decoder
+        .decode_headers()
+        .map_err(|error| format!("invalid JPEG header: {error}"))?;
+    let (width, height) = decoder
+        .dimensions()
+        .ok_or_else(|| "JPEG missing dimensions".to_string())?;
+    if width == 0 || height == 0 {
+        return Err("JPEG image has zero dimension".to_string());
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| "JPEG dimensions overflow".to_string())?;
+    if pixels > PERCEPTUAL_MAX_PIXELS {
+        return Err(format!(
+            "JPEG image too large: {pixels} pixels (max {PERCEPTUAL_MAX_PIXELS})"
+        ));
+    }
+    let buffer_size = decoder
+        .output_buffer_size()
+        .ok_or_else(|| "JPEG output buffer size overflow".to_string())?;
+    let components = buffer_size / pixels;
+    if !(1..=4).contains(&components) {
+        return Err(format!("unsupported JPEG component count {components}"));
+    }
+    let frame_bytes = decoder
+        .decode()
+        .map_err(|error| format!("JPEG decode failed: {error}"))?;
+    let expected = pixels
+        .checked_mul(components)
+        .ok_or_else(|| "JPEG output size overflow".to_string())?;
+    if frame_bytes.len() != expected {
+        return Err(format!(
+            "JPEG pixel data truncated: got {} of {expected} bytes",
+            frame_bytes.len()
+        ));
+    }
+    let mut rgb = Vec::with_capacity(pixels);
+    match components {
+        1 => {
+            for &luma in &frame_bytes {
+                rgb.push([luma, luma, luma]);
+            }
+        }
+        2 => {
+            for pixel in frame_bytes.chunks_exact(2) {
+                let value = pixel[0];
+                rgb.push([value, value, value]);
+            }
+        }
+        3 => {
+            for pixel in frame_bytes.chunks_exact(3) {
+                rgb.push([pixel[0], pixel[1], pixel[2]]);
+            }
+        }
+        4 => {
+            for pixel in frame_bytes.chunks_exact(4) {
+                rgb.push([pixel[0], pixel[1], pixel[2]]);
+            }
+        }
+        _ => unreachable!("component count checked above"),
+    }
+    Ok(RgbImage { width, height, rgb })
+}
+
+/// Decode a PNG, JPEG, BMP, or PNM (P2/P3/P5/P6) image and compute its
+/// perceptual hash. Returns a human error string for unsupported
+/// formats or malformed/oversized images.
 pub fn perceptual_hash_bytes(
     data: &[u8],
     extension: &str,
@@ -599,6 +760,8 @@ pub fn perceptual_hash_bytes(
     let image = match ext.as_str() {
         "bmp" => decode_bmp(data)?,
         "ppm" | "pgm" | "pnm" => decode_pnm(data)?,
+        "png" => decode_png(data)?,
+        "jpg" | "jpeg" => decode_jpeg(data)?,
         other => return Err(format!("unsupported image extension `{other}`")),
     };
     Ok(perceptual_hash_image(&image))
@@ -2168,5 +2331,96 @@ mod tests {
         let (shared, jaccard) = set_overlap(&a, &b);
         assert_eq!(shared, 2);
         assert!((jaccard - 0.5).abs() < 1e-9);
+    }
+
+    fn gradient_ppm(width: usize, height: usize) -> Vec<u8> {
+        let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+        for y in 0..height {
+            for x in 0..width {
+                let r = ((x * 200) / width.max(1) + 20) as u8;
+                let g = ((y * 180) / height.max(1) + 30) as u8;
+                let b = (((x + y) * 120) / (width + height).max(1) + 40) as u8;
+                out.extend_from_slice(&[r, g, b]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn perceptual_extension_gate_covers_png_and_jpeg() {
+        for ext in ["png", "jpg", "jpeg", "PNG", "JPG"] {
+            assert!(
+                is_perceptual_extension(ext.to_ascii_lowercase().as_str()),
+                "{ext} must be perceptually hashed"
+            );
+        }
+        for ext in ["heic", "heif", "webp", "avif", "mp3", "mp4"] {
+            assert!(
+                !is_perceptual_extension(ext),
+                "{ext} stays outside the perceptual set"
+            );
+        }
+    }
+
+    #[test]
+    fn perceptual_hash_png_matches_ppm_and_handles_color_types() {
+        let png = include_bytes!("../tests/fixtures/perceptual/gradient-64.png");
+        let png_hash = perceptual_hash_bytes(png, "png").expect("png");
+        assert_eq!((png_hash.width, png_hash.height), (64, 64));
+        let ppm_hash = perceptual_hash_bytes(&gradient_ppm(64, 64), "ppm").expect("ppm");
+        assert_eq!(
+            png_hash.distance(&ppm_hash),
+            0,
+            "lossless PNG and PPM of the same pixels must hash identically"
+        );
+
+        // Grayscale, RGBA, and palette PNGs all decode to the same raster.
+        let gray = include_bytes!("../tests/fixtures/perceptual/gradient-gray-48.png");
+        let rgba = include_bytes!("../tests/fixtures/perceptual/gradient-rgba-48.png");
+        let palette = include_bytes!("../tests/fixtures/perceptual/gradient-palette-48.png");
+        let cases: [(&str, &[u8]); 3] = [
+            ("gray", gray.as_slice()),
+            ("rgba", rgba.as_slice()),
+            ("palette", palette.as_slice()),
+        ];
+        for (name, bytes) in cases {
+            let hash = perceptual_hash_bytes(bytes, "png")
+                .unwrap_or_else(|error| panic!("{name} PNG decode failed: {error}"));
+            assert_eq!((hash.width, hash.height), (48, 48), "{name}");
+        }
+
+        // Extension is matched case-insensitively and accepts a leading dot.
+        let uppercase = perceptual_hash_bytes(png, ".PNG").expect("uppercase png");
+        assert_eq!(uppercase.distance(&png_hash), 0);
+
+        // Malformed input is a clean error, never a panic.
+        let error = perceptual_hash_bytes(b"not a png", "png").expect_err("malformed png");
+        assert!(error.contains("PNG"), "{error}");
+    }
+
+    #[test]
+    fn perceptual_hash_jpeg_fixtures_and_resized_variant() {
+        let full = include_bytes!("../tests/fixtures/perceptual/gradient-64.jpg");
+        let small = include_bytes!("../tests/fixtures/perceptual/gradient-32.jpg");
+        let full_hash = perceptual_hash_bytes(full, "jpg").expect("jpeg 64");
+        let small_hash = perceptual_hash_bytes(small, "jpeg").expect("jpeg 32");
+        assert_eq!((full_hash.width, full_hash.height), (64, 64));
+        assert_eq!((small_hash.width, small_hash.height), (32, 32));
+        assert!(
+            full_hash.distance(&small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized JPEG distance {} exceeds threshold",
+            full_hash.distance(&small_hash)
+        );
+        // JPEG and lossless PNG of the same gradient stay close.
+        let png = include_bytes!("../tests/fixtures/perceptual/gradient-64.png");
+        let png_hash = perceptual_hash_bytes(png, "png").expect("png");
+        assert!(
+            full_hash.distance(&png_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "JPEG/PNG distance {} exceeds threshold",
+            full_hash.distance(&png_hash)
+        );
+
+        let error = perceptual_hash_bytes(b"not a jpeg", "jpg").expect_err("malformed jpeg");
+        assert!(error.contains("JPEG"), "{error}");
     }
 }

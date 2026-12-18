@@ -3349,12 +3349,14 @@ dependencies = [
  "limnifs-core",
  "limnifs-format",
  "limnifs-write",
+ "png 0.18.1",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "windows 0.58.0",
  "x25519-dalek",
  "xattr 1.7.0",
+ "zune-jpeg",
 ]
 
 [[package]]

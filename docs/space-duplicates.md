@@ -110,6 +110,11 @@ limnium reclaim undo --plan ~/cleanup-plan.json --to ~/restored
 # 5. Optional second undo path: files moved to Trash are still in Trash.
 ```
 
+`limnium reclaim simulate` is also available read-only over daemon IPC
+(`limnium --daemon reclaim simulate …` / `Request::SpaceReclaim`);
+`cleanup`, `execute`, and `undo` intentionally have no daemon endpoint.
+The GUI's reclaim panel uses the same read-only simulation endpoint.
+
 Safety properties enforced by code and tests:
 
 - Plan files are sorted, carry a content fingerprint (BLAKE3 over the
@@ -163,11 +168,17 @@ limnium duplicates cleanup --path ~/Pictures --policy newest-wins \
   ≥ `--min-jaccard`; inverted index + union-find with a
   `max_candidate_pairs` cap. Evidence: shared chunk count, Jaccard
   range, size range.
-- **Perceptual** (pure Rust, no new dependency) — 128-bit
-  `aHash + dHash` over BMP and PNM (`P2`/`P3`/`P5`/`P6`) images;
-  pigeonhole band bucketing finds candidates within the combined
-  Hamming threshold (`--perceptual-distance`, default 24/128); decode
-  caps: 64 MiB file, 16M pixels. Disable with `--no-perceptual`.
+- **Perceptual** (pure Rust, no C dependency) — 128-bit
+  `aHash + dHash` over PNG, JPEG, BMP, and PNM (`P2`/`P3`/`P5`/`P6`)
+  images. PNG (palette/grayscale/RGB/RGBA, 8-bit normalized) decodes
+  through the pure-Rust `png` crate and JPEG (baseline/progressive) through
+  `zune-jpeg`; both crates are MIT/Apache-2.0(-or-Zlib), were already in
+  `Cargo.lock` via the app's gpui tree, and pull no C dependencies.
+  Pigeonhole band bucketing finds candidates within the combined Hamming
+  threshold (`--perceptual-distance`, default 24/128); decode caps:
+  64 MiB file, 16M pixels, plus an explicit PNG allocation limit. Disable
+  with `--no-perceptual`. **Still out of scope (honest gaps):** HEIC/HEIF,
+  WebP, AVIF, TIFF, audio fingerprints, and video fingerprints.
 - **Members/ordering** — deterministic: members sorted by path/source/
   sequence; exact clusters by reclaimable bytes desc then path; near by
   max Jaccard desc; perceptual by max Hamming asc. Each report has a
@@ -226,17 +237,34 @@ limnium duplicates cleanup --path ~/Pictures --policy newest-wins \
   streaming (bounded per-chunk memory) and progress callbacks report
   files/bytes done with cancellation.
 - **No C dependencies added.** Perceptual hashing is implemented in
-  pure Rust and supports BMP and PNM only.
+  pure Rust (`aHash + dHash`) with pure-Rust PNG/JPEG/BMP/PNM decoding.
+- **GUI (limnium-app) is a read-only IPC client.** The Explorer
+  **Live disk** mode (`limnium-app/src/screens.rs`, pure helpers in
+  `limnium-app/src/space_ui.rs`) drives `SpaceScan` / `SpaceSnapshot` /
+  `SpaceHistory` / `SpaceDiff` / `SpaceReclaim` to show the live scan
+  summary (files/dirs/symlinks/hardlinks/logical/unique/allocated),
+  top directories, largest files, errors/truncated flags, snapshot
+  history, time-travel diff, and the read-only reclaim simulator with
+  its cleanup-candidate projection. The Review screen's **Live
+  duplicates & similarity scan** panel (`duplicates_ui.rs`) drives
+  `DuplicatesScan` with live path picker/input, snapshot inclusion,
+  min/max size, extension, Jaccard, perceptual toggle, and max-files
+  filters; it renders exact/near/perceptual clusters with evidence,
+  policy suggestions, per-cluster keep selection (review aid only), and
+  a read-only exact-only cleanup preview under the Trust law. Neither
+  panel creates/executes a cleanup plan or moves/deletes a file; safe
+  cleanup stays on the confirmed CLI workflow (`reclaim cleanup` /
+  `reclaim execute --confirm <plan_id>` / `reclaim undo`).
 - **Not in this change (tracked as gaps for #110/#111):**
-  GUI sunburst/review screens and GPUI wiring, Finder reveal/Quick Look
-  preview, macOS admin/root scanning UX, Photos/Music library-specific
-  discovery, JPEG/PNG/HEIC decoding and audio/video fingerprints (require
-  a vetted pure-Rust decoder decision), an OS-level move-to-Trash API
-  wrapper (current execute renames into the platform Trash directory),
-  recurring duplicates monitor/menu-bar watcher, and a 100k-file
-  benchmark harness. Read-only daemon IPC endpoints are available for
-  GUI clients: `space-scan`, `space-history`, `space-diff`,
-  `space-snapshot`, `duplicates-scan`.
+  sunburst rendering of a live-volume tree (the live view is a text
+  summary/rollup list), Finder reveal/Quick Look preview, macOS
+  admin/root scanning UX, Photos/Music library-specific discovery,
+  HEIC/WebP/AVIF image decoding and audio/video fingerprints, an
+  OS-level move-to-Trash API wrapper (current execute renames into the
+  platform Trash directory), recurring duplicates monitor/menu-bar
+  watcher, and a 100k-file benchmark harness. Read-only daemon IPC
+  endpoints are available for GUI clients: `space-scan`, `space-history`,
+  `space-diff`, `space-snapshot`, `space-reclaim`, `duplicates-scan`.
 
 ## Tests
 
@@ -252,14 +280,20 @@ only its own directory):
 - `limnium-core/tests/duplicates_acceptance.rs` — exact/near/empty
   clusters, symlink/hardlink skipping, deterministic ids, policy
   suggestions, Trust-law selection, cross-snapshot and live+vault
-  clusters, multi-host open, perceptual PPM clustering, filters,
-  bounds, progress/cancellation.
+  clusters, multi-host open, perceptual PPM/PNG/JPEG clustering
+  (`tests/fixtures/perceptual/`), filters, bounds, progress/cancellation.
 - `limnium-cli/tests/space_duplicates_cli.rs` — JSON + text CLI
   end-to-end flows, including backup-before-delete, confirm/dry-run
   refusals, Trash move, vault undo, duplicates cleanup trust law and
-  cross-snapshot scan.
+  cross-snapshot scan; daemon IPC coverage for `space scan/history/diff/
+  snapshot` and `reclaim simulate` (read-only) plus `duplicates scan`.
+- `limnium-app` unit tests — `space_ui` / `duplicates_ui` form builders,
+  validation, Trust-law labels, keep selection, and report JSON parsing;
+  `model` request defaults and mock-client offline behaviour.
 
 ```sh
 cargo test -p limnium-core -p limnium-cli --all-features
 cargo clippy -p limnium-core -p limnium-cli --all-targets --all-features -- -D warnings
+cargo test -p limnium-app
+cargo clippy -p limnium-app --all-targets -- -D warnings
 ```

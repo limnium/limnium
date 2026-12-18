@@ -385,6 +385,57 @@ fn perceptual_clusters_ppm_images_and_respects_filters_and_bounds() {
     let _ = is_snapshot_member;
 }
 
+fn physical(relative: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/perceptual")
+        .join(relative);
+    fs::read(&path).unwrap_or_else(|error| panic!("fixture {}: {error}", path.display()))
+}
+
+#[test]
+fn perceptual_clusters_png_and_jpeg_images() {
+    let work = workdir("perceptual-png-jpeg");
+    let png_root = work.join("png");
+    write(&png_root.join("photo1.png"), &physical("gradient-64.png"));
+    write(
+        &png_root.join("photo2.png"),
+        &physical("gradient-rgba-48.png"),
+    );
+    write(&png_root.join("notes.txt"), b"not an image");
+    let png_canon = fs::canonicalize(&png_root).expect("canonical png root");
+    let png_report =
+        scan_live_duplicates(std::slice::from_ref(&png_root), &options(true)).expect("png scan");
+    assert_eq!(png_report.perceptual_clusters.len(), 1, "{png_report:?}");
+    let png_cluster = &png_report.perceptual_clusters[0];
+    assert_eq!(png_cluster.kind, DuplicateKind::Perceptual);
+    assert!(!png_cluster.auto_selectable, "perceptual is review-only");
+    assert_eq!(
+        rel_member_paths(png_cluster, &png_canon),
+        vec!["photo1.png".to_string(), "photo2.png".to_string()]
+    );
+
+    let jpeg_root = work.join("jpeg");
+    write(&jpeg_root.join("photo1.jpg"), &physical("gradient-64.jpg"));
+    write(&jpeg_root.join("photo2.jpeg"), &physical("gradient-32.jpg"));
+    let jpeg_canon = fs::canonicalize(&jpeg_root).expect("canonical jpeg root");
+    let jpeg_report =
+        scan_live_duplicates(std::slice::from_ref(&jpeg_root), &options(true)).expect("jpeg scan");
+    assert_eq!(jpeg_report.perceptual_clusters.len(), 1, "{jpeg_report:?}");
+    let jpeg_cluster = &jpeg_report.perceptual_clusters[0];
+    assert_eq!(jpeg_cluster.kind, DuplicateKind::Perceptual);
+    assert!(!jpeg_cluster.auto_selectable, "perceptual is review-only");
+    assert_eq!(
+        rel_member_paths(jpeg_cluster, &jpeg_canon),
+        vec!["photo1.jpg".to_string(), "photo2.jpeg".to_string()]
+    );
+    assert!(jpeg_cluster.max_hamming.unwrap_or(99) <= 24);
+
+    // Disabling perceptual scanning drops the cluster.
+    let png_plain =
+        scan_live_duplicates(std::slice::from_ref(&png_root), &options(false)).expect("plain");
+    assert!(png_plain.perceptual_clusters.is_empty(), "expected empty");
+}
+
 fn build_cross_snapshot_vault(work: &Path) -> (Vault, PathBuf, PathBuf, Vec<u8>, Vec<u8>) {
     let vault_dir = work.join("vault");
     let src_a = work.join("host-a");

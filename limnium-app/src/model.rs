@@ -9,8 +9,12 @@ use std::collections::BTreeMap;
 
 use limnium_cli::config::DaemonConfig;
 use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
+use limnium_core::duplicates::DuplicateReport;
 use limnium_core::search::{PathHistoryReport, SearchQuery, SearchReport};
-use limnium_core::{DiffReport, DrillReport, RetentionPolicy};
+use limnium_core::space::{
+    CleanupCandidate, HistoryReport, ReclaimReport, SpaceScanReport, TimeTravelReport,
+};
+use limnium_core::{DiffReport, DrillReport, RetentionPolicy, TierPolicy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -767,6 +771,86 @@ impl DrillRequest {
     }
 }
 
+/// One live-directory space scan (`Request::SpaceScan`, #95/#110).
+/// Defaults mirror the CLI (`DEFAULT_TOP`, default summary depth).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceScanRequest {
+    pub path: String,
+    pub summary_depth: Option<usize>,
+    pub top: usize,
+    pub max_depth: Option<usize>,
+    pub max_entries: Option<usize>,
+}
+
+impl Default for SpaceScanRequest {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            summary_depth: None,
+            top: limnium_core::space::DEFAULT_TOP,
+            max_depth: None,
+            max_entries: None,
+        }
+    }
+}
+
+/// One read-only reclaim simulation request (`Request::SpaceReclaim`,
+/// #110). An empty retention policy keeps everything; nothing here can
+/// prune, move, tier, or write.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReclaimRequest {
+    pub retention: RetentionPolicy,
+    pub source: Option<String>,
+    pub candidates: Vec<CleanupCandidate>,
+    pub tier_policy: Option<TierPolicy>,
+    pub free_bytes: Option<u64>,
+    pub capacity_bytes: Option<u64>,
+    pub growth_window: Option<usize>,
+}
+
+/// One live/snapshot duplicate/similarity scan request
+/// (`Request::DuplicatesScan`, #96/#111). Defaults mirror the CLI and
+/// the core `DuplicateOptions::default()`.
+#[allow(clippy::struct_excessive_bools)] // independent request flags match the IPC shape
+#[derive(Debug, Clone, PartialEq)]
+pub struct DuplicatesScanRequest {
+    pub paths: Vec<String>,
+    pub from_snapshots: bool,
+    pub include_snapshots: bool,
+    pub seqs: Vec<u64>,
+    pub min_jaccard: f64,
+    pub chunk_kb: Option<u32>,
+    pub min_file_size: u64,
+    pub max_file_size: Option<u64>,
+    pub extensions: Vec<String>,
+    pub perceptual: bool,
+    pub perceptual_max_distance: u32,
+    pub max_files: Option<usize>,
+    pub only_exact: bool,
+    pub top_clusters: Option<usize>,
+}
+
+impl Default for DuplicatesScanRequest {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            from_snapshots: false,
+            include_snapshots: false,
+            seqs: Vec::new(),
+            min_jaccard: limnium_core::duplicates::DEFAULT_MIN_JACCARD,
+            chunk_kb: None,
+            min_file_size: 0,
+            max_file_size: None,
+            extensions: Vec::new(),
+            perceptual: true,
+            perceptual_max_distance: limnium_core::duplicates::DEFAULT_PERCEPTUAL_DISTANCE,
+            max_files: None,
+            only_exact: false,
+            top_clusters: None,
+        }
+    }
+}
+
 /// The client seam: live daemon IPC or the labelled offline sample.
 pub trait VaultClient {
     fn status(&self) -> VaultStatus;
@@ -888,6 +972,62 @@ pub trait VaultClient {
     /// this client cannot run one (offline sample data); `Some(Err)` is
     /// the daemon's error text, `Some(Ok)` the core report.
     fn run_drill(&self, request: &DrillRequest) -> Option<Result<DrillReport, String>> {
+        let _ = request;
+        None
+    }
+    /// Live-directory space scan (#95/#110, IPC `Request::SpaceScan`).
+    /// `None` when this client cannot scan; `Some(Err)` is the daemon's
+    /// error text, `Some(Ok)` the core scan report.
+    fn space_scan(&self, request: &SpaceScanRequest) -> Option<Result<SpaceScanReport, String>> {
+        let _ = request;
+        None
+    }
+    /// Snapshot history from the vault catalog (#95/#110, IPC
+    /// `Request::SpaceHistory`).
+    fn space_history(
+        &self,
+        source: Option<&str>,
+        limit: Option<usize>,
+    ) -> Option<Result<HistoryReport, String>> {
+        let _ = (source, limit);
+        None
+    }
+    /// Manifest-only time-travel diff between two snapshots (#110, IPC
+    /// `Request::SpaceDiff`).
+    fn space_diff(
+        &self,
+        from: u64,
+        to: u64,
+        path: Option<&str>,
+        top: usize,
+    ) -> Option<Result<TimeTravelReport, String>> {
+        let _ = (from, to, path, top);
+        None
+    }
+    /// Snapshot tree scan in the live-scan report shape (#95/#110, IPC
+    /// `Request::SpaceSnapshot`).
+    fn space_snapshot(
+        &self,
+        seq: Option<u64>,
+        summary_depth: Option<usize>,
+        top: usize,
+    ) -> Option<Result<SpaceScanReport, String>> {
+        let _ = (seq, summary_depth, top);
+        None
+    }
+    /// Read-only reclaim simulation (#110, IPC `Request::SpaceReclaim`).
+    /// Never mutates the vault; cleanup plan creation/execution stays on
+    /// the CLI (`limnium reclaim cleanup` / `execute`).
+    fn space_reclaim(&self, request: &ReclaimRequest) -> Option<Result<ReclaimReport, String>> {
+        let _ = request;
+        None
+    }
+    /// Live/snapshot duplicate and similarity scan (#96/#111, IPC
+    /// `Request::DuplicatesScan`).
+    fn duplicates_scan(
+        &self,
+        request: &DuplicatesScanRequest,
+    ) -> Option<Result<DuplicateReport, String>> {
         let _ = request;
         None
     }
@@ -1649,6 +1789,57 @@ mod tests {
             .restore_version(1, "docs/thesis.ch", Path::new("/tmp/preview"), true)
             .is_none());
         assert!(client.run_drill(&DrillRequest::default()).is_none());
+    }
+
+    #[test]
+    fn space_and_duplicates_request_defaults_match_cli_and_core() {
+        let scan = SpaceScanRequest::default();
+        assert!(scan.path.is_empty());
+        assert_eq!(scan.summary_depth, None);
+        assert_eq!(scan.top, limnium_core::space::DEFAULT_TOP);
+        assert_eq!(scan.max_depth, None);
+        assert_eq!(scan.max_entries, None);
+
+        let reclaim = ReclaimRequest::default();
+        assert!(reclaim.retention.is_empty(), "empty policy keeps all");
+        assert!(reclaim.source.is_none());
+        assert!(reclaim.candidates.is_empty());
+        assert!(reclaim.tier_policy.is_none());
+        assert_eq!(reclaim.free_bytes, None);
+        assert_eq!(reclaim.capacity_bytes, None);
+        assert_eq!(reclaim.growth_window, None);
+
+        let dups = DuplicatesScanRequest::default();
+        assert!(dups.paths.is_empty());
+        assert!(!dups.from_snapshots);
+        assert!(!dups.include_snapshots);
+        assert!(dups.seqs.is_empty());
+        assert!((dups.min_jaccard - limnium_core::duplicates::DEFAULT_MIN_JACCARD).abs() < 1e-12);
+        assert_eq!(dups.chunk_kb, None);
+        assert_eq!(dups.min_file_size, 0);
+        assert_eq!(dups.max_file_size, None);
+        assert!(dups.extensions.is_empty());
+        assert!(dups.perceptual);
+        assert_eq!(
+            dups.perceptual_max_distance,
+            limnium_core::duplicates::DEFAULT_PERCEPTUAL_DISTANCE
+        );
+        assert_eq!(dups.max_files, None);
+        assert!(!dups.only_exact);
+        assert_eq!(dups.top_clusters, None);
+    }
+
+    #[test]
+    fn mock_client_cannot_scan_space_or_duplicates_offline() {
+        let client = MockClient;
+        assert!(client.space_scan(&SpaceScanRequest::default()).is_none());
+        assert!(client.space_history(None, None).is_none());
+        assert!(client.space_diff(1, 2, None, 20).is_none());
+        assert!(client.space_snapshot(None, None, 20).is_none());
+        assert!(client.space_reclaim(&ReclaimRequest::default()).is_none());
+        assert!(client
+            .duplicates_scan(&DuplicatesScanRequest::default())
+            .is_none());
     }
 }
 

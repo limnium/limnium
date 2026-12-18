@@ -11,7 +11,10 @@ use gpui::{
 };
 
 use crate::drill_ui::ReportFormat;
-use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout, truncate_to_width};
+use crate::duplicates_ui::{self, DuplicatesField, DuplicatesForm};
+use crate::geometry::{
+    fmt_bytes, fmt_count, reduction_ratio, timeline_layout, truncate_to_width,
+};
 use crate::model::{
     expand_home, rpo_literal, Decisions, DrillRequest, Health, NodeKind, Outcome, Policy,
     PolicyInfo, Provenance, RestoreListing, ReviewCluster, ReviewSummary, Screen, Settings,
@@ -28,14 +31,19 @@ use crate::plan::{
 use crate::prefs::AppPrefs;
 use crate::search_ui::{SearchField, SearchForm};
 use crate::shortcuts::{shortcut_for, KeyChord, Shortcut};
+use crate::space_ui::{self, SpaceField, SpaceForm, SpaceSubmit};
 use crate::theme::{
     accent_gradient, backdrop, card_bg, dim, hero_bg, ACCENT, BG, BORDER, BORDER_HI, CARD, DANGER,
-    FG, FG_FAINT, FG_MUTED, FG_SOFT, MIN_HIT, MUTED, MUTED_HI, OK, PALETTE, SIDEBAR, SIMILAR, WARN,
+    EXACT, FG, FG_FAINT, FG_MUTED, FG_SOFT, MIN_HIT, MUTED, MUTED_HI, OK, PALETTE, SIDEBAR,
+    SIMILAR, WARN,
 };
 use crate::widgets::{
     dot, glyph, logo, paint, partition_segments, progress_bar, ring, Glyph, SUN_SIZE,
 };
 use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
+
+const PICK_SPACE_PROMPT: &str = "Choose Folder or Volume to Scan";
+const PICK_DUPLICATES_PROMPT: &str = "Choose Folders to Scan";
 
 /// Keyboard hint shown in the status bar (macOS shows ⌘, elsewhere Ctrl).
 fn keyboard_hint(locale: Locale) -> &'static str {
@@ -90,6 +98,8 @@ pub struct LimniumApp {
     tl_path: Option<String>,
     tl_selected: Option<usize>,
     explorer_physical: bool,
+    /// Explorer third pane: live disk / space explorer (#95, #110).
+    explorer_live: bool,
     explorer_path: Vec<usize>,
     restore_snapshot: Option<u64>,
     restore_selected: BTreeSet<usize>,
@@ -129,6 +139,26 @@ pub struct LimniumApp {
     diff_report: Option<limnium_core::DiffReport>,
     diff_error: Option<String>,
     preview_result: Option<String>,
+    /// Live disk / space explorer state (#95, #110).
+    space_form: SpaceForm,
+    space_focus: [FocusHandle; 19],
+    space_scan_report: Option<limnium_core::space::SpaceScanReport>,
+    space_scan_error: Option<String>,
+    space_snapshot_report: Option<limnium_core::space::SpaceScanReport>,
+    space_snapshot_error: Option<String>,
+    space_history_report: Option<limnium_core::space::HistoryReport>,
+    space_history_error: Option<String>,
+    space_diff_report: Option<limnium_core::space::TimeTravelReport>,
+    space_diff_error: Option<String>,
+    space_reclaim_report: Option<limnium_core::space::ReclaimReport>,
+    space_reclaim_error: Option<String>,
+    /// Live duplicates scan panel state (#96, #111).
+    duplicates_form: DuplicatesForm,
+    duplicates_focus: [FocusHandle; 8],
+    duplicates_report: Option<limnium_core::duplicates::DuplicateReport>,
+    duplicates_error: Option<String>,
+    duplicates_keeps: BTreeMap<String, String>,
+    duplicates_preview_policy: limnium_core::duplicates::DuplicatePolicy,
     /// Last restore-drill report (app-local store) + export format (#112).
     drill_report: Option<limnium_core::DrillReport>,
     drill_error: Option<String>,
@@ -143,6 +173,7 @@ pub struct LimniumApp {
 enum ModePane {
     Timeline,
     Explorer,
+    ExplorerLive,
 }
 
 /// What a search-result preview copy is handed to (#113).
@@ -178,6 +209,10 @@ impl LimniumApp {
         let search_focus = cx.focus_handle().tab_stop(true);
         let search_filter_focus: [FocusHandle; 6] =
             std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let space_focus: [FocusHandle; 19] =
+            std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let duplicates_focus: [FocusHandle; 8] =
+            std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let drill_report = crate::drill_ui::load_last_drill(&vault_dir);
         let onboarding = show_onboarding.then(|| OnboardingUi::new(&vault_dir));
         Self {
@@ -191,6 +226,7 @@ impl LimniumApp {
             tl_path: None,
             tl_selected: None,
             explorer_physical: false,
+            explorer_live: false,
             explorer_path: Vec::new(),
             restore_snapshot: None,
             restore_selected: BTreeSet::new(),
@@ -220,6 +256,24 @@ impl LimniumApp {
             diff_report: None,
             diff_error: None,
             preview_result: None,
+            space_form: SpaceForm::default(),
+            space_focus,
+            space_scan_report: None,
+            space_scan_error: None,
+            space_snapshot_report: None,
+            space_snapshot_error: None,
+            space_history_report: None,
+            space_history_error: None,
+            space_diff_report: None,
+            space_diff_error: None,
+            space_reclaim_report: None,
+            space_reclaim_error: None,
+            duplicates_form: DuplicatesForm::default(),
+            duplicates_focus,
+            duplicates_report: None,
+            duplicates_error: None,
+            duplicates_keeps: BTreeMap::new(),
+            duplicates_preview_policy: limnium_core::duplicates::DuplicatePolicy::NewestWins,
             drill_report,
             drill_error: None,
             drill_format: ReportFormat::Json,
@@ -479,7 +533,14 @@ impl LimniumApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 match pane {
                     ModePane::Timeline => this.tl_file_mode = value,
-                    ModePane::Explorer => this.explorer_physical = value,
+                    ModePane::Explorer => {
+                        this.explorer_physical = value;
+                        this.explorer_live = false;
+                    }
+                    ModePane::ExplorerLive => {
+                        this.explorer_physical = false;
+                        this.explorer_live = true;
+                    }
                 }
                 this.tl_selected = None;
                 cx.notify();
@@ -518,6 +579,14 @@ impl LimniumApp {
         }
         if self.search_has_state() {
             self.reset_search();
+            return true;
+        }
+        if self.space_has_state() {
+            self.reset_space();
+            return true;
+        }
+        if self.duplicates_has_state() {
+            self.reset_duplicates();
             return true;
         }
         false
@@ -599,6 +668,51 @@ impl LimniumApp {
             || self.diff_error.is_some()
             || self.preview_result.is_some();
         self.search_form.has_state(result_state)
+    }
+
+    fn space_has_state(&self) -> bool {
+        self.space_form != SpaceForm::default()
+            || self.space_scan_report.is_some()
+            || self.space_scan_error.is_some()
+            || self.space_snapshot_report.is_some()
+            || self.space_snapshot_error.is_some()
+            || self.space_history_report.is_some()
+            || self.space_history_error.is_some()
+            || self.space_diff_report.is_some()
+            || self.space_diff_error.is_some()
+            || self.space_reclaim_report.is_some()
+            || self.space_reclaim_error.is_some()
+    }
+
+    fn reset_space(&mut self) {
+        self.space_form = SpaceForm::default();
+        self.space_scan_report = None;
+        self.space_scan_error = None;
+        self.space_snapshot_report = None;
+        self.space_snapshot_error = None;
+        self.space_history_report = None;
+        self.space_history_error = None;
+        self.space_diff_report = None;
+        self.space_diff_error = None;
+        self.space_reclaim_report = None;
+        self.space_reclaim_error = None;
+    }
+
+    fn duplicates_has_state(&self) -> bool {
+        self.duplicates_form != DuplicatesForm::default()
+            || self.duplicates_report.is_some()
+            || self.duplicates_error.is_some()
+            || !self.duplicates_keeps.is_empty()
+            || self.duplicates_preview_policy
+                != limnium_core::duplicates::DuplicatePolicy::NewestWins
+    }
+
+    fn reset_duplicates(&mut self) {
+        self.duplicates_form = DuplicatesForm::default();
+        self.duplicates_report = None;
+        self.duplicates_error = None;
+        self.duplicates_keeps.clear();
+        self.duplicates_preview_policy = limnium_core::duplicates::DuplicatePolicy::NewestWins;
     }
 
     fn submit_search(&mut self) {
@@ -839,6 +953,1247 @@ impl LimniumApp {
             }
             PathInputEdit::Ignore => {}
         }
+    }
+
+    // ----- live disk / space explorer (#95, #110) ----------------------
+
+    fn submit_space_scan(&mut self) {
+        let home = crate::model::home_dir();
+        let request = match self.space_form.build_scan(home.as_deref()) {
+            Ok(request) => request,
+            Err(error) => {
+                self.space_scan_report = None;
+                self.space_scan_error = Some(error);
+                return;
+            }
+        };
+        match self.client.space_scan(&request) {
+            Some(Ok(report)) => {
+                self.space_scan_report = Some(report);
+                self.space_scan_error = None;
+            }
+            Some(Err(error)) => {
+                self.space_scan_report = None;
+                self.space_scan_error = Some(error);
+            }
+            None => {
+                self.space_scan_report = None;
+                self.space_scan_error = Some(space_ui::unavailable_message(
+                    self.client.offline(),
+                    "scan a live directory",
+                ));
+            }
+        }
+    }
+
+    fn submit_space_snapshot(&mut self) {
+        match self
+            .client
+            .space_snapshot(None, None, limnium_core::space::DEFAULT_TOP)
+        {
+            Some(Ok(report)) => {
+                self.space_snapshot_report = Some(report);
+                self.space_snapshot_error = None;
+            }
+            Some(Err(error)) => {
+                self.space_snapshot_report = None;
+                self.space_snapshot_error = Some(error);
+            }
+            None => {
+                self.space_snapshot_report = None;
+                self.space_snapshot_error = Some(space_ui::unavailable_message(
+                    self.client.offline(),
+                    "scan a snapshot tree",
+                ));
+            }
+        }
+    }
+
+    fn submit_space_history(&mut self) {
+        let (source, limit) = match self.space_form.build_history() {
+            Ok(request) => request,
+            Err(error) => {
+                self.space_history_report = None;
+                self.space_history_error = Some(error);
+                return;
+            }
+        };
+        match self.client.space_history(source.as_deref(), limit) {
+            Some(Ok(report)) => {
+                self.space_history_report = Some(report);
+                self.space_history_error = None;
+            }
+            Some(Err(error)) => {
+                self.space_history_report = None;
+                self.space_history_error = Some(error);
+            }
+            None => {
+                self.space_history_report = None;
+                self.space_history_error = Some(space_ui::unavailable_message(
+                    self.client.offline(),
+                    "load snapshot history",
+                ));
+            }
+        }
+    }
+
+    fn submit_space_diff(&mut self) {
+        let (from, to, path) = match self.space_form.build_diff() {
+            Ok(request) => request,
+            Err(error) => {
+                self.space_diff_report = None;
+                self.space_diff_error = Some(error);
+                return;
+            }
+        };
+        match self
+            .client
+            .space_diff(from, to, path.as_deref(), limnium_core::space::DEFAULT_TOP)
+        {
+            Some(Ok(report)) => {
+                self.space_diff_report = Some(report);
+                self.space_diff_error = None;
+            }
+            Some(Err(error)) => {
+                self.space_diff_report = None;
+                self.space_diff_error = Some(error);
+            }
+            None => {
+                self.space_diff_report = None;
+                self.space_diff_error = Some(space_ui::unavailable_message(
+                    self.client.offline(),
+                    "diff snapshots",
+                ));
+            }
+        }
+    }
+
+    fn submit_space_reclaim(&mut self) {
+        let home = crate::model::home_dir();
+        let request = match self.space_form.build_reclaim(home.as_deref()) {
+            Ok(request) => request,
+            Err(error) => {
+                self.space_reclaim_report = None;
+                self.space_reclaim_error = Some(error);
+                return;
+            }
+        };
+        match self.client.space_reclaim(&request) {
+            Some(Ok(report)) => {
+                self.space_reclaim_report = Some(report);
+                self.space_reclaim_error = None;
+            }
+            Some(Err(error)) => {
+                self.space_reclaim_report = None;
+                self.space_reclaim_error = Some(error);
+            }
+            None => {
+                self.space_reclaim_report = None;
+                self.space_reclaim_error = Some(space_ui::unavailable_message(
+                    self.client.offline(),
+                    "simulate reclaim",
+                ));
+            }
+        }
+    }
+
+    fn on_space_field_key(
+        &mut self,
+        field: SpaceField,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        let current = field.get(&self.space_form).to_string();
+        match edit_path_input(
+            &current,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                *field.get_mut(&mut self.space_form) = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                match space_ui::submit_target(field) {
+                    SpaceSubmit::Scan => self.submit_space_scan(),
+                    SpaceSubmit::History => self.submit_space_history(),
+                    SpaceSubmit::Diff => self.submit_space_diff(),
+                    SpaceSubmit::Reclaim => self.submit_space_reclaim(),
+                }
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
+        }
+    }
+
+    fn space_input_field(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        field: SpaceField,
+        width: f32,
+    ) -> Div {
+        let focus = self.space_focus[field.index()].clone();
+        let focus_click = focus.clone();
+        let raw = field.get(&self.space_form);
+        let empty = raw.trim().is_empty();
+        let text = if empty {
+            field.placeholder().to_string()
+        } else {
+            raw.to_string()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(FG_MUTED)
+                    .child(field.label().to_string()),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .track_focus(&focus)
+                    .cursor(CursorStyle::IBeam)
+                    .w(px(width))
+                    .min_h(px(MIN_HIT))
+                    .rounded_lg()
+                    .px_3()
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .bg(BG)
+                    .border_1()
+                    .border_color(BORDER_HI)
+                    .text_color(if empty { FG_FAINT } else { FG })
+                    .focus(|s| s.border_color(ACCENT))
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.focus(&focus_click);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.on_space_field_key(field, event, window, cx);
+                    }))
+                    .child(text),
+            )
+    }
+
+    fn pick_space_folder(cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(PICK_SPACE_PROMPT.into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.space_form.path = path.display().to_string();
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.toast = Some(format!("Folder picker failed: {error}").into());
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) | Err(_) => {}
+        })
+        .detach();
+    }
+
+    fn render_text_lines(title: &str, lines: &[String]) -> Div {
+        let mut block = div().flex().flex_col().gap_1();
+        if lines.is_empty() {
+            return block.child(Self::hint(format!("{title}: none")));
+        }
+        block = block.child(Self::section_label(title));
+        for line in lines {
+            block = block.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(FG_SOFT)
+                    .child(line.clone()),
+            );
+        }
+        block
+    }
+
+    fn render_space_scan_report(report: &limnium_core::space::SpaceScanReport) -> Div {
+        let mut block = div().flex().flex_col().gap_2();
+        block = block.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(FG_SOFT)
+                .child(space_ui::scan_headline(report)),
+        );
+        block = block.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(FG_MUTED)
+                .child(space_ui::scan_counts_line(report)),
+        );
+        let flags = space_ui::scan_flags(report);
+        if !flags.is_empty() {
+            let mut row = div().flex().flex_wrap().items_center().gap_2();
+            for flag in flags {
+                let tone = if flag.contains("unreadable") {
+                    DANGER
+                } else {
+                    WARN
+                };
+                row = row.child(Self::chip(&flag, tone));
+            }
+            block = block.child(row);
+        }
+        let dir_lines: Vec<String> = report
+            .top_directories
+            .iter()
+            .map(space_ui::directory_row_line)
+            .collect();
+        if !dir_lines.is_empty() {
+            block = block.child(Self::render_text_lines("TOP DIRECTORIES", &dir_lines));
+        }
+        let file_lines: Vec<String> = report
+            .largest_files
+            .iter()
+            .map(space_ui::file_row_line)
+            .collect();
+        if !file_lines.is_empty() {
+            block = block.child(Self::render_text_lines("LARGEST FILES", &file_lines));
+        }
+        if !report.errors.is_empty() {
+            let issue_lines: Vec<String> = report
+                .errors
+                .iter()
+                .take(10)
+                .map(space_ui::scan_issue_line)
+                .collect();
+            block = block.child(Self::render_text_lines("SCAN ERRORS", &issue_lines));
+        }
+        block
+    }
+
+    fn render_reclaim_report(report: &limnium_core::space::ReclaimReport) -> Div {
+        let mut block = div().flex().flex_col().gap_2();
+        block = block.child(Self::chip("SIMULATION ONLY — nothing changed", OK));
+        block = block.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(FG_SOFT)
+                .child(space_ui::reclaim_headline(report)),
+        );
+        block = block.child(Self::render_text_lines(
+            "RETENTION",
+            &space_ui::retention_lines(report),
+        ));
+        block = block.child(Self::render_text_lines(
+            "CLEANUP PLAN PREVIEW",
+            &space_ui::cleanup_lines(&report.cleanup),
+        ));
+        block = block.child(Self::render_text_lines(
+            "TIER PROJECTION",
+            &space_ui::tier_lines(report),
+        ));
+        block = block.child(Self::render_text_lines(
+            "COST PROJECTION",
+            &space_ui::cost_lines(report),
+        ));
+        block = block.child(Self::render_text_lines(
+            "GROWTH & DISK FILL",
+            &space_ui::fill_lines(report),
+        ));
+        block = block.child(Self::render_text_lines(
+            "NOTES",
+            &space_ui::reclaim_notes(report),
+        ));
+        block
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_space_live(&mut self, cx: &mut Context<Self>) -> Div {
+        let offline = self.client.offline();
+        let mut root = div().flex().flex_col().gap_4();
+
+        let mut scan_panel = Self::panel("Live disk scan");
+        scan_panel = scan_panel.child(Self::hint(
+            "Read-only scan of a live folder or volume. Symlinks are recorded and never followed; hardlinks are counted once; unreadable paths are reported, never fatal.".to_string(),
+        ));
+        if offline {
+            scan_panel = scan_panel.child(Self::hint(
+                "Sample data — connect limniumd to scan a live directory, load snapshot history, diff snapshots, and preview reclaim.".to_string(),
+            ));
+        }
+        scan_panel = scan_panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .gap_2()
+                .child(self.space_input_field(cx, "space-path", SpaceField::Path, 420.0))
+                .child(Self::button(
+                    cx,
+                    "space-scan-run",
+                    "Scan",
+                    ACCENT,
+                    BG,
+                    |this, _, _, cx| {
+                        this.submit_space_scan();
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "space-scan-pick",
+                    "Choose Folder…",
+                    MUTED,
+                    FG,
+                    |_this, _, _, cx| {
+                        Self::pick_space_folder(cx);
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "space-snapshot-run",
+                    "Scan latest snapshot",
+                    MUTED,
+                    FG,
+                    |this, _, _, cx| {
+                        this.submit_space_snapshot();
+                        cx.notify();
+                    },
+                )),
+        );
+        if let Some(error) = self.space_scan_error.clone() {
+            scan_panel = scan_panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("Live scan failed: {error}")),
+            );
+        }
+        if let Some(report) = self.space_scan_report.clone() {
+            scan_panel = scan_panel.child(Self::render_space_scan_report(&report));
+        }
+        if let Some(error) = self.space_snapshot_error.clone() {
+            scan_panel = scan_panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("Snapshot scan failed: {error}")),
+            );
+        }
+        if let Some(report) = self.space_snapshot_report.clone() {
+            scan_panel = scan_panel.child(Self::section_label("SNAPSHOT TREE"));
+            scan_panel = scan_panel.child(Self::render_space_scan_report(&report));
+        }
+        root = root.child(scan_panel);
+
+        let mut history_panel = Self::panel("Snapshot history & time travel");
+        history_panel = history_panel.child(Self::hint(
+            "Manifest-only history and diffs — zero slab reads. Load history, then enter two snapshot numbers to see what grew, what disappeared, and the largest files.".to_string(),
+        ));
+        history_panel = history_panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .gap_2()
+                .child(self.space_input_field(
+                    cx,
+                    "space-history-source",
+                    SpaceField::HistorySource,
+                    220.0,
+                ))
+                .child(self.space_input_field(
+                    cx,
+                    "space-history-limit",
+                    SpaceField::HistoryLimit,
+                    110.0,
+                ))
+                .child(Self::button(
+                    cx,
+                    "space-history-run",
+                    "Load history",
+                    ACCENT,
+                    BG,
+                    |this, _, _, cx| {
+                        this.submit_space_history();
+                        cx.notify();
+                    },
+                )),
+        );
+        if let Some(error) = self.space_history_error.clone() {
+            history_panel = history_panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("History failed: {error}")),
+            );
+        }
+        if let Some(report) = self.space_history_report.clone() {
+            history_panel = history_panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(FG_SOFT)
+                    .child(space_ui::history_headline(&report)),
+            );
+            for row in &report.snapshots {
+                history_panel = history_panel.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(FG_SOFT)
+                        .child(space_ui::history_row_line(row)),
+                );
+            }
+            for summary in &report.sources {
+                history_panel = history_panel.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(FG_MUTED)
+                        .child(space_ui::source_history_line(summary)),
+                );
+            }
+        }
+        history_panel = history_panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .gap_2()
+                .child(self.space_input_field(cx, "space-diff-from", SpaceField::DiffFrom, 120.0))
+                .child(self.space_input_field(cx, "space-diff-to", SpaceField::DiffTo, 120.0))
+                .child(self.space_input_field(cx, "space-diff-path", SpaceField::DiffPath, 190.0))
+                .child(Self::button(
+                    cx,
+                    "space-diff-run",
+                    "Diff snapshots",
+                    ACCENT,
+                    BG,
+                    |this, _, _, cx| {
+                        this.submit_space_diff();
+                        cx.notify();
+                    },
+                )),
+        );
+        if let Some(error) = self.space_diff_error.clone() {
+            history_panel = history_panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("Diff failed: {error}")),
+            );
+        }
+        if let Some(report) = self.space_diff_report.clone() {
+            history_panel = history_panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(FG_SOFT)
+                    .child(space_ui::diff_headline(&report)),
+            );
+            history_panel = history_panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(FG_MUTED)
+                    .child(space_ui::diff_bytes_line(&report)),
+            );
+            let growth: Vec<String> = report
+                .top_growth
+                .iter()
+                .map(space_ui::diff_entry_line)
+                .collect();
+            let removed: Vec<String> = report
+                .top_removed
+                .iter()
+                .map(space_ui::diff_entry_line)
+                .collect();
+            let folders: Vec<String> = report
+                .top_folders
+                .iter()
+                .map(space_ui::folder_delta_line)
+                .collect();
+            let largest: Vec<String> = report
+                .largest_files
+                .iter()
+                .map(space_ui::file_size_row_line)
+                .collect();
+            history_panel = history_panel.child(Self::render_text_lines("TOP GROWTH", &growth));
+            history_panel = history_panel.child(Self::render_text_lines("TOP REMOVED", &removed));
+            history_panel = history_panel.child(Self::render_text_lines("FOLDER DELTAS", &folders));
+            history_panel =
+                history_panel.child(Self::render_text_lines("LARGEST FILES IN TARGET", &largest));
+        }
+        root = root.child(history_panel);
+
+        let mut reclaim_panel = Self::panel("Reclaim simulator & cleanup plan preview (read-only)");
+        reclaim_panel = reclaim_panel.child(Self::hint(
+            "Previews retention policy effects, cleanup candidates, tier schedule, monthly cost delta, and disk-fill forecasts. Simulation only: nothing is pruned, moved, tiered, or deleted.".to_string(),
+        ));
+        reclaim_panel = reclaim_panel.child(Self::hint(
+            "Safe cleanup is CLI-confirmed: limnium reclaim cleanup --source <dir> --candidate <file> --backup --out plan.json, then limnium reclaim execute --plan plan.json --confirm <plan_id> (moves to Trash), with limnium reclaim undo --plan plan.json --to <dir>.".to_string(),
+        ));
+        reclaim_panel = reclaim_panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .gap_2()
+                .child(self.space_input_field(
+                    cx,
+                    "space-cleanup-source",
+                    SpaceField::CleanupSource,
+                    240.0,
+                ))
+                .child(self.space_input_field(
+                    cx,
+                    "space-candidates",
+                    SpaceField::Candidates,
+                    320.0,
+                ))
+                .child(self.space_input_field(cx, "space-free", SpaceField::FreeBytes, 110.0))
+                .child(self.space_input_field(
+                    cx,
+                    "space-capacity",
+                    SpaceField::CapacityBytes,
+                    110.0,
+                ))
+                .child(self.space_input_field(
+                    cx,
+                    "space-growth-window",
+                    SpaceField::GrowthWindow,
+                    120.0,
+                ))
+                .child(Self::button(
+                    cx,
+                    "space-use-scan-folder",
+                    "Use scanned folder",
+                    MUTED,
+                    FG,
+                    |this, _, _, cx| {
+                        let path = this.space_form.path.trim().to_string();
+                        if !path.is_empty() {
+                            this.space_form.cleanup_source = path;
+                        }
+                        cx.notify();
+                    },
+                )),
+        );
+        reclaim_panel =
+            reclaim_panel.child(Self::section_label("RETENTION POLICY (empty = keep all)"));
+        reclaim_panel = reclaim_panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .gap_2()
+                .child(self.space_input_field(
+                    cx,
+                    "space-keep-latest",
+                    SpaceField::KeepLatest,
+                    110.0,
+                ))
+                .child(self.space_input_field(cx, "space-hourly", SpaceField::Hourly, 80.0))
+                .child(self.space_input_field(cx, "space-daily", SpaceField::Daily, 80.0))
+                .child(self.space_input_field(cx, "space-weekly", SpaceField::Weekly, 80.0))
+                .child(self.space_input_field(cx, "space-monthly", SpaceField::Monthly, 80.0))
+                .child(self.space_input_field(cx, "space-yearly", SpaceField::Yearly, 80.0)),
+        );
+        reclaim_panel = reclaim_panel.child(Self::section_label(
+            "TIER POLICY (optional — default vault config)",
+        ));
+        reclaim_panel = reclaim_panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .gap_2()
+                .child(self.space_input_field(cx, "space-hot-days", SpaceField::HotDays, 110.0))
+                .child(self.space_input_field(cx, "space-warm-days", SpaceField::WarmDays, 110.0))
+                .child(Self::button(
+                    cx,
+                    "space-reclaim-run",
+                    "Simulate reclaim",
+                    ACCENT,
+                    BG,
+                    |this, _, _, cx| {
+                        this.submit_space_reclaim();
+                        cx.notify();
+                    },
+                )),
+        );
+        if let Some(error) = self.space_reclaim_error.clone() {
+            reclaim_panel = reclaim_panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("Reclaim simulation failed: {error}")),
+            );
+        }
+        if let Some(report) = self.space_reclaim_report.clone() {
+            reclaim_panel = reclaim_panel.child(Self::render_reclaim_report(&report));
+        }
+        root.child(reclaim_panel)
+    }
+
+    // ----- live duplicates scan (#96, #111) ----------------------------
+
+    fn submit_duplicates_scan(&mut self) {
+        let home = crate::model::home_dir();
+        let request = match self.duplicates_form.build_request(home.as_deref()) {
+            Ok(request) => request,
+            Err(error) => {
+                self.duplicates_report = None;
+                self.duplicates_error = Some(error);
+                return;
+            }
+        };
+        match self.client.duplicates_scan(&request) {
+            Some(Ok(report)) => {
+                self.duplicates_report = Some(report);
+                self.duplicates_error = None;
+                self.duplicates_keeps.clear();
+            }
+            Some(Err(error)) => {
+                self.duplicates_report = None;
+                self.duplicates_error = Some(error);
+            }
+            None => {
+                self.duplicates_report = None;
+                self.duplicates_error = Some(duplicates_ui::unavailable_message(
+                    self.client.offline(),
+                    "scan for duplicates",
+                ));
+            }
+        }
+    }
+
+    fn on_duplicates_field_key(
+        &mut self,
+        field: DuplicatesField,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        let current = field.get(&self.duplicates_form).to_string();
+        match edit_path_input(
+            &current,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                *field.get_mut(&mut self.duplicates_form) = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                self.submit_duplicates_scan();
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
+        }
+    }
+
+    fn duplicates_input_field(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        field: DuplicatesField,
+        width: f32,
+    ) -> Div {
+        let focus = self.duplicates_focus[field.index()].clone();
+        let focus_click = focus.clone();
+        let raw = field.get(&self.duplicates_form);
+        let empty = raw.trim().is_empty();
+        let text = if empty {
+            field.placeholder().to_string()
+        } else {
+            raw.to_string()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(FG_MUTED)
+                    .child(field.label().to_string()),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .track_focus(&focus)
+                    .cursor(CursorStyle::IBeam)
+                    .w(px(width))
+                    .min_h(px(MIN_HIT))
+                    .rounded_lg()
+                    .px_3()
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .bg(BG)
+                    .border_1()
+                    .border_color(BORDER_HI)
+                    .text_color(if empty { FG_FAINT } else { FG })
+                    .focus(|s| s.border_color(ACCENT))
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.focus(&focus_click);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.on_duplicates_field_key(field, event, window, cx);
+                    }))
+                    .child(text),
+            )
+    }
+
+    fn pick_duplicates_folder(cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some(PICK_DUPLICATES_PROMPT.into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                let _ = this.update(cx, |this, cx| {
+                    for path in paths {
+                        this.duplicates_form.paths = duplicates_ui::append_path(
+                            &this.duplicates_form.paths,
+                            &path.display().to_string(),
+                        );
+                    }
+                    cx.notify();
+                });
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.toast = Some(format!("Folder picker failed: {error}").into());
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) | Err(_) => {}
+        })
+        .detach();
+    }
+
+    fn duplicate_section(
+        &mut self,
+        title: &str,
+        clusters: &[limnium_core::duplicates::DuplicateCluster],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut block = div().flex().flex_col().gap_2();
+        block = block.child(Self::section_label(title));
+        if clusters.is_empty() {
+            return block.child(Self::hint(
+                "No clusters found in this category.".to_string(),
+            ));
+        }
+        for cluster in clusters {
+            block = block.child(self.duplicate_cluster_card(cluster, cx));
+        }
+        block
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn duplicate_cluster_card(
+        &mut self,
+        cluster: &limnium_core::duplicates::DuplicateCluster,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tone = match cluster.kind {
+            limnium_core::duplicates::DuplicateKind::Exact => EXACT,
+            limnium_core::duplicates::DuplicateKind::Near => SIMILAR,
+            limnium_core::duplicates::DuplicateKind::Perceptual => ACCENT,
+        };
+        let mut members = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded_lg()
+            .p_1()
+            .bg(dim(BG, 0.45))
+            .border_1()
+            .border_color(BORDER);
+        for member in &cluster.members {
+            let keep = duplicates_ui::is_keep(cluster, &self.duplicates_keeps, &member.path);
+            let cluster_id = cluster.id.clone();
+            let member_path = member.path.clone();
+            let mut row = div()
+                .id(SharedString::from(format!(
+                    "dup-member-{}-{}",
+                    cluster.id, member.path
+                )))
+                .focusable()
+                .tab_index(0)
+                .cursor_pointer()
+                .rounded_md()
+                .px_3()
+                .py_2()
+                .min_h(px(MIN_HIT))
+                .flex()
+                .items_center()
+                .gap_3()
+                .border_1()
+                .border_color(if keep {
+                    dim(OK, 0.55)
+                } else {
+                    dim(ACCENT, 0.0)
+                })
+                .bg(if keep { dim(OK, 0.10) } else { dim(BG, 0.0) })
+                .hover(|s| s.bg(MUTED))
+                .focus(|s| s.border_color(ACCENT))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.duplicates_keeps
+                        .insert(cluster_id.clone(), member_path.clone());
+                    cx.notify();
+                }))
+                .child(if keep {
+                    Self::chip("keep", OK)
+                } else {
+                    Self::chip("choose keep", FG_MUTED)
+                })
+                .child(
+                    div()
+                        .flex_grow()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(FG)
+                        .child(member.path.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(FG_MUTED)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(fmt_bytes(member.size)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(FG_FAINT)
+                        .child(duplicates_ui::member_origin_label(&member.origin)),
+                );
+            if !member.origin.is_live() {
+                row = row.child(Self::chip("snapshot history — immutable", FG_MUTED));
+            }
+            members = members.child(row);
+        }
+        let mut evidence = div().flex().flex_wrap().items_center().gap_2();
+        for line in duplicates_ui::evidence_lines(cluster) {
+            evidence = evidence.child(Self::chip(&line, FG_MUTED));
+        }
+        let keep_label = match duplicates_ui::effective_keep(cluster, &self.duplicates_keeps) {
+            Some(path) => format!("effective keep: {path}"),
+            None => "no keep suggestion — review manually".to_string(),
+        };
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded_xl()
+            .p_4()
+            .bg(card_bg())
+            .border_1()
+            .border_color(BORDER)
+            .shadow_sm()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(dot(tone, 8.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(FG)
+                                    .child(duplicates_ui::cluster_heading(cluster)),
+                            ),
+                    )
+                    .child(Self::chip(
+                        &duplicates_ui::trust_badge(cluster),
+                        if cluster.auto_selectable { OK } else { SIMILAR },
+                    )),
+            )
+            .child(members)
+            .child(evidence)
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(FG_SOFT)
+                    .child(duplicates_ui::policy_line(cluster)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(FG_MUTED)
+                    .child(keep_label),
+            );
+        card = if cluster.auto_selectable {
+            card.child(Self::chip(
+                &format!(
+                    "reclaimable upper bound {}",
+                    fmt_bytes(cluster.reclaimable_bytes)
+                ),
+                OK,
+            ))
+        } else {
+            card.child(Self::chip("never auto-selected — review only", SIMILAR))
+        };
+        card
+    }
+
+    fn duplicate_cleanup_preview(
+        &mut self,
+        report: &limnium_core::duplicates::DuplicateReport,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut block = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded_xl()
+            .p_4()
+            .bg(card_bg())
+            .border_1()
+            .border_color(BORDER)
+            .shadow_sm()
+            .child(Self::section_label(
+                "EXACT-ONLY CLEANUP PREVIEW (READ-ONLY · TRUST LAW)",
+            ));
+        let mut policies = div().flex().flex_wrap().items_center().gap_2();
+        for policy in duplicates_ui::PREVIEW_POLICIES {
+            let selected = self.duplicates_preview_policy == policy;
+            let id = SharedString::from(format!("dups-preview-{}", policy.as_str()));
+            policies = policies.child(Self::toggle_pill(
+                cx,
+                id,
+                policy.as_str(),
+                selected,
+                move |this, _, _, cx| {
+                    this.duplicates_preview_policy = policy;
+                    cx.notify();
+                },
+            ));
+        }
+        block = block.child(policies);
+        let preview = duplicates_ui::exact_cleanup_preview(report, self.duplicates_preview_policy);
+        block = block.child(Self::render_text_lines(
+            "DECISION REPORT PREVIEW",
+            &duplicates_ui::cleanup_preview_lines(&preview),
+        ));
+        block.child(Self::hint(
+            "Only exact duplicates are ever selected; near/perceptual clusters and snapshot copies stay untouched. The GUI never creates or executes a cleanup plan — use limnium duplicates cleanup and limnium reclaim execute.".to_string(),
+        ))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_duplicates_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let offline = self.client.offline();
+        let mut panel = Self::panel("Live duplicates & similarity scan");
+        panel = panel.child(Self::hint(
+            "Scans live folders and/or vault snapshots: exact content-defined chunk matches, near-duplicate chunk overlap, and pure-Rust perceptual image similarity (PNG, JPEG, BMP, PNM). Read-only — only exact duplicates are auto-selectable; similar clusters always require review (Trust law).".to_string(),
+        ));
+        if offline {
+            panel = panel.child(Self::hint(
+                "Sample data — connect limniumd to scan for duplicates and similarity clusters."
+                    .to_string(),
+            ));
+        }
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .gap_2()
+                .child(self.duplicates_input_field(cx, "dups-paths", DuplicatesField::Paths, 340.0))
+                .child(Self::button(
+                    cx,
+                    "dups-scan-run",
+                    "Scan",
+                    ACCENT,
+                    BG,
+                    |this, _, _, cx| {
+                        this.submit_duplicates_scan();
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "dups-scan-pick",
+                    "Choose Folders…",
+                    MUTED,
+                    FG,
+                    |_this, _, _, cx| {
+                        Self::pick_duplicates_folder(cx);
+                    },
+                )),
+        );
+        let toggles = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Self::toggle_pill(
+                cx,
+                "dups-from-snapshots",
+                "From snapshots",
+                self.duplicates_form.from_snapshots,
+                |this, _, _, cx| {
+                    this.duplicates_form.from_snapshots = !this.duplicates_form.from_snapshots;
+                    cx.notify();
+                },
+            ))
+            .child(Self::toggle_pill(
+                cx,
+                "dups-include-snapshots",
+                "Include snapshots",
+                self.duplicates_form.include_snapshots,
+                |this, _, _, cx| {
+                    this.duplicates_form.include_snapshots =
+                        !this.duplicates_form.include_snapshots;
+                    cx.notify();
+                },
+            ))
+            .child(Self::toggle_pill(
+                cx,
+                "dups-perceptual",
+                "Perceptual images",
+                self.duplicates_form.perceptual,
+                |this, _, _, cx| {
+                    this.duplicates_form.perceptual = !this.duplicates_form.perceptual;
+                    cx.notify();
+                },
+            ))
+            .child(Self::toggle_pill(
+                cx,
+                "dups-only-exact",
+                "Only exact",
+                self.duplicates_form.only_exact,
+                |this, _, _, cx| {
+                    this.duplicates_form.only_exact = !this.duplicates_form.only_exact;
+                    cx.notify();
+                },
+            ));
+        panel = panel.child(toggles);
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .gap_2()
+                .child(self.duplicates_input_field(cx, "dups-seqs", DuplicatesField::Seqs, 130.0))
+                .child(self.duplicates_input_field(
+                    cx,
+                    "dups-min-size",
+                    DuplicatesField::MinSize,
+                    100.0,
+                ))
+                .child(self.duplicates_input_field(
+                    cx,
+                    "dups-max-size",
+                    DuplicatesField::MaxSize,
+                    100.0,
+                ))
+                .child(self.duplicates_input_field(
+                    cx,
+                    "dups-extensions",
+                    DuplicatesField::Extensions,
+                    160.0,
+                ))
+                .child(self.duplicates_input_field(
+                    cx,
+                    "dups-min-jaccard",
+                    DuplicatesField::MinJaccard,
+                    90.0,
+                ))
+                .child(self.duplicates_input_field(
+                    cx,
+                    "dups-perceptual-distance",
+                    DuplicatesField::PerceptualDistance,
+                    100.0,
+                ))
+                .child(self.duplicates_input_field(
+                    cx,
+                    "dups-max-files",
+                    DuplicatesField::MaxFiles,
+                    110.0,
+                )),
+        );
+        panel = panel.child(Self::hint(
+            "Snapshot inclusion: From snapshots scans vault history instead of live paths; Include snapshots adds vault files to live paths; snapshot ids narrow the snapshot set. Enter runs the scan · Esc clears.".to_string(),
+        ));
+        if let Some(error) = self.duplicates_error.clone() {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("Duplicates scan failed: {error}")),
+            );
+        }
+        if let Some(report) = self.duplicates_report.clone() {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(FG_SOFT)
+                    .child(duplicates_ui::report_headline(&report)),
+            );
+            panel = panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(FG_MUTED)
+                    .child(duplicates_ui::report_counters_line(&report)),
+            );
+            if !report.errors.is_empty() {
+                let lines: Vec<String> = report
+                    .errors
+                    .iter()
+                    .take(10)
+                    .map(duplicates_ui::issue_line)
+                    .collect();
+                panel = panel.child(Self::render_text_lines("SCAN ERRORS", &lines));
+            }
+            let exact = report.exact_clusters.clone();
+            let near = report.near_clusters.clone();
+            let perceptual = report.perceptual_clusters.clone();
+            panel = panel.child(self.duplicate_section(
+                "EXACT DUPLICATES — AUTO-SELECTABLE",
+                &exact,
+                cx,
+            ));
+            panel =
+                panel.child(self.duplicate_section("NEAR DUPLICATES — REVIEW REQUIRED", &near, cx));
+            panel = panel.child(self.duplicate_section(
+                "PERCEPTUAL SIMILARITY — REVIEW REQUIRED",
+                &perceptual,
+                cx,
+            ));
+            panel = panel.child(self.duplicate_cleanup_preview(&report, cx));
+        }
+        panel.child(Self::hint(
+            "Cleanup plans stay on the CLI: limnium duplicates cleanup --path <dir> --policy newest-wins --out plan.json, then limnium reclaim execute --plan plan.json --confirm <plan_id>. Nothing is deleted from this screen.".to_string(),
+        ))
     }
 
     // ----- onboarding wizard (#91) -------------------------------------
@@ -4057,7 +5412,7 @@ impl LimniumApp {
                             cx,
                             "ex-logical",
                             "Logical — what is in this snapshot",
-                            !self.explorer_physical,
+                            !self.explorer_physical && !self.explorer_live,
                             ModePane::Explorer,
                             false,
                         ))
@@ -4065,19 +5420,32 @@ impl LimniumApp {
                             cx,
                             "ex-physical",
                             "Physical — why is my vault 1.8 TB",
-                            self.explorer_physical,
+                            self.explorer_physical && !self.explorer_live,
                             ModePane::Explorer,
+                            true,
+                        ))
+                        .child(Self::mode_button(
+                            cx,
+                            "ex-live",
+                            "Live disk — what is using space now",
+                            self.explorer_live,
+                            ModePane::ExplorerLive,
                             true,
                         )),
                 )
                 .child(div().text_size(px(11.5)).text_color(FG_MUTED).child(
-                    if self.explorer_physical {
+                    if self.explorer_live {
+                        "Read-only live scans, snapshot time travel, and reclaim previews"
+                    } else if self.explorer_physical {
                         "Where every stored byte is accounted for"
                     } else {
                         "The list is the map's twin — click a row to drill down"
                     },
                 )),
         );
+        if self.explorer_live {
+            return root.child(self.render_space_live(cx));
+        }
         if self.explorer_physical {
             return root.child(self.render_explorer_physical());
         }
@@ -5467,6 +6835,7 @@ impl LimniumApp {
                         },
                     )),
             )
+            .child(self.render_duplicates_panel(cx))
     }
 
     fn merge_staging_dir(&self) -> std::path::PathBuf {

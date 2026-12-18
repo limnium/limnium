@@ -9,9 +9,10 @@ use limnium_cli::ipc::{self, Request};
 use limnium_core::{AnalyzeReport, FileNode, FileVersion, SnapshotEntry};
 
 use crate::model::{
-    policy_info_from_value, schedule_info, Costs, DrillRequest, Evidence, MockClient,
-    NotificationView, Outcome, Policy, PolicyInfo, Provenance, RestoreListing, ReviewCluster,
-    ReviewSummary, ScheduleInfo, Settings, SpendRow, Variant, VaultClient, VaultStatus,
+    policy_info_from_value, schedule_info, Costs, DrillRequest, DuplicatesScanRequest, Evidence,
+    MockClient, NotificationView, Outcome, Policy, PolicyInfo, Provenance, ReclaimRequest,
+    RestoreListing, ReviewCluster, ReviewSummary, ScheduleInfo, Settings, SpaceScanRequest,
+    SpendRow, Variant, VaultClient, VaultStatus,
 };
 
 /// Client backed by a running `limniumd`. Every screen is served over
@@ -689,6 +690,168 @@ impl VaultClient for DaemonClient {
             Some(value.and_then(|value| {
                 serde_json::from_value::<limnium_core::DrillReport>(value)
                     .map_err(|error| format!("malformed drill reply: {error}"))
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = request;
+            None
+        }
+    }
+
+    fn space_scan(
+        &self,
+        request: &SpaceScanRequest,
+    ) -> Option<Result<limnium_core::space::SpaceScanReport, String>> {
+        #[cfg(unix)]
+        {
+            let value = self.request_value(&Request::SpaceScan {
+                path: request.path.clone(),
+                summary_depth: request.summary_depth,
+                top: request.top,
+                max_depth: request.max_depth,
+                max_entries: request.max_entries,
+            })?;
+            Some(value.and_then(|value| {
+                serde_json::from_value::<limnium_core::space::SpaceScanReport>(value)
+                    .map_err(|error| format!("malformed space scan reply: {error}"))
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = request;
+            None
+        }
+    }
+
+    fn space_history(
+        &self,
+        source: Option<&str>,
+        limit: Option<usize>,
+    ) -> Option<Result<limnium_core::space::HistoryReport, String>> {
+        #[cfg(unix)]
+        {
+            let value = self.request_value(&Request::SpaceHistory {
+                source: source.map(str::to_string),
+                limit,
+            })?;
+            Some(value.and_then(|value| {
+                serde_json::from_value::<limnium_core::space::HistoryReport>(value)
+                    .map_err(|error| format!("malformed space history reply: {error}"))
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (source, limit);
+            None
+        }
+    }
+
+    fn space_diff(
+        &self,
+        from: u64,
+        to: u64,
+        path: Option<&str>,
+        top: usize,
+    ) -> Option<Result<limnium_core::space::TimeTravelReport, String>> {
+        #[cfg(unix)]
+        {
+            let value = self.request_value(&Request::SpaceDiff {
+                from,
+                to,
+                path: path.map(str::to_string),
+                top,
+            })?;
+            Some(value.and_then(|value| {
+                serde_json::from_value::<limnium_core::space::TimeTravelReport>(value)
+                    .map_err(|error| format!("malformed space diff reply: {error}"))
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (from, to, path, top);
+            None
+        }
+    }
+
+    fn space_snapshot(
+        &self,
+        seq: Option<u64>,
+        summary_depth: Option<usize>,
+        top: usize,
+    ) -> Option<Result<limnium_core::space::SpaceScanReport, String>> {
+        #[cfg(unix)]
+        {
+            let value = self.request_value(&Request::SpaceSnapshot {
+                seq,
+                summary_depth,
+                top,
+            })?;
+            Some(value.and_then(|value| {
+                serde_json::from_value::<limnium_core::space::SpaceScanReport>(value)
+                    .map_err(|error| format!("malformed space snapshot reply: {error}"))
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq, summary_depth, top);
+            None
+        }
+    }
+
+    fn space_reclaim(
+        &self,
+        request: &ReclaimRequest,
+    ) -> Option<Result<limnium_core::space::ReclaimReport, String>> {
+        #[cfg(unix)]
+        {
+            let value = self.request_value(&Request::SpaceReclaim {
+                retention: request.retention.clone(),
+                source: request.source.clone(),
+                candidates: request.candidates.clone(),
+                tier_policy: request.tier_policy,
+                free_bytes: request.free_bytes,
+                capacity_bytes: request.capacity_bytes,
+                growth_window: request.growth_window,
+                now_ms: None,
+            })?;
+            Some(value.and_then(|value| {
+                serde_json::from_value::<limnium_core::space::ReclaimReport>(value)
+                    .map_err(|error| format!("malformed reclaim simulation reply: {error}"))
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = request;
+            None
+        }
+    }
+
+    fn duplicates_scan(
+        &self,
+        request: &DuplicatesScanRequest,
+    ) -> Option<Result<limnium_core::duplicates::DuplicateReport, String>> {
+        #[cfg(unix)]
+        {
+            let value = self.request_value(&Request::DuplicatesScan {
+                paths: request.paths.clone(),
+                from_snapshots: request.from_snapshots,
+                include_snapshots: request.include_snapshots,
+                seqs: request.seqs.clone(),
+                min_jaccard: request.min_jaccard,
+                chunk_kb: request.chunk_kb,
+                min_file_size: request.min_file_size,
+                max_file_size: request.max_file_size,
+                extensions: request.extensions.clone(),
+                perceptual: request.perceptual,
+                perceptual_max_distance: request.perceptual_max_distance,
+                max_files: request.max_files,
+                only_exact: request.only_exact,
+                top_clusters: request.top_clusters,
+            })?;
+            Some(value.and_then(|value| {
+                serde_json::from_value::<limnium_core::duplicates::DuplicateReport>(value)
+                    .map_err(|error| format!("malformed duplicates scan reply: {error}"))
             }))
         }
         #[cfg(not(unix))]
