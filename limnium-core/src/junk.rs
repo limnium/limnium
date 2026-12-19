@@ -16,7 +16,7 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
-use crate::space::CleanupCandidate;
+use crate::space::{privilege_hint_for_errors, CleanupCandidate};
 use crate::tier::DAY_MS;
 
 /// Default minimum age (in days) for the age-gated categories
@@ -155,6 +155,10 @@ pub struct JunkReport {
     pub depth_limited: bool,
     pub skipped_symlinks: u64,
     pub issues: Vec<JunkIssue>,
+    /// Deterministic hint when `issues` include permission-denied paths;
+    /// never triggers privilege escalation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privilege_hint: Option<String>,
 }
 
 /// Options for [`scan_junk`].
@@ -571,6 +575,15 @@ fn walk_root(
     }
 }
 
+fn junk_privilege_hint(issues: &[JunkIssue]) -> Option<String> {
+    privilege_hint_for_errors(
+        issues
+            .iter()
+            .filter(|issue| issue.kind == JunkIssueKind::Unreadable)
+            .map(|issue| issue.error.as_str()),
+    )
+}
+
 /// Deterministically scan explicit roots for junk, old, and large-file
 /// candidates. Read-only: never deletes, moves, or follows symlinks.
 pub fn scan_junk(roots: &[PathBuf], opts: &JunkOptions) -> Result<JunkReport> {
@@ -654,6 +667,7 @@ pub fn scan_junk(roots: &[PathBuf], opts: &JunkOptions) -> Result<JunkReport> {
         .map(|(_, display)| display.clone())
         .collect();
     root_strings.sort();
+    let privilege_hint = junk_privilege_hint(&state.issues);
     Ok(JunkReport {
         roots: root_strings,
         now_ms: opts.now_ms,
@@ -667,6 +681,7 @@ pub fn scan_junk(roots: &[PathBuf], opts: &JunkOptions) -> Result<JunkReport> {
         depth_limited: state.depth_limited,
         skipped_symlinks: state.skipped_symlinks,
         issues: state.issues,
+        privilege_hint,
     })
 }
 
@@ -835,6 +850,10 @@ mod tests {
             report.issues.is_empty(),
             "no unreadable entries expected: {:?}",
             report.issues
+        );
+        assert_eq!(
+            report.privilege_hint, None,
+            "clean scan produces no privilege hint"
         );
         assert_eq!(
             report.roots,
@@ -1299,5 +1318,37 @@ mod tests {
             root.join(".cache/item.bin").exists(),
             "planning never touches files"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn permission_denied_issue_produces_privilege_hint() {
+        use std::os::unix::fs::PermissionsExt;
+        let work = Work::new("privilege");
+        let root = work.root();
+        let locked = root.join("locked");
+        fs::create_dir_all(&locked).expect("locked");
+        write(&locked.join("secret.txt"), b"secret");
+        let original = fs::metadata(&locked).expect("meta").permissions();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod");
+        let report = scan_junk(std::slice::from_ref(&root), &opts()).expect("scan");
+        // Restore permissions before Work::drop removes the temp tree.
+        fs::set_permissions(&locked, original).expect("restore chmod");
+        if report
+            .issues
+            .iter()
+            .any(|issue| issue.kind == JunkIssueKind::Unreadable)
+        {
+            let hint = report
+                .privilege_hint
+                .as_deref()
+                .expect("unreadable issue sets privilege_hint");
+            assert!(hint.contains("permissions"), "{hint}");
+            assert!(hint.contains("Administrator"), "{hint}");
+            assert!(hint.contains("never escalates"), "{hint}");
+        } else {
+            // Running as root can read the locked directory.
+            assert_eq!(report.privilege_hint, None);
+        }
     }
 }

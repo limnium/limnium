@@ -410,8 +410,21 @@ FFI pattern.
    relaunch; no upload happens.
 11. `cargo test -p limnium-core -p limnium-cli --all-features`,
     `cargo test -p limnium-app` are green; `limnium --self-test` checks
-    `Contents/Frameworks/LimniumNotify.dylib` and
-    `Contents/Frameworks/LimniumStatus.dylib` and passes in a bundle.
+    `Contents/Frameworks/LimniumNotify.dylib`,
+    `Contents/Frameworks/LimniumStatus.dylib`,
+    `Contents/Frameworks/LimniumQuickLook.dylib`, and
+    `Contents/Frameworks/LimniumTrash.dylib` and passes in a bundle.
+12. Quick Look (#137): in the packaged app, scan a live folder and click
+    **Quick Look** on a largest-file or top-directory row (the panel
+    opens and updates on a second click; Esc/close hides it), then click
+    Quick Look on a live duplicate member; dev builds without the shim
+    toast `Quick Look unavailable` instead of crashing.
+13. Native Trash (#137): on macOS, run a confirmed `reclaim execute` in
+    the packaged bundle and confirm the moved file appears in `~/.Trash`
+    with Finder's Put Back available; on Linux confirm
+    `$XDG_DATA_HOME/Trash/files/<name>` plus
+    `$XDG_DATA_HOME/Trash/info/<name>.trashinfo`; an explicit
+    `--trash-dir` still moves into that directory.
 
 ## 6. Acceptance gaps (honest status)
 

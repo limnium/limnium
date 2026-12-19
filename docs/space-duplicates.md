@@ -1,9 +1,10 @@
-# Space explorer, reclaim simulator, and duplicate cleanup (#95, #96, #110, #111, #132)
+# Limnium space explorer, reclaim simulator, duplicate cleanup, and platform polish (#95, #96, #110, #111, #132, #137)
 
 Foundation for the "exceed DaisyDisk" and "exceed Gemini 2" issues:
 core modules [`limnium-core/src/space.rs`](../limnium-core/src/space.rs),
-[`limnium-core/src/duplicates.rs`](../limnium-core/src/duplicates.rs), and
-[`limnium-core/src/junk.rs`](../limnium-core/src/junk.rs),
+[`limnium-core/src/duplicates.rs`](../limnium-core/src/duplicates.rs),
+[`limnium-core/src/junk.rs`](../limnium-core/src/junk.rs), and
+[`limnium-core/src/trash.rs`](../limnium-core/src/trash.rs),
 the `limnium space`, `limnium reclaim`, and `limnium duplicates` CLI
 commands, and daemon IPC endpoints for GUI clients (including the
 confirmed safe-cleanup workflow).
@@ -12,7 +13,9 @@ confirmed safe-cleanup workflow).
 > `reclaim simulate` is read-only; `reclaim cleanup` / `duplicates cleanup`
 > only write a plan (and optionally a vault snapshot); the only command
 > that moves files is `reclaim execute`, which requires the plan's
-> confirmation token and moves files to Trash (a same-volume rename),
+> confirmation token and moves files to Trash through the platform-native
+> Trash API when available (macOS `NSFileManager` shim; Linux
+> freedesktop.org Trash specification) with a same-volume rename fallback,
 > never deletes them. Exact duplicates are the only auto-selectable
 > cleanup candidates (Trust law). The same flow is available over daemon
 > IPC (`--daemon reclaim cleanup|execute|undo`, `--daemon duplicates
@@ -54,6 +57,11 @@ limnium space libraries --home /Volumes/Lake/Users/lake
   `depth_limited` / `truncated`.
 - `errors`: unreadable paths are reported, never fatal for the rest of
   the tree.
+- `privilege_hint`: present when `errors` include permission-denied
+  paths (Unix `EACCES`/`EPERM`, Windows access denied). It is a
+  deterministic message telling the user to re-run with elevated
+  permissions (`sudo` on macOS/Linux, Run as Administrator on Windows);
+  Limnium never attempts privilege escalation or spawns helpers.
 
 `limnium space history` reads the snapshot catalog (no manifests): each
 row carries `delta_logical_bytes` and `delta_files` against the previous
@@ -122,8 +130,9 @@ limnium reclaim cleanup --source ~/Downloads \
 #    Optional dry run validates files/fingerprints and prints moves.
 limnium reclaim execute --plan ~/cleanup-plan.json --dry-run
 
-# 3. Explicit confirmation moves the listed files to Trash (same-volume
-#    rename; never delete). Missing/wrong confirmation is refused.
+# 3. Explicit confirmation moves the listed files to Trash through the
+#    platform-native Trash API when available (rename fallback; never
+#    delete). Missing/wrong confirmation is refused.
 limnium reclaim execute --plan ~/cleanup-plan.json --confirm <plan_id>
 
 # 4. Vault-backed undo: restore the pre-cleanup backup snapshot.
@@ -160,7 +169,8 @@ Plans are stateless JSON: clients pass the reviewed plan back for
 execution/undo. A tampered plan (digest mismatch), wrong/missing
 confirmation token, or changed listed file is refused by the daemon
 exactly as on the direct path, and none of these endpoints delete files
-— Trash moves are renames. The GUI's reclaim panel uses the same
+— Trash moves go through the native Trash API when available or a
+same-volume rename fallback. The GUI's reclaim panel uses the same
 read-only simulation endpoint plus the confirmed cleanup flow.
 
 Safety properties enforced by code and tests:
@@ -174,13 +184,33 @@ Safety properties enforced by code and tests:
 - `execute` verifies the plan digest first (tampered plans are refused),
   requires `--confirm <plan_id>`, revalidates every file (regular file,
   not symlink, inside the source, unchanged size/mtime/content
-  fingerprint), and only then renames files into the Trash directory.
-  On a failed rename it rolls back moves already completed.
-- Default Trash directory: `~/.Trash` on macOS, `$XDG_DATA_HOME/Trash/files`
-  or `~/.local/share/Trash/files` on Linux; Windows requires
-  `--trash-dir`. Tests use a temp `--trash-dir`.
+  fingerprint), and only then moves files to Trash. On a failed move it
+  rolls back moves already completed (renaming back and removing
+  freedesktop `.trashinfo` metadata).
+- Trash implementation:
+  - **macOS packaged app**: `packaging/macos/trash/LimniumTrash.m`
+    (compiled to `Contents/Frameworks/LimniumTrash.dylib`) calls
+    `NSFileManager trashItemAtURL:resultingItemURL:error:` so Finder's
+    **Put Back** works; `limnium-core/src/trash.rs` loads it with
+    `dlopen()` and falls back to the rename-into-`~/.Trash` path when the
+    shim is absent (dev builds/tests) or unavailable.
+  - **Linux/Unix (pure Rust)**: freedesktop.org Trash specification —
+    `$XDG_DATA_HOME/Trash` (default `$HOME/.local/share/Trash`) when the
+    file is on the same filesystem, otherwise `$topdir/.Trash/$uid` (when
+    `$topdir/.Trash` is a sticky directory) or `$topdir/.Trash-$uid`.
+    Writes an escaped `info/<name>.trashinfo` (`Path=` percent-encoded,
+    UTC `DeletionDate=`) before renaming into `files/<name>`; collisions
+    use deterministic `.1`, `.2`, … suffixes. A failed rename removes the
+    partial `.trashinfo` and leaves the original in place. The native
+    path is skipped when the cleanup source looks like a vault.
+  - **Explicit `--trash-dir`** keeps the same-volume rename behavior
+    (tests use temp trash dirs). Cross-device `--trash-dir` renames fail
+    cleanly and roll back; specify a trash directory on the same volume.
+  - **Windows**: no native `IFileOperation` wrapper yet; `--trash-dir`
+    is required and uses the rename fallback.
 - There is no automatic deletion path: only the explicit confirmed
-  `reclaim execute` moves files, and it moves them to Trash.
+  `reclaim execute` moves files, and it moves them to Trash. Reports and
+  audit output record the actual destination path in `CleanupMove.to`.
 
 ## Smart junk scanner (#132)
 
@@ -188,6 +218,10 @@ Safety properties enforced by code and tests:
 roots that finds common space hogs so they can be reviewed and safely
 cleaned through the existing plan/confirm/undo flow. It never scans an
 implicit home directory: at least one `--path` is required.
+Permission-denied entries set a deterministic `privilege_hint` in the
+report (and as a `privilege hint:` line in text output) telling the user
+to re-run with `sudo`/Administrator; no privilege escalation or helper
+subprocess is attempted.
 
 ```sh
 # Read-only discovery across one or more explicit roots.
@@ -531,10 +565,12 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
 ## Safety boundaries and non-goals (this change)
 
 - **No automatic deletion, ever.** `reclaim execute` is the only command
-  that touches live files; it moves to a Trash directory via `rename`
-  after explicit `--confirm <plan_id>` and full revalidation.
-  Cross-device `--trash-dir` renames fail cleanly and roll back; specify
-  a trash directory on the same volume.
+  that touches live files; after explicit `--confirm <plan_id>` and full
+  revalidation it moves them to the OS-native Trash when available
+  (macOS `NSFileManager` shim, Linux freedesktop.org Trash with
+  `.trashinfo`) or via a same-volume rename fallback. Cross-device
+  `--trash-dir` renames fail cleanly and roll back; specify a trash
+  directory on the same volume.
 - **Symlink-safe.** Scan roots, cleanup sources and candidates that are
   symlinks are refused; traversal uses `lstat` and never descends a
   symlink. Symlinks are counted (`space scan`) or skipped (`duplicates`).
@@ -567,16 +603,24 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
   top-directory and largest-file row whose report path resolves to an
   existing path inside the scan root carries compact **Reveal** (via
   `cx.reveal_path`; "Reveal in Finder" on macOS, "Show in file manager"
-  elsewhere) and — for largest files — **Open** (`cx.open_with_system`,
-  the platform default app; GPUI 0.2.2 has no Quick Look panel API)
+  elsewhere), **Quick Look** (macOS packaged app: the audited
+  `LimniumQuickLook.dylib` shim hosting `QLPreviewView` in an `NSPanel`,
+  loaded with `dlopen()` by `limnium-app/src/quicklook.rs`; dev builds
+  and non-macOS toast `Quick Look unavailable`), and — for largest
+  files — **Open** (`cx.open_with_system`, the platform default app)
   buttons with visible text labels matching the search preview actions.
   `space_ui::resolve_live_path` resolves report-relative paths against
   the scan root (accepting `/` and `\` separators and absolute paths
   only inside the root, refusing `..`, symlinks that escape the root,
   and missing paths); the click handler re-resolves before handing the
   path to the platform and falls back to a toast when it is stale, so a
-  nonexistent or escaping path is never revealed. Snapshot-tree rows stay
-  manifest-only text. The live scan and snapshot scan also
+  nonexistent or escaping path is never revealed. Live duplicate member
+  rows on the Review screen get the same **Quick Look** action for live
+  members whose path resolves inside their scan root
+  (`duplicates_ui::resolve_live_member_path`; snapshot members stay
+  immutable text). Snapshot-tree rows stay
+  manifest-only text. Permission-denied scan errors show the report's
+  `privilege_hint` inline. The live scan and snapshot scan also
   render a **sunburst** from the report's `UsageNode` tree
   (`usage_tree_to_tree_node` → the existing partition/paint widgets:
   logical bytes, deterministic report order, text-labelled summary and
@@ -601,14 +645,26 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
   `DuplicatesCleanupPlan` (exact-only `select_exact_cleanup`, one live
   folder) and runs the same confirm → execute → undo flow. Nothing moves
   without the explicit plan-id confirmation; execution revalidates the
-  plan and every file in the daemon and moves files to Trash (a rename,
-  never a delete). Offline sample data says `limniumd` is needed and
-  never fabricates a plan or report.
+  plan and every file in the daemon and moves files to the OS-native
+  Trash when available (renaming fallback; never a delete). Offline
+  sample data says `limniumd` is needed and never fabricates a plan or
+  report.
 - **Now available (previously listed gaps):**
-  - **Live-disk Reveal / Open:** Explorer Live disk top-directory rows
-    reveal (`cx.reveal_path`) and largest-file rows reveal or open
+  - **Live-disk Reveal / Quick Look / Open:** Explorer Live disk
+    top-directory rows reveal (`cx.reveal_path`) and open the macOS
+    Quick Look panel, and largest-file rows reveal, Quick Look, or open
     (`cx.open_with_system`) existing paths resolved safely against the
     scan root; missing, escaping, and out-of-root paths are refused.
+    Live duplicate member rows also get Quick Look.
+  - **OS-native move-to-Trash:** macOS `NSFileManager` Trash shim
+    (`LimniumTrash.dylib`, Finder Put Back) and Linux freedesktop.org
+    Trash (`.trashinfo` + `files/`, same-filesystem topdir fallback) with
+    deterministic collision suffixes and rename fallback when the native
+    API is unavailable; explicit `--trash-dir` stays a rename.
+  - **Admin/root scan hints:** `space scan` and `space junk` reports
+    carry a deterministic `privilege_hint` when permission-denied paths
+    are encountered (re-run with `sudo`/Administrator; no escalation is
+    attempted).
   - **Photos/Music library discovery:** `limnium space libraries
     [--home <dir>] [--json]` (and daemon IPC `space-libraries`) lists
     existing well-known Photos/Music library directories. Scanning a
@@ -623,17 +679,17 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
     `Request::DuplicatesMonitorRun`), `<vault>/duplicates-monitor.json`
     state, and `duplicates_found` alerts through the alert center and
     webhooks. Never deletes.
-- **Still out of scope (honest remaining gaps for #110/#111):** Quick
-  Look preview in GPUI 0.2.2 (Reveal/Open are wired for live-disk rows,
-  but "Open" uses the system default app), macOS admin/root scanning UX,
-  HEIC/HEIF/AVIF image decoding, Ogg Opus / AIFF / CAF / ALAC audio,
-  palette/planar TIFF layouts, and video fingerprints (TIFF, WAV/MP3/
-  FLAC/Ogg Vorbis/M4A/AAC audio, WebP, and GIF are supported), an
-  OS-level move-to-Trash API wrapper (current execute renames into the
-  platform Trash directory), a menu-bar watcher / native OS notifications
-  (GPUI 0.2.2 exposes neither; alerts are the in-app alert center +
-  webhooks, and the recurring scan is the daemon's duplicates monitor),
-  and a full 100k release benchmark run (the harness exists; see below).
+- **Still out of scope (honest remaining gaps for #110/#111/#137):**
+  Linux/Windows tray / menu-bar extra (GPUI 0.2.2 exposes no tray API;
+  the macOS menu-bar extra and native notifications ship through
+  `LimniumStatus.dylib`/`LimniumNotify.dylib`; Linux/Windows keep the
+  in-app status bar, alerts in-app, and CLI pause/resume), Windows native
+  `IFileOperation` Trash (Windows requires `--trash-dir`; rename
+  fallback), HEIC/HEIF/AVIF image decoding, Ogg Opus / AIFF / CAF / ALAC
+  audio, palette/planar TIFF layouts, and video fingerprints (TIFF,
+  WAV/MP3/FLAC/Ogg Vorbis/M4A/AAC audio, WebP, and GIF are supported),
+  Finder File Provider / Spotlight importer extensions, and a full 100k
+  release benchmark run (the harness exists; see below).
   Daemon IPC endpoints available for GUI clients: `space-scan`,
   `space-history`, `space-diff`, `space-snapshot`, `space-libraries`,
   `space-junk`, `space-reclaim`, `space-cleanup-plan`,
@@ -722,7 +778,14 @@ only its own directory):
   fresh large/installer exclusion, directory aggregates, category filter,
   hidden toggle, bounds/truncation, depth limiting, symlink skip/report
   and symlink-root refusal (Unix), deterministic ordering/repeat scans,
-  multi-root merge, and cleanup-candidate/plan construction; `space_acceptance.rs` also scans each
+  multi-root merge, and cleanup-candidate/plan construction; `trash::tests`
+  cover freedesktop `.trashinfo` escaping, UTC deletion dates, collision
+  suffixes, sticky `.Trash/<uid>` vs `.Trash-<uid>` roots, move + rollback,
+  and a failed-move cleanup (temp HOME/XDG dirs injected via `TrashEnv`);
+  `space::tests` cover `privilege_hint` detection (permission vs other
+  errors), vault-source detection, and an injected-env freedesktop cleanup
+  round trip (dry run creates nothing, execute moves + writes trashinfo);
+  `space_acceptance.rs` also scans each
   discovered library path.
 - `limnium-core/tests/duplicates_monitor.rs` — due/idle timing
   (injected clock), silent baseline + new-cluster detection, alert
@@ -758,11 +821,14 @@ only its own directory):
   validation, Trust-law labels, keep selection, report JSON parsing,
   `resolve_live_path` (relative/backslash/absolute-inside-root,
   missing, `..`, outside-root absolute, escaping symlink, foreign drive
-  prefix), live `UsageNode` → sunburst `TreeNode` conversion / partition order /
-  accessible label, and cleanup plan summary, exact-plan-id confirmation
-  gating, execute/undo request builders and report lines; `model`
-  request defaults, `CleanupFlow` state transitions, and mock-client
-  offline behaviour.
+  prefix), `resolve_live_member_path` (live member resolves; missing,
+  out-of-root, and snapshot members are refused), live `UsageNode` →
+  sunburst `TreeNode` conversion / partition order /
+  accessible label, cleanup plan summary, exact-plan-id confirmation
+  gating, execute/undo request builders and report lines,
+  `quicklook::tests` (path validation + graceful no-shim fallback);
+  `model` request defaults, `CleanupFlow` state transitions, and
+  mock-client offline behaviour.
 
 ```sh
 cargo test -p limnium-core -p limnium-cli --all-features

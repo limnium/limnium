@@ -11,6 +11,7 @@ pub mod notify;
 pub mod onboarding;
 pub mod plan;
 pub mod prefs;
+pub mod quicklook;
 pub mod screens;
 pub mod search_ui;
 pub mod self_test;

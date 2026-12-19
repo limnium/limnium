@@ -67,6 +67,36 @@ pub struct ScanIssue {
     pub error: String,
 }
 
+fn looks_like_permission_denied(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "permission denied",
+        "operation not permitted",
+        "access is denied",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || lower.contains("(os error 13)")
+        || lower.contains("(os error 1)")
+        || lower.contains("(os error 5)")
+}
+
+/// Deterministic privilege-awareness hint for scan error messages.
+/// Returns `None` unless at least one message is permission-related;
+/// Limnium never attempts privilege escalation itself.
+#[must_use]
+pub fn privilege_hint_for_errors<'a>(errors: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    if !errors.into_iter().any(looks_like_permission_denied) {
+        return None;
+    }
+    Some(
+        "Some paths could not be read (permission denied). Re-run with elevated permissions \
+         (for example `sudo limnium ...` on macOS/Linux, or Run as Administrator on Windows) \
+         to include protected locations; Limnium never escalates privileges automatically."
+            .to_string(),
+    )
+}
+
 /// One file entry in the largest-files rollup.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileUsage {
@@ -156,6 +186,10 @@ pub struct SpaceScanReport {
     /// True when `max_entries` stopped the walk early.
     pub truncated: bool,
     pub errors: Vec<ScanIssue>,
+    /// Deterministic hint when `errors` include permission-denied paths;
+    /// never triggers privilege escalation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privilege_hint: Option<String>,
     pub tree: UsageNode,
     pub largest_files: Vec<FileUsage>,
     /// Direct subdirectories of the root, largest first (empty when
@@ -577,6 +611,7 @@ pub fn scan_directory(root: &Path, opts: &ScanOptions) -> Result<SpaceScanReport
         Vec::new()
     };
     issues.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.error.cmp(&b.error)));
+    let privilege_hint = privilege_hint_for_errors(issues.iter().map(|issue| issue.error.as_str()));
 
     Ok(SpaceScanReport {
         root: root.display().to_string(),
@@ -593,6 +628,7 @@ pub fn scan_directory(root: &Path, opts: &ScanOptions) -> Result<SpaceScanReport
         depth_limited,
         truncated,
         errors: issues,
+        privilege_hint,
         tree: root_node,
         largest_files: top_files.into_vec(),
         top_directories,
@@ -763,6 +799,7 @@ pub fn scan_snapshot(vault: &Vault, seq: u64, opts: &ScanOptions) -> Result<Spac
         depth_limited: false,
         truncated: false,
         errors: Vec::new(),
+        privilege_hint: None,
         tree,
         largest_files: top_files.into_vec(),
         top_directories,
@@ -1955,25 +1992,257 @@ fn validate_plan_files(plan: &CleanupPlan, source: &Path) -> Result<Vec<Validate
     Ok(validated)
 }
 
-fn unique_trash_destination(
-    trash_dir: &Path,
-    file_name: &str,
-    used: &mut BTreeSet<String>,
-) -> PathBuf {
-    let mut candidate = file_name.to_string();
-    let mut suffix = 0u64;
-    loop {
-        if !used.contains(&candidate) && !trash_dir.join(&candidate).exists() {
-            used.insert(candidate.clone());
-            return trash_dir.join(candidate);
+/// A cleanup source that looks like a Limnium vault must not be routed
+/// through the OS-wide Trash; explicit `--trash-dir` and the legacy rename
+/// path stay available.
+fn is_likely_vault_source(source: &Path) -> bool {
+    source.join("catalog.json").is_file()
+        || source.join("vault.idx").exists()
+        || source.join("limnium.lock").exists()
+        || source.join("vault.toml").exists()
+}
+
+enum TrashApproach {
+    Rename(PathBuf),
+    Freedesktop(crate::trash::freedesktop::TrashEnv),
+    #[cfg(target_os = "macos")]
+    MacNative,
+}
+
+fn resolve_trash_approach(
+    source: &Path,
+    trash_dir: Option<&Path>,
+    injected_freedesktop: Option<&crate::trash::freedesktop::TrashEnv>,
+) -> Result<TrashApproach> {
+    if let Some(dir) = trash_dir {
+        return Ok(TrashApproach::Rename(dir.to_path_buf()));
+    }
+    let vault_source = is_likely_vault_source(source);
+    if let Some(env) = injected_freedesktop {
+        if !vault_source {
+            return Ok(TrashApproach::Freedesktop(env.clone()));
         }
-        suffix += 1;
-        candidate = format!("{file_name}.{suffix}");
+    } else if !vault_source {
+        #[cfg(target_os = "macos")]
+        {
+            if crate::trash::native_available() {
+                return Ok(TrashApproach::MacNative);
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Ok(env) = crate::trash::freedesktop::TrashEnv::from_env() {
+                return Ok(TrashApproach::Freedesktop(env));
+            }
+        }
+    }
+    Ok(TrashApproach::Rename(default_trash_dir()?))
+}
+
+fn cleanup_move_from_plan_file(plan_file: &CleanupPlanFile, from: &Path, to: &str) -> CleanupMove {
+    CleanupMove {
+        path: plan_file.path.clone(),
+        from: from.display().to_string(),
+        to: to.to_string(),
+        size: plan_file.size,
     }
 }
 
-/// Execute a reviewed cleanup plan by moving its listed files into a
-/// Trash directory (a same-volume rename; nothing is deleted).
+fn cleanup_moves_total_bytes(moves: &[CleanupMove]) -> u64 {
+    moves
+        .iter()
+        .fold(0u64, |sum, item| sum.saturating_add(item.size))
+}
+
+fn dry_run_cleanup_report(plan: &CleanupPlan, moves: Vec<CleanupMove>) -> CleanupExecuteReport {
+    let total_bytes = cleanup_moves_total_bytes(&moves);
+    CleanupExecuteReport {
+        plan_id: plan.plan_id.clone(),
+        source: plan.source.clone(),
+        executed: false,
+        dry_run: true,
+        moved: moves,
+        total_bytes,
+        backup_seq: plan.backup_seq,
+        notes: vec!["dry run: validated the plan and files; nothing was moved".to_string()],
+    }
+}
+
+fn executed_cleanup_report(plan: &CleanupPlan, moves: Vec<CleanupMove>) -> CleanupExecuteReport {
+    let total_bytes = cleanup_moves_total_bytes(&moves);
+    CleanupExecuteReport {
+        plan_id: plan.plan_id.clone(),
+        source: plan.source.clone(),
+        executed: true,
+        dry_run: false,
+        moved: moves,
+        total_bytes,
+        backup_seq: plan.backup_seq,
+        notes: if plan.backup_seq.is_some() {
+            vec![
+                "files were moved (not deleted) to Trash; undo with `limnium reclaim undo --plan <file> --to <dir>` from the vault backup".to_string(),
+            ]
+        } else {
+            vec![
+                "files were moved (not deleted) to Trash; this plan had no vault backup snapshot"
+                    .to_string(),
+            ]
+        },
+    }
+}
+
+fn plan_rename_moves(validated: &[ValidatedMove], trash_dir: &Path) -> Vec<CleanupMove> {
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    let mut moves = Vec::with_capacity(validated.len());
+    for item in validated {
+        let file_name = item.from.file_name().map_or_else(
+            || "unnamed".to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let to = crate::trash::unique_path_in(trash_dir, &file_name, &mut used);
+        moves.push(cleanup_move_from_plan_file(
+            &item.plan_file,
+            &item.from,
+            &to.display().to_string(),
+        ));
+    }
+    moves
+}
+
+fn move_cleanup_rename(
+    plan: &CleanupPlan,
+    validated: &[ValidatedMove],
+    trash_dir: &Path,
+    dry_run: bool,
+) -> Result<CleanupExecuteReport> {
+    if !dry_run {
+        if let Ok(meta) = fs::symlink_metadata(trash_dir) {
+            if !meta.is_dir() {
+                return Err(VaultError::InvalidInput(format!(
+                    "trash directory is not a directory: {}",
+                    trash_dir.display()
+                )));
+            }
+        } else {
+            fs::create_dir_all(trash_dir)?;
+        }
+    }
+    let moves = plan_rename_moves(validated, trash_dir);
+    if dry_run {
+        return Ok(dry_run_cleanup_report(plan, moves));
+    }
+    let mut completed: Vec<CleanupMove> = Vec::with_capacity(moves.len());
+    for item in moves {
+        if let Err(error) = fs::rename(&item.from, &item.to) {
+            // Roll back any moves already completed so a failed batch
+            // fails cleanly (nothing deleted, originals restored).
+            for done in completed.iter().rev() {
+                let _ = fs::rename(&done.to, &done.from);
+            }
+            return Err(VaultError::InvalidInput(format!(
+                "moving {} to Trash failed ({error}); previous moves rolled back",
+                item.from
+            )));
+        }
+        completed.push(item);
+    }
+    Ok(executed_cleanup_report(plan, completed))
+}
+
+fn move_cleanup_freedesktop(
+    plan: &CleanupPlan,
+    validated: &[ValidatedMove],
+    env: &crate::trash::freedesktop::TrashEnv,
+    dry_run: bool,
+) -> Result<CleanupExecuteReport> {
+    if dry_run {
+        let mut reserved = BTreeSet::new();
+        let mut moves = Vec::with_capacity(validated.len());
+        for item in validated {
+            let planned = crate::trash::freedesktop::plan_move(&item.from, env, &mut reserved)
+                .map_err(|error| {
+                    VaultError::InvalidInput(format!(
+                        "planning Trash move for {} failed: {error}",
+                        item.from.display()
+                    ))
+                })?;
+            moves.push(cleanup_move_from_plan_file(
+                &item.plan_file,
+                &item.from,
+                &planned.destination.display().to_string(),
+            ));
+        }
+        return Ok(dry_run_cleanup_report(plan, moves));
+    }
+    let now_ms = crate::trash::unix_now_ms();
+    let mut completed: Vec<(PathBuf, crate::trash::TrashMove)> = Vec::new();
+    let mut moves = Vec::with_capacity(validated.len());
+    for item in validated {
+        match crate::trash::freedesktop::move_to_trash(&item.from, env, now_ms) {
+            Ok(done) => {
+                moves.push(cleanup_move_from_plan_file(
+                    &item.plan_file,
+                    &item.from,
+                    &done.destination.display().to_string(),
+                ));
+                completed.push((item.from.clone(), done));
+            }
+            Err(error) => {
+                for (original, done) in completed.iter().rev() {
+                    crate::trash::freedesktop::rollback(done, original);
+                }
+                return Err(VaultError::InvalidInput(format!(
+                    "moving {} to Trash failed ({error}); previous moves rolled back",
+                    item.from.display()
+                )));
+            }
+        }
+    }
+    Ok(executed_cleanup_report(plan, moves))
+}
+
+#[cfg(target_os = "macos")]
+fn move_cleanup_macos_native(
+    plan: &CleanupPlan,
+    validated: &[ValidatedMove],
+    dry_run: bool,
+) -> Result<CleanupExecuteReport> {
+    if dry_run {
+        let trash_dir = default_trash_dir()?;
+        let moves = plan_rename_moves(validated, &trash_dir);
+        return Ok(dry_run_cleanup_report(plan, moves));
+    }
+    let mut completed: Vec<(PathBuf, crate::trash::TrashMove)> = Vec::new();
+    let mut moves = Vec::with_capacity(validated.len());
+    for item in validated {
+        match crate::trash::move_native(&item.from) {
+            Ok(done) => {
+                moves.push(cleanup_move_from_plan_file(
+                    &item.plan_file,
+                    &item.from,
+                    &done.destination.display().to_string(),
+                ));
+                completed.push((item.from.clone(), done));
+            }
+            Err(error) => {
+                for (original, done) in completed.iter().rev() {
+                    crate::trash::rollback_native(done, original);
+                }
+                return Err(VaultError::InvalidInput(format!(
+                    "moving {} to Trash failed ({error}); previous moves rolled back",
+                    item.from.display()
+                )));
+            }
+        }
+    }
+    Ok(executed_cleanup_report(plan, moves))
+}
+
+/// Execute a reviewed cleanup plan by moving its listed files into Trash
+/// (nothing is deleted). The platform-native Trash API is used when
+/// available (macOS `NSFileManager` shim, Linux freedesktop.org Trash);
+/// an explicit `trash_dir` or an unavailable native API uses a
+/// same-volume rename instead.
 ///
 /// * `confirm` must equal `plan.plan_id` unless `dry_run` is set (and
 ///   any supplied confirm is still checked).
@@ -1986,6 +2255,16 @@ pub fn execute_cleanup_plan(
     confirm: Option<&str>,
     trash_dir: Option<&Path>,
     dry_run: bool,
+) -> Result<CleanupExecuteReport> {
+    execute_cleanup_plan_with_env(plan, confirm, trash_dir, dry_run, None)
+}
+
+fn execute_cleanup_plan_with_env(
+    plan: &CleanupPlan,
+    confirm: Option<&str>,
+    trash_dir: Option<&Path>,
+    dry_run: bool,
+    injected_freedesktop_env: Option<&crate::trash::freedesktop::TrashEnv>,
 ) -> Result<CleanupExecuteReport> {
     let source = validate_plan_integrity(plan)?;
     if let Some(confirm) = confirm {
@@ -2003,86 +2282,14 @@ pub fn execute_cleanup_plan(
         )));
     }
     let validated = validate_plan_files(plan, &source)?;
-    let trash_dir = match trash_dir {
-        Some(dir) => dir.to_path_buf(),
-        None => default_trash_dir()?,
-    };
-    if !dry_run {
-        if let Ok(meta) = fs::symlink_metadata(&trash_dir) {
-            if !meta.is_dir() {
-                return Err(VaultError::InvalidInput(format!(
-                    "trash directory is not a directory: {}",
-                    trash_dir.display()
-                )));
-            }
-        } else {
-            fs::create_dir_all(&trash_dir)?;
+    match resolve_trash_approach(&source, trash_dir, injected_freedesktop_env)? {
+        TrashApproach::Rename(dir) => move_cleanup_rename(plan, &validated, &dir, dry_run),
+        TrashApproach::Freedesktop(env) => {
+            move_cleanup_freedesktop(plan, &validated, &env, dry_run)
         }
+        #[cfg(target_os = "macos")]
+        TrashApproach::MacNative => move_cleanup_macos_native(plan, &validated, dry_run),
     }
-    let mut used: BTreeSet<String> = BTreeSet::new();
-    let mut moves: Vec<CleanupMove> = Vec::with_capacity(validated.len());
-    for item in &validated {
-        let file_name = item.from.file_name().map_or_else(
-            || "unnamed".to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        let to = unique_trash_destination(&trash_dir, &file_name, &mut used);
-        moves.push(CleanupMove {
-            path: item.plan_file.path.clone(),
-            from: item.from.display().to_string(),
-            to: to.display().to_string(),
-            size: item.plan_file.size,
-        });
-    }
-    let total_bytes = moves
-        .iter()
-        .fold(0u64, |sum, item| sum.saturating_add(item.size));
-    if dry_run {
-        return Ok(CleanupExecuteReport {
-            plan_id: plan.plan_id.clone(),
-            source: plan.source.clone(),
-            executed: false,
-            dry_run: true,
-            moved: moves,
-            total_bytes,
-            backup_seq: plan.backup_seq,
-            notes: vec!["dry run: validated the plan and files; nothing was moved".to_string()],
-        });
-    }
-    let mut completed: Vec<CleanupMove> = Vec::with_capacity(moves.len());
-    for item in moves {
-        if let Err(error) = fs::rename(&item.from, &item.to) {
-            // Roll back any moves already completed so a failed batch
-            // fails cleanly (nothing deleted, originals restored).
-            for done in completed.iter().rev() {
-                let _ = fs::rename(&done.to, &done.from);
-            }
-            return Err(VaultError::InvalidInput(format!(
-                "moving {} to Trash failed ({error}); previous moves rolled back",
-                item.from
-            )));
-        }
-        completed.push(item);
-    }
-    Ok(CleanupExecuteReport {
-        plan_id: plan.plan_id.clone(),
-        source: plan.source.clone(),
-        executed: true,
-        dry_run: false,
-        moved: completed,
-        total_bytes,
-        backup_seq: plan.backup_seq,
-        notes: if plan.backup_seq.is_some() {
-            vec![
-                "files were moved (not deleted) to Trash; undo with `limnium reclaim undo --plan <file> --to <dir>` from the vault backup".to_string(),
-            ]
-        } else {
-            vec![
-                "files were moved (not deleted) to Trash; this plan had no vault backup snapshot"
-                    .to_string(),
-            ]
-        },
-    })
 }
 
 /// Restore a cleanup plan's vault backup snapshot into `to` (the
@@ -2128,5 +2335,115 @@ mod tests {
         assert!(relative_cleanup_path(Path::new("../escape")).is_err());
         assert!(relative_cleanup_path(Path::new("a/b")).is_ok());
         assert!(relative_cleanup_path(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn privilege_hint_is_deterministic_and_permission_only() {
+        assert_eq!(
+            privilege_hint_for_errors(["no such file or directory"]),
+            None,
+            "non-permission errors must not produce a privilege hint"
+        );
+        let hint = privilege_hint_for_errors(["Permission denied (os error 13)"])
+            .expect("permission denied produces a hint");
+        assert!(
+            hint.contains("Administrator"),
+            "hint mentions Administrator"
+        );
+        assert!(hint.contains("permissions"), "hint explains permissions");
+        assert!(
+            hint.contains("never escalates"),
+            "hint states no automatic escalation"
+        );
+        assert_eq!(
+            privilege_hint_for_errors(["Access is denied. (os error 5)"]),
+            Some(hint.clone()),
+            "Windows access-denied text maps to the same deterministic hint"
+        );
+        assert_eq!(
+            privilege_hint_for_errors(["Operation not permitted (os error 1)"]),
+            Some(hint.clone()),
+            "EPERM maps to the same deterministic hint"
+        );
+        assert_eq!(
+            privilege_hint_for_errors(["ok", "Permission denied", "other"]),
+            Some(hint)
+        );
+    }
+
+    #[test]
+    fn is_likely_vault_source_detects_vault_markers() {
+        let work = crate::trash::tests_support::workdir("vault-marker");
+        let plain = work.join("plain");
+        fs::create_dir_all(&plain).expect("plain");
+        assert!(!is_likely_vault_source(&plain));
+        let vault = work.join("vault");
+        fs::create_dir_all(&vault).expect("vault");
+        fs::write(vault.join("catalog.json"), b"{}").expect("catalog");
+        assert!(is_likely_vault_source(&vault));
+    }
+
+    #[test]
+    fn freedesktop_cleanup_moves_into_xdg_trash_and_records_trashinfo() {
+        let work = crate::trash::tests_support::workdir("freedesktop-cleanup");
+        let source = work.join("source");
+        fs::create_dir_all(&source).expect("source");
+        fs::write(source.join("victim.txt"), b"victim bytes").expect("victim");
+        fs::write(source.join("keep.txt"), b"keep").expect("keep");
+        let plan = build_cleanup_plan(
+            &source,
+            &[CleanupCandidate::new("victim.txt", "victim")],
+            "manual",
+            None,
+            None,
+        )
+        .expect("plan");
+        let env = crate::trash::freedesktop::TrashEnv {
+            xdg_data_home: Some(work.join("xdg")),
+            home: Some(work.join("home")),
+            uid: 1000,
+        };
+        let dry = execute_cleanup_plan_with_env(&plan, Some(&plan.plan_id), None, true, Some(&env))
+            .expect("dry run");
+        assert!(dry.dry_run, "dry run must set dry_run");
+        assert!(!dry.executed, "dry run must not execute");
+        assert_eq!(dry.moved.len(), 1);
+        let expected = work.join("xdg/Trash/files/victim.txt");
+        assert_eq!(
+            dry.moved[0].to,
+            expected.display().to_string(),
+            "dry run reports the freedesktop destination"
+        );
+        assert!(
+            !work.join("xdg").exists(),
+            "dry run must not create Trash dirs"
+        );
+        assert!(source.join("victim.txt").is_file());
+
+        let done =
+            execute_cleanup_plan_with_env(&plan, Some(&plan.plan_id), None, false, Some(&env))
+                .expect("execute");
+        assert!(done.executed, "execute must set executed");
+        assert_eq!(done.moved.len(), 1);
+        assert_eq!(done.moved[0].to, expected.display().to_string());
+        assert!(
+            !source.join("victim.txt").exists(),
+            "victim moved out of source"
+        );
+        assert_eq!(fs::read(&expected).expect("trashed bytes"), b"victim bytes");
+        let info = work.join("xdg/Trash/info/victim.txt.trashinfo");
+        let text = fs::read_to_string(&info).expect("trashinfo text");
+        assert!(
+            text.starts_with("[Trash Info]\nPath="),
+            "unexpected trashinfo: {text}"
+        );
+        assert!(
+            text.contains("DeletionDate="),
+            "trashinfo carries a deletion date: {text}"
+        );
+        assert!(
+            source.join("keep.txt").is_file(),
+            "unlisted files stay untouched"
+        );
     }
 }

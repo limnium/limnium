@@ -18,6 +18,10 @@
 #                                               packaging/macos/notify/LimniumNotify.m
 #   Contents/Frameworks/LimniumStatus.dylib     menu-bar extra shim compiled from
 #                                               packaging/macos/status/LimniumStatus.m
+#   Contents/Frameworks/LimniumQuickLook.dylib  Quick Look preview shim compiled from
+#                                               packaging/macos/quicklook/LimniumQuickLook.m
+#   Contents/Frameworks/LimniumTrash.dylib      native Trash shim compiled from
+#                                               packaging/macos/trash/LimniumTrash.m
 #
 # Sparkle 2 is fetched from its pinned GitHub release, verified against a
 # checked-in SHA-256, and cached in $SPARKLE_CACHE_DIR (default
@@ -470,6 +474,71 @@ build_status_shim() {
 
 build_status_shim "${APP}"
 
+# Compile the Quick Look preview shim (QLPreviewView in an NSPanel) and embed
+# it in Contents/Frameworks. Loaded at runtime with dlopen() by
+# limnium-app/src/quicklook.rs; dev builds keep working without it.
+build_quicklook_shim() {
+    local app="$1"
+    app="$(cd "${app}" && pwd)"
+    local src="${REPO_ROOT}/packaging/macos/quicklook/LimniumQuickLook.m"
+    local dest="${app}/Contents/Frameworks/LimniumQuickLook.dylib"
+    if [[ ! -f "${src}" ]]; then
+        echo "error: missing Quick Look shim source: ${src}" >&2
+        exit 1
+    fi
+    if ! command -v "${XCODE_BIN:-xcrun}" >/dev/null 2>&1; then
+        echo "error: ${XCODE_BIN:-xcrun} is required to compile the Quick Look shim (${src}); install the Xcode command line tools" >&2
+        exit 1
+    fi
+    mkdir -p "${app}/Contents/Frameworks"
+    echo "=== Compiling Quick Look shim (${SHIM_ARCH_FLAGS[*]}) ==="
+    "${XCODE_BIN:-xcrun}" --sdk macosx clang -fobjc-arc -dynamiclib -Wall \
+        "${SHIM_ARCH_FLAGS[@]}" \
+        -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
+        -framework Foundation -framework AppKit -framework QuickLookUI \
+        -install_name "@rpath/LimniumQuickLook.dylib" \
+        "-Wl,-rpath,@loader_path" \
+        "-Wl,-rpath,@executable_path/../Frameworks" \
+        -o "${dest}" "${src}"
+    chmod 0755 "${dest}"
+    echo "  $(lipo -archs "${dest}")  Frameworks/LimniumQuickLook.dylib"
+}
+
+build_quicklook_shim "${APP}"
+
+# Compile the native Trash shim (NSFileManager trashItemAtURL:) and embed it
+# in Contents/Frameworks. Loaded at runtime with dlopen() by
+# limnium-core/src/trash.rs (bundled limnium/limniumd helpers); missing shims
+# fall back to the legacy rename-into-Trash path.
+build_trash_shim() {
+    local app="$1"
+    app="$(cd "${app}" && pwd)"
+    local src="${REPO_ROOT}/packaging/macos/trash/LimniumTrash.m"
+    local dest="${app}/Contents/Frameworks/LimniumTrash.dylib"
+    if [[ ! -f "${src}" ]]; then
+        echo "error: missing Trash shim source: ${src}" >&2
+        exit 1
+    fi
+    if ! command -v "${XCODE_BIN:-xcrun}" >/dev/null 2>&1; then
+        echo "error: ${XCODE_BIN:-xcrun} is required to compile the Trash shim (${src}); install the Xcode command line tools" >&2
+        exit 1
+    fi
+    mkdir -p "${app}/Contents/Frameworks"
+    echo "=== Compiling native Trash shim (${SHIM_ARCH_FLAGS[*]}) ==="
+    "${XCODE_BIN:-xcrun}" --sdk macosx clang -fobjc-arc -dynamiclib -Wall \
+        "${SHIM_ARCH_FLAGS[@]}" \
+        -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
+        -framework Foundation \
+        -install_name "@rpath/LimniumTrash.dylib" \
+        "-Wl,-rpath,@loader_path" \
+        "-Wl,-rpath,@executable_path/../Frameworks" \
+        -o "${dest}" "${src}"
+    chmod 0755 "${dest}"
+    echo "  $(lipo -archs "${dest}")  Frameworks/LimniumTrash.dylib"
+}
+
+build_trash_shim "${APP}"
+
 # Sparkle 2 framework + shim (resolved above).
 if [[ -n "${SPARKLE_FRAMEWORK}" ]]; then
     mkdir -p "${APP}/Contents/Frameworks"
@@ -532,7 +601,7 @@ elif [[ -n "${SIGN_IDENTITY}" ]]; then
 else
     echo "=== Ad-hoc codesigning (Hardened Runtime; no Developer ID identity) ==="
     SIGN_ENTITLEMENTS="${ENTITLEMENTS}"
-    if [[ -n "${SPARKLE_FRAMEWORK}" || -f "${APP}/Contents/Frameworks/LimniumNotify.dylib" || -f "${APP}/Contents/Frameworks/LimniumStatus.dylib" ]]; then
+    if [[ -n "${SPARKLE_FRAMEWORK}" || -f "${APP}/Contents/Frameworks/LimniumNotify.dylib" || -f "${APP}/Contents/Frameworks/LimniumStatus.dylib" || -f "${APP}/Contents/Frameworks/LimniumQuickLook.dylib" || -f "${APP}/Contents/Frameworks/LimniumTrash.dylib" ]]; then
         # Ad-hoc signatures carry no Team ID, so dyld's library validation
         # rejects loading the in-bundle shims/framework into the hardened
         # process ("mapping process and mapped file have different Team

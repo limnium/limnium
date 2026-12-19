@@ -35,6 +35,8 @@ Limnium.app/
       LimniumSparkle.dylib             Objective-C Sparkle shim compiled at package time
       LimniumNotify.dylib              Objective-C notification shim compiled at package time
       LimniumStatus.dylib              Objective-C menu-bar extra (NSStatusItem) shim compiled at package time
+      LimniumQuickLook.dylib           Objective-C Quick Look (QLPreviewView) shim compiled at package time
+      LimniumTrash.dylib               Objective-C native Trash (NSFileManager) shim compiled at package time
 ```
 
 - **Universal binary**: `aarch64-apple-darwin` + `x86_64-apple-darwin`
@@ -89,8 +91,8 @@ Limnium.app/
 |---|---|
 | `scripts/generate-app-icon.py` | Regenerate `packaging/macos/AppIcon.icns` (local only, Pillow + `iconutil`). |
 | `scripts/fetch-sparkle.sh` | Download, SHA-256-verify, and cache the pinned Sparkle 2 distribution (framework + `sign_update`) under `build/sparkle/`. |
-| `scripts/package-macos-app.sh` | Build universal release binaries, assemble `Limnium.app`, render Info.plist, fetch/embed `Sparkle.framework`, compile the `LimniumSparkle.dylib`, `LimniumNotify.dylib`, and `LimniumStatus.dylib` shims, codesign inside-out, run `Limnium --self-test`. |
-| `scripts/release-preflight.sh <app>` | Local audit: plist keys, entitlements/privacy lint, icon, helpers, `codesign --verify --deep --strict`, Hardened Runtime flag, `otool -L` audit, Sparkle framework + shim presence/linkage, `LimniumNotify.dylib` and `LimniumStatus.dylib` presence, informational `spctl`. |
+| `scripts/package-macos-app.sh` | Build universal release binaries, assemble `Limnium.app`, render Info.plist, fetch/embed `Sparkle.framework`, compile the `LimniumSparkle.dylib`, `LimniumNotify.dylib`, `LimniumStatus.dylib`, `LimniumQuickLook.dylib`, and `LimniumTrash.dylib` shims, codesign inside-out, run `Limnium --self-test`. |
+| `scripts/release-preflight.sh <app>` | Local audit: plist keys, entitlements/privacy lint, icon, helpers, `codesign --verify --deep --strict`, Hardened Runtime flag, `otool -L` audit, Sparkle framework + shim presence/linkage, `LimniumNotify.dylib`, `LimniumStatus.dylib`, `LimniumQuickLook.dylib`, and `LimniumTrash.dylib` presence, informational `spctl`. |
 | `scripts/release-macos.sh` | Package -> preflight -> notarize+staple app -> DMG (create-dmg or hdiutil with Applications link) -> notarize+staple DMG -> `spctl` -> `SHA256SUMS`. `--dry-run` prints the plan without writing anything. Sparkle embedding is required unless `SPARKLE_ALLOW_MISSING=1`. |
 | `scripts/ci-release-dry-run.sh` | No-secret dry-run used by PR CI: plan + ad-hoc package + DMG + preflight + checksum verification. |
 | `scripts/package-linux.sh` | Build/collect the Linux release binaries (CLI, daemon, app) and write the deterministic `limnium-<version>-<arch>-linux.tar.gz`, optional `.deb`, and `SHA256SUMS` (see below). |
@@ -513,8 +515,18 @@ The Windows README (`packaging/windows/README.md.in`) documents:
   Limnium, Back Up Now, Pause/Resume scheduled snapshots, live progress;
   persisted `menu_bar_status` toggle in Settings → Alerts). Native
   macOS alert notifications are delivered through the
-  `LimniumNotify.dylib` shim; Linux/Windows builds have no native
-  notification or tray shim and keep alerts in-app and in webhooks.
+  `LimniumNotify.dylib` shim, Quick Look preview through
+  `LimniumQuickLook.dylib`, and native move-to-Trash through
+  `LimniumTrash.dylib`; Linux/Windows builds have no native notification,
+  tray, or Quick Look shim and keep alerts in-app and in webhooks.
+- **Move-to-Trash per platform** (#137): packaged macOS helpers load
+  `LimniumTrash.dylib` (`NSFileManager trashItemAtURL:`) for
+  Finder-restorable Trash moves; Linux uses the pure-Rust freedesktop.org
+  Trash specification (`.trashinfo` + `files/`, `$XDG_DATA_HOME/Trash` or
+  same-filesystem `$topdir/.Trash-$uid`); Windows has no native
+  `IFileOperation` wrapper yet and requires `--trash-dir`. An explicit
+  `--trash-dir` always uses same-volume rename, and any unavailable
+  native API falls back to the rename-into-Trash path.
 
 ## Reproducible builds
 
@@ -632,8 +644,9 @@ Owner setup (one-time):
   / `SPARKLE_FRAMEWORK` uses a local copy instead, `SPARKLE_TARBALL_FILE`
   uses a local tarball, and `--no-sparkle` skips embedding.
 - **Shim**: `packaging/macos/sparkle/LimniumSparkle.m` is a small
-  Objective-C shim (one of the two C/Objective-C shims in the product,
-  with `packaging/macos/notify/LimniumNotify.m`) wrapping
+  Objective-C shim (one of the audited C/Objective-C shims, alongside
+  `LimniumNotify.m`, `LimniumStatus.m`, `LimniumQuickLook.m`, and
+  `LimniumTrash.m`) wrapping
   `SPUStandardUpdaterController` / `SPUUpdater` behind a C ABI:
   start, check, automatic-checks get/set, check interval, version, feed
   URL, last error. `package-macos-app.sh` compiles it at package time
@@ -681,13 +694,16 @@ Owner setup (one-time):
   shares the same Team ID. `release-preflight.sh`
   requires `Sparkle.framework` + `LimniumSparkle.dylib` with
   `--require-sparkle`, checks the shim links Sparkle, checks universal
-  slices for universal builds, requires `LimniumNotify.dylib` and
-  `LimniumStatus.dylib` (both universal when `--require-universal`), and
+  slices for universal builds, requires `LimniumNotify.dylib`,
+  `LimniumStatus.dylib`, `LimniumQuickLook.dylib`, and
+  `LimniumTrash.dylib` (all universal when `--require-universal`), and
   audits all Mach-O dependencies with `otool -L`. `Limnium --self-test`
   verifies the Sparkle framework/shim when present (printing a note when
   Sparkle is absent, still passing) and requires
-  `Contents/Frameworks/LimniumNotify.dylib` and
-  `Contents/Frameworks/LimniumStatus.dylib` in a bundle.
+  `Contents/Frameworks/LimniumNotify.dylib`,
+  `Contents/Frameworks/LimniumStatus.dylib`,
+  `Contents/Frameworks/LimniumQuickLook.dylib`, and
+  `Contents/Frameworks/LimniumTrash.dylib` in a bundle.
   `release-macos.sh` passes `--require-sparkle` by default
   (`SPARKLE_ALLOW_MISSING=1` restores optional packaging).
 - **Privacy / air-gapped**: automatic checks are opt-out and can be turned
@@ -808,6 +824,76 @@ and notifications (see `docs/onboarding-alerts-diagnostics.md` §2):
   helpers/prefs only); use the checklist in
   `docs/onboarding-alerts-diagnostics.md` §5 on a packaged bundle.
 
+## Native Quick Look shim
+
+Quick Look preview for live-disk and live duplicate rows uses a fourth
+Objective-C shim (#137):
+
+- **Source**: `packaging/macos/quicklook/LimniumQuickLook.m` hosts one
+  `QLPreviewView` inside a reusable `NSPanel` behind a C ABI:
+  `limnium_quicklook_abi_version`, `limnium_quicklook_available`,
+  `limnium_quicklook_can_preview`, `limnium_quicklook_preview`,
+  `limnium_quicklook_close`, `limnium_quicklook_last_error`. AppKit work
+  is marshalled to the main thread; missing paths, unavailable Quick Look
+  classes, and raised exceptions return negative codes with thread-local
+  error text. Repeated `preview()` calls update the same panel; `close()`
+  tears it down.
+- **Packaging**: `scripts/package-macos-app.sh` compiles it with
+  `xcrun --sdk macosx clang -fobjc-arc -dynamiclib -Wall` for the same
+  host/universal `-arch` slices and links only system frameworks
+  (`Foundation`, `AppKit`, `QuickLookUI`) into
+  `Contents/Frameworks/LimniumQuickLook.dylib`; the generic inside-out
+  signing loop covers it like the other shims.
+- **Runtime**: `limnium-app/src/quicklook.rs` `dlopen()`s
+  `Contents/MacOS/../Frameworks/LimniumQuickLook.dylib`, verifies ABI 1,
+  and probes availability; `main.rs` starts it with the other runtimes.
+  Dev builds without the dylib and non-macOS builds compile a graceful
+  unavailable stub; the UI shows a toast when unavailable. Live-disk
+  rows and live duplicate member rows carry the Quick Look button only
+  after `resolve_live_path` / `resolve_live_member_path` accepts the
+  path. Settings → Help & diagnostics shows the runtime summary.
+- **Preflight / self-test**: `release-preflight.sh` fails when
+  `LimniumQuickLook.dylib` is missing (and when non-universal under
+  `--require-universal`); `Limnium --self-test` checks it is present and
+  non-empty; `release.yml` smoke also checks the file in the mounted
+  DMG.
+- **Manual verification**: tests never open a real Quick Look panel;
+  use the packaged-app checklist in `docs/design/app-ux.md` §6.7.
+
+## Native Trash shim
+
+Safe-cleanup execution on packaged macOS uses the native Trash shim
+(#137) so moved files support Finder's Put Back:
+
+- **Source**: `packaging/macos/trash/LimniumTrash.m` wraps
+  `NSFileManager trashItemAtURL:resultingItemURL:error:` behind a C ABI:
+  `limnium_trash_abi_version`, `limnium_trash_available`,
+  `limnium_trash_move`, `limnium_trash_last_result`,
+  `limnium_trash_last_error`. Exceptions are caught; each thread carries
+  its own result/error buffers.
+- **Packaging**: `scripts/package-macos-app.sh` compiles it with
+  `xcrun --sdk macosx clang -fobjc-arc -dynamiclib -Wall` for the same
+  host/universal `-arch` slices and links only `Foundation` into
+  `Contents/Frameworks/LimniumTrash.dylib`; the generic signing loop
+  covers it.
+- **Runtime**: `limnium-core/src/trash.rs` (macOS cfg) `dlopen()`s
+  `Contents/MacOS/../Frameworks/LimniumTrash.dylib` (also reachable from
+  `Contents/Helpers/limnium{,d}`) and resolves the `NSFileManager`
+  resulting Trash path for `CleanupMove.to`. When the shim is absent or
+  fails, `execute_cleanup_plan` falls back to the legacy rename into
+  `~/.Trash`. Linux uses the pure-Rust freedesktop.org Trash
+  implementation in the same module (no shim); Windows keeps
+  `--trash-dir`.
+- **Preflight / self-test**: `release-preflight.sh` fails when
+  `LimniumTrash.dylib` is missing (and when non-universal under
+  `--require-universal`); `Limnium --self-test` checks it is present and
+  non-empty; `release.yml` smoke also checks the file in the mounted
+  DMG.
+- **Manual verification**: tests use temp trash dirs and injected
+  freedesktop env dirs (never the real user Trash); on a packaged bundle
+  confirm a confirmed `reclaim execute` lands in `~/.Trash` and Finder's
+  Put Back restores it.
+
 ## Homebrew packaging
 
 Templates (placeholders `__VERSION__`, `__SHA256__`, `__REVISION__` filled
@@ -902,7 +988,9 @@ Use these instructions when updating it:
 - No Windows desktop app under the pinned GPUI 0.2.2. GPUI exposes no
   Linux/Windows tray/menu-bar-extra API (the Linux GPUI backend ignores
   `set_menus`); the macOS menu-bar extra ships through the
-  `LimniumStatus.dylib` shim.
+  `LimniumStatus.dylib` shim. Windows has no native `IFileOperation`
+  move-to-Trash wrapper (pass `--trash-dir`); the macOS/Linux native
+  Trash paths and the macOS Quick Look preview shim are described above.
 - The Windows service uses `sc.exe`; `limniumd` has no SCM dispatcher
   handshake, so `sc query` can show a start timeout (1053) while the
   daemon runs (documented tradeoff in `limnium-cli/src/service.rs`).
