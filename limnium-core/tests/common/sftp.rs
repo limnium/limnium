@@ -648,7 +648,7 @@ fn attrs_from_metadata(meta: &std::fs::Metadata) -> MockAttrs {
         meta.permissions().mode()
     };
     #[cfg(not(unix))]
-    let permissions = if meta.is_dir() { 0o040755 } else { 0o100644 };
+    let permissions = if meta.is_dir() { 0o040_755 } else { 0o100_644 };
     MockAttrs {
         size: if meta.is_dir() { 0 } else { meta.len() },
         permissions,
