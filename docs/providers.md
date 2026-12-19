@@ -400,14 +400,12 @@ limnium provider setup --id nas --webdav-url http://127.0.0.1:8080/dav \
   through the same rustls + pure-Rust RustCrypto provider + Mozilla
   root store as S3 (see "HTTPS and the TLS root store" above);
   `http://` remains accepted for local proxies/gateways.
-- **Remaining #105 backends**: SFTP/SSH and the OAuth
-  consumer storages (Dropbox, Google Drive, OneDrive) are **not**
-  implemented. SFTP would need a new pure-Rust SSH/SFTP client
-  dependency (or an `ssh`/`sftp` subprocess, which violates the
-  no-subprocess product law); the OAuth backends need device/loopback
-  flows, token storage in the OS keychain, and refresh/quota handling.
-  Both remain tracked in #105; the default build stays air-gapped until
-  configured.
+- **Other #105 backends**: the OAuth consumer storages (Dropbox,
+  Google Drive, OneDrive) are implemented over the same HTTP/1.1 +
+  in-process TLS client — see "OAuth consumer storage providers" below.
+  SFTP/SSH remains **not implemented** because no compliant pure-Rust
+  dependency path exists (see "SFTP status" below); the default build
+  stays air-gapped until configured.
 
 ## Guided onboarding and cloud sync (#90)
 
@@ -546,15 +544,189 @@ and reports that it is not available over `--daemon`.
   parsing (locations, credential-reference summaries, stats, schedule),
   and offline sample-client behavior.
 
+## OAuth consumer storage providers (#105)
+
+Dropbox, Google Drive, and OneDrive are opt-in consumer-storage provider
+transports alongside S3-compatible buckets, WebDAV collections, local
+directories, and read-only HTTP range endpoints. They speak each
+provider's HTTPS REST API over the same pure-Rust HTTP/1.1 client (no
+new dependencies, no C, no subprocesses) and plug into the existing
+router, placement, `provider sync`, cost preview, usage ledger, and
+ranged restore path. Nothing is contacted until a provider is configured
+and an operation is requested.
+
+### OAuth helper and token references
+
+`limnium provider oauth <provider>` runs an OAuth 2.0 authorization flow
+and writes a token file atomically with `0600` permissions (temp file in
+the same directory + fsync + rename):
+
+```sh
+# Device-code flow (Google Drive, OneDrive) — prints the URL and user code
+limnium provider oauth google-drive --client-id <id> \
+  --client-secret-ref env:GOOGLE_OAUTH_CLIENT_SECRET
+
+# Loopback authorization-code + PKCE (Dropbox; works for all three)
+limnium provider oauth dropbox --client-id <id> --flow loopback \
+  --token-file ~/.config/limnium/oauth/dropbox.token.json
+```
+
+- Flows: `--flow device-code` (default; RFC 8628 with bounded polling,
+  `authorization_pending` / `slow_down` handling) and `--flow loopback`
+  (RFC 7636 S256 PKCE over a `127.0.0.1:0` callback listener). Dropbox
+  has no device-code endpoint and returns an actionable error pointing
+  at `--flow loopback`.
+- Default token file: `<vault>/oauth/<provider>.token.json` when neither
+  `--token-file PATH` nor `--token-ref file:PATH` is given. The helper
+  prints only non-secret metadata (`provider`, `flow`, `token_ref`,
+  `has_refresh_token`, `expires_at_ms`); URL/code prompts go to stderr.
+- Token file JSON: `{"access_token": "...", "refresh_token": "...",
+  "expires_at_ms": 1767225600000, "token_type": "Bearer"}`. The loader
+  also accepts `expiry` / `expiry_ms` / `expires_at` aliases for the
+  expiry field. Unknown fields are ignored.
+- **References only**: `providers.json` stores only `token_ref`
+  (`file:PATH`, validated — raw tokens are rejected with an error that
+  names the field) plus `client_id` and an optional `client_secret_ref`
+  (`env:VAR` or `file:PATH`). The provider transport structs deny
+  unknown fields (`access_token` / `refresh_token` keys in
+  `providers.json` fail deserialization). `Debug` for resolved tokens,
+  `TokenManager`, and client wrappers redacts token strings.
+- **Refresh and expiry**: the token manager reloads the token file on
+  each operation, refreshes proactively when `expires_at_ms` is within
+  60 s (skew), refreshes once and retries on a `401`, and writes the
+  rotated token back atomically (preserving the old `refresh_token` when
+  the provider does not rotate it). Refresh exchanges run over
+  `HttpClient` with bounded timeouts (default 30 s, `timeout_secs`) and
+  exponential-backoff retries (`max_attempts` default 3,
+  `retry_delay_ms` default 200). Error messages carry status codes and
+  the provider's `error` field only — never access/refresh tokens.
+- All API requests use `Authorization: Bearer <access_token>` and retry
+  retryable transport/status failures (408/429/5xx) within the same
+  attempt bound.
+
+### Provider add and configuration
+
+The provider id must match a price-book row (`cost.json` or the default
+table) so reads/writes stay priced; add a row for a custom id. Example:
+
+```json
+{ "providers": [ { "id": "dropbox", "name": "Dropbox", "tier": "hot",
+  "storage_per_tb_month": 10.0, "egress_per_tb": 0.0 } ] }
+```
+
+```sh
+# Dropbox
+limnium provider add --id dropbox \
+  --dropbox-token-ref file:~/.config/limnium/oauth/dropbox.token.json \
+  --oauth-client-id <app-key> --oauth-prefix limnium/slabs/
+
+# Google Drive (optional --google-drive-folder-id restricts to a folder)
+limnium provider add --id gdrive \
+  --google-drive-token-ref file:~/.config/limnium/oauth/google-drive.token.json \
+  --oauth-client-id <id> --oauth-prefix limnium/slabs/
+
+# OneDrive / Microsoft Graph
+limnium provider add --id onedrive \
+  --onedrive-token-ref file:~/.config/limnium/oauth/onedrive.token.json \
+  --oauth-client-id <id> --oauth-prefix limnium/slabs/
+```
+
+Shared `provider add` / `provider setup` flags for the consumer kinds:
+`--oauth-client-id` (required), `--oauth-client-secret-ref`,
+`--oauth-prefix`, `--oauth-token-url`, and per-backend endpoint overrides
+`--dropbox-api-base`, `--dropbox-content-base`, `--google-drive-base`,
+`--google-drive-upload-base`, `--google-drive-folder-id`,
+`--onedrive-graph-base`. The overrides are serde-defaulted fields in
+`providers.json`; production defaults are the real HTTPS URLs
+(`https://api.dropboxapi.com`, `https://content.dropboxapi.com`,
+`https://www.googleapis.com/drive/v3`,
+`https://www.googleapis.com/upload/drive/v3`,
+`https://graph.microsoft.com/v1.0`, and the provider token endpoints).
+Pointing them at local plain-HTTP mock servers gives zero-network tests.
+
+### Backend operations
+
+- **Dropbox** (`api.dropboxapi.com` + `content.dropboxapi.com`):
+  `list_folder` + `list_folder/continue` pagination (direct children of
+  the prefix folder; returns `NotFound` until the folder exists),
+  `files/download` with `Range` (200/206/416 handling),
+  `files/get_metadata`, `files/delete_v2` (missing is idempotent),
+  `files/upload` for objects below `upload_session_threshold` (default
+  150 MiB — the Dropbox simple-upload limit), and
+  `upload_session/start` + `append_v2` + `finish` (8 MiB chunks) at or
+  above it. `provider bootstrap --create-bucket` creates the prefix
+  folder with `create_folder_v2` (conflict counts as existing).
+- **Google Drive** (`www.googleapis.com/drive/v3` +
+  `upload/drive/v3`): `files.list` pagination with `name`/prefix
+  filtering (optional `folder_id` parent constraint); metadata
+  `files.get?fields=size`; whole/ranged media `files.get?alt=media`
+  with `Range`; delete (missing is idempotent); uploads use
+  `uploadType=media` for overwrites below the threshold,
+  `uploadType=multipart` for new small files, and resumable
+  `uploadType=resumable` sessions (`POST`/`PATCH` + session `PUT`) at or
+  above `resumable_threshold` (default 5 MiB). Existing files with the
+  same object name are updated in place.
+- **OneDrive / Graph** (`graph.microsoft.com/v1.0`): path-addressed
+  `/me/drive/root:/{prefix}/{name}` operations — `children` listing
+  with `@odata.nextLink` pagination, item metadata (`size`), whole/ranged
+  `:/content` downloads (following one pre-authenticated `302`), delete
+  (missing is idempotent), and simple `PUT` uploads up to Graph's
+  250 MiB cap (slab targets stay below 64 MiB; larger objects return a
+  clear config error). `prefix` is a folder path;
+  `provider bootstrap --create-bucket` creates each folder segment
+  (idempotent `409`). Missing prefix folders report `NotFound` from
+  listing.
+- **Common**: flat slab object names only (`prefix` + name), bounded
+  retries/backoff, the same `PROVIDER_USAGE_FILE` counters and egress
+  ledger, `provider place`/`provider sync`/routing/ranged restore, and
+  `provider test --write-probe` PUT + HEAD/metadata + DELETE cleanup.
+  `provider bootstrap` validates the same metadata-on-cold-tier layout
+  rule as S3/WebDAV (`manifest.lim` etc. must not sit on a
+  retrieval-class tier).
+- **WORM / Object Lock**: none of the three consumer APIs exposes an
+  Object Lock API; `provider sync`/`place` with a WORM-eligible provider
+  id refuse them with `PolicyRefused` ("cannot enforce Object Lock").
+- **Endpoints overrides and tests**: integration tests use local
+  std-TCP mocks (`MockOAuth`, `MockDropbox`, `MockGdrive`, `MockOneDrive`
+  in `limnium-core/tests/common/mod.rs`) covering token refresh/rotation/
+  retry/redaction, device-code and loopback PKCE flows, CRUD/ranges/
+  listing/pagination/upload sessions/resumable uploads/redirects,
+  cloud sync + resume + restore, bootstrap/layout/test probes, credential
+  redaction, and WORM refusal. No real network or credentials are used.
+- **GUI**: Settings → Provider setup offers Dropbox, Google Drive, and
+  OneDrive kinds with token-reference (`file:PATH`), OAuth client id,
+  client-secret reference, and prefix fields; adding/editing saves via
+  `ProviderSet` over daemon IPC (`provider test/bootstrap/sync/remove`
+  parity). The app performs no OAuth flow itself — `provider oauth` is a
+  CLI helper (the GUI shows the command).
+
+### SFTP status (blocked)
+
+SFTP/SSH is **not implemented**, and no compliant pure-Rust dependency
+path exists under the project rules (pure Rust, no C/assembly crypto, no
+subprocesses in product paths, MSRV 1.85, allowed licenses):
+
+- `russh` 0.63.1 declares MSRV 1.85 and is Apache-2.0, but it
+  `compile_error!`s unless either the `ring` or `aws-lc-rs` crypto
+  feature is enabled. `ring` 0.17 includes assembly/C crypto, and
+  `aws-lc-rs` builds the C library `aws-lc-sys`; both violate the
+  no-C/no-asm rule. There is no pure-Rust/RustCrypto backend feature in
+  0.63.1.
+- `russh` 0.66.2 raises `rust-version` to 1.89 (above the workspace
+  MSRV 1.85) and carries the same `ring`/`aws-lc-rs` requirement.
+- `russh-sftp` 4.0.0 builds on `russh`; `ssh2` links the C library
+  libssh2; the `openssh` crate shells out to the `ssh` binary
+  (no-subprocess product law).
+
+Adding any of these would require changing the MSRV or the allow list /
+no-C policy, which is out of scope and left for an owner decision. No
+SFTP code or dependency was added.
+
 ### Consumer/object backends beyond S3 (#105) — status
 
 The provider layer (`SlabProvider` / provider router + `ProviderTransport`
 enum) remains the extension point, and `cloud_sync` operates on the
-router's list/write/head interface so any future transport plugs into
-the same onboarding/sync workflow. **WebDAV is implemented and tested**
-(see above). **Not implemented**: SFTP/SSH (needs a pure-Rust SSH/SFTP
-client dependency or a subprocess shim, both out of policy), and the
-OAuth device/loopback backends Dropbox, Google Drive, and OneDrive
-(need token storage in the OS keychain, refresh/quota handling, and
-recorded OAuth flow fixtures). Those remain tracked in #105.
+router's list/write/head interface. **Implemented and tested**: WebDAV,
+Dropbox, Google Drive, and OneDrive. **Not implemented**: SFTP/SSH — see
+"SFTP status (blocked)" above for the concrete dependency blockers.
 

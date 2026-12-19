@@ -16,10 +16,12 @@ pub mod continuous;
 pub mod cost;
 pub mod diagnostics;
 pub mod drill;
+pub mod dropbox;
 pub mod duplicates;
 pub mod duplicates_monitor;
 pub mod error;
 pub mod fidelity;
+pub mod gdrive;
 pub mod http;
 pub mod hydrate;
 mod journal;
@@ -30,6 +32,8 @@ mod lock;
 pub mod mobile_backup;
 mod multihost;
 pub mod notify;
+pub mod oauth;
+pub mod onedrive;
 pub mod organize;
 pub mod parity;
 mod perceptual_audio;
@@ -102,6 +106,7 @@ pub use drill::{
     run_drill, select_files, DrillFileReport, DrillOptions, DrillReport, DEFAULT_DRILL_SAMPLE,
     DEFAULT_DRILL_SEED,
 };
+pub use dropbox::{DropboxClient, DropboxError, DropboxObjectInfo, DropboxTransport};
 pub use duplicates_monitor::{
     cluster_key, run_duplicates_monitor, run_duplicates_monitor_forced, DuplicatesMonitorConfig,
     DuplicatesMonitorOutcome, DuplicatesMonitorPatch, DuplicatesMonitorReport,
@@ -111,6 +116,9 @@ pub use duplicates_monitor::{
 };
 pub use error::{Result, VaultError};
 pub use fidelity::{FidelityLossEntry, FidelityReport};
+pub use gdrive::{
+    GoogleDriveClient, GoogleDriveError, GoogleDriveObjectInfo, GoogleDriveTransport,
+};
 pub use hydrate::{HydrationCache, HydrationEntry, HydrationStats};
 pub use journal::ChangeJournal;
 pub use junk::{
@@ -138,6 +146,11 @@ pub use notify::{
     WebhookSummary, WebhookTransport, ALERTS_FILE, ALERTS_SCHEMA, MAX_ALERT_HISTORY,
     WEBHOOK_SCHEMA,
 };
+pub use oauth::{
+    AuthorizedHttp, DeviceAuthorization, LoopbackOptions, OAuthEndpoints, OAuthError,
+    OAuthProviderKind, OAuthRefreshConfig, OAuthToken, TokenManager,
+};
+pub use onedrive::{OneDriveClient, OneDriveError, OneDriveObjectInfo, OneDriveTransport};
 pub use organize::{
     apply_organize_plan, build_organize_plan, build_organize_prompt, inventory_directory,
     organize_journal_path, organize_plan_digest, plan_organize, undo_organize_plan,

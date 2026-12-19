@@ -264,6 +264,53 @@ struct WebDavAddArgs {
     webdav_retry_delay_ms: Option<u64>,
 }
 
+/// Consumer OAuth provider transport options shared by `provider add`,
+/// `provider setup` (#105).
+#[derive(Clone, Debug, Default, clap::Args)]
+#[allow(clippy::struct_field_names)]
+struct OAuthAddArgs {
+    /// Dropbox token reference (`file:PATH` JSON token file; create with
+    /// `limnium provider oauth dropbox`).
+    #[arg(long = "dropbox-token-ref")]
+    dropbox_token_ref: Option<String>,
+    /// Google Drive token reference (`file:PATH`).
+    #[arg(long = "google-drive-token-ref")]
+    google_drive_token_ref: Option<String>,
+    /// `OneDrive` token reference (`file:PATH`).
+    #[arg(long = "onedrive-token-ref")]
+    onedrive_token_ref: Option<String>,
+    /// OAuth client id stored for refresh-token exchange.
+    #[arg(long = "oauth-client-id")]
+    client_id: Option<String>,
+    /// OAuth client-secret reference (`env:VAR` or `file:PATH`).
+    #[arg(long = "oauth-client-secret-ref")]
+    client_secret_ref: Option<String>,
+    /// Key prefix / folder for the consumer provider.
+    #[arg(long = "oauth-prefix")]
+    oauth_prefix: Option<String>,
+    /// OAuth token endpoint override (tests/self-hosted proxies).
+    #[arg(long = "oauth-token-url")]
+    token_url: Option<String>,
+    /// Dropbox API base override (default <https://api.dropboxapi.com>).
+    #[arg(long = "dropbox-api-base")]
+    dropbox_api_base: Option<String>,
+    /// Dropbox content base override (default <https://content.dropboxapi.com>).
+    #[arg(long = "dropbox-content-base")]
+    dropbox_content_base: Option<String>,
+    /// Google Drive API base override.
+    #[arg(long = "google-drive-base")]
+    google_drive_base: Option<String>,
+    /// Google Drive upload base override.
+    #[arg(long = "google-drive-upload-base")]
+    google_drive_upload_base: Option<String>,
+    /// Google Drive folder id to place objects in.
+    #[arg(long = "google-drive-folder-id")]
+    google_drive_folder_id: Option<String>,
+    /// `OneDrive` Graph base override.
+    #[arg(long = "onedrive-graph-base")]
+    onedrive_graph_base: Option<String>,
+}
+
 #[derive(Clone, Subcommand)]
 enum ProviderAction {
     /// Add or replace a provider endpoint in `<vault>/providers.json`.
@@ -290,6 +337,46 @@ enum ProviderAction {
         s3: S3AddArgs,
         #[command(flatten)]
         webdav: WebDavAddArgs,
+        #[command(flatten)]
+        oauth: OAuthAddArgs,
+    },
+    /// Run an OAuth 2.0 authorization flow and write a token file (0600,
+    /// atomic) for a consumer provider (#105).
+    #[command(name = "oauth")]
+    OAuth {
+        /// Consumer provider: `dropbox`, `google-drive`, or `onedrive`.
+        provider: String,
+        /// OAuth client id.
+        #[arg(long)]
+        client_id: String,
+        /// Client-secret reference (`env:VAR` or `file:PATH`), optional.
+        #[arg(long = "client-secret-ref")]
+        client_secret_ref: Option<String>,
+        /// Token file path to write (0600, atomic).
+        #[arg(long = "token-file")]
+        token_file: Option<PathBuf>,
+        /// Token reference `file:PATH` (alternative to --token-file).
+        #[arg(long = "token-ref")]
+        token_ref: Option<String>,
+        /// `device-code` (default) or `loopback`.
+        #[arg(long, default_value = "device-code")]
+        flow: String,
+        /// OAuth scope override.
+        #[arg(long)]
+        scope: Option<String>,
+        /// OAuth token endpoint override.
+        #[arg(long = "token-url")]
+        token_url: Option<String>,
+        /// OAuth device-code endpoint override.
+        #[arg(long = "device-url")]
+        device_url: Option<String>,
+        /// OAuth authorization URL override (loopback flow).
+        #[arg(long = "auth-url")]
+        auth_url: Option<String>,
+        /// Maximum seconds to wait for device authorization / loopback
+        /// callback (default 600).
+        #[arg(long = "max-wait-secs")]
+        max_wait_secs: Option<u64>,
     },
     /// List configured providers, read counters, and the egress ledger.
     List,
@@ -369,6 +456,8 @@ enum ProviderAction {
         s3: S3AddArgs,
         #[command(flatten)]
         webdav: WebDavAddArgs,
+        #[command(flatten)]
+        oauth: OAuthAddArgs,
         /// Create the bucket if it does not exist.
         #[arg(long)]
         create_bucket: bool,
@@ -3837,6 +3926,7 @@ fn provider_daemon_request(action: &ProviderAction) -> Result<Request, String> {
             allow_archive,
             s3,
             webdav,
+            oauth,
         } => {
             let class = storage_class
                 .as_deref()
@@ -3854,6 +3944,7 @@ fn provider_daemon_request(action: &ProviderAction) -> Result<Request, String> {
                 url.as_deref(),
                 s3,
                 webdav,
+                oauth,
             )
             .map_err(|error| format!("error: {error}"))?;
             Ok(Request::ProviderSet {
@@ -3900,6 +3991,11 @@ fn provider_daemon_request(action: &ProviderAction) -> Result<Request, String> {
         }
         ProviderAction::Place { .. } => Err(
             "error: provider place has no daemon endpoint — run it without --daemon".to_string(),
+        ),
+        ProviderAction::OAuth { .. } => Err(
+            "error: provider oauth runs interactively and has no daemon endpoint — run it \
+             without --daemon"
+                .to_string(),
         ),
         ProviderAction::Setup { .. } => Err(
             "error: provider setup is not supported over --daemon — run it without --daemon, or use provider add/test/bootstrap/sync with --daemon"
@@ -4988,6 +5084,7 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             allow_archive,
             s3,
             webdav,
+            oauth,
         } => provider_add_cmd(
             vault_dir,
             &id,
@@ -4995,9 +5092,36 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             url.as_deref(),
             &s3,
             &webdav,
+            &oauth,
             latency_ms.unwrap_or(0),
             storage_class.as_deref(),
             allow_archive,
+        ),
+        ProviderAction::OAuth {
+            provider,
+            client_id,
+            client_secret_ref,
+            token_file,
+            token_ref,
+            flow,
+            scope,
+            token_url,
+            device_url,
+            auth_url,
+            max_wait_secs,
+        } => provider_oauth_cmd(
+            vault_dir,
+            &provider,
+            &client_id,
+            client_secret_ref.as_deref(),
+            token_file.as_deref(),
+            token_ref.as_deref(),
+            &flow,
+            scope.as_deref(),
+            token_url.as_deref(),
+            device_url.as_deref(),
+            auth_url.as_deref(),
+            max_wait_secs,
         ),
         ProviderAction::Remove { id } => with_vault(vault_dir, |vault| -> CmdResult {
             let config = limnium_core::cloud::remove_provider_endpoint(vault, &id)?;
@@ -5108,6 +5232,7 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             storage_class,
             s3,
             webdav,
+            oauth,
             create_bucket,
             no_test,
             no_sync,
@@ -5119,8 +5244,14 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             max_objects,
             bytes_per_second,
         } => {
-            let transport =
-                build_provider_transport(&id, dir.as_deref(), url.as_deref(), &s3, &webdav)?;
+            let transport = build_provider_transport(
+                &id,
+                dir.as_deref(),
+                url.as_deref(),
+                &s3,
+                &webdav,
+                &oauth,
+            )?;
             let latency = latency_ms.unwrap_or(0);
             with_vault(vault_dir, |vault| -> CmdResult {
                 let config = apply_provider_endpoint(
@@ -5339,22 +5470,129 @@ fn build_webdav_transport(
     ))
 }
 
+fn build_oauth_transport(
+    oauth: &OAuthAddArgs,
+) -> Result<Option<limnium_core::provider_route::ProviderTransport>, limnium_core::VaultError> {
+    let mut selected: Vec<(&str, &str)> = Vec::new();
+    if let Some(token_ref) = oauth.dropbox_token_ref.as_deref() {
+        selected.push(("dropbox", token_ref));
+    }
+    if let Some(token_ref) = oauth.google_drive_token_ref.as_deref() {
+        selected.push(("google-drive", token_ref));
+    }
+    if let Some(token_ref) = oauth.onedrive_token_ref.as_deref() {
+        selected.push(("onedrive", token_ref));
+    }
+    let (kind, token_ref) = match selected.as_slice() {
+        [] => return Ok(None),
+        [(kind, token_ref)] => (*kind, *token_ref),
+        _ => {
+            return Err(limnium_core::VaultError::Corrupt(
+                "provider needs exactly one consumer token reference \
+                 (--dropbox-token-ref, --google-drive-token-ref, or --onedrive-token-ref)"
+                    .to_string(),
+            ))
+        }
+    };
+    let client_id = oauth.client_id.clone().ok_or_else(|| {
+        limnium_core::VaultError::Corrupt(
+            "--oauth-client-id is required with a consumer token reference".to_string(),
+        )
+    })?;
+    let prefix = oauth.oauth_prefix.clone().unwrap_or_default();
+    match kind {
+        "dropbox" => {
+            use limnium_core::dropbox::DropboxTransport;
+            let mut transport = DropboxTransport::new(token_ref, client_id);
+            transport
+                .client_secret_ref
+                .clone_from(&oauth.client_secret_ref);
+            transport.prefix = prefix;
+            if let Some(url) = &oauth.token_url {
+                transport.token_url.clone_from(url);
+            }
+            if let Some(base) = &oauth.dropbox_api_base {
+                transport.api_base.clone_from(base);
+            }
+            if let Some(base) = &oauth.dropbox_content_base {
+                transport.content_base.clone_from(base);
+            }
+            transport.validate().map_err(|error| {
+                limnium_core::VaultError::Corrupt(format!("invalid Dropbox transport: {error}"))
+            })?;
+            Ok(Some(
+                limnium_core::provider_route::ProviderTransport::Dropbox(transport),
+            ))
+        }
+        "google-drive" => {
+            use limnium_core::gdrive::GoogleDriveTransport;
+            let mut transport = GoogleDriveTransport::new(token_ref, client_id);
+            transport
+                .client_secret_ref
+                .clone_from(&oauth.client_secret_ref);
+            transport.prefix = prefix;
+            transport
+                .folder_id
+                .clone_from(&oauth.google_drive_folder_id);
+            if let Some(url) = &oauth.token_url {
+                transport.token_url.clone_from(url);
+            }
+            if let Some(base) = &oauth.google_drive_base {
+                transport.drive_base.clone_from(base);
+            }
+            if let Some(base) = &oauth.google_drive_upload_base {
+                transport.upload_base.clone_from(base);
+            }
+            transport.validate().map_err(|error| {
+                limnium_core::VaultError::Corrupt(format!(
+                    "invalid Google Drive transport: {error}"
+                ))
+            })?;
+            Ok(Some(
+                limnium_core::provider_route::ProviderTransport::GoogleDrive(transport),
+            ))
+        }
+        _ => {
+            use limnium_core::onedrive::OneDriveTransport;
+            let mut transport = OneDriveTransport::new(token_ref, client_id);
+            transport
+                .client_secret_ref
+                .clone_from(&oauth.client_secret_ref);
+            transport.prefix = prefix;
+            if let Some(url) = &oauth.token_url {
+                transport.token_url.clone_from(url);
+            }
+            if let Some(base) = &oauth.onedrive_graph_base {
+                transport.graph_base.clone_from(base);
+            }
+            transport.validate().map_err(|error| {
+                limnium_core::VaultError::Corrupt(format!("invalid OneDrive transport: {error}"))
+            })?;
+            Ok(Some(
+                limnium_core::provider_route::ProviderTransport::OneDrive(transport),
+            ))
+        }
+    }
+}
+
 fn build_provider_transport(
     _id: &str,
     dir: Option<&Path>,
     url: Option<&str>,
     s3: &S3AddArgs,
     webdav: &WebDavAddArgs,
+    oauth: &OAuthAddArgs,
 ) -> Result<limnium_core::provider_route::ProviderTransport, limnium_core::VaultError> {
     let s3_transport = build_s3_transport(s3)?;
     let webdav_transport = build_webdav_transport(webdav)?;
-    match (dir, url, s3_transport, webdav_transport) {
-        (Some(root), None, None, None) => {
+    let oauth_transport = build_oauth_transport(oauth)?;
+    match (dir, url, s3_transport, webdav_transport, oauth_transport) {
+        (Some(root), None, None, None, None) => {
             Ok(limnium_core::provider_route::ProviderTransport::LocalDir {
                 root: root.to_path_buf(),
             })
         }
-        (None, Some(base_url), None, None) => {
+        (None, Some(base_url), None, None, None) => {
             if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
                 return Err(limnium_core::VaultError::Corrupt(format!(
                     "provider URL must start with http:// or https://: {base_url}"
@@ -5364,9 +5602,12 @@ fn build_provider_transport(
                 base_url: base_url.to_string(),
             })
         }
-        (None, None, Some(transport), None) | (None, None, None, Some(transport)) => Ok(transport),
+        (None, None, Some(transport), None, None)
+        | (None, None, None, Some(transport), None)
+        | (None, None, None, None, Some(transport)) => Ok(transport),
         _ => Err(limnium_core::VaultError::Corrupt(
-            "provider needs exactly one of --dir, --url, --s3-endpoint/--bucket, or --webdav-url"
+            "provider needs exactly one of --dir, --url, --s3-endpoint/--bucket, \
+             --webdav-url, --dropbox-token-ref, --google-drive-token-ref, or --onedrive-token-ref"
                 .to_string(),
         )),
     }
@@ -5406,11 +5647,12 @@ fn provider_add_cmd(
     url: Option<&str>,
     s3: &S3AddArgs,
     webdav: &WebDavAddArgs,
+    oauth: &OAuthAddArgs,
     latency_ms: u32,
     storage_class: Option<&str>,
     allow_archive: bool,
 ) -> CmdResult {
-    let transport = build_provider_transport(id, dir, url, s3, webdav)?;
+    let transport = build_provider_transport(id, dir, url, s3, webdav, oauth)?;
     with_vault(vault_dir, |vault| -> CmdResult {
         let config = apply_provider_endpoint(
             vault,
@@ -5422,6 +5664,120 @@ fn provider_add_cmd(
         )?;
         to_json(config)
     })
+}
+
+/// `limnium provider oauth <provider>`: run a device-code or loopback
+/// (PKCE) authorization flow, write the token file atomically with
+/// `0600`, and print only non-secret metadata.
+#[allow(clippy::too_many_arguments)]
+fn provider_oauth_cmd(
+    vault_dir: &Path,
+    provider: &str,
+    client_id: &str,
+    client_secret_ref: Option<&str>,
+    token_file: Option<&Path>,
+    token_ref: Option<&str>,
+    flow: &str,
+    scope: Option<&str>,
+    token_url: Option<&str>,
+    device_url: Option<&str>,
+    auth_url: Option<&str>,
+    max_wait_secs: Option<u64>,
+) -> CmdResult {
+    use limnium_core::oauth;
+    let kind = oauth::OAuthProviderKind::parse(provider).ok_or_else(|| {
+        limnium_core::VaultError::Corrupt(format!(
+            "unknown OAuth provider `{provider}` (dropbox | google-drive | onedrive)"
+        ))
+    })?;
+    if token_file.is_some() && token_ref.is_some() {
+        return Err(limnium_core::VaultError::Corrupt(
+            "choose either --token-file or --token-ref, not both".to_string(),
+        ));
+    }
+    let path = if let Some(reference) = token_ref {
+        oauth::token_ref_path(reference)?
+    } else if let Some(path) = token_file {
+        path.to_path_buf()
+    } else {
+        vault_dir
+            .join("oauth")
+            .join(format!("{}.token.json", kind.as_str()))
+    };
+    let token_reference = oauth::token_file_ref(&path)?;
+    let endpoints = kind.default_endpoints();
+    let token_url = token_url.map(str::to_string).unwrap_or(endpoints.token_url);
+    let scope = scope.unwrap_or_else(|| kind.default_scope());
+    let token = match flow {
+        "device-code" => {
+            if !kind.supports_device_flow() {
+                return Err(limnium_core::VaultError::Corrupt(format!(
+                    "provider `{}` does not support the device-code flow; use --flow loopback",
+                    kind.as_str()
+                )));
+            }
+            let device_url = device_url
+                .map(str::to_string)
+                .or(endpoints.device_url)
+                .ok_or_else(|| {
+                    limnium_core::VaultError::Corrupt(format!(
+                        "provider `{}` has no device-code endpoint; pass --device-url",
+                        kind.as_str()
+                    ))
+                })?;
+            oauth::run_device_code_flow(
+                client_id,
+                client_secret_ref,
+                scope,
+                &device_url,
+                &token_url,
+                max_wait_secs,
+                oauth::DEFAULT_TIMEOUT_SECS,
+                &mut |authorization| {
+                    eprintln!("{}", oauth::device_prompt_text(authorization));
+                },
+            )?
+        }
+        "loopback" => {
+            let auth_url = auth_url
+                .map(str::to_string)
+                .or(endpoints.auth_url)
+                .ok_or_else(|| {
+                    limnium_core::VaultError::Corrupt(format!(
+                        "provider `{}` has no authorization URL; pass --auth-url",
+                        kind.as_str()
+                    ))
+                })?;
+            let options = oauth::LoopbackOptions {
+                client_id: client_id.to_string(),
+                client_secret_ref: client_secret_ref.map(str::to_string),
+                scope: scope.to_string(),
+                auth_url,
+                token_url,
+                extra_auth_params: kind.loopback_extra_params(),
+                timeout_secs: max_wait_secs.unwrap_or(oauth::DEFAULT_MAX_WAIT_SECS),
+                max_attempts: oauth::DEFAULT_MAX_ATTEMPTS,
+                retry_delay_ms: oauth::DEFAULT_RETRY_DELAY_MS,
+            };
+            oauth::run_loopback_flow(&options, &mut |url| {
+                eprintln!("Open this URL to authorize Limnium: {url}");
+            })?
+        }
+        other => {
+            return Err(limnium_core::VaultError::Corrupt(format!(
+                "unknown OAuth flow `{other}` (device-code | loopback)"
+            )))
+        }
+    };
+    oauth::save_token_file(&path, &token)?;
+    Ok(serde_json::json!({
+        "provider": kind.as_str(),
+        "flow": flow,
+        "token_ref": token_reference,
+        "token_file": path.display().to_string(),
+        "has_refresh_token": token.refresh_token.is_some(),
+        "expires_at_ms": token.expires_at_ms,
+    }))
 }
 
 fn print_sync_preview_stderr(report: &limnium_core::cloud::CloudSyncReport) {
@@ -9042,6 +9398,20 @@ fn print_bootstrap_report(value: &serde_json::Value) {
 
 #[allow(clippy::too_many_lines)]
 fn print_provider(value: &serde_json::Value) {
+    if value.get("token_ref").is_some() && value.get("flow").is_some() {
+        println!(
+            "OAuth token saved · provider {} · flow {} · refresh_token: {} → {}",
+            value["provider"].as_str().unwrap_or("?"),
+            value["flow"].as_str().unwrap_or("?"),
+            if value["has_refresh_token"].as_bool().unwrap_or(false) {
+                "yes"
+            } else {
+                "no"
+            },
+            value["token_ref"].as_str().unwrap_or("?"),
+        );
+        return;
+    }
     if value.get("slabs_total").is_some() && value.get("metadata_policy").is_some() {
         print_cloud_sync_report(value);
         return;
@@ -9110,6 +9480,24 @@ fn print_provider(value: &serde_json::Value) {
                             "webdav {} (prefix {})",
                             webdav["endpoint"].as_str().unwrap_or("?"),
                             webdav["prefix"].as_str().unwrap_or(""),
+                        )
+                    } else if let Some(dropbox) = transport.get("dropbox") {
+                        format!(
+                            "dropbox {} (prefix {})",
+                            dropbox["api_base"].as_str().unwrap_or("?"),
+                            dropbox["prefix"].as_str().unwrap_or(""),
+                        )
+                    } else if let Some(drive) = transport.get("google-drive") {
+                        format!(
+                            "google-drive {} (prefix {})",
+                            drive["drive_base"].as_str().unwrap_or("?"),
+                            drive["prefix"].as_str().unwrap_or(""),
+                        )
+                    } else if let Some(onedrive) = transport.get("onedrive") {
+                        format!(
+                            "onedrive {} (prefix {})",
+                            onedrive["graph_base"].as_str().unwrap_or("?"),
+                            onedrive["prefix"].as_str().unwrap_or(""),
                         )
                     } else {
                         "?".to_string()
