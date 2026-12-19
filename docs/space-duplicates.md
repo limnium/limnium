@@ -15,8 +15,9 @@ confirmed safe-cleanup workflow).
 > that moves files is `reclaim execute`, which requires the plan's
 > confirmation token and moves files to Trash through the platform-native
 > Trash API when available (macOS `NSFileManager` shim; Linux
-> freedesktop.org Trash specification) with a same-volume rename fallback,
-> never deletes them. Exact duplicates are the only auto-selectable
+> freedesktop.org Trash specification; Windows Recycle Bin via
+> `SHFileOperationW`) with a same-volume rename fallback, never deletes
+> them. Exact duplicates are the only auto-selectable
 > cleanup candidates (Trust law). The same flow is available over daemon
 > IPC (`--daemon reclaim cleanup|execute|undo`, `--daemon duplicates
 > cleanup`), where the daemon revalidates the plan digest, confirmation
@@ -186,7 +187,10 @@ Safety properties enforced by code and tests:
   not symlink, inside the source, unchanged size/mtime/content
   fingerprint), and only then moves files to Trash. On a failed move it
   rolls back moves already completed (renaming back and removing
-  freedesktop `.trashinfo` metadata).
+  freedesktop `.trashinfo` metadata). Windows Recycle Bin moves have no
+  programmatic undo: a failed batch leaves earlier items in the Recycle
+  Bin, and the error states how many remain there (restore them from
+  Explorer or the plan's vault backup) instead of claiming a rollback.
 - Trash implementation:
   - **macOS packaged app**: `packaging/macos/trash/LimniumTrash.m`
     (compiled to `Contents/Frameworks/LimniumTrash.dylib`) calls
@@ -206,8 +210,23 @@ Safety properties enforced by code and tests:
   - **Explicit `--trash-dir`** keeps the same-volume rename behavior
     (tests use temp trash dirs). Cross-device `--trash-dir` renames fail
     cleanly and roll back; specify a trash directory on the same volume.
-  - **Windows**: no native `IFileOperation` wrapper yet; `--trash-dir`
-    is required and uses the rename fallback.
+  - **Windows (native Recycle Bin)**: `limnium-core/src/trash.rs` calls
+    `SHFileOperationW` on a dedicated STA thread (`CoInitializeEx`) with
+    `FO_DELETE` and `FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT |
+    FOF_NOERRORUI` over a double-NUL-terminated UTF-16 path buffer, then
+    checks the shell return code and `fAnyOperationsAborted`. The shell
+    does not report the generated `$R…` name, so `CleanupMove.to` records
+    the deterministic marker `$Recycle.Bin` and the original path stays in
+    `CleanupMove.from`/`path`. Dry runs validate the plan/files and report
+    the same marker without touching disk. A failed batch never claims to
+    roll back: earlier items stay in the Recycle Bin (Explorer Restore or
+    the vault backup recovers them) and the error says how many. Explicit
+    `--trash-dir` still selects the same-volume rename path, and if the
+    native API is unavailable the caller keeps the previous `--trash-dir`
+    requirement. Windows may permanently remove items its Recycle Bin
+    cannot accept (for example files larger than the per-volume allowance
+    or volumes with the Recycle Bin disabled), so keep the vault backup;
+    Limnium adds no delete step of its own.
 - There is no automatic deletion path: only the explicit confirmed
   `reclaim execute` moves files, and it moves them to Trash. Reports and
   audit output record the actual destination path in `CleanupMove.to`.
@@ -623,9 +642,9 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
   that touches live files; after explicit `--confirm <plan_id>` and full
   revalidation it moves them to the OS-native Trash when available
   (macOS `NSFileManager` shim, Linux freedesktop.org Trash with
-  `.trashinfo`) or via a same-volume rename fallback. Cross-device
-  `--trash-dir` renames fail cleanly and roll back; specify a trash
-  directory on the same volume.
+  `.trashinfo`, Windows Recycle Bin via `SHFileOperationW`) or via a
+  same-volume rename fallback. Cross-device `--trash-dir` renames fail
+  cleanly and roll back; specify a trash directory on the same volume.
 - **Symlink-safe.** Scan roots, cleanup sources and candidates that are
   symlinks are refused; traversal uses `lstat` and never descends a
   symlink. Symlinks are counted (`space scan`) or skipped (`duplicates`).
@@ -715,10 +734,12 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
     scan root; missing, escaping, and out-of-root paths are refused.
     Live duplicate member rows also get Quick Look.
   - **OS-native move-to-Trash:** macOS `NSFileManager` Trash shim
-    (`LimniumTrash.dylib`, Finder Put Back) and Linux freedesktop.org
-    Trash (`.trashinfo` + `files/`, same-filesystem topdir fallback) with
-    deterministic collision suffixes and rename fallback when the native
-    API is unavailable; explicit `--trash-dir` stays a rename.
+    (`LimniumTrash.dylib`, Finder Put Back), Linux freedesktop.org Trash
+    (`.trashinfo` + `files/`, same-filesystem topdir fallback, deterministic
+    collision suffixes), and the Windows Recycle Bin (`SHFileOperationW`
+    with `FOF_ALLOWUNDO`, deterministic `$Recycle.Bin` report marker,
+    honest no-rollback failure reporting) with rename fallback when the
+    native API is unavailable; explicit `--trash-dir` stays a rename.
   - **Admin/root scan hints:** `space scan` and `space junk` reports
     carry a deterministic `privilege_hint` when permission-denied paths
     are encountered (re-run with `sudo`/Administrator; no escalation is
@@ -738,19 +759,20 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
     state, and `duplicates_found` alerts through the alert center and
     webhooks. Never deletes.
 - **Still out of scope (honest remaining gaps for #110/#111/#133/#137):**
-  Linux/Windows tray / menu-bar extra (GPUI 0.2.2 exposes no tray API;
-  the macOS menu-bar extra and native notifications ship through
-  `LimniumStatus.dylib`/`LimniumNotify.dylib`; Linux/Windows keep the
-  in-app status bar, alerts in-app, and CLI pause/resume), Windows native
-  `IFileOperation` Trash (Windows requires `--trash-dir`; rename
-  fallback), HEVC/H.264/VP9 video, AV1 in Matroska/WebM, AVIF/HEIC image
-  sequences (`avis`/`heics`), TIFF `RGBPalette`, ADPCM in AIFF/AIFC,
-  and Opus in Matroska/WebM (HEIC/HEIF and AVIF still images,
-  AV1-in-ISOBMFF video keyframes, TIFF including planar layouts,
-  WAV/MP3/FLAC/Ogg Vorbis/Ogg Opus/M4A/AAC/ALAC/AIFF/AIFC/CAF/ADPCM
-  audio, WebP, and GIF are supported), Finder File Provider / Spotlight
-  importer extensions, and full 100k release benchmark runs in CI (the
-  harness exists and a full run is recorded; see below).
+- **Still out of scope (honest remaining gaps for #133/#137):**
+  Windows tray / menu-bar extra (Windows has no GPUI desktop app under
+  GPUI 0.2.2, which exposes no tray API; the Linux tray ships as a
+  pure-Rust `StatusNotifierItem` + `DBusMenu` D-Bus service active when a
+  session bus and an SNI host are present, otherwise a graceful no-op;
+  macOS menu-bar extra and native notifications ship through
+  `LimniumStatus.dylib`/`LimniumNotify.dylib`), HEVC/H.264/VP9 video, AV1
+  in Matroska/WebM, AVIF/HEIC image sequences (`avis`/`heics`), TIFF
+  `RGBPalette`, ADPCM in AIFF/AIFC, and Opus in Matroska/WebM (HEIC/HEIF
+  and AVIF still images, AV1-in-ISOBMFF video keyframes, TIFF including
+  planar layouts, WAV/MP3/FLAC/Ogg Vorbis/Ogg Opus/M4A/AAC/ALAC/AIFF/AIFC/
+  CAF/ADPCM audio, WebP, and GIF are supported), Finder File Provider /
+  Spotlight importer extensions, and full 100k release benchmark runs in
+  CI (the harness exists and a full run is recorded; see below).
   Daemon IPC endpoints available for GUI clients: `space-scan`,
   `space-history`, `space-diff`, `space-snapshot`, `space-libraries`,
   `space-junk`, `space-reclaim`, `space-cleanup-plan`,
@@ -854,11 +876,16 @@ only its own directory):
   multi-root merge, and cleanup-candidate/plan construction; `trash::tests`
   cover freedesktop `.trashinfo` escaping, UTC deletion dates, collision
   suffixes, sticky `.Trash/<uid>` vs `.Trash-<uid>` roots, move + rollback,
-  and a failed-move cleanup (temp HOME/XDG dirs injected via `TrashEnv`);
-  `space::tests` cover `privilege_hint` detection (permission vs other
-  errors), vault-source detection, and an injected-env freedesktop cleanup
-  round trip (dry run creates nothing, execute moves + writes trashinfo);
-  `space_acceptance.rs` also scans each
+  a failed-move cleanup (temp HOME/XDG dirs injected via `TrashEnv`),
+  Windows Recycle Bin planning/error descriptions (relative and missing
+  paths refused, deterministic `$Recycle.Bin` marker); `space::tests`
+  cover `privilege_hint` detection (permission vs other errors),
+  vault-source detection, an injected-env freedesktop cleanup round trip
+  (dry run creates nothing, execute moves + writes trashinfo), and the
+  platform-independent Windows Recycle Bin flow with an injected fake
+  mover (dry run validates without moving, execute reports moves, a
+  mid-batch failure reports how many files remain in the Recycle Bin and
+  never claims a rollback); `space_acceptance.rs` also scans each
   discovered library path.
 - `limnium-core/tests/duplicates_monitor.rs` — due/idle timing
   (injected clock), silent baseline + new-cluster detection, alert
@@ -900,8 +927,11 @@ only its own directory):
   accessible label, cleanup plan summary, exact-plan-id confirmation
   gating, execute/undo request builders and report lines,
   `quicklook::tests` (path validation + graceful no-shim fallback);
-  `model` request defaults, `CleanupFlow` state transitions, and
-  mock-client offline behaviour.
+  `tray::tests` (StatusNotifierItem status/icon/tooltip mapping, DBusMenu
+  entries and ids/actions, Pause/Resume + progress visibility, layout tree
+  determinism), `statusbar::tests` (cross-platform display/action logic and
+  the Linux graceful no-host fallback); `model` request defaults,
+  `CleanupFlow` state transitions, and mock-client offline behaviour.
 
 ```sh
 cargo test -p limnium-core -p limnium-cli --all-features

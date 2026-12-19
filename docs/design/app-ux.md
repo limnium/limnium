@@ -59,9 +59,15 @@ offline, the menu shows a status line (last snapshot age, next-snapshot
 countdown), **Open Limnium**, **Back Up Now**, a **Pause/Resume**
 toggle for scheduled snapshots (manual backups still run), and a live
 progress line (`Backing up · N / M files`) while a snapshot runs.
-Linux and Windows have no tray/menu-bar extra under GPUI 0.2.2; they
-keep the in-app status bar and the CLI `limnium schedule --pause` /
-`--resume`.
+On Linux the same display and actions are served by a pure-Rust
+`org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` session-D-Bus
+service (`limnium-app/src/tray.rs`, built on `zbus`), active when a
+session bus and a StatusNotifierItem host (KDE Plasma, XFCE panel, GNOME
+AppIndicator extension, waybar, ...) are present; otherwise the tray is a
+graceful no-op and the app keeps the in-app status bar and CLI
+`limnium schedule --pause` / `--resume`. Windows has no tray/menu-bar
+extra under GPUI 0.2.2 (there is no Windows desktop app; the CLI/daemon
+remain the interface).
 
 Navigation is two-way consistent: every screen is reachable by keyboard
 (`⌘1…⌘7`), and the sidebar remembers the last visited vault.
@@ -273,8 +279,9 @@ panel combines three cards:
   vault snapshot offers no vault undo (files remain in Trash). Errors
   surface inline; nothing moves without confirmation, and files are
   moved to the OS-native Trash when available (macOS `NSFileManager`
-  shim; Linux freedesktop.org Trash) with a same-volume rename fallback,
-  never deleted. `Enter` in a field runs its
+  shim; Linux freedesktop.org Trash; Windows Recycle Bin via
+  `SHFileOperationW`) with a same-volume rename fallback, never deleted.
+  `Enter` in a field runs its
   action; `Esc` clears the panel state. Offline sample data never
   fabricates scan reports or plans and says `limniumd` is needed.
 
@@ -427,8 +434,9 @@ moves files only after explicit confirmation:
   to Trash (confirmed)** appears; execution uses the same confirmed
   `Request::SpaceCleanupExecute` flow (daemon revalidates the plan
   digest and every file, then moves to the OS-native Trash when
-  available with a rename fallback — never a delete), and the report
-  offers **Undo — restore from vault**
+  available — macOS `NSFileManager` shim, Linux freedesktop.org Trash,
+  Windows Recycle Bin — with a rename fallback, never a delete), and the
+  report offers **Undo — restore from vault**
   (`Request::SpaceCleanupUndo`) into the deterministic
   `~/Limnium Restore/cleanup-<short plan id>` folder. A rebuilt scan or
   plan clears any prior confirmation; errors surface inline; offline
@@ -708,16 +716,25 @@ and the sunburst centre control is 76 pt.
   preflight check the embedded dylib; Settings → Help & diagnostics shows
   runtime status.
 - [x] OS-native move-to-Trash (#137): macOS `LimniumTrash.dylib`
-  (`NSFileManager` Trash, Finder Put Back) and pure-Rust freedesktop.org
-  Trash on Linux (`.trashinfo` + topdir fallback) with rename fallback and
-  explicit `--trash-dir`; reports record actual destinations.
+  (`NSFileManager` Trash, Finder Put Back), pure-Rust freedesktop.org
+  Trash on Linux (`.trashinfo` + topdir fallback), and the Windows
+  Recycle Bin (`SHFileOperationW` with `FOF_ALLOWUNDO`, deterministic
+  `$Recycle.Bin` report marker, honest no-rollback failure reporting)
+  with rename fallback and explicit `--trash-dir`; reports record actual
+  destinations.
+- [x] Linux tray (#137): pure-Rust `StatusNotifierItem` +
+  `com.canonical.dbusmenu` D-Bus service (`zbus`, background thread) with
+  the same StatusDisplay and Open / Back Up Now / Pause-Resume actions as
+  the macOS menu-bar extra; active only when a session bus and a
+  StatusNotifierItem host are present, graceful no-op otherwise; polled by
+  the existing 1 s UI timer.
+- [ ] Remaining #137 gaps: Windows tray / menu-bar extra (GPUI 0.2.2 has
+  no tray API and Windows has no desktop app), Finder File Provider /
+  Spotlight importer extensions.
 - [x] Admin/root scan UX (#137): deterministic `privilege_hint` on
   `space scan` / `space junk` reports and text output when permission is
   denied; no escalation attempted.
-- [ ] Remaining #137 gaps: Linux/Windows tray / menu-bar extra (GPUI
-  0.2.2 has no tray API; macOS menu-bar extra ships via
-  `LimniumStatus.dylib`), Windows native `IFileOperation` Trash (use
-  `--trash-dir`), Finder File Provider / Spotlight importer extensions.
+
 
 ### 6.8 Localization (issue #106)
 
@@ -910,10 +927,30 @@ continuous triggers skip while paused, manual backups still run,
 status/telemetry report `schedule_paused` / `paused.reason = "user"`).
 The persisted `menu_bar_status` pref (default on) and a Settings →
 Alerts toggle control it; dev builds without the dylib show
-`menu-bar extra unavailable`, non-macOS builds compile the unavailable
-stub, and tests never create real status items (pure helpers/prefs
-only). Linux/Windows still have no tray/menu-bar extra under GPUI
-0.2.2; they keep the in-app status bar and CLI pause/resume.
+`menu-bar extra unavailable`, tests never create real status items (pure
+helpers/prefs only).
+
+**Linux tray (`StatusNotifierItem` + `DBusMenu`)**: `limnium-app/src/tray.rs`
+implements the session-D-Bus tray directly in pure Rust with `zbus` 5 (MIT,
+already in the lockfile through gpui's Linux tree) — no `ksni`/C dependency
+and no GPUI tray API. At startup `statusbar::start_runtime` probes the
+session bus for `org.kde.StatusNotifierWatcher` on a background thread
+(`limnium-tray`); when a bus and a host (KDE Plasma, XFCE panel, GNOME
+AppIndicator extension, waybar, ...) are present the runtime is active,
+`set_enabled` exports `/StatusNotifierItem` and `/MenuBar`, owns
+`org.kde.StatusNotifierItem-<pid>-1`, and registers with the watcher.
+The SNI item reports `Title`, `Status` (`Active`/`NeedsAttention`),
+`IconName`, and `ToolTip`; its DBusMenu exposes the disabled status line,
+**Open Limnium**, **Back Up Now**, **Pause/Resume**, a separator, and the
+progress line (visible while backing up). `Activate` maps to Open; DBusMenu
+`Event("clicked")` maps to the same `StatusAction` queue as the macOS
+shim, drained by the existing 1 s poll loop; `update` pushes the shared
+`StatusDisplay` and emits `PropertiesChanged` / `NewTitle` / `NewIcon` /
+`NewToolTip` / `NewStatus` / `LayoutUpdated`. With no session bus or no
+host the probe returns unavailable/failed, nothing panics, the Settings →
+Alerts row explains the requirement, and the in-app status bar and CLI
+`limnium schedule --pause` / `--resume` stay available. Windows still has
+no tray/menu-bar extra under GPUI 0.2.2 (no Windows desktop app).
 
 The pinned GPUI also has no notification API; macOS native notifications
 are delivered through the same audited shim pattern as Sparkle:
