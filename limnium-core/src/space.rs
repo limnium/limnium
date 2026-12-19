@@ -2408,7 +2408,11 @@ mod tests {
         assert!(dry.dry_run, "dry run must set dry_run");
         assert!(!dry.executed, "dry run must not execute");
         assert_eq!(dry.moved.len(), 1);
-        let expected = work.join("xdg/Trash/files/victim.txt");
+        let expected = work
+            .join("xdg")
+            .join("Trash")
+            .join("files")
+            .join("victim.txt");
         assert_eq!(
             dry.moved[0].to,
             expected.display().to_string(),
@@ -2431,7 +2435,11 @@ mod tests {
             "victim moved out of source"
         );
         assert_eq!(fs::read(&expected).expect("trashed bytes"), b"victim bytes");
-        let info = work.join("xdg/Trash/info/victim.txt.trashinfo");
+        let info = work
+            .join("xdg")
+            .join("Trash")
+            .join("info")
+            .join("victim.txt.trashinfo");
         let text = fs::read_to_string(&info).expect("trashinfo text");
         assert!(
             text.starts_with("[Trash Info]\nPath="),
