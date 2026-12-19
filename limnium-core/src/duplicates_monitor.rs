@@ -92,7 +92,7 @@ pub struct DuplicatesMonitorConfig {
     /// Ignore files below this size.
     #[serde(default)]
     pub min_file_size: u64,
-    /// Include perceptual image, AV1-video, and audio similarity.
+    /// Include perceptual image, video-keyframe, and audio similarity.
     #[serde(default = "default_include_perceptual")]
     pub include_perceptual: bool,
     /// Cap on files scanned per run (`None` = unbounded, explicitly

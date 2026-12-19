@@ -112,7 +112,7 @@ fn ftyp_is_non_audio_brand(data: &[u8]) -> bool {
 /// Sniff an audio container/codec from magic bytes and return the
 /// canonical extension hint for the decoder. EBML/Matroska/WebM returns
 /// `"mkv"`; the caller checks the container tracks to route audio or
-/// AV1 video input. Returns `None` when the payload does not start with
+/// video input. Returns `None` when the payload does not start with
 /// a known audio signature.
 pub(crate) fn sniff_audio_extension(data: &[u8]) -> Option<&'static str> {
     if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WAVE" {
