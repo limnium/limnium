@@ -53,10 +53,12 @@ pub mod s3;
 pub mod scrub;
 pub mod search;
 pub mod serve;
+pub mod sftp;
 pub mod sigv4;
 pub mod snapshot_verify;
 pub mod space;
 pub mod sparse;
+pub mod ssh;
 pub mod target;
 pub mod tier;
 pub mod tierpolicy;
@@ -67,6 +69,7 @@ pub mod vault_config;
 pub mod vaultkeys;
 pub mod webdav;
 pub mod webdav_client;
+mod wire;
 pub mod worm;
 
 pub use agent::{run_agent, AgentOptions, AgentReport};
@@ -198,11 +201,13 @@ pub use search::{
     SearchHit, SearchKind, SearchQuery, SearchReport,
 };
 pub use serve::{HostConfig, ServeConfig, Server};
+pub use sftp::{SftpAttrs, SftpClient, SftpError, SftpObjectInfo, SftpStatus, SftpTransport};
 pub use snapshot_verify::{
     verify_restored_tree, verify_snapshot_from_source, RestoreVerification, VerifyMode,
     DEFAULT_VERIFY_SAMPLE,
 };
 pub use sparse::{ExportSlab, SparsebundleReport};
+pub use ssh::{SshError, SshTarget};
 pub use tier::{
     CostEstimate, CostLine, Horizons, RetrievalCostModel, RetrievalPrice, RetrievalTier,
     TierConfig, DAY_MS,

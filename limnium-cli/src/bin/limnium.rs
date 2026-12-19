@@ -264,6 +264,49 @@ struct WebDavAddArgs {
     webdav_retry_delay_ms: Option<u64>,
 }
 
+/// SFTP/SSH provider transport options shared by `provider add`,
+/// `provider setup` (#105).
+#[derive(Clone, Debug, Default, clap::Args)]
+#[allow(clippy::struct_field_names)]
+struct SftpAddArgs {
+    /// SFTP host name or IP address (enables the SFTP transport).
+    #[arg(long = "sftp-host")]
+    sftp_host: Option<String>,
+    /// SSH port (default 22).
+    #[arg(long = "sftp-port")]
+    sftp_port: Option<u16>,
+    /// SSH user name.
+    #[arg(long = "sftp-username")]
+    sftp_username: Option<String>,
+    /// Password reference (`env:VAR` or `file:PATH`; never a raw password).
+    #[arg(long = "sftp-password-ref")]
+    sftp_password_ref: Option<String>,
+    /// Ed25519 OpenSSH private key reference (`env:VAR` or `file:PATH`).
+    #[arg(long = "sftp-key-ref")]
+    sftp_key_ref: Option<String>,
+    /// Passphrase reference for an encrypted private key (`env:VAR` or `file:PATH`).
+    #[arg(long = "sftp-key-passphrase-ref")]
+    sftp_key_passphrase_ref: Option<String>,
+    /// Remote directory prefix (e.g. `/srv/limnium/slabs`).
+    #[arg(long = "sftp-prefix")]
+    sftp_prefix: Option<String>,
+    /// Expected host key fingerprint (`SHA256:<base64>`).
+    #[arg(long = "sftp-host-key-fingerprint")]
+    sftp_host_key_fingerprint: Option<String>,
+    /// `known_hosts` entry reference (`env:VAR` or `file:PATH`).
+    #[arg(long = "sftp-known-hosts-ref")]
+    sftp_known_hosts_ref: Option<String>,
+    /// Connect/read/write timeout in milliseconds (default 30000).
+    #[arg(long = "sftp-timeout-ms")]
+    sftp_timeout_ms: Option<u64>,
+    /// Attempts per operation for retryable failures (default 3).
+    #[arg(long = "sftp-max-attempts")]
+    sftp_max_attempts: Option<u32>,
+    /// Base retry delay in milliseconds (default 200).
+    #[arg(long = "sftp-retry-delay-ms")]
+    sftp_retry_delay_ms: Option<u64>,
+}
+
 /// Consumer OAuth provider transport options shared by `provider add`,
 /// `provider setup` (#105).
 #[derive(Clone, Debug, Default, clap::Args)]
@@ -339,6 +382,8 @@ enum ProviderAction {
         webdav: WebDavAddArgs,
         #[command(flatten)]
         oauth: OAuthAddArgs,
+        #[command(flatten)]
+        sftp: SftpAddArgs,
     },
     /// Run an OAuth 2.0 authorization flow and write a token file (0600,
     /// atomic) for a consumer provider (#105).
@@ -458,6 +503,8 @@ enum ProviderAction {
         webdav: WebDavAddArgs,
         #[command(flatten)]
         oauth: OAuthAddArgs,
+        #[command(flatten)]
+        sftp: SftpAddArgs,
         /// Create the bucket if it does not exist.
         #[arg(long)]
         create_bucket: bool,
@@ -3927,6 +3974,7 @@ fn provider_daemon_request(action: &ProviderAction) -> Result<Request, String> {
             s3,
             webdav,
             oauth,
+            sftp,
         } => {
             let class = storage_class
                 .as_deref()
@@ -3945,6 +3993,7 @@ fn provider_daemon_request(action: &ProviderAction) -> Result<Request, String> {
                 s3,
                 webdav,
                 oauth,
+                sftp,
             )
             .map_err(|error| format!("error: {error}"))?;
             Ok(Request::ProviderSet {
@@ -5085,6 +5134,7 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             s3,
             webdav,
             oauth,
+            sftp,
         } => provider_add_cmd(
             vault_dir,
             &id,
@@ -5093,6 +5143,7 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             &s3,
             &webdav,
             &oauth,
+            &sftp,
             latency_ms.unwrap_or(0),
             storage_class.as_deref(),
             allow_archive,
@@ -5233,6 +5284,7 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             s3,
             webdav,
             oauth,
+            sftp,
             create_bucket,
             no_test,
             no_sync,
@@ -5251,6 +5303,7 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
                 &s3,
                 &webdav,
                 &oauth,
+                &sftp,
             )?;
             let latency = latency_ms.unwrap_or(0);
             with_vault(vault_dir, |vault| -> CmdResult {
@@ -5575,6 +5628,53 @@ fn build_oauth_transport(
     }
 }
 
+fn build_sftp_transport(
+    sftp: &SftpAddArgs,
+) -> Result<Option<limnium_core::provider_route::ProviderTransport>, limnium_core::VaultError> {
+    use limnium_core::sftp::SftpTransport;
+    let Some(host) = &sftp.sftp_host else {
+        return Ok(None);
+    };
+    let username = sftp.sftp_username.clone().ok_or_else(|| {
+        limnium_core::VaultError::Corrupt(
+            "--sftp-username is required with --sftp-host".to_string(),
+        )
+    })?;
+    let mut transport = SftpTransport::new(host.clone(), username);
+    if let Some(port) = sftp.sftp_port {
+        transport.port = port;
+    }
+    transport.password_ref.clone_from(&sftp.sftp_password_ref);
+    transport.key_ref.clone_from(&sftp.sftp_key_ref);
+    transport
+        .key_passphrase_ref
+        .clone_from(&sftp.sftp_key_passphrase_ref);
+    if let Some(prefix) = &sftp.sftp_prefix {
+        transport.prefix.clone_from(prefix);
+    }
+    transport
+        .host_key_fingerprint
+        .clone_from(&sftp.sftp_host_key_fingerprint);
+    transport
+        .known_hosts_ref
+        .clone_from(&sftp.sftp_known_hosts_ref);
+    if let Some(timeout) = sftp.sftp_timeout_ms {
+        transport.timeout_ms = timeout;
+    }
+    transport.max_attempts = sftp
+        .sftp_max_attempts
+        .unwrap_or(limnium_core::sftp::DEFAULT_MAX_ATTEMPTS);
+    transport.retry_delay_ms = sftp
+        .sftp_retry_delay_ms
+        .unwrap_or(limnium_core::sftp::DEFAULT_RETRY_DELAY_MS);
+    transport.validate().map_err(|error| {
+        limnium_core::VaultError::Corrupt(format!("invalid SFTP transport: {error}"))
+    })?;
+    Ok(Some(limnium_core::provider_route::ProviderTransport::Sftp(
+        transport,
+    )))
+}
+
 fn build_provider_transport(
     _id: &str,
     dir: Option<&Path>,
@@ -5582,17 +5682,26 @@ fn build_provider_transport(
     s3: &S3AddArgs,
     webdav: &WebDavAddArgs,
     oauth: &OAuthAddArgs,
+    sftp: &SftpAddArgs,
 ) -> Result<limnium_core::provider_route::ProviderTransport, limnium_core::VaultError> {
     let s3_transport = build_s3_transport(s3)?;
     let webdav_transport = build_webdav_transport(webdav)?;
     let oauth_transport = build_oauth_transport(oauth)?;
-    match (dir, url, s3_transport, webdav_transport, oauth_transport) {
-        (Some(root), None, None, None, None) => {
+    let sftp_transport = build_sftp_transport(sftp)?;
+    match (
+        dir,
+        url,
+        s3_transport,
+        webdav_transport,
+        oauth_transport,
+        sftp_transport,
+    ) {
+        (Some(root), None, None, None, None, None) => {
             Ok(limnium_core::provider_route::ProviderTransport::LocalDir {
                 root: root.to_path_buf(),
             })
         }
-        (None, Some(base_url), None, None, None) => {
+        (None, Some(base_url), None, None, None, None) => {
             if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
                 return Err(limnium_core::VaultError::Corrupt(format!(
                     "provider URL must start with http:// or https://: {base_url}"
@@ -5602,12 +5711,14 @@ fn build_provider_transport(
                 base_url: base_url.to_string(),
             })
         }
-        (None, None, Some(transport), None, None)
-        | (None, None, None, Some(transport), None)
-        | (None, None, None, None, Some(transport)) => Ok(transport),
+        (None, None, Some(transport), None, None, None)
+        | (None, None, None, Some(transport), None, None)
+        | (None, None, None, None, Some(transport), None)
+        | (None, None, None, None, None, Some(transport)) => Ok(transport),
         _ => Err(limnium_core::VaultError::Corrupt(
             "provider needs exactly one of --dir, --url, --s3-endpoint/--bucket, \
-             --webdav-url, --dropbox-token-ref, --google-drive-token-ref, or --onedrive-token-ref"
+             --webdav-url, --dropbox-token-ref, --google-drive-token-ref, \
+             --onedrive-token-ref, or --sftp-host"
                 .to_string(),
         )),
     }
@@ -5648,11 +5759,12 @@ fn provider_add_cmd(
     s3: &S3AddArgs,
     webdav: &WebDavAddArgs,
     oauth: &OAuthAddArgs,
+    sftp: &SftpAddArgs,
     latency_ms: u32,
     storage_class: Option<&str>,
     allow_archive: bool,
 ) -> CmdResult {
-    let transport = build_provider_transport(id, dir, url, s3, webdav, oauth)?;
+    let transport = build_provider_transport(id, dir, url, s3, webdav, oauth, sftp)?;
     with_vault(vault_dir, |vault| -> CmdResult {
         let config = apply_provider_endpoint(
             vault,
@@ -9498,6 +9610,14 @@ fn print_provider(value: &serde_json::Value) {
                             "onedrive {} (prefix {})",
                             onedrive["graph_base"].as_str().unwrap_or("?"),
                             onedrive["prefix"].as_str().unwrap_or(""),
+                        )
+                    } else if let Some(sftp) = transport.get("sftp") {
+                        format!(
+                            "sftp {}@{}:{} (prefix {})",
+                            sftp["username"].as_str().unwrap_or("?"),
+                            sftp["host"].as_str().unwrap_or("?"),
+                            sftp["port"].as_u64().unwrap_or(22),
+                            sftp["prefix"].as_str().unwrap_or(""),
                         )
                     } else {
                         "?".to_string()

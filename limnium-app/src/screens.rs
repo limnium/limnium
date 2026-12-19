@@ -9789,6 +9789,81 @@ impl LimniumApp {
                         .child(creds_profile),
                 );
             }
+            ProviderKind::Sftp => {
+                let host =
+                    self.provider_text_field(cx, ProviderField::SftpHost, "SFTP host", "nas.lan");
+                let port = self.provider_text_field(cx, ProviderField::SftpPort, "SSH port", "22");
+                let username = self.provider_text_field(
+                    cx,
+                    ProviderField::SftpUsername,
+                    "SSH username",
+                    "backup",
+                );
+                let prefix = self.provider_text_field(
+                    cx,
+                    ProviderField::Prefix,
+                    "Remote directory prefix",
+                    "/srv/limnium/slabs",
+                );
+                let password_ref = self.provider_text_field(
+                    cx,
+                    ProviderField::SftpPasswordRef,
+                    "Password reference (env:VAR or file:PATH)",
+                    "env:LIMNIUM_SFTP_PASSWORD",
+                );
+                let key_ref = self.provider_text_field(
+                    cx,
+                    ProviderField::SftpKeyRef,
+                    "Private key reference (env:VAR or file:PATH)",
+                    "file:/home/me/.ssh/id_ed25519",
+                );
+                let passphrase_ref = self.provider_text_field(
+                    cx,
+                    ProviderField::SftpKeyPassphraseRef,
+                    "Key passphrase reference (optional)",
+                    "env:LIMNIUM_SFTP_KEY_PASSPHRASE",
+                );
+                let fingerprint = self.provider_text_field(
+                    cx,
+                    ProviderField::SftpHostKeyFingerprint,
+                    "Host key fingerprint (SHA256:...)",
+                    "SHA256:...",
+                );
+                let known_hosts = self.provider_text_field(
+                    cx,
+                    ProviderField::SftpKnownHostsRef,
+                    "known_hosts reference (env:VAR or file:PATH)",
+                    "file:/home/me/.ssh/known_hosts",
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(id_field)
+                        .child(host)
+                        .child(port)
+                        .child(username)
+                        .child(prefix),
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(password_ref)
+                        .child(key_ref)
+                        .child(passphrase_ref),
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(fingerprint)
+                        .child(known_hosts),
+                );
+            }
             ProviderKind::Dropbox | ProviderKind::GoogleDrive | ProviderKind::OneDrive => {
                 let token_ref = self.provider_text_field(
                     cx,
@@ -9933,8 +10008,9 @@ impl LimniumApp {
         }
         card = card.child(action_row);
         card.child(Self::hint(
-            "CLI: limnium provider add --webdav-url … · limnium provider oauth <provider> · \
-             provider test/bootstrap/sync · limnium schedule --cloud-sync-providers …"
+            "CLI: limnium provider add --sftp-host --sftp-username --sftp-key-ref \
+             --sftp-host-key-fingerprint … · limnium provider test/bootstrap/sync · \
+             limnium schedule --cloud-sync-providers …"
                 .to_string(),
         ))
     }
@@ -11145,6 +11221,14 @@ fn provider_field_key(field: ProviderField) -> &'static str {
         ProviderField::TokenRef => "token-ref",
         ProviderField::ClientId => "client-id",
         ProviderField::ClientSecretRef => "client-secret-ref",
+        ProviderField::SftpHost => "sftp-host",
+        ProviderField::SftpPort => "sftp-port",
+        ProviderField::SftpUsername => "sftp-username",
+        ProviderField::SftpPasswordRef => "sftp-password-ref",
+        ProviderField::SftpKeyRef => "sftp-key-ref",
+        ProviderField::SftpKeyPassphraseRef => "sftp-key-passphrase-ref",
+        ProviderField::SftpHostKeyFingerprint => "sftp-host-key-fingerprint",
+        ProviderField::SftpKnownHostsRef => "sftp-known-hosts-ref",
         ProviderField::LatencyMs => "latency-ms",
     }
 }

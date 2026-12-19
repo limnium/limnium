@@ -100,6 +100,23 @@ sha2 = "0.10"
 rustls.workspace = true
 rustls-rustcrypto.workspace = true
 rustls-native-certs.workspace = true
+# Pure-Rust SSH-2 + SFTP v3 provider transport (#105). Every crate below is
+# pure Rust with no C/assembly and is already in Cargo.lock or the
+# RustCrypto family used by the TLS stack:
+# - hmac 0.12 + sha2 0.10: hmac-sha2-256 (MIT OR Apache-2.0).
+# - aes 0.8 + ctr 0.9: aes128-ctr / aes256-ctr (MIT OR Apache-2.0).
+# - ed25519-dalek 3: host-key verification and publickey auth
+#   (BSD-3-Clause, MSRV 1.85; already in the lockfile).
+# - base64 0.22: OpenSSH key/fingerprint encoding (MIT OR Apache-2.0).
+# - bcrypt-pbkdf 0.10: OpenSSH passphrase-protected private keys
+#   (MIT OR Apache-2.0; pure-Rust blowfish/pbkdf2/sha2).
+hmac = "0.12"
+aes = "0.8"
+cipher = "0.4"
+ctr = "0.9"
+ed25519-dalek = "3.0"
+base64 = "0.22"
+bcrypt-pbkdf = "0.10"
 
 # Restore-side xattr materialization (#19, #23). `xattr` is
 # MIT/Apache-2.0, pure Rust, Unix-only; non-Unix targets report host

@@ -39,6 +39,17 @@ windows = { version = "0.58", features = [
 [dev-dependencies]
 rustls.workspace = true
 rustls-rustcrypto.workspace = true
+# Test-only: the shared mock SSH/SFTP server in
+# `limnium-core/tests/common/sftp.rs` uses the same pure-Rust crypto
+# primitives as the limnium-core transport. Not in the CLI/daemon build.
+aes = "0.8"
+base64 = "0.22"
+cipher = "0.4"
+ctr = "0.9"
+ed25519-dalek = "3.0"
+hmac = "0.12"
+sha2 = "0.10"
+x25519-dalek.workspace = true
 
 [lints]
 workspace = true

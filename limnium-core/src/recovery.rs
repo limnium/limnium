@@ -293,6 +293,19 @@ fn provider_credential_ref(transport: &ProviderTransport) -> Option<String> {
                 refs.push(redact_credential_ref(secret));
             }
         }
+        ProviderTransport::Sftp(sftp) => {
+            for reference in [
+                sftp.password_ref.as_deref(),
+                sftp.key_ref.as_deref(),
+                sftp.key_passphrase_ref.as_deref(),
+                sftp.known_hosts_ref.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                refs.push(redact_credential_ref(reference));
+            }
+        }
     }
     if refs.is_empty() {
         None
@@ -346,6 +359,10 @@ fn provider_targets(
                     ProviderTransport::OneDrive(onedrive) => (
                         "onedrive".to_string(),
                         Some(redact_url(&onedrive.graph_base)),
+                    ),
+                    ProviderTransport::Sftp(sftp) => (
+                        "sftp".to_string(),
+                        Some(format!("{}@{}:{}", sftp.username, sftp.host, sftp.port)),
                     ),
                 };
                 targets.insert(

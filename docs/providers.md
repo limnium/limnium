@@ -402,10 +402,10 @@ limnium provider setup --id nas --webdav-url http://127.0.0.1:8080/dav \
   `http://` remains accepted for local proxies/gateways.
 - **Other #105 backends**: the OAuth consumer storages (Dropbox,
   Google Drive, OneDrive) are implemented over the same HTTP/1.1 +
-  in-process TLS client — see "OAuth consumer storage providers" below.
-  SFTP/SSH remains **not implemented** because no compliant pure-Rust
-  dependency path exists (see "SFTP status" below); the default build
-  stays air-gapped until configured.
+  in-process TLS client — see "OAuth consumer storage providers" below;
+  SFTP/SSH is implemented with a self-contained pure-Rust SSH-2 + SFTP v3
+  client — see "SFTP provider" below. The default build stays air-gapped
+  until configured.
 
 ## Guided onboarding and cloud sync (#90)
 
@@ -484,20 +484,21 @@ entirely over daemon IPC (IPC-first law — no second vault
 implementation in the GUI):
 
 - **List**: configured endpoints (`ProviderList`), transport kind
-  (`local-dir` / `http` / `s3` / `webdav`), location/prefix/detail,
+  (`local-dir` / `http` / `s3` / `webdav` / `sftp` / consumer backends), location/prefix/detail,
   credential-reference summary (env var names or credentials-file path
   only), latency, per-provider upload/read counters, and the current
   cloud-sync schedule.
 - **Add / edit**: a provider form with kind selection and fields for
   every transport (`ProviderSet`; saving an existing id replaces it).
-  S3 and WebDAV fields are **credential references only** (env var
-  names or credentials-file path); the form has no raw secret inputs,
+  S3, WebDAV, OAuth, and SFTP fields are **credential references only**
+  (`env:VAR` / `file:PATH`); the form has no raw secret inputs,
   and validation errors (missing id, empty bucket/path, bad scheme,
   invalid endpoint/TLS host, invalid latency/storage class) appear as
   toasts.
 - **Test / test + write probe / Bootstrap**: `ProviderTest` (list +
-  optional PUT/HEAD/DELETE probe), `ProviderBootstrap` (bucket or
-  WebDAV collection plus layout validation, creating it if needed).
+  optional PUT/HEAD/DELETE probe), `ProviderBootstrap` (bucket,
+  WebDAV collection, or SFTP directory plus layout validation, creating
+  it if needed).
 - **Sync / dry-run**: `CloudSync` for one provider or all configured
   providers, with a dry-run cost preview that performs no uploads, and
   a result toast reporting uploads, skips, deferrals, projected cost, or
@@ -539,10 +540,22 @@ and reports that it is not available over `--daemon`.
   placement/routing, restore through the WebDAV replica, CLI setup/add/
   test/bootstrap/sync/remove, daemon IPC provider requests, CLI
   `--daemon` parity, and scheduled daemon sync after a snapshot.
+- **SFTP**: a std-TCP mock SSH-2/SFTP v3 server (`MockSftp` in
+  `limnium-core/tests/common/sftp.rs`) speaks curve25519-sha256,
+  ssh-ed25519 host keys, aes128-ctr + hmac-sha2-256, password and
+  Ed25519 publickey auth, one session channel, and SFTP v3 operations
+  over a temp directory jail with failure injection. Tests cover
+  CRUD/ranges/listing, both auth methods, wrong host key fingerprint /
+  known_hosts failures, credential redaction, bootstrap/test/write
+  probe/layout validation, cloud sync cost preview + uploads +
+  failure/resume/adoption, router placement/routing, restore through
+  the SFTP replica, WORM refusal, CLI add/setup/test/bootstrap/sync/
+  list/restore/remove, daemon IPC provider requests, and CLI
+  `--daemon` parity.
 - **GUI**: app model tests cover provider form validation/endpoint
-  building/round-tripping for all four transports, provider-list reply
-  parsing (locations, credential-reference summaries, stats, schedule),
-  and offline sample-client behavior.
+  building/round-tripping for every transport including SFTP,
+  provider-list reply parsing (locations, credential-reference
+  summaries, stats, schedule), and offline sample-client behavior.
 
 ## OAuth consumer storage providers (#105)
 
@@ -700,33 +713,119 @@ Pointing them at local plain-HTTP mock servers gives zero-network tests.
   parity). The app performs no OAuth flow itself — `provider oauth` is a
   CLI helper (the GUI shows the command).
 
-### SFTP status (blocked)
+## SFTP provider (#105)
 
-SFTP/SSH is **not implemented**, and no compliant pure-Rust dependency
-path exists under the project rules (pure Rust, no C/assembly crypto, no
-subprocesses in product paths, MSRV 1.85, allowed licenses):
+An SFTP server (OpenSSH `internal-sftp`, NAS, self-hosted host) can be a
+provider endpoint alongside S3-compatible buckets, WebDAV collections,
+OAuth consumer storages, local directories, and read-only HTTP range
+endpoints. The client is a **self-contained pure-Rust SSH-2 + SFTP v3
+implementation** (`limnium-core/src/ssh.rs`, `limnium-core/src/sftp.rs`);
+it adds no C/assembly crypto and no subprocesses, and it is opt-in:
+nothing is contacted until an endpoint is configured and an operation is
+requested.
 
-- `russh` 0.63.1 declares MSRV 1.85 and is Apache-2.0, but it
-  `compile_error!`s unless either the `ring` or `aws-lc-rs` crypto
-  feature is enabled. `ring` 0.17 includes assembly/C crypto, and
-  `aws-lc-rs` builds the C library `aws-lc-sys`; both violate the
-  no-C/no-asm rule. There is no pure-Rust/RustCrypto backend feature in
-  0.63.1.
-- `russh` 0.66.2 raises `rust-version` to 1.89 (above the workspace
-  MSRV 1.85) and carries the same `ring`/`aws-lc-rs` requirement.
-- `russh-sftp` 4.0.0 builds on `russh`; `ssh2` links the C library
-  libssh2; the `openssh` crate shells out to the `ssh` binary
-  (no-subprocess product law).
+```sh
+# Password auth via an environment-variable reference
+limnium provider add --id nas \
+  --sftp-host nas.lan --sftp-port 22 --sftp-username backup \
+  --sftp-prefix /srv/limnium/slabs \
+  --sftp-password-ref env:LIMNIUM_SFTP_PASSWORD \
+  --sftp-host-key-fingerprint SHA256:...
 
-Adding any of these would require changing the MSRV or the allow list /
-no-C policy, which is out of scope and left for an owner decision. No
-SFTP code or dependency was added.
+# Ed25519 publickey auth (OpenSSH private key, optional passphrase ref)
+limnium provider setup --id nas \
+  --sftp-host nas.lan --sftp-username backup \
+  --sftp-prefix /srv/limnium/slabs \
+  --sftp-key-ref file:$HOME/.ssh/id_ed25519 \
+  --sftp-key-passphrase-ref env:LIMNIUM_SFTP_KEY_PASSPHRASE \
+  --sftp-known-hosts-ref file:$HOME/.ssh/known_hosts \
+  --create-bucket --write-probe --schedule
+```
+
+- **Pure-Rust protocol subset** (`limnium-core/src/ssh.rs`):
+  SSH-2 version exchange, binary packet framing with padding, sequence
+  numbers, bounded packet sizes/timeouts, `KEXINIT` negotiation,
+  `curve25519-sha256` (RFC 8731, plus the `curve25519-sha256@libssh.org`
+  alias) key exchange + exchange hash, `ssh-ed25519` host keys, cipher
+  `aes128-ctr` + MAC `hmac-sha2-256` with RFC 4253 key derivation,
+  `NEWKEYS`, `EXT_INFO` tolerance, `SERVICE_REQUEST ssh-userauth`,
+  `USERAUTH_REQUEST` `password` and `publickey` (Ed25519), a single
+  `session` channel with `sftp` subsystem, and bounded channel
+  window/`WINDOW_ADJUST` handling. Algorithms outside this set are
+  refused at negotiation.
+- **Host-key verification is fail closed.** Configure
+  `host_key_fingerprint` (`SHA256:<unpadded base64>` of the host key
+  blob, as printed by `ssh-keygen -lf host_key.pub -E sha256`) and/or
+  `known_hosts_ref` (`env:VAR` or `file:PATH` containing OpenSSH
+  known_hosts lines for the host / `[host]:port`). Both are verified
+  when present; the server's `ssh-ed25519` signature over the exchange
+  hash is always verified. The transport refuses to validate without a
+  fingerprint or known_hosts reference — **there is no trust-on-first-
+  use mode**; provision the fingerprint out of band. Hashed known_hosts
+  entries (`|1|...`) are not supported.
+- **Credentials are references only.** `providers.json` stores
+  `password_ref`, `key_ref`, `key_passphrase_ref`, and `known_hosts_ref`
+  as `env:VAR` or `file:PATH` references — raw values are rejected by
+  validation (`SftpTransport` denies unknown fields, so a raw
+  `"password"` key fails deserialization). Values resolve in memory at
+  connection time, `Debug` output for resolved auth/transport is
+  redacted, and errors name variables/paths, never secrets. OpenSSH
+  Ed25519 private keys are supported unencrypted or passphrase-protected
+  (`bcrypt` KDF with `aes128-ctr`/`aes256-ctr` via pure-Rust
+  `bcrypt-pbkdf`); only single-key `ssh-ed25519` files are accepted.
+- **Configuration**: `providers.json` stores
+  `"transport": {"sftp": {"host": "nas.lan", "port": 22,
+  "username": "backup", "password_ref": "env:…"|null,
+  "key_ref": "file:…"|null, "key_passphrase_ref": null,
+  "prefix": "/srv/limnium/slabs", "host_key_fingerprint": "SHA256:…",
+  "known_hosts_ref": null, "timeout_ms": 30000, "max_attempts": 3,
+  "retry_delay_ms": 200}}`. Prefixes are POSIX paths (absolute or
+  relative; empty means the SSH user's home); object names stay flat and
+  `..`/backslash/control-character traversal is rejected.
+- **Operations** (`limnium-core/src/sftp.rs`): SFTP v3 `INIT`/`VERSION`,
+  `REALPATH`, `OPEN`/`READ`/`WRITE`/`CLOSE`, `STAT`/`LSTAT`,
+  `OPENDIR`/`READDIR`/`CLOSE`, `REMOVE`, `MKDIR`/`RMDIR`, and `RENAME`.
+  Whole/ranged GET reads chunks of at most 32 KiB; PUT writes chunks of
+  at most 32 KiB and truncates existing files; listing filters `.`/`..`
+  and non-file entries and is sorted deterministically by name.
+- **Bootstrap**: `provider bootstrap` lists the remote root; when it is
+  missing and `--create-bucket` is given, the root path (and parents) is
+  created segment-by-segment with idempotent `MKDIR`. The same
+  metadata-on-cold layout validation as S3/WebDAV applies.
+- **Test**: `provider test` lists the root; `--write-probe` adds a
+  `PUT` + `STAT` + `DELETE` round-trip of a tiny probe object.
+- **Retries / timeouts**: connect/read/write operations use
+  `timeout_ms` (default 30 s); retryable transport/status failures
+  reconnect and retry with exponential backoff (`--sftp-max-attempts`,
+  default 3; `--sftp-retry-delay-ms`, default 200).
+- **Routing/placement/sync/restore**: SFTP endpoints go through the same
+  provider router, placement, `provider sync`, cost preview,
+  resume/failure reports, usage counters, egress ledger, and ranged
+  restore path as S3/WebDAV providers. `provider place`/`provider sync`
+  upload slab objects only. Object Lock / WORM is refused for SFTP
+  providers with an explicit `PolicyRefused` error (SFTP v3 has no
+  Object Lock API).
+- **Limitations**: SSH-2 only; `curve25519-sha256` KEX,
+  `ssh-ed25519` host keys, `aes128-ctr` + `hmac-sha2-256`, and Ed25519
+  publickey or password auth only — RSA/ECDSA host or user keys,
+  OpenSSH certificates, ssh-agent, `ProxyJump`, keyboard-interactive
+  auth, and hashed known_hosts entries are not supported. Host keys are
+  never auto-trusted (configure a fingerprint or known_hosts reference).
+- **Tests**: pure unit tests cover SSH packet framing/padding/sequence/
+  MAC tamper detection, RFC 4253 key-derivation reference vectors,
+  OpenSSH key parsing (encrypted and unencrypted), known_hosts
+  verification, credential redaction, SFTP packet encode/decode, status
+  mapping, attrs/name parsing bounds, and path safety; integration tests
+  use a local loopback mock SSH/SFTP server (`MockSftp` in
+  `limnium-core/tests/common/mod.rs`) to exercise CRUD/ranges/listing,
+  password and publickey auth, host-key failure, retries, bootstrap/test
+  probes, cloud sync/resume/restore, router placement/routing, and WORM
+  refusal. No real network hosts or credentials are used.
 
 ### Consumer/object backends beyond S3 (#105) — status
 
 The provider layer (`SlabProvider` / provider router + `ProviderTransport`
 enum) remains the extension point, and `cloud_sync` operates on the
 router's list/write/head interface. **Implemented and tested**: WebDAV,
-Dropbox, Google Drive, and OneDrive. **Not implemented**: SFTP/SSH — see
-"SFTP status (blocked)" above for the concrete dependency blockers.
+Dropbox, Google Drive, OneDrive, and SFTP/SSH.
 
