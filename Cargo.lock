@@ -2870,6 +2870,45 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "heifer"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b8df374d69a6ba386f301269c8a6ccd06c224441241c340784fd8af0da516a0"
+dependencies = [
+ "heifer-av1-dec",
+ "heifer-hevc-dec",
+ "heifer-isobmff",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "heifer-av1-dec"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bee60bd4b0dd9e80258cbc3ad026c901131560060e5315449b0efbe24aed935f"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "heifer-hevc-dec"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d01948530caa33e1b3cc7ed878e0fab5b0c67e3e476861a0b8bb4bb18e4a20d"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "heifer-isobmff"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ac3ef75e231548b088eb66ce6aaa1fc989784a0ceb3a98af764a26a8c8a14c0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3596,6 +3635,8 @@ dependencies = [
  "fs2",
  "getrandom 0.2.17",
  "gif",
+ "heifer",
+ "heifer-av1-dec",
  "image-webp",
  "libc",
  "limnifs-core",

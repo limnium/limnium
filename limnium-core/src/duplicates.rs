@@ -12,14 +12,17 @@
 //! * **Perceptual similarity** is a pure-Rust, no-C-dependency
 //!   `aHash` + `dHash` (128 bits, rotation-canonicalized) over PNG,
 //!   JPEG, BMP, PNM (`P2`/`P3`/`P5`/`P6`), WebP (first frame), GIF
-//!   (first frame), and TIFF (first page, classic or `BigTIFF`), plus a
-//!   128-bit pitch-contour + energy-envelope fingerprint over WAV/PCM,
-//!   MP3, FLAC, Ogg Vorbis, and M4A/AAC audio. Decoding uses pure-Rust
-//!   crates (`png`, `zune-jpeg`, `image-webp`, `gif`, `tiff`,
-//!   `symphonia`, `rustfft`); formats are sniffed from magic bytes, with
-//!   the extension as a fallback for malformed payloads. Audio and images
-//!   are never clustered together. HEIC/HEIF, AVIF, and video remain out
-//!   of scope (see the module docs in `docs/space-duplicates.md`).
+//!   (first frame), TIFF (first page, classic or `BigTIFF`), HEIC/HEIF,
+//!   and AVIF still images, a first-keyframe fingerprint over AV1 video
+//!   tracks in ISOBMFF (MP4/MOV), plus a 128-bit pitch-contour +
+//!   energy-envelope fingerprint over WAV/PCM, MP3, FLAC, Ogg Vorbis,
+//!   and M4A/AAC audio. Decoding uses pure-Rust crates (`png`,
+//!   `zune-jpeg`, `image-webp`, `gif`, `tiff`, `heifer`, `symphonia`,
+//!   `rustfft`); formats are sniffed from magic bytes, with the
+//!   extension as a fallback for malformed payloads. Audio, image, and
+//!   video fingerprints never cluster with each other. HEVC/H.264/VP9
+//!   video and AV1 in Matroska remain out of scope (see the module docs
+//!   in `docs/space-duplicates.md`).
 //! * The scanner accepts live directories, vault snapshots (reusing
 //!   manifest drop lists; multi-host catalogs work through the shared
 //!   `Vault`), or both together for cross live↔snapshot clusters.
@@ -255,14 +258,15 @@ pub fn file_fingerprint(path: &Path) -> Result<String> {
 // Perceptual similarity (pure Rust image + audio fingerprints)
 // ---------------------------------------------------------------------------
 
-/// Which kind of media a [`PerceptualHash`] fingerprints. Audio files
-/// are only ever compared with audio, images with images.
+/// Which kind of media a [`PerceptualHash`] fingerprints. Audio, image,
+/// and video fingerprints are only ever compared within their own kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PerceptualKind {
     #[default]
     Image,
     Audio,
+    Video,
 }
 
 impl PerceptualKind {
@@ -272,11 +276,12 @@ impl PerceptualKind {
     }
 }
 
-/// Perceptual hash of an image or audio file. Images use a 64-bit
-/// average hash plus a 64-bit difference hash over an 8x8 (resp. 9x8)
-/// grayscale grid, canonicalized over the four 90-degree rotations;
-/// audio uses 64 bits of pitch contour and 64 bits of energy envelope
-/// from a bounded spectral analysis.
+/// Perceptual hash of an image, video keyframe, or audio file. Images
+/// and video keyframes use a 64-bit average hash plus a 64-bit
+/// difference hash over an 8x8 (resp. 9x8) grayscale grid, canonicalized
+/// over the four 90-degree rotations; audio uses 64 bits of pitch
+/// contour and 64 bits of energy envelope from a bounded spectral
+/// analysis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerceptualHash {
     pub ahash: u64,
@@ -299,10 +304,17 @@ impl PerceptualHash {
         self.kind == PerceptualKind::Audio
     }
 
+    /// True for a video keyframe fingerprint.
+    #[must_use]
+    pub fn is_video(&self) -> bool {
+        self.kind == PerceptualKind::Video
+    }
+
     /// Combined perceptual distance: 128-bit Hamming distance (`aHash`
-    /// 64 + `dHash` 64 for images, or audio pitch-contour +
-    /// energy-envelope) plus, for images, twice the absolute mean-luma
-    /// delta. Different media kinds are never similar (`u32::MAX`).
+    /// 64 + `dHash` 64 for images and video keyframes, or audio
+    /// pitch-contour + energy-envelope) plus, for images and video
+    /// keyframes, twice the absolute mean-luma delta. Different media
+    /// kinds are never similar (`u32::MAX`).
     #[must_use]
     pub fn distance(&self, other: &Self) -> u32 {
         if self.kind != other.kind {
@@ -310,7 +322,7 @@ impl PerceptualHash {
         }
         let hamming =
             (self.ahash ^ other.ahash).count_ones() + (self.dhash ^ other.dhash).count_ones();
-        if self.kind == PerceptualKind::Image {
+        if self.kind != PerceptualKind::Audio {
             if let (Some(left), Some(right)) = (self.mean_luma, other.mean_luma) {
                 return hamming.saturating_add(u32::from(left.abs_diff(right)).saturating_mul(2));
             }
@@ -351,11 +363,29 @@ struct RgbImage {
     rgb: Vec<[u8; 3]>,
 }
 
+fn is_video_extension(ext_lower: &str) -> bool {
+    matches!(ext_lower, "mp4" | "m4v" | "mov")
+}
+
 fn is_perceptual_extension(ext_lower: &str) -> bool {
     matches!(
         ext_lower,
-        "bmp" | "ppm" | "pgm" | "pnm" | "png" | "jpg" | "jpeg" | "webp" | "gif" | "tif" | "tiff"
-    ) || crate::perceptual_audio::is_audio_extension(ext_lower)
+        "bmp"
+            | "ppm"
+            | "pgm"
+            | "pnm"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "heif"
+            | "avif"
+    ) || is_video_extension(ext_lower)
+        || crate::perceptual_audio::is_audio_extension(ext_lower)
 }
 
 /// Image formats understood by the perceptual hasher. Formats are
@@ -370,6 +400,7 @@ enum ImageFormat {
     WebP,
     Gif,
     Tiff,
+    Heif,
 }
 
 fn is_tiff_magic(data: &[u8]) -> bool {
@@ -378,6 +409,65 @@ fn is_tiff_magic(data: &[u8]) -> bool {
         || (data.len() >= 4
             && ((&data[..2] == b"II" && &data[2..4] == b"\x2B\x00")
                 || (&data[..2] == b"MM" && &data[2..4] == b"\x00\x2B")))
+}
+
+fn brand_equals(brand: &[u8], expected: &[u8]) -> bool {
+    brand == expected
+}
+
+/// Major brand and remaining 4-byte compatible brands of a leading
+/// ISOBMFF `ftyp` box.
+fn ftyp_brands(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    if data.len() < 12 || &data[4..8] != b"ftyp" {
+        return None;
+    }
+    let size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let brand_start: usize = if size == 1 { 16 } else { 8 };
+    let compatible_start = brand_start.checked_add(8)?;
+    let end = if size == 0 || size == 1 {
+        data.len()
+    } else {
+        (size as usize).min(data.len())
+    };
+    if end < compatible_start {
+        return None;
+    }
+    let major = data.get(brand_start..brand_start + 4)?;
+    let compatible = data.get(compatible_start..end)?;
+    Some((major, compatible))
+}
+
+fn is_heif_image_brand(brand: &[u8]) -> bool {
+    brand_equals(brand, b"avif")
+        || brand_equals(brand, b"heic")
+        || brand_equals(brand, b"heix")
+        || brand_equals(brand, b"hevc")
+        || brand_equals(brand, b"hevx")
+        || brand_equals(brand, b"mif1")
+        || brand_equals(brand, b"mif2")
+}
+
+fn is_isobmff_image(data: &[u8]) -> bool {
+    let Some((major, compatible)) = ftyp_brands(data) else {
+        return false;
+    };
+    if brand_equals(major, b"avis") || brand_equals(major, b"msf1") {
+        return false;
+    }
+    is_heif_image_brand(major) || compatible.chunks_exact(4).any(is_heif_image_brand)
+}
+
+fn is_video_ftyp_brand(brand: &[u8]) -> bool {
+    [
+        b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"av01", b"qt  ",
+        b"m4v ", b"dash", b"msdh", b"msix",
+    ]
+    .iter()
+    .any(|expected| brand_equals(brand, expected.as_slice()))
+}
+
+fn is_isobmff_video_candidate(data: &[u8]) -> bool {
+    ftyp_brands(data).is_some_and(|(major, _)| is_video_ftyp_brand(major))
 }
 
 fn sniff_image_format(data: &[u8]) -> Option<ImageFormat> {
@@ -395,6 +485,8 @@ fn sniff_image_format(data: &[u8]) -> Option<ImageFormat> {
         Some(ImageFormat::Pnm)
     } else if is_tiff_magic(data) {
         Some(ImageFormat::Tiff)
+    } else if is_isobmff_image(data) {
+        Some(ImageFormat::Heif)
     } else {
         None
     }
@@ -409,6 +501,7 @@ fn format_from_extension(ext_lower: &str) -> Option<ImageFormat> {
         "webp" => Some(ImageFormat::WebP),
         "gif" => Some(ImageFormat::Gif),
         "tif" | "tiff" => Some(ImageFormat::Tiff),
+        "heic" | "heif" | "avif" => Some(ImageFormat::Heif),
         _ => None,
     }
 }
@@ -689,6 +782,10 @@ fn grid_luma_rotated(image: &RgbImage, cols: usize, rows: usize, rotation: u8) -
 }
 
 fn perceptual_hash_image(image: &RgbImage) -> PerceptualHash {
+    perceptual_hash_raster(image, PerceptualKind::Image)
+}
+
+fn perceptual_hash_raster(image: &RgbImage, kind: PerceptualKind) -> PerceptualHash {
     // Canonicalize orientation: the minimum fingerprint over the four
     // 90-degree rotations is a rotation-invariant representative, so a
     // rotated copy hashes identically to the original.
@@ -728,7 +825,7 @@ fn perceptual_hash_image(image: &RgbImage) -> PerceptualHash {
         dhash,
         width: image.width as u32,
         height: image.height as u32,
-        kind: PerceptualKind::Image,
+        kind,
         mean_luma: Some(mean_luma),
     }
 }
@@ -1138,9 +1235,258 @@ fn decode_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
     Ok(RgbImage { width, height, rgb })
 }
 
+fn checked_pixel_count(
+    width: usize,
+    height: usize,
+    label: &str,
+) -> std::result::Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("{label} image has zero dimension"));
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| format!("{label} dimensions overflow"))?;
+    if pixels > PERCEPTUAL_MAX_PIXELS {
+        return Err(format!(
+            "{label} image too large: {pixels} pixels (max {PERCEPTUAL_MAX_PIXELS})"
+        ));
+    }
+    Ok(pixels)
+}
+
+fn rgb_from_rgba8(
+    width: u32,
+    height: u32,
+    data: &[u8],
+    label: &str,
+) -> std::result::Result<RgbImage, String> {
+    let width = width as usize;
+    let height = height as usize;
+    let pixels = checked_pixel_count(width, height, label)?;
+    let expected = pixels
+        .checked_mul(4)
+        .ok_or_else(|| format!("{label} pixel data size overflow"))?;
+    if data.len() != expected {
+        return Err(format!(
+            "{label} pixel data truncated: got {} of {expected} bytes",
+            data.len()
+        ));
+    }
+    let mut rgb = Vec::with_capacity(pixels);
+    for pixel in data.chunks_exact(4) {
+        rgb.push([pixel[0], pixel[1], pixel[2]]);
+    }
+    Ok(RgbImage { width, height, rgb })
+}
+
+fn is_avif_brand(data: &[u8]) -> bool {
+    ftyp_brands(data).is_some_and(|(major, compatible)| {
+        brand_equals(major, b"avif")
+            || compatible
+                .chunks_exact(4)
+                .any(|brand| brand_equals(brand, b"avif"))
+    })
+}
+
+fn heif_label(data: &[u8], extension: &str) -> &'static str {
+    if is_avif_brand(data) || (ftyp_brands(data).is_none() && extension == "avif") {
+        "AVIF"
+    } else {
+        "HEIC/HEIF"
+    }
+}
+
+/// Decode a still HEIC/HEIF or AVIF image through `heifer` into an RGB
+/// raster. Dimensions are checked before the pixel decode; the decoder
+/// runs single-threaded with the shared pixel cap, and alpha is ignored
+/// like PNG/JPEG.
+fn decode_heif(data: &[u8], extension: &str) -> std::result::Result<RgbImage, String> {
+    let label = heif_label(data, extension);
+    if let Ok(info) = heifer::read_info(data) {
+        checked_pixel_count(info.width as usize, info.height as usize, label)?;
+    }
+    let options = heifer::Options::new()
+        .with_max_threads(1)
+        .with_max_pixels(PERCEPTUAL_MAX_PIXELS as u64);
+    let image = heifer::decode_rgba8(data, &options)
+        .map_err(|error| format!("{label} decode failed: {error}"))?;
+    rgb_from_rgba8(image.width, image.height, &image.data, label)
+}
+
+fn iso_child<'a>(content: &'a [u8], kind: &[u8]) -> std::result::Result<Option<&'a [u8]>, String> {
+    for boxed in heifer::heifer_isobmff::BoxIter::new(content) {
+        let boxed = boxed.map_err(|error| format!("invalid ISOBMFF video: {error}"))?;
+        if boxed.header.box_type.0.as_slice() == kind {
+            return Ok(Some(boxed.content));
+        }
+    }
+    Ok(None)
+}
+
+fn required_child<'a>(
+    content: &'a [u8],
+    kind: &[u8],
+    what: &str,
+) -> std::result::Result<&'a [u8], String> {
+    iso_child(content, kind)?.ok_or_else(|| format!("invalid ISOBMFF video: missing `{what}` box"))
+}
+
+/// Extract the `av1C` configuration record of the `track_index`-th
+/// `trak` in the `moov` box.
+fn track_av1_config(
+    data: &[u8],
+    track_index: usize,
+) -> std::result::Result<heifer::heifer_isobmff::boxes::Av1Config, String> {
+    let moov = required_child(data, b"moov", "moov")?;
+    let mut index = 0usize;
+    for boxed in heifer::heifer_isobmff::BoxIter::new(moov) {
+        let boxed = boxed.map_err(|error| format!("invalid ISOBMFF video: {error}"))?;
+        if boxed.header.box_type.0 != *b"trak" {
+            continue;
+        }
+        if index == track_index {
+            let mdia = required_child(boxed.content, b"mdia", "mdia")?;
+            let minf = required_child(mdia, b"minf", "minf")?;
+            let stbl = required_child(minf, b"stbl", "stbl")?;
+            let stsd = required_child(stbl, b"stsd", "stsd")?;
+            let entries = stsd
+                .get(8..)
+                .ok_or_else(|| "invalid ISOBMFF video: truncated `stsd` box".to_string())?;
+            let entry = heifer::heifer_isobmff::BoxIter::new(entries)
+                .next()
+                .ok_or_else(|| "invalid ISOBMFF video: empty `stsd` box".to_string())?
+                .map_err(|error| format!("invalid ISOBMFF video: {error}"))?;
+            let children = entry.content.get(78..).ok_or_else(|| {
+                "invalid ISOBMFF video: truncated `av01` sample entry".to_string()
+            })?;
+            for child in heifer::heifer_isobmff::BoxIter::new(children) {
+                let child = child.map_err(|error| format!("invalid ISOBMFF video: {error}"))?;
+                if child.header.box_type.0 == *b"av1C" {
+                    return heifer::heifer_isobmff::boxes::Av1Config::parse(child.content)
+                        .map_err(|error| format!("invalid AV1 configuration: {error}"));
+                }
+            }
+            return Err("AV1 video track is missing its `av1C` box".to_string());
+        }
+        index += 1;
+    }
+    Err("AV1 video track not found in `moov`".to_string())
+}
+
+fn av1_picture_to_frame(
+    picture: heifer_av1_dec::Picture,
+    color: heifer_av1_dec::sequence::ColorConfig,
+) -> heifer::heifer_hevc_dec::recon::Frame {
+    let chroma_format = match (
+        picture.planes.len(),
+        color.subsampling_x,
+        color.subsampling_y,
+    ) {
+        (1, ..) => 0,
+        (_, true, true) => 1,
+        (_, true, false) => 2,
+        _ => 3,
+    };
+    let (width, height) = (picture.width, picture.height);
+    let (chroma_width, chroma_height) = if chroma_format == 0 {
+        (0, 0)
+    } else {
+        (
+            (width + u32::from(color.subsampling_x)) >> u32::from(color.subsampling_x),
+            (height + u32::from(color.subsampling_y)) >> u32::from(color.subsampling_y),
+        )
+    };
+    let mut planes = picture.planes.into_iter();
+    let mut next = || planes.next().unwrap_or_default();
+    heifer::heifer_hevc_dec::recon::Frame {
+        widths: [width, chroma_width, chroma_width],
+        heights: [height, chroma_height, chroma_height],
+        planes: [next(), next(), next()],
+        bit_depth: [picture.bit_depth; 2],
+        chroma_format,
+        full_range: color.full_range,
+        matrix_coeffs: color.matrix_coefficients,
+    }
+}
+
+/// Fingerprint the first keyframe of the first AV1 video track in an
+/// ISOBMFF (MP4/MOV) container. Returns `Ok(None)` when the file has
+/// tracks but none is an `av01` video track (other codecs are not
+/// fingerprinted); malformed containers and AV1 bitstreams are errors.
+fn video_fingerprint(data: &[u8]) -> std::result::Result<Option<PerceptualHash>, String> {
+    let tracks = heifer::heifer_isobmff::track::parse_tracks(data)
+        .map_err(|error| format!("invalid ISOBMFF video: {error}"))?;
+    if tracks.is_empty() {
+        return Err("invalid ISOBMFF video: no track found".to_string());
+    }
+    let Some((track_index, track)) = tracks
+        .iter()
+        .enumerate()
+        .find(|(_, track)| track.handler.0 == *b"vide" && track.coding.0 == *b"av01")
+    else {
+        return Ok(None);
+    };
+    let Some((sample_index, sample)) = track
+        .samples
+        .iter()
+        .enumerate()
+        .find(|(_, sample)| sample.sync)
+    else {
+        return Err("AV1 video track has no keyframe sample".to_string());
+    };
+    if sample.size == 0 {
+        return Err("AV1 video keyframe sample is empty".to_string());
+    }
+    if u64::from(sample.size) > PERCEPTUAL_MAX_FILE_BYTES {
+        return Err(format!(
+            "AV1 video keyframe sample is too large: {} bytes (max {PERCEPTUAL_MAX_FILE_BYTES})",
+            sample.size
+        ));
+    }
+    let start = usize::try_from(sample.offset)
+        .map_err(|_| "AV1 video sample offset overflow".to_string())?;
+    let end = start
+        .checked_add(sample.size as usize)
+        .ok_or_else(|| "AV1 video sample range overflow".to_string())?;
+    let sample_bytes = data
+        .get(start..end)
+        .ok_or_else(|| format!("AV1 video sample {sample_index} lies outside the input"))?;
+    let config = track_av1_config(data, track_index)?;
+    let frames = heifer_av1_dec::frames(sample_bytes, &config.config_obus)
+        .map_err(|error| format!("invalid AV1 keyframe: {error}"))?;
+    let mut decoder = heifer_av1_dec::Decoder::new().with_threads(1);
+    let mut shown = None;
+    for frame in &frames {
+        checked_pixel_count(
+            frame.header.upscaled_width as usize,
+            frame.header.frame_height as usize,
+            "AV1 video",
+        )?;
+        if let Some(picture) = decoder
+            .decode(frame)
+            .map_err(|error| format!("AV1 video decode failed: {error}"))?
+        {
+            shown = Some((picture, frame.sequence.color));
+            break;
+        }
+    }
+    let Some((picture, color)) = shown else {
+        return Err("AV1 video keyframe produced no displayed picture".to_string());
+    };
+    let frame = av1_picture_to_frame(picture, color);
+    let params = heifer::color::ColorParams {
+        matrix: u16::from(color.matrix_coefficients),
+        full_range: color.full_range,
+    };
+    let rgba = heifer::color::frame_to_rgba_as::<u8>(&frame, params);
+    let image = rgb_from_rgba8(rgba.width, rgba.height, &rgba.data, "AV1 video")?;
+    Ok(Some(perceptual_hash_raster(&image, PerceptualKind::Video)))
+}
+
 fn hash_image_format(
     format: ImageFormat,
     data: &[u8],
+    extension: &str,
 ) -> std::result::Result<PerceptualHash, String> {
     let image = match format {
         ImageFormat::Bmp => decode_bmp(data)?,
@@ -1150,34 +1496,58 @@ fn hash_image_format(
         ImageFormat::WebP => decode_webp(data)?,
         ImageFormat::Gif => decode_gif(data)?,
         ImageFormat::Tiff => decode_tiff(data)?,
+        ImageFormat::Heif => decode_heif(data, extension)?,
     };
     Ok(perceptual_hash_image(&image))
 }
 
-/// Decode a PNG, JPEG, BMP, PNM (P2/P3/P5/P6), WebP, GIF, or TIFF image,
-/// or a supported audio file (WAV/PCM, MP3, FLAC, Ogg Vorbis, M4A/AAC),
-/// and compute its perceptual fingerprint. Formats are sniffed from
-/// magic bytes first; `extension` is only a fallback for payloads
-/// without a recognized magic. Returns a human error string for
-/// unsupported formats or malformed/oversized inputs.
+fn perceptual_hash_bytes_maybe(
+    data: &[u8],
+    ext: &str,
+) -> std::result::Result<Option<PerceptualHash>, String> {
+    if let Some(format) = sniff_image_format(data) {
+        return hash_image_format(format, data, ext).map(Some);
+    }
+    if let Some(hint) = crate::perceptual_audio::sniff_audio_extension(data) {
+        return crate::perceptual_audio::audio_fingerprint(data, hint).map(Some);
+    }
+    if let Some(format) = format_from_extension(ext) {
+        return hash_image_format(format, data, ext).map(Some);
+    }
+    if is_video_extension(ext) || is_isobmff_video_candidate(data) {
+        return video_fingerprint(data);
+    }
+    if crate::perceptual_audio::is_audio_extension(ext) {
+        return crate::perceptual_audio::audio_fingerprint(data, ext).map(Some);
+    }
+    Ok(None)
+}
+
+/// Decode a PNG, JPEG, BMP, PNM (P2/P3/P5/P6), WebP, GIF, TIFF,
+/// HEIC/HEIF, or AVIF still image, an AV1 video track's first keyframe
+/// in an ISOBMFF (MP4/MOV) container, or a supported audio file
+/// (WAV/PCM, MP3, FLAC, Ogg Vorbis, M4A/AAC), and compute its
+/// perceptual fingerprint. Formats are sniffed from magic bytes first;
+/// `extension` is only a fallback for payloads without a recognized
+/// magic. Returns a human error string for unsupported formats,
+/// containers without an AV1 video track, or malformed/oversized
+/// inputs.
 pub fn perceptual_hash_bytes(
     data: &[u8],
     extension: &str,
 ) -> std::result::Result<PerceptualHash, String> {
     let ext = extension.trim_start_matches('.').to_ascii_lowercase();
-    if let Some(format) = sniff_image_format(data) {
-        return hash_image_format(format, data);
+    match perceptual_hash_bytes_maybe(data, &ext)? {
+        Some(hash) => Ok(hash),
+        None if is_video_extension(&ext) || is_isobmff_video_candidate(data) => {
+            if ext.is_empty() {
+                Err("no AV1 video track in ISOBMFF input".to_string())
+            } else {
+                Err(format!("no AV1 video track in `{ext}` input"))
+            }
+        }
+        None => Err(format!("unsupported perceptual extension `{ext}`")),
     }
-    if let Some(hint) = crate::perceptual_audio::sniff_audio_extension(data) {
-        return crate::perceptual_audio::audio_fingerprint(data, hint);
-    }
-    if let Some(format) = format_from_extension(&ext) {
-        return hash_image_format(format, data);
-    }
-    if crate::perceptual_audio::is_audio_extension(&ext) {
-        return crate::perceptual_audio::audio_fingerprint(data, &ext);
-    }
-    Err(format!("unsupported perceptual extension `{ext}`"))
 }
 
 fn perceptual_hash_file(path: &Path, ext: &str, size: u64) -> Result<Option<PerceptualHash>> {
@@ -1191,9 +1561,7 @@ fn perceptual_hash_file(path: &Path, ext: &str, size: u64) -> Result<Option<Perc
         )));
     }
     let data = fs::read(path)?;
-    perceptual_hash_bytes(&data, ext)
-        .map(Some)
-        .map_err(VaultError::InvalidInput)
+    perceptual_hash_bytes_maybe(&data, ext).map_err(VaultError::InvalidInput)
 }
 
 // ---------------------------------------------------------------------------
@@ -2456,20 +2824,23 @@ fn cluster_perceptual(
         potential = potential.saturating_add(reclaimable);
         let (suggested_policy, policy_reason, suggested_keep) =
             suggest_policy(DuplicateKind::Perceptual, &members);
-        let cluster_audio = image_indices
+        let cluster_kind = image_indices
             .first()
             .and_then(|&image_idx| records[images[image_idx]].perceptual)
-            .is_some_and(|hash| hash.is_audio());
-        let detail = if cluster_audio {
-            format!(
+            .map(|hash| hash.kind);
+        let detail = match cluster_kind {
+            Some(PerceptualKind::Audio) => format!(
                 "audio fingerprint Hamming distance max {worst_combined}/128 (threshold {}; max pitch-contour {worst_average}, energy-envelope {worst_difference})",
                 opts.perceptual_max_distance
-            )
-        } else {
-            format!(
+            ),
+            Some(PerceptualKind::Video) => format!(
+                "video keyframe aHash+dHash Hamming distance plus 2x mean-luma delta max {worst_combined} (threshold {}; max aHash {worst_average}, dHash {worst_difference})",
+                opts.perceptual_max_distance
+            ),
+            _ => format!(
                 "aHash+dHash Hamming distance plus 2x mean-luma delta max {worst_combined} (threshold {}; max aHash {worst_average}, dHash {worst_difference})",
                 opts.perceptual_max_distance
-            )
+            ),
         };
         let evidence = vec![ClusterEvidence {
             kind: "perceptual".to_string(),
@@ -2780,15 +3151,19 @@ mod tests {
     #[test]
     fn perceptual_extension_gate_covers_supported_formats() {
         for ext in [
-            "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "wav", "mp3", "flac", "ogg", "m4a",
-            "aac", "PNG", "JPG", "WEBP", "GIF", "TIFF", "WAV", "MP3", "FLAC", "OGG", "M4A",
+            "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif", "mp4",
+            "m4v", "mov", "wav", "mp3", "flac", "ogg", "m4a", "aac", "PNG", "JPG", "WEBP", "GIF",
+            "TIFF", "HEIC", "HEIF", "AVIF", "MP4", "M4V", "MOV", "WAV", "MP3", "FLAC", "OGG",
+            "M4A",
         ] {
             assert!(
                 is_perceptual_extension(ext.to_ascii_lowercase().as_str()),
                 "{ext} must be perceptually hashed"
             );
         }
-        for ext in ["heic", "heif", "avif", "mp4", "mov", "mkv", "opus"] {
+        for ext in [
+            "mkv", "webm", "opus", "heics", "avis", "aiff", "caf", "alac", "ogv",
+        ] {
             assert!(
                 !is_perceptual_extension(ext),
                 "{ext} stays outside the perceptual set"
@@ -2827,6 +3202,32 @@ mod tests {
         // RIFF containers that are not WebP are not misclassified.
         assert_eq!(sniff_image_format(b"RIFF\x12\x00\x00\x00WAVE"), None);
         assert_eq!(sniff_image_format(b"RIFF\x12\x00\x00\x00WEB"), None);
+        // ISOBMFF still-image brands (AVIF/HEIC/HEIF) are images; video
+        // and generic MP4 brands are not.
+        assert_eq!(
+            sniff_image_format(b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00mif1avif"),
+            Some(ImageFormat::Heif)
+        );
+        assert_eq!(
+            sniff_image_format(b"\x00\x00\x00\x18ftypxxxx\x00\x00\x00\x00avifmif1"),
+            Some(ImageFormat::Heif)
+        );
+        assert_eq!(
+            sniff_image_format(b"\x00\x00\x00\x14ftypheic\x00\x00\x00\x00"),
+            Some(ImageFormat::Heif)
+        );
+        assert_eq!(
+            sniff_image_format(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"),
+            None
+        );
+        assert_eq!(
+            sniff_image_format(b"\x00\x00\x00\x18ftypav01\x00\x00\x00\x00av01mp41"),
+            None
+        );
+        assert_eq!(
+            sniff_image_format(b"\x00\x00\x00\x18ftypavis\x00\x00\x00\x00avisavif"),
+            None
+        );
     }
 
     #[test]
@@ -3169,6 +3570,141 @@ mod tests {
     }
 
     #[test]
+    fn perceptual_hash_avif_and_heic_fixtures() {
+        let png = include_bytes!("../tests/fixtures/perceptual/gradient-64.png");
+        let png_hash = perceptual_hash_bytes(png, "png").expect("png");
+        let heic = include_bytes!("../tests/fixtures/perceptual/gradient-64.heic");
+        let heic_small = include_bytes!("../tests/fixtures/perceptual/gradient-32.heic");
+        let avif = include_bytes!("../tests/fixtures/perceptual/gradient-64.avif");
+        let avif_small = include_bytes!("../tests/fixtures/perceptual/gradient-32.avif");
+
+        let heic_hash = perceptual_hash_bytes(heic, "heic").expect("heic 64");
+        assert_eq!(heic_hash.kind, PerceptualKind::Image);
+        assert_eq!((heic_hash.width, heic_hash.height), (64, 64));
+        assert_eq!(
+            heic_hash.distance(&png_hash),
+            0,
+            "lossless HEIC and PNG of the same pixels must hash identically"
+        );
+        let heic_small_hash = perceptual_hash_bytes(heic_small, "heic").expect("heic 32");
+        assert_eq!((heic_small_hash.width, heic_small_hash.height), (32, 32));
+        assert!(
+            heic_hash.distance(&heic_small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized HEIC distance {} exceeds threshold",
+            heic_hash.distance(&heic_small_hash)
+        );
+        // `.heif` shares the HEIF path; magic wins over a misleading extension.
+        let heif_extension = perceptual_hash_bytes(heic, "heif").expect("heif extension");
+        assert_eq!(heif_extension.distance(&heic_hash), 0);
+        let heic_as_png = perceptual_hash_bytes(heic, "png").expect("heic magic as png");
+        assert_eq!(heic_as_png.distance(&heic_hash), 0);
+        let heic_extensionless = perceptual_hash_bytes(heic, "").expect("extensionless heic");
+        assert_eq!(heic_extensionless.distance(&heic_hash), 0);
+
+        let avif_hash = perceptual_hash_bytes(avif, "avif").expect("avif 64");
+        assert_eq!(avif_hash.kind, PerceptualKind::Image);
+        assert_eq!((avif_hash.width, avif_hash.height), (64, 64));
+        assert!(
+            avif_hash.distance(&png_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "lossy AVIF/PNG distance {} exceeds threshold",
+            avif_hash.distance(&png_hash)
+        );
+        let avif_small_hash = perceptual_hash_bytes(avif_small, "AVIF").expect("avif 32");
+        assert_eq!((avif_small_hash.width, avif_small_hash.height), (32, 32));
+        assert!(
+            avif_hash.distance(&avif_small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized AVIF distance {} exceeds threshold",
+            avif_hash.distance(&avif_small_hash)
+        );
+        let avif_extensionless = perceptual_hash_bytes(avif, "").expect("extensionless avif");
+        assert_eq!(avif_extensionless.distance(&avif_hash), 0);
+
+        // Malformed and truncated HEIC/AVIF are clean errors naming the format.
+        let error = perceptual_hash_bytes(b"not an avif", "avif").expect_err("bad avif");
+        assert!(error.contains("AVIF"), "{error}");
+        let error =
+            perceptual_hash_bytes(&avif[..16.min(avif.len())], "avif").expect_err("truncated avif");
+        assert!(error.contains("AVIF"), "{error}");
+        let error = perceptual_hash_bytes(b"not a heic", "heic").expect_err("bad heic");
+        assert!(error.contains("HEIC"), "{error}");
+        let error =
+            perceptual_hash_bytes(&heic[..16.min(heic.len())], "heic").expect_err("truncated heic");
+        assert!(error.contains("HEIC"), "{error}");
+    }
+
+    #[test]
+    fn perceptual_hash_av1_video_fixtures_and_kind_isolation() {
+        let video = include_bytes!("../tests/fixtures/perceptual/gradient-64-av1.mp4");
+        let small = include_bytes!("../tests/fixtures/perceptual/gradient-32-av1.mp4");
+        let video_hash = perceptual_hash_bytes(video, "mp4").expect("av1 mp4 64");
+        assert_eq!(video_hash.kind, PerceptualKind::Video);
+        assert!(video_hash.is_video());
+        assert!(!video_hash.is_audio());
+        assert_eq!((video_hash.width, video_hash.height), (64, 64));
+        let small_hash = perceptual_hash_bytes(small, "mp4").expect("av1 mp4 32");
+        assert_eq!((small_hash.width, small_hash.height), (32, 32));
+        assert!(
+            video_hash.distance(&small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized AV1 video distance {} exceeds threshold",
+            video_hash.distance(&small_hash)
+        );
+
+        // Alternate video extensions and magic dispatch reach the same hash.
+        let as_m4v = perceptual_hash_bytes(video, "M4V").expect("av1 video as m4v");
+        assert_eq!(as_m4v.distance(&video_hash), 0);
+        let extensionless = perceptual_hash_bytes(video, "").expect("extensionless av1 mp4");
+        assert_eq!(extensionless.distance(&video_hash), 0);
+
+        // Video keyframes never compare equal to images or audio.
+        let png = include_bytes!("../tests/fixtures/perceptual/gradient-64.png");
+        let png_hash = perceptual_hash_bytes(png, "png").expect("png");
+        assert_eq!(video_hash.distance(&png_hash), u32::MAX);
+        assert_eq!(video_hash.ahash_distance(&png_hash), u32::MAX);
+        assert_eq!(video_hash.dhash_distance(&png_hash), u32::MAX);
+        let audio = PerceptualHash {
+            ahash: video_hash.ahash,
+            dhash: video_hash.dhash,
+            width: 0,
+            height: 0,
+            kind: PerceptualKind::Audio,
+            mean_luma: None,
+        };
+        assert_eq!(video_hash.distance(&audio), u32::MAX);
+
+        // A non-AV1 track (here the same container with `av01` retagged
+        // `avc1`) is skipped instead of fingerprinted.
+        let mut non_av1 = video.to_vec();
+        let positions: Vec<usize> = non_av1
+            .windows(4)
+            .enumerate()
+            .filter(|(_, window)| *window == b"av01")
+            .map(|(index, _)| index)
+            .collect();
+        assert!(!positions.is_empty(), "fixture must contain av01 markers");
+        for position in positions {
+            non_av1[position..position + 4].copy_from_slice(b"avc1");
+        }
+        assert!(
+            video_fingerprint(&non_av1)
+                .expect("non-AV1 container parses")
+                .is_none(),
+            "non-AV1 video track must be skipped"
+        );
+        let error = perceptual_hash_bytes(&non_av1, "mp4").expect_err("non-av1 mp4");
+        assert!(error.contains("AV1"), "{error}");
+
+        // Malformed MP4 is a clean error.
+        let error = perceptual_hash_bytes(b"not an mp4", "mp4").expect_err("bad mp4");
+        assert!(error.contains("ISOBMFF"), "{error}");
+        let error =
+            perceptual_hash_bytes(&video[..24.min(video.len())], "mp4").expect_err("truncated mp4");
+        assert!(
+            error.contains("ISOBMFF") || error.contains("AV1"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn perceptual_hash_tiff_rotation_is_canonical() {
         let ppm = gradient_ppm(64, 64);
         let base = perceptual_hash_bytes(&ppm, "ppm").expect("base ppm");
@@ -3271,6 +3807,23 @@ mod tests {
             sniff_audio_extension(b"\x00\x00\x00\x18ftypM4A "),
             Some("m4a")
         );
+        // ISO BMFF video and HEIF/AVIF image containers are not M4A audio.
+        assert_eq!(
+            sniff_audio_extension(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"),
+            None
+        );
+        assert_eq!(
+            sniff_audio_extension(b"\x00\x00\x00\x18ftypav01\x00\x00\x00\x00av01mp41"),
+            None
+        );
+        assert_eq!(
+            sniff_audio_extension(b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00mif1avif"),
+            None
+        );
+        assert_eq!(
+            sniff_audio_extension(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"),
+            None
+        );
         assert_eq!(
             sniff_audio_extension(b"\xFF\xF1\x50\x80\x00\x1F\xFC"),
             Some("aac")
@@ -3343,5 +3896,18 @@ mod tests {
         };
         let image_json = serde_json::to_string(&image).expect("image json");
         assert!(!image_json.contains("kind"), "{image_json}");
+        let video = PerceptualHash {
+            ahash: 11,
+            dhash: 12,
+            width: 13,
+            height: 14,
+            kind: PerceptualKind::Video,
+            mean_luma: Some(15),
+        };
+        let video_json = serde_json::to_string(&video).expect("video json");
+        assert!(video_json.contains(r#""kind":"video""#), "{video_json}");
+        let video_round_trip: PerceptualHash =
+            serde_json::from_str(&video_json).expect("video round trip");
+        assert_eq!(video_round_trip, video);
     }
 }

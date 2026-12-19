@@ -405,45 +405,80 @@ below). Configuration, privacy scope, cost reporting and gaps live in
   range, size range.
 - **Perceptual** (pure Rust, no C dependency) — 128-bit
   `aHash + dHash` over PNG, JPEG, BMP, PNM (`P2`/`P3`/`P5`/`P6`), WebP,
-  GIF, and TIFF images, plus a 128-bit pitch-contour + loudness-envelope
-  fingerprint over audio. PNG (palette/grayscale/RGB/RGBA, 8-bit
-  normalized) decodes through the pure-Rust `png` crate, JPEG
-  (baseline/progressive) through `zune-jpeg`, WebP (lossy VP8, lossless
-  VP8L, and the first frame of extended/animated containers) through
-  `image-webp`, GIF (first frame of static or animated GIF87a/GIF89a)
-  through `gif`, and TIFF (first page of classic little/big-endian or
-  BigTIFF: gray, gray+alpha, RGB, RGBA; 8/16/32-bit unsigned or
-  32/64-bit float; LZW, Deflate, PackBits, and JPEG-in-TIFF compression)
-  through `tiff` 0.11.3 (MIT, MSRV 1.85). TIFF magic bytes (`II*\0`,
-  `MM\0*`, BigTIFF `II+\0`/`MM\0+`) and the extension `.tif`/`.tiff`
-  dispatch into the same grayscale-grid hasher. Image hashes are
-  canonicalized over the four 90-degree rotations (the minimum
-  fingerprint wins), so rotated copies hash identically and small
-  resizes remain near; a mean-luma penalty (twice the absolute luma
-  delta) keeps inverted images distinct. Audio decodes through
+  GIF, TIFF, HEIC/HEIF, and AVIF still images plus the first keyframe
+  of AV1 video tracks in ISOBMFF (MP4/MOV), and a 128-bit
+  pitch-contour + loudness-envelope fingerprint over audio. PNG
+  (palette/grayscale/RGB/RGBA, 8-bit normalized) decodes through the
+  pure-Rust `png` crate, JPEG (baseline/progressive) through
+  `zune-jpeg`, WebP (lossy VP8, lossless VP8L, and the first frame of
+  extended/animated containers) through `image-webp`, GIF (first frame
+  of static or animated GIF87a/GIF89a) through `gif`, and TIFF (first
+  page of classic little/big-endian or BigTIFF: gray, gray+alpha, RGB,
+  RGBA; 8/16/32-bit unsigned or 32/64-bit float; LZW, Deflate, PackBits,
+  and JPEG-in-TIFF compression) through `tiff` 0.11.3 (MIT, MSRV 1.85).
+  TIFF magic bytes (`II*\0`, `MM\0*`, BigTIFF `II+\0`/`MM\0+`) and the
+  extension `.tif`/`.tiff` dispatch into the same grayscale-grid hasher.
+  HEIC/HEIF (HEVC `hvc1`) and AVIF (AV1 `av01`) still images decode
+  through `heifer` 0.10.1 (MIT OR Apache-2.0, MSRV 1.85,
+  `#![forbid(unsafe_code)]`, pure Rust; HEVC in `heifer-hevc-dec` 0.10.1,
+  AV1 in `heifer-av1-dec` 0.10.1; no C, no dav1d), single-threaded with
+  the shared pixel cap; container crop/rotation/mirror transforms are
+  applied and alpha is ignored like PNG/JPEG. ISOBMFF `ftyp` still-image
+  brands (`avif`, `heic`, `heix`, `hevc`, `hevx`, `mif1`, `mif2`, also in
+  the compatible-brand list; `avis`/`msf1` sequences are excluded) and
+  the extensions `.heic`/`.heif`/`.avif` dispatch to that decoder.
+  AV1 video in ISOBMFF (a `vide` track with an `av01` sample entry;
+  `.mp4`/`.m4v`/`.mov` extensions or a video `ftyp` brand such as
+  `isom`/`mp42`/`av01`) has its first sync sample (keyframe) decoded
+  through `heifer-av1-dec` — the `av1C` configuration record supplies
+  the config OBUs, the sample supplies the frame OBUs, the first
+  displayed picture is decoded single-threaded into the same
+  rotation-canonical raster hasher, and the resulting fingerprint
+  carries `kind: video`. Non-AV1 video tracks are skipped silently (no
+  hash, no per-file error); malformed containers or AV1 bitstreams are
+  per-file errors. Image hashes are canonicalized over the four
+  90-degree rotations (the minimum fingerprint wins), so rotated copies
+  hash identically and small resizes remain near; a mean-luma penalty
+  (twice the absolute luma delta) keeps inverted images distinct (the
+  penalty also applies to video keyframes). Audio decodes through
   `symphonia` 0.6.1 (MPL-2.0, MSRV 1.85, pure Rust, SIMD features off)
   and `rustfft` 6.4.1 (MIT/Apache-2.0, pure Rust): WAV/PCM, MP3, FLAC,
   Ogg Vorbis, and M4A/AAC (`isomp4`), sniffed from `RIFF....WAVE`,
-  `fLaC`, `OggS`, `ID3`/MPEG sync, `ftyp`, and ADTS magic with
-  extension fallback (`.wav`/`.wave`, `.mp3`, `.flac`, `.ogg`/`.oga`,
-  `.m4a`, `.aac`). Audio is downmixed to mono, linearly resampled to
-  8 kHz, cut into 16 segments, and analyzed with 1024-point Hann FFTs
-  to derive 64 bits of transposition- and volume-invariant pitch
-  contour plus 64 bits of normalized loudness and interval direction.
-  Audio and image fingerprints carry a media kind and never cluster
-  with each other (`distance` is `u32::MAX` across kinds). All image
-  crates are MIT/Apache-2.0(-or-Zlib), were already in `Cargo.lock` via
-  the app's gpui tree (except symphonia/rustfft), and pull no C
+  `fLaC`, `OggS`, `ID3`/MPEG sync, audio `ftyp` brands (non-audio
+  ISOBMFF `ftyp` brands are excluded so video/image containers are not
+  misrouted), and ADTS magic with extension fallback (`.wav`/`.wave`,
+  `.mp3`, `.flac`, `.ogg`/`.oga`, `.m4a`, `.aac`). Audio is downmixed to
+  mono, linearly resampled to 8 kHz, cut into 16 segments, and analyzed
+  with 1024-point Hann FFTs to derive 64 bits of transposition- and
+  volume-invariant pitch contour plus 64 bits of normalized loudness and
+  interval direction. Audio, image, and video fingerprints carry a media
+  kind and never cluster with each other (`distance` is `u32::MAX`
+  across kinds). All image/audio crates are permissive
+  (MIT/Apache-2.0/BSD/MPL-2.0/Zlib), MSRV 1.85, and pull no C
   dependencies. Formats are detected from magic bytes first; the file
   extension is only a fallback for malformed payloads. Animated
-  WebP/GIF hash their first frame only. Pigeonhole band bucketing finds
-  candidates within `--perceptual-distance` (default 24; 128-bit
-  Hamming plus the image mean-luma penalty); decode caps: 64 MiB file,
-  16M pixels, audio analysis capped at 30 s / 2M decoded samples /
+  WebP/GIF hash their first frame only; HEIC/HEIF/AVIF sequences are
+  not fingerprinted. Pigeonhole band bucketing finds candidates within
+  `--perceptual-distance` (default 24; 128-bit Hamming plus the
+  image/video mean-luma penalty); decode caps: 64 MiB file, 16M pixels
+  (checked from the container/frame header before pixel decode for
+  HEIF/AVIF and AV1 video, and the keyframe sample is bounded by the
+  file cap), audio analysis capped at 30 s / 2M decoded samples /
   384 kHz / 32 channels, plus decoder allocation limits. Disable with
-  `--no-perceptual`. **Still out of scope (honest gaps):** HEIC/HEIF,
-  AVIF, Ogg Opus, AIFF/CAF/ALAC, palette/planar TIFF layouts, and video
-  fingerprints.
+  `--no-perceptual`. **Still out of scope (honest gaps):** HEVC, H.264,
+  and VP9 video; AV1 in Matroska/WebM; AVIF/HEIC image sequences
+  (`avis`/`heics`); Ogg Opus, AIFF/CAF/ALAC; palette/planar TIFF
+  layouts. Codec evaluation for #133: `rav1d` 1.1.0 is BSD-2-Clause and
+  MSRV 1.79 but exposes only an `unsafe` C ABI (no safe Rust API, and
+  its default `asm` feature needs NASM/cc); `oxideav-avif` 0.0.16
+  delegates AV1 pixels to `oxideav-av1`, whose decoder pipeline is still
+  an unwired scaffold; `av1oxide` 0.6.2 declares MSRV 1.100.1;
+  `avif-decode` 3.0.0 declares MSRV 1.98 (and enables `rav1d` asm on
+  x86) while 1.x uses C `aom-decode`; `zenavif` and `heic` are
+  AGPL-3.0-only; `heic-decoder`, `zune-heic`, `avif-rust`, and
+  `rust_h265` declare MSRV 1.88–1.90; `heifer` 0.10.2+ declares MSRV
+  1.88. `heifer` 0.10.1 + `heifer-av1-dec` 0.10.1 is the compliant
+  pure-Rust path at MSRV 1.85.
 - **Members/ordering** — deterministic: members sorted by path/source/
   sequence; exact clusters by reclaimable bytes desc then path; near by
   max Jaccard desc; perceptual by max Hamming asc. Each report has a
@@ -511,7 +546,7 @@ Configuration fields (`DuplicatesMonitorConfig`, all serde-defaulted):
 | `interval_secs` | `3600` | at least `60` |
 | `paths` | `[]` | at least one path when enabled |
 | `min_file_size` | `0` | files below are skipped |
-| `include_perceptual` | `true` | pure-Rust perceptual image hashing |
+| `include_perceptual` | `true` | pure-Rust perceptual image, AV1-video, and audio hashing |
 | `max_files` | `20000` | bounded scan (`null` = unbounded) |
 
 Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
@@ -588,10 +623,12 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
   streaming (bounded per-chunk memory) and progress callbacks report
   files/bytes done with cancellation.
 - **No C dependencies added.** Perceptual hashing is implemented in
-  pure Rust (`aHash + dHash`, rotation-canonical images; spectral pitch
-  contour + loudness envelope for audio) with pure-Rust PNG/JPEG/BMP/PNM/
-  WebP/GIF/TIFF decoding and pure-Rust WAV/PCM/MP3/FLAC/Ogg Vorbis/M4A/AAC
-  audio decoding (`tiff`, `symphonia`, `rustfft`).
+  pure Rust (`aHash + dHash`, rotation-canonical images/video keyframes;
+  spectral pitch contour + loudness envelope for audio) with pure-Rust
+  PNG/JPEG/BMP/PNM/WebP/GIF/TIFF/HEIC/HEIF/AVIF decoding, pure-Rust AV1
+  video keyframe decoding (`heifer` 0.10.1, `heifer-av1-dec` 0.10.1),
+  and pure-Rust WAV/PCM/MP3/FLAC/Ogg Vorbis/M4A/AAC audio decoding
+  (`tiff`, `symphonia`, `rustfft`).
 - **GUI (limnium-app) is a thin IPC client.** The Explorer
   **Live disk** mode (`limnium-app/src/screens.rs`, pure helpers in
   `limnium-app/src/space_ui.rs`) drives `SpaceScan` / `SpaceSnapshot` /
@@ -679,17 +716,19 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
     `Request::DuplicatesMonitorRun`), `<vault>/duplicates-monitor.json`
     state, and `duplicates_found` alerts through the alert center and
     webhooks. Never deletes.
-- **Still out of scope (honest remaining gaps for #110/#111/#137):**
+- **Still out of scope (honest remaining gaps for #110/#111/#133/#137):**
   Linux/Windows tray / menu-bar extra (GPUI 0.2.2 exposes no tray API;
   the macOS menu-bar extra and native notifications ship through
   `LimniumStatus.dylib`/`LimniumNotify.dylib`; Linux/Windows keep the
   in-app status bar, alerts in-app, and CLI pause/resume), Windows native
   `IFileOperation` Trash (Windows requires `--trash-dir`; rename
-  fallback), HEIC/HEIF/AVIF image decoding, Ogg Opus / AIFF / CAF / ALAC
-  audio, palette/planar TIFF layouts, and video fingerprints (TIFF,
-  WAV/MP3/FLAC/Ogg Vorbis/M4A/AAC audio, WebP, and GIF are supported),
-  Finder File Provider / Spotlight importer extensions, and a full 100k
-  release benchmark run (the harness exists; see below).
+  fallback), HEVC/H.264/VP9 video, AV1 in Matroska/WebM, AVIF/HEIC image
+  sequences (`avis`/`heics`), Ogg Opus / AIFF / CAF / ALAC audio,
+  palette/planar TIFF layouts (HEIC/HEIF and AVIF still images,
+  AV1-in-ISOBMFF video keyframes, TIFF, WAV/MP3/FLAC/Ogg Vorbis/M4A/AAC
+  audio, WebP, and GIF are supported), Finder File Provider / Spotlight
+  importer extensions, and full 100k release benchmark runs in CI (the
+  harness exists and a full run is recorded; see below).
   Daemon IPC endpoints available for GUI clients: `space-scan`,
   `space-history`, `space-diff`, `space-snapshot`, `space-libraries`,
   `space-junk`, `space-reclaim`, `space-cleanup-plan`,
@@ -763,14 +802,22 @@ only its own directory):
 - `limnium-core/tests/duplicates_acceptance.rs` — exact/near/empty
   clusters, symlink/hardlink skipping, deterministic ids, policy
   suggestions, Trust-law selection, cross-snapshot and live+vault
-  clusters, multi-host open, perceptual PPM/PNG/JPEG/WebP/GIF/TIFF
-  clustering (`tests/fixtures/perceptual/`, including LZW/Deflate/
-  PackBits/big-endian/BigTIFF fixtures, rotated-image clustering, and
-  malformed WebP/GIF/TIFF per-file errors), synthetic-WAV audio
+  clusters, multi-host open, perceptual PPM/PNG/JPEG/WebP/GIF/TIFF/
+  HEIC/HEIF/AVIF and AV1-MP4 clustering (`tests/fixtures/perceptual/`,
+  including LZW/Deflate/PackBits/big-endian/BigTIFF fixtures,
+  rotated-image clustering, HEIC/HEIF/AVIF resize clustering, AV1 video
+  keyframe clustering with non-AV1 tracks skipped and image/video/audio
+  kind isolation, and malformed WebP/GIF/TIFF/HEIF/AVIF/MP4 per-file
+  errors), synthetic-WAV audio
   clustering (transposed, volume-scaled, reversed melody; compressed
   fixtures under `tests/fixtures/perceptual/audio/` for MP3/FLAC/Ogg
   Vorbis/M4A/AAC; audio never clusters with images), filters, bounds,
-  progress/cancellation.
+  progress/cancellation. The #133 fixtures were generated once and
+  committed: HEIC via `heifer`'s lossless encoder (`EncodeFormat::Lossless`,
+  quality 100), AVIF via `ravif` 0.13.0 (quality 90, single-threaded),
+  and the AV1 MP4 fixtures wrap the AVIF primary item OBUs plus a
+  minimal `av01` `av1C`/sample-table `moov` in a hand-built ISOBMFF
+  container.
 - `limnium-core` unit tests — `libraries::discover_media_libraries`
   synthetic-home discovery (existing only, deterministic path order,
   non-directory skipped); `junk::tests` synthetic trees covering every

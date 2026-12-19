@@ -33,6 +33,18 @@ gif = "0.14.2"
 # features cover LZW, Deflate, PackBits, and JPEG-in-TIFF through pure
 # Rust crates (weezl, flate2/miniz_oxide, zune-jpeg, fax). No C deps.
 tiff = "0.11.3"
+# Pure-Rust HEIC/HEIF and AVIF still-image decoding for perceptual
+# hashing (#133): heifer 0.10.1 is MIT OR Apache-2.0, MSRV 1.85,
+# #![forbid(unsafe_code)], and pulls only pure-Rust crates (no C).
+# Pinned exact: 0.10.2 raises the declared MSRV to 1.88 (the
+# heifer-* subcrates are likewise pinned to 0.10.1 in Cargo.lock).
+# Default features are off (no encoder, no image-crate hook); `avif`
+# adds the AV1 still-image decoder alongside the baseline HEVC one.
+heifer = { version = "=0.10.1", default-features = false, features = ["avif"] }
+# AV1 decoder used directly for the first keyframe of an AV1 video
+# track in an ISOBMFF container (#133): MIT OR Apache-2.0, MSRV 1.85,
+# pure Rust, no unsafe. Same crate family heifer uses for AVIF items.
+heifer-av1-dec = "=0.10.1"
 # Pure-Rust audio decoding for perceptual hashing (#111): WAV/PCM, MP3,
 # FLAC, Ogg Vorbis, and MP4/M4A AAC. MPL-2.0 (allowed in deny.toml),
 # MSRV 1.85, pure Rust. SIMD features stay off for deterministic

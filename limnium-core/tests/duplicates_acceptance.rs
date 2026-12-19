@@ -796,6 +796,109 @@ fn perceptual_clusters_tiff_images() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn perceptual_clusters_heic_heif_and_avif_images() {
+    let work = workdir("perceptual-heif");
+    let root = work.join("heif");
+    write(&root.join("photo1.heic"), &physical("gradient-64.heic"));
+    write(&root.join("photo2.heif"), &physical("gradient-32.heic"));
+    write(&root.join("photo3.avif"), &physical("gradient-64.avif"));
+    write(&root.join("photo4.avif"), &physical("gradient-32.avif"));
+    write(&root.join("notes.txt"), b"not an image");
+    write(&root.join("broken.avif"), b"not an avif");
+    let root_canon = fs::canonicalize(&root).expect("canonical heif root");
+    let report =
+        scan_live_duplicates(std::slice::from_ref(&root), &options(true)).expect("heif scan");
+    assert_eq!(report.perceptual_clusters.len(), 1, "{report:?}");
+    let cluster = &report.perceptual_clusters[0];
+    assert_eq!(cluster.kind, DuplicateKind::Perceptual);
+    assert!(!cluster.auto_selectable, "perceptual is review-only");
+    assert_eq!(
+        rel_member_paths(cluster, &root_canon),
+        vec![
+            "photo1.heic".to_string(),
+            "photo2.heif".to_string(),
+            "photo3.avif".to_string(),
+            "photo4.avif".to_string()
+        ]
+    );
+    assert!(cluster.max_hamming.unwrap_or(99) <= 24);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|issue| issue.path.ends_with("broken.avif") && issue.error.contains("AVIF")),
+        "malformed AVIF must surface as a per-file error: {:?}",
+        report.errors
+    );
+
+    let plain =
+        scan_live_duplicates(std::slice::from_ref(&root), &options(false)).expect("plain scan");
+    assert!(
+        plain.perceptual_clusters.is_empty(),
+        "perceptual clusters must be empty when disabled"
+    );
+    assert!(
+        plain
+            .errors
+            .iter()
+            .all(|issue| !issue.path.ends_with("broken.avif")),
+        "disabled perceptual scanning must not decode AVIFs: {:?}",
+        plain.errors
+    );
+}
+
+#[test]
+fn perceptual_clusters_av1_video_and_keeps_kinds_separate() {
+    let work = workdir("perceptual-av1-video");
+    let root = work.join("video");
+    write(&root.join("clip1.mp4"), &physical("gradient-64-av1.mp4"));
+    write(&root.join("clip2.m4v"), &physical("gradient-32-av1.mp4"));
+    write(&root.join("still.ppm"), &ppm(64, 64, false));
+    // Same container with the `av01` sample entries retagged `avc1`: a
+    // non-AV1 track is skipped, not fingerprinted and not an error.
+    {
+        let mut non_av1 = physical("gradient-64-av1.mp4");
+        let positions: Vec<usize> = non_av1
+            .windows(4)
+            .enumerate()
+            .filter(|(_, window)| *window == b"av01")
+            .map(|(index, _)| index)
+            .collect();
+        assert!(!positions.is_empty(), "fixture must contain av01 markers");
+        for position in positions {
+            non_av1[position..position + 4].copy_from_slice(b"avc1");
+        }
+        write(&root.join("other.mp4"), &non_av1);
+    }
+    let root_canon = fs::canonicalize(&root).expect("canonical video root");
+    let report =
+        scan_live_duplicates(std::slice::from_ref(&root), &options(true)).expect("video scan");
+    assert_eq!(report.perceptual_clusters.len(), 1, "{report:?}");
+    let cluster = &report.perceptual_clusters[0];
+    assert_eq!(cluster.kind, DuplicateKind::Perceptual);
+    assert!(!cluster.auto_selectable, "perceptual is review-only");
+    assert_eq!(
+        rel_member_paths(cluster, &root_canon),
+        vec!["clip1.mp4".to_string(), "clip2.m4v".to_string()]
+    );
+    assert!(cluster.max_hamming.unwrap_or(99) <= 24);
+    assert!(
+        cluster
+            .evidence
+            .iter()
+            .any(|item| item.kind == "perceptual" && item.detail.contains("video keyframe")),
+        "video evidence missing: {:?}",
+        cluster.evidence
+    );
+    assert!(
+        report.errors.is_empty(),
+        "skipped non-AV1 video and valid AV1 clips must not error: {:?}",
+        report.errors
+    );
+}
+
+#[test]
 fn perceptual_clusters_rotated_images_are_near() {
     let work = workdir("perceptual-rotation");
     let root = work.join("rotated");
