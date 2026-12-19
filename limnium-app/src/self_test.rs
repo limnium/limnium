@@ -331,10 +331,19 @@ fn check_plist(info: &serde_json::Value, failures: &mut Vec<String>) {
     }
 }
 
+fn helper_file_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
 fn check_helper(dir: &Path, name: &str, failures: &mut Vec<String>) {
-    let path = dir.join(name);
+    let file_name = helper_file_name(name);
+    let path = dir.join(&file_name);
     if !path.is_file() {
-        failures.push(format!("helper {name} not found in {}", dir.display()));
+        failures.push(format!("helper {file_name} not found in {}", dir.display()));
         return;
     }
     match Command::new(&path).arg("--version").output() {
@@ -342,7 +351,7 @@ fn check_helper(dir: &Path, name: &str, failures: &mut Vec<String>) {
             let text = String::from_utf8_lossy(&output.stdout);
             let line = text.trim();
             if line.contains(name) && line.contains(VERSION) {
-                println!("ok: {name} --version -> {line}");
+                println!("ok: {file_name} --version -> {line}");
             } else {
                 failures.push(format!(
                     "{name} --version printed {line:?}, expected {name} {VERSION}"
@@ -351,8 +360,22 @@ fn check_helper(dir: &Path, name: &str, failures: &mut Vec<String>) {
         }
         Ok(output) => {
             let code = output.status.code().unwrap_or(-1);
-            failures.push(format!("{name} --version exited with status {code}"));
+            failures.push(format!("{file_name} --version exited with status {code}"));
         }
-        Err(error) => failures.push(format!("cannot run {name} --version: {error}")),
+        Err(error) => failures.push(format!("cannot run {file_name} --version: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::helper_file_name;
+
+    #[test]
+    fn helper_file_name_uses_platform_suffix() {
+        if cfg!(windows) {
+            assert_eq!(helper_file_name("limnium"), "limnium.exe");
+        } else {
+            assert_eq!(helper_file_name("limnium"), "limnium");
+        }
     }
 }

@@ -22,3 +22,4 @@ pub mod theme;
 pub mod tray;
 pub mod updater;
 pub mod widgets;
+pub mod win_tray;
