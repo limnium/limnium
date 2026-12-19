@@ -14,17 +14,17 @@
 //!   JPEG, BMP, PNM (`P2`/`P3`/`P5`/`P6`), WebP (first frame), GIF
 //!   (first frame), TIFF (first page, classic or `BigTIFF`, chunky or
 //!   planar), HEIC/HEIF, and AVIF still images, a first-keyframe
-//!   fingerprint over AV1 video tracks in ISOBMFF (MP4/MOV), plus a
-//!   128-bit pitch-contour + energy-envelope fingerprint over WAV/PCM,
-//!   MP3, FLAC, Ogg Vorbis, Ogg Opus, M4A/AAC, ALAC, AIFF/AIFC, CAF,
-//!   and ADPCM audio. Decoding uses pure-Rust crates (`png`,
-//!   `zune-jpeg`, `image-webp`, `gif`, `tiff`, `heifer`, `symphonia`,
-//!   `symphonia-opus`, `rustfft`); formats are sniffed from magic
-//!   bytes, with the extension as a fallback for malformed payloads.
-//!   Audio, image, and video fingerprints never cluster with each
-//!   other. HEVC/H.264/VP9 video, AV1 in Matroska, TIFF `RGBPalette`,
-//!   and AIFF ADPCM remain out of scope (see the module docs in
-//!   `docs/space-duplicates.md`).
+//!   fingerprint over AV1 video tracks in ISOBMFF (MP4/MOV) and
+//!   Matroska/WebM (MKV/WebM/MKA), plus a 128-bit pitch-contour +
+//!   energy-envelope fingerprint over WAV/PCM, MP3, FLAC, Ogg Vorbis,
+//!   Ogg Opus, Matroska/WebM audio, M4A/AAC, ALAC, AIFF/AIFC, CAF, and
+//!   ADPCM audio. Decoding uses pure-Rust crates (`png`, `zune-jpeg`,
+//!   `image-webp`, `gif`, `tiff`, `heifer`, `symphonia`,
+//!   `symphonia-opus`, `rustfft`); formats are sniffed from magic bytes,
+//!   with the extension as a fallback for malformed payloads. Audio,
+//!   image, and video fingerprints never cluster with each other.
+//!   HEVC/H.264/VP9 video, TIFF `RGBPalette`, and AIFF ADPCM remain out
+//!   of scope (see the module docs in `docs/space-duplicates.md`).
 //! * The scanner accepts live directories, vault snapshots (reusing
 //!   manifest drop lists; multi-host catalogs work through the shared
 //!   `Vault`), or both together for cross live↔snapshot clusters.
@@ -367,6 +367,14 @@ struct RgbImage {
 
 fn is_video_extension(ext_lower: &str) -> bool {
     matches!(ext_lower, "mp4" | "m4v" | "mov")
+}
+
+fn is_matroska_extension(ext_lower: &str) -> bool {
+    matches!(ext_lower, "mka" | "mkv" | "webm")
+}
+
+fn is_matroska_candidate(data: &[u8]) -> bool {
+    data.starts_with(&crate::matroska::EBML_MAGIC)
 }
 
 fn is_perceptual_extension(ext_lower: &str) -> bool {
@@ -1446,6 +1454,44 @@ fn av1_picture_to_frame(
     }
 }
 
+/// Decode the first displayed picture of an AV1 keyframe (frame OBUs
+/// plus any `av1C` config OBUs) through `heifer-av1-dec` into the
+/// rotation-canonical video raster hasher with the shared pixel cap.
+fn av1_keyframe_fingerprint(
+    sample_bytes: &[u8],
+    config_obus: &[u8],
+) -> std::result::Result<PerceptualHash, String> {
+    let frames = heifer_av1_dec::frames(sample_bytes, config_obus)
+        .map_err(|error| format!("invalid AV1 keyframe: {error}"))?;
+    let mut decoder = heifer_av1_dec::Decoder::new().with_threads(1);
+    let mut shown = None;
+    for frame in &frames {
+        checked_pixel_count(
+            frame.header.upscaled_width as usize,
+            frame.header.frame_height as usize,
+            "AV1 video",
+        )?;
+        if let Some(picture) = decoder
+            .decode(frame)
+            .map_err(|error| format!("AV1 video decode failed: {error}"))?
+        {
+            shown = Some((picture, frame.sequence.color));
+            break;
+        }
+    }
+    let Some((picture, color)) = shown else {
+        return Err("AV1 video keyframe produced no displayed picture".to_string());
+    };
+    let frame = av1_picture_to_frame(picture, color);
+    let params = heifer::color::ColorParams {
+        matrix: u16::from(color.matrix_coefficients),
+        full_range: color.full_range,
+    };
+    let rgba = heifer::color::frame_to_rgba_as::<u8>(&frame, params);
+    let image = rgb_from_rgba8(rgba.width, rgba.height, &rgba.data, "AV1 video")?;
+    Ok(perceptual_hash_raster(&image, PerceptualKind::Video))
+}
+
 /// Fingerprint the first keyframe of the first AV1 video track in an
 /// ISOBMFF (MP4/MOV) container. Returns `Ok(None)` when the file has
 /// tracks but none is an `av01` video track (other codecs are not
@@ -1489,35 +1535,64 @@ fn video_fingerprint(data: &[u8]) -> std::result::Result<Option<PerceptualHash>,
         .get(start..end)
         .ok_or_else(|| format!("AV1 video sample {sample_index} lies outside the input"))?;
     let config = track_av1_config(data, track_index)?;
-    let frames = heifer_av1_dec::frames(sample_bytes, &config.config_obus)
-        .map_err(|error| format!("invalid AV1 keyframe: {error}"))?;
-    let mut decoder = heifer_av1_dec::Decoder::new().with_threads(1);
-    let mut shown = None;
-    for frame in &frames {
-        checked_pixel_count(
-            frame.header.upscaled_width as usize,
-            frame.header.frame_height as usize,
-            "AV1 video",
-        )?;
-        if let Some(picture) = decoder
-            .decode(frame)
-            .map_err(|error| format!("AV1 video decode failed: {error}"))?
-        {
-            shown = Some((picture, frame.sequence.color));
-            break;
-        }
+    let hash = av1_keyframe_fingerprint(sample_bytes, &config.config_obus)?;
+    Ok(Some(hash))
+}
+
+/// Fingerprint the first keyframe of the first `V_AV1` video track in a
+/// Matroska/WebM container. `CodecPrivate` is parsed as an
+/// `AV1CodecConfigurationRecord` when present; omitted private data
+/// means the sequence header is expected in the keyframe block.
+fn matroska_av1_fingerprint(
+    data: &[u8],
+    track: &crate::matroska::Track,
+) -> std::result::Result<PerceptualHash, String> {
+    let keyframe = crate::matroska::first_video_keyframe(data, track.number)
+        .map_err(|error| format!("invalid Matroska/WebM: {error}"))?
+        .ok_or_else(|| "AV1 video track has no keyframe sample".to_string())?;
+    if keyframe.is_empty() {
+        return Err("AV1 video keyframe sample is empty".to_string());
     }
-    let Some((picture, color)) = shown else {
-        return Err("AV1 video keyframe produced no displayed picture".to_string());
+    if keyframe.len() as u64 > PERCEPTUAL_MAX_FILE_BYTES {
+        return Err(format!(
+            "AV1 video keyframe sample is too large: {} bytes (max {PERCEPTUAL_MAX_FILE_BYTES})",
+            keyframe.len()
+        ));
+    }
+    let config_obus = match &track.codec_private {
+        Some(private) => {
+            let config = heifer::heifer_isobmff::boxes::Av1Config::parse(private)
+                .map_err(|error| format!("invalid AV1 configuration: {error}"))?;
+            config.config_obus
+        }
+        None => Vec::new(),
     };
-    let frame = av1_picture_to_frame(picture, color);
-    let params = heifer::color::ColorParams {
-        matrix: u16::from(color.matrix_coefficients),
-        full_range: color.full_range,
-    };
-    let rgba = heifer::color::frame_to_rgba_as::<u8>(&frame, params);
-    let image = rgb_from_rgba8(rgba.width, rgba.height, &rgba.data, "AV1 video")?;
-    Ok(Some(perceptual_hash_raster(&image, PerceptualKind::Video)))
+    av1_keyframe_fingerprint(keyframe, &config_obus)
+}
+
+/// Route a Matroska/WebM container by its tracks: an AV1 video track
+/// takes precedence (like AV1-in-ISOBMFF), otherwise an audio track is
+/// fingerprinted, otherwise the file is skipped (`Ok(None)`) so
+/// video-only non-AV1 containers are not per-file errors.
+fn matroska_fingerprint(data: &[u8]) -> std::result::Result<Option<PerceptualHash>, String> {
+    let tracks = crate::matroska::parse_tracks(data)
+        .map_err(|error| format!("invalid Matroska/WebM: {error}"))?;
+    if tracks.is_empty() {
+        return Err("invalid Matroska/WebM: no track found".to_string());
+    }
+    if let Some(track) = tracks
+        .iter()
+        .find(|track| track.kind == crate::matroska::TRACK_TYPE_VIDEO && track.codec_id == "V_AV1")
+    {
+        return matroska_av1_fingerprint(data, track).map(Some);
+    }
+    if tracks
+        .iter()
+        .any(|track| track.kind == crate::matroska::TRACK_TYPE_AUDIO)
+    {
+        return crate::perceptual_audio::audio_fingerprint(data, "mkv").map(Some);
+    }
+    Ok(None)
 }
 
 fn hash_image_format(
@@ -1546,6 +1621,9 @@ fn perceptual_hash_bytes_maybe(
         return hash_image_format(format, data, ext).map(Some);
     }
     if let Some(hint) = crate::perceptual_audio::sniff_audio_extension(data) {
+        if hint == "mkv" {
+            return matroska_fingerprint(data);
+        }
         return crate::perceptual_audio::audio_fingerprint(data, hint).map(Some);
     }
     if let Some(format) = format_from_extension(ext) {
@@ -1553,6 +1631,9 @@ fn perceptual_hash_bytes_maybe(
     }
     if is_video_extension(ext) || is_isobmff_video_candidate(data) {
         return video_fingerprint(data);
+    }
+    if is_matroska_extension(ext) {
+        return matroska_fingerprint(data);
     }
     if crate::perceptual_audio::is_audio_extension(ext) {
         return crate::perceptual_audio::audio_fingerprint(data, ext).map(Some);
@@ -1562,14 +1643,14 @@ fn perceptual_hash_bytes_maybe(
 
 /// Decode a PNG, JPEG, BMP, PNM (P2/P3/P5/P6), WebP, GIF, TIFF,
 /// HEIC/HEIF, or AVIF still image, an AV1 video track's first keyframe
-/// in an ISOBMFF (MP4/MOV) container, or a supported audio file
-/// (WAV/PCM, MP3, FLAC, Ogg Vorbis, Ogg Opus, M4A/AAC, ALAC, AIFF/AIFC,
-/// CAF, ADPCM), and compute its perceptual fingerprint. Formats are
-/// sniffed from magic bytes first;
+/// in an ISOBMFF (MP4/MOV) or Matroska/WebM container, or a supported
+/// audio file (WAV/PCM, MP3, FLAC, Ogg Vorbis, Ogg Opus, M4A/AAC, ALAC,
+/// AIFF/AIFC, CAF, ADPCM, Matroska/WebM audio), and compute its
+/// perceptual fingerprint. Formats are sniffed from magic bytes first;
 /// `extension` is only a fallback for payloads without a recognized
 /// magic. Returns a human error string for unsupported formats,
-/// containers without an AV1 video track, or malformed/oversized
-/// inputs.
+/// containers without a supported audio or AV1 video track, or
+/// malformed/oversized inputs.
 pub fn perceptual_hash_bytes(
     data: &[u8],
     extension: &str,
@@ -1582,6 +1663,13 @@ pub fn perceptual_hash_bytes(
                 Err("no AV1 video track in ISOBMFF input".to_string())
             } else {
                 Err(format!("no AV1 video track in `{ext}` input"))
+            }
+        }
+        None if is_matroska_extension(&ext) || is_matroska_candidate(data) => {
+            if ext.is_empty() {
+                Err("no audio or AV1 video track in Matroska/WebM input".to_string())
+            } else {
+                Err(format!("no audio or AV1 video track in `{ext}` input"))
             }
         }
         None => Err(format!("unsupported perceptual extension `{ext}`")),
@@ -3190,17 +3278,17 @@ mod tests {
     fn perceptual_extension_gate_covers_supported_formats() {
         for ext in [
             "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif", "mp4",
-            "m4v", "mov", "wav", "wave", "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac", "aif",
-            "aiff", "aifc", "caf", "PNG", "JPG", "WEBP", "GIF", "TIFF", "HEIC", "HEIF", "AVIF",
-            "MP4", "M4V", "MOV", "WAV", "MP3", "FLAC", "OGG", "OPUS", "M4A", "AIF", "AIFF", "AIFC",
-            "CAF",
+            "m4v", "mov", "wav", "wave", "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac",
+            "aif", "aiff", "aifc", "caf", "mka", "mkv", "webm", "PNG", "JPG", "WEBP", "GIF",
+            "TIFF", "HEIC", "HEIF", "AVIF", "MP4", "M4V", "MOV", "WAV", "MP3", "FLAC", "OGG",
+            "OPUS", "M4A", "AIF", "AIFF", "AIFC", "CAF", "MKA", "MKV", "WEBM",
         ] {
             assert!(
                 is_perceptual_extension(ext.to_ascii_lowercase().as_str()),
                 "{ext} must be perceptually hashed"
             );
         }
-        for ext in ["mkv", "webm", "heics", "avis", "alac", "ogv"] {
+        for ext in ["heics", "avis", "alac", "ogv"] {
             assert!(
                 !is_perceptual_extension(ext),
                 "{ext} stays outside the perceptual set"
@@ -4190,5 +4278,274 @@ mod tests {
         let video_round_trip: PerceptualHash =
             serde_json::from_str(&video_json).expect("video round trip");
         assert_eq!(video_round_trip, video);
+    }
+
+    fn ebml_vint(value: u64) -> Vec<u8> {
+        let mut len = 1usize;
+        while len < 8 && value >= (1u64 << (7 * len)) - 1 {
+            len += 1;
+        }
+        let mut out = Vec::with_capacity(len);
+        let first = ((1u16 << (8 - len)) | (value >> (8 * (len - 1))) as u16) as u8;
+        out.push(first);
+        for index in (1..len).rev() {
+            out.push((value >> (8 * (index - 1))) as u8);
+        }
+        out
+    }
+
+    fn ebml_element(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&ebml_vint(payload.len() as u64));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn ebml_uint(id: &[u8], value: u64) -> Vec<u8> {
+        let raw = value.to_be_bytes();
+        let start = raw
+            .iter()
+            .position(|&byte| byte != 0)
+            .unwrap_or(raw.len() - 1);
+        ebml_element(id, &raw[start..])
+    }
+
+    fn ebml_string(id: &[u8], value: &str) -> Vec<u8> {
+        ebml_element(id, value.as_bytes())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matroska_av1_document(
+        sample: &[u8],
+        codec_private: Option<&[u8]>,
+        doc_type: &str,
+        block_group: bool,
+        keyframe: bool,
+    ) -> Vec<u8> {
+        let header_payload = [
+            ebml_uint(&[0x42, 0x86], 1),
+            ebml_uint(&[0x42, 0xF7], 1),
+            ebml_uint(&[0x42, 0xF2], 4),
+            ebml_uint(&[0x42, 0xF3], 8),
+            ebml_string(&[0x42, 0x82], doc_type),
+            ebml_uint(&[0x42, 0x87], 4),
+            ebml_uint(&[0x42, 0x85], 2),
+        ]
+        .concat();
+        let header = ebml_element(&[0x1A, 0x45, 0xDF, 0xA3], &header_payload);
+        let info_payload = [
+            ebml_uint(&[0x2A, 0xD7, 0xB1], 1_000_000),
+            ebml_string(&[0x4D, 0x80], "limnium"),
+            ebml_string(&[0x57, 0x41], "limnium"),
+        ]
+        .concat();
+        let info = ebml_element(&[0x15, 0x49, 0xA9, 0x66], &info_payload);
+        let video_payload = [ebml_uint(&[0xB0], 64), ebml_uint(&[0xBA], 64)].concat();
+        let video = ebml_element(&[0xE0], &video_payload);
+        let mut entry_payload = vec![
+            ebml_uint(&[0xD7], 1),
+            ebml_uint(&[0x73, 0xC5], 1),
+            ebml_uint(&[0x83], 1),
+            ebml_uint(&[0x9C], 0),
+            ebml_string(&[0x86], "V_AV1"),
+        ];
+        if let Some(private) = codec_private {
+            entry_payload.push(ebml_element(&[0x63, 0xA2], private));
+        }
+        entry_payload.push(video);
+        let entry = ebml_element(&[0xAE], &entry_payload.concat());
+        let tracks = ebml_element(&[0x16, 0x54, 0xAE, 0x6B], &entry);
+        let mut block_payload = vec![0x81, 0x00, 0x00];
+        block_payload.push(if keyframe { 0x80 } else { 0x00 });
+        block_payload.extend_from_slice(sample);
+        let mut cluster_children = vec![ebml_uint(&[0xE7], 0)];
+        if block_group {
+            let mut group_payload = vec![ebml_element(&[0xA1], &block_payload)];
+            if !keyframe {
+                group_payload.push(ebml_element(&[0xFB], &[0]));
+            }
+            cluster_children.push(ebml_element(&[0xA0], &group_payload.concat()));
+        } else {
+            cluster_children.push(ebml_element(&[0xA3], &block_payload));
+        }
+        let cluster = ebml_element(&[0x1F, 0x43, 0xB6, 0x75], &cluster_children.concat());
+        let segment_payload = [info, tracks, cluster].concat();
+        let segment = ebml_element(&[0x18, 0x53, 0x80, 0x67], &segment_payload);
+        [header, segment].concat()
+    }
+
+    fn matroska_av1_fixture_sample(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let tracks = crate::matroska::parse_tracks(bytes).expect("fixture tracks");
+        let track = tracks
+            .iter()
+            .find(|track| track.codec_id == "V_AV1")
+            .expect("fixture AV1 track");
+        let sample = crate::matroska::first_video_keyframe(bytes, track.number)
+            .expect("fixture keyframe")
+            .expect("fixture keyframe bytes")
+            .to_vec();
+        let private = track.codec_private.clone().expect("fixture av1C");
+        (sample, private)
+    }
+
+    #[test]
+    fn perceptual_hash_matroska_audio_fixtures_match_wav_melody() {
+        let melody = [261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25];
+        let wav = wav_pcm16(16_000, &sine_notes(&melody, 0.18, 16_000));
+        let base = perceptual_hash_bytes(&wav, "wav").expect("wav melody");
+        let cases: [(&str, &[u8], &str); 2] = [
+            (
+                "mka",
+                include_bytes!("../tests/fixtures/perceptual/audio/melody.mka").as_slice(),
+                "mka",
+            ),
+            (
+                "webm",
+                include_bytes!("../tests/fixtures/perceptual/audio/melody.webm").as_slice(),
+                "webm",
+            ),
+        ];
+        for (name, bytes, extension) in cases {
+            let hash = perceptual_hash_bytes(bytes, extension)
+                .unwrap_or_else(|error| panic!("{name} decode failed: {error}"));
+            assert!(hash.is_audio(), "{name} must hash as audio");
+            assert!(
+                hash.distance(&base) <= DEFAULT_PERCEPTUAL_DISTANCE,
+                "{name} distance {} exceeds threshold {}",
+                hash.distance(&base),
+                DEFAULT_PERCEPTUAL_DISTANCE
+            );
+            let sniffed = perceptual_hash_bytes(bytes, "")
+                .unwrap_or_else(|error| panic!("{name} magic dispatch failed: {error}"));
+            assert_eq!(
+                sniffed.distance(&hash),
+                0,
+                "{name} magic dispatch must match extension dispatch"
+            );
+            let upper = extension.to_ascii_uppercase();
+            let upper_hash = perceptual_hash_bytes(bytes, &upper)
+                .unwrap_or_else(|error| panic!("{name} uppercase dispatch failed: {error}"));
+            assert_eq!(
+                upper_hash.distance(&hash),
+                0,
+                "{name} uppercase extension must match"
+            );
+            let as_jpeg = perceptual_hash_bytes(bytes, "jpg")
+                .unwrap_or_else(|error| panic!("{name} magic precedence failed: {error}"));
+            assert_eq!(
+                as_jpeg.distance(&hash),
+                0,
+                "{name} magic must win over a misleading extension"
+            );
+        }
+        assert_eq!(sniff_audio_extension(b"\x1A\x45\xDF\xA3"), Some("mkv"));
+        assert_eq!(sniff_audio_extension(b"\x1A\x45\xDF"), None);
+        let error = perceptual_hash_bytes(b"\x1A\x45\xDF\xA3not ebml", "mkv")
+            .expect_err("malformed Matroska");
+        assert!(
+            error.contains("Matroska") || error.contains("WebM"),
+            "{error}"
+        );
+        let error =
+            perceptual_hash_bytes(b"not a matroska file", "mka").expect_err("malformed mka");
+        assert!(
+            error.contains("Matroska") || error.contains("WebM"),
+            "{error}"
+        );
+        let video_only =
+            include_bytes!("../tests/fixtures/perceptual/video-only-vp9.webm").as_slice();
+        assert!(
+            matroska_fingerprint(video_only)
+                .expect("video-only Matroska parses")
+                .is_none(),
+            "video-only non-AV1 Matroska must be skipped"
+        );
+        let error = perceptual_hash_bytes(video_only, "webm").expect_err("video-only webm");
+        assert!(error.contains("AV1"), "{error}");
+        let error = perceptual_hash_bytes(video_only, "").expect_err("extensionless video-only");
+        assert!(error.contains("AV1"), "{error}");
+    }
+
+    #[test]
+    fn perceptual_hash_av1_video_matroska_fixtures_and_variants() {
+        let webm = include_bytes!("../tests/fixtures/perceptual/gradient-64-av1.webm").as_slice();
+        let small = include_bytes!("../tests/fixtures/perceptual/gradient-32-av1.webm").as_slice();
+        let mp4 = include_bytes!("../tests/fixtures/perceptual/gradient-64-av1.mp4").as_slice();
+        let webm_hash = perceptual_hash_bytes(webm, "webm").expect("AV1 WebM");
+        assert_eq!(webm_hash.kind, PerceptualKind::Video);
+        assert!(webm_hash.is_video());
+        assert_eq!((webm_hash.width, webm_hash.height), (64, 64));
+        let mp4_hash = perceptual_hash_bytes(mp4, "mp4").expect("AV1 MP4");
+        assert_eq!(
+            webm_hash.distance(&mp4_hash),
+            0,
+            "the same keyframe OBUs wrapped in EBML must hash identically to ISOBMFF"
+        );
+        let small_hash = perceptual_hash_bytes(small, "webm").expect("AV1 WebM 32");
+        assert_eq!((small_hash.width, small_hash.height), (32, 32));
+        assert!(
+            webm_hash.distance(&small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized AV1 WebM distance {} exceeds threshold",
+            webm_hash.distance(&small_hash)
+        );
+        let as_mkv = perceptual_hash_bytes(webm, "MKV").expect("AV1 video as mkv");
+        assert_eq!(as_mkv.distance(&webm_hash), 0);
+        let extensionless = perceptual_hash_bytes(webm, "").expect("extensionless AV1 WebM");
+        assert_eq!(extensionless.distance(&webm_hash), 0);
+        let as_png = perceptual_hash_bytes(webm, "png").expect("EBML magic as png");
+        assert_eq!(as_png.distance(&webm_hash), 0);
+
+        let (sample, private) = matroska_av1_fixture_sample(webm);
+        let block_group = matroska_av1_document(&sample, Some(&private), "matroska", true, true);
+        let group_hash =
+            perceptual_hash_bytes(&block_group, "mkv").expect("BlockGroup AV1 Matroska");
+        assert_eq!(
+            group_hash.distance(&webm_hash),
+            0,
+            "BlockGroup keyframe without ReferenceBlock must hash like SimpleBlock"
+        );
+        let no_private = matroska_av1_document(&sample, None, "webm", false, true);
+        let private_hash =
+            perceptual_hash_bytes(&no_private, "webm").expect("AV1 WebM without CodecPrivate");
+        assert_eq!(
+            private_hash.distance(&webm_hash),
+            0,
+            "omitted CodecPrivate with the sequence header in the keyframe must decode"
+        );
+        let no_keyframe = matroska_av1_document(&sample, Some(&private), "webm", true, false);
+        let error = matroska_fingerprint(&no_keyframe).expect_err("no keyframe Matroska");
+        assert!(error.contains("keyframe"), "{error}");
+
+        let mut non_av1 = webm.to_vec();
+        let positions: Vec<usize> = non_av1
+            .windows(5)
+            .enumerate()
+            .filter(|(_, window)| *window == b"V_AV1")
+            .map(|(index, _)| index)
+            .collect();
+        assert!(!positions.is_empty(), "fixture must contain V_AV1");
+        for position in positions {
+            non_av1[position..position + 5].copy_from_slice(b"V_VP9");
+        }
+        assert!(
+            matroska_fingerprint(&non_av1)
+                .expect("non-AV1 Matroska parses")
+                .is_none(),
+            "non-AV1 Matroska video track must be skipped"
+        );
+        let error = perceptual_hash_bytes(&non_av1, "webm").expect_err("non-AV1 webm");
+        assert!(error.contains("AV1"), "{error}");
+
+        let error = perceptual_hash_bytes(b"not a webm", "webm").expect_err("bad webm");
+        assert!(
+            error.contains("Matroska") || error.contains("WebM"),
+            "{error}"
+        );
+        let error =
+            perceptual_hash_bytes(&webm[..24.min(webm.len())], "webm").expect_err("truncated webm");
+        assert!(
+            error.contains("Matroska") || error.contains("WebM"),
+            "{error}"
+        );
     }
 }
