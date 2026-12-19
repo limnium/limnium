@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <!-- Rendered by scripts/package-windows.ps1 before candle.exe runs:
+       the version and optional app-component tokens are replaced from
+       the staged release directory. -->
+  <Product Id="*"
+           Name="Limnium"
+           Language="1033"
+           Version="@VERSION@"
+           Manufacturer="The Limnium Authors"
+           UpgradeCode="8A4F2C7E-5B3D-4E91-9C6A-2F7D1E5B8C40">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Limnium is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="Limnium">
+          <Component Id="CliComponent" Guid="*" Win64="yes">
+            <File Id="LimniumExe" Source="$(var.SourceDir)\limnium.exe" KeyPath="yes" />
+            <File Id="LimniumdExe" Source="$(var.SourceDir)\limniumd.exe" />
+          </Component>
+@APP_COMPONENT@
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="MainFeature" Title="Limnium" Level="1">
+      <ComponentRef Id="CliComponent" />
+@APP_COMPONENT_REF@
+    </Feature>
+  </Product>
+</Wix>

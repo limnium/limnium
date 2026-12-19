@@ -102,5 +102,13 @@ if ls "${DIST}"/*.deb >/dev/null 2>&1; then
     done
 fi
 
+if ls "${DIST}"/*.rpm >/dev/null 2>&1 && command -v rpm >/dev/null 2>&1; then
+    echo "=== Optional .rpm ==="
+    for rpm_file in "${DIST}"/*.rpm; do
+        rpm -qip "${rpm_file}"
+        rpm -qlp "${rpm_file}"
+    done
+fi
+
 echo "=== CI cross-platform release dry-run complete: ${OUT_ROOT} ==="
 ls -lh "${DIST}"
