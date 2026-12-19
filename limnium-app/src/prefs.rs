@@ -34,8 +34,9 @@ pub struct AppPrefs {
     /// off/unavailable elsewhere). Default on; the OS permission prompt
     /// still gates delivery.
     pub native_notifications: bool,
-    /// Show the macOS menu-bar extra (`NSStatusItem`) when its shim is
-    /// available. Default on; the Settings → Alerts toggle persists it.
+    /// Show the macOS menu-bar extra (`NSStatusItem`) or the Linux
+    /// `StatusNotifierItem` tray when its runtime is available. Default
+    /// on; the Settings → Alerts toggle persists it.
     pub menu_bar_status: bool,
 }
 

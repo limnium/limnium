@@ -15,5 +15,12 @@ serde.workspace = true
 serde_json.workspace = true
 gpui.workspace = true
 
+# Linux StatusNotifierItem tray (#137): pure-Rust D-Bus service + DBusMenu.
+# zbus 5.19 is MIT, already in Cargo.lock through gpui's Linux dependency
+# tree (ashpd); default features are the async-io backend + blocking API.
+# Only compiled on Linux, so macOS/Windows builds see zero new crates.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+
 [lints]
 workspace = true

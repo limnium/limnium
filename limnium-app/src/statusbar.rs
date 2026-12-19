@@ -1,4 +1,5 @@
-//! Native macOS menu-bar extra (`NSStatusItem`) for the GPUI app.
+//! Native menu-bar extra (`NSStatusItem`) on macOS and system tray on
+//! Linux (`StatusNotifierItem`).
 //!
 //! On macOS `scripts/package-macos-app.sh` compiles
 //! `packaging/macos/status/LimniumStatus.m` into
@@ -10,15 +11,22 @@
 //! absent or broken, so dev builds and `cargo test` never need it (and
 //! tests never create a real status item).
 //!
-//! Menu clicks enqueue action codes in the shim; the app polls them about
-//! once a second and maps them to [`StatusAction`]. [`display_for`] is the
-//! pure derivation from `VaultStatus` to the title, status line, progress
-//! line, tooltip, and state flags; [`drain_actions`] bounds how many
-//! actions one poll consumes.
+//! On Linux the same display/action model is served through a pure-Rust
+//! `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` D-Bus service
+//! (`crate::tray`) on a background thread; it is active only when a session
+//! bus and a `StatusNotifierItem` host are present and is a graceful no-op
+//! otherwise. Other platforms compile the unavailable stub.
+//!
+//! Menu clicks enqueue action codes in the shim (or the Linux tray queue);
+//! the app polls them about once a second and maps them to
+//! [`StatusAction`]. [`display_for`] is the pure derivation from
+//! `VaultStatus` to the title, status line, progress line, tooltip, and
+//! state flags; [`drain_actions`] bounds how many actions one poll consumes.
 //!
 //! All raw FFI lives in the `ffi` module below (the app's audited-allow
 //! `unsafe` boundary, mirroring `notify.rs` and `updater/sparkle.rs`).
 
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -230,7 +238,7 @@ pub enum RuntimeStatus {
 }
 
 impl RuntimeStatus {
-    /// True when the menu-bar shim is loaded and usable.
+    /// True when the menu-bar extra / tray runtime is loaded and usable.
     #[must_use]
     pub fn is_active(&self) -> bool {
         matches!(self, Self::Active)
@@ -240,17 +248,83 @@ impl RuntimeStatus {
     #[must_use]
     pub fn summary(&self) -> String {
         match self {
-            Self::Unavailable => {
-                "Menu-bar extra is not embedded in this build — it needs the packaged Limnium.app on macOS; `limnium schedule --pause`/`--resume` stays available in the CLI"
-                    .to_string()
-            }
-            Self::Failed(error) => format!("Menu-bar extra unavailable — {error}"),
-            Self::Active => {
-                "Menu-bar extra active — status, Open Limnium, Back Up Now, and Pause/Resume in the macOS menu bar"
-                    .to_string()
-            }
+            Self::Unavailable => unavailable_summary(),
+            Self::Failed(error) => failed_summary(error),
+            Self::Active => active_summary(),
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn unavailable_summary() -> String {
+    "Menu-bar extra is not embedded in this build — it needs the packaged Limnium.app on macOS; `limnium schedule --pause`/`--resume` stays available in the CLI"
+        .to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn unavailable_summary() -> String {
+    "System tray is unavailable — it needs a D-Bus session bus and a StatusNotifierItem host (KDE Plasma, XFCE panel, GNOME AppIndicator extension, waybar); `limnium schedule --pause`/`--resume` stays available in the CLI"
+        .to_string()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn unavailable_summary() -> String {
+    "Menu-bar extra is not embedded in this build — it needs the packaged Limnium.app on macOS; `limnium schedule --pause`/`--resume` stays available in the CLI"
+        .to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn failed_summary(error: &str) -> String {
+    format!("Menu-bar extra unavailable — {error}")
+}
+
+#[cfg(target_os = "linux")]
+fn failed_summary(error: &str) -> String {
+    format!("System tray unavailable — {error}")
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn failed_summary(error: &str) -> String {
+    format!("Menu-bar extra unavailable — {error}")
+}
+
+#[cfg(target_os = "macos")]
+fn active_summary() -> String {
+    "Menu-bar extra active — status, Open Limnium, Back Up Now, and Pause/Resume in the macOS menu bar"
+        .to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn active_summary() -> String {
+    "System tray active — status, Open Limnium, Back Up Now, and Pause/Resume in the StatusNotifierItem tray"
+        .to_string()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn active_summary() -> String {
+    "Menu-bar extra active — status, Open Limnium, Back Up Now, and Pause/Resume in the macOS menu bar"
+        .to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn unavailable_error() -> String {
+    "system tray runtime is unavailable (needs a D-Bus session bus and a StatusNotifierItem host)"
+        .to_string()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unavailable_error() -> String {
+    "menu-bar extra runtime is not embedded in this build".to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn failed_error(error: &str) -> String {
+    format!("system tray runtime failed: {error}")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn failed_error(error: &str) -> String {
+    format!("menu-bar extra runtime failed: {error}")
 }
 
 enum State {
@@ -261,13 +335,17 @@ enum State {
 
 static STATE: OnceLock<State> = OnceLock::new();
 
-/// Probe for the bundled shim, load it, and verify availability. Safe to
-/// call more than once; the first result wins. Creation of the actual
-/// status item is deferred to [`set_enabled`] so the persisted
-/// `menu_bar_status` preference decides it. Never panics: a missing or
-/// broken shim leaves the app fully usable.
+/// Probe for the platform tray runtime. Safe to call more than once; the
+/// first result wins. Creation of the actual status item is deferred to
+/// [`set_enabled`] so the persisted `menu_bar_status` preference decides
+/// it. Never panics: a missing or broken tray leaves the app fully usable.
 pub fn start_runtime() {
-    let state = match shim_path() {
+    let _ = STATE.set(probe_state());
+}
+
+#[cfg(target_os = "macos")]
+fn probe_state() -> State {
+    match shim_path() {
         Some(path) => match StatusRuntime::load(&path) {
             Ok(runtime) => match runtime.available() {
                 Ok(true) => State::Active(runtime),
@@ -284,10 +362,24 @@ pub fn start_runtime() {
             Err(error) => State::Failed(format!("cannot load {STATUS_SHIM_FILE}: {error}")),
         },
         None => State::Unavailable,
-    };
-    let _ = STATE.set(state);
+    }
 }
 
+#[cfg(target_os = "linux")]
+fn probe_state() -> State {
+    match crate::tray::start() {
+        crate::tray::StartResult::Active(runtime) => State::Active(StatusRuntime::new(runtime)),
+        crate::tray::StartResult::Unavailable => State::Unavailable,
+        crate::tray::StartResult::Failed(error) => State::Failed(error),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn probe_state() -> State {
+    State::Unavailable
+}
+
+#[cfg(target_os = "macos")]
 fn shim_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let candidate = exe
@@ -325,10 +417,8 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
                 runtime.destroy()
             }
         }
-        Some(State::Failed(error)) => Err(format!("menu-bar extra runtime failed: {error}")),
-        Some(State::Unavailable) | None => {
-            Err("menu-bar extra runtime is not embedded in this build".to_string())
-        }
+        Some(State::Failed(error)) => Err(failed_error(error)),
+        Some(State::Unavailable) | None => Err(unavailable_error()),
     }
 }
 
@@ -341,10 +431,8 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
 pub fn update(display: &StatusDisplay) -> Result<(), String> {
     match STATE.get() {
         Some(State::Active(runtime)) => runtime.update(display),
-        Some(State::Failed(error)) => Err(format!("menu-bar extra runtime failed: {error}")),
-        Some(State::Unavailable) | None => {
-            Err("menu-bar extra runtime is not embedded in this build".to_string())
-        }
+        Some(State::Failed(error)) => Err(failed_error(error)),
+        Some(State::Unavailable) | None => Err(unavailable_error()),
     }
 }
 
@@ -358,15 +446,50 @@ pub fn take_action() -> Option<StatusAction> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-#[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+#[cfg(target_os = "linux")]
+// The shared runtime API returns `Result` for every backend; the Linux
+// queue has no error path for `take_action`.
+#[allow(clippy::unnecessary_wraps)]
+mod imp {
+    use super::{StatusAction, StatusDisplay};
+
+    /// Handle to the background `StatusNotifierItem` tray thread.
+    pub(crate) struct StatusRuntime {
+        runtime: crate::tray::SniRuntime,
+    }
+
+    impl StatusRuntime {
+        pub(crate) fn new(runtime: crate::tray::SniRuntime) -> Self {
+            Self { runtime }
+        }
+
+        pub(crate) fn create(&self) -> Result<(), String> {
+            self.runtime.enable(true)
+        }
+
+        pub(crate) fn destroy(&self) -> Result<(), String> {
+            self.runtime.enable(false)
+        }
+
+        pub(crate) fn update(&self, display: &StatusDisplay) -> Result<(), String> {
+            self.runtime.update(display)
+        }
+
+        pub(crate) fn take_action(&self) -> Result<Option<StatusAction>, String> {
+            Ok(self.runtime.take_action())
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[allow(clippy::unused_self, clippy::unnecessary_wraps, dead_code)]
 mod imp {
     use std::path::Path;
 
     use super::{StatusAction, StatusDisplay};
 
-    /// Stub for non-macOS builds: the menu-bar extra is macOS-only here;
-    /// Linux/Windows keep the in-app status bar and CLI schedule pause.
+    /// Stub for platforms without a tray backend: Windows keeps the
+    /// in-app status bar and CLI schedule pause.
     pub(crate) struct StatusRuntime;
 
     impl StatusRuntime {
@@ -822,6 +945,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn runtime_is_a_graceful_noop_without_bundled_shim() {
         start_runtime();
@@ -840,19 +964,68 @@ mod tests {
         assert_eq!(take_action(), None);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_runtime_is_a_graceful_noop_without_host() {
+        start_runtime();
+        // Headless CI has no session bus (or no StatusNotifierItem host);
+        // either outcome must be graceful and never panic. On a real
+        // desktop host the test leaves the tray untouched (no item is
+        // created by tests).
+        match runtime_status() {
+            RuntimeStatus::Unavailable => {
+                let error = set_enabled(true).expect_err("tray is unavailable");
+                assert!(
+                    error.contains("tray") && error.contains("StatusNotifierItem"),
+                    "unexpected enable error: {error}"
+                );
+                let error =
+                    update(&display_for(&live_status(), false)).expect_err("tray is unavailable");
+                assert!(error.contains("tray"), "unexpected update error: {error}");
+                assert_eq!(take_action(), None, "no queued actions without host");
+            }
+            RuntimeStatus::Failed(error) => {
+                assert!(!error.is_empty(), "failed status carries an error message");
+                let enable_error = set_enabled(true).expect_err("tray is unusable");
+                assert!(
+                    enable_error.contains("system tray runtime failed"),
+                    "unexpected enable error: {enable_error}"
+                );
+                assert_eq!(take_action(), None, "no queued actions");
+            }
+            RuntimeStatus::Active => {}
+        }
+    }
+
     #[test]
     fn status_summaries_describe_fallback_and_active_states() {
-        assert!(RuntimeStatus::Unavailable
-            .summary()
-            .contains("not embedded"));
+        let unavailable = RuntimeStatus::Unavailable.summary();
+        #[cfg(target_os = "linux")]
+        assert!(
+            unavailable.contains("StatusNotifierItem"),
+            "unavailable summary explains the host requirement: {unavailable}"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            unavailable.contains("not embedded"),
+            "unavailable summary explains the missing shim: {unavailable}"
+        );
         assert!(
             RuntimeStatus::Failed("boom".to_string())
                 .summary()
                 .contains("boom"),
             "failed summary carries the error"
         );
-        assert!(RuntimeStatus::Active
-            .summary()
-            .contains("Menu-bar extra active"));
+        let active = RuntimeStatus::Active.summary();
+        #[cfg(target_os = "linux")]
+        assert!(
+            active.contains("System tray active"),
+            "active summary: {active}"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            active.contains("Menu-bar extra active"),
+            "active summary: {active}"
+        );
     }
 }

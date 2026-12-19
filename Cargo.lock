@@ -3612,6 +3612,7 @@ dependencies = [
  "limnium-core",
  "serde",
  "serde_json",
+ "zbus",
 ]
 
 [[package]]

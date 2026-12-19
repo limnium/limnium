@@ -19,5 +19,6 @@ pub mod shortcuts;
 pub mod space_ui;
 pub mod statusbar;
 pub mod theme;
+pub mod tray;
 pub mod updater;
 pub mod widgets;
