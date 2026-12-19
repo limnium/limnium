@@ -1,7 +1,7 @@
 //! Pure-Rust audio perceptual fingerprints for duplicate detection (#111).
 //!
 //! Decoding goes through `symphonia` (WAV/PCM, MP3, FLAC, Ogg Vorbis,
-//! Ogg Opus, MP4/M4A AAC/ALAC, AIFF/AIFC, CAF, and ADPCM;
+//! Ogg Opus, Matroska/WebM, MP4/M4A AAC/ALAC, AIFF/AIFC, CAF, and ADPCM;
 //! MPL-2.0, pure Rust) with `symphonia-opus` for Opus and
 //! `rustfft` (MIT/Apache-2.0, pure Rust) for the spectral analysis.
 //! Decoded mono PCM is capped in bytes, sample rate, and duration
@@ -61,7 +61,7 @@ const AUDIO_MIN_SAMPLES: usize = 512;
 const AUDIO_MIN_HZ: f64 = 60.0;
 const AUDIO_MAX_HZ: f64 = 3_900.0;
 
-/// Audio extensions admitted by the perceptual scanner gate.
+/// Audio/Matroska extensions admitted by the perceptual scanner gate.
 pub(crate) fn is_audio_extension(ext_lower: &str) -> bool {
     matches!(
         ext_lower,
@@ -78,6 +78,9 @@ pub(crate) fn is_audio_extension(ext_lower: &str) -> bool {
             | "aiff"
             | "aifc"
             | "caf"
+            | "mka"
+            | "mkv"
+            | "webm"
     )
 }
 
@@ -107,8 +110,10 @@ fn ftyp_is_non_audio_brand(data: &[u8]) -> bool {
 }
 
 /// Sniff an audio container/codec from magic bytes and return the
-/// canonical extension hint for the decoder. Returns `None` when the
-/// payload does not start with a known audio signature.
+/// canonical extension hint for the decoder. EBML/Matroska/WebM returns
+/// `"mkv"`; the caller checks the container tracks to route audio or
+/// AV1 video input. Returns `None` when the payload does not start with
+/// a known audio signature.
 pub(crate) fn sniff_audio_extension(data: &[u8]) -> Option<&'static str> {
     if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WAVE" {
         Some("wav")
@@ -123,6 +128,8 @@ pub(crate) fn sniff_audio_extension(data: &[u8]) -> Option<&'static str> {
         Some("aiff")
     } else if data.starts_with(b"caff") {
         Some("caf")
+    } else if data.starts_with(&crate::matroska::EBML_MAGIC) {
+        Some("mkv")
     } else if data.starts_with(b"ID3") {
         Some("mp3")
     } else if data.len() >= 12 && &data[4..8] == b"ftyp" && !ftyp_is_non_audio_brand(data) {
@@ -147,6 +154,7 @@ fn normalize_hint(extension: &str) -> &'static str {
         "flac" => "flac",
         "ogg" | "oga" => "ogg",
         "opus" => "opus",
+        "mka" | "mkv" | "webm" => "mkv",
         "m4a" => "m4a",
         "aac" => "aac",
         "aif" | "aiff" | "aifc" => "aiff",

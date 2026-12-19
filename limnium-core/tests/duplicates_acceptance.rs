@@ -849,6 +849,43 @@ fn perceptual_clusters_heic_heif_and_avif_images() {
 }
 
 #[test]
+fn perceptual_clusters_av1_matroska_and_skips_video_only() {
+    let work = workdir("perceptual-av1-matroska");
+    let root = work.join("video-mkv");
+    write(&root.join("clip1.webm"), &physical("gradient-64-av1.webm"));
+    write(&root.join("clip2.mkv"), &physical("gradient-32-av1.webm"));
+    write(
+        &root.join("video-only.webm"),
+        &physical("video-only-vp9.webm"),
+    );
+    let root_canon = fs::canonicalize(&root).expect("canonical Matroska video root");
+    let report =
+        scan_live_duplicates(std::slice::from_ref(&root), &options(true)).expect("webm scan");
+    assert_eq!(report.perceptual_clusters.len(), 1, "{report:?}");
+    let cluster = &report.perceptual_clusters[0];
+    assert_eq!(cluster.kind, DuplicateKind::Perceptual);
+    assert!(!cluster.auto_selectable, "perceptual is review-only");
+    assert_eq!(
+        rel_member_paths(cluster, &root_canon),
+        vec!["clip1.webm".to_string(), "clip2.mkv".to_string()]
+    );
+    assert!(cluster.max_hamming.unwrap_or(99) <= 24);
+    assert!(
+        cluster
+            .evidence
+            .iter()
+            .any(|item| item.kind == "perceptual" && item.detail.contains("video keyframe")),
+        "video evidence missing: {:?}",
+        cluster.evidence
+    );
+    assert!(
+        report.errors.is_empty(),
+        "video-only non-AV1 Matroska must be skipped without errors: {:?}",
+        report.errors
+    );
+}
+
+#[test]
 fn perceptual_clusters_av1_video_and_keeps_kinds_separate() {
     let work = workdir("perceptual-av1-video");
     let root = work.join("video");
@@ -1002,13 +1039,15 @@ fn perceptual_clusters_audio_files_and_does_not_mix_with_images() {
         ("melody-adpcm-ima.wav", "audio/melody-adpcm-ima.wav"),
         ("melody-adpcm-ms.wav", "audio/melody-adpcm-ms.wav"),
         ("melody-adpcm-caf.caf", "audio/melody-adpcm-caf.caf"),
+        ("melody.mka", "audio/melody.mka"),
+        ("melody.webm", "audio/melody.webm"),
     ] {
         write(&compressed_root.join(name), &physical(fixture));
     }
     let compressed = scan_live_duplicates(std::slice::from_ref(&compressed_root), &options(true))
         .expect("compressed scan");
     assert_eq!(compressed.perceptual_clusters.len(), 1, "{compressed:?}");
-    assert_eq!(compressed.perceptual_clusters[0].members.len(), 9);
+    assert_eq!(compressed.perceptual_clusters[0].members.len(), 11);
     assert!(compressed.errors.is_empty(), "{:?}", compressed.errors);
 }
 

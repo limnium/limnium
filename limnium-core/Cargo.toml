@@ -46,10 +46,11 @@ heifer = { version = "=0.10.1", default-features = false, features = ["avif"] }
 # pure Rust, no unsafe. Same crate family heifer uses for AVIF items.
 heifer-av1-dec = "=0.10.1"
 # Pure-Rust audio decoding for perceptual hashing (#111, #133):
-# WAV/PCM, MP3, FLAC, Ogg Vorbis, MP4/M4A AAC/ALAC, AIFF/AIFC, CAF,
-# and ADPCM (WAV MS/IMA, CAF IMA4). MPL-2.0 (allowed in deny.toml),
-# MSRV 1.85, pure Rust. SIMD features stay off for deterministic
-# cross-platform decoding.
+# WAV/PCM, MP3, FLAC, Ogg Vorbis, Matroska/WebM, MP4/M4A AAC/ALAC,
+# AIFF/AIFC, CAF, and ADPCM (WAV MS/IMA, CAF IMA4). MPL-2.0 (allowed in
+# deny.toml), MSRV 1.85, pure Rust. `mkv` enables symphonia-format-mkv
+# 0.6.1 (MPL-2.0, MSRV 1.85, no C; deps already in the tree). SIMD
+# features stay off for deterministic cross-platform decoding.
 symphonia = { version = "0.6.1", default-features = false, features = [
     "mp3",
     "flac",
@@ -61,6 +62,7 @@ symphonia = { version = "0.6.1", default-features = false, features = [
     "aiff",
     "caf",
     "adpcm",
+    "mkv",
     "pcm",
     "wav",
     "all-meta",

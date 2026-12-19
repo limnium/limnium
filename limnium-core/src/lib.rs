@@ -29,6 +29,7 @@ pub mod junk;
 pub mod libraries;
 pub mod locator;
 mod lock;
+mod matroska;
 pub mod mobile_backup;
 mod multihost;
 pub mod notify;

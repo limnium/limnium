@@ -1118,7 +1118,7 @@ struct DuplicatesScanArgs {
     /// Only include these extensions (repeatable or comma-separated).
     #[arg(long = "extension", value_delimiter = ',')]
     extensions: Vec<String>,
-    /// Disable pure-Rust perceptual clustering (images: PNG/JPEG/BMP/PNM/WebP/GIF/TIFF/HEIC/HEIF/AVIF; AV1 video in MP4/MOV; audio: WAV/MP3/FLAC/OGG/OPUS/M4A/AAC/ALAC/AIFF/AIFC/CAF/ADPCM).
+    /// Disable pure-Rust perceptual clustering (images: PNG/JPEG/BMP/PNM/WebP/GIF/TIFF/HEIC/HEIF/AVIF; AV1 video in MP4/MOV/MKV/WebM; audio: WAV/MP3/FLAC/OGG/OPUS/M4A/AAC/ALAC/AIFF/AIFC/CAF/ADPCM/MKA/MKV/WebM).
     #[arg(long)]
     no_perceptual: bool,
     /// Maximum combined aHash+dHash Hamming distance (of 128 bits).
@@ -1215,7 +1215,7 @@ enum AiAction {
         /// Ignore files below this size (e.g. `4KB`).
         #[arg(long = "min-size")]
         min_size: Option<String>,
-        /// Disable pure-Rust perceptual image clustering.
+        /// Disable pure-Rust perceptual clustering.
         #[arg(long)]
         no_perceptual: bool,
         /// Maximum clusters sent to the model (default 25).
