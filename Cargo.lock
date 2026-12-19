@@ -3553,9 +3553,9 @@ dependencies = [
 
 [[package]]
 name = "limnifs-core"
-version = "0.3.78"
+version = "0.3.79"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80139012c4671ec2d64ddec6408d4a2c01682cd9ecd176fe8ba232c2b73afe6f"
+checksum = "1cfd724cb7e45b7389eca2ea84dd3a86f6a04b395f5dcd441a068b656721a63a"
 dependencies = [
  "aes-gcm 0.10.3",
  "blake3",
@@ -3593,15 +3593,15 @@ dependencies = [
 
 [[package]]
 name = "limnifs-format"
-version = "0.3.78"
+version = "0.3.79"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e01298372f0250f092e968ac70d01d74d2b1de706a4efbb0fc5469eac531f93"
+checksum = "0bb433319577f5da6e85400e4f5bb7593e074994fa61be5da8674fe8c8aa5a38"
 
 [[package]]
 name = "limnifs-ocb3"
-version = "0.3.78"
+version = "0.3.79"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "052d0fd457f5151a84c354d92fc2075f20bd6f0093598574b175e6fda9e4df0f"
+checksum = "fd03d779077a407d7c4aefc405d495c5206b49c20abbebbd98006a8793c762e2"
 dependencies = [
  "aes 0.8.4",
  "cipher 0.4.4",
@@ -3609,9 +3609,9 @@ dependencies = [
 
 [[package]]
 name = "limnifs-write"
-version = "0.3.78"
+version = "0.3.79"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "062077bd60c091dd430723a10cb9c352f7775bf7ff426ffede2658eb83683d4c"
+checksum = "1b4dd172040e990229ed8bb6d45e68009944df512416a1ee7dadae64329266ae"
 dependencies = [
  "libc",
  "limnifs-core",
@@ -4402,24 +4402,24 @@ dependencies = [
 
 [[package]]
 name = "omnizip-checksum"
-version = "0.21.122"
+version = "0.21.134"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dcdfe9b03ab2c660a4557bad78bf9fca1de9c44a254c4a50061619e553b09e6"
+checksum = "0ce6dc1ef967191d98bcebc7636de7bcd81455a3fc44bf7c5c88656f9b5962be"
 dependencies = [
  "omnizip-codecs",
 ]
 
 [[package]]
 name = "omnizip-codecs"
-version = "0.21.122"
+version = "0.21.134"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5533c6af9d00c75731015730e8fb07cbd66efb94a2a802f5810c095d7bf27d1d"
+checksum = "ffcdf2ca52822d74340aabcd61578d4384f8e4f3406fee5bd85a3ff93afb2bca"
 
 [[package]]
 name = "omnizip-crypto"
-version = "0.21.122"
+version = "0.21.134"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9497e4df2da272717f37e56b3d528960636c08f0bedef6ee6537bac39171de81"
+checksum = "188fceb41c50ce15d8811a22b7f2d61406972576555f9c4f24aa4ce57b634139"
 dependencies = [
  "aes 0.8.4",
  "ctr 0.9.2",
@@ -4452,9 +4452,9 @@ dependencies = [
 
 [[package]]
 name = "omnizip-filters"
-version = "0.21.122"
+version = "0.21.134"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "988347fbac153bca16c69491c88052a2ddd64856dfb47b65f4ea1ab8798df594"
+checksum = "c305a8d3fbd37f28177fc9a86f3658a67278e15ac4fb4e625c947a218c666b6e"
 dependencies = [
  "omnizip-codecs",
 ]
@@ -4506,9 +4506,9 @@ dependencies = [
 
 [[package]]
 name = "omnizip-lzma"
-version = "0.21.122"
+version = "0.21.134"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9029661ba1a1ce1d42af0ee1607bae68239f84d2def2316a59f4978e2472636"
+checksum = "924edf84ef7c3a9c06f6d7f767b598b23e9932e0d5ea41a9955ec754bc160c51"
 dependencies = [
  "omnizip-checksum",
  "omnizip-codecs",
