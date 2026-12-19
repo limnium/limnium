@@ -12,17 +12,33 @@
 //!   when on the same filesystem, otherwise `$topdir/.Trash/$uid` or
 //!   `$topdir/.Trash-$uid`; writes an escaped `info/<name>.trashinfo` before
 //!   moving into `files/<name>` with deterministic collision suffixes.
+//! * **Windows** — `SHFileOperationW` with `FO_DELETE` and
+//!   `FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI` moves
+//!   a file into the Recycle Bin from a dedicated STA thread. The shell does
+//!   not report the generated `$R…` name inside `$Recycle.Bin`, so
+//!   [`WINDOWS_RECYCLE_BIN_DESTINATION`] is recorded as the destination.
+//!   Windows has no programmatic un-recycle step, so a failed batch leaves
+//!   earlier items in the Recycle Bin (restorable from Explorer or the
+//!   vault backup) instead of claiming a rollback.
 //! * **Other platforms** — unavailable; the caller keeps the legacy
 //!   rename-into-Trash path (or an explicit `--trash-dir`).
 //!
-//! All raw FFI lives in the macOS `ffi` module below (the core crate's
-//! audited-allow `unsafe` boundary).
+//! All raw FFI lives in the macOS `ffi` module and the Windows
+//! `recycle_bin` module below (the core crate's audited-allow `unsafe`
+//! boundaries).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// File name of the native Trash shim embedded in `Contents/Frameworks/`.
 pub const TRASH_SHIM_FILE: &str = "LimniumTrash.dylib";
+
+/// Deterministic destination recorded for Windows Recycle Bin moves.
+///
+/// `SHFileOperationW` does not return the shell-generated `$R…` file name
+/// inside `$Recycle.Bin`, so cleanup reports keep the original path in
+/// `from`/`path` and record this stable marker as the destination.
+pub const WINDOWS_RECYCLE_BIN_DESTINATION: &str = "$Recycle.Bin";
 
 /// One planned or completed move into the OS Trash.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +74,63 @@ pub(crate) fn unique_path_in(
         suffix = suffix.saturating_add(1);
         candidate = format!("{file_name}.{suffix}");
     }
+}
+
+/// Plan Windows Recycle Bin moves without touching the filesystem.
+///
+/// Every path must be absolute and exist (validated with
+/// `symlink_metadata`), and the deterministic destination marker is
+/// [`WINDOWS_RECYCLE_BIN_DESTINATION`]. Shared by the Windows native
+/// implementation and the platform-independent cleanup tests.
+///
+/// # Errors
+///
+/// Returns a human-readable error for a relative, missing, or unreadable
+/// path.
+#[cfg(any(windows, test))]
+pub(crate) fn plan_windows_recycle_bin_batch(paths: &[PathBuf]) -> Result<Vec<TrashMove>, String> {
+    let mut moves = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !path.is_absolute() {
+            return Err(format!(
+                "Recycle Bin move requires an absolute path: {}",
+                path.display()
+            ));
+        }
+        if let Err(error) = std::fs::symlink_metadata(path) {
+            return Err(format!(
+                "cannot move {} to the Recycle Bin: {error}",
+                path.display()
+            ));
+        }
+        moves.push(TrashMove {
+            destination: PathBuf::from(WINDOWS_RECYCLE_BIN_DESTINATION),
+            info_file: None,
+        });
+    }
+    Ok(moves)
+}
+
+/// Human-readable description of an `SHFileOperationW` return code.
+///
+/// `SHFileOperationW` returns shell error codes (the `DE_*` family) or
+/// Win32 error codes rather than setting `GetLastError`.
+#[cfg(any(windows, test))]
+pub(crate) fn describe_windows_file_operation_error(code: i32, aborted: bool) -> String {
+    let detail = match code {
+        2 => "file not found".to_string(),
+        5 => "access denied".to_string(),
+        32 => "file is in use".to_string(),
+        0x0075 | 1223 => "operation cancelled".to_string(),
+        0x0078 => "access denied on the source".to_string(),
+        0x0079 => "path is too deep".to_string(),
+        0x007c => "invalid file path".to_string(),
+        other => {
+            let suffix = if aborted { " (aborted)" } else { "" };
+            return format!("SHFileOperationW failed (code {other}, 0x{other:08X}){suffix}");
+        }
+    };
+    format!("{detail} (SHFileOperationW code {code})")
 }
 
 /// freedesktop.org Trash specification implementation (pure Rust, no
@@ -597,7 +670,148 @@ mod native {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod native {
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        plan_windows_recycle_bin_batch, recycle_bin, TrashMove, WINDOWS_RECYCLE_BIN_DESTINATION,
+    };
+
+    pub(super) fn available() -> bool {
+        recycle_bin::available()
+    }
+
+    pub(super) fn plan_batch(paths: &[PathBuf]) -> Result<Vec<TrashMove>, String> {
+        plan_windows_recycle_bin_batch(paths)
+    }
+
+    pub(super) fn move_path(path: &Path) -> Result<TrashMove, String> {
+        recycle_bin::move_to_recycle_bin(path)?;
+        Ok(TrashMove {
+            destination: PathBuf::from(WINDOWS_RECYCLE_BIN_DESTINATION),
+            info_file: None,
+        })
+    }
+
+    pub(super) fn rollback(_mv: &TrashMove, _original: &Path) {
+        // The shell Recycle Bin API has no programmatic restore; callers
+        // keep the item recoverable from Windows Explorer or the vault
+        // backup instead of renaming it back.
+    }
+}
+
+/// Windows Recycle Bin implementation via `SHFileOperationW` (#137).
+///
+/// SAFETY-REVIEWED: this module is the core crate's single boundary to
+/// the Windows shell for Trash. The only `unsafe` operations are
+/// `CoInitializeEx` / `CoUninitialize` on a thread this module owns and
+/// `SHFileOperationW` on a fully initialized `SHFILEOPSTRUCTW` whose
+/// `pFrom` points at a live double-NUL-terminated UTF-16 buffer.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod recycle_bin {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+
+    use super::describe_windows_file_operation_error;
+
+    /// The Windows shell's file-operation entry point is always present.
+    pub(super) fn available() -> bool {
+        true
+    }
+
+    fn encode_path(path: &Path) -> Result<Vec<u16>, String> {
+        let mut wide: Vec<u16> = Vec::new();
+        for unit in path.as_os_str().encode_wide() {
+            if unit == 0 {
+                return Err(format!("path contains a NUL character: {}", path.display()));
+            }
+            wide.push(unit);
+        }
+        wide.push(0);
+        wide.push(0);
+        Ok(wide)
+    }
+
+    pub(super) fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+        if !path.is_absolute() {
+            return Err(format!(
+                "Recycle Bin move requires an absolute path: {}",
+                path.display()
+            ));
+        }
+        let wide = encode_path(path)?;
+        let joined = std::thread::Builder::new()
+            .name("limnium-trash".to_string())
+            .spawn(move || move_wide(&wide))
+            .map_err(|error| format!("cannot start Trash thread: {error}"))?
+            .join();
+        match joined {
+            Ok(result) => result,
+            Err(_) => Err("the Windows Trash thread panicked".to_string()),
+        }
+    }
+
+    /// Run the shell call on a dedicated STA thread: COM is initialized
+    /// here and released before returning, so the caller's apartment model
+    /// is untouched.
+    fn move_wide(wide: &[u16]) -> Result<(), String> {
+        // SAFETY: CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) has no
+        // pointer preconditions; it initializes COM for this thread.
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if initialized == RPC_E_CHANGED_MODE {
+            return Err("COM is already initialized with a different threading model".to_string());
+        }
+        if initialized.is_err() {
+            return Err(format!(
+                "CoInitializeEx failed (0x{:08X})",
+                initialized.0 as u32
+            ));
+        }
+        let result = run_file_operation(wide);
+        // SAFETY: CoInitializeEx succeeded on this thread above, so this
+        // balances the successful initialization.
+        unsafe { CoUninitialize() };
+        result
+    }
+
+    fn run_file_operation(wide: &[u16]) -> Result<(), String> {
+        let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+        let mut operation = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(wide.as_ptr()),
+            fFlags: flags.0 as u16,
+            ..Default::default()
+        };
+        // SAFETY: `operation` is a fully initialized SHFILEOPSTRUCTW;
+        // `pFrom` points at `wide`, a double-NUL-terminated UTF-16 path
+        // buffer that outlives this call, and `pTo` is null (FO_DELETE
+        // ignores it). SHFileOperationW only reads the structure and the
+        // buffer for the duration of the call.
+        let code = unsafe { SHFileOperationW(&raw mut operation) };
+        if code != 0 {
+            return Err(describe_windows_file_operation_error(
+                code,
+                operation.fAnyOperationsAborted.as_bool(),
+            ));
+        }
+        if operation.fAnyOperationsAborted.as_bool() {
+            return Err("Windows Recycle Bin operation was aborted".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod native {
     use std::path::{Path, PathBuf};
 
@@ -1050,5 +1264,56 @@ mod tests {
         let mut reserved = BTreeSet::new();
         let error = plan_move(Path::new("/"), &env, &mut reserved).expect_err("no file name");
         assert!(error.contains("file name"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn windows_recycle_bin_plan_is_deterministic_and_validates_paths() {
+        let work = workdir("win-plan");
+        let victim = work.join("victim.txt");
+        fs::write(&victim, b"bytes").expect("victim");
+        let other = work.join("other.bin");
+        fs::write(&other, b"other").expect("other");
+        let moves = plan_windows_recycle_bin_batch(&[victim.clone(), other.clone()])
+            .expect("plan windows recycle bin");
+        assert_eq!(moves.len(), 2, "one move per input path");
+        for mv in &moves {
+            assert_eq!(
+                mv.destination,
+                PathBuf::from(WINDOWS_RECYCLE_BIN_DESTINATION),
+                "deterministic destination marker"
+            );
+            assert!(mv.info_file.is_none(), "no trashinfo metadata on Windows");
+        }
+        assert_eq!(fs::read(&victim).expect("plan leaves the file"), b"bytes");
+        assert_eq!(
+            fs::read(&other).expect("plan leaves the other file"),
+            b"other",
+            "plan must not touch any file"
+        );
+
+        let relative = PathBuf::from("relative/victim.txt");
+        let error = plan_windows_recycle_bin_batch(&[relative]).expect_err("relative path");
+        assert!(error.contains("absolute path"), "unexpected error: {error}");
+        let missing = work.join("missing.txt");
+        let error = plan_windows_recycle_bin_batch(&[missing]).expect_err("missing path");
+        assert!(error.contains("Recycle Bin"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn windows_file_operation_errors_are_described_deterministically() {
+        assert!(
+            describe_windows_file_operation_error(0x78, false)
+                .contains("access denied on the source"),
+            "known shell code maps to a description"
+        );
+        assert!(
+            describe_windows_file_operation_error(5, false).contains("access denied"),
+            "Win32 access denied maps to a description"
+        );
+        let unknown = describe_windows_file_operation_error(0x1234, true);
+        assert!(
+            unknown.contains("0x00001234") && unknown.contains("aborted"),
+            "unknown codes keep the numeric value and abort flag: {unknown}"
+        );
     }
 }

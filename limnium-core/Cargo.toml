@@ -102,11 +102,14 @@ libc = "0.2"
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 libc = "0.2"
 
-# Windows FILE_ATTRIBUTE_* restoration (`SetFileAttributesW`, #23).
+# Windows FILE_ATTRIBUTE_* restoration (`SetFileAttributesW`, #23) and
+# native Recycle Bin moves (`SHFileOperationW` + `CoInitializeEx`, #137).
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
 ] }
 
 # Test-only platform crates for building fidelity fixtures.

@@ -2007,6 +2007,8 @@ enum TrashApproach {
     Freedesktop(crate::trash::freedesktop::TrashEnv),
     #[cfg(target_os = "macos")]
     MacNative,
+    #[cfg(windows)]
+    WindowsNative,
 }
 
 fn resolve_trash_approach(
@@ -2033,6 +2035,12 @@ fn resolve_trash_approach(
         {
             if let Ok(env) = crate::trash::freedesktop::TrashEnv::from_env() {
                 return Ok(TrashApproach::Freedesktop(env));
+            }
+        }
+        #[cfg(windows)]
+        {
+            if crate::trash::native_available() {
+                return Ok(TrashApproach::WindowsNative);
             }
         }
     }
@@ -2238,11 +2246,76 @@ fn move_cleanup_macos_native(
     Ok(executed_cleanup_report(plan, moves))
 }
 
+/// Shared Windows Recycle Bin batch flow. `move_one` performs the actual
+/// platform move (the shell call on Windows, a fake in tests). The Windows
+/// Recycle Bin has no programmatic undo: if a later file fails, items moved
+/// earlier stay in the Recycle Bin (recoverable from Explorer or the vault
+/// backup) and the error says so instead of claiming a rollback.
+#[cfg(any(windows, test))]
+fn move_cleanup_recycle_bin<F>(
+    plan: &CleanupPlan,
+    validated: &[ValidatedMove],
+    dry_run: bool,
+    mut move_one: F,
+) -> Result<CleanupExecuteReport>
+where
+    F: FnMut(&Path) -> std::result::Result<crate::trash::TrashMove, String>,
+{
+    if dry_run {
+        let paths: Vec<PathBuf> = validated.iter().map(|item| item.from.clone()).collect();
+        let planned = crate::trash::plan_windows_recycle_bin_batch(&paths).map_err(|error| {
+            VaultError::InvalidInput(format!("planning Windows Recycle Bin move failed: {error}"))
+        })?;
+        let moves = validated
+            .iter()
+            .zip(planned)
+            .map(|(item, planned)| {
+                cleanup_move_from_plan_file(
+                    &item.plan_file,
+                    &item.from,
+                    &planned.destination.display().to_string(),
+                )
+            })
+            .collect();
+        return Ok(dry_run_cleanup_report(plan, moves));
+    }
+    let mut moves = Vec::with_capacity(validated.len());
+    for item in validated {
+        match move_one(&item.from) {
+            Ok(done) => {
+                moves.push(cleanup_move_from_plan_file(
+                    &item.plan_file,
+                    &item.from,
+                    &done.destination.display().to_string(),
+                ));
+            }
+            Err(error) => {
+                let moved_count = moves.len();
+                return Err(VaultError::InvalidInput(format!(
+                    "moving {} to Trash failed ({error}); {} previous file(s) remain in the Windows Recycle Bin — restore them from Explorer or the plan's vault backup",
+                    item.from.display(),
+                    moved_count
+                )));
+            }
+        }
+    }
+    Ok(executed_cleanup_report(plan, moves))
+}
+
+#[cfg(windows)]
+fn move_cleanup_windows_native(
+    plan: &CleanupPlan,
+    validated: &[ValidatedMove],
+    dry_run: bool,
+) -> Result<CleanupExecuteReport> {
+    move_cleanup_recycle_bin(plan, validated, dry_run, crate::trash::move_native)
+}
+
 /// Execute a reviewed cleanup plan by moving its listed files into Trash
 /// (nothing is deleted). The platform-native Trash API is used when
-/// available (macOS `NSFileManager` shim, Linux freedesktop.org Trash);
-/// an explicit `trash_dir` or an unavailable native API uses a
-/// same-volume rename instead.
+/// available (macOS `NSFileManager` shim, Linux freedesktop.org Trash,
+/// Windows Recycle Bin via `SHFileOperationW`); an explicit `trash_dir` or
+/// an unavailable native API uses a same-volume rename instead.
 ///
 /// * `confirm` must equal `plan.plan_id` unless `dry_run` is set (and
 ///   any supplied confirm is still checked).
@@ -2289,6 +2362,8 @@ fn execute_cleanup_plan_with_env(
         }
         #[cfg(target_os = "macos")]
         TrashApproach::MacNative => move_cleanup_macos_native(plan, &validated, dry_run),
+        #[cfg(windows)]
+        TrashApproach::WindowsNative => move_cleanup_windows_native(plan, &validated, dry_run),
     }
 }
 
@@ -2453,5 +2528,152 @@ mod tests {
             source.join("keep.txt").is_file(),
             "unlisted files stay untouched"
         );
+    }
+
+    fn recycle_bin_plan(work: &Path) -> (CleanupPlan, Vec<ValidatedMove>) {
+        let source = work.join("source");
+        fs::create_dir_all(&source).expect("source");
+        fs::write(source.join("a.txt"), b"alpha").expect("a");
+        fs::write(source.join("b.txt"), b"beta").expect("b");
+        let plan = build_cleanup_plan(
+            &source,
+            &[
+                CleanupCandidate::new("a.txt", "dup"),
+                CleanupCandidate::new("b.txt", "dup"),
+            ],
+            "manual",
+            None,
+            None,
+        )
+        .expect("plan");
+        let source_canon = validate_plan_integrity(&plan).expect("integrity");
+        let validated = validate_plan_files(&plan, &source_canon).expect("files");
+        (plan, validated)
+    }
+
+    #[test]
+    fn recycle_bin_dry_run_validates_and_reports_deterministic_destination() {
+        let work = crate::trash::tests_support::workdir("recycle-dry");
+        let (plan, validated) = recycle_bin_plan(&work);
+        let mut called = false;
+        let dry = move_cleanup_recycle_bin(&plan, &validated, true, |_path| {
+            called = true;
+            Err("dry run must not call the mover".to_string())
+        })
+        .expect("dry run");
+        assert!(!called, "dry run must not move files");
+        assert!(dry.dry_run, "dry run flag must be set");
+        assert!(!dry.executed, "dry run must not report execution");
+        assert_eq!(dry.moved.len(), 2, "both planned files are reported");
+        for item in &dry.moved {
+            assert_eq!(
+                item.to,
+                crate::trash::WINDOWS_RECYCLE_BIN_DESTINATION,
+                "Windows destination marker is deterministic"
+            );
+        }
+        assert_eq!(dry.total_bytes, 9, "alpha + beta bytes accounted");
+        let source = Path::new(&plan.source);
+        assert!(
+            source.join("a.txt").is_file(),
+            "dry run leaves a.txt in place"
+        );
+        assert!(
+            source.join("b.txt").is_file(),
+            "dry run leaves b.txt in place"
+        );
+    }
+
+    #[test]
+    fn recycle_bin_execute_moves_files_and_reports_honest_failure() {
+        let work = crate::trash::tests_support::workdir("recycle-exec");
+        let (plan, validated) = recycle_bin_plan(&work);
+        let recycled = work.join("recycled");
+        fs::create_dir_all(&recycled).expect("recycled dir");
+        let mut moved = Vec::new();
+        let report = move_cleanup_recycle_bin(&plan, &validated, false, |path| {
+            let name = path.file_name().expect("name").to_os_string();
+            let destination = recycled.join(&name);
+            fs::rename(path, &destination).map_err(|error| error.to_string())?;
+            moved.push(path.to_path_buf());
+            Ok(crate::trash::TrashMove {
+                destination: PathBuf::from(crate::trash::WINDOWS_RECYCLE_BIN_DESTINATION),
+                info_file: None,
+            })
+        })
+        .expect("execute");
+        assert!(report.executed, "executed flag must be set");
+        assert_eq!(moved.len(), 2, "both files were passed to the mover");
+        assert_eq!(report.moved.len(), 2, "both moves are reported");
+        assert_eq!(report.total_bytes, 9, "total bytes");
+        for item in &report.moved {
+            assert_eq!(
+                item.to,
+                crate::trash::WINDOWS_RECYCLE_BIN_DESTINATION,
+                "Windows destination marker is deterministic"
+            );
+            assert!(
+                !Path::new(&item.from).exists(),
+                "source file was moved away"
+            );
+        }
+        assert_eq!(fs::read(recycled.join("a.txt")).expect("a"), b"alpha");
+        assert_eq!(fs::read(recycled.join("b.txt")).expect("b"), b"beta");
+
+        let fail_work = crate::trash::tests_support::workdir("recycle-fail");
+        let (fail_plan, fail_validated) = recycle_bin_plan(&fail_work);
+        let mut calls = 0usize;
+        let mut first_destination = None;
+        let error = move_cleanup_recycle_bin(&fail_plan, &fail_validated, false, |path| {
+            calls += 1;
+            if calls == 1 {
+                let destination = recycled.join("first-moved.txt");
+                fs::rename(path, &destination).map_err(|error| error.to_string())?;
+                first_destination = Some(destination);
+                Ok(crate::trash::TrashMove {
+                    destination: PathBuf::from(crate::trash::WINDOWS_RECYCLE_BIN_DESTINATION),
+                    info_file: None,
+                })
+            } else {
+                Err("simulated shell failure".to_string())
+            }
+        })
+        .expect_err("second move fails");
+        let message = error.to_string();
+        assert!(
+            message.contains("Windows Recycle Bin")
+                && message.contains("1 previous file(s) remain")
+                && message.contains("simulated shell failure"),
+            "failure message is honest about Recycle Bin state: {message}"
+        );
+        assert!(
+            !message.contains("rolled back"),
+            "Windows flow must not claim a rollback: {message}"
+        );
+        assert_eq!(calls, 2, "the batch stops at the failing file");
+        let first = first_destination.expect("first file was moved");
+        assert!(
+            first.is_file(),
+            "the already-recycled first file is not silently undone"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_native_trash_is_selected_and_explicit_trash_dir_still_wins() {
+        let work = crate::trash::tests_support::workdir("win-approach");
+        let source = work.join("source");
+        fs::create_dir_all(&source).expect("source");
+        match resolve_trash_approach(&source, None, None).expect("approach") {
+            TrashApproach::WindowsNative => {}
+            _ => panic!("expected the native Windows Recycle Bin approach"),
+        }
+        let explicit = work.join("explicit-trash");
+        match resolve_trash_approach(&source, Some(&explicit), None).expect("explicit") {
+            TrashApproach::Rename(dir) => {
+                assert_eq!(dir, explicit, "explicit --trash-dir selects rename");
+            }
+            _ => panic!("explicit --trash-dir must select the rename path"),
+        }
     }
 }
