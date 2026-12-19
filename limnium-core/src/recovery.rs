@@ -275,6 +275,24 @@ fn provider_credential_ref(transport: &ProviderTransport) -> Option<String> {
                 refs.push(file_ref_redacted(path));
             }
         }
+        ProviderTransport::Dropbox(dropbox) => {
+            refs.push(redact_credential_ref(&dropbox.token_ref));
+            if let Some(secret) = &dropbox.client_secret_ref {
+                refs.push(redact_credential_ref(secret));
+            }
+        }
+        ProviderTransport::GoogleDrive(drive) => {
+            refs.push(redact_credential_ref(&drive.token_ref));
+            if let Some(secret) = &drive.client_secret_ref {
+                refs.push(redact_credential_ref(secret));
+            }
+        }
+        ProviderTransport::OneDrive(onedrive) => {
+            refs.push(redact_credential_ref(&onedrive.token_ref));
+            if let Some(secret) = &onedrive.client_secret_ref {
+                refs.push(redact_credential_ref(secret));
+            }
+        }
     }
     if refs.is_empty() {
         None
@@ -318,6 +336,17 @@ fn provider_targets(
                     ProviderTransport::WebDav(webdav) => {
                         ("webdav".to_string(), Some(redact_url(&webdav.endpoint)))
                     }
+                    ProviderTransport::Dropbox(dropbox) => {
+                        ("dropbox".to_string(), Some(redact_url(&dropbox.api_base)))
+                    }
+                    ProviderTransport::GoogleDrive(drive) => (
+                        "google-drive".to_string(),
+                        Some(redact_url(&drive.drive_base)),
+                    ),
+                    ProviderTransport::OneDrive(onedrive) => (
+                        "onedrive".to_string(),
+                        Some(redact_url(&onedrive.graph_base)),
+                    ),
                 };
                 targets.insert(
                     endpoint.id.clone(),

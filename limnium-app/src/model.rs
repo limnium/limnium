@@ -11,7 +11,10 @@ use std::fmt::Write as _;
 use limnium_cli::config::{CloudSyncSchedule, DaemonConfig};
 use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
 use limnium_core::cost::StorageClass;
+use limnium_core::dropbox::DropboxTransport;
 use limnium_core::duplicates::{DuplicatePolicy, DuplicateReport, SelectedCleanup};
+use limnium_core::gdrive::GoogleDriveTransport;
+use limnium_core::onedrive::OneDriveTransport;
 use limnium_core::provider_route::{ProviderEndpoint, ProviderTransport, ProviderUsage};
 use limnium_core::s3::{
     S3CredentialRef, S3Transport, DEFAULT_MAX_ATTEMPTS as S3_DEFAULT_MAX_ATTEMPTS,
@@ -639,14 +642,20 @@ pub enum ProviderKind {
     Http,
     S3,
     WebDav,
+    Dropbox,
+    GoogleDrive,
+    OneDrive,
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 4] = [
+    pub const ALL: [ProviderKind; 7] = [
         ProviderKind::LocalDir,
         ProviderKind::Http,
         ProviderKind::S3,
         ProviderKind::WebDav,
+        ProviderKind::Dropbox,
+        ProviderKind::GoogleDrive,
+        ProviderKind::OneDrive,
     ];
 
     #[must_use]
@@ -656,6 +665,9 @@ impl ProviderKind {
             ProviderKind::Http => "HTTP range (read-only)",
             ProviderKind::S3 => "S3-compatible",
             ProviderKind::WebDav => "WebDAV",
+            ProviderKind::Dropbox => "Dropbox",
+            ProviderKind::GoogleDrive => "Google Drive",
+            ProviderKind::OneDrive => "OneDrive",
         }
     }
 
@@ -666,6 +678,9 @@ impl ProviderKind {
             ProviderKind::Http => "http",
             ProviderKind::S3 => "s3",
             ProviderKind::WebDav => "webdav",
+            ProviderKind::Dropbox => "dropbox",
+            ProviderKind::GoogleDrive => "google-drive",
+            ProviderKind::OneDrive => "onedrive",
         }
     }
 }
@@ -688,12 +703,16 @@ pub enum ProviderField {
     PasswordEnv,
     CredentialsFile,
     CredentialsProfile,
+    TokenRef,
+    ClientId,
+    ClientSecretRef,
     LatencyMs,
 }
 
 /// Settings → Providers setup form. Credentials are environment-variable
-/// names or a credentials-file path only — raw secrets are never fields
-/// of this struct and never leave the app.
+/// names, a credentials-file path, or an OAuth token-file reference
+/// (`file:PATH`) only — raw secrets are never fields of this struct and
+/// never leave the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderForm {
     pub id: String,
@@ -711,6 +730,12 @@ pub struct ProviderForm {
     pub password_env: String,
     pub credentials_file: String,
     pub credentials_profile: String,
+    /// OAuth token-file reference (`file:PATH`), never a raw token.
+    pub token_ref: String,
+    /// OAuth client id (not a secret).
+    pub client_id: String,
+    /// OAuth client-secret reference (`env:VAR` or `file:PATH`).
+    pub client_secret_ref: String,
     pub latency_ms: String,
     /// `default` (empty), `hot`, `warm`, or `cold`.
     pub storage_class: String,
@@ -737,6 +762,9 @@ impl Default for ProviderForm {
             password_env: dav.password_env,
             credentials_file: String::new(),
             credentials_profile: String::new(),
+            token_ref: String::new(),
+            client_id: String::new(),
+            client_secret_ref: String::new(),
             latency_ms: "0".to_string(),
             storage_class: String::new(),
             allow_archive: false,
@@ -762,6 +790,9 @@ impl ProviderForm {
             ProviderField::PasswordEnv => &self.password_env,
             ProviderField::CredentialsFile => &self.credentials_file,
             ProviderField::CredentialsProfile => &self.credentials_profile,
+            ProviderField::TokenRef => &self.token_ref,
+            ProviderField::ClientId => &self.client_id,
+            ProviderField::ClientSecretRef => &self.client_secret_ref,
             ProviderField::LatencyMs => &self.latency_ms,
         }
     }
@@ -782,6 +813,9 @@ impl ProviderForm {
             ProviderField::PasswordEnv => &mut self.password_env,
             ProviderField::CredentialsFile => &mut self.credentials_file,
             ProviderField::CredentialsProfile => &mut self.credentials_profile,
+            ProviderField::TokenRef => &mut self.token_ref,
+            ProviderField::ClientId => &mut self.client_id,
+            ProviderField::ClientSecretRef => &mut self.client_secret_ref,
             ProviderField::LatencyMs => &mut self.latency_ms,
         }
     }
@@ -837,6 +871,33 @@ impl ProviderForm {
                 }
                 if let Some(profile) = &dav.credentials.profile {
                     form.credentials_profile.clone_from(profile);
+                }
+            }
+            ProviderTransport::Dropbox(dropbox) => {
+                form.kind = ProviderKind::Dropbox;
+                form.prefix.clone_from(&dropbox.prefix);
+                form.token_ref.clone_from(&dropbox.token_ref);
+                form.client_id.clone_from(&dropbox.client_id);
+                if let Some(secret) = &dropbox.client_secret_ref {
+                    form.client_secret_ref.clone_from(secret);
+                }
+            }
+            ProviderTransport::GoogleDrive(drive) => {
+                form.kind = ProviderKind::GoogleDrive;
+                form.prefix.clone_from(&drive.prefix);
+                form.token_ref.clone_from(&drive.token_ref);
+                form.client_id.clone_from(&drive.client_id);
+                if let Some(secret) = &drive.client_secret_ref {
+                    form.client_secret_ref.clone_from(secret);
+                }
+            }
+            ProviderTransport::OneDrive(onedrive) => {
+                form.kind = ProviderKind::OneDrive;
+                form.prefix.clone_from(&onedrive.prefix);
+                form.token_ref.clone_from(&onedrive.token_ref);
+                form.client_id.clone_from(&onedrive.client_id);
+                if let Some(secret) = &onedrive.client_secret_ref {
+                    form.client_secret_ref.clone_from(secret);
                 }
             }
         }
@@ -943,6 +1004,51 @@ impl ProviderForm {
                 };
                 transport.validate().map_err(|error| error.to_string())?;
                 ProviderTransport::WebDav(transport)
+            }
+            ProviderKind::Dropbox => {
+                let token_ref = self.token_ref.trim();
+                if token_ref.is_empty() {
+                    return Err("OAuth token reference (file:PATH) is required".to_string());
+                }
+                let client_id = self.client_id.trim();
+                if client_id.is_empty() {
+                    return Err("OAuth client id is required".to_string());
+                }
+                let mut transport = DropboxTransport::new(token_ref, client_id);
+                transport.prefix = self.prefix.trim().to_string();
+                transport.client_secret_ref = optional_trimmed(&self.client_secret_ref);
+                transport.validate().map_err(|error| error.to_string())?;
+                ProviderTransport::Dropbox(transport)
+            }
+            ProviderKind::GoogleDrive => {
+                let token_ref = self.token_ref.trim();
+                if token_ref.is_empty() {
+                    return Err("OAuth token reference (file:PATH) is required".to_string());
+                }
+                let client_id = self.client_id.trim();
+                if client_id.is_empty() {
+                    return Err("OAuth client id is required".to_string());
+                }
+                let mut transport = GoogleDriveTransport::new(token_ref, client_id);
+                transport.prefix = self.prefix.trim().to_string();
+                transport.client_secret_ref = optional_trimmed(&self.client_secret_ref);
+                transport.validate().map_err(|error| error.to_string())?;
+                ProviderTransport::GoogleDrive(transport)
+            }
+            ProviderKind::OneDrive => {
+                let token_ref = self.token_ref.trim();
+                if token_ref.is_empty() {
+                    return Err("OAuth token reference (file:PATH) is required".to_string());
+                }
+                let client_id = self.client_id.trim();
+                if client_id.is_empty() {
+                    return Err("OAuth client id is required".to_string());
+                }
+                let mut transport = OneDriveTransport::new(token_ref, client_id);
+                transport.prefix = self.prefix.trim().to_string();
+                transport.client_secret_ref = optional_trimmed(&self.client_secret_ref);
+                transport.validate().map_err(|error| error.to_string())?;
+                ProviderTransport::OneDrive(transport)
             }
         };
         Ok(ProviderEndpoint {
@@ -1087,6 +1193,45 @@ pub fn provider_entry_from_value(value: &serde_json::Value) -> Option<ProviderEn
             ),
             dav_credential_summary(&dav.credentials),
         ),
+        ProviderTransport::Dropbox(dropbox) => (
+            "dropbox".to_string(),
+            dropbox.api_base.clone(),
+            format!(
+                "prefix {}",
+                if dropbox.prefix.is_empty() {
+                    "—"
+                } else {
+                    &dropbox.prefix
+                }
+            ),
+            oauth_credential_summary(&dropbox.token_ref, dropbox.client_secret_ref.as_deref()),
+        ),
+        ProviderTransport::GoogleDrive(drive) => (
+            "google-drive".to_string(),
+            drive.drive_base.clone(),
+            format!(
+                "prefix {}",
+                if drive.prefix.is_empty() {
+                    "—"
+                } else {
+                    &drive.prefix
+                }
+            ),
+            oauth_credential_summary(&drive.token_ref, drive.client_secret_ref.as_deref()),
+        ),
+        ProviderTransport::OneDrive(onedrive) => (
+            "onedrive".to_string(),
+            onedrive.graph_base.clone(),
+            format!(
+                "prefix {}",
+                if onedrive.prefix.is_empty() {
+                    "—"
+                } else {
+                    &onedrive.prefix
+                }
+            ),
+            oauth_credential_summary(&onedrive.token_ref, onedrive.client_secret_ref.as_deref()),
+        ),
     };
     Some(ProviderEntry {
         endpoint,
@@ -1121,6 +1266,13 @@ fn dav_credential_summary(credentials: &WebDavCredentialRef) -> String {
         "env {} / {}",
         credentials.username_env, credentials.password_env
     )
+}
+
+fn oauth_credential_summary(token_ref: &str, client_secret_ref: Option<&str>) -> String {
+    match client_secret_ref {
+        Some(secret) => format!("token {token_ref} · client secret {secret}"),
+        None => format!("token {token_ref}"),
+    }
 }
 
 /// Parse a daemon `Request::ProviderList` reply into the Settings
@@ -3251,5 +3403,190 @@ mod i18n_integration_tests {
         assert!(german.contains("4,213"), "{german}");
         assert!(german.contains("18,002"), "{german}");
         assert_ne!(german, status.backup_sentence_localized(Locale::En));
+    }
+}
+
+#[cfg(test)]
+mod consumer_provider_tests {
+    use super::*;
+
+    fn form_for(kind: ProviderKind) -> ProviderForm {
+        ProviderForm {
+            id: "r2".to_string(),
+            kind,
+            prefix: "limnium/slabs/".to_string(),
+            token_ref: "file:/home/me/.config/limnium/oauth/token.json".to_string(),
+            client_id: "app-client-id".to_string(),
+            client_secret_ref: "env:LIMNIUM_OAUTH_CLIENT_SECRET".to_string(),
+            latency_ms: "3".to_string(),
+            ..ProviderForm::default()
+        }
+    }
+
+    #[test]
+    fn consumer_provider_kinds_are_listed_with_distinct_keys() {
+        assert_eq!(ProviderKind::ALL.len(), 7);
+        let mut keys: Vec<&str> = ProviderKind::ALL.iter().map(|kind| kind.key()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), ProviderKind::ALL.len());
+        assert_eq!(ProviderKind::Dropbox.key(), "dropbox");
+        assert_eq!(ProviderKind::GoogleDrive.key(), "google-drive");
+        assert_eq!(ProviderKind::OneDrive.key(), "onedrive");
+        assert_eq!(ProviderKind::GoogleDrive.label(), "Google Drive");
+        assert_eq!(ProviderKind::OneDrive.label(), "OneDrive");
+    }
+
+    #[test]
+    fn oauth_provider_forms_build_and_roundtrip_every_consumer_transport() {
+        for kind in [
+            ProviderKind::Dropbox,
+            ProviderKind::GoogleDrive,
+            ProviderKind::OneDrive,
+        ] {
+            let form = form_for(kind);
+            let endpoint = form.build_endpoint().expect("oauth endpoint");
+            assert_eq!(endpoint.id, "r2");
+            assert_eq!(endpoint.latency_ms, 3);
+            match (&kind, &endpoint.transport) {
+                (ProviderKind::Dropbox, ProviderTransport::Dropbox(dropbox)) => {
+                    assert_eq!(dropbox.prefix, "limnium/slabs/");
+                    assert_eq!(dropbox.token_ref, form.token_ref);
+                    assert_eq!(dropbox.client_id, "app-client-id");
+                    assert_eq!(
+                        dropbox.client_secret_ref.as_deref(),
+                        Some("env:LIMNIUM_OAUTH_CLIENT_SECRET")
+                    );
+                }
+                (ProviderKind::GoogleDrive, ProviderTransport::GoogleDrive(drive)) => {
+                    assert_eq!(drive.prefix, "limnium/slabs/");
+                    assert_eq!(drive.token_ref, form.token_ref);
+                    assert_eq!(drive.client_id, "app-client-id");
+                }
+                (ProviderKind::OneDrive, ProviderTransport::OneDrive(onedrive)) => {
+                    assert_eq!(onedrive.prefix, "limnium/slabs/");
+                    assert_eq!(onedrive.token_ref, form.token_ref);
+                    assert_eq!(onedrive.client_id, "app-client-id");
+                }
+                other => panic!("unexpected transport for {kind:?}: {other:?}"),
+            }
+            assert_eq!(ProviderForm::from_endpoint(&endpoint), form);
+            let entry = provider_entry_from_value(
+                &serde_json::to_value(&endpoint).expect("serialize endpoint"),
+            )
+            .expect("provider entry");
+            assert_eq!(entry.kind, kind.key());
+            assert!(
+                entry.credential_summary.contains("file:"),
+                "{}",
+                entry.credential_summary
+            );
+            assert!(entry.detail.contains("limnium/slabs/"), "{}", entry.detail);
+        }
+    }
+
+    #[test]
+    fn oauth_provider_form_rejects_raw_secrets_and_missing_fields() {
+        let mut form = form_for(ProviderKind::Dropbox);
+        form.token_ref = "sl.RAW-ACCESS-TOKEN".to_string();
+        let error = form.build_endpoint().unwrap_err();
+        assert!(error.contains("file:PATH"), "{error}");
+
+        form = form_for(ProviderKind::Dropbox);
+        form.token_ref.clear();
+        assert!(form.build_endpoint().is_err(), "token ref required");
+
+        form = form_for(ProviderKind::GoogleDrive);
+        form.client_id.clear();
+        assert!(form.build_endpoint().is_err(), "client id required");
+
+        form = form_for(ProviderKind::OneDrive);
+        form.client_secret_ref = "not-a-reference".to_string();
+        let error = form.build_endpoint().unwrap_err();
+        assert!(
+            error.contains("reference") || error.contains("env:"),
+            "{error}"
+        );
+        // The form has no raw secret fields; only references.
+        let debug = format!("{:?}", form_for(ProviderKind::Dropbox));
+        assert!(debug.contains("token_ref"), "{debug}");
+        assert!(!debug.contains("access_token"), "{debug}");
+    }
+
+    #[test]
+    fn consumer_provider_entries_parse_from_provider_list_reply() {
+        let reply = serde_json::json!({
+            "providers": [
+                {
+                    "id": "dbx",
+                    "transport": {
+                        "dropbox": {
+                            "token_ref": "file:/home/me/dbx.token.json",
+                            "client_id": "cli",
+                            "prefix": "limnium/slabs/"
+                        }
+                    },
+                    "latency_ms": 0,
+                    "storage_class": null
+                },
+                {
+                    "id": "gdr",
+                    "transport": {
+                        "google-drive": {
+                            "token_ref": "file:/home/me/gdr.token.json",
+                            "client_id": "cli",
+                            "prefix": "limnium/slabs/",
+                            "resumable_threshold": 5_242_880
+                        }
+                    },
+                    "latency_ms": 0,
+                    "storage_class": null
+                },
+                {
+                    "id": "od",
+                    "transport": {
+                        "onedrive": {
+                            "token_ref": "file:/home/me/od.token.json",
+                            "client_id": "cli",
+                            "prefix": "limnium/slabs/"
+                        }
+                    },
+                    "latency_ms": 0,
+                    "storage_class": null
+                }
+            ],
+            "allow_archive": false
+        });
+        let view = providers_view_from_value(&reply);
+        assert_eq!(view.providers.len(), 3);
+        assert_eq!(view.providers[0].kind, "dropbox");
+        assert_eq!(
+            view.providers[0].location,
+            limnium_core::dropbox::DEFAULT_API_BASE
+        );
+        assert!(view.providers[0].credential_summary.contains("file:"));
+        assert_eq!(view.providers[1].kind, "google-drive");
+        assert_eq!(
+            view.providers[1].location,
+            limnium_core::gdrive::DEFAULT_DRIVE_BASE
+        );
+        assert_eq!(view.providers[2].kind, "onedrive");
+        assert_eq!(
+            view.providers[2].location,
+            limnium_core::onedrive::DEFAULT_GRAPH_BASE
+        );
+    }
+
+    #[test]
+    fn oauth_provider_fields_are_editable() {
+        let mut form = ProviderForm::default();
+        for (field, value) in [
+            (ProviderField::TokenRef, "file:/tmp/t.json"),
+            (ProviderField::ClientId, "client-id"),
+            (ProviderField::ClientSecretRef, "env:SECRET"),
+        ] {
+            *form.field_mut(field) = value.to_string();
+            assert_eq!(form.field(field), value);
+        }
     }
 }

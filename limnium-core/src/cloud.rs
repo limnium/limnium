@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::cost::{CostConfig, PriceBook, StorageClass};
+use crate::dropbox::{DropboxClient, DropboxError};
 use crate::error::{Result, VaultError};
+use crate::gdrive::{GoogleDriveClient, GoogleDriveError};
+use crate::onedrive::{OneDriveClient, OneDriveError};
 use crate::provider_route::{
     parse_provider_locator, provider_locator, ProviderConfig, ProviderEndpoint, ProviderTransport,
 };
@@ -59,6 +62,91 @@ fn map_s3_error(provider: &str, error: &crate::s3::S3Error) -> VaultError {
 
 fn map_webdav_error(provider: &str, error: &WebDavError) -> VaultError {
     VaultError::Corrupt(format!("provider `{provider}`: {error}"))
+}
+
+fn map_dropbox_error(provider: &str, error: &DropboxError) -> VaultError {
+    VaultError::Corrupt(format!("provider `{provider}`: {error}"))
+}
+
+fn map_gdrive_error(provider: &str, error: &GoogleDriveError) -> VaultError {
+    VaultError::Corrupt(format!("provider `{provider}`: {error}"))
+}
+
+fn map_onedrive_error(provider: &str, error: &OneDriveError) -> VaultError {
+    VaultError::Corrupt(format!("provider `{provider}`: {error}"))
+}
+
+/// Connection test for the OAuth consumer backends (shared probe flow).
+#[allow(clippy::too_many_arguments)]
+fn test_consumer_backend(
+    endpoint: &ProviderEndpoint,
+    transport: &str,
+    message: String,
+    started: Instant,
+    write_probe: bool,
+    list: impl FnOnce() -> Result<Vec<(String, u64)>>,
+    put: impl Fn(&str, &[u8]) -> Result<()>,
+    head: impl Fn(&str) -> Result<Option<u64>>,
+    delete: impl Fn(&str) -> Result<()>,
+) -> Result<ConnectionTestReport> {
+    let listed = list()?;
+    let mut warnings = Vec::new();
+    if write_probe {
+        let probe = format!(
+            ".limnium-probe-{}-{}",
+            std::process::id(),
+            crate::vault::now_ms()
+        );
+        let probe_bytes = b"limnium connection probe";
+        put(&probe, probe_bytes)?;
+        let len = head(&probe)?;
+        let expected = Some(probe_bytes.len() as u64);
+        if len != expected {
+            warnings.push(format!(
+                "write probe length mismatch: expected {expected:?}, got {len:?}"
+            ));
+        }
+        if let Err(error) = delete(&probe) {
+            warnings.push(format!("write probe cleanup failed: {error}"));
+        }
+    }
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(ConnectionTestReport {
+        provider: endpoint.id.clone(),
+        transport: transport.to_string(),
+        ok: true,
+        objects_seen: listed.len(),
+        latency_ms,
+        message,
+        warnings,
+    })
+}
+
+/// Validate metadata-like object placement for a listed provider prefix.
+fn audit_listed_layout(
+    objects: &[(String, u64)],
+    retrieval_class: bool,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let mut layout_ok = true;
+    for (name, _) in objects {
+        if !looks_like_metadata(name) {
+            continue;
+        }
+        if retrieval_class {
+            layout_ok = false;
+            warnings.push(format!(
+                "metadata-like object `{name}` found on a retrieval-class tier; \
+                 manifests and the vault index must stay on a hot tier"
+            ));
+        } else {
+            warnings.push(format!(
+                "metadata-like object `{name}` found under the slab prefix; Limnium \
+                 sync uploads slab objects only"
+            ));
+        }
+    }
+    layout_ok
 }
 
 /// Test connectivity and credentials for one configured endpoint.
@@ -208,6 +296,126 @@ pub fn test_provider_endpoint(
                 ),
                 warnings,
             })
+        }
+        ProviderTransport::Dropbox(transport) => {
+            let started = Instant::now();
+            let client = DropboxClient::from_transport(transport)
+                .map_err(|error| map_dropbox_error(&endpoint.id, &error))?;
+            test_consumer_backend(
+                endpoint,
+                "dropbox",
+                format!(
+                    "connected to {} (prefix {})",
+                    transport.api_base, transport.prefix
+                ),
+                started,
+                write_probe,
+                || {
+                    client
+                        .list_objects("")
+                        .map(|list| {
+                            list.into_iter()
+                                .map(|object| (object.name, object.size))
+                                .collect()
+                        })
+                        .map_err(|error| map_dropbox_error(&endpoint.id, &error))
+                },
+                |name, bytes| {
+                    client
+                        .put_object(name, bytes)
+                        .map_err(|error| map_dropbox_error(&endpoint.id, &error))
+                },
+                |name| {
+                    client
+                        .head_object(name)
+                        .map_err(|error| map_dropbox_error(&endpoint.id, &error))
+                },
+                |name| {
+                    client
+                        .delete_object(name)
+                        .map_err(|error| map_dropbox_error(&endpoint.id, &error))
+                },
+            )
+        }
+        ProviderTransport::GoogleDrive(transport) => {
+            let started = Instant::now();
+            let client = GoogleDriveClient::from_transport(transport)
+                .map_err(|error| map_gdrive_error(&endpoint.id, &error))?;
+            test_consumer_backend(
+                endpoint,
+                "google-drive",
+                format!(
+                    "connected to {} (prefix {})",
+                    transport.drive_base, transport.prefix
+                ),
+                started,
+                write_probe,
+                || {
+                    client
+                        .list_objects("")
+                        .map(|list| {
+                            list.into_iter()
+                                .map(|object| (object.name, object.size))
+                                .collect()
+                        })
+                        .map_err(|error| map_gdrive_error(&endpoint.id, &error))
+                },
+                |name, bytes| {
+                    client
+                        .put_object(name, bytes)
+                        .map_err(|error| map_gdrive_error(&endpoint.id, &error))
+                },
+                |name| {
+                    client
+                        .head_object(name)
+                        .map_err(|error| map_gdrive_error(&endpoint.id, &error))
+                },
+                |name| {
+                    client
+                        .delete_object(name)
+                        .map_err(|error| map_gdrive_error(&endpoint.id, &error))
+                },
+            )
+        }
+        ProviderTransport::OneDrive(transport) => {
+            let started = Instant::now();
+            let client = OneDriveClient::from_transport(transport)
+                .map_err(|error| map_onedrive_error(&endpoint.id, &error))?;
+            test_consumer_backend(
+                endpoint,
+                "onedrive",
+                format!(
+                    "connected to {} (prefix {})",
+                    transport.graph_base, transport.prefix
+                ),
+                started,
+                write_probe,
+                || {
+                    client
+                        .list_objects("")
+                        .map(|list| {
+                            list.into_iter()
+                                .map(|object| (object.name, object.size))
+                                .collect()
+                        })
+                        .map_err(|error| map_onedrive_error(&endpoint.id, &error))
+                },
+                |name, bytes| {
+                    client
+                        .put_object(name, bytes)
+                        .map_err(|error| map_onedrive_error(&endpoint.id, &error))
+                },
+                |name| {
+                    client
+                        .head_object(name)
+                        .map_err(|error| map_onedrive_error(&endpoint.id, &error))
+                },
+                |name| {
+                    client
+                        .delete_object(name)
+                        .map_err(|error| map_onedrive_error(&endpoint.id, &error))
+                },
+            )
         }
         ProviderTransport::Http { base_url } => Ok(ConnectionTestReport {
             provider: endpoint.id.clone(),
@@ -438,6 +646,147 @@ pub fn bootstrap_provider(
                 provider: endpoint.id.clone(),
                 transport: "webdav".to_string(),
                 bucket: transport.endpoint.clone(),
+                prefix: transport.prefix.clone(),
+                bucket_existed,
+                bucket_created,
+                existing_objects: listed.len(),
+                existing_bytes,
+                layout_ok,
+                warnings,
+            })
+        }
+        ProviderTransport::Dropbox(transport) => {
+            let client = DropboxClient::from_transport(transport)
+                .map_err(|error| map_dropbox_error(&endpoint.id, &error))?;
+            let mut bucket_existed = true;
+            let mut bucket_created = false;
+            let listed = match client.list_objects("") {
+                Ok(listed) => listed,
+                Err(error) if error.is_not_found() => {
+                    bucket_existed = false;
+                    if !create_bucket {
+                        return Err(VaultError::Corrupt(format!(
+                            "provider `{}` Dropbox folder `{}` does not exist; pass \
+                             --create-bucket to create it",
+                            endpoint.id,
+                            transport.prefix.trim_matches('/')
+                        )));
+                    }
+                    bucket_created = client
+                        .ensure_folder()
+                        .map_err(|error| map_dropbox_error(&endpoint.id, &error))?;
+                    match client.list_objects("") {
+                        Ok(listed) => listed,
+                        Err(error) if error.is_not_found() => Vec::new(),
+                        Err(error) => {
+                            return Err(map_dropbox_error(&endpoint.id, &error));
+                        }
+                    }
+                }
+                Err(error) => return Err(map_dropbox_error(&endpoint.id, &error)),
+            };
+            let objects: Vec<(String, u64)> = listed
+                .iter()
+                .map(|object| (object.name.clone(), object.size))
+                .collect();
+            let existing_bytes: u64 = listed.iter().map(|object| object.size).sum();
+            let retrieval_class = endpoint.storage_class == Some(StorageClass::Cold);
+            let mut warnings = Vec::new();
+            let layout_ok = audit_listed_layout(&objects, retrieval_class, &mut warnings);
+            if bucket_created {
+                warnings.push(format!(
+                    "created Dropbox folder `{}`",
+                    transport.prefix.trim_matches('/')
+                ));
+            }
+            Ok(BootstrapReport {
+                provider: endpoint.id.clone(),
+                transport: "dropbox".to_string(),
+                bucket: transport.api_base.clone(),
+                prefix: transport.prefix.clone(),
+                bucket_existed,
+                bucket_created,
+                existing_objects: listed.len(),
+                existing_bytes,
+                layout_ok,
+                warnings,
+            })
+        }
+        ProviderTransport::GoogleDrive(transport) => {
+            let client = GoogleDriveClient::from_transport(transport)
+                .map_err(|error| map_gdrive_error(&endpoint.id, &error))?;
+            let listed = client
+                .list_objects("")
+                .map_err(|error| map_gdrive_error(&endpoint.id, &error))?;
+            let objects: Vec<(String, u64)> = listed
+                .iter()
+                .map(|object| (object.name.clone(), object.size))
+                .collect();
+            let existing_bytes: u64 = listed.iter().map(|object| object.size).sum();
+            let retrieval_class = endpoint.storage_class == Some(StorageClass::Cold);
+            let mut warnings = Vec::new();
+            let layout_ok = audit_listed_layout(&objects, retrieval_class, &mut warnings);
+            Ok(BootstrapReport {
+                provider: endpoint.id.clone(),
+                transport: "google-drive".to_string(),
+                bucket: transport.drive_base.clone(),
+                prefix: transport.prefix.clone(),
+                bucket_existed: true,
+                bucket_created: false,
+                existing_objects: listed.len(),
+                existing_bytes,
+                layout_ok,
+                warnings,
+            })
+        }
+        ProviderTransport::OneDrive(transport) => {
+            let client = OneDriveClient::from_transport(transport)
+                .map_err(|error| map_onedrive_error(&endpoint.id, &error))?;
+            let mut bucket_existed = true;
+            let mut bucket_created = false;
+            let listed = match client.list_objects("") {
+                Ok(listed) => listed,
+                Err(error) if error.is_not_found() => {
+                    bucket_existed = false;
+                    if !create_bucket {
+                        return Err(VaultError::Corrupt(format!(
+                            "provider `{}` OneDrive folder `{}` does not exist; pass \
+                             --create-bucket to create it",
+                            endpoint.id,
+                            transport.prefix.trim_matches('/')
+                        )));
+                    }
+                    bucket_created = client
+                        .ensure_folder()
+                        .map_err(|error| map_onedrive_error(&endpoint.id, &error))?;
+                    match client.list_objects("") {
+                        Ok(listed) => listed,
+                        Err(error) if error.is_not_found() => Vec::new(),
+                        Err(error) => {
+                            return Err(map_onedrive_error(&endpoint.id, &error));
+                        }
+                    }
+                }
+                Err(error) => return Err(map_onedrive_error(&endpoint.id, &error)),
+            };
+            let objects: Vec<(String, u64)> = listed
+                .iter()
+                .map(|object| (object.name.clone(), object.size))
+                .collect();
+            let existing_bytes: u64 = listed.iter().map(|object| object.size).sum();
+            let retrieval_class = endpoint.storage_class == Some(StorageClass::Cold);
+            let mut warnings = Vec::new();
+            let layout_ok = audit_listed_layout(&objects, retrieval_class, &mut warnings);
+            if bucket_created {
+                warnings.push(format!(
+                    "created OneDrive folder `{}`",
+                    transport.prefix.trim_matches('/')
+                ));
+            }
+            Ok(BootstrapReport {
+                provider: endpoint.id.clone(),
+                transport: "onedrive".to_string(),
+                bucket: transport.graph_base.clone(),
                 prefix: transport.prefix.clone(),
                 bucket_existed,
                 bucket_created,

@@ -9781,6 +9781,49 @@ impl LimniumApp {
                         .child(creds_profile),
                 );
             }
+            ProviderKind::Dropbox | ProviderKind::GoogleDrive | ProviderKind::OneDrive => {
+                let token_ref = self.provider_text_field(
+                    cx,
+                    ProviderField::TokenRef,
+                    "OAuth token reference (file:PATH)",
+                    "file:/home/me/.config/limnium/oauth/dropbox.token.json",
+                );
+                let client_id = self.provider_text_field(
+                    cx,
+                    ProviderField::ClientId,
+                    "OAuth client id",
+                    "app-client-id",
+                );
+                let client_secret_ref = self.provider_text_field(
+                    cx,
+                    ProviderField::ClientSecretRef,
+                    "Client secret reference (env:VAR or file:PATH, optional)",
+                    "env:LIMNIUM_OAUTH_CLIENT_SECRET",
+                );
+                let prefix = self.provider_text_field(
+                    cx,
+                    ProviderField::Prefix,
+                    "Key prefix / folder",
+                    "limnium/slabs/",
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(id_field)
+                        .child(token_ref)
+                        .child(client_id),
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(client_secret_ref)
+                        .child(prefix),
+                );
+            }
         }
         let latency =
             self.provider_text_field(cx, ProviderField::LatencyMs, "Tie-break latency (ms)", "0");
@@ -9882,8 +9925,8 @@ impl LimniumApp {
         }
         card = card.child(action_row);
         card.child(Self::hint(
-            "CLI: limnium provider add --webdav-url … · provider test/bootstrap/sync · \
-             limnium schedule --cloud-sync-providers …"
+            "CLI: limnium provider add --webdav-url … · limnium provider oauth <provider> · \
+             provider test/bootstrap/sync · limnium schedule --cloud-sync-providers …"
                 .to_string(),
         ))
     }
@@ -11077,6 +11120,9 @@ fn provider_field_key(field: ProviderField) -> &'static str {
         ProviderField::PasswordEnv => "password-env",
         ProviderField::CredentialsFile => "credentials-file",
         ProviderField::CredentialsProfile => "credentials-profile",
+        ProviderField::TokenRef => "token-ref",
+        ProviderField::ClientId => "client-id",
+        ProviderField::ClientSecretRef => "client-secret-ref",
         ProviderField::LatencyMs => "latency-ms",
     }
 }

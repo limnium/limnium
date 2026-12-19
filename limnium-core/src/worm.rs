@@ -1731,6 +1731,24 @@ impl WormUploadContext {
                      enforce Object Lock"
                 )));
             }
+            ProviderTransport::Dropbox(_) => {
+                return Err(VaultError::PolicyRefused(format!(
+                    "provider `{provider_id}` uses the Dropbox transport and cannot \
+                     enforce Object Lock"
+                )));
+            }
+            ProviderTransport::GoogleDrive(_) => {
+                return Err(VaultError::PolicyRefused(format!(
+                    "provider `{provider_id}` uses the Google Drive transport and cannot \
+                     enforce Object Lock"
+                )));
+            }
+            ProviderTransport::OneDrive(_) => {
+                return Err(VaultError::PolicyRefused(format!(
+                    "provider `{provider_id}` uses the OneDrive transport and cannot \
+                     enforce Object Lock"
+                )));
+            }
         }
         let record = self.ledger.lock_with_signer(
             &self.policy,

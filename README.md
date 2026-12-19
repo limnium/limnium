@@ -534,8 +534,18 @@ bootstraps/syncs/schedules/removes providers entirely over daemon IPC
 `ProviderBootstrap`, `CloudSync`, `CloudSyncSchedule`), with credential
 fields restricted to env var names / credentials-file paths and
 validation errors as toasts. CLI parity: `limnium --daemon provider …`.
-SFTP/SSH and the OAuth consumer backends (Dropbox, Google Drive,
-OneDrive) remain tracked in #105 (see `docs/providers.md`).
+
+OAuth consumer storages are also providers (#105): **Dropbox**, **Google
+Drive**, and **OneDrive** speak their HTTPS REST APIs over the same
+pure-Rust HTTP client. `limnium provider oauth <provider>` runs a
+device-code or loopback PKCE flow and writes a `0600` token file
+atomically; `providers.json` stores only a `file:PATH` token reference
+(plus `env:`/`file:` client-secret reference and client id — raw tokens
+are rejected). Tokens refresh on expiry/`401` with bounded retries and
+redacted errors; list/put/ranged-get/metadata/delete, upload sessions/
+resumable uploads, cloud sync/resume/restore, and WORM refusal all mirror
+the WebDAV path. SFTP/SSH remains blocked by the no-C/no-asm/MSRV-1.85
+rules (see `docs/providers.md` — SFTP status).
 
 ### Ransomware detection, WORM/Object Lock, and holds (#115)
 

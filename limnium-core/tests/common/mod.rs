@@ -9,6 +9,7 @@
 //! status for the next N requests to exercise retries.
 
 #![allow(dead_code)]
+#![allow(clippy::too_many_lines)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -1936,4 +1937,1506 @@ fn handle_ai_connection(stream: TcpStream, state: &Arc<Mutex<MockAiState>>) -> s
     stream.write_all(head.as_bytes())?;
     stream.write_all(response_body.as_bytes())?;
     stream.flush()
+}
+
+// ---------------------------------------------------------------------------
+// Local mock OAuth2 token/device server + consumer provider backends (#105)
+// ---------------------------------------------------------------------------
+
+fn respond_json(
+    stream: &mut dyn Write,
+    status: u16,
+    value: &serde_json::Value,
+) -> std::io::Result<()> {
+    respond(
+        stream,
+        status,
+        vec![("Content-Type".to_string(), "application/json".to_string())],
+        value.to_string().as_bytes(),
+    )
+}
+
+fn serve_mocked_bytes(
+    stream: &mut dyn Write,
+    bytes: &[u8],
+    range: Option<&str>,
+) -> std::io::Result<()> {
+    if let Some(range) = range {
+        let Some((start, end)) = parse_range(range, bytes.len() as u64) else {
+            return respond(
+                stream,
+                416,
+                vec![(
+                    "Content-Range".to_string(),
+                    format!("bytes */{}", bytes.len()),
+                )],
+                b"",
+            );
+        };
+        let slice = &bytes[start as usize..=end as usize];
+        return respond(
+            stream,
+            206,
+            vec![(
+                "Content-Range".to_string(),
+                format!("bytes {start}-{end}/{}", bytes.len()),
+            )],
+            slice,
+        );
+    }
+    respond(stream, 200, vec![], bytes)
+}
+
+trait MockHttpState {
+    fn requests_mut(&mut self) -> &mut Vec<RecordedRequest>;
+    fn fail_next_mut(&mut self) -> &mut VecDeque<u16>;
+    fn token(&self) -> Option<&str>;
+    fn auth_exempt(&self, _path: &str) -> bool {
+        false
+    }
+}
+
+fn spawn_http_mock<S: MockHttpState + Send + 'static>(
+    state: Arc<Mutex<S>>,
+    handle: fn(&mut dyn Write, &mut S, &RecordedRequest) -> std::io::Result<()>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
+    let addr = listener.local_addr().expect("mock http addr");
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                let Ok(Some(request)) = read_request(&mut stream) else {
+                    return;
+                };
+                let fail_status;
+                let auth_token;
+                let exempt;
+                {
+                    let mut guard = state.lock().expect("mock http state");
+                    guard.requests_mut().push(request.clone());
+                    fail_status = guard.fail_next_mut().pop_front();
+                    auth_token = guard.token().map(str::to_string);
+                    exempt = guard.auth_exempt(&request.path);
+                }
+                if let Some(status) = fail_status {
+                    let _ = respond_json(
+                        &mut stream,
+                        status,
+                        &serde_json::json!({"error": "injected failure"}),
+                    );
+                    return;
+                }
+                if !exempt {
+                    if let Some(token) = auth_token {
+                        let expected = format!("Bearer {token}");
+                        if request.authorization.as_deref() != Some(expected.as_str()) {
+                            let _ = respond_json(
+                                &mut stream,
+                                401,
+                                &serde_json::json!({
+                                    "error": "invalid_token",
+                                    "error_description": "invalid or expired token",
+                                }),
+                            );
+                            return;
+                        }
+                    }
+                }
+                let Ok(mut guard) = state.lock() else {
+                    return;
+                };
+                let _ = handle(&mut stream, &mut guard, &request);
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn parse_form_pairs(body: &[u8]) -> Vec<(String, String)> {
+    String::from_utf8_lossy(body)
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((key, value)) => (percent_decode(key), percent_decode(value)),
+            None => (percent_decode(pair), String::new()),
+        })
+        .collect()
+}
+
+fn form_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+// ---- Mock OAuth token / device-code server ----
+
+struct MockOAuthState {
+    requests: Vec<RecordedRequest>,
+    fail_next: VecDeque<u16>,
+    device_polls_pending: usize,
+    device_interval: u64,
+    next_access: u64,
+    rotate_refresh: bool,
+    auth_code: String,
+    last_access: Option<String>,
+    last_refresh: Option<String>,
+}
+
+impl MockHttpState for MockOAuthState {
+    fn requests_mut(&mut self) -> &mut Vec<RecordedRequest> {
+        &mut self.requests
+    }
+
+    fn fail_next_mut(&mut self) -> &mut VecDeque<u16> {
+        &mut self.fail_next
+    }
+
+    fn token(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// Handle to a local OAuth token/device-code mock server (std TCP only).
+#[derive(Clone)]
+pub struct MockOAuth {
+    base: String,
+    state: Arc<Mutex<MockOAuthState>>,
+}
+
+impl MockOAuth {
+    pub fn start() -> Self {
+        let state = Arc::new(Mutex::new(MockOAuthState {
+            requests: Vec::new(),
+            fail_next: VecDeque::new(),
+            device_polls_pending: 1,
+            device_interval: 0,
+            next_access: 0,
+            rotate_refresh: false,
+            auth_code: "auth-code".to_string(),
+            last_access: None,
+            last_refresh: None,
+        }));
+        let base = spawn_http_mock(Arc::clone(&state), handle_oauth);
+        Self { base, state }
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    pub fn token_url(&self) -> String {
+        format!("{}/token", self.base)
+    }
+
+    pub fn device_url(&self) -> String {
+        format!("{}/device/code", self.base)
+    }
+
+    pub fn auth_url(&self) -> String {
+        format!("{}/authorize", self.base)
+    }
+
+    pub fn device_polls_pending(&self, count: usize) {
+        self.state.lock().expect("oauth state").device_polls_pending = count;
+    }
+
+    pub fn set_rotate_refresh(&self, rotate: bool) {
+        self.state.lock().expect("oauth state").rotate_refresh = rotate;
+    }
+
+    pub fn fail_next(&self, status: u16, count: usize) {
+        let mut state = self.state.lock().expect("oauth state");
+        for _ in 0..count {
+            state.fail_next.push_back(status);
+        }
+    }
+
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.state.lock().expect("oauth state").requests.clone()
+    }
+
+    pub fn token_request_count(&self) -> usize {
+        self.state
+            .lock()
+            .expect("oauth state")
+            .requests
+            .iter()
+            .filter(|request| request.path == "/token")
+            .count()
+    }
+
+    pub fn last_access_token(&self) -> Option<String> {
+        self.state.lock().expect("oauth state").last_access.clone()
+    }
+
+    pub fn last_refresh_token(&self) -> Option<String> {
+        self.state.lock().expect("oauth state").last_refresh.clone()
+    }
+}
+
+fn handle_oauth(
+    stream: &mut dyn Write,
+    state: &mut MockOAuthState,
+    request: &RecordedRequest,
+) -> std::io::Result<()> {
+    match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/device/code") => {
+            let pairs = parse_form_pairs(&request.body);
+            if form_value(&pairs, "client_id").is_none_or(str::is_empty) {
+                return respond_json(
+                    stream,
+                    400,
+                    &serde_json::json!({"error": "invalid_request", "error_description": "client_id required"}),
+                );
+            }
+            respond_json(
+                stream,
+                200,
+                &serde_json::json!({
+                    "device_code": "device-code-1",
+                    "user_code": "ABCD-1234",
+                    "verification_uri": "http://example.invalid/device",
+                    "expires_in": 60,
+                    "interval": state.device_interval,
+                }),
+            )
+        }
+        ("GET", "/authorize") => respond(
+            stream,
+            200,
+            vec![("Content-Type".to_string(), "text/html".to_string())],
+            b"mock authorize",
+        ),
+        ("POST", "/token") => {
+            let pairs = parse_form_pairs(&request.body);
+            match form_value(&pairs, "grant_type").unwrap_or("") {
+                "refresh_token" => {
+                    if form_value(&pairs, "refresh_token").is_none_or(str::is_empty)
+                        || form_value(&pairs, "client_id").is_none_or(str::is_empty)
+                    {
+                        return respond_json(
+                            stream,
+                            400,
+                            &serde_json::json!({"error": "invalid_request", "error_description": "missing refresh_token"}),
+                        );
+                    }
+                    let rotate = state.rotate_refresh;
+                    issue_mock_token(state, stream, rotate)
+                }
+                "urn:ietf:params:oauth:grant-type:device_code" => {
+                    if form_value(&pairs, "device_code") != Some("device-code-1") {
+                        return respond_json(
+                            stream,
+                            400,
+                            &serde_json::json!({"error": "invalid_grant", "error_description": "bad device code"}),
+                        );
+                    }
+                    if state.device_polls_pending > 0 {
+                        state.device_polls_pending -= 1;
+                        return respond_json(
+                            stream,
+                            400,
+                            &serde_json::json!({"error": "authorization_pending"}),
+                        );
+                    }
+                    issue_mock_token(state, stream, true)
+                }
+                "authorization_code" => {
+                    let code = form_value(&pairs, "code").unwrap_or("");
+                    let verifier = form_value(&pairs, "code_verifier").unwrap_or("");
+                    if code != state.auth_code || verifier.is_empty() {
+                        return respond_json(
+                            stream,
+                            400,
+                            &serde_json::json!({"error": "invalid_grant", "error_description": "bad authorization code"}),
+                        );
+                    }
+                    issue_mock_token(state, stream, true)
+                }
+                _ => respond_json(
+                    stream,
+                    400,
+                    &serde_json::json!({"error": "unsupported_grant_type"}),
+                ),
+            }
+        }
+        _ => respond_json(stream, 404, &serde_json::json!({"error": "not_found"})),
+    }
+}
+
+fn issue_mock_token(
+    state: &mut MockOAuthState,
+    stream: &mut dyn Write,
+    with_refresh: bool,
+) -> std::io::Result<()> {
+    state.next_access += 1;
+    let access = format!("access-{}", state.next_access);
+    let refresh = with_refresh.then(|| match &state.last_refresh {
+        Some(previous) => format!("{previous}-rotated"),
+        None => "refresh-1".to_string(),
+    });
+    state.last_access = Some(access.clone());
+    if let Some(refresh) = &refresh {
+        state.last_refresh = Some(refresh.clone());
+    }
+    let mut body = serde_json::json!({
+        "access_token": access,
+        "expires_in": 3600,
+        "token_type": "Bearer",
+    });
+    if let Some(refresh) = refresh {
+        body["refresh_token"] = serde_json::json!(refresh);
+    }
+    respond_json(stream, 200, &body)
+}
+
+// ---- Mock Dropbox API server ----
+
+#[derive(Default)]
+struct MockDropboxState {
+    folders: BTreeSet<String>,
+    objects: BTreeMap<String, Vec<u8>>,
+    sessions: BTreeMap<String, Vec<u8>>,
+    next_session: u64,
+    requests: Vec<RecordedRequest>,
+    fail_next: VecDeque<u16>,
+    token: Option<String>,
+}
+
+impl MockHttpState for MockDropboxState {
+    fn requests_mut(&mut self) -> &mut Vec<RecordedRequest> {
+        &mut self.requests
+    }
+
+    fn fail_next_mut(&mut self) -> &mut VecDeque<u16> {
+        &mut self.fail_next
+    }
+
+    fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+}
+
+/// Handle to a local Dropbox API mock server (std TCP only).
+#[derive(Clone)]
+pub struct MockDropbox {
+    base: String,
+    state: Arc<Mutex<MockDropboxState>>,
+}
+
+impl MockDropbox {
+    pub fn start() -> Self {
+        let state = Arc::new(Mutex::new(MockDropboxState::default()));
+        let base = spawn_http_mock(Arc::clone(&state), handle_dropbox);
+        Self { base, state }
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.base
+    }
+
+    pub fn put_object(&self, path: &str, bytes: &[u8]) {
+        let mut state = self.state.lock().expect("dropbox state");
+        let normalized = dropbox_norm(path);
+        dropbox_insert_parents(&mut state.folders, &normalized);
+        state.objects.insert(normalized, bytes.to_vec());
+    }
+
+    pub fn get_object(&self, path: &str) -> Option<Vec<u8>> {
+        self.state
+            .lock()
+            .expect("dropbox state")
+            .objects
+            .get(&dropbox_norm(path))
+            .cloned()
+    }
+
+    pub fn object_paths(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("dropbox state")
+            .objects
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn create_folder(&self, path: &str) {
+        let mut state = self.state.lock().expect("dropbox state");
+        let normalized = dropbox_norm(path);
+        state.folders.insert(normalized);
+    }
+
+    pub fn require_token(&self, token: &str) {
+        self.state.lock().expect("dropbox state").token = Some(token.to_string());
+    }
+
+    pub fn fail_next(&self, status: u16, count: usize) {
+        let mut state = self.state.lock().expect("dropbox state");
+        for _ in 0..count {
+            state.fail_next.push_back(status);
+        }
+    }
+
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.state.lock().expect("dropbox state").requests.clone()
+    }
+
+    pub fn reset_requests(&self) {
+        self.state.lock().expect("dropbox state").requests.clear();
+    }
+}
+
+fn dropbox_norm(path: &str) -> String {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn dropbox_parent(path: &str) -> String {
+    let normalized = dropbox_norm(path);
+    match normalized.rsplit_once('/') {
+        Some((parent, _)) => parent.to_string(),
+        None => String::new(),
+    }
+}
+
+fn dropbox_basename(path: &str) -> String {
+    dropbox_norm(path)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn dropbox_insert_parents(folders: &mut BTreeSet<String>, path: &str) {
+    let mut parent = dropbox_parent(path);
+    while !parent.is_empty() {
+        if !folders.insert(parent.clone()) {
+            break;
+        }
+        parent = dropbox_parent(&parent);
+    }
+}
+
+fn dropbox_folder_exists(state: &MockDropboxState, folder: &str) -> bool {
+    folder.is_empty() || state.folders.contains(folder)
+}
+
+fn dropbox_arg(request: &RecordedRequest) -> serde_json::Value {
+    request
+        .header("dropbox-api-arg")
+        .and_then(|value| serde_json::from_str(value).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+fn dropbox_not_found(stream: &mut dyn Write, status: u16) -> std::io::Result<()> {
+    respond_json(
+        stream,
+        status,
+        &serde_json::json!({
+            "error_summary": "path/not_found/...",
+            "error": {".tag": "path"},
+        }),
+    )
+}
+
+fn handle_dropbox(
+    stream: &mut dyn Write,
+    state: &mut MockDropboxState,
+    request: &RecordedRequest,
+) -> std::io::Result<()> {
+    match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/2/files/list_folder") => {
+            let body: serde_json::Value =
+                serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
+            let folder = dropbox_norm(
+                body.get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+            );
+            if !dropbox_folder_exists(state, &folder) {
+                return dropbox_not_found(stream, 409);
+            }
+            let mut entries = Vec::new();
+            for (path, bytes) in &state.objects {
+                if dropbox_parent(path) != folder {
+                    continue;
+                }
+                entries.push(serde_json::json!({
+                    ".tag": "file",
+                    "name": dropbox_basename(path),
+                    "path_display": path,
+                    "size": bytes.len(),
+                }));
+            }
+            respond_json(
+                stream,
+                200,
+                &serde_json::json!({"entries": entries, "cursor": "", "has_more": false}),
+            )
+        }
+        ("POST", "/2/files/list_folder/continue") => respond_json(
+            stream,
+            200,
+            &serde_json::json!({"entries": [], "cursor": "", "has_more": false}),
+        ),
+        ("POST", "/2/files/get_metadata") => {
+            let body: serde_json::Value =
+                serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
+            let path = dropbox_norm(
+                body.get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+            );
+            match state.objects.get(&path) {
+                Some(bytes) => respond_json(
+                    stream,
+                    200,
+                    &serde_json::json!({".tag": "file", "size": bytes.len(), "name": dropbox_basename(&path)}),
+                ),
+                None => dropbox_not_found(stream, 409),
+            }
+        }
+        ("POST", "/2/files/delete_v2") => {
+            let body: serde_json::Value =
+                serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
+            let path = dropbox_norm(
+                body.get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+            );
+            if state.objects.remove(&path).is_some() {
+                respond_json(stream, 200, &serde_json::json!({"metadata": {}}))
+            } else {
+                dropbox_not_found(stream, 409)
+            }
+        }
+        ("POST", "/2/files/create_folder_v2") => {
+            let body: serde_json::Value =
+                serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
+            let path = dropbox_norm(
+                body.get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+            );
+            if path.is_empty() {
+                return respond_json(
+                    stream,
+                    400,
+                    &serde_json::json!({"error_summary": "path/malformed_path/..."}),
+                );
+            }
+            if state.folders.contains(&path) {
+                return respond_json(
+                    stream,
+                    409,
+                    &serde_json::json!({"error_summary": "path/conflict/folder/..."}),
+                );
+            }
+            state.folders.insert(path);
+            respond_json(stream, 200, &serde_json::json!({"metadata": {}}))
+        }
+        ("POST", "/2/files/upload") => {
+            let arg = dropbox_arg(request);
+            let path = dropbox_norm(
+                arg.get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+            );
+            if path.is_empty() {
+                return respond_json(
+                    stream,
+                    400,
+                    &serde_json::json!({"error_summary": "path/malformed_path/..."}),
+                );
+            }
+            let parent = dropbox_parent(&path);
+            if !dropbox_folder_exists(state, &parent) {
+                return dropbox_not_found(stream, 409);
+            }
+            let size = request.body.len();
+            state.objects.insert(path.clone(), request.body.clone());
+            respond_json(
+                stream,
+                200,
+                &serde_json::json!({"name": dropbox_basename(&path), "size": size}),
+            )
+        }
+        ("POST", "/2/files/download") => {
+            let arg = dropbox_arg(request);
+            let path = dropbox_norm(
+                arg.get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+            );
+            match state.objects.get(&path) {
+                Some(bytes) => serve_mocked_bytes(stream, bytes, request.range.as_deref()),
+                None => dropbox_not_found(stream, 409),
+            }
+        }
+        ("POST", "/2/files/upload_session/start") => {
+            state.next_session += 1;
+            let id = format!("session-{}", state.next_session);
+            state.sessions.insert(id.clone(), request.body.clone());
+            respond_json(stream, 200, &serde_json::json!({"session_id": id}))
+        }
+        ("POST", "/2/files/upload_session/append_v2") => {
+            let arg = dropbox_arg(request);
+            let session_id = arg
+                .get("cursor")
+                .and_then(|cursor| cursor.get("session_id"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let offset = arg
+                .get("cursor")
+                .and_then(|cursor| cursor.get("offset"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let Some(buffer) = state.sessions.get_mut(session_id) else {
+                return respond_json(
+                    stream,
+                    409,
+                    &serde_json::json!({"error_summary": "incorrect_offset/..."}),
+                );
+            };
+            if buffer.len() as u64 != offset {
+                return respond_json(
+                    stream,
+                    409,
+                    &serde_json::json!({"error_summary": "incorrect_offset/..."}),
+                );
+            }
+            buffer.extend_from_slice(&request.body);
+            respond_json(stream, 200, &serde_json::json!({}))
+        }
+        ("POST", "/2/files/upload_session/finish") => {
+            let arg = dropbox_arg(request);
+            let session_id = arg
+                .get("cursor")
+                .and_then(|cursor| cursor.get("session_id"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let offset = arg
+                .get("cursor")
+                .and_then(|cursor| cursor.get("offset"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let path = dropbox_norm(
+                arg.get("commit")
+                    .and_then(|commit| commit.get("path"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+            );
+            let Some(mut buffer) = state.sessions.remove(session_id) else {
+                return respond_json(
+                    stream,
+                    409,
+                    &serde_json::json!({"error_summary": "incorrect_offset/..."}),
+                );
+            };
+            if buffer.len() as u64 != offset {
+                return respond_json(
+                    stream,
+                    409,
+                    &serde_json::json!({"error_summary": "incorrect_offset/..."}),
+                );
+            }
+            buffer.extend_from_slice(&request.body);
+            let parent = dropbox_parent(&path);
+            if !dropbox_folder_exists(state, &parent) {
+                return dropbox_not_found(stream, 409);
+            }
+            let size = buffer.len();
+            state.objects.insert(path.clone(), buffer);
+            respond_json(
+                stream,
+                200,
+                &serde_json::json!({"name": dropbox_basename(&path), "size": size}),
+            )
+        }
+        _ => respond_json(
+            stream,
+            404,
+            &serde_json::json!({"error_summary": "not_found"}),
+        ),
+    }
+}
+
+// ---- Mock Google Drive API server ----
+
+struct MockGdriveFile {
+    id: String,
+    name: String,
+    bytes: Vec<u8>,
+}
+
+struct MockGdriveSession {
+    file_id: String,
+    name: String,
+    existing: bool,
+}
+
+struct MockGdriveState {
+    files: BTreeMap<String, MockGdriveFile>,
+    next_id: u64,
+    sessions: BTreeMap<String, MockGdriveSession>,
+    next_session: u64,
+    requests: Vec<RecordedRequest>,
+    fail_next: VecDeque<u16>,
+    token: Option<String>,
+    page_size: Option<usize>,
+}
+
+impl MockHttpState for MockGdriveState {
+    fn requests_mut(&mut self) -> &mut Vec<RecordedRequest> {
+        &mut self.requests
+    }
+
+    fn fail_next_mut(&mut self) -> &mut VecDeque<u16> {
+        &mut self.fail_next
+    }
+
+    fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+}
+
+/// Handle to a local Google Drive API mock server (std TCP only).
+#[derive(Clone)]
+pub struct MockGdrive {
+    base: String,
+    state: Arc<Mutex<MockGdriveState>>,
+}
+
+impl MockGdrive {
+    pub fn start() -> Self {
+        let state = Arc::new(Mutex::new(MockGdriveState {
+            files: BTreeMap::new(),
+            next_id: 0,
+            sessions: BTreeMap::new(),
+            next_session: 0,
+            requests: Vec::new(),
+            fail_next: VecDeque::new(),
+            token: None,
+            page_size: None,
+        }));
+        let base = spawn_http_mock(Arc::clone(&state), handle_gdrive);
+        Self { base, state }
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.base
+    }
+
+    pub fn drive_base(&self) -> String {
+        format!("{}/drive/v3", self.base)
+    }
+
+    pub fn upload_base(&self) -> String {
+        format!("{}/upload/drive/v3", self.base)
+    }
+
+    pub fn put_object(&self, name: &str, bytes: &[u8]) {
+        let mut state = self.state.lock().expect("gdrive state");
+        let id = gdrive_next_id(&mut state);
+        state.files.insert(
+            id.clone(),
+            MockGdriveFile {
+                id,
+                name: name.to_string(),
+                bytes: bytes.to_vec(),
+            },
+        );
+    }
+
+    pub fn get_object(&self, name: &str) -> Option<Vec<u8>> {
+        let state = self.state.lock().expect("gdrive state");
+        state
+            .files
+            .values()
+            .filter(|file| file.name == name)
+            .min_by(|a, b| a.id.cmp(&b.id))
+            .map(|file| file.bytes.clone())
+    }
+
+    pub fn object_names(&self) -> Vec<String> {
+        let state = self.state.lock().expect("gdrive state");
+        let mut names: Vec<String> = state.files.values().map(|file| file.name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    pub fn require_token(&self, token: &str) {
+        self.state.lock().expect("gdrive state").token = Some(token.to_string());
+    }
+
+    pub fn fail_next(&self, status: u16, count: usize) {
+        let mut state = self.state.lock().expect("gdrive state");
+        for _ in 0..count {
+            state.fail_next.push_back(status);
+        }
+    }
+
+    pub fn set_page_size(&self, page_size: usize) {
+        self.state.lock().expect("gdrive state").page_size = Some(page_size);
+    }
+
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.state.lock().expect("gdrive state").requests.clone()
+    }
+
+    pub fn reset_requests(&self) {
+        self.state.lock().expect("gdrive state").requests.clear();
+    }
+}
+
+fn gdrive_next_id(state: &mut MockGdriveState) -> String {
+    state.next_id += 1;
+    format!("file-{}", state.next_id)
+}
+
+fn gdrive_error(stream: &mut dyn Write, status: u16, message: &str) -> std::io::Result<()> {
+    respond_json(
+        stream,
+        status,
+        &serde_json::json!({"error": {"code": status, "message": message}}),
+    )
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn split_on_marker<'a>(body: &'a [u8], marker: &[u8]) -> Vec<&'a [u8]> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while let Some(pos) = find_subslice(&body[start..], marker) {
+        let absolute = start + pos;
+        out.push(&body[start..absolute]);
+        start = absolute + marker.len();
+    }
+    out.push(&body[start..]);
+    out
+}
+
+fn strip_part_edges(part: &[u8]) -> &[u8] {
+    let part = part.strip_prefix(b"\r\n").unwrap_or(part);
+    part.strip_suffix(b"\r\n").unwrap_or(part)
+}
+
+fn parse_gdrive_multipart(request: &RecordedRequest) -> Option<(serde_json::Value, Vec<u8>)> {
+    let content_type = request.header("content-type")?;
+    let boundary = content_type
+        .split_once("boundary=")
+        .map(|(_, value)| value.trim().trim_matches('"'))?;
+    let marker = format!("--{boundary}");
+    let parts = split_on_marker(&request.body, marker.as_bytes());
+    if parts.len() < 3 {
+        return None;
+    }
+    let json_part = strip_part_edges(parts[1]);
+    let json_body = json_part
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|pos| &json_part[pos + 4..])?;
+    let metadata: serde_json::Value = serde_json::from_slice(json_body).ok()?;
+    let bytes_part = strip_part_edges(parts[2]);
+    let bytes_start = bytes_part
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|pos| pos + 4)?;
+    Some((metadata, bytes_part[bytes_start..].to_vec()))
+}
+
+/// Extract `name = '...'` from a Drive `q` expression (unescaping `\'`/`\\`).
+fn gdrive_query_name(query: &str) -> Option<String> {
+    let marker = "name = '";
+    let start = query.find(marker)? + marker.len();
+    let rest = &query[start..];
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            }
+            '\'' => return Some(out),
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn handle_gdrive(
+    stream: &mut dyn Write,
+    state: &mut MockGdriveState,
+    request: &RecordedRequest,
+) -> std::io::Result<()> {
+    let path = request.path.as_str();
+    if request.method == "GET" && path == "/drive/v3/files" {
+        let filter = request.query("q").and_then(gdrive_query_name);
+        let mut files: Vec<&MockGdriveFile> = state.files.values().collect();
+        files.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        if let Some(name) = &filter {
+            files.retain(|file| &file.name == name);
+        }
+        let total = files.len();
+        let start = request
+            .query("pageToken")
+            .and_then(|token| token.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(total);
+        let page_size = state.page_size.unwrap_or(1000).max(1);
+        let end = start.saturating_add(page_size).min(total);
+        let values: Vec<serde_json::Value> = files[start..end]
+            .iter()
+            .map(|file| {
+                serde_json::json!({
+                    "id": file.id,
+                    "name": file.name,
+                    "size": file.bytes.len().to_string(),
+                })
+            })
+            .collect();
+        let mut body = serde_json::json!({"files": values});
+        if end < total {
+            body["nextPageToken"] = serde_json::json!(end.to_string());
+        }
+        return respond_json(stream, 200, &body);
+    }
+    if let Some(id) = path
+        .strip_prefix("/drive/v3/files/")
+        .filter(|id| !id.contains('/'))
+    {
+        let alt_media = request.query("alt") == Some("media");
+        match request.method.as_str() {
+            "GET" if alt_media => {
+                return match state.files.get(id) {
+                    Some(file) => {
+                        let bytes = file.bytes.clone();
+                        serve_mocked_bytes(stream, &bytes, request.range.as_deref())
+                    }
+                    None => gdrive_error(stream, 404, "File not found"),
+                };
+            }
+            "GET" => {
+                return match state.files.get(id) {
+                    Some(file) => respond_json(
+                        stream,
+                        200,
+                        &serde_json::json!({
+                            "id": file.id,
+                            "name": file.name,
+                            "size": file.bytes.len().to_string(),
+                        }),
+                    ),
+                    None => gdrive_error(stream, 404, "File not found"),
+                };
+            }
+            "DELETE" => {
+                if state.files.remove(id).is_some() {
+                    return respond(stream, 204, vec![], b"");
+                }
+                return gdrive_error(stream, 404, "File not found");
+            }
+            _ => {}
+        }
+    }
+    if request.method == "POST" && path == "/upload/drive/v3/files" {
+        match request.query("uploadType") {
+            Some("multipart") => {
+                let Some((metadata, bytes)) = parse_gdrive_multipart(request) else {
+                    return gdrive_error(stream, 400, "invalid multipart upload");
+                };
+                let name = metadata
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let id = gdrive_next_id(state);
+                state.files.insert(
+                    id.clone(),
+                    MockGdriveFile {
+                        id: id.clone(),
+                        name,
+                        bytes,
+                    },
+                );
+                return respond_json(stream, 200, &serde_json::json!({"id": id}));
+            }
+            Some("resumable") => {
+                let metadata: serde_json::Value =
+                    serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
+                let name = metadata
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let id = gdrive_next_id(state);
+                state.next_session += 1;
+                let session = format!("session-{}", state.next_session);
+                state.sessions.insert(
+                    session.clone(),
+                    MockGdriveSession {
+                        file_id: id,
+                        name,
+                        existing: false,
+                    },
+                );
+                return respond(
+                    stream,
+                    200,
+                    vec![("Location".to_string(), format!("/upload_session/{session}"))],
+                    b"",
+                );
+            }
+            _ => return gdrive_error(stream, 400, "unsupported uploadType"),
+        }
+    }
+    if request.method == "PATCH" && path.starts_with("/upload/drive/v3/files/") {
+        let id = path
+            .trim_start_matches("/upload/drive/v3/files/")
+            .to_string();
+        match request.query("uploadType") {
+            Some("media") => {
+                let Some(file) = state.files.get_mut(&id) else {
+                    return gdrive_error(stream, 404, "File not found");
+                };
+                file.bytes.clone_from(&request.body);
+                return respond_json(stream, 200, &serde_json::json!({}));
+            }
+            Some("resumable") => {
+                let Some(file) = state.files.get(&id) else {
+                    return gdrive_error(stream, 404, "File not found");
+                };
+                let name = file.name.clone();
+                state.next_session += 1;
+                let session = format!("session-{}", state.next_session);
+                state.sessions.insert(
+                    session.clone(),
+                    MockGdriveSession {
+                        file_id: id,
+                        name,
+                        existing: true,
+                    },
+                );
+                return respond(
+                    stream,
+                    200,
+                    vec![("Location".to_string(), format!("/upload_session/{session}"))],
+                    b"",
+                );
+            }
+            _ => return gdrive_error(stream, 400, "unsupported uploadType"),
+        }
+    }
+    if let Some(session_id) = path.strip_prefix("/upload_session/") {
+        if request.method == "PUT" {
+            let Some(session) = state.sessions.remove(session_id) else {
+                return gdrive_error(stream, 404, "Upload session not found");
+            };
+            if session.existing {
+                if let Some(file) = state.files.get_mut(&session.file_id) {
+                    file.bytes.clone_from(&request.body);
+                } else {
+                    return gdrive_error(stream, 404, "File not found");
+                }
+            } else {
+                state.files.insert(
+                    session.file_id.clone(),
+                    MockGdriveFile {
+                        id: session.file_id.clone(),
+                        name: session.name,
+                        bytes: request.body.clone(),
+                    },
+                );
+            }
+            return respond_json(stream, 200, &serde_json::json!({"id": session.file_id}));
+        }
+    }
+    gdrive_error(stream, 404, "Not found")
+}
+
+// ---- Mock OneDrive / Microsoft Graph API server ----
+
+struct MockOneDriveState {
+    folders: BTreeSet<String>,
+    objects: BTreeMap<String, Vec<u8>>,
+    requests: Vec<RecordedRequest>,
+    fail_next: VecDeque<u16>,
+    token: Option<String>,
+    page_size: Option<usize>,
+    redirect_download: bool,
+    root_url: String,
+}
+
+impl MockHttpState for MockOneDriveState {
+    fn requests_mut(&mut self) -> &mut Vec<RecordedRequest> {
+        &mut self.requests
+    }
+
+    fn fail_next_mut(&mut self) -> &mut VecDeque<u16> {
+        &mut self.fail_next
+    }
+
+    fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    fn auth_exempt(&self, path: &str) -> bool {
+        path.starts_with("/download/")
+    }
+}
+
+/// Handle to a local `OneDrive` / Microsoft Graph API mock server.
+#[derive(Clone)]
+pub struct MockOneDrive {
+    base: String,
+    state: Arc<Mutex<MockOneDriveState>>,
+}
+
+impl MockOneDrive {
+    pub fn start() -> Self {
+        let state = Arc::new(Mutex::new(MockOneDriveState {
+            folders: BTreeSet::new(),
+            objects: BTreeMap::new(),
+            requests: Vec::new(),
+            fail_next: VecDeque::new(),
+            token: None,
+            page_size: None,
+            redirect_download: false,
+            root_url: String::new(),
+        }));
+        let base = spawn_http_mock(Arc::clone(&state), handle_onedrive);
+        state.lock().expect("onedrive state").root_url = format!("{base}/v1.0");
+        Self { base, state }
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.base
+    }
+
+    pub fn graph_base(&self) -> String {
+        format!("{}/v1.0", self.base)
+    }
+
+    pub fn put_object(&self, path: &str, bytes: &[u8]) {
+        let mut state = self.state.lock().expect("onedrive state");
+        let normalized = onedrive_norm(path);
+        onedrive_insert_folders(&mut state.folders, &normalized);
+        state.objects.insert(normalized, bytes.to_vec());
+    }
+
+    pub fn get_object(&self, path: &str) -> Option<Vec<u8>> {
+        self.state
+            .lock()
+            .expect("onedrive state")
+            .objects
+            .get(&onedrive_norm(path))
+            .cloned()
+    }
+
+    pub fn object_paths(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("onedrive state")
+            .objects
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn create_folder(&self, path: &str) {
+        let mut state = self.state.lock().expect("onedrive state");
+        let normalized = onedrive_norm(path);
+        if !normalized.is_empty() {
+            state.folders.insert(normalized);
+        }
+    }
+
+    pub fn require_token(&self, token: &str) {
+        self.state.lock().expect("onedrive state").token = Some(token.to_string());
+    }
+
+    pub fn fail_next(&self, status: u16, count: usize) {
+        let mut state = self.state.lock().expect("onedrive state");
+        for _ in 0..count {
+            state.fail_next.push_back(status);
+        }
+    }
+
+    pub fn set_page_size(&self, page_size: usize) {
+        self.state.lock().expect("onedrive state").page_size = Some(page_size);
+    }
+
+    pub fn set_redirect_download(&self, redirect: bool) {
+        self.state.lock().expect("onedrive state").redirect_download = redirect;
+    }
+
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.state.lock().expect("onedrive state").requests.clone()
+    }
+
+    pub fn reset_requests(&self) {
+        self.state.lock().expect("onedrive state").requests.clear();
+    }
+}
+
+fn onedrive_norm(path: &str) -> String {
+    path.trim_matches('/').to_string()
+}
+
+fn onedrive_parent(path: &str) -> String {
+    onedrive_norm(path)
+        .rsplit_once('/')
+        .map(|(parent, _)| parent.to_string())
+        .unwrap_or_default()
+}
+
+fn onedrive_basename(path: &str) -> String {
+    onedrive_norm(path)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn onedrive_insert_folders(folders: &mut BTreeSet<String>, path: &str) {
+    let mut parent = onedrive_parent(path);
+    while !parent.is_empty() {
+        if !folders.insert(parent.clone()) {
+            break;
+        }
+        parent = onedrive_parent(&parent);
+    }
+}
+
+enum OneDriveRoute {
+    RootChildren,
+    Children(String),
+    Content(String),
+    Item(String),
+    Download(String),
+}
+
+fn onedrive_route(path: &str) -> Option<OneDriveRoute> {
+    if let Some(rest) = path.strip_prefix("/v1.0/me/drive/root") {
+        if rest == "/children" {
+            return Some(OneDriveRoute::RootChildren);
+        }
+        if let Some(after) = rest.strip_prefix(":/") {
+            if let Some(folder) = after.strip_suffix(":/children") {
+                return Some(OneDriveRoute::Children(
+                    folder.trim_matches('/').to_string(),
+                ));
+            }
+            if let Some(item) = after.strip_suffix(":/content") {
+                return Some(OneDriveRoute::Content(item.trim_matches('/').to_string()));
+            }
+            let item = after.trim_end_matches(':').trim_matches('/');
+            if !item.is_empty() {
+                return Some(OneDriveRoute::Item(item.to_string()));
+            }
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/download/") {
+        return Some(OneDriveRoute::Download(rest.trim_matches('/').to_string()));
+    }
+    None
+}
+
+fn onedrive_error(stream: &mut dyn Write, status: u16, message: &str) -> std::io::Result<()> {
+    respond_json(
+        stream,
+        status,
+        &serde_json::json!({"error": {"code": status, "message": message}}),
+    )
+}
+
+fn handle_onedrive(
+    stream: &mut dyn Write,
+    state: &mut MockOneDriveState,
+    request: &RecordedRequest,
+) -> std::io::Result<()> {
+    let Some(route) = onedrive_route(&request.path) else {
+        return onedrive_error(stream, 404, "Not found");
+    };
+    match &route {
+        OneDriveRoute::RootChildren | OneDriveRoute::Children(_) => {
+            let folder = match &route {
+                OneDriveRoute::Children(folder) => folder.clone(),
+                _ => String::new(),
+            };
+            if request.method == "GET" {
+                if !folder.is_empty() && !state.folders.contains(&folder) {
+                    return onedrive_error(stream, 404, "Item not found");
+                }
+                let mut children: Vec<(String, String, Vec<u8>)> = state
+                    .objects
+                    .iter()
+                    .filter(|(path, _)| onedrive_parent(path) == folder)
+                    .map(|(path, bytes)| (onedrive_basename(path), path.clone(), bytes.clone()))
+                    .collect();
+                children.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let total = children.len();
+                let start = request
+                    .query("$skiptoken")
+                    .and_then(|token| token.parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(total);
+                let page_size = state.page_size.unwrap_or(1000).max(1);
+                let end = start.saturating_add(page_size).min(total);
+                let values: Vec<serde_json::Value> = children[start..end]
+                    .iter()
+                    .map(|(name, path, bytes)| {
+                        serde_json::json!({
+                            "id": path,
+                            "name": name,
+                            "size": bytes.len(),
+                            "file": {},
+                        })
+                    })
+                    .collect();
+                let mut body = serde_json::json!({"value": values});
+                if end < total {
+                    let base_url = if folder.is_empty() {
+                        format!("{}/me/drive/root/children", state.root_url)
+                    } else {
+                        format!(
+                            "{}/me/drive/root:/{}:/children",
+                            state.root_url,
+                            dav_encode_path(&folder)
+                        )
+                    };
+                    body["@odata.nextLink"] =
+                        serde_json::json!(format!("{base_url}?$skiptoken={end}"));
+                }
+                return respond_json(stream, 200, &body);
+            }
+            if request.method == "POST" {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
+                let name = body
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if name.is_empty() {
+                    return onedrive_error(stream, 400, "name required");
+                }
+                let full = if folder.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{folder}/{name}")
+                };
+                if state.folders.contains(&full) {
+                    return onedrive_error(stream, 409, "Name already exists");
+                }
+                state.folders.insert(full.clone());
+                return respond_json(
+                    stream,
+                    201,
+                    &serde_json::json!({"id": full, "name": name, "folder": {}}),
+                );
+            }
+            onedrive_error(stream, 405, "Method not allowed")
+        }
+        OneDriveRoute::Content(path) => match request.method.as_str() {
+            "GET" => {
+                if state.redirect_download {
+                    return respond(
+                        stream,
+                        302,
+                        vec![(
+                            "Location".to_string(),
+                            format!("/download/{}", dav_encode_path(path)),
+                        )],
+                        b"",
+                    );
+                }
+                match state.objects.get(path) {
+                    Some(bytes) => serve_mocked_bytes(stream, bytes, request.range.as_deref()),
+                    None => onedrive_error(stream, 404, "Item not found"),
+                }
+            }
+            "PUT" => {
+                let parent = onedrive_parent(path);
+                if !parent.is_empty() && !state.folders.contains(&parent) {
+                    return onedrive_error(stream, 404, "Parent folder not found");
+                }
+                let size = request.body.len();
+                state.objects.insert(path.clone(), request.body.clone());
+                respond_json(
+                    stream,
+                    201,
+                    &serde_json::json!({
+                        "id": path,
+                        "name": onedrive_basename(path),
+                        "size": size,
+                        "file": {},
+                    }),
+                )
+            }
+            _ => onedrive_error(stream, 405, "Method not allowed"),
+        },
+        OneDriveRoute::Item(path) => match request.method.as_str() {
+            "GET" => {
+                if let Some(bytes) = state.objects.get(path) {
+                    return respond_json(
+                        stream,
+                        200,
+                        &serde_json::json!({
+                            "id": path,
+                            "name": onedrive_basename(path),
+                            "size": bytes.len(),
+                            "file": {},
+                        }),
+                    );
+                }
+                if state.folders.contains(path) {
+                    return respond_json(
+                        stream,
+                        200,
+                        &serde_json::json!({
+                            "id": path,
+                            "name": onedrive_basename(path),
+                            "folder": {},
+                        }),
+                    );
+                }
+                onedrive_error(stream, 404, "Item not found")
+            }
+            "DELETE" => {
+                if state.objects.remove(path).is_some() {
+                    respond(stream, 204, vec![], b"")
+                } else {
+                    onedrive_error(stream, 404, "Item not found")
+                }
+            }
+            _ => onedrive_error(stream, 405, "Method not allowed"),
+        },
+        OneDriveRoute::Download(path) => match state.objects.get(path) {
+            Some(bytes) if request.method == "GET" => {
+                serve_mocked_bytes(stream, bytes, request.range.as_deref())
+            }
+            Some(_) => onedrive_error(stream, 405, "Method not allowed"),
+            None => onedrive_error(stream, 404, "Item not found"),
+        },
+    }
 }

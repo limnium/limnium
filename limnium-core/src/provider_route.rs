@@ -27,9 +27,12 @@ use serde::{Deserialize, Serialize};
 use crate::cost::{
     self, EgressLedger, PriceBook, ProviderPricing, Replica, SlabProvider, StorageClass,
 };
+use crate::dropbox::{DropboxClient, DropboxError, DropboxTransport};
 use crate::error::{Result, VaultError};
+use crate::gdrive::{GoogleDriveClient, GoogleDriveError, GoogleDriveTransport};
 use crate::http::HttpClient;
 use crate::locator::{LocateError, RestoreJobState, RestoreJournal};
+use crate::onedrive::{OneDriveClient, OneDriveError, OneDriveTransport};
 use crate::ratelimit::{RateLimitConfig, RateLimiter, TransferDirection};
 use crate::s3::{RestoreProgress, S3Client, S3Error, S3ObjectInfo, S3Transport};
 use crate::tier::RetrievalTier;
@@ -65,6 +68,17 @@ pub enum ProviderTransport {
     /// list/put/ranged-get/delete (#105).
     #[serde(rename = "webdav")]
     WebDav(WebDavTransport),
+    /// Dropbox consumer storage (`OAuth2` token-file reference) (#105).
+    #[serde(rename = "dropbox")]
+    Dropbox(DropboxTransport),
+    /// Google Drive consumer storage (`OAuth2` token-file reference)
+    /// (#105).
+    #[serde(rename = "google-drive")]
+    GoogleDrive(GoogleDriveTransport),
+    /// `OneDrive` / Microsoft Graph consumer storage (`OAuth2` token-file
+    /// reference) (#105).
+    #[serde(rename = "onedrive")]
+    OneDrive(OneDriveTransport),
 }
 
 /// One provider endpoint. `id` matches a price-book row in
@@ -165,6 +179,30 @@ impl ProviderConfig {
                         ))
                     })?;
                 }
+                ProviderTransport::Dropbox(dropbox) => {
+                    dropbox.validate().map_err(|error| {
+                        VaultError::Corrupt(format!(
+                            "provider `{}` Dropbox transport: {error}",
+                            endpoint.id
+                        ))
+                    })?;
+                }
+                ProviderTransport::GoogleDrive(drive) => {
+                    drive.validate().map_err(|error| {
+                        VaultError::Corrupt(format!(
+                            "provider `{}` Google Drive transport: {error}",
+                            endpoint.id
+                        ))
+                    })?;
+                }
+                ProviderTransport::OneDrive(onedrive) => {
+                    onedrive.validate().map_err(|error| {
+                        VaultError::Corrupt(format!(
+                            "provider `{}` OneDrive transport: {error}",
+                            endpoint.id
+                        ))
+                    })?;
+                }
             }
         }
         Ok(())
@@ -254,6 +292,40 @@ fn webdav_to_locator(error: WebDavError) -> LocatorError {
 fn webdav_client(transport: &WebDavTransport) -> std::result::Result<WebDavClient, LocatorError> {
     WebDavClient::from_transport(transport)
         .map_err(|error| LocatorError::Io(io::Error::other(format!("WebDAV provider: {error}"))))
+}
+
+fn dropbox_to_locator(error: DropboxError) -> LocatorError {
+    LocatorError::from(error)
+}
+
+fn gdrive_to_locator(error: GoogleDriveError) -> LocatorError {
+    LocatorError::from(error)
+}
+
+fn onedrive_to_locator(error: OneDriveError) -> LocatorError {
+    LocatorError::from(error)
+}
+
+fn dropbox_client(
+    transport: &DropboxTransport,
+) -> std::result::Result<DropboxClient, LocatorError> {
+    DropboxClient::from_transport(transport)
+        .map_err(|error| LocatorError::Io(io::Error::other(format!("Dropbox provider: {error}"))))
+}
+
+fn gdrive_client(
+    transport: &GoogleDriveTransport,
+) -> std::result::Result<GoogleDriveClient, LocatorError> {
+    GoogleDriveClient::from_transport(transport).map_err(|error| {
+        LocatorError::Io(io::Error::other(format!("Google Drive provider: {error}")))
+    })
+}
+
+fn onedrive_client(
+    transport: &OneDriveTransport,
+) -> std::result::Result<OneDriveClient, LocatorError> {
+    OneDriveClient::from_transport(transport)
+        .map_err(|error| LocatorError::Io(io::Error::other(format!("OneDrive provider: {error}"))))
 }
 
 /// S3-compatible provider backend: lazily resolves credentials on each
@@ -369,6 +441,9 @@ enum Backend {
     Http(String),
     S3(S3Backend),
     WebDav(WebDavTransport),
+    Dropbox(DropboxTransport),
+    GoogleDrive(GoogleDriveTransport),
+    OneDrive(OneDriveTransport),
     Custom(Arc<dyn SlabProvider>),
 }
 
@@ -388,6 +463,18 @@ impl Backend {
             Self::WebDav(webdav) => {
                 let client = webdav_client(webdav)?;
                 client.get_object(name).map_err(webdav_to_locator)
+            }
+            Self::Dropbox(dropbox) => {
+                let client = dropbox_client(dropbox)?;
+                client.get_object(name).map_err(dropbox_to_locator)
+            }
+            Self::GoogleDrive(drive) => {
+                let client = gdrive_client(drive)?;
+                client.get_object(name).map_err(gdrive_to_locator)
+            }
+            Self::OneDrive(onedrive) => {
+                let client = onedrive_client(onedrive)?;
+                client.get_object(name).map_err(onedrive_to_locator)
             }
             Self::Custom(provider) => provider.read(name).map_err(io_to_locator),
         }
@@ -418,6 +505,24 @@ impl Backend {
                     .get_object_range(name, offset, length)
                     .map_err(webdav_to_locator)
             }
+            Self::Dropbox(dropbox) => {
+                let client = dropbox_client(dropbox)?;
+                client
+                    .get_object_range(name, offset, length)
+                    .map_err(dropbox_to_locator)
+            }
+            Self::GoogleDrive(drive) => {
+                let client = gdrive_client(drive)?;
+                client
+                    .get_object_range(name, offset, length)
+                    .map_err(gdrive_to_locator)
+            }
+            Self::OneDrive(onedrive) => {
+                let client = onedrive_client(onedrive)?;
+                client
+                    .get_object_range(name, offset, length)
+                    .map_err(onedrive_to_locator)
+            }
             Self::Custom(provider) => provider
                 .read_range(name, offset, length)
                 .map_err(io_to_locator),
@@ -442,6 +547,18 @@ impl Backend {
             Self::WebDav(webdav) => {
                 let client = webdav_client(webdav)?;
                 client.head_object(name).map_err(webdav_to_locator)
+            }
+            Self::Dropbox(dropbox) => {
+                let client = dropbox_client(dropbox)?;
+                client.head_object(name).map_err(dropbox_to_locator)
+            }
+            Self::GoogleDrive(drive) => {
+                let client = gdrive_client(drive)?;
+                client.head_object(name).map_err(gdrive_to_locator)
+            }
+            Self::OneDrive(onedrive) => {
+                let client = onedrive_client(onedrive)?;
+                client.head_object(name).map_err(onedrive_to_locator)
             }
             Self::Custom(provider) => provider.length(name).map_err(io_to_locator),
         }
@@ -470,6 +587,18 @@ impl Backend {
                 let client = webdav_client(webdav)?;
                 client.put_object(name, bytes).map_err(webdav_to_locator)
             }
+            Self::Dropbox(dropbox) => {
+                let client = dropbox_client(dropbox)?;
+                client.put_object(name, bytes).map_err(dropbox_to_locator)
+            }
+            Self::GoogleDrive(drive) => {
+                let client = gdrive_client(drive)?;
+                client.put_object(name, bytes).map_err(gdrive_to_locator)
+            }
+            Self::OneDrive(onedrive) => {
+                let client = onedrive_client(onedrive)?;
+                client.put_object(name, bytes).map_err(onedrive_to_locator)
+            }
             Self::Custom(provider) => provider.write(name, bytes).map_err(io_to_locator),
         }
     }
@@ -494,6 +623,18 @@ impl Backend {
             Self::WebDav(webdav) => {
                 let client = webdav_client(webdav)?;
                 client.delete_object(name).map_err(webdav_to_locator)
+            }
+            Self::Dropbox(dropbox) => {
+                let client = dropbox_client(dropbox)?;
+                client.delete_object(name).map_err(dropbox_to_locator)
+            }
+            Self::GoogleDrive(drive) => {
+                let client = gdrive_client(drive)?;
+                client.delete_object(name).map_err(gdrive_to_locator)
+            }
+            Self::OneDrive(onedrive) => {
+                let client = onedrive_client(onedrive)?;
+                client.delete_object(name).map_err(onedrive_to_locator)
             }
             Self::Custom(provider) => provider.delete(name).map_err(io_to_locator),
         }
@@ -543,6 +684,39 @@ impl Backend {
             Self::WebDav(webdav) => {
                 let client = webdav_client(webdav)?;
                 let list = client.list_objects(prefix).map_err(webdav_to_locator)?;
+                Ok(list
+                    .into_iter()
+                    .map(|object| ProviderObject {
+                        name: object.name,
+                        size: object.size,
+                    })
+                    .collect())
+            }
+            Self::Dropbox(dropbox) => {
+                let client = dropbox_client(dropbox)?;
+                let list = client.list_objects(prefix).map_err(dropbox_to_locator)?;
+                Ok(list
+                    .into_iter()
+                    .map(|object| ProviderObject {
+                        name: object.name,
+                        size: object.size,
+                    })
+                    .collect())
+            }
+            Self::GoogleDrive(drive) => {
+                let client = gdrive_client(drive)?;
+                let list = client.list_objects(prefix).map_err(gdrive_to_locator)?;
+                Ok(list
+                    .into_iter()
+                    .map(|object| ProviderObject {
+                        name: object.name,
+                        size: object.size,
+                    })
+                    .collect())
+            }
+            Self::OneDrive(onedrive) => {
+                let client = onedrive_client(onedrive)?;
+                let list = client.list_objects(prefix).map_err(onedrive_to_locator)?;
                 Ok(list
                     .into_iter()
                     .map(|object| ProviderObject {
@@ -757,6 +931,11 @@ impl ProviderRouter {
                     journal: RestoreJournal::open(&vault_dir.join(S3_RESTORE_JOBS_FILE))?,
                 }),
                 ProviderTransport::WebDav(transport) => Backend::WebDav(transport.clone()),
+                ProviderTransport::Dropbox(transport) => Backend::Dropbox(transport.clone()),
+                ProviderTransport::GoogleDrive(transport) => {
+                    Backend::GoogleDrive(transport.clone())
+                }
+                ProviderTransport::OneDrive(transport) => Backend::OneDrive(transport.clone()),
             };
             runtimes.insert(
                 endpoint.id.clone(),
