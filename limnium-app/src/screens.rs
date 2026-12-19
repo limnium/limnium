@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, ClickEvent, ClipboardItem, Context, CursorStyle, Div, FocusHandle,
-    FontWeight, IntoElement, KeyDownEvent, PathBuilder, PathPromptOptions, Rgba, SharedString,
-    Timer, Window,
+    div, point, prelude::*, px, AnyWindowHandle, ClickEvent, ClipboardItem, Context, CursorStyle,
+    Div, FocusHandle, FontWeight, IntoElement, KeyDownEvent, PathBuilder, PathPromptOptions, Rgba,
+    SharedString, Timer, Window,
 };
 
 use crate::drill_ui::ReportFormat;
@@ -137,6 +137,9 @@ pub struct LimniumApp {
     /// Last display pushed to the menu-bar extra / Linux tray; avoids redundant
     /// shim updates when neither status nor progress changed.
     last_status_display: Option<crate::statusbar::StatusDisplay>,
+    /// Root window handle captured on first render; used by the Windows tray
+    /// `Open` action to restore and foreground the app window.
+    window_handle: Option<AnyWindowHandle>,
     /// Settings → Providers setup form state (#90).
     provider_form: ProviderForm,
     provider_editing: bool,
@@ -340,6 +343,7 @@ impl LimniumApp {
             decisions: BTreeMap::new(),
             policy_confirm: false,
             toast: None,
+            window_handle: None,
         };
         if !app.client.offline() && crate::notify::runtime_status().is_active() {
             Self::spawn_alert_poll(cx);
@@ -439,6 +443,10 @@ impl LimniumApp {
     fn dispatch_status_action(&mut self, action: StatusAction, cx: &mut Context<Self>) -> bool {
         match action {
             StatusAction::Open => {
+                #[cfg(target_os = "windows")]
+                if let Some(handle) = self.window_handle {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                }
                 cx.activate(true);
                 false
             }
@@ -10305,23 +10313,16 @@ impl LimniumApp {
     }
 
     /// Settings → Alerts: macOS menu-bar extra / Linux `StatusNotifierItem`
-    /// tray runtime status, the persisted `menu_bar_status` toggle, and
-    /// honest unavailable copy.
+    /// tray / Windows notification-area tray runtime status, the persisted
+    /// `menu_bar_status` toggle, and honest unavailable copy.
     #[allow(clippy::too_many_lines)]
     fn menu_bar_status_row(&mut self, cx: &mut Context<Self>) -> Div {
         use crate::statusbar::{self, RuntimeStatus};
 
         let status = statusbar::runtime_status();
-        let kind = if cfg!(target_os = "linux") {
-            "tray"
-        } else {
-            "menu-bar extra"
-        };
-        let kind_title = if cfg!(target_os = "linux") {
-            "Tray"
-        } else {
-            "Menu-bar extra"
-        };
+        let is_tray = cfg!(any(target_os = "linux", target_os = "windows"));
+        let kind = if is_tray { "tray" } else { "menu-bar extra" };
+        let kind_title = if is_tray { "Tray" } else { "Menu-bar extra" };
         let mut row = div().flex().flex_col().gap_2();
         match &status {
             RuntimeStatus::Active => {
@@ -10393,10 +10394,15 @@ impl LimniumApp {
                         "tray unavailable",
                         "The tray needs a D-Bus session bus and a StatusNotifierItem host (KDE Plasma, XFCE panel, GNOME AppIndicator extension, waybar); this session has none. Pause/Resume scheduled snapshots with `limnium schedule --pause` / `--resume`.".to_string(),
                     )
+                } else if cfg!(target_os = "windows") {
+                    (
+                        "tray unavailable",
+                        "The tray needs the Windows notification area (Explorer shell); this session has none. Pause/Resume scheduled snapshots with `limnium schedule --pause` / `--resume`.".to_string(),
+                    )
                 } else {
                     (
                         "menu-bar extra unavailable",
-                        "The menu-bar extra / tray is macOS-only in this build (GPUI 0.2.2 exposes no Windows tray API); pause/resume scheduled snapshots with `limnium schedule --pause` / `--resume`.".to_string(),
+                        "The menu-bar extra / tray is not available on this platform; pause/resume scheduled snapshots with `limnium schedule --pause` / `--resume`.".to_string(),
                     )
                 };
                 row = row
@@ -11060,6 +11066,9 @@ impl LimniumApp {
 
 impl Render for LimniumApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.window_handle.is_none() {
+            self.window_handle = Some(window.window_handle());
+        }
         // The shell root is the keyboard-focus fallback: make sure some
         // live element owns focus so app shortcuts always dispatch.
         if window.focused(cx).is_none() {

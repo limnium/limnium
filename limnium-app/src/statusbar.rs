@@ -15,10 +15,14 @@
 //! `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` D-Bus service
 //! (`crate::tray`) on a background thread; it is active only when a session
 //! bus and a `StatusNotifierItem` host are present and is a graceful no-op
-//! otherwise. Other platforms compile the unavailable stub.
+//! otherwise. On Windows the same model is served through the Win32
+//! notification area (`Shell_NotifyIconW` + `TrackPopupMenu` in
+//! `crate::win_tray`) on a background message thread and degrades to a
+//! graceful no-op without an Explorer shell. Other platforms compile the
+//! unavailable stub.
 //!
-//! Menu clicks enqueue action codes in the shim (or the Linux tray queue);
-//! the app polls them about once a second and maps them to
+//! Menu clicks enqueue action codes in the shim (or the Linux/Windows tray
+//! queue); the app polls them about once a second and maps them to
 //! [`StatusAction`]. [`display_for`] is the pure derivation from
 //! `VaultStatus` to the title, status line, progress line, tooltip, and
 //! state flags; [`drain_actions`] bounds how many actions one poll consumes.
@@ -267,7 +271,13 @@ fn unavailable_summary() -> String {
         .to_string()
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+fn unavailable_summary() -> String {
+    "System tray is unavailable — it needs the Windows notification area (Explorer shell); `limnium schedule --pause`/`--resume` stays available in the CLI"
+        .to_string()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn unavailable_summary() -> String {
     "Menu-bar extra is not embedded in this build — it needs the packaged Limnium.app on macOS; `limnium schedule --pause`/`--resume` stays available in the CLI"
         .to_string()
@@ -283,7 +293,12 @@ fn failed_summary(error: &str) -> String {
     format!("System tray unavailable — {error}")
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+fn failed_summary(error: &str) -> String {
+    format!("System tray unavailable — {error}")
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn failed_summary(error: &str) -> String {
     format!("Menu-bar extra unavailable — {error}")
 }
@@ -300,7 +315,13 @@ fn active_summary() -> String {
         .to_string()
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+fn active_summary() -> String {
+    "System tray active — status, Open Limnium, Back Up Now, and Pause/Resume in the Windows notification area"
+        .to_string()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn active_summary() -> String {
     "Menu-bar extra active — status, Open Limnium, Back Up Now, and Pause/Resume in the macOS menu bar"
         .to_string()
@@ -312,7 +333,13 @@ fn unavailable_error() -> String {
         .to_string()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+fn unavailable_error() -> String {
+    "system tray runtime is unavailable (needs the Windows notification area / Explorer shell)"
+        .to_string()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn unavailable_error() -> String {
     "menu-bar extra runtime is not embedded in this build".to_string()
 }
@@ -322,7 +349,12 @@ fn failed_error(error: &str) -> String {
     format!("system tray runtime failed: {error}")
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+fn failed_error(error: &str) -> String {
+    format!("system tray runtime failed: {error}")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn failed_error(error: &str) -> String {
     format!("menu-bar extra runtime failed: {error}")
 }
@@ -374,7 +406,15 @@ fn probe_state() -> State {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+fn probe_state() -> State {
+    match crate::win_tray::start() {
+        crate::win_tray::StartResult::Active(runtime) => State::Active(StatusRuntime::new(runtime)),
+        crate::win_tray::StartResult::Failed(error) => State::Failed(error),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn probe_state() -> State {
     State::Unavailable
 }
@@ -481,15 +521,50 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+// The shared runtime API returns `Result` for every backend; the Windows
+// queue has no error path for `take_action`.
+#[allow(clippy::unnecessary_wraps)]
+mod imp {
+    use super::{StatusAction, StatusDisplay};
+
+    /// Handle to the background Windows notification-area tray thread.
+    pub(crate) struct StatusRuntime {
+        runtime: crate::win_tray::WinTrayRuntime,
+    }
+
+    impl StatusRuntime {
+        pub(crate) fn new(runtime: crate::win_tray::WinTrayRuntime) -> Self {
+            Self { runtime }
+        }
+
+        pub(crate) fn create(&self) -> Result<(), String> {
+            self.runtime.enable(true)
+        }
+
+        pub(crate) fn destroy(&self) -> Result<(), String> {
+            self.runtime.enable(false)
+        }
+
+        pub(crate) fn update(&self, display: &StatusDisplay) -> Result<(), String> {
+            self.runtime.update(display)
+        }
+
+        pub(crate) fn take_action(&self) -> Result<Option<StatusAction>, String> {
+            Ok(self.runtime.take_action())
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[allow(clippy::unused_self, clippy::unnecessary_wraps, dead_code)]
 mod imp {
     use std::path::Path;
 
     use super::{StatusAction, StatusDisplay};
 
-    /// Stub for platforms without a tray backend: Windows keeps the
-    /// in-app status bar and CLI schedule pause.
+    /// Stub for platforms without a tray backend: they keep the in-app
+    /// status bar and CLI schedule pause.
     pub(crate) struct StatusRuntime;
 
     impl StatusRuntime {
@@ -945,7 +1020,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     #[test]
     fn runtime_is_a_graceful_noop_without_bundled_shim() {
         start_runtime();
@@ -997,6 +1072,32 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_runtime_is_a_graceful_noop_without_shell() {
+        start_runtime();
+        // A headless CI session may have no Explorer taskbar; either outcome
+        // must be graceful and never panic. On a desktop shell the test
+        // leaves the tray untouched (no icon is added by tests).
+        match runtime_status() {
+            RuntimeStatus::Unavailable => {
+                let error = set_enabled(true).expect_err("tray is unavailable");
+                assert!(error.contains("tray"), "unexpected enable error: {error}");
+                assert_eq!(take_action(), None, "no queued actions without host");
+            }
+            RuntimeStatus::Failed(error) => {
+                assert!(!error.is_empty(), "failed status carries an error message");
+                let enable_error = set_enabled(true).expect_err("tray is unusable");
+                assert!(
+                    enable_error.contains("system tray runtime failed"),
+                    "unexpected enable error: {enable_error}"
+                );
+                assert_eq!(take_action(), None, "no queued actions");
+            }
+            RuntimeStatus::Active => {}
+        }
+    }
+
     #[test]
     fn status_summaries_describe_fallback_and_active_states() {
         let unavailable = RuntimeStatus::Unavailable.summary();
@@ -1005,7 +1106,12 @@ mod tests {
             unavailable.contains("StatusNotifierItem"),
             "unavailable summary explains the host requirement: {unavailable}"
         );
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        assert!(
+            unavailable.contains("System tray is unavailable"),
+            "unavailable summary explains the host requirement: {unavailable}"
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         assert!(
             unavailable.contains("not embedded"),
             "unavailable summary explains the missing shim: {unavailable}"
@@ -1017,12 +1123,12 @@ mod tests {
             "failed summary carries the error"
         );
         let active = RuntimeStatus::Active.summary();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         assert!(
             active.contains("System tray active"),
             "active summary: {active}"
         );
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         assert!(
             active.contains("Menu-bar extra active"),
             "active summary: {active}"

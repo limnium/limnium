@@ -1,5 +1,6 @@
-//! Client selection: the real daemon over its IPC socket, with the
-//! sample-data client as the offline fallback.
+//! Client selection: the real daemon over its local IPC (Unix-domain
+//! socket on macOS/Linux, named pipe on Windows), with the sample-data
+//! client as the offline fallback.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -30,18 +31,14 @@ impl DaemonClient {
     /// Connect to the daemon for `vault`, if one is running.
     #[must_use]
     pub fn connect(vault: &Path) -> Option<Self> {
-        #[cfg(unix)]
         if ipc::call(vault, &Request::Ping).is_ok() {
             return Some(Self {
                 vault: vault.to_path_buf(),
             });
         }
-        #[cfg(not(unix))]
-        let _ = vault;
         None
     }
 
-    #[cfg(unix)]
     fn call(&self, request: &Request) -> Option<serde_json::Value> {
         ipc::call(&self.vault, request)
             .ok()
@@ -51,7 +48,6 @@ impl DaemonClient {
 
     /// Live consolidation analysis (#28); `None` when the daemon is
     /// unreachable.
-    #[cfg(unix)]
     fn analyze(&self) -> Option<AnalyzeReport> {
         let value = self.call(&Request::Analyze {
             seqs: Vec::new(),
@@ -62,7 +58,6 @@ impl DaemonClient {
 
     /// Fetch a notification-config reply, distinguishing a transport
     /// failure (`None`) from a daemon error (`Some(Err)`).
-    #[cfg(unix)]
     fn notifications_request(
         &self,
         request: &Request,
@@ -78,7 +73,6 @@ impl DaemonClient {
 
     /// Fetch and decode the daemon schedule config, distinguishing a
     /// transport failure (`None`) from a daemon error (`Some(Err)`).
-    #[cfg(unix)]
     fn schedule_request(&self, request: &Request) -> Option<Result<DaemonConfig, String>> {
         let reply = ipc::call(&self.vault, request).ok()?;
         if !reply.ok {
@@ -98,7 +92,6 @@ impl DaemonClient {
     /// Recovered-file count for the Review summary: when a snapshot is
     /// tagged `*recover*`, reconstruct it against the rest and count
     /// files that regained a trusted path (`Known` + `Inferred`).
-    #[cfg(unix)]
     fn recovered_files_with_path(&self) -> u64 {
         let snapshots = self.snapshots();
         let Some(recovered) = snapshots
@@ -136,7 +129,6 @@ impl DaemonClient {
     /// Send one request and return the daemon's result value, keeping a
     /// transport failure (`None`) distinct from a daemon error
     /// (`Some(Err)`) (#113, #112).
-    #[cfg(unix)]
     fn request_value(&self, request: &Request) -> Option<Result<serde_json::Value, String>> {
         let reply = ipc::call(&self.vault, request).ok()?;
         if !reply.ok {
@@ -150,7 +142,6 @@ impl DaemonClient {
 
 impl VaultClient for DaemonClient {
     fn status(&self) -> VaultStatus {
-        #[cfg(unix)]
         if let Some(value) = self.call(&Request::Status) {
             let dir = value["dir"].as_str().unwrap_or("").to_string();
             let latest = &value["latest"];
@@ -212,7 +203,6 @@ impl VaultClient for DaemonClient {
     }
 
     fn snapshots(&self) -> Vec<SnapshotEntry> {
-        #[cfg(unix)]
         if let Some(value) = self.call(&Request::Snapshots) {
             if let Ok(list) = serde_json::from_value(value) {
                 return list;
@@ -222,7 +212,6 @@ impl VaultClient for DaemonClient {
     }
 
     fn file_versions(&self, path: &str) -> Vec<FileVersion> {
-        #[cfg(unix)]
         if let Some(value) = self.call(&Request::FileVersions {
             path: path.to_string(),
         }) {
@@ -234,7 +223,6 @@ impl VaultClient for DaemonClient {
     }
 
     fn snapshot_tree(&self) -> FileNode {
-        #[cfg(unix)]
         {
             let latest = self.snapshots().last().map_or(0, |s| s.seq);
             if let Some(value) = self.call(&Request::Tree { seq: latest }) {
@@ -253,7 +241,6 @@ impl VaultClient for DaemonClient {
     }
 
     fn review_summary(&self) -> ReviewSummary {
-        #[cfg(unix)]
         if let Some(report) = self.analyze() {
             let similar_bytes = report
                 .near_clusters
@@ -277,7 +264,6 @@ impl VaultClient for DaemonClient {
     }
 
     fn review_clusters(&self) -> Vec<ReviewCluster> {
-        #[cfg(unix)]
         if let Some(report) = self.analyze() {
             return report
                 .near_clusters
@@ -326,7 +312,6 @@ impl VaultClient for DaemonClient {
     }
 
     fn costs(&self) -> Costs {
-        #[cfg(unix)]
         if let Some(value) = self.call(&Request::Costs) {
             if let Ok(report) = serde_json::from_value::<limnium_core::CostsReport>(value) {
                 return costs_from_report(&report);
@@ -336,7 +321,6 @@ impl VaultClient for DaemonClient {
     }
 
     fn restore_listing(&self, snapshot_id: u64) -> RestoreListing {
-        #[cfg(unix)]
         if let Some(value) = self.call(&Request::RestoreListing { seq: snapshot_id }) {
             if let Ok(report) = serde_json::from_value::<limnium_core::RestoreListingReport>(value)
             {
@@ -364,7 +348,6 @@ impl VaultClient for DaemonClient {
     }
 
     fn restore(&self, seq: u64, path: Option<&str>, to: &Path, overwrite: bool) -> Option<String> {
-        #[cfg(unix)]
         {
             let request = Request::Restore {
                 seq,
@@ -388,15 +371,9 @@ impl VaultClient for DaemonClient {
                 ))
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (seq, path, to, overwrite);
-            None
-        }
     }
 
     fn apply_merge(&self, policy: Policy, to: &Path) -> Option<String> {
-        #[cfg(unix)]
         {
             let policy = match policy {
                 Policy::NewestWins => "newest-wins",
@@ -429,15 +406,9 @@ impl VaultClient for DaemonClient {
                 ))
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (policy, to);
-            None
-        }
     }
 
     fn settings(&self) -> Settings {
-        #[cfg(unix)]
         if let Some(status) = self.call(&Request::Status) {
             let vault_path = status["dir"].as_str().unwrap_or("").to_string();
             let encryption_profile = status["vault_config"]["encryption_profile"]
@@ -473,7 +444,6 @@ impl VaultClient for DaemonClient {
     }
 
     fn trigger_backup(&self) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let reply = ipc::call(&self.vault, &Request::Backup).ok()?;
             Some(if reply.ok {
@@ -485,14 +455,9 @@ impl VaultClient for DaemonClient {
                 ))
             })
         }
-        #[cfg(not(unix))]
-        {
-            None
-        }
     }
 
     fn set_schedule_paused(&self, paused: bool) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let reply = ipc::call(&self.vault, &Request::PauseSchedule { paused }).ok()?;
             Some(if reply.ok {
@@ -518,15 +483,9 @@ impl VaultClient for DaemonClient {
                 ))
             })
         }
-        #[cfg(not(unix))]
-        {
-            let _ = paused;
-            None
-        }
     }
 
     fn set_rpo(&self, rpo_secs: u64) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let request = Request::ScheduleSet {
                 rpo_secs: Some(rpo_secs),
@@ -545,15 +504,9 @@ impl VaultClient for DaemonClient {
                 Err(error) => Some(Outcome::failed(format!("set RPO failed: {error}"))),
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = rpo_secs;
-            None
-        }
     }
 
     fn add_source(&self, path: &str) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let expanded = crate::model::expand_home(path, crate::model::home_dir().as_deref());
             let request = Request::ScheduleSet {
@@ -583,15 +536,9 @@ impl VaultClient for DaemonClient {
                 Err(error) => Some(Outcome::failed(format!("add source failed: {error}"))),
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            None
-        }
     }
 
     fn remove_source(&self, path: &str) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let expanded = crate::model::expand_home(path, crate::model::home_dir().as_deref());
             let request = Request::ScheduleSet {
@@ -610,18 +557,12 @@ impl VaultClient for DaemonClient {
                 Err(error) => Some(Outcome::failed(format!("remove source failed: {error}"))),
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            None
-        }
     }
 
     fn search(
         &self,
         query: &limnium_core::search::SearchQuery,
     ) -> Option<Result<limnium_core::search::SearchReport, String>> {
-        #[cfg(unix)]
         {
             let value = self.request_value(&Request::Search {
                 query: Box::new(query.clone()),
@@ -631,11 +572,6 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed search reply: {error}"))
             }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = query;
-            None
-        }
     }
 
     fn path_history(
@@ -644,7 +580,6 @@ impl VaultClient for DaemonClient {
         source: Option<&str>,
         tag: Option<&str>,
     ) -> Option<Result<limnium_core::search::PathHistoryReport, String>> {
-        #[cfg(unix)]
         {
             let value = self.request_value(&Request::PathHistory {
                 path: path.to_string(),
@@ -656,11 +591,6 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed path history reply: {error}"))
             }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (path, source, tag);
-            None
-        }
     }
 
     fn diff(
@@ -669,7 +599,6 @@ impl VaultClient for DaemonClient {
         to: u64,
         path: Option<&str>,
     ) -> Option<Result<limnium_core::DiffReport, String>> {
-        #[cfg(unix)]
         {
             let value = self.request_value(&Request::Diff {
                 from,
@@ -681,11 +610,6 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed diff reply: {error}"))
             }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (from, to, path);
-            None
-        }
     }
 
     fn restore_version(
@@ -695,7 +619,6 @@ impl VaultClient for DaemonClient {
         to: &Path,
         overwrite: bool,
     ) -> Option<Result<String, String>> {
-        #[cfg(unix)]
         {
             let request = Request::Restore {
                 seq,
@@ -713,18 +636,12 @@ impl VaultClient for DaemonClient {
                 Err(error) => Err(format!("restore failed: {error}")),
             })
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (seq, path, to, overwrite);
-            None
-        }
     }
 
     fn run_drill(
         &self,
         request: &DrillRequest,
     ) -> Option<Result<limnium_core::DrillReport, String>> {
-        #[cfg(unix)]
         {
             let value = self.request_value(&Request::Drill {
                 seq: request.seq,
@@ -738,18 +655,12 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed drill reply: {error}"))
             }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = request;
-            None
-        }
     }
 
     fn space_scan(
         &self,
         request: &SpaceScanRequest,
     ) -> Option<Result<limnium_core::space::SpaceScanReport, String>> {
-        #[cfg(unix)]
         {
             let value = self.request_value(&Request::SpaceScan {
                 path: request.path.clone(),
@@ -763,11 +674,6 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed space scan reply: {error}"))
             }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = request;
-            None
-        }
     }
 
     fn space_history(
@@ -775,7 +681,6 @@ impl VaultClient for DaemonClient {
         source: Option<&str>,
         limit: Option<usize>,
     ) -> Option<Result<limnium_core::space::HistoryReport, String>> {
-        #[cfg(unix)]
         {
             let value = self.request_value(&Request::SpaceHistory {
                 source: source.map(str::to_string),
@@ -786,11 +691,6 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed space history reply: {error}"))
             }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (source, limit);
-            None
-        }
     }
 
     fn space_diff(
@@ -800,7 +700,6 @@ impl VaultClient for DaemonClient {
         path: Option<&str>,
         top: usize,
     ) -> Option<Result<limnium_core::space::TimeTravelReport, String>> {
-        #[cfg(unix)]
         {
             let value = self.request_value(&Request::SpaceDiff {
                 from,
@@ -813,11 +712,6 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed space diff reply: {error}"))
             }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (from, to, path, top);
-            None
-        }
     }
 
     fn space_snapshot(
@@ -826,7 +720,6 @@ impl VaultClient for DaemonClient {
         summary_depth: Option<usize>,
         top: usize,
     ) -> Option<Result<limnium_core::space::SpaceScanReport, String>> {
-        #[cfg(unix)]
         {
             let value = self.request_value(&Request::SpaceSnapshot {
                 seq,
@@ -838,18 +731,12 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed space snapshot reply: {error}"))
             }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (seq, summary_depth, top);
-            None
-        }
     }
 
     fn space_reclaim(
         &self,
         request: &ReclaimRequest,
     ) -> Option<Result<limnium_core::space::ReclaimReport, String>> {
-        #[cfg(unix)]
         {
             let value = self.request_value(&Request::SpaceReclaim {
                 retention: request.retention.clone(),
@@ -866,18 +753,12 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed reclaim simulation reply: {error}"))
             }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = request;
-            None
-        }
     }
 
     fn space_cleanup_plan(
         &self,
         request: &SpaceCleanupPlanRequest,
     ) -> Option<Result<limnium_core::space::CleanupPlan, String>> {
-        #[cfg(unix)]
         {
             let value = self.request_value(&Request::SpaceCleanupPlan {
                 source: request.source.clone(),
@@ -893,18 +774,12 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed cleanup plan reply: {error}"))
             }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = request;
-            None
-        }
     }
 
     fn duplicates_cleanup_plan(
         &self,
         request: &DuplicatesCleanupPlanRequest,
     ) -> Option<Result<DuplicatesCleanupOutcome, String>> {
-        #[cfg(unix)]
         {
             let scan = &request.scan;
             let value = self.request_value(&Request::DuplicatesCleanupPlan {
@@ -927,18 +802,12 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed duplicates cleanup plan reply: {error}"))
             }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = request;
-            None
-        }
     }
 
     fn space_cleanup_execute(
         &self,
         request: &SpaceCleanupExecuteRequest,
     ) -> Option<Result<limnium_core::space::CleanupExecuteReport, String>> {
-        #[cfg(unix)]
         {
             let value = self.request_value(&Request::SpaceCleanupExecute {
                 plan: request.plan.clone(),
@@ -951,18 +820,12 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed cleanup execute reply: {error}"))
             }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = request;
-            None
-        }
     }
 
     fn space_cleanup_undo(
         &self,
         request: &SpaceCleanupUndoRequest,
     ) -> Option<Result<CleanupUndoReport, String>> {
-        #[cfg(unix)]
         {
             let value = self.request_value(&Request::SpaceCleanupUndo {
                 plan: request.plan.clone(),
@@ -975,18 +838,12 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed cleanup undo reply: {error}"))
             }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = request;
-            None
-        }
     }
 
     fn duplicates_scan(
         &self,
         request: &DuplicatesScanRequest,
     ) -> Option<Result<limnium_core::duplicates::DuplicateReport, String>> {
-        #[cfg(unix)]
         {
             let value = self.request_value(&Request::DuplicatesScan {
                 paths: request.paths.clone(),
@@ -1009,11 +866,6 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed duplicates scan reply: {error}"))
             }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = request;
-            None
-        }
     }
 
     fn offline(&self) -> bool {
@@ -1021,7 +873,6 @@ impl VaultClient for DaemonClient {
     }
 
     fn notifications(&self) -> NotificationView {
-        #[cfg(unix)]
         if let Some(value) = self.call(&Request::Notifications) {
             return crate::model::notification_view_from_value(&value);
         }
@@ -1029,7 +880,6 @@ impl VaultClient for DaemonClient {
     }
 
     fn add_webhook(&self, url: &str) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let request = Request::NotificationsSet {
                 add_webhook: Some(limnium_core::notify::WebhookConfig::new(
@@ -1053,15 +903,9 @@ impl VaultClient for DaemonClient {
                 None => None,
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = url;
-            None
-        }
     }
 
     fn remove_webhook(&self, url: &str) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let request = Request::NotificationsSet {
                 add_webhook: None,
@@ -1084,15 +928,9 @@ impl VaultClient for DaemonClient {
                 None => None,
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = url;
-            None
-        }
     }
 
     fn test_notification(&self) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let request = Request::NotifyTest { kind: None };
             match self.notifications_request(&request) {
@@ -1118,14 +956,9 @@ impl VaultClient for DaemonClient {
                 None => None,
             }
         }
-        #[cfg(not(unix))]
-        {
-            None
-        }
     }
 
     fn cancel_backup(&self) -> Option<String> {
-        #[cfg(unix)]
         {
             let reply = ipc::call(&self.vault, &Request::CancelBackup).ok()?;
             if !reply.ok {
@@ -1144,14 +977,9 @@ impl VaultClient for DaemonClient {
                 Some("Nothing in flight — no snapshot to cancel".to_string())
             }
         }
-        #[cfg(not(unix))]
-        {
-            None
-        }
     }
 
     fn policy(&self) -> PolicyInfo {
-        #[cfg(unix)]
         if let Some(value) = self.call(&Request::Policy {
             years: 3,
             growth_bytes: 0,
@@ -1163,7 +991,6 @@ impl VaultClient for DaemonClient {
     }
 
     fn apply_policy(&self) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let reply = ipc::call(
                 &self.vault,
@@ -1192,14 +1019,9 @@ impl VaultClient for DaemonClient {
                 ))
             })
         }
-        #[cfg(not(unix))]
-        {
-            None
-        }
     }
 
     fn reload_policy(&self) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let reply = ipc::call(&self.vault, &Request::PolicyReload).ok()?;
             Some(if reply.ok {
@@ -1215,14 +1037,9 @@ impl VaultClient for DaemonClient {
                 ))
             })
         }
-        #[cfg(not(unix))]
-        {
-            None
-        }
     }
 
     fn providers_view(&self) -> ProvidersView {
-        #[cfg(unix)]
         if let Some(value) = self.call(&Request::ProviderList) {
             return providers_view_from_value(&value);
         }
@@ -1234,7 +1051,6 @@ impl VaultClient for DaemonClient {
         endpoint: &limnium_core::provider_route::ProviderEndpoint,
         allow_archive: bool,
     ) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let request = Request::ProviderSet {
                 endpoint: Box::new(endpoint.clone()),
@@ -1254,15 +1070,9 @@ impl VaultClient for DaemonClient {
                 Err(error) => Some(Outcome::failed(format!("save provider failed: {error}"))),
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (endpoint, allow_archive);
-            None
-        }
     }
 
     fn remove_provider(&self, id: &str) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let request = Request::ProviderRemove { id: id.to_string() };
             match self.request_value(&request)? {
@@ -1278,15 +1088,9 @@ impl VaultClient for DaemonClient {
                 Err(error) => Some(Outcome::failed(format!("remove provider failed: {error}"))),
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = id;
-            None
-        }
     }
 
     fn test_provider(&self, id: &str, write_probe: bool) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let request = Request::ProviderTest {
                 id: id.to_string(),
@@ -1322,15 +1126,9 @@ impl VaultClient for DaemonClient {
                 Err(error) => Some(Outcome::failed(format!("provider test failed: {error}"))),
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (id, write_probe);
-            None
-        }
     }
 
     fn bootstrap_provider(&self, id: &str, create_bucket: bool) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let request = Request::ProviderBootstrap {
                 id: id.to_string(),
@@ -1371,11 +1169,6 @@ impl VaultClient for DaemonClient {
                 ))),
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (id, create_bucket);
-            None
-        }
     }
 
     fn cloud_sync(
@@ -1386,7 +1179,6 @@ impl VaultClient for DaemonClient {
         allow_archive: bool,
         max_objects: Option<usize>,
     ) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let request = Request::CloudSync {
                 providers: providers.to_vec(),
@@ -1442,15 +1234,9 @@ impl VaultClient for DaemonClient {
                 Err(error) => Some(Outcome::failed(format!("cloud sync failed: {error}"))),
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (dry_run, providers, resume, allow_archive, max_objects);
-            None
-        }
     }
 
     fn set_cloud_sync_schedule(&self, update: &CloudSyncScheduleUpdate) -> Option<Outcome> {
-        #[cfg(unix)]
         {
             let request = Request::CloudSyncSchedule {
                 enabled: update.enabled,
@@ -1478,11 +1264,6 @@ impl VaultClient for DaemonClient {
                     "update cloud sync schedule failed: {error}"
                 ))),
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = update;
-            None
         }
     }
 }
@@ -1532,7 +1313,6 @@ pub fn resolve_vault_dir(prefs_vault: Option<&str>) -> PathBuf {
 /// Map the daemon's cost report onto the Costs screen view-model:
 /// every row is (stored bytes × config price) from the vault — no
 /// fabricated constants.
-#[cfg(unix)]
 fn costs_from_report(report: &limnium_core::CostsReport) -> Costs {
     let now_ms = limnium_core::now_ms();
     let last_audit_hours_ago = report
@@ -1560,7 +1340,6 @@ fn costs_from_report(report: &limnium_core::CostsReport) -> Costs {
 }
 
 /// Human "time ago" for listing rows; deterministic, no locale.
-#[cfg(unix)]
 fn relative_ago(unix_ms: u64) -> String {
     let secs = limnium_core::now_ms().saturating_sub(unix_ms) / 1_000;
     match secs {
@@ -1569,5 +1348,36 @@ fn relative_ago(unix_ms: u64) -> String {
         m if m < 3_600 => format!("{} m ago", m / 60),
         h if h < 86_400 => format!("{} h ago", h / 3_600),
         d => format!("{} d ago", d / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-app-client-{}-{name}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn connect_returns_none_without_daemon_and_connect_vault_falls_back_offline() {
+        let dir = temp_dir("connect");
+        assert!(
+            DaemonClient::connect(&dir).is_none(),
+            "no daemon => no live client"
+        );
+        assert!(
+            connect_vault(&dir).offline(),
+            "offline sample client is labelled offline"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

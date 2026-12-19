@@ -1,0 +1,617 @@
+//! Windows notification-area (system tray) backend (#137).
+//!
+//! The pinned GPUI 0.2.2 exposes no tray API on Windows, so the tray is
+//! implemented directly against the Win32 shell: a hidden message window on
+//! a background thread owns one `Shell_NotifyIconW` icon, updates its
+//! tooltip/icon through `NIM_MODIFY`, and opens a Win32 popup menu
+//! (`TrackPopupMenu`) on right-click with the same entries as the macOS
+//! menu-bar extra and the Linux `StatusNotifierItem` tray. Left-clicking the
+//! icon queues `Open`. Every failure (no Explorer shell, `Shell_NotifyIconW`
+//! error, missing window) degrades to a graceful no-op; the pure model
+//! helpers below are compiled and tested on every platform, while the Win32
+//! service is `cfg(windows)` and lives behind the audited `unsafe` boundary
+//! mirroring `limnium-cli/src/pipe.rs` and `limnium-core/src/trash.rs`.
+
+use crate::statusbar::{StatusDisplay, FLAG_AT_RISK, FLAG_OFFLINE};
+use crate::tray::{menu_entries, MenuEntry, MenuEntryKind};
+
+/// Maximum characters kept in the tray tooltip (`NOTIFYICONDATAW::szTip`
+/// holds 128 UTF-16 units including the NUL terminator).
+pub const TOOLTIP_MAX_CHARS: usize = 127;
+
+/// Icon variant drawn for the tray item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayIconKind {
+    /// Healthy / idle vault.
+    Default,
+    /// Vault at risk or behind schedule.
+    Warning,
+    /// Daemon unreachable or icon unavailable.
+    Error,
+}
+
+/// Icon variant derived from the state flags.
+#[must_use]
+pub fn icon_kind(flags: i32) -> TrayIconKind {
+    if flags & FLAG_OFFLINE != 0 {
+        TrayIconKind::Error
+    } else if flags & FLAG_AT_RISK != 0 {
+        TrayIconKind::Warning
+    } else {
+        TrayIconKind::Default
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// One-line tray tooltip: the derived tooltip, falling back to the title
+/// and status line, bounded to [`TOOLTIP_MAX_CHARS`].
+#[must_use]
+pub fn tooltip_text(display: &StatusDisplay) -> String {
+    let full = if display.tooltip.trim().is_empty() {
+        if display.status_line.is_empty() {
+            display.title.clone()
+        } else {
+            format!("{} — {}", display.title, display.status_line)
+        }
+    } else {
+        display.tooltip.clone()
+    };
+    truncate_chars(&full, TOOLTIP_MAX_CHARS)
+}
+
+/// Popup-menu entries to render: invisible entries (the idle progress line)
+/// are dropped and trailing separators are trimmed.
+#[must_use]
+pub fn visible_menu_entries(display: &StatusDisplay) -> Vec<MenuEntry> {
+    let mut entries: Vec<MenuEntry> = menu_entries(display)
+        .into_iter()
+        .filter(|entry| entry.visible)
+        .collect();
+    while entries
+        .last()
+        .is_some_and(|entry| entry.kind == MenuEntryKind::Separator)
+    {
+        entries.pop();
+    }
+    entries
+}
+
+#[cfg(windows)]
+pub(crate) use service::{start, StartResult, WinTrayRuntime};
+
+#[cfg(windows)]
+mod service {
+    #![allow(unsafe_code)]
+    // SAFETY-REVIEWED: this module is the app's single boundary to the
+    // Windows notification-area shell. Every `unsafe` block below is a thin
+    // wrapper around a Win32 call with its pointer/ownership preconditions
+    // documented at the call site: the hidden message window handle is owned
+    // by the tray thread (`PostMessageW` only queues a message), the popup
+    // menu handle is created and destroyed in `show_menu`, and
+    // `NOTIFYICONDATAW` is fully initialized with inline buffers.
+
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::mpsc::{self, Sender};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    use std::time::Duration;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW,
+        PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+        TrackPopupMenu, TranslateMessage, HICON, HMENU, IDI_APPLICATION, IDI_ERROR, IDI_WARNING,
+        MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
+    };
+
+    use crate::statusbar::{StatusAction, StatusDisplay};
+    use crate::tray::{action_for_menu_id, MenuEntryKind};
+
+    use super::{icon_kind, tooltip_text, visible_menu_entries, TrayIconKind};
+
+    const TRAY_WINDOW_CLASS: &str = "LimniumTrayWindow";
+    const TRAY_UID: u32 = 1;
+    const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+    const WM_TRAY_REFRESH: u32 = WM_APP + 2;
+    const READY_TIMEOUT: Duration = Duration::from_secs(2);
+    const MAX_QUEUED_ACTIONS: usize = 32;
+
+    struct Shared {
+        display: Mutex<StatusDisplay>,
+        actions: Mutex<VecDeque<StatusAction>>,
+        enabled: AtomicBool,
+        icon_added: AtomicBool,
+        taskbar_created: AtomicU32,
+    }
+
+    impl Shared {
+        fn new() -> Self {
+            Self {
+                display: Mutex::new(default_display()),
+                actions: Mutex::new(VecDeque::new()),
+                enabled: AtomicBool::new(false),
+                icon_added: AtomicBool::new(false),
+                taskbar_created: AtomicU32::new(0),
+            }
+        }
+
+        fn display(&self) -> StatusDisplay {
+            self.display
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn set_display(&self, next: StatusDisplay) {
+            *self.display.lock().unwrap_or_else(PoisonError::into_inner) = next;
+        }
+
+        fn push_action(&self, action: StatusAction) {
+            let mut actions = self.actions.lock().unwrap_or_else(PoisonError::into_inner);
+            if actions.len() < MAX_QUEUED_ACTIONS {
+                actions.push_back(action);
+            }
+        }
+
+        fn take_action(&self) -> Option<StatusAction> {
+            self.actions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+        }
+
+        fn clear_actions(&self) {
+            self.actions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
+    }
+
+    fn default_display() -> StatusDisplay {
+        StatusDisplay {
+            title: "Limnium".to_string(),
+            status_line: String::new(),
+            progress_line: String::new(),
+            tooltip: "Limnium".to_string(),
+            flags: 0,
+        }
+    }
+
+    static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+
+    /// Handle to the background Windows tray message thread.
+    pub struct WinTrayRuntime {
+        hwnd: isize,
+        shared: Arc<Shared>,
+    }
+
+    /// Outcome of probing for a usable Windows notification area.
+    pub enum StartResult {
+        /// The hidden message window is running on the tray thread.
+        Active(WinTrayRuntime),
+        /// No Explorer shell or the window could not be created.
+        Failed(String),
+    }
+
+    impl WinTrayRuntime {
+        /// Create or destroy the tray icon (idempotent).
+        pub(crate) fn enable(&self, enabled: bool) -> Result<(), String> {
+            if !enabled {
+                self.shared.clear_actions();
+            }
+            self.shared.enabled.store(enabled, Ordering::Relaxed);
+            post_refresh(self.hwnd)
+        }
+
+        /// Push one display to the tray icon's tooltip and menu state.
+        pub(crate) fn update(&self, display: &StatusDisplay) -> Result<(), String> {
+            self.shared.set_display(display.clone());
+            post_refresh(self.hwnd)
+        }
+
+        /// Pop the next queued tray action, if any.
+        pub(crate) fn take_action(&self) -> Option<StatusAction> {
+            self.shared.take_action()
+        }
+    }
+
+    fn post_refresh(hwnd: isize) -> Result<(), String> {
+        // SAFETY: `hwnd` is the hidden message window created by the tray
+        // thread and valid until the process exits; `PostMessageW` only
+        // queues a message and does not dereference user pointers.
+        unsafe {
+            PostMessageW(
+                HWND(hwnd as *mut core::ffi::c_void),
+                WM_TRAY_REFRESH,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        }
+        .map_err(|error| format!("tray window is unavailable: {error}"))
+    }
+
+    /// Probe for the Explorer shell and start the background tray thread.
+    pub(crate) fn start() -> StartResult {
+        let shared = Arc::new(Shared::new());
+        if SHARED.set(Arc::clone(&shared)).is_err() {
+            return StartResult::Failed("Windows tray runtime is already running".to_string());
+        }
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let thread_shared = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("limnium-win-tray".to_string())
+            .spawn(move || service_main(&thread_shared, &ready_tx));
+        if let Err(error) = spawned {
+            return StartResult::Failed(format!("cannot start tray thread: {error}"));
+        }
+        match ready_rx.recv_timeout(READY_TIMEOUT) {
+            Ok(Ok(hwnd)) => StartResult::Active(WinTrayRuntime { hwnd, shared }),
+            Ok(Err(error)) => StartResult::Failed(error),
+            Err(_) => StartResult::Failed("tray thread did not report readiness".to_string()),
+        }
+    }
+
+    fn service_main(shared: &Arc<Shared>, ready: &Sender<Result<isize, String>>) {
+        match create_window(shared) {
+            Ok(hwnd) => {
+                let _ = ready.send(Ok(hwnd.0 as isize));
+                message_loop(hwnd, shared);
+            }
+            Err(error) => {
+                let _ = ready.send(Err(error));
+            }
+        }
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn create_window(shared: &Shared) -> Result<HWND, String> {
+        let shell_class = wide("Shell_TrayWnd");
+        // SAFETY: `shell_class` is a NUL-terminated UTF-16 buffer alive for
+        // the call; a failed lookup means no Explorer taskbar is present.
+        if unsafe { FindWindowW(PCWSTR(shell_class.as_ptr()), PCWSTR::null()) }.is_err() {
+            return Err("no Windows taskbar (Explorer shell) is running".to_string());
+        }
+        let taskbar_created = wide("TaskbarCreated");
+        // SAFETY: `taskbar_created` is a NUL-terminated UTF-16 string for the
+        // duration of the call.
+        let taskbar_message = unsafe { RegisterWindowMessageW(PCWSTR(taskbar_created.as_ptr())) };
+        shared
+            .taskbar_created
+            .store(taskbar_message, Ordering::Relaxed);
+
+        // SAFETY: a null module name requests the current process module
+        // handle and takes no pointers.
+        let module = unsafe { GetModuleHandleW(PCWSTR::null()) }
+            .map_err(|error| format!("GetModuleHandleW failed: {error}"))?;
+        let instance = HINSTANCE(module.0);
+        let class_name = wide(TRAY_WINDOW_CLASS);
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: instance,
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        // SAFETY: `class` is fully initialized with a live NUL-terminated
+        // class name and a valid window procedure.
+        let atom = unsafe { RegisterClassExW(&raw const class) };
+        if atom == 0 {
+            let error = std::io::Error::last_os_error();
+            // ERROR_CLASS_ALREADY_EXISTS (1410): reuse the existing class.
+            if error.raw_os_error() != Some(1410) {
+                return Err(format!("RegisterClassExW failed: {error}"));
+            }
+        }
+        let title = wide("Limnium");
+        // SAFETY: class/title are live NUL-terminated UTF-16 buffers,
+        // `instance` matches the registered class, and the window is created
+        // without WS_VISIBLE so it stays hidden.
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                HWND::default(),
+                HMENU::default(),
+                instance,
+                None,
+            )
+        }
+        .map_err(|error| format!("CreateWindowExW failed: {error}"))
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let Some(shared) = SHARED.get() else {
+            // SAFETY: forwarding the received window message to the default
+            // window procedure with unchanged parameters.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        };
+        match msg {
+            WM_TRAY_CALLBACK => {
+                handle_callback(hwnd, lparam.0 as u32, shared);
+                LRESULT(0)
+            }
+            WM_TRAY_REFRESH => {
+                sync_icon(hwnd, shared);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                // SAFETY: PostQuitMessage has no pointer preconditions.
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            _ if msg != 0 && msg == shared.taskbar_created.load(Ordering::Relaxed) => {
+                // Explorer restarted: re-add the icon on the next sync.
+                shared.icon_added.store(false, Ordering::Relaxed);
+                sync_icon(hwnd, shared);
+                LRESULT(0)
+            }
+            _ => {
+                // SAFETY: forwarding the received window message to the
+                // default window procedure with unchanged parameters.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+    }
+
+    fn handle_callback(hwnd: HWND, event: u32, shared: &Shared) {
+        match event {
+            WM_LBUTTONUP | WM_LBUTTONDBLCLK => shared.push_action(StatusAction::Open),
+            WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd, shared),
+            _ => {}
+        }
+    }
+
+    fn show_menu(hwnd: HWND, shared: &Shared) {
+        let display = shared.display();
+        let mut point = POINT::default();
+        // SAFETY: GetCursorPos writes one POINT and has no other
+        // preconditions.
+        let _ = unsafe { GetCursorPos(&raw mut point) };
+        // SAFETY: CreatePopupMenu takes no pointers and returns a live menu
+        // handle or an error.
+        let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        for entry in visible_menu_entries(&display) {
+            if entry.kind == MenuEntryKind::Separator {
+                // SAFETY: `menu` is the live popup menu handle; separator
+                // entries take no string pointer.
+                let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+                continue;
+            }
+            let label = wide(&entry.label);
+            let flags = if entry.enabled {
+                MF_STRING
+            } else {
+                MF_STRING | MF_DISABLED | MF_GRAYED
+            };
+            // SAFETY: `label` is a live NUL-terminated UTF-16 string for the
+            // call and `menu` is a live menu handle.
+            let _ = unsafe { AppendMenuW(menu, flags, entry.id as usize, PCWSTR(label.as_ptr())) };
+        }
+        // SAFETY: `hwnd` is our hidden window; making it foreground lets the
+        // popup dismiss when the user clicks elsewhere.
+        let _ = unsafe { SetForegroundWindow(hwnd) };
+        // SAFETY: `menu` is the live popup menu built above, `hwnd` is our
+        // window, and `point` was filled by GetCursorPos.
+        let selected = unsafe {
+            TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+                point.x,
+                point.y,
+                0,
+                hwnd,
+                None,
+            )
+        };
+        // SAFETY: queues a no-op message to our own window; all inputs are
+        // valid handles/values.
+        let _ = unsafe { PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0)) };
+        // SAFETY: `menu` was created by CreatePopupMenu and is not used
+        // after this call.
+        let _ = unsafe { DestroyMenu(menu) };
+        // With TPM_RETURNCMD, the BOOL result carries the selected id.
+        if let Some(action) = action_for_menu_id(selected.0) {
+            shared.push_action(action);
+        }
+    }
+
+    fn sync_icon(hwnd: HWND, shared: &Shared) {
+        let wanted = shared.enabled.load(Ordering::Relaxed);
+        let added = shared.icon_added.load(Ordering::Relaxed);
+        if wanted {
+            let data = notify_data(hwnd, &shared.display());
+            let op = if added { NIM_MODIFY } else { NIM_ADD };
+            // SAFETY: `data` is a fully initialized NOTIFYICONDATAW with a
+            // live hWnd and inline fixed-size buffers; Shell_NotifyIconW only
+            // reads it.
+            let ok = unsafe { Shell_NotifyIconW(op, &raw const data) }.as_bool();
+            if ok && !added {
+                shared.icon_added.store(true, Ordering::Relaxed);
+            }
+        } else if added {
+            let data = notify_data(hwnd, &shared.display());
+            // SAFETY: same as above; NIM_DELETE removes our own
+            // notification-area icon.
+            let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const data) };
+            shared.icon_added.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn notify_data(hwnd: HWND, display: &StatusDisplay) -> NOTIFYICONDATAW {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_UID,
+            ..Default::default()
+        };
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.uCallbackMessage = WM_TRAY_CALLBACK;
+        data.hIcon = load_icon(icon_kind(display.flags));
+        let tooltip: Vec<u16> = tooltip_text(display).encode_utf16().collect();
+        let len = tooltip.len().min(data.szTip.len() - 1);
+        data.szTip[..len].copy_from_slice(&tooltip[..len]);
+        data
+    }
+
+    fn load_icon(kind: TrayIconKind) -> HICON {
+        let resource = match kind {
+            TrayIconKind::Default => IDI_APPLICATION,
+            TrayIconKind::Warning => IDI_WARNING,
+            TrayIconKind::Error => IDI_ERROR,
+        };
+        // SAFETY: a null instance selects the shared system icon and the
+        // resource id is one of the documented IDI_* constants; the handle
+        // is a shared system icon and is never destroyed by us.
+        unsafe { LoadIconW(HINSTANCE::default(), resource) }.unwrap_or_default()
+    }
+
+    fn message_loop(hwnd: HWND, shared: &Shared) {
+        let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+        loop {
+            // SAFETY: `msg` is a valid out-pointer and `hwnd` is our own
+            // window; GetMessageW blocks until a message arrives
+            // (0 = WM_QUIT, -1 = error).
+            let status = unsafe { GetMessageW(&raw mut msg, hwnd, 0, 0) };
+            if status.0 <= 0 {
+                break;
+            }
+            // SAFETY: GetMessageW succeeded and initialized `msg`.
+            unsafe {
+                let _ = TranslateMessage(&raw const msg);
+                DispatchMessageW(&raw const msg);
+            }
+        }
+        if shared.icon_added.load(Ordering::Relaxed) {
+            let data = notify_data(hwnd, &shared.display());
+            // SAFETY: removes our notification-area icon before the thread
+            // ends; `data` is initialized as in `sync_icon`.
+            let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const data) };
+            shared.icon_added.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::statusbar::{FLAG_AT_RISK, FLAG_BACKING_UP, FLAG_OFFLINE, FLAG_PAUSED};
+    use crate::tray::{
+        MENU_ID_BACKUP_NOW, MENU_ID_OPEN, MENU_ID_PROGRESS, MENU_ID_STATUS, MENU_ID_TOGGLE_PAUSE,
+    };
+
+    fn display(flags: i32) -> StatusDisplay {
+        StatusDisplay {
+            title: "Limnium".to_string(),
+            status_line: "Protected · last snapshot 4 m ago".to_string(),
+            progress_line: String::new(),
+            tooltip: "Limnium — Protected".to_string(),
+            flags,
+        }
+    }
+
+    #[test]
+    fn icon_kind_maps_state_flags() {
+        assert_eq!(icon_kind(0), TrayIconKind::Default);
+        assert_eq!(icon_kind(FLAG_AT_RISK), TrayIconKind::Warning);
+        assert_eq!(icon_kind(FLAG_OFFLINE), TrayIconKind::Error);
+        assert_eq!(
+            icon_kind(FLAG_OFFLINE | FLAG_AT_RISK),
+            TrayIconKind::Error,
+            "offline wins over at-risk"
+        );
+    }
+
+    #[test]
+    fn tooltip_text_is_bounded_and_falls_back() {
+        let mut status = display(0);
+        assert_eq!(tooltip_text(&status), "Limnium — Protected");
+        status.tooltip = "x".repeat(500);
+        let bounded = tooltip_text(&status);
+        assert_eq!(
+            bounded.chars().count(),
+            TOOLTIP_MAX_CHARS,
+            "tooltip fits NOTIFYICONDATAW::szTip"
+        );
+        assert!(bounded.ends_with('…'), "truncated tooltip is marked");
+
+        let mut fallback = display(0);
+        fallback.tooltip.clear();
+        assert_eq!(
+            tooltip_text(&fallback),
+            "Limnium — Protected · last snapshot 4 m ago"
+        );
+        fallback.status_line.clear();
+        assert_eq!(tooltip_text(&fallback), "Limnium");
+    }
+
+    #[test]
+    fn visible_menu_entries_drops_hidden_progress_and_trailing_separator() {
+        let idle = display(0);
+        let entries = visible_menu_entries(&idle);
+        let ids: Vec<i32> = entries.iter().map(|entry| entry.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                MENU_ID_STATUS,
+                MENU_ID_OPEN,
+                MENU_ID_BACKUP_NOW,
+                MENU_ID_TOGGLE_PAUSE
+            ],
+            "idle menu hides progress and trims the trailing separator"
+        );
+
+        let mut backing_up = display(FLAG_BACKING_UP | FLAG_PAUSED);
+        backing_up.progress_line = "Backing up · 4 / 10 files".to_string();
+        let entries = visible_menu_entries(&backing_up);
+        let ids: Vec<i32> = entries.iter().map(|entry| entry.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                MENU_ID_STATUS,
+                MENU_ID_OPEN,
+                MENU_ID_BACKUP_NOW,
+                MENU_ID_TOGGLE_PAUSE,
+                crate::tray::MENU_ID_SEPARATOR,
+                MENU_ID_PROGRESS
+            ],
+            "backing up shows the separator and progress line"
+        );
+        let progress = entries.last().expect("progress entry");
+        assert_eq!(progress.label, "Backing up · 4 / 10 files");
+        assert!(!progress.enabled, "progress line is disabled");
+    }
+}
