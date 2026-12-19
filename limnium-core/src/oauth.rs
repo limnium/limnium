@@ -285,6 +285,7 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn restrict_permissions(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {

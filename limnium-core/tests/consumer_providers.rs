@@ -1178,7 +1178,8 @@ fn consumer_provider_configs_store_references_only_and_redact() {
     config.validate().expect("valid references");
     config.save(&dir).expect("save config");
     let text = std::fs::read_to_string(dir.join("providers.json")).expect("read");
-    assert!(text.contains(&token_ref), "{text}");
+    let escaped_ref = serde_json::to_string(&token_ref).expect("json");
+    assert!(text.contains(escaped_ref.trim_matches('"')), "{text}");
     assert!(!text.contains("SECRET-ACCESS-VALUE"), "{text}");
     assert!(!text.contains("SECRET-REFRESH-VALUE"), "{text}");
 
