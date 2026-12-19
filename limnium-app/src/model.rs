@@ -22,6 +22,10 @@ use limnium_core::s3::{
     DEFAULT_RETRY_DELAY_MS as S3_DEFAULT_RETRY_DELAY_MS,
 };
 use limnium_core::search::{PathHistoryReport, SearchQuery, SearchReport};
+use limnium_core::sftp::{
+    SftpTransport, DEFAULT_MAX_ATTEMPTS as SFTP_DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_PORT as SFTP_DEFAULT_PORT, DEFAULT_RETRY_DELAY_MS as SFTP_DEFAULT_RETRY_DELAY_MS,
+};
 use limnium_core::space::{
     CleanupCandidate, CleanupExecuteReport, CleanupPlan, HistoryReport, ReclaimReport,
     SpaceScanReport, TimeTravelReport,
@@ -645,10 +649,11 @@ pub enum ProviderKind {
     Dropbox,
     GoogleDrive,
     OneDrive,
+    Sftp,
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 7] = [
+    pub const ALL: [ProviderKind; 8] = [
         ProviderKind::LocalDir,
         ProviderKind::Http,
         ProviderKind::S3,
@@ -656,6 +661,7 @@ impl ProviderKind {
         ProviderKind::Dropbox,
         ProviderKind::GoogleDrive,
         ProviderKind::OneDrive,
+        ProviderKind::Sftp,
     ];
 
     #[must_use]
@@ -668,6 +674,7 @@ impl ProviderKind {
             ProviderKind::Dropbox => "Dropbox",
             ProviderKind::GoogleDrive => "Google Drive",
             ProviderKind::OneDrive => "OneDrive",
+            ProviderKind::Sftp => "SFTP",
         }
     }
 
@@ -681,6 +688,7 @@ impl ProviderKind {
             ProviderKind::Dropbox => "dropbox",
             ProviderKind::GoogleDrive => "google-drive",
             ProviderKind::OneDrive => "onedrive",
+            ProviderKind::Sftp => "sftp",
         }
     }
 }
@@ -706,6 +714,14 @@ pub enum ProviderField {
     TokenRef,
     ClientId,
     ClientSecretRef,
+    SftpHost,
+    SftpPort,
+    SftpUsername,
+    SftpPasswordRef,
+    SftpKeyRef,
+    SftpKeyPassphraseRef,
+    SftpHostKeyFingerprint,
+    SftpKnownHostsRef,
     LatencyMs,
 }
 
@@ -736,6 +752,23 @@ pub struct ProviderForm {
     pub client_id: String,
     /// OAuth client-secret reference (`env:VAR` or `file:PATH`).
     pub client_secret_ref: String,
+    /// SFTP host name or IP address.
+    pub sftp_host: String,
+    /// SFTP port (default 22).
+    pub sftp_port: String,
+    /// SFTP user name.
+    pub sftp_username: String,
+    /// SFTP password reference (`env:VAR` or `file:PATH`), never a raw
+    /// password.
+    pub sftp_password_ref: String,
+    /// SFTP Ed25519 private key reference (`env:VAR` or `file:PATH`).
+    pub sftp_key_ref: String,
+    /// SFTP private key passphrase reference (`env:VAR` or `file:PATH`).
+    pub sftp_key_passphrase_ref: String,
+    /// Expected SFTP host key fingerprint (`SHA256:<base64>`).
+    pub sftp_host_key_fingerprint: String,
+    /// SFTP known_hosts reference (`env:VAR` or `file:PATH`).
+    pub sftp_known_hosts_ref: String,
     pub latency_ms: String,
     /// `default` (empty), `hot`, `warm`, or `cold`.
     pub storage_class: String,
@@ -765,6 +798,14 @@ impl Default for ProviderForm {
             token_ref: String::new(),
             client_id: String::new(),
             client_secret_ref: String::new(),
+            sftp_host: String::new(),
+            sftp_port: SFTP_DEFAULT_PORT.to_string(),
+            sftp_username: String::new(),
+            sftp_password_ref: String::new(),
+            sftp_key_ref: String::new(),
+            sftp_key_passphrase_ref: String::new(),
+            sftp_host_key_fingerprint: String::new(),
+            sftp_known_hosts_ref: String::new(),
             latency_ms: "0".to_string(),
             storage_class: String::new(),
             allow_archive: false,
@@ -793,6 +834,14 @@ impl ProviderForm {
             ProviderField::TokenRef => &self.token_ref,
             ProviderField::ClientId => &self.client_id,
             ProviderField::ClientSecretRef => &self.client_secret_ref,
+            ProviderField::SftpHost => &self.sftp_host,
+            ProviderField::SftpPort => &self.sftp_port,
+            ProviderField::SftpUsername => &self.sftp_username,
+            ProviderField::SftpPasswordRef => &self.sftp_password_ref,
+            ProviderField::SftpKeyRef => &self.sftp_key_ref,
+            ProviderField::SftpKeyPassphraseRef => &self.sftp_key_passphrase_ref,
+            ProviderField::SftpHostKeyFingerprint => &self.sftp_host_key_fingerprint,
+            ProviderField::SftpKnownHostsRef => &self.sftp_known_hosts_ref,
             ProviderField::LatencyMs => &self.latency_ms,
         }
     }
@@ -816,6 +865,14 @@ impl ProviderForm {
             ProviderField::TokenRef => &mut self.token_ref,
             ProviderField::ClientId => &mut self.client_id,
             ProviderField::ClientSecretRef => &mut self.client_secret_ref,
+            ProviderField::SftpHost => &mut self.sftp_host,
+            ProviderField::SftpPort => &mut self.sftp_port,
+            ProviderField::SftpUsername => &mut self.sftp_username,
+            ProviderField::SftpPasswordRef => &mut self.sftp_password_ref,
+            ProviderField::SftpKeyRef => &mut self.sftp_key_ref,
+            ProviderField::SftpKeyPassphraseRef => &mut self.sftp_key_passphrase_ref,
+            ProviderField::SftpHostKeyFingerprint => &mut self.sftp_host_key_fingerprint,
+            ProviderField::SftpKnownHostsRef => &mut self.sftp_known_hosts_ref,
             ProviderField::LatencyMs => &mut self.latency_ms,
         }
     }
@@ -898,6 +955,28 @@ impl ProviderForm {
                 form.client_id.clone_from(&onedrive.client_id);
                 if let Some(secret) = &onedrive.client_secret_ref {
                     form.client_secret_ref.clone_from(secret);
+                }
+            }
+            ProviderTransport::Sftp(sftp) => {
+                form.kind = ProviderKind::Sftp;
+                form.sftp_host.clone_from(&sftp.host);
+                form.sftp_port = sftp.port.to_string();
+                form.sftp_username.clone_from(&sftp.username);
+                form.prefix.clone_from(&sftp.prefix);
+                if let Some(reference) = &sftp.password_ref {
+                    form.sftp_password_ref.clone_from(reference);
+                }
+                if let Some(reference) = &sftp.key_ref {
+                    form.sftp_key_ref.clone_from(reference);
+                }
+                if let Some(reference) = &sftp.key_passphrase_ref {
+                    form.sftp_key_passphrase_ref.clone_from(reference);
+                }
+                if let Some(fingerprint) = &sftp.host_key_fingerprint {
+                    form.sftp_host_key_fingerprint.clone_from(fingerprint);
+                }
+                if let Some(reference) = &sftp.known_hosts_ref {
+                    form.sftp_known_hosts_ref.clone_from(reference);
                 }
             }
         }
@@ -1049,6 +1128,36 @@ impl ProviderForm {
                 transport.client_secret_ref = optional_trimmed(&self.client_secret_ref);
                 transport.validate().map_err(|error| error.to_string())?;
                 ProviderTransport::OneDrive(transport)
+            }
+            ProviderKind::Sftp => {
+                let host = self.sftp_host.trim();
+                if host.is_empty() {
+                    return Err("SFTP host is required".to_string());
+                }
+                let username = self.sftp_username.trim();
+                if username.is_empty() {
+                    return Err("SFTP username is required".to_string());
+                }
+                let port_text = self.sftp_port.trim();
+                let port = if port_text.is_empty() {
+                    SFTP_DEFAULT_PORT
+                } else {
+                    port_text
+                        .parse::<u16>()
+                        .map_err(|_| "SFTP port must be 1-65535".to_string())?
+                };
+                let mut transport = SftpTransport::new(host, username);
+                transport.port = port;
+                transport.prefix = self.prefix.trim().to_string();
+                transport.password_ref = optional_trimmed(&self.sftp_password_ref);
+                transport.key_ref = optional_trimmed(&self.sftp_key_ref);
+                transport.key_passphrase_ref = optional_trimmed(&self.sftp_key_passphrase_ref);
+                transport.host_key_fingerprint = optional_trimmed(&self.sftp_host_key_fingerprint);
+                transport.known_hosts_ref = optional_trimmed(&self.sftp_known_hosts_ref);
+                transport.max_attempts = SFTP_DEFAULT_MAX_ATTEMPTS;
+                transport.retry_delay_ms = SFTP_DEFAULT_RETRY_DELAY_MS;
+                transport.validate().map_err(|error| error.to_string())?;
+                ProviderTransport::Sftp(transport)
             }
         };
         Ok(ProviderEndpoint {
@@ -1232,6 +1341,19 @@ pub fn provider_entry_from_value(value: &serde_json::Value) -> Option<ProviderEn
             ),
             oauth_credential_summary(&onedrive.token_ref, onedrive.client_secret_ref.as_deref()),
         ),
+        ProviderTransport::Sftp(sftp) => (
+            "sftp".to_string(),
+            format!("{}@{}:{}", sftp.username, sftp.host, sftp.port),
+            format!(
+                "prefix {}",
+                if sftp.prefix.is_empty() {
+                    "—"
+                } else {
+                    &sftp.prefix
+                }
+            ),
+            sftp_credential_summary(sftp),
+        ),
     };
     Some(ProviderEntry {
         endpoint,
@@ -1273,6 +1395,26 @@ fn oauth_credential_summary(token_ref: &str, client_secret_ref: Option<&str>) ->
         Some(secret) => format!("token {token_ref} · client secret {secret}"),
         None => format!("token {token_ref}"),
     }
+}
+
+fn sftp_credential_summary(sftp: &SftpTransport) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(reference) = &sftp.password_ref {
+        parts.push(format!("password {reference}"));
+    }
+    if let Some(reference) = &sftp.key_ref {
+        parts.push(format!("key {reference}"));
+    }
+    if let Some(reference) = &sftp.key_passphrase_ref {
+        parts.push(format!("passphrase {reference}"));
+    }
+    if let Some(reference) = &sftp.known_hosts_ref {
+        parts.push(format!("known_hosts {reference}"));
+    }
+    if let Some(fingerprint) = &sftp.host_key_fingerprint {
+        parts.push(format!("host key {fingerprint}"));
+    }
+    parts.join(" · ")
 }
 
 /// Parse a daemon `Request::ProviderList` reply into the Settings
@@ -3425,7 +3567,7 @@ mod consumer_provider_tests {
 
     #[test]
     fn consumer_provider_kinds_are_listed_with_distinct_keys() {
-        assert_eq!(ProviderKind::ALL.len(), 7);
+        assert_eq!(ProviderKind::ALL.len(), 8);
         let mut keys: Vec<&str> = ProviderKind::ALL.iter().map(|kind| kind.key()).collect();
         keys.sort_unstable();
         keys.dedup();
@@ -3575,6 +3717,77 @@ mod consumer_provider_tests {
             view.providers[2].location,
             limnium_core::onedrive::DEFAULT_GRAPH_BASE
         );
+    }
+
+    #[test]
+    fn sftp_provider_form_builds_roundtrips_and_redacts() {
+        let form = ProviderForm {
+            id: "nas".to_string(),
+            kind: ProviderKind::Sftp,
+            sftp_host: "nas.lan".to_string(),
+            sftp_port: "2222".to_string(),
+            sftp_username: "backup".to_string(),
+            prefix: "/srv/limnium/slabs".to_string(),
+            sftp_password_ref: "env:LIMNIUM_SFTP_PASSWORD".to_string(),
+            sftp_key_ref: "file:/keys/id_ed25519".to_string(),
+            sftp_key_passphrase_ref: "env:LIMNIUM_SFTP_KEY_PASSPHRASE".to_string(),
+            sftp_host_key_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                .to_string(),
+            sftp_known_hosts_ref: "file:/keys/known_hosts".to_string(),
+            latency_ms: "4".to_string(),
+            ..ProviderForm::default()
+        };
+        let endpoint = form.build_endpoint().expect("sftp endpoint");
+        assert_eq!(endpoint.id, "nas");
+        assert_eq!(endpoint.latency_ms, 4);
+        let ProviderTransport::Sftp(sftp) = &endpoint.transport else {
+            panic!("expected SFTP transport");
+        };
+        assert_eq!(sftp.host, "nas.lan");
+        assert_eq!(sftp.port, 2222);
+        assert_eq!(sftp.username, "backup");
+        assert_eq!(sftp.prefix, "/srv/limnium/slabs");
+        assert_eq!(
+            sftp.password_ref.as_deref(),
+            Some("env:LIMNIUM_SFTP_PASSWORD")
+        );
+        assert_eq!(sftp.key_ref.as_deref(), Some("file:/keys/id_ed25519"));
+        assert_eq!(
+            sftp.key_passphrase_ref.as_deref(),
+            Some("env:LIMNIUM_SFTP_KEY_PASSPHRASE")
+        );
+        assert!(sftp.host_key_fingerprint.is_some());
+        assert_eq!(
+            ProviderForm::from_endpoint(&endpoint).kind,
+            ProviderKind::Sftp
+        );
+        assert_eq!(ProviderForm::from_endpoint(&endpoint), form);
+
+        let entry = provider_entry_from_value(
+            &serde_json::to_value(&endpoint).expect("serialize endpoint"),
+        )
+        .expect("provider entry");
+        assert_eq!(entry.kind, "sftp");
+        assert_eq!(entry.location, "backup@nas.lan:2222");
+        assert!(entry
+            .credential_summary
+            .contains("password env:LIMNIUM_SFTP_PASSWORD"));
+        assert!(entry.credential_summary.contains("file:/keys/id_ed25519"));
+        assert!(entry
+            .credential_summary
+            .contains("known_hosts file:/keys/known_hosts"));
+        assert!(entry.detail.contains("/srv/limnium/slabs"));
+
+        // Raw secrets are rejected; host key policy and auth refs are required.
+        let mut bad = form.clone();
+        bad.sftp_password_ref = "raw-password-value".to_string();
+        let error = bad.build_endpoint().unwrap_err();
+        assert!(error.contains("env:VAR"), "{error}");
+        assert!(!error.contains("raw-password-value"), "{error}");
+        let mut bad = form;
+        bad.sftp_host_key_fingerprint.clear();
+        bad.sftp_known_hosts_ref.clear();
+        assert!(bad.build_endpoint().is_err(), "host key policy required");
     }
 
     #[test]

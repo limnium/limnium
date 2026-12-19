@@ -35,6 +35,7 @@ use crate::locator::{LocateError, RestoreJobState, RestoreJournal};
 use crate::onedrive::{OneDriveClient, OneDriveError, OneDriveTransport};
 use crate::ratelimit::{RateLimitConfig, RateLimiter, TransferDirection};
 use crate::s3::{RestoreProgress, S3Client, S3Error, S3ObjectInfo, S3Transport};
+use crate::sftp::{SftpClient, SftpError, SftpTransport};
 use crate::tier::RetrievalTier;
 use crate::vault::Vault;
 use crate::webdav_client::{WebDavClient, WebDavError, WebDavTransport};
@@ -79,6 +80,10 @@ pub enum ProviderTransport {
     /// reference) (#105).
     #[serde(rename = "onedrive")]
     OneDrive(OneDriveTransport),
+    /// SFTP v3 over the pure-Rust SSH-2 client (password or Ed25519
+    /// publickey auth, fingerprint/`known_hosts` host-key checks) (#105).
+    #[serde(rename = "sftp")]
+    Sftp(SftpTransport),
 }
 
 /// One provider endpoint. `id` matches a price-book row in
@@ -203,6 +208,14 @@ impl ProviderConfig {
                         ))
                     })?;
                 }
+                ProviderTransport::Sftp(sftp) => {
+                    sftp.validate().map_err(|error| {
+                        VaultError::Corrupt(format!(
+                            "provider `{}` SFTP transport: {error}",
+                            endpoint.id
+                        ))
+                    })?;
+                }
             }
         }
         Ok(())
@@ -304,6 +317,15 @@ fn gdrive_to_locator(error: GoogleDriveError) -> LocatorError {
 
 fn onedrive_to_locator(error: OneDriveError) -> LocatorError {
     LocatorError::from(error)
+}
+
+fn sftp_to_locator(error: SftpError) -> LocatorError {
+    LocatorError::from(error)
+}
+
+fn sftp_client(transport: &SftpTransport) -> std::result::Result<SftpClient, LocatorError> {
+    SftpClient::from_transport(transport)
+        .map_err(|error| LocatorError::Io(io::Error::other(format!("SFTP provider: {error}"))))
 }
 
 fn dropbox_client(
@@ -444,6 +466,7 @@ enum Backend {
     Dropbox(DropboxTransport),
     GoogleDrive(GoogleDriveTransport),
     OneDrive(OneDriveTransport),
+    Sftp(SftpTransport),
     Custom(Arc<dyn SlabProvider>),
 }
 
@@ -475,6 +498,10 @@ impl Backend {
             Self::OneDrive(onedrive) => {
                 let client = onedrive_client(onedrive)?;
                 client.get_object(name).map_err(onedrive_to_locator)
+            }
+            Self::Sftp(sftp) => {
+                let client = sftp_client(sftp)?;
+                client.get_object(name).map_err(sftp_to_locator)
             }
             Self::Custom(provider) => provider.read(name).map_err(io_to_locator),
         }
@@ -523,6 +550,12 @@ impl Backend {
                     .get_object_range(name, offset, length)
                     .map_err(onedrive_to_locator)
             }
+            Self::Sftp(sftp) => {
+                let client = sftp_client(sftp)?;
+                client
+                    .get_object_range(name, offset, length)
+                    .map_err(sftp_to_locator)
+            }
             Self::Custom(provider) => provider
                 .read_range(name, offset, length)
                 .map_err(io_to_locator),
@@ -559,6 +592,10 @@ impl Backend {
             Self::OneDrive(onedrive) => {
                 let client = onedrive_client(onedrive)?;
                 client.head_object(name).map_err(onedrive_to_locator)
+            }
+            Self::Sftp(sftp) => {
+                let client = sftp_client(sftp)?;
+                client.head_object(name).map_err(sftp_to_locator)
             }
             Self::Custom(provider) => provider.length(name).map_err(io_to_locator),
         }
@@ -599,6 +636,10 @@ impl Backend {
                 let client = onedrive_client(onedrive)?;
                 client.put_object(name, bytes).map_err(onedrive_to_locator)
             }
+            Self::Sftp(sftp) => {
+                let client = sftp_client(sftp)?;
+                client.put_object(name, bytes).map_err(sftp_to_locator)
+            }
             Self::Custom(provider) => provider.write(name, bytes).map_err(io_to_locator),
         }
     }
@@ -636,10 +677,15 @@ impl Backend {
                 let client = onedrive_client(onedrive)?;
                 client.delete_object(name).map_err(onedrive_to_locator)
             }
+            Self::Sftp(sftp) => {
+                let client = sftp_client(sftp)?;
+                client.delete_object(name).map_err(sftp_to_locator)
+            }
             Self::Custom(provider) => provider.delete(name).map_err(io_to_locator),
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn list(&self, prefix: &str) -> std::result::Result<Vec<ProviderObject>, LocatorError> {
         match self {
             Self::LocalDir(root) => {
@@ -717,6 +763,17 @@ impl Backend {
             Self::OneDrive(onedrive) => {
                 let client = onedrive_client(onedrive)?;
                 let list = client.list_objects(prefix).map_err(onedrive_to_locator)?;
+                Ok(list
+                    .into_iter()
+                    .map(|object| ProviderObject {
+                        name: object.name,
+                        size: object.size,
+                    })
+                    .collect())
+            }
+            Self::Sftp(sftp) => {
+                let client = sftp_client(sftp)?;
+                let list = client.list_objects(prefix).map_err(sftp_to_locator)?;
                 Ok(list
                     .into_iter()
                     .map(|object| ProviderObject {
@@ -936,6 +993,7 @@ impl ProviderRouter {
                     Backend::GoogleDrive(transport.clone())
                 }
                 ProviderTransport::OneDrive(transport) => Backend::OneDrive(transport.clone()),
+                ProviderTransport::Sftp(transport) => Backend::Sftp(transport.clone()),
             };
             runtimes.insert(
                 endpoint.id.clone(),

@@ -1749,6 +1749,12 @@ impl WormUploadContext {
                      enforce Object Lock"
                 )));
             }
+            ProviderTransport::Sftp(_) => {
+                return Err(VaultError::PolicyRefused(format!(
+                    "provider `{provider_id}` uses the SFTP transport and cannot \
+                     enforce Object Lock"
+                )));
+            }
         }
         let record = self.ledger.lock_with_signer(
             &self.policy,

@@ -1,0 +1,1489 @@
+//! Opt-in SFTP v3 provider client (#105) over the pure-Rust SSH-2
+//! transport in [`crate::ssh`].
+//!
+//! Credentials are `env:VAR` / `file:PATH` references stored in
+//! `providers.json` (never raw secrets) and resolve only when a
+//! connection is opened. Host keys are verified against a configured
+//! SHA-256 fingerprint and/or `known_hosts` reference; verification fails
+//! closed (there is no trust-on-first-use mode).
+//!
+//! Supported SFTP v3 operations: `INIT`/`VERSION`, `REALPATH`, `OPEN`,
+//! `READ`, `WRITE`, `CLOSE`, `STAT`/`LSTAT`, `OPENDIR`/`READDIR`/
+//! `CLOSE`, `REMOVE`, `MKDIR`, and `RENAME`. Paths are POSIX paths
+//! rooted at the configured remote `prefix`; object names stay flat and
+//! traversal (`..`) is rejected.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ssh::{SshConnection, SshError, SshTarget, DEFAULT_TIMEOUT_MS};
+use crate::wire::{WireReader, WireWriter};
+
+/// Default SFTP/SSH port.
+pub const DEFAULT_PORT: u16 = 22;
+/// Default attempts per operation for retryable failures.
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+/// Default base retry delay in milliseconds.
+pub const DEFAULT_RETRY_DELAY_MS: u64 = 200;
+/// SFTP protocol version implemented by this client.
+pub const SFTP_VERSION: u32 = 3;
+/// Maximum SFTP packet size accepted from a server.
+pub const MAX_SFTP_PACKET: usize = 1024 * 1024;
+/// Maximum bytes per SFTP READ/WRITE request.
+pub const IO_CHUNK: usize = 32 * 1024;
+
+const FXP_INIT: u8 = 1;
+const FXP_VERSION: u8 = 2;
+const FXP_OPEN: u8 = 3;
+const FXP_CLOSE: u8 = 4;
+const FXP_READ: u8 = 5;
+const FXP_WRITE: u8 = 6;
+const FXP_LSTAT: u8 = 7;
+const FXP_OPENDIR: u8 = 11;
+const FXP_READDIR: u8 = 12;
+const FXP_REMOVE: u8 = 13;
+const FXP_MKDIR: u8 = 14;
+const FXP_RMDIR: u8 = 15;
+const FXP_REALPATH: u8 = 16;
+const FXP_STAT: u8 = 17;
+const FXP_RENAME: u8 = 18;
+const FXP_STATUS: u8 = 101;
+const FXP_HANDLE: u8 = 102;
+const FXP_DATA: u8 = 103;
+const FXP_NAME: u8 = 104;
+const FXP_ATTRS: u8 = 105;
+
+const FXF_READ: u32 = 0x0000_0001;
+const FXF_WRITE: u32 = 0x0000_0002;
+const FXF_CREAT: u32 = 0x0000_0008;
+const FXF_TRUNC: u32 = 0x0000_0010;
+
+const ATTR_SIZE: u32 = 0x0000_0001;
+const ATTR_UIDGID: u32 = 0x0000_0002;
+const ATTR_PERMISSIONS: u32 = 0x0000_0004;
+const ATTR_ACMODTIME: u32 = 0x0000_0008;
+const ATTR_EXTENDED: u32 = 0x8000_0000;
+const PERMISSION_TYPE_MASK: u32 = 0o170_000;
+const PERMISSION_TYPE_DIR: u32 = 0o040_000;
+
+/// SFTP endpoint configuration stored in `providers.json`. Unknown
+/// fields are rejected so raw passwords or key material cannot be
+/// smuggled into the configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SftpTransport {
+    /// Remote host name or IP address.
+    pub host: String,
+    /// SSH port (default 22).
+    #[serde(default = "default_port")]
+    pub port: u16,
+    /// SSH user name.
+    pub username: String,
+    /// Password reference (`env:VAR` or `file:PATH`) — never a raw
+    /// secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_ref: Option<String>,
+    /// Ed25519 OpenSSH private key reference (`env:VAR` or `file:PATH`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_ref: Option<String>,
+    /// Passphrase reference for an encrypted private key (`env:VAR` or
+    /// `file:PATH`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_passphrase_ref: Option<String>,
+    /// Remote POSIX directory root (absolute or relative; empty means
+    /// the SSH user's home directory).
+    #[serde(default)]
+    pub prefix: String,
+    /// Expected host key fingerprint (`SHA256:<base64>` of the host key
+    /// blob). Required unless `known_hosts_ref` is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key_fingerprint: Option<String>,
+    /// `known_hosts` entry reference (`env:VAR` or `file:PATH`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_hosts_ref: Option<String>,
+    /// Connect/read/write timeout in milliseconds.
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Attempts per operation for retryable failures (minimum 1).
+    #[serde(default = "default_max_attempts")]
+    pub max_attempts: u32,
+    /// Base retry delay in milliseconds (exponential).
+    #[serde(default = "default_retry_delay_ms")]
+    pub retry_delay_ms: u64,
+}
+
+fn default_port() -> u16 {
+    DEFAULT_PORT
+}
+
+fn default_timeout_ms() -> u64 {
+    DEFAULT_TIMEOUT_MS
+}
+
+fn default_max_attempts() -> u32 {
+    DEFAULT_MAX_ATTEMPTS
+}
+
+fn default_retry_delay_ms() -> u64 {
+    DEFAULT_RETRY_DELAY_MS
+}
+
+impl SftpTransport {
+    /// New transport with default port, timeouts, and retries.
+    #[must_use]
+    pub fn new(host: impl Into<String>, username: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            port: DEFAULT_PORT,
+            username: username.into(),
+            password_ref: None,
+            key_ref: None,
+            key_passphrase_ref: None,
+            prefix: String::new(),
+            host_key_fingerprint: None,
+            known_hosts_ref: None,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            retry_delay_ms: DEFAULT_RETRY_DELAY_MS,
+        }
+    }
+
+    fn target(&self) -> SshTarget {
+        SshTarget {
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            password_ref: self.password_ref.clone(),
+            key_ref: self.key_ref.clone(),
+            key_passphrase_ref: self.key_passphrase_ref.clone(),
+            host_key_fingerprint: self.host_key_fingerprint.clone(),
+            known_hosts_ref: self.known_hosts_ref.clone(),
+            timeout_ms: self.timeout_ms,
+        }
+    }
+
+    /// Validate configuration syntax without resolving credentials or
+    /// touching the network.
+    pub fn validate(&self) -> Result<(), SftpError> {
+        self.target().validate().map_err(SftpError::from)?;
+        if !valid_remote_prefix(&self.prefix) {
+            return Err(SftpError::Config(format!(
+                "invalid SFTP prefix `{}` (no '..' segments, backslashes, or control characters)",
+                self.prefix
+            )));
+        }
+        if self.max_attempts == 0 {
+            return Err(SftpError::Config(
+                "max_attempts must be at least 1".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Remote directory root (`"."` when the prefix is empty).
+    #[must_use]
+    pub fn root_path(&self) -> String {
+        let trimmed = self.prefix.trim_end_matches('/');
+        if trimmed.is_empty() {
+            if self.prefix.starts_with('/') {
+                "/".to_string()
+            } else {
+                ".".to_string()
+            }
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Remote path of object `name` under the configured prefix.
+    #[must_use]
+    pub fn full_path(&self, name: &str) -> String {
+        let trimmed = self.prefix.trim_end_matches('/');
+        if trimmed.is_empty() {
+            if self.prefix.starts_with('/') {
+                format!("/{name}")
+            } else {
+                name.to_string()
+            }
+        } else {
+            format!("{trimmed}/{name}")
+        }
+    }
+}
+
+fn valid_remote_prefix(prefix: &str) -> bool {
+    if prefix.contains('\\') || prefix.contains('\0') {
+        return false;
+    }
+    if prefix.chars().any(char::is_control) {
+        return false;
+    }
+    prefix.split('/').all(|segment| segment != "..")
+}
+
+fn valid_remote_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|segment| segment != "..")
+}
+
+fn valid_object_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
+}
+
+/// SFTP client errors (never carry credentials or raw secrets).
+#[derive(Debug)]
+pub enum SftpError {
+    /// Invalid transport configuration.
+    Config(String),
+    /// Missing, unreadable, or malformed credentials (named by
+    /// reference, never by value).
+    Credentials(String),
+    /// Object or directory not found.
+    NotFound,
+    /// Permission denied by the server.
+    PermissionDenied,
+    /// Non-success SFTP status.
+    Status { code: u32, message: String },
+    /// Socket / IO failure.
+    Transport(io::Error),
+    /// Malformed packet or protocol violation.
+    Protocol(String),
+    /// SSH transport layer failure.
+    Ssh(SshError),
+}
+
+impl fmt::Display for SftpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(message) => write!(f, "SFTP config: {message}"),
+            Self::Credentials(message) => write!(f, "SFTP credentials: {message}"),
+            Self::NotFound => write!(f, "SFTP resource not found"),
+            Self::PermissionDenied => write!(f, "SFTP permission denied"),
+            Self::Status { code, message } => write!(f, "SFTP status {code}: {message}"),
+            Self::Transport(error) => write!(f, "SFTP transport: {error}"),
+            Self::Protocol(message) => write!(f, "SFTP protocol: {message}"),
+            Self::Ssh(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for SftpError {}
+
+impl From<io::Error> for SftpError {
+    fn from(error: io::Error) -> Self {
+        Self::Transport(error)
+    }
+}
+
+impl From<SshError> for SftpError {
+    fn from(error: SshError) -> Self {
+        match error {
+            SshError::Config(message) => Self::Config(message),
+            SshError::Credentials(message) => Self::Credentials(message),
+            SshError::HostKey(message) => Self::Ssh(SshError::HostKey(message)),
+            other => Self::Ssh(other),
+        }
+    }
+}
+
+impl From<SftpError> for crate::error::VaultError {
+    fn from(error: SftpError) -> Self {
+        Self::Corrupt(format!("sftp: {error}"))
+    }
+}
+
+impl From<SftpError> for limnifs_core::fetch::LocatorError {
+    fn from(error: SftpError) -> Self {
+        match error {
+            SftpError::NotFound => Self::NotFound,
+            SftpError::PermissionDenied => Self::Status {
+                code: 403,
+                body: "SFTP permission denied".to_string(),
+            },
+            SftpError::Transport(error) => Self::Io(error),
+            other => Self::Io(io::Error::other(other.to_string())),
+        }
+    }
+}
+
+impl SftpError {
+    /// True when this error is a not-found response.
+    #[must_use]
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::NotFound)
+    }
+
+    fn retryable(&self) -> bool {
+        match self {
+            Self::Transport(error) => !matches!(
+                error.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+            ),
+            Self::Ssh(SshError::Transport(error)) => !matches!(
+                error.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+            ),
+            Self::Status { code, .. } => matches!(code, 4 | 6 | 7),
+            _ => false,
+        }
+    }
+}
+
+/// SFTP v3 status codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SftpStatus {
+    Ok,
+    Eof,
+    NoSuchFile,
+    PermissionDenied,
+    Failure,
+    BadMessage,
+    NoConnection,
+    ConnectionLost,
+    OpUnsupported,
+    Unknown(u32),
+}
+
+impl SftpStatus {
+    /// Map a wire status code to a status value.
+    #[must_use]
+    pub fn from_code(code: u32) -> Self {
+        match code {
+            0 => Self::Ok,
+            1 => Self::Eof,
+            2 => Self::NoSuchFile,
+            3 => Self::PermissionDenied,
+            4 => Self::Failure,
+            5 => Self::BadMessage,
+            6 => Self::NoConnection,
+            7 => Self::ConnectionLost,
+            8 => Self::OpUnsupported,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Wire code for this status.
+    #[must_use]
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Ok => 0,
+            Self::Eof => 1,
+            Self::NoSuchFile => 2,
+            Self::PermissionDenied => 3,
+            Self::Failure => 4,
+            Self::BadMessage => 5,
+            Self::NoConnection => 6,
+            Self::ConnectionLost => 7,
+            Self::OpUnsupported => 8,
+            Self::Unknown(code) => code,
+        }
+    }
+}
+
+/// Decoded SFTP v3 file attributes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SftpAttrs {
+    pub size: Option<u64>,
+    pub uid_gid: Option<(u32, u32)>,
+    pub permissions: Option<u32>,
+    pub atime: Option<u32>,
+    pub mtime: Option<u32>,
+}
+
+/// One listed SFTP object (name relative to the transport prefix).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SftpObjectInfo {
+    pub name: String,
+    pub size: u64,
+}
+
+fn encode_packet(packet_type: u8, body: &[u8]) -> Result<Vec<u8>, SftpError> {
+    let length = 1usize
+        .checked_add(body.len())
+        .and_then(|len| u32::try_from(len).ok())
+        .ok_or_else(|| SftpError::Protocol("SFTP packet too large".to_string()))?;
+    if length as usize > MAX_SFTP_PACKET {
+        return Err(SftpError::Protocol(format!(
+            "SFTP packet length {length} exceeds the limit"
+        )));
+    }
+    let mut out = Vec::with_capacity(4 + length as usize);
+    out.extend_from_slice(&length.to_be_bytes());
+    out.push(packet_type);
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+#[cfg(test)]
+fn decode_packet(frame: &[u8]) -> Result<(u8, &[u8]), SftpError> {
+    if frame.len() < 5 {
+        return Err(SftpError::Protocol("SFTP packet too short".to_string()));
+    }
+    let length = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    if length == 0 || length > MAX_SFTP_PACKET || frame.len() != 4 + length {
+        return Err(SftpError::Protocol(
+            "SFTP packet frame mismatch".to_string(),
+        ));
+    }
+    Ok((frame[4], &frame[5..]))
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn wire(err: String) -> SftpError {
+    SftpError::Protocol(format!("SFTP wire: {err}"))
+}
+
+fn parse_status_body(body: &[u8]) -> Result<(SftpStatus, String), SftpError> {
+    let mut reader = WireReader::new(body);
+    let code = reader.u32().map_err(wire)?;
+    let message = match reader.string() {
+        Ok(bytes) => String::from_utf8_lossy(bytes)
+            .trim()
+            .chars()
+            .take(200)
+            .collect(),
+        Err(_) => String::new(),
+    };
+    Ok((SftpStatus::from_code(code), message))
+}
+
+fn status_error(status: SftpStatus, message: &str) -> SftpError {
+    match status {
+        SftpStatus::Ok => SftpError::Protocol("success status treated as error".to_string()),
+        SftpStatus::NoSuchFile => SftpError::NotFound,
+        SftpStatus::PermissionDenied => SftpError::PermissionDenied,
+        SftpStatus::Eof => SftpError::Protocol("unexpected SFTP EOF status".to_string()),
+        other => SftpError::Status {
+            code: other.code(),
+            message: message.to_string(),
+        },
+    }
+}
+
+fn require_ok(body: &[u8]) -> Result<(), SftpError> {
+    let (status, message) = parse_status_body(body)?;
+    if status == SftpStatus::Ok {
+        Ok(())
+    } else {
+        Err(status_error(status, &message))
+    }
+}
+
+fn parse_attrs(reader: &mut WireReader<'_>) -> Result<SftpAttrs, SftpError> {
+    let flags = reader.u32().map_err(wire)?;
+    let mut attrs = SftpAttrs::default();
+    if flags & ATTR_SIZE != 0 {
+        attrs.size = Some(reader.u64().map_err(wire)?);
+    }
+    if flags & ATTR_UIDGID != 0 {
+        let uid = reader.u32().map_err(wire)?;
+        let gid = reader.u32().map_err(wire)?;
+        attrs.uid_gid = Some((uid, gid));
+    }
+    if flags & ATTR_PERMISSIONS != 0 {
+        attrs.permissions = Some(reader.u32().map_err(wire)?);
+    }
+    if flags & ATTR_ACMODTIME != 0 {
+        attrs.atime = Some(reader.u32().map_err(wire)?);
+        attrs.mtime = Some(reader.u32().map_err(wire)?);
+    }
+    if flags & ATTR_EXTENDED != 0 {
+        let count = reader.u32().map_err(wire)?;
+        if count > 1024 {
+            return Err(SftpError::Protocol(
+                "SFTP attrs extended count exceeds the bound".to_string(),
+            ));
+        }
+        for _ in 0..count {
+            let _kind = reader.string().map_err(wire)?;
+            let _data = reader.string().map_err(wire)?;
+        }
+    }
+    Ok(attrs)
+}
+
+fn parse_name_entries(body: &[u8]) -> Result<Vec<(String, SftpAttrs)>, SftpError> {
+    let mut reader = WireReader::new(body);
+    let count = reader.u32().map_err(wire)?;
+    if count > 10_000 {
+        return Err(SftpError::Protocol(
+            "SFTP READDIR entry count exceeds the bound".to_string(),
+        ));
+    }
+    let mut entries = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for _ in 0..count {
+        let filename = reader.string().map_err(wire)?;
+        let _longname = reader.string().map_err(wire)?;
+        let attrs = parse_attrs(&mut reader)?;
+        let name = std::str::from_utf8(filename)
+            .map_err(|_| SftpError::Protocol("SFTP filename is not UTF-8".to_string()))?
+            .to_string();
+        entries.push((name, attrs));
+    }
+    reader.finish().map_err(wire)?;
+    Ok(entries)
+}
+
+struct SftpSession {
+    connection: SshConnection,
+    next_request_id: u32,
+}
+
+impl SftpSession {
+    fn open(transport: &SftpTransport) -> Result<Self, SftpError> {
+        let connection = SshConnection::connect(&transport.target())?;
+        let mut session = Self {
+            connection,
+            next_request_id: 1,
+        };
+        let mut body = WireWriter::new();
+        body.u32(SFTP_VERSION);
+        let frame = encode_packet(FXP_INIT, body.as_slice())?;
+        session.connection.write_channel(&frame)?;
+        let (kind, payload) = session.read_packet()?;
+        if kind != FXP_VERSION {
+            return Err(SftpError::Protocol(format!(
+                "expected SFTP VERSION packet, got type {kind}"
+            )));
+        }
+        let mut reader = WireReader::new(&payload);
+        let version = reader.u32().map_err(wire)?;
+        if version != SFTP_VERSION {
+            return Err(SftpError::Protocol(format!(
+                "server speaks SFTP version {version}; version {SFTP_VERSION} is required"
+            )));
+        }
+        Ok(session)
+    }
+
+    fn read_packet(&mut self) -> Result<(u8, Vec<u8>), SftpError> {
+        let mut length_bytes = [0u8; 4];
+        self.connection.read_channel_exact(&mut length_bytes)?;
+        let length = u32::from_be_bytes(length_bytes) as usize;
+        if length == 0 || length > MAX_SFTP_PACKET {
+            return Err(SftpError::Protocol(format!(
+                "SFTP packet length {length} outside bounds"
+            )));
+        }
+        let mut payload = vec![0u8; length];
+        self.connection.read_channel_exact(&mut payload)?;
+        Ok((payload[0], payload[1..].to_vec()))
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        if self.next_request_id == 0 {
+            self.next_request_id = 1;
+        }
+        id
+    }
+
+    fn request(
+        &mut self,
+        packet_type: u8,
+        build: impl FnOnce(&mut WireWriter),
+    ) -> Result<u32, SftpError> {
+        let id = self.alloc_id();
+        let body = {
+            let mut writer = WireWriter::new();
+            writer.u32(id);
+            build(&mut writer);
+            writer.into_vec()
+        };
+        let frame = encode_packet(packet_type, &body)?;
+        self.connection.write_channel(&frame)?;
+        Ok(id)
+    }
+
+    fn wait_response(&mut self, expected_id: u32) -> Result<(u8, Vec<u8>), SftpError> {
+        let (kind, payload) = self.read_packet()?;
+        if !matches!(
+            kind,
+            FXP_STATUS | FXP_HANDLE | FXP_DATA | FXP_NAME | FXP_ATTRS
+        ) {
+            return Err(SftpError::Protocol(format!(
+                "unexpected SFTP response packet type {kind}"
+            )));
+        }
+        let mut reader = WireReader::new(&payload);
+        let id = reader.u32().map_err(wire)?;
+        if id != expected_id {
+            return Err(SftpError::Protocol(format!(
+                "SFTP response id {id} does not match request id {expected_id}"
+            )));
+        }
+        Ok((kind, reader.rest().to_vec()))
+    }
+
+    fn expect_status(&mut self, expected_id: u32) -> Result<(), SftpError> {
+        let (kind, body) = self.wait_response(expected_id)?;
+        if kind != FXP_STATUS {
+            return Err(SftpError::Protocol(format!(
+                "expected SFTP STATUS response, got type {kind}"
+            )));
+        }
+        require_ok(&body)
+    }
+
+    fn realpath(&mut self, path: &str) -> Result<String, SftpError> {
+        if !valid_remote_path(path) {
+            return Err(SftpError::Config(format!("invalid SFTP path `{path}`")));
+        }
+        let id = self.request(FXP_REALPATH, |writer| writer.string(path.as_bytes()))?;
+        let (kind, body) = self.wait_response(id)?;
+        match kind {
+            FXP_NAME => {
+                let entries = parse_name_entries(&body)?;
+                entries
+                    .into_iter()
+                    .next()
+                    .map(|(name, _)| name)
+                    .ok_or_else(|| SftpError::Protocol("empty REALPATH response".to_string()))
+            }
+            FXP_STATUS => {
+                let (status, message) = parse_status_body(&body)?;
+                Err(status_error(status, &message))
+            }
+            _ => Err(SftpError::Protocol(format!(
+                "unexpected REALPATH response type {kind}"
+            ))),
+        }
+    }
+
+    fn stat_path(&mut self, path: &str, follow_links: bool) -> Result<SftpAttrs, SftpError> {
+        if !valid_remote_path(path) {
+            return Err(SftpError::Config(format!("invalid SFTP path `{path}`")));
+        }
+        let packet_type = if follow_links { FXP_STAT } else { FXP_LSTAT };
+        let id = self.request(packet_type, |writer| writer.string(path.as_bytes()))?;
+        let (kind, body) = self.wait_response(id)?;
+        match kind {
+            FXP_ATTRS => {
+                let mut reader = WireReader::new(&body);
+                let attrs = parse_attrs(&mut reader)?;
+                reader.finish().map_err(wire)?;
+                Ok(attrs)
+            }
+            FXP_STATUS => {
+                let (status, message) = parse_status_body(&body)?;
+                Err(status_error(status, &message))
+            }
+            _ => Err(SftpError::Protocol(format!(
+                "unexpected STAT response type {kind}"
+            ))),
+        }
+    }
+
+    fn open_file(&mut self, path: &str, flags: u32) -> Result<Vec<u8>, SftpError> {
+        if !valid_remote_path(path) {
+            return Err(SftpError::Config(format!("invalid SFTP path `{path}`")));
+        }
+        let id = self.request(FXP_OPEN, |writer| {
+            writer.string(path.as_bytes());
+            writer.u32(flags);
+            writer.u32(0); // ATTRS: flags = 0 (no attributes)
+        })?;
+        let (kind, body) = self.wait_response(id)?;
+        match kind {
+            FXP_HANDLE => {
+                let mut reader = WireReader::new(&body);
+                let handle = reader.string().map_err(wire)?.to_vec();
+                reader.finish().map_err(wire)?;
+                if handle.is_empty() {
+                    return Err(SftpError::Protocol("empty SFTP handle".to_string()));
+                }
+                Ok(handle)
+            }
+            FXP_STATUS => {
+                let (status, message) = parse_status_body(&body)?;
+                Err(status_error(status, &message))
+            }
+            _ => Err(SftpError::Protocol(format!(
+                "unexpected OPEN response type {kind}"
+            ))),
+        }
+    }
+
+    fn close_handle(&mut self, handle: &[u8]) -> Result<(), SftpError> {
+        let id = self.request(FXP_CLOSE, |writer| writer.string(handle))?;
+        self.expect_status(id)
+    }
+
+    fn read(
+        &mut self,
+        handle: &[u8],
+        offset: u64,
+        length: u32,
+    ) -> Result<Option<Vec<u8>>, SftpError> {
+        let id = self.request(FXP_READ, |writer| {
+            writer.string(handle);
+            writer.u64(offset);
+            writer.u32(length);
+        })?;
+        let (kind, body) = self.wait_response(id)?;
+        match kind {
+            FXP_DATA => {
+                let mut reader = WireReader::new(&body);
+                let data = reader.string().map_err(wire)?.to_vec();
+                reader.finish().map_err(wire)?;
+                if data.len() > IO_CHUNK {
+                    return Err(SftpError::Protocol(format!(
+                        "SFTP READ returned {} bytes for a {IO_CHUNK}-byte request",
+                        data.len()
+                    )));
+                }
+                Ok(Some(data))
+            }
+            FXP_STATUS => {
+                let (status, message) = parse_status_body(&body)?;
+                if status == SftpStatus::Eof {
+                    Ok(None)
+                } else {
+                    Err(status_error(status, &message))
+                }
+            }
+            _ => Err(SftpError::Protocol(format!(
+                "unexpected READ response type {kind}"
+            ))),
+        }
+    }
+
+    fn write(&mut self, handle: &[u8], offset: u64, data: &[u8]) -> Result<(), SftpError> {
+        let id = self.request(FXP_WRITE, |writer| {
+            writer.string(handle);
+            writer.u64(offset);
+            writer.string(data);
+        })?;
+        self.expect_status(id)
+    }
+
+    fn open_dir(&mut self, path: &str) -> Result<Vec<u8>, SftpError> {
+        if !valid_remote_path(path) {
+            return Err(SftpError::Config(format!("invalid SFTP path `{path}`")));
+        }
+        let id = self.request(FXP_OPENDIR, |writer| writer.string(path.as_bytes()))?;
+        let (kind, body) = self.wait_response(id)?;
+        match kind {
+            FXP_HANDLE => {
+                let mut reader = WireReader::new(&body);
+                let handle = reader.string().map_err(wire)?.to_vec();
+                reader.finish().map_err(wire)?;
+                if handle.is_empty() {
+                    return Err(SftpError::Protocol(
+                        "empty SFTP directory handle".to_string(),
+                    ));
+                }
+                Ok(handle)
+            }
+            FXP_STATUS => {
+                let (status, message) = parse_status_body(&body)?;
+                Err(status_error(status, &message))
+            }
+            _ => Err(SftpError::Protocol(format!(
+                "unexpected OPENDIR response type {kind}"
+            ))),
+        }
+    }
+
+    fn read_dir(&mut self, handle: &[u8]) -> Result<Option<Vec<(String, SftpAttrs)>>, SftpError> {
+        let id = self.request(FXP_READDIR, |writer| writer.string(handle))?;
+        let (kind, body) = self.wait_response(id)?;
+        match kind {
+            FXP_NAME => Ok(Some(parse_name_entries(&body)?)),
+            FXP_STATUS => {
+                let (status, message) = parse_status_body(&body)?;
+                if status == SftpStatus::Eof {
+                    Ok(None)
+                } else {
+                    Err(status_error(status, &message))
+                }
+            }
+            _ => Err(SftpError::Protocol(format!(
+                "unexpected READDIR response type {kind}"
+            ))),
+        }
+    }
+
+    fn remove(&mut self, path: &str) -> Result<(), SftpError> {
+        if !valid_remote_path(path) {
+            return Err(SftpError::Config(format!("invalid SFTP path `{path}`")));
+        }
+        let id = self.request(FXP_REMOVE, |writer| writer.string(path.as_bytes()))?;
+        self.expect_status(id)
+    }
+
+    fn mkdir(&mut self, path: &str) -> Result<(), SftpError> {
+        if !valid_remote_path(path) {
+            return Err(SftpError::Config(format!("invalid SFTP path `{path}`")));
+        }
+        let id = self.request(FXP_MKDIR, |writer| {
+            writer.string(path.as_bytes());
+            writer.u32(0);
+        })?;
+        self.expect_status(id)
+    }
+
+    fn rmdir(&mut self, path: &str) -> Result<(), SftpError> {
+        if !valid_remote_path(path) {
+            return Err(SftpError::Config(format!("invalid SFTP path `{path}`")));
+        }
+        let id = self.request(FXP_RMDIR, |writer| writer.string(path.as_bytes()))?;
+        self.expect_status(id)
+    }
+
+    fn rename(&mut self, old: &str, new: &str) -> Result<(), SftpError> {
+        if !valid_remote_path(old) || !valid_remote_path(new) {
+            return Err(SftpError::Config(format!(
+                "invalid SFTP rename paths `{old}` -> `{new}`"
+            )));
+        }
+        let id = self.request(FXP_RENAME, |writer| {
+            writer.string(old.as_bytes());
+            writer.string(new.as_bytes());
+        })?;
+        self.expect_status(id)
+    }
+
+    fn put_object(
+        &mut self,
+        transport: &SftpTransport,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(), SftpError> {
+        let path = transport.full_path(name);
+        let handle = self.open_file(&path, FXF_WRITE | FXF_CREAT | FXF_TRUNC)?;
+        let mut outcome = Ok(());
+        for (index, chunk) in bytes.chunks(IO_CHUNK).enumerate() {
+            let offset = u64::try_from(index)
+                .unwrap_or(0)
+                .saturating_mul(IO_CHUNK as u64);
+            if let Err(error) = self.write(&handle, offset, chunk) {
+                outcome = Err(error);
+                break;
+            }
+        }
+        let close_result = self.close_handle(&handle);
+        if outcome.is_ok() {
+            outcome = close_result;
+        }
+        if outcome.is_err() {
+            // Do not leave a truncated/partial target behind for resume to
+            // mistake for a completed upload.
+            let _ = self.remove(&path);
+        }
+        outcome
+    }
+
+    fn get_object(&mut self, transport: &SftpTransport, name: &str) -> Result<Vec<u8>, SftpError> {
+        let path = transport.full_path(name);
+        let handle = self.open_file(&path, FXF_READ)?;
+        let mut out = Vec::new();
+        let mut offset = 0u64;
+        let mut outcome = Ok(());
+        loop {
+            match self.read(&handle, offset, IO_CHUNK as u32) {
+                Ok(Some(data)) if data.is_empty() => break,
+                Ok(Some(data)) => {
+                    offset = offset.saturating_add(data.len() as u64);
+                    out.extend_from_slice(&data);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    outcome = Err(error);
+                    break;
+                }
+            }
+        }
+        let close_result = self.close_handle(&handle);
+        if outcome.is_ok() {
+            outcome = close_result;
+        }
+        outcome.map(|()| out)
+    }
+
+    fn get_object_range(
+        &mut self,
+        transport: &SftpTransport,
+        name: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, SftpError> {
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        let path = transport.full_path(name);
+        let handle = self.open_file(&path, FXF_READ)?;
+        let mut out = Vec::new();
+        let mut current = offset;
+        let mut remaining = length;
+        let mut outcome = Ok(());
+        while remaining > 0 {
+            let want = remaining.min(IO_CHUNK as u64);
+            match self.read(&handle, current, want as u32) {
+                Ok(Some(data)) if data.is_empty() => break,
+                Ok(Some(data)) => {
+                    let take = data
+                        .len()
+                        .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+                    out.extend_from_slice(&data[..take]);
+                    let advanced = take as u64;
+                    current = current.saturating_add(advanced);
+                    remaining -= advanced;
+                    if advanced == 0 {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    outcome = Err(error);
+                    break;
+                }
+            }
+        }
+        let close_result = self.close_handle(&handle);
+        if outcome.is_ok() {
+            outcome = close_result;
+        }
+        outcome.map(|()| out)
+    }
+
+    fn list_objects(
+        &mut self,
+        transport: &SftpTransport,
+        extra_prefix: &str,
+    ) -> Result<Vec<SftpObjectInfo>, SftpError> {
+        let root = transport.root_path();
+        let handle = self.open_dir(&root)?;
+        let mut entries: BTreeMap<String, u64> = BTreeMap::new();
+        let mut outcome = Ok(());
+        loop {
+            match self.read_dir(&handle) {
+                Ok(Some(batch)) => {
+                    for (name, attrs) in batch {
+                        if !valid_object_name(&name) {
+                            continue;
+                        }
+                        if !extra_prefix.is_empty() && !name.starts_with(extra_prefix) {
+                            continue;
+                        }
+                        if attrs.permissions.is_some_and(|permissions| {
+                            permissions & PERMISSION_TYPE_MASK != 0
+                                && permissions & PERMISSION_TYPE_MASK != 0o100_000
+                        }) {
+                            continue;
+                        }
+                        entries.insert(name, attrs.size.unwrap_or(0));
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    outcome = Err(error);
+                    break;
+                }
+            }
+        }
+        let close_result = self.close_handle(&handle);
+        if outcome.is_ok() {
+            outcome = close_result;
+        }
+        outcome?;
+        Ok(entries
+            .into_iter()
+            .map(|(name, size)| SftpObjectInfo { name, size })
+            .collect())
+    }
+
+    fn ensure_directory_path(&mut self, path: &str) -> Result<bool, SftpError> {
+        if path.is_empty() || path == "." {
+            return Ok(false);
+        }
+        let absolute = path.starts_with('/');
+        let mut current = String::new();
+        let mut created = false;
+        for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+            if current.is_empty() {
+                if absolute {
+                    current.push('/');
+                }
+                current.push_str(segment);
+            } else {
+                if !current.ends_with('/') {
+                    current.push('/');
+                }
+                current.push_str(segment);
+            }
+            match self.stat_path(&current, true) {
+                Ok(attrs) => {
+                    if let Some(permissions) = attrs.permissions {
+                        let kind = permissions & PERMISSION_TYPE_MASK;
+                        if kind != 0 && kind != PERMISSION_TYPE_DIR {
+                            return Err(SftpError::Protocol(format!(
+                                "SFTP root path component `{current}` is not a directory"
+                            )));
+                        }
+                    }
+                }
+                Err(SftpError::NotFound) => match self.mkdir(&current) {
+                    Ok(()) => created = true,
+                    Err(error) => {
+                        if self.stat_path(&current, true).is_err() {
+                            return Err(error);
+                        }
+                    }
+                },
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(created)
+    }
+}
+
+/// Blocking SFTP v3 client bound to one transport. The SSH/SFTP session
+/// is opened lazily on first use and reused under a mutex; retryable
+/// failures reconnect and retry within `max_attempts`.
+pub struct SftpClient {
+    transport: SftpTransport,
+    session: Mutex<Option<SftpSession>>,
+}
+
+impl fmt::Debug for SftpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SftpClient")
+            .field("host", &self.transport.host)
+            .field("port", &self.transport.port)
+            .field("username", &self.transport.username)
+            .field("prefix", &self.transport.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SftpClient {
+    /// Build a client, validating configuration syntax (credentials
+    /// resolve when the connection is opened).
+    pub fn from_transport(transport: &SftpTransport) -> Result<Self, SftpError> {
+        transport.validate()?;
+        Ok(Self {
+            transport: transport.clone(),
+            session: Mutex::new(None),
+        })
+    }
+
+    #[must_use]
+    pub fn transport(&self) -> &SftpTransport {
+        &self.transport
+    }
+
+    fn with_session<T>(
+        &self,
+        mut operation: impl FnMut(&mut SftpSession) -> Result<T, SftpError>,
+    ) -> Result<T, SftpError> {
+        let attempts = self.transport.max_attempts.max(1);
+        let mut attempt = 0u32;
+        loop {
+            let mut guard = self.session.lock().map_err(|_| {
+                SftpError::Protocol("SFTP client session lock poisoned".to_string())
+            })?;
+            if guard.is_none() {
+                match SftpSession::open(&self.transport) {
+                    Ok(session) => *guard = Some(session),
+                    Err(error) => {
+                        drop(guard);
+                        if error.retryable() && attempt + 1 < attempts {
+                            self.backoff(attempt);
+                            attempt += 1;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            let outcome = {
+                let Some(session) = guard.as_mut() else {
+                    return Err(SftpError::Protocol(
+                        "SFTP client session missing".to_string(),
+                    ));
+                };
+                operation(session)
+            };
+            match outcome {
+                Ok(value) => return Ok(value),
+                Err(error) if error.retryable() && attempt + 1 < attempts => {
+                    if let Some(mut session) = guard.take() {
+                        session.connection.close();
+                    }
+                    drop(guard);
+                    self.backoff(attempt);
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn backoff(&self, attempt: u32) {
+        let shift = attempt.min(10);
+        let delay = self.transport.retry_delay_ms.saturating_mul(1u64 << shift);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+    }
+
+    fn object_path(&self, name: &str) -> Result<String, SftpError> {
+        if !valid_object_name(name) {
+            return Err(SftpError::Config(format!(
+                "invalid SFTP object name `{name}`"
+            )));
+        }
+        Ok(self.transport.full_path(name))
+    }
+
+    /// List objects under the configured prefix. `extra_prefix` filters
+    /// returned names by prefix. Deterministic: sorted by name.
+    pub fn list_objects(&self, extra_prefix: &str) -> Result<Vec<SftpObjectInfo>, SftpError> {
+        self.with_session(|session| session.list_objects(&self.transport, extra_prefix))
+    }
+
+    /// Create the configured remote root directory (and parents) if
+    /// missing. Returns true when at least one directory was created.
+    pub fn ensure_root(&self) -> Result<bool, SftpError> {
+        self.with_session(|session| session.ensure_directory_path(&self.transport.root_path()))
+    }
+
+    /// Put a whole object (overwrites an existing file).
+    pub fn put_object(&self, name: &str, bytes: &[u8]) -> Result<(), SftpError> {
+        let _ = self.object_path(name)?;
+        self.with_session(|session| session.put_object(&self.transport, name, bytes))
+    }
+
+    /// Fetch a whole object.
+    pub fn get_object(&self, name: &str) -> Result<Vec<u8>, SftpError> {
+        let _ = self.object_path(name)?;
+        self.with_session(|session| session.get_object(&self.transport, name))
+    }
+
+    /// Fetch `[offset, offset + length)`.
+    pub fn get_object_range(
+        &self,
+        name: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, SftpError> {
+        let _ = self.object_path(name)?;
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        offset.checked_add(length).ok_or_else(|| {
+            SftpError::Config(format!("range overflow: offset {offset} + length {length}"))
+        })?;
+        self.with_session(|session| session.get_object_range(&self.transport, name, offset, length))
+    }
+
+    /// Object length via `STAT`, or `None` when absent.
+    pub fn head_object(&self, name: &str) -> Result<Option<u64>, SftpError> {
+        let path = self.object_path(name)?;
+        self.with_session(|session| match session.stat_path(&path, true) {
+            Ok(attrs) => Ok(Some(attrs.size.unwrap_or(0))),
+            Err(SftpError::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        })
+    }
+
+    /// Delete an object (idempotent: missing is success).
+    pub fn delete_object(&self, name: &str) -> Result<(), SftpError> {
+        let path = self.object_path(name)?;
+        self.with_session(|session| match session.remove(&path) {
+            Ok(()) | Err(SftpError::NotFound) => Ok(()),
+            Err(error) => Err(error),
+        })
+    }
+
+    /// Probe candidate object names with `STAT` (resume fallback).
+    pub fn probe_objects(&self, names: &[String]) -> Result<Vec<SftpObjectInfo>, SftpError> {
+        let mut out = Vec::new();
+        for name in names {
+            if !valid_object_name(name) {
+                continue;
+            }
+            if let Some(size) = self.head_object(name)? {
+                out.push(SftpObjectInfo {
+                    name: name.clone(),
+                    size,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Resolve a remote path with `REALPATH` (server canonical form).
+    pub fn realpath(&self, path: &str) -> Result<String, SftpError> {
+        if !valid_remote_path(path) {
+            return Err(SftpError::Config(format!("invalid SFTP path `{path}`")));
+        }
+        self.with_session(|session| session.realpath(path))
+    }
+
+    /// `LSTAT` a remote path, returning its attributes.
+    pub fn lstat(&self, path: &str) -> Result<SftpAttrs, SftpError> {
+        self.with_session(|session| session.stat_path(path, false))
+    }
+
+    /// `STAT` a remote path, returning its attributes.
+    pub fn stat(&self, path: &str) -> Result<SftpAttrs, SftpError> {
+        self.with_session(|session| session.stat_path(path, true))
+    }
+
+    /// Create one remote directory (`MKDIR`).
+    pub fn mkdir(&self, path: &str) -> Result<(), SftpError> {
+        self.with_session(|session| session.mkdir(path))
+    }
+
+    /// Remove one empty remote directory (`RMDIR`).
+    pub fn rmdir(&self, path: &str) -> Result<(), SftpError> {
+        self.with_session(|session| session.rmdir(path))
+    }
+
+    /// Remove one remote file (`REMOVE`), returning `NotFound` when
+    /// missing.
+    pub fn remove_file(&self, path: &str) -> Result<(), SftpError> {
+        self.with_session(|session| session.remove(path))
+    }
+
+    /// Rename one remote path (`RENAME`).
+    pub fn rename(&self, old: &str, new: &str) -> Result<(), SftpError> {
+        self.with_session(|session| session.rename(old, new))
+    }
+}
+
+impl Clone for SftpClient {
+    fn clone(&self) -> Self {
+        Self {
+            transport: self.transport.clone(),
+            session: Mutex::new(None),
+        }
+    }
+}
+
+impl Drop for SftpClient {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.session.lock() {
+            if let Some(mut session) = guard.take() {
+                session.connection.close();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sftp_packet_encode_decode_roundtrip_and_bounds() {
+        let mut body = WireWriter::new();
+        body.u32(42);
+        body.string(b"slab-0.bin");
+        let frame = encode_packet(FXP_OPEN, body.as_slice()).expect("encode");
+        let (kind, decoded) = decode_packet(&frame).expect("decode");
+        assert_eq!(kind, FXP_OPEN);
+        assert_eq!(decoded, body.as_slice());
+        let mut reader = WireReader::new(decoded);
+        assert_eq!(reader.u32().expect("id"), 42);
+        assert_eq!(reader.string().expect("path"), b"slab-0.bin");
+        reader.finish().expect("no trailing bytes");
+
+        assert!(decode_packet(&[]).is_err(), "empty frame rejected");
+        assert!(
+            decode_packet(&[0, 0, 0, 0, 1]).is_err(),
+            "zero-length packet rejected"
+        );
+        let mut oversized = vec![0u8; 5];
+        oversized[..4].copy_from_slice(&((MAX_SFTP_PACKET as u32) + 1).to_be_bytes());
+        assert!(decode_packet(&oversized).is_err(), "oversized rejected");
+        let mut mismatched = frame.clone();
+        mismatched[3] = mismatched[3].wrapping_add(1);
+        assert!(
+            decode_packet(&mismatched).is_err(),
+            "length mismatch rejected"
+        );
+    }
+
+    #[test]
+    fn sftp_status_mapping_and_error_kinds() {
+        assert_eq!(SftpStatus::from_code(0), SftpStatus::Ok);
+        assert_eq!(SftpStatus::from_code(1), SftpStatus::Eof);
+        assert_eq!(SftpStatus::from_code(2), SftpStatus::NoSuchFile);
+        assert_eq!(SftpStatus::from_code(3), SftpStatus::PermissionDenied);
+        assert_eq!(SftpStatus::from_code(4), SftpStatus::Failure);
+        assert_eq!(SftpStatus::from_code(5), SftpStatus::BadMessage);
+        assert_eq!(SftpStatus::from_code(6), SftpStatus::NoConnection);
+        assert_eq!(SftpStatus::from_code(7), SftpStatus::ConnectionLost);
+        assert_eq!(SftpStatus::from_code(8), SftpStatus::OpUnsupported);
+        assert_eq!(SftpStatus::from_code(99), SftpStatus::Unknown(99));
+        assert_eq!(SftpStatus::ConnectionLost.code(), 7);
+
+        let status_body = |code: u32, message: &str| {
+            let mut writer = WireWriter::new();
+            writer.u32(code);
+            writer.string(message.as_bytes());
+            writer.into_vec()
+        };
+        assert!(require_ok(&status_body(0, "ok")).is_ok());
+        let missing = require_ok(&status_body(2, "no such file")).unwrap_err();
+        assert!(missing.is_not_found(), "{missing}");
+        let denied = require_ok(&status_body(3, "denied")).unwrap_err();
+        assert!(matches!(denied, SftpError::PermissionDenied), "{denied}");
+        let failure = require_ok(&status_body(4, "failure")).unwrap_err();
+        assert!(
+            matches!(failure, SftpError::Status { code: 4, .. }),
+            "{failure}"
+        );
+        // Status messages missing trailing fields still parse.
+        let mut short = WireWriter::new();
+        short.u32(2);
+        assert!(require_ok(short.as_slice()).is_err(), "short status maps");
+    }
+
+    #[test]
+    fn sftp_attrs_and_name_parsing_bounds() {
+        let mut writer = WireWriter::new();
+        writer.u32(ATTR_SIZE | ATTR_PERMISSIONS | ATTR_ACMODTIME | ATTR_UIDGID);
+        writer.u64(1234);
+        writer.u32(501);
+        writer.u32(20);
+        writer.u32(0o100_644);
+        writer.u32(100);
+        writer.u32(200);
+        let mut reader = WireReader::new(writer.as_slice());
+        let attrs = parse_attrs(&mut reader).expect("attrs");
+        assert_eq!(attrs.size, Some(1234));
+        assert_eq!(attrs.uid_gid, Some((501, 20)));
+        assert_eq!(attrs.permissions, Some(0o100_644));
+        assert_eq!((attrs.atime, attrs.mtime), (Some(100), Some(200)));
+        reader.finish().expect("complete attrs");
+
+        let mut extended = WireWriter::new();
+        extended.u32(ATTR_EXTENDED);
+        extended.u32(2);
+        extended.string(b"a");
+        extended.string(b"b");
+        extended.string(b"c");
+        extended.string(b"d");
+        let mut reader = WireReader::new(extended.as_slice());
+        parse_attrs(&mut reader).expect("extended attrs");
+        reader.finish().expect("extended attrs consumed");
+
+        let mut names = WireWriter::new();
+        names.u32(2);
+        names.string(b"slab-0.bin");
+        names.string(b"-rw-r--r-- 1 0 0 4 Jan 1 slab-0.bin");
+        names.u32(ATTR_SIZE);
+        names.u64(4);
+        names.string(b".");
+        names.string(b"drwxr-xr-x");
+        names.u32(ATTR_PERMISSIONS);
+        names.u32(0o040_755);
+        let parsed = parse_name_entries(names.as_slice()).expect("names");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "slab-0.bin");
+        assert_eq!(parsed[0].1.size, Some(4));
+        assert_eq!(parsed[1].0, ".");
+        assert_eq!(parsed[1].1.permissions, Some(0o040_755));
+
+        let mut truncated = names.as_slice().to_vec();
+        truncated.pop();
+        assert!(
+            parse_name_entries(&truncated).is_err(),
+            "truncated rejected"
+        );
+    }
+
+    #[test]
+    fn sftp_path_safety_and_prefix_validation() {
+        assert!(valid_remote_prefix(""));
+        assert!(valid_remote_prefix("/srv/limnium/slabs"));
+        assert!(valid_remote_prefix("slabs/"));
+        assert!(
+            !valid_remote_prefix("../escape"),
+            "traversal prefix refused"
+        );
+        assert!(!valid_remote_prefix("a/../b"), "embedded traversal refused");
+        assert!(!valid_remote_prefix("a\\b"), "backslash refused");
+        assert!(!valid_remote_prefix("a\0b"), "NUL refused");
+        assert!(!valid_remote_prefix("a\nb"), "control char refused");
+
+        let mut transport = SftpTransport::new("127.0.0.1", "backup");
+        transport.prefix = "slabs/".to_string();
+        assert_eq!(transport.root_path(), "slabs");
+        assert_eq!(transport.full_path("slab-0.bin"), "slabs/slab-0.bin");
+        transport.prefix = "/".to_string();
+        assert_eq!(transport.root_path(), "/");
+        assert_eq!(transport.full_path("slab-0.bin"), "/slab-0.bin");
+        transport.prefix = String::new();
+        assert_eq!(transport.root_path(), ".");
+        assert_eq!(transport.full_path("slab-0.bin"), "slab-0.bin");
+
+        assert!(valid_object_name("slab-0.bin"));
+        assert!(!valid_object_name("../slab-0.bin"));
+        assert!(!valid_object_name("dir/slab-0.bin"));
+        assert!(!valid_object_name("."));
+        assert!(!valid_object_name(""));
+        assert!(!valid_remote_path("../etc/passwd"));
+        assert!(!valid_remote_path("a\\b"));
+        assert!(!valid_remote_path(""));
+    }
+
+    #[test]
+    fn sftp_transport_rejects_raw_secrets_and_requires_fingerprint() {
+        let mut transport = SftpTransport::new("127.0.0.1", "backup");
+        transport.password_ref = Some("hunter2-raw-secret".to_string());
+        transport.host_key_fingerprint =
+            Some("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string());
+        let error = transport.validate().unwrap_err().to_string();
+        assert!(error.contains("password_ref"), "{error}");
+        assert!(error.contains("env:VAR"), "{error}");
+        assert!(!error.contains("hunter2-raw-secret"), "{error}");
+
+        let mut transport = SftpTransport::new("127.0.0.1", "backup");
+        transport.password_ref = Some("env:LIMNIUM_TEST_SFTP_PASSWORD".to_string());
+        let error = transport.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("host_key_fingerprint") || error.contains("known_hosts_ref"),
+            "missing host key policy refused: {error}"
+        );
+
+        transport.host_key_fingerprint = Some("MD5:aa:bb".to_string());
+        let error = transport.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("SHA256:"),
+            "MD5 fingerprint refused: {error}"
+        );
+
+        transport.host_key_fingerprint = Some("SHA256:not-base64!!".to_string());
+        assert!(
+            transport.validate().is_err(),
+            "invalid fingerprint rejected"
+        );
+
+        // A valid configuration still refuses unknown fields at the
+        // serde boundary (raw passwords cannot be stored).
+        let json = serde_json::json!({
+            "host": "127.0.0.1",
+            "username": "backup",
+            "password": "raw-secret",
+            "password_ref": "env:LIMNIUM_TEST_SFTP_PASSWORD",
+            "host_key_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        });
+        let error = serde_json::from_value::<SftpTransport>(json).unwrap_err();
+        assert!(error.to_string().contains("password"), "{error}");
+    }
+}

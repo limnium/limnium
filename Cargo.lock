@@ -600,6 +600,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bcrypt-pbkdf"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6aeac2e1fe888769f34f05ac343bbef98b14d1ffb292ab69d4608b3abc86f2a2"
+dependencies = [
+ "blowfish",
+ "pbkdf2",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "bindgen"
 version = "0.71.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -787,6 +798,16 @@ dependencies = [
  "futures-io",
  "futures-lite 2.7.0",
  "piper",
+]
+
+[[package]]
+name = "blowfish"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e412e2cd0f2b2d93e02543ceae7917b3c70331573df19ee046bcbc35e45e87d7"
+dependencies = [
+ "byteorder",
+ "cipher 0.4.4",
 ]
 
 [[package]]
@@ -3621,26 +3642,41 @@ dependencies = [
 name = "limnium-cli"
 version = "0.1.0"
 dependencies = [
+ "aes 0.8.4",
+ "base64",
+ "cipher 0.4.4",
  "clap",
+ "ctr 0.9.2",
+ "ed25519-dalek",
+ "hmac 0.12.1",
  "limnium-core",
  "notify",
  "rustls",
  "rustls-rustcrypto",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "windows 0.58.0",
+ "x25519-dalek",
 ]
 
 [[package]]
 name = "limnium-core"
 version = "0.1.0"
 dependencies = [
+ "aes 0.8.4",
+ "base64",
+ "bcrypt-pbkdf",
+ "cipher 0.4.4",
+ "ctr 0.9.2",
+ "ed25519-dalek",
  "flate2",
  "fs2",
  "getrandom 0.2.17",
  "gif",
  "heifer",
  "heifer-av1-dec",
+ "hmac 0.12.1",
  "image-webp",
  "libc",
  "limnifs-core",
