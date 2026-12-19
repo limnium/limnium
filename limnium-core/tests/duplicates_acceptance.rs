@@ -997,13 +997,18 @@ fn perceptual_clusters_audio_files_and_does_not_mix_with_images() {
         ("melody.m4a", "audio/melody.m4a"),
         ("melody.ogg", "audio/melody.ogg"),
         ("melody.aac", "audio/melody.aac"),
+        ("melody-alac.m4a", "audio/melody-alac.m4a"),
+        ("melody.opus", "audio/melody.opus"),
+        ("melody-adpcm-ima.wav", "audio/melody-adpcm-ima.wav"),
+        ("melody-adpcm-ms.wav", "audio/melody-adpcm-ms.wav"),
+        ("melody-adpcm-caf.caf", "audio/melody-adpcm-caf.caf"),
     ] {
         write(&compressed_root.join(name), &physical(fixture));
     }
     let compressed = scan_live_duplicates(std::slice::from_ref(&compressed_root), &options(true))
         .expect("compressed scan");
     assert_eq!(compressed.perceptual_clusters.len(), 1, "{compressed:?}");
-    assert_eq!(compressed.perceptual_clusters[0].members.len(), 4);
+    assert_eq!(compressed.perceptual_clusters[0].members.len(), 9);
     assert!(compressed.errors.is_empty(), "{:?}", compressed.errors);
 }
 

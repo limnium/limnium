@@ -1,10 +1,11 @@
 //! Pure-Rust audio perceptual fingerprints for duplicate detection (#111).
 //!
 //! Decoding goes through `symphonia` (WAV/PCM, MP3, FLAC, Ogg Vorbis,
-//! and MP4/M4A AAC; MPL-2.0, pure Rust); the spectral analysis uses
-//! `rustfft` (MIT/Apache-2.0, pure Rust). Decoded mono PCM is capped in
-//! bytes, sample rate, and duration before a fixed-size fingerprint is
-//! derived:
+//! Ogg Opus, MP4/M4A AAC/ALAC, AIFF/AIFC, CAF, and ADPCM;
+//! MPL-2.0, pure Rust) with `symphonia-opus` for Opus and
+//! `rustfft` (MIT/Apache-2.0, pure Rust) for the spectral analysis.
+//! Decoded mono PCM is capped in bytes, sample rate, and duration
+//! before a fixed-size fingerprint is derived:
 //!
 //! * 64 bits of pitch contour — each of 16 time segments contributes a
 //!   quantized semitone delta relative to the first pitched segment
@@ -17,16 +18,20 @@
 //! produces the same or a close fingerprint; unrelated melodies do not.
 
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 use rustfft::num_complex::Complex32;
 use rustfft::FftPlanner;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::codecs::registry::CodecRegistry;
+use symphonia::core::common::Tier;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::default as symphonia_default;
+use symphonia_opus::OpusDecoder;
 
 use crate::duplicates::{PerceptualHash, PerceptualKind};
 
@@ -60,7 +65,19 @@ const AUDIO_MAX_HZ: f64 = 3_900.0;
 pub(crate) fn is_audio_extension(ext_lower: &str) -> bool {
     matches!(
         ext_lower,
-        "wav" | "wave" | "mp3" | "flac" | "ogg" | "oga" | "m4a" | "aac"
+        "wav"
+            | "wave"
+            | "mp3"
+            | "flac"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "m4a"
+            | "aac"
+            | "aif"
+            | "aiff"
+            | "aifc"
+            | "caf"
     )
 }
 
@@ -99,6 +116,13 @@ pub(crate) fn sniff_audio_extension(data: &[u8]) -> Option<&'static str> {
         Some("flac")
     } else if data.starts_with(b"OggS") {
         Some("ogg")
+    } else if data.len() >= 12
+        && &data[..4] == b"FORM"
+        && (&data[8..12] == b"AIFF" || &data[8..12] == b"AIFC")
+    {
+        Some("aiff")
+    } else if data.starts_with(b"caff") {
+        Some("caf")
     } else if data.starts_with(b"ID3") {
         Some("mp3")
     } else if data.len() >= 12 && &data[4..8] == b"ftyp" && !ftyp_is_non_audio_brand(data) {
@@ -122,10 +146,23 @@ fn normalize_hint(extension: &str) -> &'static str {
         "mp3" => "mp3",
         "flac" => "flac",
         "ogg" | "oga" => "ogg",
+        "opus" => "opus",
         "m4a" => "m4a",
         "aac" => "aac",
+        "aif" | "aiff" | "aifc" => "aiff",
+        "caf" => "caf",
         _ => "",
     }
+}
+
+fn codec_registry() -> &'static CodecRegistry {
+    static REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = CodecRegistry::new();
+        symphonia_default::register_enabled_codecs(&mut registry);
+        registry.register_audio_decoder_at_tier::<OpusDecoder>(Tier::Fallback);
+        registry
+    })
 }
 
 struct DecodedAudio {
@@ -171,7 +208,7 @@ fn decode_audio(data: &[u8], hint_ext: &str) -> Result<DecodedAudio, String> {
         .and_then(|params| params.audio())
         .cloned()
         .ok_or_else(|| format!("{label} audio track is missing codec parameters"))?;
-    let mut decoder = symphonia_default::get_codecs()
+    let mut decoder = codec_registry()
         .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
         .map_err(|error| format!("unsupported {label} audio codec: {error}"))?;
 

@@ -414,10 +414,15 @@ below). Configuration, privacy scope, cost reporting and gaps live in
   extended/animated containers) through `image-webp`, GIF (first frame
   of static or animated GIF87a/GIF89a) through `gif`, and TIFF (first
   page of classic little/big-endian or BigTIFF: gray, gray+alpha, RGB,
-  RGBA; 8/16/32-bit unsigned or 32/64-bit float; LZW, Deflate, PackBits,
-  and JPEG-in-TIFF compression) through `tiff` 0.11.3 (MIT, MSRV 1.85).
+  RGBA in chunky or planar (`PlanarConfiguration` 2) layouts;
+  8/16/32-bit unsigned or 32/64-bit float; LZW, Deflate, PackBits, and
+  JPEG-in-TIFF compression) through `tiff` 0.11.3 (MIT, MSRV 1.85).
   TIFF magic bytes (`II*\0`, `MM\0*`, BigTIFF `II+\0`/`MM\0+`) and the
-  extension `.tif`/`.tiff` dispatch into the same grayscale-grid hasher.
+  extension `.tif`/`.tiff` dispatch into the same grayscale-grid hasher;
+  planar planes are re-ordered into chunky RGB before hashing.
+  `RGBPalette` TIFF remains unsupported: `tiff` 0.11.3 rejects
+  `PhotometricInterpretation::RGBPalette` in `Decoder::colortype` before
+  pixel decode and exposes no raw-strip bypass.
   HEIC/HEIF (HEVC `hvc1`) and AVIF (AV1 `av01`) still images decode
   through `heifer` 0.10.1 (MIT OR Apache-2.0, MSRV 1.85,
   `#![forbid(unsafe_code)]`, pure Rust; HEVC in `heifer-hevc-dec` 0.10.1,
@@ -441,13 +446,20 @@ below). Configuration, privacy scope, cost reporting and gaps live in
   hash identically and small resizes remain near; a mean-luma penalty
   (twice the absolute luma delta) keeps inverted images distinct (the
   penalty also applies to video keyframes). Audio decodes through
-  `symphonia` 0.6.1 (MPL-2.0, MSRV 1.85, pure Rust, SIMD features off)
-  and `rustfft` 6.4.1 (MIT/Apache-2.0, pure Rust): WAV/PCM, MP3, FLAC,
-  Ogg Vorbis, and M4A/AAC (`isomp4`), sniffed from `RIFF....WAVE`,
-  `fLaC`, `OggS`, `ID3`/MPEG sync, audio `ftyp` brands (non-audio
-  ISOBMFF `ftyp` brands are excluded so video/image containers are not
-  misrouted), and ADTS magic with extension fallback (`.wav`/`.wave`,
-  `.mp3`, `.flac`, `.ogg`/`.oga`, `.m4a`, `.aac`). Audio is downmixed to
+  `symphonia` 0.6.1 (MPL-2.0, MSRV 1.85, pure Rust, SIMD features off;
+  features `mp3`, `flac`, `ogg`, `vorbis`, `isomp4`, `aac`, `alac`,
+  `aiff`, `caf`, `adpcm`, `pcm`, `wav`, `all-meta`), `symphonia-opus`
+  0.1.3 (MPL-2.0, MSRV 1.85, `#![forbid(unsafe_code)]`, pure Rust,
+  zero C deps; registered at `Tier::Fallback`), and `rustfft` 6.4.1
+  (MIT/Apache-2.0, pure Rust): WAV/PCM (including MS/IMA ADPCM), MP3,
+  FLAC, Ogg Vorbis, Ogg Opus, M4A/AAC and ALAC (`isomp4`), AIFF/AIFC
+  (PCM), and CAF (PCM and IMA4 ADPCM), sniffed from `RIFF....WAVE`,
+  `FORM....AIFF`/`FORM....AIFC`, `caff`, `fLaC`, `OggS`,
+  `ID3`/MPEG sync, audio `ftyp` brands (non-audio ISOBMFF `ftyp` brands
+  are excluded so video/image containers are not misrouted), and ADTS
+  magic with extension fallback (`.wav`/`.wave`, `.mp3`, `.flac`,
+  `.ogg`/`.oga`, `.opus`, `.m4a`, `.aac`, `.aif`/`.aiff`/`.aifc`,
+  `.caf`). Audio is downmixed to
   mono, linearly resampled to 8 kHz, cut into 16 segments, and analyzed
   with 1024-point Hann FFTs to derive 64 bits of transposition- and
   volume-invariant pitch contour plus 64 bits of normalized loudness and
@@ -464,13 +476,17 @@ below). Configuration, privacy scope, cost reporting and gaps live in
   (checked from the container/frame header before pixel decode for
   HEIF/AVIF and AV1 video, and the keyframe sample is bounded by the
   file cap), audio analysis capped at 30 s / 2M decoded samples /
-  384 kHz / 32 channels, plus decoder allocation limits. Disable with
+  384 kHz / 32 channels (shared by all audio formats), plus decoder
+  allocation limits. Disable with
   `--no-perceptual`. **Still out of scope (honest gaps):** HEVC, H.264,
   and VP9 video; AV1 in Matroska/WebM; AVIF/HEIC image sequences
-  (`avis`/`heics`); Ogg Opus, AIFF/CAF/ALAC; palette/planar TIFF
-  layouts. Codec evaluation for #133: `rav1d` 1.1.0 is BSD-2-Clause and
-  MSRV 1.79 but exposes only an `unsafe` C ABI (no safe Rust API, and
-  its default `asm` feature needs NASM/cc); `oxideav-avif` 0.0.16
+  (`avis`/`heics`); TIFF `RGBPalette`; ADPCM in AIFF/AIFC (the
+  `symphonia-format-riff` AIFF demuxer has no ADPCM packet info and AIFC
+  ADPCM compression types are unsupported); Opus in Matroska/WebM (the
+  `mkv` demuxer is not enabled). Codec evaluation for #133:
+  `rav1d` 1.1.0 is BSD-2-Clause and MSRV 1.79 but exposes only an
+  `unsafe` C ABI (no safe Rust API, and its default `asm` feature needs
+  NASM/cc); `oxideav-avif` 0.0.16
   delegates AV1 pixels to `oxideav-av1`, whose decoder pipeline is still
   an unwired scaffold; `av1oxide` 0.6.2 declares MSRV 1.100.1;
   `avif-decode` 3.0.0 declares MSRV 1.98 (and enables `rav1d` asm on
@@ -478,7 +494,11 @@ below). Configuration, privacy scope, cost reporting and gaps live in
   AGPL-3.0-only; `heic-decoder`, `zune-heic`, `avif-rust`, and
   `rust_h265` declare MSRV 1.88–1.90; `heifer` 0.10.2+ declares MSRV
   1.88. `heifer` 0.10.1 + `heifer-av1-dec` 0.10.1 is the compliant
-  pure-Rust path at MSRV 1.85.
+  pure-Rust path at MSRV 1.85. For Opus, `symphonia-opus` 0.1.3 is
+  MPL-2.0, MSRV 1.85, `#![forbid(unsafe_code)]`, pure Rust with zero C
+  dependencies, and registers a Symphonia 0.6 `OpusDecoder`; alternatives
+  `opus-pure` 0.2.6 (MSRV 1.88) and `opus1` 0.3.0 (MSRV 1.98) exceed
+  MSRV 1.85.
 - **Members/ordering** — deterministic: members sorted by path/source/
   sequence; exact clusters by reclaimable bytes desc then path; near by
   max Jaccard desc; perceptual by max Hamming asc. Each report has a
@@ -627,8 +647,9 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
   spectral pitch contour + loudness envelope for audio) with pure-Rust
   PNG/JPEG/BMP/PNM/WebP/GIF/TIFF/HEIC/HEIF/AVIF decoding, pure-Rust AV1
   video keyframe decoding (`heifer` 0.10.1, `heifer-av1-dec` 0.10.1),
-  and pure-Rust WAV/PCM/MP3/FLAC/Ogg Vorbis/M4A/AAC audio decoding
-  (`tiff`, `symphonia`, `rustfft`).
+  and pure-Rust WAV/PCM/MP3/FLAC/Ogg Vorbis/Ogg Opus/M4A/AAC/ALAC/
+  AIFF/AIFC/CAF/ADPCM audio decoding
+  (`tiff`, `symphonia`, `symphonia-opus`, `rustfft`).
 - **GUI (limnium-app) is a thin IPC client.** The Explorer
   **Live disk** mode (`limnium-app/src/screens.rs`, pure helpers in
   `limnium-app/src/space_ui.rs`) drives `SpaceScan` / `SpaceSnapshot` /
@@ -723,9 +744,10 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
   in-app status bar, alerts in-app, and CLI pause/resume), Windows native
   `IFileOperation` Trash (Windows requires `--trash-dir`; rename
   fallback), HEVC/H.264/VP9 video, AV1 in Matroska/WebM, AVIF/HEIC image
-  sequences (`avis`/`heics`), Ogg Opus / AIFF / CAF / ALAC audio,
-  palette/planar TIFF layouts (HEIC/HEIF and AVIF still images,
-  AV1-in-ISOBMFF video keyframes, TIFF, WAV/MP3/FLAC/Ogg Vorbis/M4A/AAC
+  sequences (`avis`/`heics`), TIFF `RGBPalette`, ADPCM in AIFF/AIFC,
+  and Opus in Matroska/WebM (HEIC/HEIF and AVIF still images,
+  AV1-in-ISOBMFF video keyframes, TIFF including planar layouts,
+  WAV/MP3/FLAC/Ogg Vorbis/Ogg Opus/M4A/AAC/ALAC/AIFF/AIFC/CAF/ADPCM
   audio, WebP, and GIF are supported), Finder File Provider / Spotlight
   importer extensions, and full 100k release benchmark runs in CI (the
   harness exists and a full run is recorded; see below).
@@ -811,13 +833,17 @@ only its own directory):
   errors), synthetic-WAV audio
   clustering (transposed, volume-scaled, reversed melody; compressed
   fixtures under `tests/fixtures/perceptual/audio/` for MP3/FLAC/Ogg
-  Vorbis/M4A/AAC; audio never clusters with images), filters, bounds,
-  progress/cancellation. The #133 fixtures were generated once and
-  committed: HEIC via `heifer`'s lossless encoder (`EncodeFormat::Lossless`,
-  quality 100), AVIF via `ravif` 0.13.0 (quality 90, single-threaded),
-  and the AV1 MP4 fixtures wrap the AVIF primary item OBUs plus a
-  minimal `av01` `av1C`/sample-table `moov` in a hand-built ISOBMFF
-  container.
+  Vorbis/M4A/AAC, plus #133 fixtures for ALAC/M4A, Ogg Opus, WAV IMA/MS
+  ADPCM, and CAF IMA4 ADPCM; audio never clusters with images), filters,
+  bounds, progress/cancellation. AIFF/AIFC PCM buffers and planar RGB
+  TIFFs are synthesized at test time (in-test writers); planar TIFF
+  hashes identically to the chunky raster. The #133 fixtures were
+  generated once and committed: HEIC via `heifer`'s lossless encoder
+  (`EncodeFormat::Lossless`, quality 100), AVIF via `ravif` 0.13.0
+  (quality 90, single-threaded), the AV1 MP4 fixtures wrap the AVIF
+  primary item OBUs plus a minimal `av01` `av1C`/sample-table `moov` in
+  a hand-built ISOBMFF container, and the ALAC/Opus/ADPCM/CAF fixtures
+  were encoded from the synthetic sine-melody WAV with FFmpeg.
 - `limnium-core` unit tests — `libraries::discover_media_libraries`
   synthetic-home discovery (existing only, deterministic path order,
   non-directory skipped); `junk::tests` synthetic trees covering every
