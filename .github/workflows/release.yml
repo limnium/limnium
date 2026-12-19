@@ -7,13 +7,14 @@ name: release
 #     appcast entry, SBOM, Homebrew templates, SHA256SUMS)
 #   * Linux (ubuntu-22.04): limnium-X.Y.Z-<arch>-linux.tar.gz (CLI,
 #     limniumd, GPUI app, README, sample systemd unit), optional
-#     limnium_X.Y.Z_<deb-arch>.deb, SHA256SUMS-linux
+#     limnium_X.Y.Z_<deb-arch>.deb, optional limnium-X.Y.Z-1.<arch>.rpm,
+#     SHA256SUMS-linux
 #   * Windows (x86_64): limnium-X.Y.Z-x86_64-windows.zip (limnium.exe,
-#     limniumd.exe, README, SHA256SUMS), SHA256SUMS-windows
+#     limniumd.exe, limnium-app.exe, README, SHA256SUMS), optional
+#     limnium-X.Y.Z-x86_64.msi (when WiX is available), SHA256SUMS-windows
 #
 # Linux/Windows artifacts are unsigned today: integrity is the SHA-256
 # checksum plus the GitHub Actions build provenance of this workflow.
-# The GPUI app is not available on Windows under the pinned GPUI 0.2.2.
 #
 # Triggers:
 #   * workflow_dispatch with an explicit version (x.y.z, optional leading v)
@@ -317,10 +318,11 @@ jobs:
       - name: Install Linux build dependencies (GPUI 0.2.2)
         # Same list as app-linux.yml: xkbcommon (+x11), libxcb, freetype2
         # dev symlinks for linking; runtime packages for the app smoke.
+        # `rpm` provides rpmbuild for the optional .rpm in package-linux.sh.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config \
+            build-essential pkg-config rpm \
             libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
             libfreetype6-dev libfontconfig1-dev \
             libxkbcommon0 libxkbcommon-x11-0 libxcb1 libfreetype6 \
@@ -362,6 +364,12 @@ jobs:
               dpkg-deb --contents "${deb}" >/dev/null
             done
           fi
+          if ls dist/*.rpm >/dev/null 2>&1; then
+            for rpm_file in dist/*.rpm; do
+              rpm -qip "${rpm_file}" >/dev/null
+              rpm -qlp "${rpm_file}" >/dev/null
+            done
+          fi
 
       - name: Attach Linux artifacts to GitHub Release
         env:
@@ -372,7 +380,7 @@ jobs:
           for f in dist/limnium-*-linux.tar.gz dist/SHA256SUMS-linux; do
             if [[ -f "$f" ]]; then FILES+=("$f"); fi
           done
-          for f in dist/*.deb; do
+          for f in dist/*.deb dist/*.rpm; do
             if [[ -f "$f" ]]; then FILES+=("$f"); fi
           done
           if [[ ${#FILES[@]} -eq 0 ]]; then
@@ -389,14 +397,15 @@ jobs:
           path: |
             dist/limnium-*-linux.tar.gz
             dist/*.deb
+            dist/*.rpm
             dist/SHA256SUMS-linux
           if-no-files-found: error
 
   windows-package:
-    name: Package Windows (CLI, daemon)
+    name: Package Windows (CLI, daemon, app)
     needs: build-and-release
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       RELEASE_TAG: ${{ needs.build-and-release.outputs.tag }}
       VERSION: ${{ needs.build-and-release.outputs.version }}
@@ -415,9 +424,9 @@ jobs:
         with:
           key: release-windows
 
-      - name: Build and package (CLI, daemon)
+      - name: Build and package (CLI, daemon, app)
         shell: pwsh
-        run: ./scripts/package-windows.ps1 -Version $env:VERSION -OutputDir dist -ChecksumsName SHA256SUMS-windows
+        run: ./scripts/package-windows.ps1 -Version $env:VERSION -OutputDir dist -ChecksumsName SHA256SUMS-windows -WithApp
 
       - name: Smoke-test packaged Windows zip
         shell: pwsh
@@ -452,6 +461,12 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "limnium --help failed" }
             & ./limniumd.exe --version
             if ($LASTEXITCODE -ne 0) { throw "limniumd --version failed" }
+            & ./limnium-app.exe --version
+            if ($LASTEXITCODE -ne 0) { throw "limnium-app --version failed" }
+            & ./limnium-app.exe --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "limnium-app --help failed" }
+            & ./limnium-app.exe --self-test
+            if ($LASTEXITCODE -ne 0) { throw "limnium-app --self-test failed" }
           } finally {
             Pop-Location
           }
@@ -466,6 +481,8 @@ jobs:
             "dist/limnium-$env:VERSION-x86_64-windows.zip",
             "dist/SHA256SUMS-windows"
           )
+          $msi = Get-ChildItem -Path "dist" -Filter "*.msi" -File
+          if ($msi) { $files += $msi.FullName }
           foreach ($f in $files) {
             if (-not (Test-Path -Path $f -PathType Leaf)) { throw "missing release artifact: $f" }
           }
@@ -479,6 +496,7 @@ jobs:
           name: limnium-windows
           path: |
             dist/limnium-*-windows.zip
+            dist/*.msi
             dist/SHA256SUMS-windows
           if-no-files-found: error
 

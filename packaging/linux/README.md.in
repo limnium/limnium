@@ -50,9 +50,14 @@ runtime. On Debian/Ubuntu (22.04 or newer):
         libfreetype6 libfontconfig1 libwayland-client0 \
         libwayland-cursor0 libvulkan1
 
-The app has no tray/menu-bar integration on Linux: GPUI 0.2.2 exposes no
-system-tray API and its Linux backend ignores menus, so use `limnium` /
-`limniumd` for background operation.
+The Linux app ships a system-tray extra (`org.kde.StatusNotifierItem` +
+`com.canonical.dbusmenu` over the session D-Bus, pure Rust): status
+tooltip, Open Limnium, Back Up Now, and Pause/Resume, active only when a
+session bus and a tray host (KDE Plasma, XFCE panel, GNOME AppIndicator
+extension, waybar) are present and a graceful no-op otherwise. Release
+pages also carry an optional `.deb` and `.rpm` built from the same
+binaries when `dpkg-deb` / `rpmbuild` were available on the release
+runner.
 
 ## Verify
 

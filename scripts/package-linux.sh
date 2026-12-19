@@ -6,9 +6,11 @@
 #   limniumd       resident daemon (limnium-cli)
 #   limnium-app    GPUI desktop app (limnium-app, when built/present)
 #
-# Outputs (deterministic tar.gz; .deb when dpkg-deb is available):
+# Outputs (deterministic tar.gz; .deb when dpkg-deb is available;
+# .rpm when rpmbuild is available):
 #   <output>/limnium-<version>-<arch>-linux.tar.gz
 #   <output>/limnium_<version>_<deb-arch>.deb       (optional, dpkg-deb only)
+#   <output>/limnium-<version>-1.<arch>.rpm         (optional, rpmbuild only)
 #   <output>/SHA256SUMS                             (or --checksums-name NAME)
 #
 # The tarball root limnium-<version>-<arch>-linux/ contains:
@@ -36,6 +38,7 @@
 #   --with-app                Also build the GPUI desktop app (cargo build -p limnium-app)
 #   --no-app                  Never include limnium-app even if present
 #   --no-deb                  Do not build a .deb even when dpkg-deb exists
+#   --no-rpm                  Do not build an .rpm even when rpmbuild exists
 #   --checksums-name NAME     Outer checksum file name (default: SHA256SUMS)
 #   --host-only               Build only the host architecture (default; no
 #                              cross builds are configured)
@@ -63,6 +66,7 @@ WITH_APP=0
 NO_APP=0
 HOST_ONLY=0
 NO_DEB=0
+NO_RPM=0
 DRY_RUN=0
 CHECKSUMS_NAME="SHA256SUMS"
 
@@ -87,6 +91,7 @@ while [[ $# -gt 0 ]]; do
         --with-app) WITH_APP=1; shift ;;
         --no-app) NO_APP=1; shift ;;
         --no-deb) NO_DEB=1; shift ;;
+        --no-rpm) NO_RPM=1; shift ;;
         --host-only) HOST_ONLY=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -182,9 +187,11 @@ DEB_NAME=""
 if [[ -n "${DEB_ARCH}" ]]; then
     DEB_NAME="limnium_${VERSION}_${DEB_ARCH}.deb"
 fi
+RPM_NAME="limnium-${VERSION}-1.${ARCH}.rpm"
 CHECKSUMS_PATH="${OUTPUT_DIR}/${CHECKSUMS_NAME}"
 TEMPLATE="${REPO_ROOT}/packaging/linux/README.md.in"
 UNIT_FILE="${REPO_ROOT}/packaging/linux/limniumd.service"
+SPEC_TEMPLATE="${REPO_ROOT}/packaging/linux/limnium.spec.in"
 
 APP_BIN="${BIN_DIR}/limnium-app"
 APP_INCLUDED=0
@@ -222,6 +229,13 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     else
         echo "  deb:        dpkg-deb not found; skipped gracefully"
     fi
+    if [[ "${NO_RPM}" -eq 1 ]]; then
+        echo "  rpm:        skipped"
+    elif command -v rpmbuild >/dev/null 2>&1; then
+        echo "  rpm:        ${OUTPUT_DIR}/${RPM_NAME} (rpmbuild)"
+    else
+        echo "  rpm:        rpmbuild not found; skipped gracefully"
+    fi
     echo "Planned artifacts:"
     echo "  ${TARBALL_PATH}"
     echo "    bin/limnium, bin/limniumd"
@@ -234,12 +248,15 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     if [[ -n "${DEB_NAME}" && "${NO_DEB}" -eq 0 ]]; then
         echo "  ${OUTPUT_DIR}/${DEB_NAME} (when dpkg-deb is available)"
     fi
+    if [[ "${NO_RPM}" -eq 0 ]]; then
+        echo "  ${OUTPUT_DIR}/${RPM_NAME} (when rpmbuild is available)"
+    fi
     echo "  ${CHECKSUMS_PATH}"
     echo "DRY-RUN: complete (no files written)"
     exit 0
 fi
 
-for required in "${TEMPLATE}" "${UNIT_FILE}"; do
+for required in "${TEMPLATE}" "${UNIT_FILE}" "${SPEC_TEMPLATE}"; do
     if [[ ! -f "${required}" ]]; then
         echo "error: missing required packaging file: ${required}" >&2
         exit 1
@@ -458,6 +475,77 @@ elif [[ "${NO_DEB}" -eq 0 ]]; then
 fi
 
 # ------------------------------------------------------------------
+# Optional .rpm (rpmbuild only; skipped gracefully elsewhere)
+# ------------------------------------------------------------------
+RPM_PATH=""
+if [[ "${NO_RPM}" -eq 0 ]] && command -v rpmbuild >/dev/null 2>&1; then
+    echo "=== Building RPM ==="
+    RPMBUILD_DIR="${WORK_DIR}/rpmbuild"
+    RPM_OUT="${WORK_DIR}/rpmout"
+    mkdir -p "${RPMBUILD_DIR}/BUILD" "${RPMBUILD_DIR}/BUILDROOT" \
+        "${RPMBUILD_DIR}/RPMS" "${RPMBUILD_DIR}/SOURCES" \
+        "${RPMBUILD_DIR}/SPECS" "${RPMBUILD_DIR}/SRPMS" "${RPM_OUT}"
+    cp "${STAGE}/bin/limnium" "${RPMBUILD_DIR}/SOURCES/limnium"
+    cp "${STAGE}/bin/limniumd" "${RPMBUILD_DIR}/SOURCES/limniumd"
+    if [[ "${APP_INCLUDED}" -eq 1 ]]; then
+        cp "${STAGE}/bin/limnium-app" "${RPMBUILD_DIR}/SOURCES/limnium-app"
+    fi
+    cp "${STAGE}/share/doc/limnium/README.md" "${RPMBUILD_DIR}/SOURCES/README.md"
+    cp "${STAGE}/share/systemd/user/limniumd.service" \
+        "${RPMBUILD_DIR}/SOURCES/limniumd.service"
+    if python3 - "${SPEC_TEMPLATE}" "${RPMBUILD_DIR}/SPECS/limnium.spec" \
+        "${VERSION}" "${ARCH}" "${APP_INCLUDED}" <<'PY'
+import sys
+
+template, dest, version, arch, app_flag = sys.argv[1:6]
+text = open(template, encoding="utf-8").read()
+app = app_flag == "1"
+install = (
+    "install -D -m 0755 %{_sourcedir}/limnium-app %{buildroot}/usr/bin/limnium-app\n"
+    if app
+    else ""
+)
+files = "/usr/bin/limnium-app\n" if app else ""
+text = text.replace("@VERSION@", version).replace("@ARCH@", arch)
+text = text.replace("@APP_INSTALL@\n", install).replace("@APP_FILES@\n", files)
+leftover = [
+    token
+    for token in ("@VERSION@", "@ARCH@", "@APP_INSTALL@", "@APP_FILES@")
+    if token in text
+]
+if leftover:
+    sys.exit("error: unsubstituted RPM spec token(s): " + ", ".join(leftover))
+with open(dest, "w", encoding="utf-8") as fh:
+    fh.write(text)
+PY
+    then
+        RPM_LOG="${WORK_DIR}/rpmbuild.log"
+        if rpmbuild -bb \
+            --define "_topdir ${RPMBUILD_DIR}" \
+            --define "_rpmdir ${RPM_OUT}" \
+            --define "_build_id_links none" \
+            --target "${ARCH}" \
+            "${RPMBUILD_DIR}/SPECS/limnium.spec" >"${RPM_LOG}" 2>&1; then
+            RPM_BUILT="$(find "${RPM_OUT}" -type f -name '*.rpm' | LC_ALL=C sort | head -n 1)"
+            if [[ -n "${RPM_BUILT}" ]]; then
+                mv -f "${RPM_BUILT}" "${OUTPUT_DIR}/${RPM_NAME}"
+                RPM_PATH="${OUTPUT_DIR}/${RPM_NAME}"
+                echo "built .rpm: ${RPM_NAME}"
+            else
+                echo "warning: rpmbuild produced no .rpm; skipping .rpm (tarball is complete)" >&2
+            fi
+        else
+            echo "warning: rpmbuild failed; skipping .rpm (tarball is complete)" >&2
+            tail -n 10 "${RPM_LOG}" >&2 || true
+        fi
+    else
+        echo "warning: RPM spec template rendering failed; skipping .rpm (tarball is complete)" >&2
+    fi
+elif [[ "${NO_RPM}" -eq 0 ]]; then
+    echo "note: rpmbuild not found; skipping .rpm (tarball is complete)" >&2
+fi
+
+# ------------------------------------------------------------------
 # Outer checksums
 # ------------------------------------------------------------------
 CHECKSUM_TMP="${WORK_DIR}/checksums.txt"
@@ -466,12 +554,18 @@ printf '%s  %s\n' "$(sha256_of "${TARBALL_PATH}")" "${TARBALL_NAME}" >> "${CHECK
 if [[ -n "${DEB_PATH}" ]]; then
     printf '%s  %s\n' "$(sha256_of "${DEB_PATH}")" "${DEB_NAME}" >> "${CHECKSUM_TMP}"
 fi
+if [[ -n "${RPM_PATH}" ]]; then
+    printf '%s  %s\n' "$(sha256_of "${RPM_PATH}")" "${RPM_NAME}" >> "${CHECKSUM_TMP}"
+fi
 mv -f "${CHECKSUM_TMP}" "${CHECKSUMS_PATH}"
 
 echo "=== Linux package complete ==="
 echo "  tarball:   ${TARBALL_PATH}"
 if [[ -n "${DEB_PATH}" ]]; then
     echo "  deb:       ${DEB_PATH}"
+fi
+if [[ -n "${RPM_PATH}" ]]; then
+    echo "  rpm:       ${RPM_PATH}"
 fi
 echo "  checksums: ${CHECKSUMS_PATH}"
 echo "  app:       $(if [[ "${APP_INCLUDED}" -eq 1 ]]; then echo "included (limnium-app)"; else echo "not included"; fi)"

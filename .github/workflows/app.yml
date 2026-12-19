@@ -1,10 +1,10 @@
 name: App CI
 
-# macOS-first (the app is a GPUI desktop client; Windows GUI follows
-# the CLI/daemon). Runs only when app-relevant paths change so the
-# heavy gpui build never gates CLI-only work (cli.yml).
-# The Linux app build/test lives in app-linux.yml (same path filters,
-# informational until it has a green history).
+# Desktop app CI: macOS (GPUI AppKit) and Windows (GPUI Win32/DirectX,
+# built with the runner's MSVC toolchain). Runs only when app-relevant
+# paths change so the heavy gpui build never gates CLI-only work
+# (cli.yml). The Linux app build/test lives in app-linux.yml (same path
+# filters, informational until it has a green history).
 on:
   push:
     branches: [main]
@@ -51,6 +51,28 @@ jobs:
         run: cargo clippy -p limnium-app --all-targets -- -D warnings
       - name: cargo test
         # Pure geometry/view-model tests only — no window required.
+        run: cargo test -p limnium-app
+      - name: cargo build
+        run: cargo build -p limnium-app
+
+  windows:
+    name: Windows build
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: app-windows
+      - name: cargo clippy
+        run: cargo clippy -p limnium-app --all-targets -- -D warnings
+      - name: cargo test
+        # Pure geometry/view-model/tray-model tests only — no window required.
         run: cargo test -p limnium-app
       - name: cargo build
         run: cargo build -p limnium-app

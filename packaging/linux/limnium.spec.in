@@ -1,0 +1,28 @@
+Name: limnium
+Version: @VERSION@
+Release: 1
+Summary: Backup and multi-tier access CLI, daemon, and desktop app
+License: Apache-2.0
+URL: https://limnium.com
+BuildArch: @ARCH@
+AutoReqProv: no
+
+%description
+Limnium is a backup and multi-tier access system with content-addressed
+deduplication, verified integrity, client-side encryption, and random-access
+restore. This package contains the limnium CLI, the limniumd daemon, the GPUI
+desktop app when included, a sample systemd user unit, and the release README.
+
+%install
+install -D -m 0755 %{_sourcedir}/limnium %{buildroot}/usr/bin/limnium
+install -D -m 0755 %{_sourcedir}/limniumd %{buildroot}/usr/bin/limniumd
+@APP_INSTALL@
+install -D -m 0644 %{_sourcedir}/limniumd.service %{buildroot}/usr/lib/systemd/user/limniumd.service
+install -D -m 0644 %{_sourcedir}/README.md %{buildroot}/usr/share/doc/limnium/README.md
+
+%files
+/usr/bin/limnium
+/usr/bin/limniumd
+@APP_FILES@
+/usr/lib/systemd/user/limniumd.service
+/usr/share/doc/limnium/README.md

@@ -5,16 +5,13 @@ workspace as the macOS and Linux releases. This archive contains:
 
     limnium.exe     command-line client (limnium --help)
     limniumd.exe    resident daemon (schedules, snapshots, named-pipe IPC)
+@APP_CONTENT@
     README.md       this file
     SHA256SUMS      SHA-256 checksums for the files above
 
 ## Desktop app status
 
-The desktop app is not available for Windows under the pinned GPUI
-0.2.2: that release does not support Windows as a build target. The CLI
-and daemon are fully supported and speak the same JSON-RPC protocol over
-a named pipe (`\\.\pipe\limnium-<vault-hash>`); the macOS and Linux apps
-are clients of the same daemon and vault format.
+@APP_STATUS@
 
 ## Install
 
@@ -24,6 +21,7 @@ executables from the unpacked directory:
 
     .\limnium.exe --version
     .\limnium.exe --help
+@APP_COMMANDS@
 
 ## Service install
 
@@ -51,6 +49,7 @@ extracted files:
 
     certutil -hashfile .\limnium.exe SHA256
     certutil -hashfile .\limniumd.exe SHA256
+@APP_VERIFY@
 
 ## Signing status
 

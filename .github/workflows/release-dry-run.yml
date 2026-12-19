@@ -3,8 +3,9 @@ name: release-dry-run
 # PR / manual cross-platform release dry-run with NO secrets: on macOS
 # packages an ad-hoc signed (unsigned-for-distribution) Limnium.app and
 # DMG, runs the release preflight audit, and verifies SHA256SUMS; on
-# Linux packages the CLI/daemon tarball (+ optional .deb) and smoke-tests
-# the unpacked binaries; on Windows packages the CLI/daemon zip and
+# Linux packages the CLI/daemon tarball (+ optional .deb/.rpm) and
+# smoke-tests the unpacked binaries; on Windows packages the CLI/daemon +
+# GPUI app zip (plus optional MSI when WiX is on the runner) and
 # smoke-tests it. Never publishes a release.
 #
 # continue-on-error keeps this informational while the pipeline beds in;
@@ -109,13 +110,14 @@ jobs:
           path: |
             ${{ runner.temp }}/limnium-release-dry-run-linux/dist/*.tar.gz
             ${{ runner.temp }}/limnium-release-dry-run-linux/dist/*.deb
+            ${{ runner.temp }}/limnium-release-dry-run-linux/dist/*.rpm
             ${{ runner.temp }}/limnium-release-dry-run-linux/dist/SHA256SUMS-linux
           if-no-files-found: error
 
   windows-dry-run:
     name: Windows unsigned package dry-run (no secrets)
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     continue-on-error: true
     steps:
       - uses: actions/checkout@v7
@@ -134,7 +136,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $out = Join-Path $env:RUNNER_TEMP "limnium-release-dry-run-windows"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          ./scripts/package-windows.ps1 -OutputDir $out -ChecksumsName SHA256SUMS-windows
+          ./scripts/package-windows.ps1 -WithApp -OutputDir $out -ChecksumsName SHA256SUMS-windows
           foreach ($line in Get-Content (Join-Path $out "SHA256SUMS-windows")) {
             if ([string]::IsNullOrWhiteSpace($line)) { continue }
             $parts = $line -split '\s+', 2
@@ -156,6 +158,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "limnium --help failed" }
           & (Join-Path $root.FullName "limniumd.exe") --version
           if ($LASTEXITCODE -ne 0) { throw "limniumd --version failed" }
+          & (Join-Path $root.FullName "limnium-app.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "limnium-app --version failed" }
+          & (Join-Path $root.FullName "limnium-app.exe") --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "limnium-app --help failed" }
+          & (Join-Path $root.FullName "limnium-app.exe") --self-test
+          if ($LASTEXITCODE -ne 0) { throw "limnium-app --self-test failed" }
 
       - name: Upload dry-run Windows artifacts
         uses: actions/upload-artifact@v4
@@ -163,5 +171,6 @@ jobs:
           name: limnium-release-dry-run-windows
           path: |
             ${{ runner.temp }}/limnium-release-dry-run-windows/*.zip
+            ${{ runner.temp }}/limnium-release-dry-run-windows/*.msi
             ${{ runner.temp }}/limnium-release-dry-run-windows/SHA256SUMS-windows
           if-no-files-found: error
