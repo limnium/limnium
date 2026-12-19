@@ -134,7 +134,7 @@ pub struct LimniumApp {
     webhook_focus: FocusHandle,
     /// Deduplication ledger for native macOS alert notifications (#91).
     native_alerts: crate::notify::AlertTracker,
-    /// Last display pushed to the macOS menu-bar extra; avoids redundant
+    /// Last display pushed to the menu-bar extra / Linux tray; avoids redundant
     /// shim updates when neither status nor progress changed.
     last_status_display: Option<crate::statusbar::StatusDisplay>,
     /// Settings → Providers setup form state (#90).
@@ -390,7 +390,7 @@ impl LimniumApp {
         observed
     }
 
-    /// Poll the menu-bar action queue every second and keep the status
+    /// Poll the menu-bar / tray action queue every second and keep the
     /// item's title/status/tooltip/progress in sync with `VaultStatus`.
     fn spawn_status_poll(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
@@ -407,8 +407,8 @@ impl LimniumApp {
         .detach();
     }
 
-    /// Push `status` to the menu-bar extra when the pref is on and the
-    /// shim is active. Returns true when the rendered display changed.
+    /// Push `status` to the menu-bar extra / tray when the pref is on and
+    /// the runtime is active. Returns true when the rendered display changed.
     fn apply_statusbar_display(&mut self, status: &VaultStatus) -> bool {
         if !self.prefs.menu_bar_status || !crate::statusbar::runtime_status().is_active() {
             return false;
@@ -433,7 +433,7 @@ impl LimniumApp {
         self.apply_statusbar_display(&status)
     }
 
-    /// Dispatch one menu-bar action: Open activates the app/window,
+    /// Dispatch one tray action: Open activates the app/window,
     /// Back Up Now rides the existing daemon `Request::Backup` path, and
     /// Pause/Resume toggles the daemon's scheduled snapshot pause.
     fn dispatch_status_action(&mut self, action: StatusAction, cx: &mut Context<Self>) -> bool {
@@ -10304,41 +10304,46 @@ impl LimniumApp {
         row
     }
 
-    /// Settings → Alerts: macOS menu-bar extra runtime status, the
-    /// persisted `menu_bar_status` toggle, and honest unavailable copy.
+    /// Settings → Alerts: macOS menu-bar extra / Linux `StatusNotifierItem`
+    /// tray runtime status, the persisted `menu_bar_status` toggle, and
+    /// honest unavailable copy.
     #[allow(clippy::too_many_lines)]
     fn menu_bar_status_row(&mut self, cx: &mut Context<Self>) -> Div {
         use crate::statusbar::{self, RuntimeStatus};
 
         let status = statusbar::runtime_status();
+        let kind = if cfg!(target_os = "linux") {
+            "tray"
+        } else {
+            "menu-bar extra"
+        };
+        let kind_title = if cfg!(target_os = "linux") {
+            "Tray"
+        } else {
+            "Menu-bar extra"
+        };
         let mut row = div().flex().flex_col().gap_2();
         match &status {
             RuntimeStatus::Active => {
                 let enabled = self.prefs.menu_bar_status;
+                let chip = format!("{kind}: {}", if enabled { "on" } else { "off" });
                 let controls = div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_3()
-                    .child(Self::chip(
-                        if enabled {
-                            "menu-bar extra: on"
-                        } else {
-                            "menu-bar extra: off"
-                        },
-                        if enabled { OK } else { FG_MUTED },
-                    ))
+                    .child(Self::chip(&chip, if enabled { OK } else { FG_MUTED }))
                     .child(Self::button(
                         cx,
                         "menu-bar-status-toggle",
                         if enabled {
-                            "Disable Menu-Bar Extra"
+                            format!("Disable {kind_title}")
                         } else {
-                            "Enable Menu-Bar Extra"
+                            format!("Enable {kind_title}")
                         },
                         MUTED,
                         FG,
-                        |this, _, _, cx| {
+                        move |this, _, _, cx| {
                             let next = !this.prefs.menu_bar_status;
                             let message = match statusbar::set_enabled(next) {
                                 Ok(()) => {
@@ -10350,14 +10355,14 @@ impl LimniumApp {
                                         this.last_status_display = None;
                                     }
                                     match this.prefs.save() {
-                                        Ok(()) if next => "Menu-bar extra enabled".to_string(),
-                                        Ok(()) => "Menu-bar extra disabled".to_string(),
+                                        Ok(()) if next => format!("{kind_title} enabled"),
+                                        Ok(()) => format!("{kind_title} disabled"),
                                         Err(error) => {
-                                            format!("Menu-bar extra preference not saved: {error}")
+                                            format!("{kind_title} preference not saved: {error}")
                                         }
                                     }
                                 }
-                                Err(error) => format!("Menu-bar extra unavailable: {error}"),
+                                Err(error) => format!("{kind_title} unavailable: {error}"),
                             };
                             this.toast = Some(message.into());
                             cx.notify();
@@ -10366,29 +10371,37 @@ impl LimniumApp {
                 row = row
                     .child(Self::hint(status.summary()))
                     .child(controls)
-                    .child(Self::hint(
-                        "The menu-bar extra shows Protected / At risk / Paused / backing-up state and live `Backing up · N / M files` progress. Actions: Open Limnium, Back Up Now, and Pause/Resume scheduled snapshots (manual backups still run while paused)."
-                            .to_string(),
-                    ));
+                    .child(Self::hint(format!(
+                        "The {kind} shows Protected / At risk / Paused / backing-up state and live `Backing up · N / M files` progress. Actions: Open Limnium, Back Up Now, and Pause/Resume scheduled snapshots (manual backups still run while paused)."
+                    )));
             }
             RuntimeStatus::Failed(error) => {
                 row = row
-                    .child(Self::chip("menu-bar extra unavailable", FG_MUTED))
+                    .child(Self::chip(&format!("{kind} unavailable"), FG_MUTED))
                     .child(Self::hint(format!(
-                        "The menu-bar shim is present but not usable ({error}). The in-app status bar and `limnium schedule --pause`/`--resume` stay available."
+                        "The {kind} runtime is present but not usable ({error}). The in-app status bar and `limnium schedule --pause`/`--resume` stay available."
                     )));
             }
             RuntimeStatus::Unavailable => {
+                let (chip, hint) = if cfg!(target_os = "macos") {
+                    (
+                        "menu-bar extra unavailable",
+                        "The menu-bar extra needs the packaged Limnium.app with its embedded LimniumStatus.dylib; this build has none. Pause/Resume scheduled snapshots with `limnium schedule --pause` / `--resume`.".to_string(),
+                    )
+                } else if cfg!(target_os = "linux") {
+                    (
+                        "tray unavailable",
+                        "The tray needs a D-Bus session bus and a StatusNotifierItem host (KDE Plasma, XFCE panel, GNOME AppIndicator extension, waybar); this session has none. Pause/Resume scheduled snapshots with `limnium schedule --pause` / `--resume`.".to_string(),
+                    )
+                } else {
+                    (
+                        "menu-bar extra unavailable",
+                        "The menu-bar extra / tray is macOS-only in this build (GPUI 0.2.2 exposes no Windows tray API); pause/resume scheduled snapshots with `limnium schedule --pause` / `--resume`.".to_string(),
+                    )
+                };
                 row = row
-                    .child(Self::chip("menu-bar extra unavailable", FG_MUTED))
-                    .child(Self::hint(
-                        if cfg!(target_os = "macos") {
-                            "The menu-bar extra needs the packaged Limnium.app with its embedded LimniumStatus.dylib; this build has none. Pause/Resume scheduled snapshots with `limnium schedule --pause` / `--resume`."
-                        } else {
-                            "The menu-bar extra is macOS-only in this build (GPUI 0.2.2 exposes no Linux/Windows tray API); pause/resume scheduled snapshots with `limnium schedule --pause` / `--resume`."
-                        }
-                        .to_string(),
-                    ));
+                    .child(Self::chip(chip, FG_MUTED))
+                    .child(Self::hint(hint));
             }
         }
         row
