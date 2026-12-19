@@ -33,6 +33,11 @@ gif = "0.14.2"
 # features cover LZW, Deflate, PackBits, and JPEG-in-TIFF through pure
 # Rust crates (weezl, flate2/miniz_oxide, zune-jpeg, fax). No C deps.
 tiff = "0.11.3"
+# Strip decompression for TIFF RGBPalette images (#133): both crates
+# are already in the tree via `tiff` and are MIT/Apache-2.0, MSRV
+# 1.85, pure Rust. flate2 uses the miniz_oxide backend only.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+weezl = "0.1.12"
 # Pure-Rust HEIC/HEIF and AVIF still-image decoding for perceptual
 # hashing (#133): heifer 0.10.1 is MIT OR Apache-2.0, MSRV 1.85,
 # #![forbid(unsafe_code)], and pulls only pure-Rust crates (no C).
@@ -45,6 +50,16 @@ heifer = { version = "=0.10.1", default-features = false, features = ["avif"] }
 # track in an ISOBMFF container (#133): MIT OR Apache-2.0, MSRV 1.85,
 # pure Rust, no unsafe. Same crate family heifer uses for AVIF items.
 heifer-av1-dec = "=0.10.1"
+# Pure-Rust VP9 keyframe decoder for perceptual hashing (#133): MIT,
+# zero dependencies, no C/FFI. Runtime SIMD is bit-exact; decoder
+# limits bound frame allocation before decoding.
+vp9dec = "=0.2.0"
+# Pure-Rust H.264 keyframe decoder for perceptual hashing (#133):
+# rusty_h264 0.17.4 is BSD-2-Clause, MSRV 1.85, forbid(unsafe_code)
+# in shipped builds, no C/FFI. Default features are off (no asm SIMD,
+# no process-wide global allocator); `std` only.
+rusty_h264-common = { version = "=0.17.4", default-features = false, features = ["std"] }
+rusty_h264-decoder = { version = "=0.17.4", default-features = false, features = ["std"] }
 # Pure-Rust audio decoding for perceptual hashing (#111, #133):
 # WAV/PCM, MP3, FLAC, Ogg Vorbis, Matroska/WebM, MP4/M4A AAC/ALAC,
 # AIFF/AIFC, CAF, and ADPCM (WAV MS/IMA, CAF IMA4). MPL-2.0 (allowed in

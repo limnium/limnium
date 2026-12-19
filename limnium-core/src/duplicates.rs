@@ -12,19 +12,21 @@
 //! * **Perceptual similarity** is a pure-Rust, no-C-dependency
 //!   `aHash` + `dHash` (128 bits, rotation-canonicalized) over PNG,
 //!   JPEG, BMP, PNM (`P2`/`P3`/`P5`/`P6`), WebP (first frame), GIF
-//!   (first frame), TIFF (first page, classic or `BigTIFF`, chunky or
-//!   planar), HEIC/HEIF, and AVIF still images, a first-keyframe
-//!   fingerprint over AV1 video tracks in ISOBMFF (MP4/MOV) and
+//!   (first frame), TIFF (first page, classic or `BigTIFF`, chunky,
+//!   planar, or 8-bit `RGBPalette`), HEIC/HEIF and AVIF still images and
+//!   image sequences (first frame), a first-keyframe fingerprint over
+//!   AV1, HEVC, VP9, and H.264 video tracks in ISOBMFF (MP4/MOV) and
 //!   Matroska/WebM (MKV/WebM/MKA), plus a 128-bit pitch-contour +
 //!   energy-envelope fingerprint over WAV/PCM, MP3, FLAC, Ogg Vorbis,
 //!   Ogg Opus, Matroska/WebM audio, M4A/AAC, ALAC, AIFF/AIFC, CAF, and
 //!   ADPCM audio. Decoding uses pure-Rust crates (`png`, `zune-jpeg`,
-//!   `image-webp`, `gif`, `tiff`, `heifer`, `symphonia`,
+//!   `image-webp`, `gif`, `tiff`, `flate2`, `weezl`, `heifer`,
+//!   `heifer-av1-dec`, `vp9dec`, `rusty_h264`, `symphonia`,
 //!   `symphonia-opus`, `rustfft`); formats are sniffed from magic bytes,
 //!   with the extension as a fallback for malformed payloads. Audio,
 //!   image, and video fingerprints never cluster with each other.
-//!   HEVC/H.264/VP9 video, TIFF `RGBPalette`, and AIFF ADPCM remain out
-//!   of scope (see the module docs in `docs/space-duplicates.md`).
+//!   AIFF ADPCM remains out of scope (see the module docs in
+//!   `docs/space-duplicates.md`).
 //! * The scanner accepts live directories, vault snapshots (reusing
 //!   manifest drop lists; multi-host catalogs work through the shared
 //!   `Vault`), or both together for cross live↔snapshot clusters.
@@ -394,6 +396,9 @@ fn is_perceptual_extension(ext_lower: &str) -> bool {
             | "heic"
             | "heif"
             | "avif"
+            | "heics"
+            | "avis"
+            | "avifs"
     ) || is_video_extension(ext_lower)
         || crate::perceptual_audio::is_audio_extension(ext_lower)
 }
@@ -449,21 +454,20 @@ fn ftyp_brands(data: &[u8]) -> Option<(&[u8], &[u8])> {
 
 fn is_heif_image_brand(brand: &[u8]) -> bool {
     brand_equals(brand, b"avif")
+        || brand_equals(brand, b"avis")
         || brand_equals(brand, b"heic")
         || brand_equals(brand, b"heix")
         || brand_equals(brand, b"hevc")
         || brand_equals(brand, b"hevx")
         || brand_equals(brand, b"mif1")
         || brand_equals(brand, b"mif2")
+        || brand_equals(brand, b"msf1")
 }
 
 fn is_isobmff_image(data: &[u8]) -> bool {
     let Some((major, compatible)) = ftyp_brands(data) else {
         return false;
     };
-    if brand_equals(major, b"avis") || brand_equals(major, b"msf1") {
-        return false;
-    }
     is_heif_image_brand(major) || compatible.chunks_exact(4).any(is_heif_image_brand)
 }
 
@@ -511,7 +515,7 @@ fn format_from_extension(ext_lower: &str) -> Option<ImageFormat> {
         "webp" => Some(ImageFormat::WebP),
         "gif" => Some(ImageFormat::Gif),
         "tif" | "tiff" => Some(ImageFormat::Tiff),
-        "heic" | "heif" | "avif" => Some(ImageFormat::Heif),
+        "heic" | "heif" | "avif" | "heics" | "avis" | "avifs" => Some(ImageFormat::Heif),
         _ => None,
     }
 }
@@ -1138,12 +1142,17 @@ fn decode_gif(data: &[u8]) -> std::result::Result<RgbImage, String> {
 /// float gray, gray+alpha, RGB, and RGBA samples are supported in
 /// chunky or planar layouts; LZW, Deflate, `PackBits`, and
 /// JPEG-in-TIFF compression decode through the pure-Rust `tiff` crate.
-/// `RGBPalette` images are rejected by the `tiff` crate before pixel
-/// decoding and remain unsupported.
+/// 8-bit `RGBPalette` images route to [`decode_palette_tiff`].
 #[allow(clippy::too_many_lines)]
 fn decode_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
     let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(data))
         .map_err(|error| format!("invalid TIFF header: {error}"))?;
+    let photometric = decoder
+        .find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation)
+        .map_err(|error| format!("invalid TIFF photometric interpretation: {error}"))?;
+    if photometric == Some(tiff::tags::PhotometricInterpretation::RGBPalette.to_u16()) {
+        return decode_palette_tiff(data);
+    }
     let (raw_width, raw_height) = decoder
         .dimensions()
         .map_err(|error| format!("invalid TIFF dimensions: {error}"))?;
@@ -1280,6 +1289,257 @@ fn decode_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
     Ok(RgbImage { width, height, rgb })
 }
 
+/// Decode the first page of an 8-bit `RGBPalette` TIFF. The `tiff`
+/// crate parses the IFD (classic and `BigTIFF`) but rejects palette
+/// images before pixel decode (`Decoder::colortype`), so strips are
+/// decompressed here (uncompressed, Deflate, `PackBits`, LZW) and mapped
+/// through the `ColorMap` (3 × 2^8 16-bit entries, high byte taken as
+/// 8-bit RGB).
+#[allow(clippy::too_many_lines)]
+fn decode_palette_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
+    use tiff::tags::Tag;
+    let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(data))
+        .map_err(|error| format!("invalid TIFF header: {error}"))?;
+    if !matches!(decoder.get_chunk_type(), tiff::decoder::ChunkType::Strip) {
+        return Err("unsupported tiled TIFF palette image".to_string());
+    }
+    let (raw_width, raw_height) = decoder
+        .dimensions()
+        .map_err(|error| format!("invalid TIFF dimensions: {error}"))?;
+    if raw_width == 0 || raw_height == 0 {
+        return Err("TIFF image has zero dimension".to_string());
+    }
+    let width = raw_width as usize;
+    let height = raw_height as usize;
+    let pixels = checked_pixel_count(width, height, "TIFF")?;
+    let samples = decoder
+        .find_tag_unsigned::<u16>(Tag::SamplesPerPixel)
+        .map_err(|error| format!("invalid TIFF samples per pixel: {error}"))?
+        .unwrap_or(1);
+    if samples != 1 {
+        return Err(format!("unsupported TIFF palette sample count {samples}"));
+    }
+    let bits = decoder
+        .find_tag_unsigned_vec::<u16>(Tag::BitsPerSample)
+        .map_err(|error| format!("invalid TIFF bits per sample: {error}"))?
+        .unwrap_or_else(|| vec![1]);
+    if bits != [8] {
+        return Err(format!("unsupported TIFF palette bit depth {bits:?}"));
+    }
+    let planar = decoder
+        .find_tag_unsigned::<u16>(Tag::PlanarConfiguration)
+        .map_err(|error| format!("invalid TIFF planar configuration: {error}"))?
+        .unwrap_or(1);
+    if planar != 1 {
+        return Err(format!(
+            "unsupported TIFF palette planar configuration {planar}"
+        ));
+    }
+    let predictor = decoder
+        .find_tag_unsigned::<u16>(Tag::Predictor)
+        .map_err(|error| format!("invalid TIFF predictor: {error}"))?
+        .unwrap_or(1);
+    if !matches!(predictor, 1 | 2) {
+        return Err(format!("unsupported TIFF palette predictor {predictor}"));
+    }
+    let compression = decoder
+        .find_tag_unsigned::<u16>(Tag::Compression)
+        .map_err(|error| format!("invalid TIFF compression: {error}"))?
+        .unwrap_or(1);
+    let rows_per_strip = decoder
+        .find_tag_unsigned::<u32>(Tag::RowsPerStrip)
+        .map_err(|error| format!("invalid TIFF rows per strip: {error}"))?
+        .unwrap_or(raw_height);
+    if rows_per_strip == 0 {
+        return Err("invalid TIFF palette rows per strip: 0".to_string());
+    }
+    let offsets = decoder
+        .find_tag_unsigned_vec::<u64>(Tag::StripOffsets)
+        .map_err(|error| format!("invalid TIFF strip offsets: {error}"))?
+        .ok_or_else(|| "TIFF palette image is missing StripOffsets".to_string())?;
+    let counts = decoder
+        .find_tag_unsigned_vec::<u64>(Tag::StripByteCounts)
+        .map_err(|error| format!("invalid TIFF strip byte counts: {error}"))?
+        .ok_or_else(|| "TIFF palette image is missing StripByteCounts".to_string())?;
+    let color_map = decoder
+        .find_tag_unsigned_vec::<u16>(Tag::ColorMap)
+        .map_err(|error| format!("invalid TIFF color map: {error}"))?
+        .ok_or_else(|| "TIFF palette image is missing ColorMap".to_string())?;
+    if color_map.len() != 3 * 256 {
+        return Err(format!(
+            "invalid TIFF palette ColorMap length {} (expected 768)",
+            color_map.len()
+        ));
+    }
+    let rows_per_strip = rows_per_strip as usize;
+    let strips = height.div_ceil(rows_per_strip);
+    if offsets.len() != strips || counts.len() != strips {
+        return Err(format!(
+            "TIFF palette strip table has {} offsets and {} byte counts, expected {strips}",
+            offsets.len(),
+            counts.len()
+        ));
+    }
+    let mut indices = Vec::with_capacity(pixels);
+    let mut row_start = 0usize;
+    for (&offset, &count) in offsets.iter().zip(&counts) {
+        let rows = (height - row_start).min(rows_per_strip);
+        let expected = rows
+            .checked_mul(width)
+            .ok_or_else(|| "TIFF palette strip size overflow".to_string())?;
+        let offset = usize::try_from(offset)
+            .map_err(|_| "TIFF palette strip offset overflow".to_string())?;
+        let count =
+            usize::try_from(count).map_err(|_| "TIFF palette strip size overflow".to_string())?;
+        let end = offset
+            .checked_add(count)
+            .ok_or_else(|| "TIFF palette strip range overflow".to_string())?;
+        let compressed = data
+            .get(offset..end)
+            .ok_or_else(|| "TIFF palette strip lies outside the input".to_string())?;
+        let mut strip = decode_palette_strip(compressed, compression, expected)?;
+        if predictor == 2 {
+            for row in strip.chunks_exact_mut(width) {
+                let mut prev = 0u8;
+                for value in row {
+                    *value = value.wrapping_add(prev);
+                    prev = *value;
+                }
+            }
+        }
+        indices.extend_from_slice(&strip);
+        row_start += rows;
+    }
+    if indices.len() != pixels {
+        return Err(format!(
+            "TIFF palette pixel data has {} samples, expected {pixels}",
+            indices.len()
+        ));
+    }
+    let mut rgb = Vec::with_capacity(pixels);
+    for &index in &indices {
+        let at = usize::from(index);
+        rgb.push([
+            (color_map[at] >> 8) as u8,
+            (color_map[256 + at] >> 8) as u8,
+            (color_map[512 + at] >> 8) as u8,
+        ]);
+    }
+    Ok(RgbImage { width, height, rgb })
+}
+
+fn decode_palette_strip(
+    compressed: &[u8],
+    compression: u16,
+    expected: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    match compression {
+        1 => {
+            if compressed.len() < expected {
+                return Err(format!(
+                    "TIFF palette strip truncated: {} of {expected} bytes",
+                    compressed.len()
+                ));
+            }
+            Ok(compressed[..expected].to_vec())
+        }
+        8 | 32946 => {
+            let mut out = Vec::with_capacity(expected);
+            let decoder = flate2::read::ZlibDecoder::new(compressed);
+            decoder
+                .take(expected as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(|error| format!("TIFF palette Deflate decode failed: {error}"))?;
+            if out.len() != expected {
+                return Err(format!(
+                    "TIFF palette Deflate strip has {} bytes, expected {expected}",
+                    out.len()
+                ));
+            }
+            Ok(out)
+        }
+        5 => decode_palette_lzw(compressed, expected),
+        32773 => decode_palette_packbits(compressed, expected),
+        other => Err(format!("unsupported TIFF palette compression {other}")),
+    }
+}
+
+fn decode_palette_lzw(compressed: &[u8], expected: usize) -> std::result::Result<Vec<u8>, String> {
+    let mut decoder = weezl::decode::Configuration::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+        .with_yield_on_full_buffer(true)
+        .build();
+    let mut out = vec![0u8; expected];
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    loop {
+        if out_pos == expected {
+            break;
+        }
+        let result = decoder.decode_bytes(&compressed[in_pos..], &mut out[out_pos..]);
+        in_pos += result.consumed_in;
+        out_pos += result.consumed_out;
+        match result.status {
+            Ok(weezl::LzwStatus::Ok) => {
+                if result.consumed_in == 0 && result.consumed_out == 0 {
+                    return Err("TIFF palette LZW strip truncated".to_string());
+                }
+            }
+            Ok(weezl::LzwStatus::Done) => break,
+            Ok(weezl::LzwStatus::NoProgress) => {
+                return Err("TIFF palette LZW strip truncated".to_string());
+            }
+            Err(error) => {
+                return Err(format!("TIFF palette LZW decode failed: {error}"));
+            }
+        }
+    }
+    if out_pos != expected {
+        return Err(format!(
+            "TIFF palette LZW strip has {out_pos} bytes, expected {expected}"
+        ));
+    }
+    Ok(out)
+}
+
+fn decode_palette_packbits(
+    compressed: &[u8],
+    expected: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(expected);
+    let mut pos = 0usize;
+    while pos < compressed.len() && out.len() < expected {
+        let header = compressed[pos] as i8;
+        pos += 1;
+        if header >= 0 {
+            let count = usize::from(header as u8) + 1;
+            let take = count.min(expected - out.len());
+            let end = pos
+                .checked_add(take)
+                .ok_or_else(|| "TIFF palette PackBits range overflow".to_string())?;
+            let run = compressed
+                .get(pos..end)
+                .ok_or_else(|| "truncated TIFF palette PackBits strip".to_string())?;
+            out.extend_from_slice(run);
+            pos = end;
+        } else if header != -128 {
+            let value = *compressed
+                .get(pos)
+                .ok_or_else(|| "truncated TIFF palette PackBits strip".to_string())?;
+            pos += 1;
+            let count = (1i32 - i32::from(header)) as usize;
+            let take = count.min(expected - out.len());
+            out.extend(std::iter::repeat_n(value, take));
+        }
+    }
+    if out.len() != expected {
+        return Err(format!(
+            "TIFF palette PackBits strip has {} bytes, expected {expected}",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
 fn checked_pixel_count(
     width: usize,
     height: usize,
@@ -1327,32 +1587,104 @@ fn rgb_from_rgba8(
 fn is_avif_brand(data: &[u8]) -> bool {
     ftyp_brands(data).is_some_and(|(major, compatible)| {
         brand_equals(major, b"avif")
+            || brand_equals(major, b"avis")
             || compatible
                 .chunks_exact(4)
-                .any(|brand| brand_equals(brand, b"avif"))
+                .any(|brand| brand_equals(brand, b"avif") || brand_equals(brand, b"avis"))
     })
 }
 
 fn heif_label(data: &[u8], extension: &str) -> &'static str {
-    if is_avif_brand(data) || (ftyp_brands(data).is_none() && extension == "avif") {
+    if is_avif_brand(data)
+        || (ftyp_brands(data).is_none() && matches!(extension, "avif" | "avis" | "avifs"))
+    {
         "AVIF"
     } else {
         "HEIC/HEIF"
     }
 }
 
-/// Decode a still HEIC/HEIF or AVIF image through `heifer` into an RGB
-/// raster. Dimensions are checked before the pixel decode; the decoder
-/// runs single-threaded with the shared pixel cap, and alpha is ignored
-/// like PNG/JPEG.
+fn is_heif_sequence_candidate(data: &[u8], extension: &str) -> bool {
+    let brand = ftyp_brands(data).is_some_and(|(major, compatible)| {
+        [b"avis".as_slice(), b"msf1", b"hevc", b"hevx"]
+            .iter()
+            .any(|expected| brand_equals(major, expected))
+            || compatible
+                .chunks_exact(4)
+                .any(|brand| brand_equals(brand, b"avis") || brand_equals(brand, b"msf1"))
+    });
+    brand || matches!(extension, "heics" | "avis" | "avifs")
+}
+
+fn decode_heif_sequence(
+    data: &[u8],
+    options: &heifer::Options,
+    label: &str,
+) -> std::result::Result<RgbImage, String> {
+    match heifer::decode_sequence_frame_with_options(data, 0, options) {
+        Ok(image) => {
+            let rgba = image.to_rgba8();
+            rgb_from_rgba8(image.width, image.height, &rgba, label)
+        }
+        // heifer's sequence track reader handles HEVC (hvc1/hev1) only;
+        // AV1 image sequences (`avis`) decode through heifer-av1-dec.
+        Err(heifer::Error::Unsupported(_)) => avif_sequence_first_frame(data, label),
+        Err(error) => Err(format!("{label} sequence decode failed: {error}")),
+    }
+}
+
+fn avif_sequence_first_frame(data: &[u8], label: &str) -> std::result::Result<RgbImage, String> {
+    let tracks = heifer::heifer_isobmff::track::parse_tracks(data)
+        .map_err(|error| format!("invalid ISOBMFF sequence: {error}"))?;
+    let Some((track_index, track)) = tracks.iter().enumerate().find(|(_, track)| {
+        matches!(&track.handler.0, b"pict" | b"vide") && track.coding.0 == *b"av01"
+    }) else {
+        return Err(format!("{label} sequence has no AV1 track"));
+    };
+    let Some(sample_index) = track.samples.iter().position(|sample| sample.sync) else {
+        return Err(format!("{label} sequence frame has no keyframe sample"));
+    };
+    let sample = &track.samples[sample_index];
+    if sample.size == 0 {
+        return Err(format!("{label} sequence keyframe sample is empty"));
+    }
+    if u64::from(sample.size) > PERCEPTUAL_MAX_FILE_BYTES {
+        return Err(format!(
+            "{label} sequence keyframe sample is too large: {} bytes (max {PERCEPTUAL_MAX_FILE_BYTES})",
+            sample.size
+        ));
+    }
+    let sample_bytes = track.sample_data(data, sample_index).map_err(|error| {
+        format!("{label} sequence sample {sample_index} is unreadable: {error}")
+    })?;
+    let config = track_av1_config(data, track_index)
+        .map_err(|error| format!("{label} sequence: {error}"))?;
+    decode_av1_keyframe_raster(sample_bytes, &config.config_obus, label)
+}
+
+/// Decode the first frame of a HEIC/HEIF or AVIF still image or image
+/// sequence through `heifer` into an RGB raster. Dimensions are checked
+/// before the pixel decode; the decoder runs single-threaded with the
+/// shared pixel cap, and alpha is ignored like PNG/JPEG. Sequence-only
+/// files (no `meta` primary still) decode frame 0 through the sequence
+/// track reader (AV1 sequences through `heifer-av1-dec`).
 fn decode_heif(data: &[u8], extension: &str) -> std::result::Result<RgbImage, String> {
     let label = heif_label(data, extension);
-    if let Ok(info) = heifer::read_info(data) {
-        checked_pixel_count(info.width as usize, info.height as usize, label)?;
-    }
     let options = heifer::Options::new()
         .with_max_threads(1)
         .with_max_pixels(PERCEPTUAL_MAX_PIXELS as u64);
+    if let Ok(info) = heifer::read_info(data) {
+        checked_pixel_count(info.width as usize, info.height as usize, label)?;
+        if info.has_sequence && !info.has_primary_image {
+            return decode_heif_sequence(data, &options, label);
+        }
+        let image = heifer::decode_rgba8(data, &options)
+            .map_err(|error| format!("{label} decode failed: {error}"))?;
+        return rgb_from_rgba8(image.width, image.height, &image.data, label);
+    }
+    if is_heif_sequence_candidate(data, extension) {
+        return decode_heif_sequence(data, &options, label);
+    }
     let image = heifer::decode_rgba8(data, &options)
         .map_err(|error| format!("{label} decode failed: {error}"))?;
     rgb_from_rgba8(image.width, image.height, &image.data, label)
@@ -1376,12 +1708,15 @@ fn required_child<'a>(
     iso_child(content, kind)?.ok_or_else(|| format!("invalid ISOBMFF video: missing `{what}` box"))
 }
 
-/// Extract the `av1C` configuration record of the `track_index`-th
-/// `trak` in the `moov` box.
-fn track_av1_config(
+/// Extract the `child_kind` box of the `track_index`-th `trak`'s
+/// sample entry in the `moov` box (visual sample entries start their
+/// child boxes 78 bytes in).
+fn track_config_child(
     data: &[u8],
     track_index: usize,
-) -> std::result::Result<heifer::heifer_isobmff::boxes::Av1Config, String> {
+    child_kind: [u8; 4],
+    label: &str,
+) -> std::result::Result<Vec<u8>, String> {
     let moov = required_child(data, b"moov", "moov")?;
     let mut index = 0usize;
     for boxed in heifer::heifer_isobmff::BoxIter::new(moov) {
@@ -1401,21 +1736,207 @@ fn track_av1_config(
                 .next()
                 .ok_or_else(|| "invalid ISOBMFF video: empty `stsd` box".to_string())?
                 .map_err(|error| format!("invalid ISOBMFF video: {error}"))?;
-            let children = entry.content.get(78..).ok_or_else(|| {
-                "invalid ISOBMFF video: truncated `av01` sample entry".to_string()
-            })?;
+            let children = entry
+                .content
+                .get(78..)
+                .ok_or_else(|| format!("invalid ISOBMFF video: truncated {label} sample entry"))?;
             for child in heifer::heifer_isobmff::BoxIter::new(children) {
                 let child = child.map_err(|error| format!("invalid ISOBMFF video: {error}"))?;
-                if child.header.box_type.0 == *b"av1C" {
-                    return heifer::heifer_isobmff::boxes::Av1Config::parse(child.content)
-                        .map_err(|error| format!("invalid AV1 configuration: {error}"));
+                if child.header.box_type.0 == child_kind {
+                    return Ok(child.content.to_vec());
                 }
             }
-            return Err("AV1 video track is missing its `av1C` box".to_string());
+            return Err(format!(
+                "{label} video track is missing its `{}` box",
+                String::from_utf8_lossy(&child_kind)
+            ));
         }
         index += 1;
     }
-    Err("AV1 video track not found in `moov`".to_string())
+    Err(format!("{label} video track not found in `moov`"))
+}
+
+fn track_av1_config(
+    data: &[u8],
+    track_index: usize,
+) -> std::result::Result<heifer::heifer_isobmff::boxes::Av1Config, String> {
+    let content = track_config_child(data, track_index, *b"av1C", "AV1")?;
+    heifer::heifer_isobmff::boxes::Av1Config::parse(&content)
+        .map_err(|error| format!("invalid AV1 configuration: {error}"))
+}
+
+/// `AVCDecoderConfigurationRecord` (`avcC`): parameter sets and the NAL
+/// length prefix size of the samples.
+struct AvcConfig {
+    length_size: usize,
+    parameter_sets: Vec<Vec<u8>>,
+}
+
+fn read_u16_at(data: &[u8], pos: &mut usize) -> std::result::Result<usize, String> {
+    let end = pos
+        .checked_add(2)
+        .ok_or_else(|| "invalid AVC configuration: offset overflow".to_string())?;
+    let bytes = data
+        .get(*pos..end)
+        .ok_or_else(|| "invalid AVC configuration: truncated `avcC`".to_string())?;
+    *pos = end;
+    Ok(usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+}
+
+impl AvcConfig {
+    fn parse(data: &[u8]) -> std::result::Result<Self, String> {
+        if data.len() < 7 {
+            return Err("invalid AVC configuration: truncated `avcC`".to_string());
+        }
+        if data[0] != 1 {
+            return Err(format!(
+                "invalid AVC configuration: unsupported version {}",
+                data[0]
+            ));
+        }
+        let length_size = usize::from(data[4] & 0x03) + 1;
+        if length_size == 3 {
+            return Err("invalid AVC configuration: 3-byte NAL length size".to_string());
+        }
+        let mut pos = 5usize;
+        let sps_count = usize::from(data[pos] & 0x1f);
+        pos += 1;
+        let mut parameter_sets = Vec::new();
+        for _ in 0..sps_count {
+            let len = read_u16_at(data, &mut pos)?;
+            let end = pos
+                .checked_add(len)
+                .ok_or_else(|| "invalid AVC configuration: SPS length overflow".to_string())?;
+            let nal = data
+                .get(pos..end)
+                .ok_or_else(|| "invalid AVC configuration: truncated SPS".to_string())?;
+            validate_avc_sps(nal, "H.264 video")?;
+            parameter_sets.push(nal.to_vec());
+            pos = end;
+        }
+        let pps_count = *data
+            .get(pos)
+            .ok_or_else(|| "invalid AVC configuration: missing PPS count".to_string())?;
+        pos += 1;
+        for _ in 0..usize::from(pps_count) {
+            let len = read_u16_at(data, &mut pos)?;
+            let end = pos
+                .checked_add(len)
+                .ok_or_else(|| "invalid AVC configuration: PPS length overflow".to_string())?;
+            let nal = data
+                .get(pos..end)
+                .ok_or_else(|| "invalid AVC configuration: truncated PPS".to_string())?;
+            parameter_sets.push(nal.to_vec());
+            pos = end;
+        }
+        if parameter_sets.is_empty() {
+            return Err("invalid AVC configuration: no parameter sets".to_string());
+        }
+        Ok(Self {
+            length_size,
+            parameter_sets,
+        })
+    }
+}
+
+fn validate_avc_sps(nal: &[u8], label: &str) -> std::result::Result<(), String> {
+    if nal.len() < 2 {
+        return Err(format!("invalid {label} SPS: truncated NAL unit"));
+    }
+    let rbsp = rusty_h264_common::nal::emulation_unprevent(&nal[1..]);
+    let sps = rusty_h264_decoder::Sps::parse(&rbsp)
+        .map_err(|error| format!("invalid {label} SPS: {error}"))?;
+    checked_pixel_count(sps.coded_width(), sps.coded_height(), label)?;
+    if sps.display_width() == 0 || sps.display_height() == 0 {
+        return Err(format!("invalid {label} SPS: zero display size"));
+    }
+    Ok(())
+}
+
+/// Decode the first picture of an H.264 keyframe (`avcC` parameter sets
+/// plus the sample's length-prefixed NAL units) through `rusty_h264`
+/// into the rotation-canonical video raster hasher with the shared
+/// pixel cap. The coded size is checked from the SPS before decoding;
+/// color is treated as limited-range BT.601 (the H.264 default when the
+/// VUI is unspecified).
+#[allow(clippy::too_many_lines)]
+fn h264_keyframe_fingerprint(
+    config: &AvcConfig,
+    sample_bytes: &[u8],
+    label: &str,
+) -> std::result::Result<PerceptualHash, String> {
+    let mut annex_b = Vec::new();
+    for nal in &config.parameter_sets {
+        if nal.first().map(|byte| byte & 0x1f) == Some(7) {
+            validate_avc_sps(nal, label)?;
+        }
+        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+        annex_b.extend_from_slice(nal);
+    }
+    let mut rest = sample_bytes;
+    while !rest.is_empty() {
+        let (prefix, tail) = rest
+            .split_at_checked(config.length_size)
+            .ok_or_else(|| format!("invalid {label} keyframe: truncated NAL length prefix"))?;
+        let length = prefix
+            .iter()
+            .fold(0usize, |acc, &byte| (acc << 8) | usize::from(byte));
+        let (nal, tail) = tail
+            .split_at_checked(length)
+            .ok_or_else(|| format!("invalid {label} keyframe: truncated NAL unit"))?;
+        rest = tail;
+        if nal.is_empty() {
+            continue;
+        }
+        if nal.first().map(|byte| byte & 0x1f) == Some(7) {
+            validate_avc_sps(nal, label)?;
+        }
+        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+        annex_b.extend_from_slice(nal);
+    }
+    let mut decoder = rusty_h264_decoder::Decoder::new();
+    let frame = decoder
+        .decode(&annex_b)
+        .map_err(|error| format!("{label} decode failed: {error}"))?
+        .ok_or_else(|| format!("{label} keyframe produced no decoded picture"))?;
+    let width = frame.width;
+    let height = frame.height;
+    checked_pixel_count(width, height, label)?;
+    if width % 2 != 0 || height % 2 != 0 {
+        return Err(format!(
+            "unsupported {label} odd dimensions {width}x{height}"
+        ));
+    }
+    let chroma_width = width / 2;
+    let chroma_height = height / 2;
+    let luma_len = width
+        .checked_mul(height)
+        .ok_or_else(|| format!("{label} dimensions overflow"))?;
+    let chroma_len = chroma_width
+        .checked_mul(chroma_height)
+        .ok_or_else(|| format!("{label} chroma dimensions overflow"))?;
+    if frame.y.len() != luma_len || frame.u.len() != chroma_len || frame.v.len() != chroma_len {
+        return Err(format!(
+            "{label} plane dimensions do not match {width}x{height}"
+        ));
+    }
+    let plane = |data: &[u8]| -> Vec<u16> { data.iter().map(|&value| u16::from(value)).collect() };
+    let heifer_frame = heifer::heifer_hevc_dec::recon::Frame {
+        widths: [width as u32, chroma_width as u32, chroma_width as u32],
+        heights: [height as u32, chroma_height as u32, chroma_height as u32],
+        planes: [plane(&frame.y), plane(&frame.u), plane(&frame.v)],
+        bit_depth: [8, 8],
+        chroma_format: 1,
+        full_range: false,
+        matrix_coeffs: 5,
+    };
+    let params = heifer::color::ColorParams {
+        matrix: 5,
+        full_range: false,
+    };
+    let rgba = heifer::color::frame_to_rgba_as::<u8>(&heifer_frame, params);
+    let image = rgb_from_rgba8(rgba.width, rgba.height, &rgba.data, label)?;
+    Ok(perceptual_hash_raster(&image, PerceptualKind::Video))
 }
 
 fn av1_picture_to_frame(
@@ -1455,32 +1976,34 @@ fn av1_picture_to_frame(
 }
 
 /// Decode the first displayed picture of an AV1 keyframe (frame OBUs
-/// plus any `av1C` config OBUs) through `heifer-av1-dec` into the
-/// rotation-canonical video raster hasher with the shared pixel cap.
-fn av1_keyframe_fingerprint(
+/// plus any `av1C` config OBUs) through `heifer-av1-dec` into an RGB
+/// raster with the shared pixel cap. Dimensions are checked before the
+/// pixel decode and the decoder runs single-threaded.
+fn decode_av1_keyframe_raster(
     sample_bytes: &[u8],
     config_obus: &[u8],
-) -> std::result::Result<PerceptualHash, String> {
+    label: &str,
+) -> std::result::Result<RgbImage, String> {
     let frames = heifer_av1_dec::frames(sample_bytes, config_obus)
-        .map_err(|error| format!("invalid AV1 keyframe: {error}"))?;
+        .map_err(|error| format!("invalid {label} keyframe: {error}"))?;
     let mut decoder = heifer_av1_dec::Decoder::new().with_threads(1);
     let mut shown = None;
     for frame in &frames {
         checked_pixel_count(
             frame.header.upscaled_width as usize,
             frame.header.frame_height as usize,
-            "AV1 video",
+            label,
         )?;
         if let Some(picture) = decoder
             .decode(frame)
-            .map_err(|error| format!("AV1 video decode failed: {error}"))?
+            .map_err(|error| format!("{label} decode failed: {error}"))?
         {
             shown = Some((picture, frame.sequence.color));
             break;
         }
     }
     let Some((picture, color)) = shown else {
-        return Err("AV1 video keyframe produced no displayed picture".to_string());
+        return Err(format!("{label} keyframe produced no displayed picture"));
     };
     let frame = av1_picture_to_frame(picture, color);
     let params = heifer::color::ColorParams {
@@ -1488,55 +2011,303 @@ fn av1_keyframe_fingerprint(
         full_range: color.full_range,
     };
     let rgba = heifer::color::frame_to_rgba_as::<u8>(&frame, params);
-    let image = rgb_from_rgba8(rgba.width, rgba.height, &rgba.data, "AV1 video")?;
+    rgb_from_rgba8(rgba.width, rgba.height, &rgba.data, label)
+}
+
+fn av1_keyframe_fingerprint(
+    sample_bytes: &[u8],
+    config_obus: &[u8],
+) -> std::result::Result<PerceptualHash, String> {
+    let image = decode_av1_keyframe_raster(sample_bytes, config_obus, "AV1 video")?;
     Ok(perceptual_hash_raster(&image, PerceptualKind::Video))
 }
 
-/// Fingerprint the first keyframe of the first AV1 video track in an
-/// ISOBMFF (MP4/MOV) container. Returns `Ok(None)` when the file has
-/// tracks but none is an `av01` video track (other codecs are not
-/// fingerprinted); malformed containers and AV1 bitstreams are errors.
-fn video_fingerprint(data: &[u8]) -> std::result::Result<Option<PerceptualHash>, String> {
-    let tracks = heifer::heifer_isobmff::track::parse_tracks(data)
-        .map_err(|error| format!("invalid ISOBMFF video: {error}"))?;
-    if tracks.is_empty() {
-        return Err("invalid ISOBMFF video: no track found".to_string());
-    }
-    let Some((track_index, track)) = tracks
-        .iter()
-        .enumerate()
-        .find(|(_, track)| track.handler.0 == *b"vide" && track.coding.0 == *b"av01")
-    else {
-        return Ok(None);
+/// Decode the first picture of an HEVC keyframe (parameter sets from
+/// `hvcC` plus the sample's length-prefixed NAL units) through
+/// `heifer-hevc-dec` into the rotation-canonical video raster hasher
+/// with the shared pixel cap.
+fn hevc_keyframe_fingerprint(
+    config: &heifer::heifer_isobmff::boxes::HevcConfig,
+    sample_bytes: &[u8],
+    label: &str,
+) -> std::result::Result<PerceptualHash, String> {
+    let annex_b = heifer::heifer_isobmff::hevc_annex_b(config, sample_bytes)
+        .map_err(|error| format!("invalid {label} keyframe: {error}"))?;
+    let options =
+        heifer::heifer_hevc_dec::DecodeOptions::new().with_max_pixels(PERCEPTUAL_MAX_PIXELS as u64);
+    let frame = heifer::heifer_hevc_dec::decode_picture(&annex_b, options)
+        .map_err(|error| format!("{label} decode failed: {error}"))?;
+    checked_pixel_count(frame.widths[0] as usize, frame.heights[0] as usize, label)?;
+    let params = heifer::color::ColorParams {
+        matrix: u16::from(frame.matrix_coeffs),
+        full_range: frame.full_range,
     };
+    let rgba = heifer::color::frame_to_rgba_as::<u8>(&frame, params);
+    let image = rgb_from_rgba8(rgba.width, rgba.height, &rgba.data, label)?;
+    Ok(perceptual_hash_raster(&image, PerceptualKind::Video))
+}
+
+/// Minimal MSB-first bit reader for the VP9 uncompressed header's
+/// colour fields (the `vp9dec` public frame omits colour metadata).
+struct HeaderBits<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> HeaderBits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn take(&mut self, bits: u32) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..bits {
+            let byte = *self.data.get(self.pos / 8)?;
+            value = (value << 1) | u32::from((byte >> (7 - (self.pos % 8))) & 1);
+            self.pos += 1;
+        }
+        Some(value)
+    }
+}
+
+/// Read the keyframe color-space/range bits from a VP9 uncompressed
+/// header. Returns H.273 matrix coefficients and full-range flag,
+/// defaulting to BT.601 limited range (code 2 is unspecified, which
+/// heifer treats as BT.601) when the header cannot be parsed.
+fn vp9_color_params(sample: &[u8]) -> (u16, bool) {
+    fn parse(sample: &[u8]) -> Option<(u16, bool)> {
+        let mut r = HeaderBits::new(sample);
+        if r.take(2)? != 2 {
+            return None;
+        }
+        let profile_low = r.take(1)?;
+        let profile_high = r.take(1)?;
+        let profile = (profile_high << 1) | profile_low;
+        if profile == 3 {
+            let _reserved = r.take(1)?;
+        }
+        if r.take(1)? != 0 {
+            return None; // show_existing_frame: not a coded keyframe
+        }
+        if r.take(1)? != 0 {
+            return None; // frame_type: not a key frame
+        }
+        let _show_frame = r.take(1)?;
+        let _error_resilient = r.take(1)?;
+        if r.take(24)? != 0x49_8342 {
+            return None;
+        }
+        if profile >= 2 {
+            let _bit_depth = r.take(1)?;
+        }
+        let color_space = r.take(3)?;
+        let full_range = if color_space == 7 {
+            false
+        } else {
+            r.take(1)? == 1
+        };
+        let matrix = match color_space {
+            1 => 5,
+            2 => 1,
+            3 => 6,
+            4 => 7,
+            5 => 9,
+            7 => 0,
+            _ => 2,
+        };
+        Some((matrix, full_range))
+    }
+    parse(sample).unwrap_or((2, false))
+}
+
+fn vp9_frame_to_hevc_frame(
+    frame: vp9dec::Frame,
+    full_range: bool,
+    matrix: u16,
+    label: &str,
+) -> std::result::Result<heifer::heifer_hevc_dec::recon::Frame, String> {
+    let width = frame.width;
+    let height = frame.height;
+    let pixels = checked_pixel_count(width as usize, height as usize, label)?;
+    let (sub_x, sub_y) = (frame.subsampling_x, frame.subsampling_y);
+    let chroma_format = match (sub_x, sub_y) {
+        (1, 1) => 1,
+        (1, 0) => 2,
+        (0, 0 | 1) => 3,
+        _ => {
+            return Err(format!(
+                "unsupported {label} chroma subsampling {sub_x}x{sub_y}"
+            ));
+        }
+    };
+    let chroma_width = ((width + sub_x) >> sub_x) as usize;
+    let chroma_height = ((height + sub_y) >> sub_y) as usize;
+    let chroma_pixels = chroma_width
+        .checked_mul(chroma_height)
+        .ok_or_else(|| format!("{label} chroma dimensions overflow"))?;
+    let plane =
+        |data: vp9dec::PlaneData, expected: usize| -> std::result::Result<Vec<u16>, String> {
+            match data {
+                vp9dec::PlaneData::U8(values) => {
+                    if values.len() != expected {
+                        return Err(format!(
+                            "{label} plane has {} samples, expected {expected}",
+                            values.len()
+                        ));
+                    }
+                    Ok(values.into_iter().map(u16::from).collect())
+                }
+                vp9dec::PlaneData::U16(values) => {
+                    if values.len() != expected {
+                        return Err(format!(
+                            "{label} plane has {} samples, expected {expected}",
+                            values.len()
+                        ));
+                    }
+                    Ok(values)
+                }
+            }
+        };
+    let y = plane(frame.y, pixels)?;
+    let u = plane(frame.u, chroma_pixels)?;
+    let v = plane(frame.v, chroma_pixels)?;
+    let bit_depth = frame.bit_depth;
+    Ok(heifer::heifer_hevc_dec::recon::Frame {
+        widths: [width, chroma_width as u32, chroma_width as u32],
+        heights: [height, chroma_height as u32, chroma_height as u32],
+        planes: [y, u, v],
+        bit_depth: [bit_depth, bit_depth],
+        chroma_format,
+        full_range,
+        matrix_coeffs: matrix as u8,
+    })
+}
+
+/// Decode the first displayed picture of a VP9 keyframe through
+/// `vp9dec` (bounded pre-allocation limits) into the shared
+/// rotation-canonical video raster hasher.
+fn vp9_keyframe_fingerprint(
+    sample_bytes: &[u8],
+    label: &str,
+) -> std::result::Result<PerceptualHash, String> {
+    if sample_bytes.is_empty() {
+        return Err(format!("{label} keyframe sample is empty"));
+    }
+    let max_dimension = u32::try_from(PERCEPTUAL_MAX_PIXELS).unwrap_or(u32::MAX);
+    let limits = vp9dec::DecoderLimits {
+        max_luma_samples: PERCEPTUAL_MAX_PIXELS as u64,
+        max_width: max_dimension,
+        max_height: max_dimension,
+    };
+    let mut decoder = vp9dec::Decoder::with_limits(limits);
+    let frames = decoder
+        .decode_frame(sample_bytes)
+        .map_err(|error| format!("{label} decode failed: {error}"))?;
+    let Some(frame) = frames.into_iter().find_map(|decoded| decoded.frame) else {
+        return Err(format!("{label} keyframe produced no displayed picture"));
+    };
+    let (matrix, full_range) = vp9_color_params(sample_bytes);
+    let frame = vp9_frame_to_hevc_frame(frame, full_range, matrix, label)?;
+    let params = heifer::color::ColorParams { matrix, full_range };
+    let rgba = heifer::color::frame_to_rgba_as::<u8>(&frame, params);
+    let image = rgb_from_rgba8(rgba.width, rgba.height, &rgba.data, label)?;
+    Ok(perceptual_hash_raster(&image, PerceptualKind::Video))
+}
+
+fn isobmff_keyframe_sample<'a>(
+    data: &'a [u8],
+    track: &heifer::heifer_isobmff::track::Track,
+    label: &str,
+) -> std::result::Result<&'a [u8], String> {
     let Some((sample_index, sample)) = track
         .samples
         .iter()
         .enumerate()
         .find(|(_, sample)| sample.sync)
     else {
-        return Err("AV1 video track has no keyframe sample".to_string());
+        return Err(format!("{label} video track has no keyframe sample"));
     };
     if sample.size == 0 {
-        return Err("AV1 video keyframe sample is empty".to_string());
+        return Err(format!("{label} video keyframe sample is empty"));
     }
     if u64::from(sample.size) > PERCEPTUAL_MAX_FILE_BYTES {
         return Err(format!(
-            "AV1 video keyframe sample is too large: {} bytes (max {PERCEPTUAL_MAX_FILE_BYTES})",
+            "{label} video keyframe sample is too large: {} bytes (max {PERCEPTUAL_MAX_FILE_BYTES})",
             sample.size
         ));
     }
     let start = usize::try_from(sample.offset)
-        .map_err(|_| "AV1 video sample offset overflow".to_string())?;
+        .map_err(|_| format!("{label} video sample offset overflow"))?;
     let end = start
         .checked_add(sample.size as usize)
-        .ok_or_else(|| "AV1 video sample range overflow".to_string())?;
-    let sample_bytes = data
-        .get(start..end)
-        .ok_or_else(|| format!("AV1 video sample {sample_index} lies outside the input"))?;
-    let config = track_av1_config(data, track_index)?;
-    let hash = av1_keyframe_fingerprint(sample_bytes, &config.config_obus)?;
+        .ok_or_else(|| format!("{label} video sample range overflow"))?;
+    data.get(start..end)
+        .ok_or_else(|| format!("{label} video sample {sample_index} lies outside the input"))
+}
+
+/// Fingerprint the first keyframe of the first supported video track in
+/// an ISOBMFF (MP4/MOV) container: AV1 (`av01`), HEVC (`hvc1`/`hev1`),
+/// or VP9 (`vp09`). Returns `Ok(None)` when the file has tracks but
+/// none is a supported video track (other codecs are not fingerprinted);
+/// malformed containers and bitstreams are errors.
+fn video_fingerprint(data: &[u8]) -> std::result::Result<Option<PerceptualHash>, String> {
+    let tracks = heifer::heifer_isobmff::track::parse_tracks(data)
+        .map_err(|error| format!("invalid ISOBMFF video: {error}"))?;
+    if tracks.is_empty() {
+        return Err("invalid ISOBMFF video: no track found".to_string());
+    }
+    let Some((track_index, track)) = tracks.iter().enumerate().find(|(_, track)| {
+        track.handler.0 == *b"vide"
+            && matches!(
+                &track.coding.0,
+                b"av01" | b"hvc1" | b"hev1" | b"vp09" | b"avc1" | b"avc3"
+            )
+    }) else {
+        return Ok(None);
+    };
+    let hash = if track.coding.0 == *b"av01" {
+        let sample_bytes = isobmff_keyframe_sample(data, track, "AV1")?;
+        let config = track_av1_config(data, track_index)?;
+        av1_keyframe_fingerprint(sample_bytes, &config.config_obus)?
+    } else if matches!(&track.coding.0, b"hvc1" | b"hev1") {
+        let sample_bytes = isobmff_keyframe_sample(data, track, "HEVC")?;
+        let config = track
+            .hevc_config
+            .as_ref()
+            .ok_or_else(|| "HEVC video track is missing its `hvcC` box".to_string())?;
+        hevc_keyframe_fingerprint(config, sample_bytes, "HEVC video")?
+    } else if track.coding.0 == *b"vp09" {
+        let sample_bytes = isobmff_keyframe_sample(data, track, "VP9")?;
+        vp9_keyframe_fingerprint(sample_bytes, "VP9 video")?
+    } else if matches!(&track.coding.0, b"avc1" | b"avc3") {
+        let sample_bytes = isobmff_keyframe_sample(data, track, "H.264")?;
+        let content = track_config_child(data, track_index, *b"avcC", "H.264")?;
+        let config = AvcConfig::parse(&content)?;
+        h264_keyframe_fingerprint(&config, sample_bytes, "H.264 video")?
+    } else {
+        return Ok(None);
+    };
     Ok(Some(hash))
+}
+
+fn matroska_keyframe<'a>(
+    data: &'a [u8],
+    track: &crate::matroska::Track,
+    label: &str,
+) -> std::result::Result<&'a [u8], String> {
+    let keyframe = crate::matroska::first_video_keyframe(data, track.number)
+        .map_err(|error| format!("invalid Matroska/WebM: {error}"))?
+        .ok_or_else(|| format!("{label} video track has no keyframe sample"))?;
+    if keyframe.is_empty() {
+        return Err(format!("{label} keyframe sample is empty"));
+    }
+    if keyframe.len() as u64 > PERCEPTUAL_MAX_FILE_BYTES {
+        return Err(format!(
+            "{label} keyframe sample is too large: {} bytes (max {PERCEPTUAL_MAX_FILE_BYTES})",
+            keyframe.len()
+        ));
+    }
+    Ok(keyframe)
 }
 
 /// Fingerprint the first keyframe of the first `V_AV1` video track in a
@@ -1547,18 +2318,7 @@ fn matroska_av1_fingerprint(
     data: &[u8],
     track: &crate::matroska::Track,
 ) -> std::result::Result<PerceptualHash, String> {
-    let keyframe = crate::matroska::first_video_keyframe(data, track.number)
-        .map_err(|error| format!("invalid Matroska/WebM: {error}"))?
-        .ok_or_else(|| "AV1 video track has no keyframe sample".to_string())?;
-    if keyframe.is_empty() {
-        return Err("AV1 video keyframe sample is empty".to_string());
-    }
-    if keyframe.len() as u64 > PERCEPTUAL_MAX_FILE_BYTES {
-        return Err(format!(
-            "AV1 video keyframe sample is too large: {} bytes (max {PERCEPTUAL_MAX_FILE_BYTES})",
-            keyframe.len()
-        ));
-    }
+    let keyframe = matroska_keyframe(data, track, "AV1 video")?;
     let config_obus = match &track.codec_private {
         Some(private) => {
             let config = heifer::heifer_isobmff::boxes::Av1Config::parse(private)
@@ -1570,21 +2330,72 @@ fn matroska_av1_fingerprint(
     av1_keyframe_fingerprint(keyframe, &config_obus)
 }
 
-/// Route a Matroska/WebM container by its tracks: an AV1 video track
-/// takes precedence (like AV1-in-ISOBMFF), otherwise an audio track is
+/// Fingerprint the first keyframe of a `V_MPEGH/ISO/HEVC` Matroska/WebM
+/// video track; `CodecPrivate` is the `hvcC` decoder configuration.
+fn matroska_hevc_fingerprint(
+    data: &[u8],
+    track: &crate::matroska::Track,
+) -> std::result::Result<PerceptualHash, String> {
+    let keyframe = matroska_keyframe(data, track, "HEVC video")?;
+    let private = track
+        .codec_private
+        .as_deref()
+        .ok_or_else(|| "HEVC video track is missing its `hvcC` configuration".to_string())?;
+    let config = heifer::heifer_isobmff::boxes::HevcConfig::parse(private)
+        .map_err(|error| format!("invalid HEVC configuration: {error}"))?;
+    hevc_keyframe_fingerprint(&config, keyframe, "HEVC video")
+}
+
+/// Fingerprint the first keyframe of a `V_VP9` Matroska/WebM video track.
+fn matroska_vp9_fingerprint(
+    data: &[u8],
+    track: &crate::matroska::Track,
+) -> std::result::Result<PerceptualHash, String> {
+    let keyframe = matroska_keyframe(data, track, "VP9 video")?;
+    vp9_keyframe_fingerprint(keyframe, "VP9 video")
+}
+
+/// Fingerprint the first keyframe of a `V_MPEG4/ISO/AVC` Matroska/WebM
+/// video track; `CodecPrivate` is the `avcC` decoder configuration.
+fn matroska_h264_fingerprint(
+    data: &[u8],
+    track: &crate::matroska::Track,
+) -> std::result::Result<PerceptualHash, String> {
+    let keyframe = matroska_keyframe(data, track, "H.264 video")?;
+    let private = track
+        .codec_private
+        .as_deref()
+        .ok_or_else(|| "H.264 video track is missing its `avcC` configuration".to_string())?;
+    let config = AvcConfig::parse(private)?;
+    h264_keyframe_fingerprint(&config, keyframe, "H.264 video")
+}
+
+/// Route a Matroska/WebM container by its tracks: a supported video
+/// track (AV1, HEVC, VP9) takes precedence, otherwise an audio track is
 /// fingerprinted, otherwise the file is skipped (`Ok(None)`) so
-/// video-only non-AV1 containers are not per-file errors.
+/// video-only unsupported containers are not per-file errors.
 fn matroska_fingerprint(data: &[u8]) -> std::result::Result<Option<PerceptualHash>, String> {
     let tracks = crate::matroska::parse_tracks(data)
         .map_err(|error| format!("invalid Matroska/WebM: {error}"))?;
     if tracks.is_empty() {
         return Err("invalid Matroska/WebM: no track found".to_string());
     }
-    if let Some(track) = tracks
-        .iter()
-        .find(|track| track.kind == crate::matroska::TRACK_TYPE_VIDEO && track.codec_id == "V_AV1")
-    {
+    let video = |codec: &str| {
+        tracks.iter().find(|track| {
+            track.kind == crate::matroska::TRACK_TYPE_VIDEO && track.codec_id == codec
+        })
+    };
+    if let Some(track) = video("V_AV1") {
         return matroska_av1_fingerprint(data, track).map(Some);
+    }
+    if let Some(track) = video("V_MPEGH/ISO/HEVC") {
+        return matroska_hevc_fingerprint(data, track).map(Some);
+    }
+    if let Some(track) = video("V_VP9") {
+        return matroska_vp9_fingerprint(data, track).map(Some);
+    }
+    if let Some(track) = video("V_MPEG4/ISO/AVC") {
+        return matroska_h264_fingerprint(data, track).map(Some);
     }
     if tracks
         .iter()
@@ -1642,14 +2453,15 @@ fn perceptual_hash_bytes_maybe(
 }
 
 /// Decode a PNG, JPEG, BMP, PNM (P2/P3/P5/P6), WebP, GIF, TIFF,
-/// HEIC/HEIF, or AVIF still image, an AV1 video track's first keyframe
-/// in an ISOBMFF (MP4/MOV) or Matroska/WebM container, or a supported
-/// audio file (WAV/PCM, MP3, FLAC, Ogg Vorbis, Ogg Opus, M4A/AAC, ALAC,
+/// HEIC/HEIF, or AVIF still image or image sequence (first frame), a
+/// supported video track's first keyframe (AV1/HEVC/VP9/H.264) in an
+/// ISOBMFF (MP4/MOV) or Matroska/WebM container, or a supported audio
+/// file (WAV/PCM, MP3, FLAC, Ogg Vorbis, Ogg Opus, M4A/AAC, ALAC,
 /// AIFF/AIFC, CAF, ADPCM, Matroska/WebM audio), and compute its
 /// perceptual fingerprint. Formats are sniffed from magic bytes first;
 /// `extension` is only a fallback for payloads without a recognized
 /// magic. Returns a human error string for unsupported formats,
-/// containers without a supported audio or AV1 video track, or
+/// containers without a supported audio or video track, or
 /// malformed/oversized inputs.
 pub fn perceptual_hash_bytes(
     data: &[u8],
@@ -1660,16 +2472,20 @@ pub fn perceptual_hash_bytes(
         Some(hash) => Ok(hash),
         None if is_video_extension(&ext) || is_isobmff_video_candidate(data) => {
             if ext.is_empty() {
-                Err("no AV1 video track in ISOBMFF input".to_string())
+                Err("no AV1, HEVC, VP9, or H.264 video track in ISOBMFF input".to_string())
             } else {
-                Err(format!("no AV1 video track in `{ext}` input"))
+                Err(format!(
+                    "no AV1, HEVC, VP9, or H.264 video track in `{ext}` input"
+                ))
             }
         }
         None if is_matroska_extension(&ext) || is_matroska_candidate(data) => {
             if ext.is_empty() {
-                Err("no audio or AV1 video track in Matroska/WebM input".to_string())
+                Err("no audio or AV1/HEVC/VP9/H.264 video track in Matroska/WebM input".to_string())
             } else {
-                Err(format!("no audio or AV1 video track in `{ext}` input"))
+                Err(format!(
+                    "no audio or AV1/HEVC/VP9/H.264 video track in `{ext}` input"
+                ))
             }
         }
         None => Err(format!("unsupported perceptual extension `{ext}`")),
@@ -3277,18 +4093,19 @@ mod tests {
     #[test]
     fn perceptual_extension_gate_covers_supported_formats() {
         for ext in [
-            "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif", "mp4",
-            "m4v", "mov", "wav", "wave", "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac", "aif",
-            "aiff", "aifc", "caf", "mka", "mkv", "webm", "PNG", "JPG", "WEBP", "GIF", "TIFF",
-            "HEIC", "HEIF", "AVIF", "MP4", "M4V", "MOV", "WAV", "MP3", "FLAC", "OGG", "OPUS",
-            "M4A", "AIF", "AIFF", "AIFC", "CAF", "MKA", "MKV", "WEBM",
+            "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif", "heics",
+            "avis", "avifs", "mp4", "m4v", "mov", "wav", "wave", "mp3", "flac", "ogg", "oga",
+            "opus", "m4a", "aac", "aif", "aiff", "aifc", "caf", "mka", "mkv", "webm", "PNG", "JPG",
+            "WEBP", "GIF", "TIFF", "HEIC", "HEIF", "AVIF", "HEICS", "AVIS", "MP4", "M4V", "MOV",
+            "WAV", "MP3", "FLAC", "OGG", "OPUS", "M4A", "AIF", "AIFF", "AIFC", "CAF", "MKA", "MKV",
+            "WEBM",
         ] {
             assert!(
                 is_perceptual_extension(ext.to_ascii_lowercase().as_str()),
                 "{ext} must be perceptually hashed"
             );
         }
-        for ext in ["heics", "avis", "alac", "ogv"] {
+        for ext in ["alac", "ogv"] {
             assert!(
                 !is_perceptual_extension(ext),
                 "{ext} stays outside the perceptual set"
@@ -3349,9 +4166,14 @@ mod tests {
             sniff_image_format(b"\x00\x00\x00\x18ftypav01\x00\x00\x00\x00av01mp41"),
             None
         );
+        // Sequence brands (`avis`, `msf1`) route to the image-sequence decoder.
         assert_eq!(
             sniff_image_format(b"\x00\x00\x00\x18ftypavis\x00\x00\x00\x00avisavif"),
-            None
+            Some(ImageFormat::Heif)
+        );
+        assert_eq!(
+            sniff_image_format(b"\x00\x00\x00\x18ftypmsf1\x00\x00\x00\x00msf1hevc"),
+            Some(ImageFormat::Heif)
         );
     }
 
@@ -3688,6 +4510,242 @@ mod tests {
         out
     }
 
+    fn packbits_encode_literal(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in data.chunks(128) {
+            out.push((chunk.len() - 1) as u8);
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn palette_tiff(
+        width: usize,
+        height: usize,
+        indices: &[u8],
+        palette: &[[u8; 3]],
+        compression: u16,
+        rows_per_strip: usize,
+        predictor: u16,
+    ) -> Vec<u8> {
+        assert_eq!(indices.len(), width * height, "palette indices size");
+        assert_eq!(palette.len(), 256, "palette entry count");
+        let strip_count = height.div_ceil(rows_per_strip);
+        let mut strips: Vec<Vec<u8>> = Vec::with_capacity(strip_count);
+        for strip_index in 0..strip_count {
+            let row_start = strip_index * rows_per_strip;
+            let rows = rows_per_strip.min(height - row_start);
+            let mut raw = indices[row_start * width..(row_start + rows) * width].to_vec();
+            if predictor == 2 {
+                for row in raw.chunks_exact_mut(width) {
+                    let mut prev = row[0];
+                    for value in &mut row[1..] {
+                        *value = value.wrapping_sub(prev);
+                        prev = value.wrapping_add(prev);
+                    }
+                }
+            }
+            let encoded = match compression {
+                1 => raw,
+                8 => {
+                    use std::io::Write as _;
+                    let mut encoder =
+                        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                    encoder.write_all(&raw).expect("zlib write");
+                    encoder.finish().expect("zlib finish")
+                }
+                32773 => packbits_encode_literal(&raw),
+                5 => {
+                    let mut encoder =
+                        weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
+                    encoder.encode(&raw).expect("lzw encode")
+                }
+                other => panic!("unsupported test palette compression {other}"),
+            };
+            strips.push(encoded);
+        }
+        let entry_count = 12u16;
+        let ifd_start = 8usize;
+        let aux_start = ifd_start + 2 + usize::from(entry_count) * 12 + 4;
+        let colormap_off = align4(aux_start);
+        let offsets_off = align4(colormap_off + 3 * 256 * 2);
+        let counts_off = align4(offsets_off + strip_count * 4);
+        let data_off = align4(counts_off + strip_count * 4);
+        // A single-value LONG tag stores the value inline; only multi-strip
+        // tables point at an array.
+        let offsets_value = if strip_count == 1 {
+            data_off as u32
+        } else {
+            offsets_off as u32
+        };
+        let counts_value = if strip_count == 1 {
+            strips[0].len() as u32
+        } else {
+            counts_off as u32
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&(ifd_start as u32).to_le_bytes());
+        assert_eq!(out.len(), ifd_start);
+        out.extend_from_slice(&entry_count.to_le_bytes());
+        write_ifd_entry(&mut out, 256, 4, 1, width as u32);
+        write_ifd_entry(&mut out, 257, 4, 1, height as u32);
+        write_ifd_entry(&mut out, 258, 3, 1, 8);
+        write_ifd_entry(&mut out, 259, 3, 1, u32::from(compression));
+        write_ifd_entry(&mut out, 262, 3, 1, 3);
+        write_ifd_entry(&mut out, 273, 4, strip_count as u32, offsets_value);
+        write_ifd_entry(&mut out, 277, 3, 1, 1);
+        write_ifd_entry(&mut out, 278, 4, 1, rows_per_strip as u32);
+        write_ifd_entry(&mut out, 279, 4, strip_count as u32, counts_value);
+        write_ifd_entry(&mut out, 284, 3, 1, 1);
+        write_ifd_entry(&mut out, 317, 3, 1, u32::from(predictor));
+        write_ifd_entry(&mut out, 320, 3, 768, colormap_off as u32);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.resize(colormap_off, 0);
+        for channel in 0..3 {
+            for entry in palette {
+                let value = u16::from(entry[channel]) * 257;
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        out.resize(offsets_off, 0);
+        let mut cursor = data_off;
+        let mut offsets = Vec::with_capacity(strip_count);
+        for strip in &strips {
+            offsets.push(cursor as u32);
+            cursor += strip.len();
+        }
+        for offset in &offsets {
+            out.extend_from_slice(&offset.to_le_bytes());
+        }
+        out.resize(counts_off, 0);
+        for strip in &strips {
+            out.extend_from_slice(&(strip.len() as u32).to_le_bytes());
+        }
+        out.resize(data_off, 0);
+        for strip in &strips {
+            out.extend_from_slice(strip);
+        }
+        out
+    }
+
+    fn palette_gradient(width: usize, height: usize) -> (Vec<u8>, Vec<[u8; 3]>, Vec<u8>) {
+        let mut palette = Vec::with_capacity(256);
+        for index in 0..=255u8 {
+            palette.push([
+                index.wrapping_mul(3).wrapping_add(20),
+                255 - index,
+                (index >> 1).wrapping_add(40),
+            ]);
+        }
+        let mut indices = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                indices.push(((x * 5 + y * 7) % 256) as u8);
+            }
+        }
+        let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+        for &index in &indices {
+            ppm.extend_from_slice(&palette[usize::from(index)]);
+        }
+        (indices, palette, ppm)
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn perceptual_hash_tiff_palette_matches_rgb() {
+        let (width, height) = (48usize, 48usize);
+        let (indices, palette, ppm) = palette_gradient(width, height);
+        let ppm_hash = perceptual_hash_bytes(&ppm, "ppm").expect("ppm");
+        let cases = [
+            ("none", 1u16, height, 1u16),
+            ("deflate", 8, 7, 1),
+            ("packbits", 32773, 5, 1),
+            ("lzw", 5, 6, 1),
+            ("predictor", 1, 9, 2),
+        ];
+        for (name, compression, rows_per_strip, predictor) in cases {
+            let tiff = palette_tiff(
+                width,
+                height,
+                &indices,
+                &palette,
+                compression,
+                rows_per_strip,
+                predictor,
+            );
+            let hash = perceptual_hash_bytes(&tiff, "tif")
+                .unwrap_or_else(|error| panic!("palette TIFF {name} decode failed: {error}"));
+            assert_eq!(
+                (hash.width, hash.height),
+                (width as u32, height as u32),
+                "{name}"
+            );
+            assert_eq!(hash.kind, PerceptualKind::Image, "{name}");
+            assert_eq!(
+                hash.distance(&ppm_hash),
+                0,
+                "palette TIFF {name} must decode to the same raster as its RGB PPM"
+            );
+            let extensionless = perceptual_hash_bytes(&tiff, "")
+                .unwrap_or_else(|error| panic!("extensionless palette {name}: {error}"));
+            assert_eq!(extensionless.distance(&hash), 0, "{name}");
+        }
+
+        // A different palette image does not cluster with the gradient.
+        let black_palette = vec![[0u8, 0, 0]; 256];
+        let black = palette_tiff(
+            width,
+            height,
+            &vec![0u8; width * height],
+            &black_palette,
+            1,
+            height,
+            1,
+        );
+        let black_hash = perceptual_hash_bytes(&black, "tif").expect("black palette");
+        assert!(
+            black_hash.distance(&ppm_hash) > DEFAULT_PERCEPTUAL_DISTANCE,
+            "different palette image distance {} must exceed threshold",
+            black_hash.distance(&ppm_hash)
+        );
+
+        // PackBits repeat runs decode too (0xFE repeats the next byte three times).
+        assert_eq!(
+            decode_palette_packbits(&[0xFE, 0x2A, 0x02, 1, 2, 3], 6).expect("packbits repeat"),
+            vec![42, 42, 42, 1, 2, 3]
+        );
+
+        // Missing ColorMap, bad bit depth, and truncated strips are clean errors.
+        let tiff = palette_tiff(width, height, &indices, &palette, 1, height, 1);
+        let entries_start = 10usize;
+        let mut no_colormap = tiff.clone();
+        let last_tag = entries_start + 11 * 12;
+        assert_eq!(
+            u16::from_le_bytes(no_colormap[last_tag..last_tag + 2].try_into().unwrap()),
+            320
+        );
+        no_colormap[last_tag..last_tag + 2].copy_from_slice(&321u16.to_le_bytes());
+        let error =
+            perceptual_hash_bytes(&no_colormap, "tif").expect_err("palette without ColorMap");
+        assert!(error.contains("ColorMap"), "{error}");
+
+        let mut bad_depth = tiff.clone();
+        let depth_value = entries_start + 2 * 12 + 8;
+        bad_depth[depth_value..depth_value + 4].copy_from_slice(&4u32.to_le_bytes());
+        let error = perceptual_hash_bytes(&bad_depth, "tif").expect_err("4-bit palette");
+        assert!(
+            error.contains("TIFF") && error.contains("bit depth"),
+            "{error}"
+        );
+
+        let error = perceptual_hash_bytes(&tiff[..tiff.len() - 10], "tif")
+            .expect_err("truncated palette strip");
+        assert!(error.contains("TIFF"), "{error}");
+    }
+
     #[test]
     fn perceptual_hash_audio_wav_melody_variants() {
         let melody = [261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25];
@@ -3894,6 +4952,238 @@ mod tests {
     }
 
     #[test]
+    fn perceptual_hash_heic_sequences_fixtures_and_caps() {
+        let png = include_bytes!("../tests/fixtures/perceptual/gradient-64.png");
+        let png_hash = perceptual_hash_bytes(png, "png").expect("png");
+        let seq = include_bytes!("../tests/fixtures/perceptual/gradient-64-sequence.heics");
+        let small = include_bytes!("../tests/fixtures/perceptual/gradient-32-sequence.heics");
+        let seq_hash = perceptual_hash_bytes(seq, "heics").expect("heics 64");
+        assert_eq!(seq_hash.kind, PerceptualKind::Image);
+        assert_eq!((seq_hash.width, seq_hash.height), (64, 64));
+        assert_eq!(
+            seq_hash.distance(&png_hash),
+            0,
+            "lossless HEIC sequence first frame must match PNG"
+        );
+        let small_hash = perceptual_hash_bytes(small, "heics").expect("heics 32");
+        assert_eq!((small_hash.width, small_hash.height), (32, 32));
+        assert!(
+            seq_hash.distance(&small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized HEIC sequence distance {} exceeds threshold",
+            seq_hash.distance(&small_hash)
+        );
+        let extensionless = perceptual_hash_bytes(seq, "").expect("extensionless heics");
+        assert_eq!(extensionless.distance(&seq_hash), 0);
+
+        let only = include_bytes!("../tests/fixtures/perceptual/gradient-64-sequence-only.heics");
+        let info = heifer::read_info(only).expect("sequence-only read_info");
+        assert!(
+            !info.has_primary_image && info.has_sequence,
+            "sequence-only metadata must report no primary still: {info:?}"
+        );
+        let only_hash = perceptual_hash_bytes(only, "heics").expect("sequence-only heics");
+        assert_eq!(
+            only_hash.distance(&seq_hash),
+            0,
+            "sequence-only first frame must match the primary still"
+        );
+        let extensionless_only =
+            perceptual_hash_bytes(only, "").expect("extensionless sequence-only heics");
+        assert_eq!(extensionless_only.distance(&seq_hash), 0);
+
+        // Generic `mif1` sequence brand routes through the sequence track.
+        let mut mif1 = only.to_vec();
+        assert_eq!(&mif1[8..12], b"msf1");
+        mif1[8..12].copy_from_slice(b"mif1");
+        let mif1_hash = perceptual_hash_bytes(&mif1, "heif").expect("mif1 sequence");
+        assert_eq!(mif1_hash.distance(&seq_hash), 0);
+
+        // Pixel cap from sequence track metadata (tkhd width/height).
+        let mut huge = only.to_vec();
+        let tkhd = huge
+            .windows(4)
+            .position(|window| window == b"tkhd")
+            .expect("tkhd box");
+        let box_start = tkhd - 4;
+        let box_size =
+            u32::from_be_bytes(huge[box_start..box_start + 4].try_into().unwrap()) as usize;
+        let end = box_start + box_size;
+        let huge_dimension = 100_000u32 << 16;
+        huge[end - 8..end - 4].copy_from_slice(&huge_dimension.to_be_bytes());
+        huge[end - 4..end].copy_from_slice(&huge_dimension.to_be_bytes());
+        let error = perceptual_hash_bytes(&huge, "heics").expect_err("oversized sequence");
+        assert!(error.contains("too large"), "{error}");
+
+        // Malformed and truncated sequences are clean errors naming the format.
+        let error = perceptual_hash_bytes(b"not a heic sequence", "heics").expect_err("bad heics");
+        assert!(error.contains("HEIC"), "{error}");
+        let error =
+            perceptual_hash_bytes(&seq[..16.min(seq.len())], "heics").expect_err("truncated heics");
+        assert!(error.contains("HEIC"), "{error}");
+        let error = perceptual_hash_bytes(&seq[..seq.len() / 2], "heics").expect_err("cut heics");
+        assert!(error.contains("HEIC"), "{error}");
+        let error = perceptual_hash_bytes(&only[..16.min(only.len())], "heics")
+            .expect_err("truncated sequence-only heics");
+        assert!(error.contains("HEIC"), "{error}");
+    }
+
+    #[test]
+    fn perceptual_hash_avif_sequence_fixtures() {
+        let avif = include_bytes!("../tests/fixtures/perceptual/gradient-64.avif");
+        let avif_hash = perceptual_hash_bytes(avif, "avif").expect("avif");
+        let animated = include_bytes!("../tests/fixtures/perceptual/gradient-64-avis.avis");
+        let animated_small = include_bytes!("../tests/fixtures/perceptual/gradient-32-avis.avis");
+        let animated_hash = perceptual_hash_bytes(animated, "avis").expect("avis 64");
+        assert_eq!(animated_hash.kind, PerceptualKind::Image);
+        assert_eq!((animated_hash.width, animated_hash.height), (64, 64));
+        assert!(
+            animated_hash.distance(&avif_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "AVIF sequence/AVIF still distance {} exceeds threshold",
+            animated_hash.distance(&avif_hash)
+        );
+        let small_hash = perceptual_hash_bytes(animated_small, "avis").expect("avis 32");
+        assert_eq!((small_hash.width, small_hash.height), (32, 32));
+        assert!(
+            animated_hash.distance(&small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized AVIF sequence distance {} exceeds threshold",
+            animated_hash.distance(&small_hash)
+        );
+        let extensionless = perceptual_hash_bytes(animated, "").expect("extensionless avis");
+        assert_eq!(extensionless.distance(&animated_hash), 0);
+        let as_avif = perceptual_hash_bytes(animated, "avif").expect("avis magic as avif");
+        assert_eq!(as_avif.distance(&animated_hash), 0);
+
+        let error = perceptual_hash_bytes(b"not an avif sequence", "avis").expect_err("bad avis");
+        assert!(error.contains("AVIF"), "{error}");
+        let error = perceptual_hash_bytes(&animated[..16.min(animated.len())], "avis")
+            .expect_err("truncated avis");
+        assert!(error.contains("AVIF"), "{error}");
+        let error =
+            perceptual_hash_bytes(&animated[..animated.len() / 2], "avis").expect_err("cut avis");
+        assert!(error.contains("AVIF"), "{error}");
+    }
+
+    #[test]
+    fn perceptual_hash_hevc_video_fixtures() {
+        let png = include_bytes!("../tests/fixtures/perceptual/gradient-64.png");
+        let png_hash = perceptual_hash_bytes(png, "png").expect("png");
+        let mp4 = include_bytes!("../tests/fixtures/perceptual/gradient-64-hevc.mp4");
+        let mp4_small = include_bytes!("../tests/fixtures/perceptual/gradient-32-hevc.mp4");
+        let mkv = include_bytes!("../tests/fixtures/perceptual/gradient-64-hevc.mkv");
+        let mkv_small = include_bytes!("../tests/fixtures/perceptual/gradient-32-hevc.mkv");
+
+        let mp4_hash = perceptual_hash_bytes(mp4, "mp4").expect("hevc mp4");
+        assert_eq!(mp4_hash.kind, PerceptualKind::Video);
+        assert!(mp4_hash.is_video());
+        assert_eq!((mp4_hash.width, mp4_hash.height), (64, 64));
+        let mut expected = png_hash;
+        expected.kind = PerceptualKind::Video;
+        assert_eq!(
+            mp4_hash.distance(&expected),
+            0,
+            "lossless HEVC keyframe must match the PNG raster"
+        );
+        assert_eq!(
+            mp4_hash.distance(&png_hash),
+            u32::MAX,
+            "video keyframes never compare with images"
+        );
+        let mp4_small_hash = perceptual_hash_bytes(mp4_small, "m4v").expect("hevc mp4 32");
+        assert_eq!((mp4_small_hash.width, mp4_small_hash.height), (32, 32));
+        assert!(
+            mp4_hash.distance(&mp4_small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized HEVC MP4 distance {} exceeds threshold",
+            mp4_hash.distance(&mp4_small_hash)
+        );
+        let mkv_hash = perceptual_hash_bytes(mkv, "mkv").expect("hevc mkv");
+        assert_eq!(mkv_hash.kind, PerceptualKind::Video);
+        assert_eq!(
+            mkv_hash.distance(&mp4_hash),
+            0,
+            "the same HEVC keyframe in MP4 and Matroska must hash identically"
+        );
+        let mkv_small_hash = perceptual_hash_bytes(mkv_small, "webm").expect("hevc mkv 32");
+        assert_eq!((mkv_small_hash.width, mkv_small_hash.height), (32, 32));
+        assert!(
+            mkv_hash.distance(&mkv_small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized HEVC Matroska distance {} exceeds threshold",
+            mkv_hash.distance(&mkv_small_hash)
+        );
+
+        let extensionless = perceptual_hash_bytes(mp4, "").expect("extensionless hevc mp4");
+        assert_eq!(extensionless.distance(&mp4_hash), 0);
+        let as_png = perceptual_hash_bytes(mkv, "png").expect("EBML magic as png");
+        assert_eq!(as_png.distance(&mp4_hash), 0);
+
+        // Corrupt the HEVC keyframe sample: clean per-file error naming HEVC.
+        let mut broken = mkv.to_vec();
+        let (offset, length) = {
+            let tracks = crate::matroska::parse_tracks(&broken).expect("mkv tracks");
+            let track = tracks
+                .iter()
+                .find(|track| track.codec_id == "V_MPEGH/ISO/HEVC")
+                .expect("hevc track");
+            let sample = crate::matroska::first_video_keyframe(&broken, track.number)
+                .expect("keyframe lookup")
+                .expect("keyframe bytes");
+            (
+                sample.as_ptr() as usize - broken.as_ptr() as usize,
+                sample.len(),
+            )
+        };
+        for byte in &mut broken[offset..offset + length] {
+            *byte = 0;
+        }
+        let error = perceptual_hash_bytes(&broken, "mkv").expect_err("broken hevc");
+        assert!(error.contains("HEVC"), "{error}");
+
+        let error = perceptual_hash_bytes(b"not an mp4", "mp4").expect_err("bad mp4");
+        assert!(error.contains("ISOBMFF"), "{error}");
+    }
+
+    #[test]
+    fn perceptual_hash_vp9_video_fixtures() {
+        let png = include_bytes!("../tests/fixtures/perceptual/gradient-64.png");
+        let png_hash = perceptual_hash_bytes(png, "png").expect("png");
+        let webm = include_bytes!("../tests/fixtures/perceptual/gradient-64-vp9.webm");
+        let small = include_bytes!("../tests/fixtures/perceptual/gradient-32-vp9.webm");
+        let hash = perceptual_hash_bytes(webm, "webm").expect("vp9 64");
+        assert_eq!(hash.kind, PerceptualKind::Video);
+        assert_eq!((hash.width, hash.height), (64, 64));
+        let mut expected = png_hash;
+        expected.kind = PerceptualKind::Video;
+        assert!(
+            hash.distance(&expected) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "VP9 keyframe/PNG distance {} exceeds threshold",
+            hash.distance(&expected)
+        );
+        assert_eq!(
+            hash.distance(&png_hash),
+            u32::MAX,
+            "video keyframes never compare with images"
+        );
+        let small_hash = perceptual_hash_bytes(small, "webm").expect("vp9 32");
+        assert_eq!((small_hash.width, small_hash.height), (32, 32));
+        assert!(
+            hash.distance(&small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized VP9 WebM distance {} exceeds threshold",
+            hash.distance(&small_hash)
+        );
+        let extensionless = perceptual_hash_bytes(webm, "").expect("extensionless vp9");
+        assert_eq!(extensionless.distance(&hash), 0);
+        let as_mkv = perceptual_hash_bytes(webm, "MKV").expect("vp9 as mkv");
+        assert_eq!(as_mkv.distance(&hash), 0);
+
+        // The video-only fixture carries a 1-byte VP9 frame: malformed bitstream error.
+        let error = perceptual_hash_bytes(
+            include_bytes!("../tests/fixtures/perceptual/video-only-vp9.webm"),
+            "webm",
+        )
+        .expect_err("malformed VP9");
+        assert!(error.contains("VP9"), "{error}");
+    }
+
+    #[test]
     fn perceptual_hash_av1_video_fixtures_and_kind_isolation() {
         let video = include_bytes!("../tests/fixtures/perceptual/gradient-64-av1.mp4");
         let small = include_bytes!("../tests/fixtures/perceptual/gradient-32-av1.mp4");
@@ -3932,8 +5222,8 @@ mod tests {
         };
         assert_eq!(video_hash.distance(&audio), u32::MAX);
 
-        // A non-AV1 track (here the same container with `av01` retagged
-        // `avc1`) is skipped instead of fingerprinted.
+        // An unsupported track (here the same container with `av01`
+        // retagged `jpeg`) is skipped instead of fingerprinted.
         let mut non_av1 = video.to_vec();
         let positions: Vec<usize> = non_av1
             .windows(4)
@@ -3943,15 +5233,15 @@ mod tests {
             .collect();
         assert!(!positions.is_empty(), "fixture must contain av01 markers");
         for position in positions {
-            non_av1[position..position + 4].copy_from_slice(b"avc1");
+            non_av1[position..position + 4].copy_from_slice(b"jpeg");
         }
         assert!(
             video_fingerprint(&non_av1)
-                .expect("non-AV1 container parses")
+                .expect("unsupported container parses")
                 .is_none(),
-            "non-AV1 video track must be skipped"
+            "unsupported video track must be skipped"
         );
-        let error = perceptual_hash_bytes(&non_av1, "mp4").expect_err("non-av1 mp4");
+        let error = perceptual_hash_bytes(&non_av1, "mp4").expect_err("unsupported mp4");
         assert!(error.contains("AV1"), "{error}");
 
         // Malformed MP4 is a clean error.
@@ -3963,6 +5253,77 @@ mod tests {
             error.contains("ISOBMFF") || error.contains("AV1"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn perceptual_hash_h264_video_fixtures() {
+        let png = include_bytes!("../tests/fixtures/perceptual/gradient-64.png");
+        let mut expected = perceptual_hash_bytes(png, "png").expect("png");
+        expected.kind = PerceptualKind::Video;
+        let mp4 = include_bytes!("../tests/fixtures/perceptual/gradient-64-h264.mp4");
+        let mp4_small = include_bytes!("../tests/fixtures/perceptual/gradient-32-h264.mp4");
+        let mkv = include_bytes!("../tests/fixtures/perceptual/gradient-64-h264.mkv");
+        let mkv_small = include_bytes!("../tests/fixtures/perceptual/gradient-32-h264.mkv");
+
+        let mp4_hash = perceptual_hash_bytes(mp4, "mp4").expect("h264 mp4");
+        assert_eq!(mp4_hash.kind, PerceptualKind::Video);
+        assert_eq!((mp4_hash.width, mp4_hash.height), (64, 64));
+        assert!(
+            mp4_hash.distance(&expected) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "H.264 keyframe/PNG distance {} exceeds threshold",
+            mp4_hash.distance(&expected)
+        );
+        let mp4_small_hash = perceptual_hash_bytes(mp4_small, "m4v").expect("h264 mp4 32");
+        assert_eq!((mp4_small_hash.width, mp4_small_hash.height), (32, 32));
+        assert!(
+            mp4_hash.distance(&mp4_small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized H.264 MP4 distance {} exceeds threshold",
+            mp4_hash.distance(&mp4_small_hash)
+        );
+        let mkv_hash = perceptual_hash_bytes(mkv, "mkv").expect("h264 mkv");
+        assert_eq!(mkv_hash.kind, PerceptualKind::Video);
+        assert_eq!(
+            mkv_hash.distance(&mp4_hash),
+            0,
+            "the same H.264 keyframe in MP4 and Matroska must hash identically"
+        );
+        let mkv_small_hash = perceptual_hash_bytes(mkv_small, "mkv").expect("h264 mkv 32");
+        assert_eq!((mkv_small_hash.width, mkv_small_hash.height), (32, 32));
+        assert!(
+            mkv_hash.distance(&mkv_small_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized H.264 Matroska distance {} exceeds threshold",
+            mkv_hash.distance(&mkv_small_hash)
+        );
+
+        let extensionless = perceptual_hash_bytes(mp4, "").expect("extensionless h264 mp4");
+        assert_eq!(extensionless.distance(&mp4_hash), 0);
+        let as_png = perceptual_hash_bytes(mkv, "png").expect("EBML magic as png");
+        assert_eq!(as_png.distance(&mp4_hash), 0);
+
+        // Corrupt the H.264 keyframe sample: clean per-file error naming H.264.
+        let mut broken = mkv.to_vec();
+        let (offset, length) = {
+            let tracks = crate::matroska::parse_tracks(&broken).expect("mkv tracks");
+            let track = tracks
+                .iter()
+                .find(|track| track.codec_id == "V_MPEG4/ISO/AVC")
+                .expect("h264 track");
+            let sample = crate::matroska::first_video_keyframe(&broken, track.number)
+                .expect("keyframe lookup")
+                .expect("keyframe bytes");
+            (
+                sample.as_ptr() as usize - broken.as_ptr() as usize,
+                sample.len(),
+            )
+        };
+        for byte in &mut broken[offset..offset + length] {
+            *byte = 0;
+        }
+        let error = perceptual_hash_bytes(&broken, "mkv").expect_err("broken h264");
+        assert!(error.contains("H.264"), "{error}");
+
+        let error = perceptual_hash_bytes(b"not an mp4", "mp4").expect_err("bad mp4");
+        assert!(error.contains("ISOBMFF"), "{error}");
     }
 
     #[test]
@@ -4452,17 +5813,29 @@ mod tests {
             error.contains("Matroska") || error.contains("WebM"),
             "{error}"
         );
-        let video_only =
-            include_bytes!("../tests/fixtures/perceptual/video-only-vp9.webm").as_slice();
+        let vp9_fixture = include_bytes!("../tests/fixtures/perceptual/video-only-vp9.webm");
+        let error = perceptual_hash_bytes(vp9_fixture, "webm").expect_err("malformed VP9");
+        assert!(error.contains("VP9"), "{error}");
+        let mut video_only = vp9_fixture.to_vec();
+        let positions: Vec<usize> = video_only
+            .windows(5)
+            .enumerate()
+            .filter(|(_, window)| *window == b"V_VP9")
+            .map(|(index, _)| index)
+            .collect();
+        assert!(!positions.is_empty(), "fixture must contain V_VP9");
+        for position in positions {
+            video_only[position..position + 5].copy_from_slice(b"V_VP8");
+        }
         assert!(
-            matroska_fingerprint(video_only)
+            matroska_fingerprint(&video_only)
                 .expect("video-only Matroska parses")
                 .is_none(),
-            "video-only non-AV1 Matroska must be skipped"
+            "video-only unsupported Matroska must be skipped"
         );
-        let error = perceptual_hash_bytes(video_only, "webm").expect_err("video-only webm");
+        let error = perceptual_hash_bytes(&video_only, "webm").expect_err("video-only webm");
         assert!(error.contains("AV1"), "{error}");
-        let error = perceptual_hash_bytes(video_only, "").expect_err("extensionless video-only");
+        let error = perceptual_hash_bytes(&video_only, "").expect_err("extensionless video-only");
         assert!(error.contains("AV1"), "{error}");
     }
 
@@ -4525,13 +5898,13 @@ mod tests {
             .collect();
         assert!(!positions.is_empty(), "fixture must contain V_AV1");
         for position in positions {
-            non_av1[position..position + 5].copy_from_slice(b"V_VP9");
+            non_av1[position..position + 5].copy_from_slice(b"V_VP8");
         }
         assert!(
             matroska_fingerprint(&non_av1)
                 .expect("non-AV1 Matroska parses")
                 .is_none(),
-            "non-AV1 Matroska video track must be skipped"
+            "unsupported Matroska video track must be skipped"
         );
         let error = perceptual_hash_bytes(&non_av1, "webm").expect_err("non-AV1 webm");
         assert!(error.contains("AV1"), "{error}");

@@ -881,11 +881,12 @@ explicit exact-plan-id confirmation and offers vault-backed undo). Issue
 over `Request::DuplicatesScan` with the exact-only cleanup plan
 (`Request::DuplicatesCleanupPlan`) and the same confirmed execute/undo
 flow. Perceptual hashing now covers PNG, JPEG, WebP, GIF, TIFF (including
-planar layouts), HEIC/HEIF, and AVIF still images, AV1 video keyframes in
+planar layouts and palette images), HEIC/HEIF and AVIF still images and
+image sequences, first keyframes of AV1/HEVC/VP9/H.264 video in
 ISOBMFF (MP4/MOV) and Matroska/WebM, and WAV/MP3/FLAC/Ogg Vorbis/Ogg
 Opus/Matroska/WebM/M4A/AAC/ALAC/AIFF/AIFC/CAF/ADPCM audio in addition to
-BMP/PNM via pure-Rust crates; HEVC/H.264/VP9 video, TIFF palette images,
-AIFF ADPCM, and HEIC/AVIF image sequences remain documented gaps.
+BMP/PNM via pure-Rust crates; AIFF ADPCM, tiled/non-8-bit TIFF palette
+images, and H.264 VUI color metadata remain documented gaps.
 Finder File Provider / Spotlight importer remain GPUI/platform gaps
 (§6.7); macOS Quick Look preview for live-disk and live duplicate rows is
 delivered through the audited `LimniumQuickLook.dylib` shim. Human

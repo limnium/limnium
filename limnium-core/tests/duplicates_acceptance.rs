@@ -854,10 +854,20 @@ fn perceptual_clusters_av1_matroska_and_skips_video_only() {
     let root = work.join("video-mkv");
     write(&root.join("clip1.webm"), &physical("gradient-64-av1.webm"));
     write(&root.join("clip2.mkv"), &physical("gradient-32-av1.webm"));
-    write(
-        &root.join("video-only.webm"),
-        &physical("video-only-vp9.webm"),
-    );
+    // The video-only fixture's 1-byte VP9 frame is malformed; retag its
+    // track to the unsupported V_VP8 codec to exercise the skip path.
+    let mut unsupported = physical("video-only-vp9.webm");
+    let positions: Vec<usize> = unsupported
+        .windows(5)
+        .enumerate()
+        .filter(|(_, window)| *window == b"V_VP9")
+        .map(|(index, _)| index)
+        .collect();
+    assert!(!positions.is_empty(), "fixture must contain V_VP9");
+    for position in positions {
+        unsupported[position..position + 5].copy_from_slice(b"V_VP8");
+    }
+    write(&root.join("video-only.webm"), &unsupported);
     let root_canon = fs::canonicalize(&root).expect("canonical Matroska video root");
     let report =
         scan_live_duplicates(std::slice::from_ref(&root), &options(true)).expect("webm scan");
@@ -892,8 +902,8 @@ fn perceptual_clusters_av1_video_and_keeps_kinds_separate() {
     write(&root.join("clip1.mp4"), &physical("gradient-64-av1.mp4"));
     write(&root.join("clip2.m4v"), &physical("gradient-32-av1.mp4"));
     write(&root.join("still.ppm"), &ppm(64, 64, false));
-    // Same container with the `av01` sample entries retagged `avc1`: a
-    // non-AV1 track is skipped, not fingerprinted and not an error.
+    // Same container with the `av01` sample entries retagged `jpeg`: an
+    // unsupported track is skipped, not fingerprinted and not an error.
     {
         let mut non_av1 = physical("gradient-64-av1.mp4");
         let positions: Vec<usize> = non_av1
@@ -904,7 +914,7 @@ fn perceptual_clusters_av1_video_and_keeps_kinds_separate() {
             .collect();
         assert!(!positions.is_empty(), "fixture must contain av01 markers");
         for position in positions {
-            non_av1[position..position + 4].copy_from_slice(b"avc1");
+            non_av1[position..position + 4].copy_from_slice(b"jpeg");
         }
         write(&root.join("other.mp4"), &non_av1);
     }
@@ -931,6 +941,88 @@ fn perceptual_clusters_av1_video_and_keeps_kinds_separate() {
     assert!(
         report.errors.is_empty(),
         "skipped non-AV1 video and valid AV1 clips must not error: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn perceptual_clusters_heic_and_avif_sequences() {
+    let work = workdir("perceptual-sequences");
+    let root = work.join("sequences");
+    write(
+        &root.join("burst1.heics"),
+        &physical("gradient-64-sequence.heics"),
+    );
+    write(
+        &root.join("burst2.heics"),
+        &physical("gradient-32-sequence-only.heics"),
+    );
+    write(&root.join("anim1.avis"), &physical("gradient-64-avis.avis"));
+    write(&root.join("anim2.avis"), &physical("gradient-32-avis.avis"));
+    let root_canon = fs::canonicalize(&root).expect("canonical sequence root");
+    let report =
+        scan_live_duplicates(std::slice::from_ref(&root), &options(true)).expect("sequence scan");
+    assert_eq!(report.perceptual_clusters.len(), 1, "{report:?}");
+    let cluster = &report.perceptual_clusters[0];
+    assert_eq!(cluster.kind, DuplicateKind::Perceptual);
+    assert!(!cluster.auto_selectable, "perceptual is review-only");
+    assert_eq!(
+        rel_member_paths(cluster, &root_canon),
+        vec![
+            "anim1.avis".to_string(),
+            "anim2.avis".to_string(),
+            "burst1.heics".to_string(),
+            "burst2.heics".to_string(),
+        ]
+    );
+    assert!(cluster.max_hamming.unwrap_or(99) <= 24);
+    assert!(
+        report.errors.is_empty(),
+        "valid sequences must not surface errors: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn perceptual_clusters_hevc_vp9_and_h264_video() {
+    let work = workdir("perceptual-video-codecs");
+    let root = work.join("video-codecs");
+    write(&root.join("hevc1.mp4"), &physical("gradient-64-hevc.mp4"));
+    write(&root.join("hevc2.mkv"), &physical("gradient-32-hevc.mkv"));
+    write(&root.join("vp91.webm"), &physical("gradient-64-vp9.webm"));
+    write(&root.join("vp92.webm"), &physical("gradient-32-vp9.webm"));
+    write(&root.join("h2641.mp4"), &physical("gradient-64-h264.mp4"));
+    write(&root.join("h2642.mkv"), &physical("gradient-32-h264.mkv"));
+    let root_canon = fs::canonicalize(&root).expect("canonical video codec root");
+    let report =
+        scan_live_duplicates(std::slice::from_ref(&root), &options(true)).expect("codec scan");
+    assert_eq!(report.perceptual_clusters.len(), 1, "{report:?}");
+    let cluster = &report.perceptual_clusters[0];
+    assert_eq!(cluster.kind, DuplicateKind::Perceptual);
+    assert!(!cluster.auto_selectable, "perceptual is review-only");
+    assert_eq!(
+        rel_member_paths(cluster, &root_canon),
+        vec![
+            "h2641.mp4".to_string(),
+            "h2642.mkv".to_string(),
+            "hevc1.mp4".to_string(),
+            "hevc2.mkv".to_string(),
+            "vp91.webm".to_string(),
+            "vp92.webm".to_string(),
+        ]
+    );
+    assert!(cluster.max_hamming.unwrap_or(99) <= 24);
+    assert!(
+        cluster
+            .evidence
+            .iter()
+            .any(|item| item.kind == "perceptual" && item.detail.contains("video keyframe")),
+        "video evidence missing: {:?}",
+        cluster.evidence
+    );
+    assert!(
+        report.errors.is_empty(),
+        "valid video codecs must not surface errors: {:?}",
         report.errors
     );
 }
