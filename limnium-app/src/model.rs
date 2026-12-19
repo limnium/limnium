@@ -767,7 +767,7 @@ pub struct ProviderForm {
     pub sftp_key_passphrase_ref: String,
     /// Expected SFTP host key fingerprint (`SHA256:<base64>`).
     pub sftp_host_key_fingerprint: String,
-    /// SFTP known_hosts reference (`env:VAR` or `file:PATH`).
+    /// SFTP `known_hosts` reference (`env:VAR` or `file:PATH`).
     pub sftp_known_hosts_ref: String,
     pub latency_ms: String,
     /// `default` (empty), `hot`, `warm`, or `cold`.
@@ -879,6 +879,7 @@ impl ProviderForm {
 
     /// Populate the form from an existing provider endpoint (Edit).
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn from_endpoint(endpoint: &ProviderEndpoint) -> Self {
         let mut form = Self {
             id: endpoint.id.clone(),
@@ -1259,6 +1260,7 @@ impl CloudSyncScheduleUpdate {
 
 /// Parse one provider endpoint JSON object into a display entry.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn provider_entry_from_value(value: &serde_json::Value) -> Option<ProviderEntry> {
     let endpoint: ProviderEndpoint = serde_json::from_value(value.clone()).ok()?;
     let (kind, location, detail, credential_summary) = match &endpoint.transport {
