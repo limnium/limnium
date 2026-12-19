@@ -3278,10 +3278,10 @@ mod tests {
     fn perceptual_extension_gate_covers_supported_formats() {
         for ext in [
             "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif", "mp4",
-            "m4v", "mov", "wav", "wave", "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac",
-            "aif", "aiff", "aifc", "caf", "mka", "mkv", "webm", "PNG", "JPG", "WEBP", "GIF",
-            "TIFF", "HEIC", "HEIF", "AVIF", "MP4", "M4V", "MOV", "WAV", "MP3", "FLAC", "OGG",
-            "OPUS", "M4A", "AIF", "AIFF", "AIFC", "CAF", "MKA", "MKV", "WEBM",
+            "m4v", "mov", "wav", "wave", "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac", "aif",
+            "aiff", "aifc", "caf", "mka", "mkv", "webm", "PNG", "JPG", "WEBP", "GIF", "TIFF",
+            "HEIC", "HEIF", "AVIF", "MP4", "M4V", "MOV", "WAV", "MP3", "FLAC", "OGG", "OPUS",
+            "M4A", "AIF", "AIFF", "AIFC", "CAF", "MKA", "MKV", "WEBM",
         ] {
             assert!(
                 is_perceptual_extension(ext.to_ascii_lowercase().as_str()),
