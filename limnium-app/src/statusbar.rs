@@ -360,6 +360,7 @@ fn failed_error(error: &str) -> String {
 }
 
 enum State {
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     Unavailable,
     Failed(String),
     Active(StatusRuntime),
