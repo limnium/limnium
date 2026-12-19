@@ -520,10 +520,13 @@ fn dropbox_refreshes_expired_and_rejected_tokens() {
     let expired_ref = write_token(&expired_path, "expired-access", Some("refresh-1"), 1);
     let transport = dropbox_transport(&mock, &oauth, &expired_ref, "limnium/slabs/");
     let client = DropboxClient::from_transport(&transport).expect("client");
-    assert!(client
-        .list_objects("")
-        .expect("list after refresh")
-        .is_empty());
+    assert!(
+        client
+            .list_objects("")
+            .expect("list after refresh")
+            .is_empty(),
+        "list empty after refresh"
+    );
     let stored = limnium_core::oauth::load_token_file(&expired_path).expect("token");
     assert_eq!(stored.access_token, "access-1");
 
@@ -541,10 +544,13 @@ fn dropbox_refreshes_expired_and_rejected_tokens() {
     );
     let transport = dropbox_transport(&mock2, &oauth2, &stale_ref, "limnium/slabs/");
     let client = DropboxClient::from_transport(&transport).expect("client");
-    assert!(client
-        .list_objects("")
-        .expect("list after 401 refresh")
-        .is_empty());
+    assert!(
+        client
+            .list_objects("")
+            .expect("list after 401 refresh")
+            .is_empty(),
+        "list empty after 401 refresh"
+    );
     assert_eq!(oauth2.token_request_count(), 1, "one refresh");
     let stored = limnium_core::oauth::load_token_file(&stale_path).expect("token");
     assert_eq!(stored.access_token, "access-1");
@@ -694,7 +700,10 @@ fn onedrive_client_crud_folders_pagination_redirect_and_errors() {
     assert!(client.list_objects("").unwrap_err().is_not_found());
     assert!(client.ensure_folder().expect("ensure folder"));
     assert!(!client.ensure_folder().expect("ensure folder idempotent"));
-    assert!(client.list_objects("").expect("list empty").is_empty());
+    assert!(
+        client.list_objects("").expect("list empty").is_empty(),
+        "list empty"
+    );
 
     let payload = noise(600, 7);
     client.put_object("slab-0.bin", &payload).expect("put");
