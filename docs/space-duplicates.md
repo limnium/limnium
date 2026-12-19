@@ -774,14 +774,13 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
     `Request::DuplicatesMonitorRun`), `<vault>/duplicates-monitor.json`
     state, and `duplicates_found` alerts through the alert center and
     webhooks. Never deletes.
-- **Still out of scope (honest remaining gaps for #110/#111/#133/#137):**
 - **Still out of scope (honest remaining gaps for #133/#137):**
-  Windows tray / menu-bar extra (Windows has no GPUI desktop app under
-  GPUI 0.2.2, which exposes no tray API; the Linux tray ships as a
-  pure-Rust `StatusNotifierItem` + `DBusMenu` D-Bus service active when a
-  session bus and an SNI host are present, otherwise a graceful no-op;
-  macOS menu-bar extra and native notifications ship through
-  `LimniumStatus.dylib`/`LimniumNotify.dylib`), HEVC/H.264/VP9 video,
+  Native OS notifications on Linux/Windows (macOS ships through
+  `LimniumNotify.dylib`; Linux/Windows keep alerts in-app and webhooks),
+  the Windows tray needs an Explorer shell taskbar (Win32
+  `Shell_NotifyIconW` + `TrackPopupMenu` in `limnium-app/src/win_tray.rs`,
+  graceful no-op otherwise) and the Linux tray needs a session bus + SNI
+  host (pure-Rust `StatusNotifierItem` + `DBusMenu`), HEVC/H.264/VP9 video,
   AVIF/HEIC image sequences (`avis`/`heics`), TIFF `RGBPalette`, and
   ADPCM in AIFF/AIFC (HEIC/HEIF and
   AVIF still images, AV1-in-ISOBMFF and AV1-in-Matroska/WebM video

@@ -76,36 +76,38 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
 | Platform | Artifact | Install |
 |---|---|---|
 | macOS 14+ | `Limnium-X.Y.Z.dmg` — signed + notarized `Limnium.app` (GPUI app + embedded `limnium`/`limniumd` helpers, Sparkle auto-update, native alert notifications, macOS menu-bar extra via the embedded `NSStatusItem` shim, Quick Look preview via the embedded `QLPreviewView` shim, native Finder-restorable Trash via the embedded `NSFileManager` shim) | Open the DMG, drag `Limnium` to `/Applications`; verify with `shasum -a 256 -c SHA256SUMS`. Homebrew cask/formula templates live in `packaging/homebrew-*`. |
-| Linux (`x86_64`, `aarch64`) | `limnium-X.Y.Z-<arch>-linux.tar.gz` (CLI, `limniumd`, GPUI app when built — with the StatusNotifierItem tray when a desktop host is present — README, sample systemd user unit, inner `SHA256SUMS`) and optional `limnium_X.Y.Z_<deb-arch>.deb` | `tar -xzf ...` then install `bin/limnium`, `bin/limniumd` (and `bin/limnium-app` when present) into `~/.local/bin` or `/usr/local/bin`; `limnium daemon install` installs the systemd **user** service (`~/.config/systemd/user/limniumd.service`). Verify with `sha256sum -c SHA256SUMS-linux` and the inner `SHA256SUMS`. |
-| Windows (`x86_64`) | `limnium-X.Y.Z-x86_64-windows.zip` (`limnium.exe`, `limniumd.exe`, README, inner `SHA256SUMS`) | Unpack to a directory on `PATH`; from an elevated prompt `limnium.exe daemon install` registers `limniumd` with the Windows Service Control Manager (`sc.exe`). Verify with `Get-FileHash`/`certutil` against `SHA256SUMS-windows`. |
+| Linux (`x86_64`, `aarch64`) | `limnium-X.Y.Z-<arch>-linux.tar.gz` (CLI, `limniumd`, GPUI app when built — with the StatusNotifierItem tray when a desktop host is present — README, sample systemd user unit, inner `SHA256SUMS`), optional `limnium_X.Y.Z_<deb-arch>.deb`, optional `limnium-X.Y.Z-1.<arch>.rpm` | `tar -xzf ...` then install `bin/limnium`, `bin/limniumd` (and `bin/limnium-app` when present) into `~/.local/bin` or `/usr/local/bin`; `limnium daemon install` installs the systemd **user** service (`~/.config/systemd/user/limniumd.service`). Verify with `sha256sum -c SHA256SUMS-linux` and the inner `SHA256SUMS`. |
+| Windows (`x86_64`) | `limnium-X.Y.Z-x86_64-windows.zip` (`limnium.exe`, `limniumd.exe`, `limnium-app.exe`, README, inner `SHA256SUMS`), optional `limnium-X.Y.Z-x86_64.msi` (WiX, when available on the release runner) | Unpack to a directory on `PATH`; from an elevated prompt `limnium.exe daemon install` registers `limniumd` with the Windows Service Control Manager (`sc.exe`). Verify with `Get-FileHash`/`certutil` against `SHA256SUMS-windows`. |
 
 - **Signing status**: macOS is Developer ID signed, notarized, and
   distributed with Sparkle 2 updates. Linux and Windows artifacts are
   currently unsigned; integrity is the per-platform SHA-256 checksums
   (`SHA256SUMS` for macOS, `SHA256SUMS-linux`, `SHA256SUMS-windows`)
   plus the GitHub Actions build provenance of the release workflow.
-- **Desktop app availability**: the GPUI app ships on macOS and Linux
+- **Desktop app availability**: the GPUI app ships on macOS, Linux
   (Wayland/X11 with Vulkan; runtime libraries are listed in the Linux
-  archive README). **Windows has no desktop app** under the pinned GPUI
-  0.2.2 — the CLI and daemon are fully supported over named-pipe IPC
-  and the service installer. GPUI 0.2.2 exposes no tray/menu-bar-extra
-  API and there is no Windows desktop app under the pinned GPUI, so
-  Windows keeps the in-app status bar/CLI and `limniumd` for background
-  operation. On Linux the app serves the same tray through a pure-Rust
-  `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` session-D-Bus
-  service (built on `zbus` on a background thread) whenever a D-Bus
-  session bus and a StatusNotifierItem host (KDE Plasma, XFCE panel, GNOME
-  AppIndicator extension, waybar, ...) are present; otherwise it is a
-  graceful no-op and the in-app status bar and CLI pause/resume remain.
-  The packaged macOS app adds a **menu-bar extra** through its audited
-  `LimniumStatus.dylib` `NSStatusItem` shim: status title (`Limnium`, at
-  risk, paused, backing up, offline), status line, live
+  archive README), and Windows (GPUI's Win32/DirectX backend, built with
+  MSVC). The app is a daemon client on every platform: on Windows it
+  speaks the same JSON-RPC protocol over the named pipe
+  (`\\.\pipe\limnium-<vault-hash>`) as the CLI, and falls back to the
+  labelled sample data only when `limniumd` is unreachable. GPUI 0.2.2
+  exposes no tray/menu-bar-extra API on any platform, so each backend is
+  native: macOS uses the audited `LimniumStatus.dylib` `NSStatusItem`
+  shim, Linux a pure-Rust `org.kde.StatusNotifierItem` +
+  `com.canonical.dbusmenu` session-D-Bus service (`zbus` on a background
+  thread), and Windows a Win32 notification-area tray
+  (`Shell_NotifyIconW` + hidden message window + `TrackPopupMenu`,
+  `limnium-app/src/win_tray.rs`, `cfg(windows)` behind the audited
+  `unsafe` boundary). All three show the same status title/tooltip, live
   `Backing up · N / M files` progress, and actions Open Limnium, Back Up
-  Now, and Pause/Resume scheduled snapshots (a persisted Settings → Alerts
-  toggle; dev builds without the bundled shim show it unavailable, and
-  tests never create real status items). The Linux tray shows the same
-  status/tooltip/progress and menu actions (Activate = Open; Pause/Resume
-  toggles the daemon pause). Pause/Resume is `limnium schedule --pause` /
+  Now, and Pause/Resume scheduled snapshots (a persisted Settings →
+  Alerts toggle); they are active only when the platform host is present
+  (macOS packaged shim, Linux D-Bus session bus + StatusNotifierItem
+  host, Windows Explorer shell taskbar) and are graceful no-ops
+  otherwise, leaving the in-app status bar and CLI
+  `limnium schedule --pause` / `--resume` available. On Windows the tray
+  `Open` restores and foregrounds the app window; dev builds show the
+  runtime as unavailable. Pause/Resume is `limnium schedule --pause` /
   `--resume`: scheduled cycles and continuous triggers skip while
   paused, manual backups still run, and status/telemetry report
   `schedule_paused` / `paused.reason = "user"`. The macOS app also
@@ -127,8 +129,12 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
   `--trash-dir` still selects the rename path. `space scan` / `space junk`
   report a deterministic `privilege_hint` for permission-denied paths
   (re-run with `sudo`/Administrator; no escalation is attempted).
-  Windows tray/menu-bar extra remains a documented gap (no Windows desktop
-  app under GPUI 0.2.2); the Linux tray needs a StatusNotifierItem host.
+  Native notifications remain macOS-only; the Windows tray needs an
+  Explorer shell taskbar and the Linux tray needs a StatusNotifierItem
+  host. `scripts/package-windows.ps1` builds the optional MSI only when
+  WiX `candle.exe`/`light.exe` are on `PATH` (otherwise it warns and
+  ships the zip), and `scripts/package-linux.sh` builds the optional
+  `.rpm` only when `rpmbuild` is available.
 - **Services**: `limnium daemon install|status|uninstall` is the single
   service command across platforms — launchd agent on macOS, systemd
   user unit on Linux, `sc.exe` service on Windows (the SCM shows a
@@ -373,8 +379,9 @@ the vault snapshot created with `--backup` is
 the undo point. Symlinks are never followed; hardlinks are accounted
 once; snapshots are immutable and never cleanup candidates. Full
 reference, clustering/evidence details, honest limits (Quick Look is
-macOS packaged-app only; Windows tray remains a gap; the Linux tray needs
-a StatusNotifierItem host) and tests:
+macOS packaged-app only; native notifications are macOS-only; the
+Windows tray needs an Explorer shell taskbar; the Linux tray needs a
+StatusNotifierItem host) and tests:
 [`docs/space-duplicates.md`](docs/space-duplicates.md).
 
 ### AI assistance — opt-in, advisory, deterministic

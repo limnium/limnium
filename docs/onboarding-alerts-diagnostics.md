@@ -22,7 +22,8 @@ in `limnium-cli/src/setup.rs` — the same code paths `limnium init`,
   `vault_path`, `onboarding_completed`, `onboarding_dismissed`,
   `crash_reports_consent` (default `false`), `native_notifications`
   (default `true`; see §2), and `menu_bar_status` (default `true`; the
-  macOS menu-bar extra, see §2).
+  macOS menu-bar extra / Linux `StatusNotifierItem` / Windows
+  notification-area tray, see §2).
 * The wizard opens at launch when `onboarding_dismissed` is false and
   either onboarding has not been completed (first launch) or the active
   vault is missing/uninitialized (`catalog.json` absent).
@@ -274,13 +275,13 @@ notifications:
   display/flag/action/drain/prefs helpers only; live menu clicks are a
   manual checklist item.
 
-### Linux tray (delivered) and Windows tray — GPUI 0.2.2 API limit
+### Linux tray and Windows notification-area tray (delivered)
 
 GPUI **0.2.2** exposes no system-tray API (the Linux backend ignores
-`set_menus`; there is no Windows desktop app under the pinned GPUI). On
-Linux the app serves the same tray model through a pure-Rust
-`org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` session-D-Bus
-service (`limnium-app/src/tray.rs`, `zbus` background thread): Status
+`set_menus`), so both platforms serve the same tray model natively. On
+Linux the app runs a pure-Rust `org.kde.StatusNotifierItem` +
+`com.canonical.dbusmenu` session-D-Bus service
+(`limnium-app/src/tray.rs`, `zbus` background thread): Status
 title/status/icon/tooltip, DBusMenu Open Limnium / Back Up Now /
 Pause-Resume + status/progress lines, `Activate` = Open, action queue
 polled by the existing 1 s timer. It is active only when a D-Bus session
@@ -288,11 +289,30 @@ bus and a StatusNotifierItem host (KDE Plasma, XFCE panel, GNOME
 AppIndicator extension, waybar, ...) are present; otherwise both
 `runtime_status` and `set_enabled` degrade to an explanatory unavailable
 state and the in-app status bar and CLI `limnium schedule --pause` /
-`--resume` remain. No tests create a real tray item (pure model tests
-only; live tray clicks are a manual checklist item). Windows keeps the
-in-app status bar/CLI. The macOS menu-bar extra above is delivered
-through the audited `NSStatusItem` shim and requires the packaged
-`Limnium.app` (dev builds show `menu-bar extra unavailable`).
+`--resume` remain.
+
+On Windows `limnium-app/src/win_tray.rs` (`cfg(windows)`, audited
+`unsafe` boundary over the `windows` 0.58 crate) starts a background
+`limnium-win-tray` thread with a hidden message window when the Explorer
+shell taskbar (`Shell_TrayWnd`) is present. The tray icon is
+`Shell_NotifyIconW` (`NIM_ADD`/`NIM_MODIFY`/`NIM_DELETE`) with a
+state icon and a `NOTIFYICONDATAW::szTip` tooltip derived from
+`StatusDisplay`; right-click opens a `TrackPopupMenu` built from the
+shared `tray::menu_entries` (disabled status line, **Open Limnium**,
+**Back Up Now**, **Pause/Resume**, separator, live progress line when
+backing up); left-click queues Open. Actions share the same 1 s
+`StatusAction` queue as the macOS/Linux trays; `Open` restores and
+foregrounds the main window through the saved GPUI window handle
+(`Window::activate_window`). A `TaskbarCreated` broadcast re-adds the
+icon after Explorer restarts. Without the Explorer shell the startup
+probe reports `Failed`, Settings → Alerts explains the requirement, and
+the in-app status bar and CLI pause/resume remain. No tests create a
+real tray item (pure model tests only; live tray clicks are a manual
+checklist item).
+
+The macOS menu-bar extra above is delivered through the audited
+`NSStatusItem` shim and requires the packaged `Limnium.app` (dev builds
+show `menu-bar extra unavailable`).
 
 ### Linux and Windows native notifications
 
@@ -353,8 +373,8 @@ FFI pattern.
 | Settings → Alerts: list / add / remove / clear | `limnium notify [--list] [--webhook URL [--events …]] [--remove-webhook URL] [--clear]` (add `--daemon` for the daemon IPC path) |
 | Settings → Alerts: test button | `limnium notify --test [--event KIND]` |
 | Settings → Alerts: Native notifications toggle / test | app-local (`native_notifications` in `app-settings.json`); daemon alerting stays `limnium notify …` |
-| Menu-bar extra: Open / Back Up Now / Pause-Resume | app-local on macOS (packaged `Limnium.app` + `LimniumStatus.dylib`); Back Up Now = `limnium backup` / daemon `Backup`, Pause/Resume = `limnium schedule --pause` / `--resume` (add `--daemon` for the running daemon) |
-| Settings → Alerts: menu-bar extra toggle | app-local (`menu_bar_status` in `app-settings.json`); pause state on disk = `limnium schedule --pause` / `--resume` |
+| Menu-bar extra / tray: Open / Back Up Now / Pause-Resume | app-local on macOS (packaged `Limnium.app` + `LimniumStatus.dylib`), Linux (`StatusNotifierItem` + `DBusMenu`) and Windows (`Shell_NotifyIconW` + `TrackPopupMenu`); Back Up Now = `limnium backup` / daemon `Backup`, Pause/Resume = `limnium schedule --pause` / `--resume` (add `--daemon` for the running daemon) |
+| Settings → Alerts: menu-bar extra / tray toggle | app-local (`menu_bar_status` in `app-settings.json`); pause state on disk = `limnium schedule --pause` / `--resume` |
 | Settings → Encryption & keys (read-only) | `limnium key list` |
 | Settings → Help & diagnostics: export | `limnium diagnostics --out <file\|dir>` |
 | In-app log viewer / copy | `limnium diagnostics [--json] [--log-lines N]` |
@@ -413,23 +433,37 @@ FFI pattern.
    item disappears and `menu_bar_status: false` persists; dev build
    (`cargo run` / no dylib) shows `menu-bar extra unavailable` and
    stays usable.
-10. Diagnostics: click Export Diagnostics… → save panel → file written
+10. Linux tray / Windows tray: on a desktop session (GNOME/KDE/XFCE
+   with a StatusNotifierItem host, or Windows with Explorer) launch the
+   app → the tray shows the Limnium icon/tooltip; left-click or Open
+   Limnium raises the window; Back Up Now triggers a daemon snapshot;
+   Pause/Resume flips the item to Resume and persists `"paused": true`
+   in `daemon.json`; progress text appears while backing up; disable the
+   Settings → Alerts toggle → the item disappears. In a headless
+   session (no D-Bus host / no Explorer shell) the Settings row shows
+   `tray unavailable` with the requirement and the app stays usable.
+11. Windows app IPC: with `limniumd` running on Windows the app connects
+   over the named pipe (`\\.\pipe\limnium-<vault-hash>`) and shows live
+   status/snapshots; with no daemon it shows the labelled offline sample
+   data (`DaemonClient::connect` returns `None`). `limnium-app.exe
+   --self-test` checks `limnium.exe`/`limniumd.exe` next to it.
+12. Diagnostics: click Export Diagnostics… → save panel → file written
    containing redacted logs/errors, no secrets/paths/URLs; Refresh Logs
    updates the panel; Copy Redacted Logs copies the excerpt; crash
    reporting consent defaults off, toggles and persists across
    relaunch; no upload happens.
-11. `cargo test -p limnium-core -p limnium-cli --all-features`,
+13. `cargo test -p limnium-core -p limnium-cli --all-features`,
     `cargo test -p limnium-app` are green; `limnium --self-test` checks
     `Contents/Frameworks/LimniumNotify.dylib`,
     `Contents/Frameworks/LimniumStatus.dylib`,
     `Contents/Frameworks/LimniumQuickLook.dylib`, and
     `Contents/Frameworks/LimniumTrash.dylib` and passes in a bundle.
-12. Quick Look (#137): in the packaged app, scan a live folder and click
+14. Quick Look (#137): in the packaged app, scan a live folder and click
     **Quick Look** on a largest-file or top-directory row (the panel
     opens and updates on a second click; Esc/close hides it), then click
     Quick Look on a live duplicate member; dev builds without the shim
     toast `Quick Look unavailable` instead of crashing.
-13. Native Trash (#137): on macOS, run a confirmed `reclaim execute` in
+15. Native Trash (#137): on macOS, run a confirmed `reclaim execute` in
     the packaged bundle and confirm the moved file appears in `~/.Trash`
     with Finder's Put Back available; on Linux confirm
     `$XDG_DATA_HOME/Trash/files/<name>` plus
@@ -447,10 +481,13 @@ FFI pattern.
   --pause`/`--resume` pause semantics). The Linux tray is delivered as a
   pure-Rust `StatusNotifierItem` + `DBusMenu` service (`tray.rs`) when a
   session bus and tray host are present, with a graceful no-op otherwise.
-  Windows has no GPUI desktop app and GPUI 0.2.2 exposes no Windows tray
-  API; Windows keeps the in-app status bar and CLI pause/resume. No tests
-  create real status/tray items (pure helpers/prefs only; live clicks are
-  a manual checklist item, and the bundled dylib is required on macOS).
+  The Windows tray is delivered as a Win32 notification-area implementation
+  (`win_tray.rs`: `Shell_NotifyIconW`, hidden message window,
+  `TrackPopupMenu`) when the Explorer shell taskbar is present, with a
+  graceful no-op otherwise; the Windows app speaks the daemon named-pipe
+  IPC. No tests create real status/tray items (pure helpers/prefs only;
+  live clicks are a manual checklist item, and the bundled dylib is
+  required on macOS).
 * **OS-native notifications** — delivered on macOS through the audited
   `LimniumNotify.dylib` Objective-C shim (`UNUserNotificationCenter`
   with `NSUserNotificationCenter` fallback), with a persisted

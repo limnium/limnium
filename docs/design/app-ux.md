@@ -65,9 +65,12 @@ service (`limnium-app/src/tray.rs`, built on `zbus`), active when a
 session bus and a StatusNotifierItem host (KDE Plasma, XFCE panel, GNOME
 AppIndicator extension, waybar, ...) are present; otherwise the tray is a
 graceful no-op and the app keeps the in-app status bar and CLI
-`limnium schedule --pause` / `--resume`. Windows has no tray/menu-bar
-extra under GPUI 0.2.2 (there is no Windows desktop app; the CLI/daemon
-remain the interface).
+`limnium schedule --pause` / `--resume`. On Windows the same display and
+actions are served by a native Win32 notification-area tray
+(`limnium-app/src/win_tray.rs`: `Shell_NotifyIconW` + hidden message
+window + `TrackPopupMenu`, audited `unsafe` behind `cfg(windows)`),
+active when the Explorer shell taskbar is present and a graceful no-op
+otherwise; `Open` restores and foregrounds the app window.
 
 Navigation is two-way consistent: every screen is reachable by keyboard
 (`⌘1…⌘7`), and the sidebar remembers the last visited vault.
@@ -106,7 +109,7 @@ The screen you never have to open — glanceable protection status.
   snapshot immediately; empty feedback "connect limniumd" if offline).
   The power policy (`ac-only` / `always`) is shown read-only in Settings;
   scheduled snapshots pause/resume through `Request::PauseSchedule`
-  (CLI `limnium schedule --pause` / `--resume`, macOS menu-bar extra).
+  (CLI `limnium schedule --pause` / `--resume`, menu-bar extra / tray).
 - Live progress replaces the hero while a snapshot runs (P6): phase
   (prefilter → journal → chunking → commit), files/s, bytes in/out,
   ETA — the same RateLimitedReporter stream the CLI prints (#25).
@@ -728,9 +731,18 @@ and the sunburst centre control is 76 pt.
   the macOS menu-bar extra; active only when a session bus and a
   StatusNotifierItem host are present, graceful no-op otherwise; polled by
   the existing 1 s UI timer.
-- [ ] Remaining #137 gaps: Windows tray / menu-bar extra (GPUI 0.2.2 has
-  no tray API and Windows has no desktop app), Finder File Provider /
-  Spotlight importer extensions.
+- [x] Windows app + tray (#108/#137): `DaemonClient` uses
+  `limnium_cli::ipc::call` over the named pipe on Windows (no Unix-only
+  gating; `connect` pings and falls back to offline-only when the daemon
+  is unreachable), GPUI's Win32/DirectX backend builds/tests in
+  `.github/workflows/app.yml`'s `windows` job, and `win_tray.rs` serves
+  the same StatusDisplay/menu model through `Shell_NotifyIconW`, a hidden
+  message window, and `TrackPopupMenu` (tooltip/icon updates via
+  `NIM_MODIFY`, re-added after Explorer restarts, Open restores and
+  foregrounds the window, graceful no-op without the Explorer shell).
+- [ ] Remaining #137 gaps: native Windows notifications (alerts stay
+  in-app and in webhooks), Finder File Provider / Spotlight importer
+  extensions; the Windows tray needs an Explorer shell taskbar.
 - [x] Admin/root scan UX (#137): deterministic `privilege_hint` on
   `space scan` / `space junk` reports and text output when permission is
   denied; no escalation attempted.
@@ -840,7 +852,9 @@ implementation.
    designed from the daemon's telemetry model.
 3. **Real data depth** — explorer physical mode, cost model wiring
    (#20/#24), consolidate pipeline views (#28).
-4. **Windows/Linux** — follows the CLI/daemon parity gates.
+4. **Windows/Linux** — delivered: GPUI's Win32/DirectX and Wayland/X11
+   backends share the same daemon IPC path and native trays; Windows CI
+   (`app.yml` `windows` job) and `app-linux.yml` cover the app build.
 
 **Current wiring status** (#26 closeout): the real-conflict flows are
 wired over IPC — Back Up Now (`Request::Backup`), Stop
@@ -876,8 +890,9 @@ Finder File Provider / Spotlight importer remain GPUI/platform gaps
 (§6.7); macOS Quick Look preview for live-disk and live duplicate rows is
 delivered through the audited `LimniumQuickLook.dylib` shim. Human
 visual/pixel
-review is issue #60; GPUI Windows/Linux maturity remains a platform
-follow-up.
+review is issue #60; GPUI Windows/Linux visual maturity remains a
+platform follow-up, with the Windows app built and tested on CI
+(`app.yml` `windows` job) and the same IPC path as the CLI.
 
 **Onboarding, alerting, diagnostics wiring** (#91, #107): the GPUI app
 opens a first-run **onboarding wizard** (vault init/open → sources →
@@ -948,8 +963,30 @@ shim, drained by the existing 1 s poll loop; `update` pushes the shared
 `NewToolTip` / `NewStatus` / `LayoutUpdated`. With no session bus or no
 host the probe returns unavailable/failed, nothing panics, the Settings →
 Alerts row explains the requirement, and the in-app status bar and CLI
-`limnium schedule --pause` / `--resume` stay available. Windows still has
-no tray/menu-bar extra under GPUI 0.2.2 (no Windows desktop app).
+`limnium schedule --pause` / `--resume` stay available.
+
+**Windows tray (notification area)**: `limnium-app/src/win_tray.rs`
+implements the same tray model natively for `cfg(windows)` with the
+`windows` 0.58 crate (no GPUI tray API). At startup `probe_state` calls
+`win_tray::start()`, which probes for the Explorer shell taskbar
+(`Shell_TrayWnd`) and spawns a `limnium-win-tray` thread owning a hidden
+top-level message window; `enable(true)` adds the icon via
+`Shell_NotifyIconW(NIM_ADD)` (system icon by state, tooltip from
+`StatusDisplay` bounded to `NOTIFYICONDATAW::szTip`) and every `update`
+posts a refresh that calls `NIM_MODIFY`. Right-click opens a
+`TrackPopupMenu` popup built from the shared `tray::menu_entries` (status
+line, **Open Limnium**, **Back Up Now**, **Pause/Resume**, separator,
+live progress line — hidden entries dropped, trailing separator trimmed);
+left-click queues Open. Menu selections feed the same `StatusAction`
+queue drained by the 1 s poll loop; `StatusAction::Open` restores and
+foregrounds the main window via the GPUI window handle captured on first
+render (`Window::activate_window`, since GPUI's `Platform::activate` is a
+no-op on Windows). A `TaskbarCreated` broadcast re-adds the icon after
+Explorer restarts. Without the Explorer shell the probe returns
+`Failed`, the Settings → Alerts row explains the requirement, and the
+in-app status bar and CLI pause/resume stay available; the pure
+tooltip/icon/menu helpers are unit-tested on every platform and the
+Win32 service lives behind one audited `#[allow(unsafe_code)]` module.
 
 The pinned GPUI also has no notification API; macOS native notifications
 are delivered through the same audited shim pattern as Sparkle:

@@ -5,8 +5,9 @@ issues #98–#104 and #108: the macOS `Limnium.app` pipeline (packaging,
 Developer ID signing and notarization, the DMG + checksums, the GitHub
 release workflow, the Homebrew cask/formula templates, reproducible
 builds, and the Sparkle 2 update feed) and the cross-platform Linux /
-Windows packaging pipeline (GPUI Linux app build, Linux tarball/.deb,
-Windows zip, service install, and release workflow integration). See
+Windows packaging pipeline (GPUI Linux and Windows app builds, Linux
+tarball/.deb/.rpm, Windows zip + optional MSI, service install, and
+release workflow integration). See
 [Cross-platform distribution](#cross-platform-distribution-linux-and-windows-108)
 for Linux and Windows.
 
@@ -95,9 +96,9 @@ Limnium.app/
 | `scripts/release-preflight.sh <app>` | Local audit: plist keys, entitlements/privacy lint, icon, helpers, `codesign --verify --deep --strict`, Hardened Runtime flag, `otool -L` audit, Sparkle framework + shim presence/linkage, `LimniumNotify.dylib`, `LimniumStatus.dylib`, `LimniumQuickLook.dylib`, and `LimniumTrash.dylib` presence, informational `spctl`. |
 | `scripts/release-macos.sh` | Package -> preflight -> notarize+staple app -> DMG (create-dmg or hdiutil with Applications link) -> notarize+staple DMG -> `spctl` -> `SHA256SUMS`. `--dry-run` prints the plan without writing anything. Sparkle embedding is required unless `SPARKLE_ALLOW_MISSING=1`. |
 | `scripts/ci-release-dry-run.sh` | No-secret dry-run used by PR CI: plan + ad-hoc package + DMG + preflight + checksum verification. |
-| `scripts/package-linux.sh` | Build/collect the Linux release binaries (CLI, daemon, app) and write the deterministic `limnium-<version>-<arch>-linux.tar.gz`, optional `.deb`, and `SHA256SUMS` (see below). |
-| `scripts/package-windows.ps1` | Build/collect `limnium.exe` + `limniumd.exe` and write the deterministic `limnium-<version>-x86_64-windows.zip` + `SHA256SUMS`. |
-| `scripts/ci-release-dry-run-cross.sh` | No-secret cross-platform dry-run used by PR CI: Linux tarball/.deb, checksum verification, unpack + `--version`/`--help`/`--self-test` smoke; plan-only on non-Linux hosts. |
+| `scripts/package-linux.sh` | Build/collect the Linux release binaries (CLI, daemon, app) and write the deterministic `limnium-<version>-<arch>-linux.tar.gz`, optional `.deb` (dpkg-deb), optional `.rpm` (rpmbuild), and `SHA256SUMS` (see below). |
+| `scripts/package-windows.ps1` | Build/collect `limnium.exe` + `limniumd.exe` + optional `limnium-app.exe` and write the deterministic `limnium-<version>-x86_64-windows.zip` + `SHA256SUMS`; optional WiX MSI when `candle.exe`/`light.exe` are available. |
+| `scripts/ci-release-dry-run-cross.sh` | No-secret cross-platform dry-run used by PR CI: Linux tarball/.deb/.rpm, checksum verification, unpack + `--version`/`--help`/`--self-test` smoke; plan-only on non-Linux hosts. |
 | `scripts/reproduce-release.sh <tag>` | Rebuild a release from its tag and compare unsigned Mach-O slices against the published DMG. |
 | `scripts/macho-unsigned-hash.py` | Normalized SHA-256 of a stripped Mach-O (ignores `__LINKEDIT` vmsize page-rounding left by signing). |
 | `scripts/update-appcast.py` | Insert/update a signed `<item>` in the Sparkle appcast template. |
@@ -261,11 +262,12 @@ informational while the pipeline beds in; make it required once stable.
 
 ## Cross-platform distribution (Linux and Windows, #108)
 
-GPUI 0.2.2 (pinned) supports macOS and Linux; its Windows target is not
-supported, so Windows ships CLI + daemon only, while Linux ships CLI +
-daemon + the GPUI desktop app. The workspace crates, JSON-RPC IPC
-(Unix-domain socket / Windows named pipe), service installer, and vault
-format are shared across platforms.
+GPUI 0.2.2 (pinned) supports macOS, Linux, and Windows (Win32/DirectX),
+so the GPUI desktop app ships on all three platforms. The workspace
+crates, JSON-RPC IPC (Unix-domain socket / Windows named pipe), service
+installer, and vault format are shared across platforms; on Windows the
+app calls `limnium_cli::ipc::call` over `\\.\pipe\limnium-<vault-hash>`
+through the same `ipc::call` path as macOS/Linux (no Unix-only gating).
 
 ### Artifacts per platform
 
@@ -275,9 +277,11 @@ format are shared across platforms.
 | macOS | `SHA256SUMS`, `sbom.cyclonedx.json`, rendered Homebrew files, `appcast.xml` | DMG hash, SBOM, cask/formula, update feed | checksum |
 | Linux `<arch>` | `limnium-X.Y.Z-<arch>-linux.tar.gz` | `bin/limnium`, `bin/limniumd`, `bin/limnium-app` (when built), `share/doc/limnium/README.md`, `share/systemd/user/limniumd.service`, inner `SHA256SUMS` | unsigned; SHA-256 + build provenance |
 | Linux `<deb-arch>` | `limnium_X.Y.Z_<deb-arch>.deb` (optional; only when `dpkg-deb` is available) | same binaries + sample systemd user unit in `/usr/lib/systemd/user` | unsigned |
-| Linux | `SHA256SUMS-linux` | hashes of the tarball and optional `.deb` | checksum |
-| Windows x86_64 | `limnium-X.Y.Z-x86_64-windows.zip` | `limnium.exe`, `limniumd.exe`, `README.md`, inner `SHA256SUMS` | unsigned; SHA-256 + build provenance |
-| Windows | `SHA256SUMS-windows` | hash of the zip | checksum |
+| Linux `<arch>` | `limnium-X.Y.Z-1.<arch>.rpm` (optional; only when `rpmbuild` is available) | same binaries + sample systemd user unit + README | unsigned |
+| Linux | `SHA256SUMS-linux` | hashes of the tarball and optional `.deb`/`.rpm` | checksum |
+| Windows x86_64 | `limnium-X.Y.Z-x86_64-windows.zip` | `limnium.exe`, `limniumd.exe`, `limnium-app.exe`, `README.md`, inner `SHA256SUMS` | unsigned; SHA-256 + build provenance |
+| Windows x86_64 | `limnium-X.Y.Z-x86_64.msi` (optional; only when WiX is available) | Program Files install of the same binaries | unsigned |
+| Windows | `SHA256SUMS-windows` | hashes of the zip and optional MSI | checksum |
 
 `<arch>` is `x86_64` or `aarch64` (Linux host arch); `<deb-arch>` is
 the Debian name (`amd64` / `arm64`). The macOS `SHA256SUMS` asset keeps
@@ -296,13 +300,29 @@ removed for it are:
   Updates…** opens the releases page. `updater.rs` binds `secondary-q`
   (cmd-Q on macOS, Ctrl+Q elsewhere).
 - `self_test.rs` gates the `Limnium.app` Info.plist/Resources/Sparkle
-  checks with `#[cfg(target_os = "macos")]`; on Linux `--self-test`
-  checks `limnium` and `limniumd` next to the `limnium-app` binary.
+  checks with `#[cfg(target_os = "macos")]`; on Linux and Windows
+  `--self-test` checks `limnium` and `limniumd` next to the
+  `limnium-app` binary (`limnium.exe` / `limniumd.exe` on Windows).
   `main.rs` also accepts `--help`.
+- `client.rs` is platform-agnostic: `DaemonClient` pings and calls
+  `limnium_cli::ipc::call` on every platform (Unix-domain socket on
+  macOS/Linux, named pipe on Windows) and degrades to the offline state
+  when the daemon is unreachable; there are no Unix-only stubs left.
 - `screens.rs` uses platform wording ("Show in file manager" outside
   macOS); `client.rs` uses the shared `home_dir()` (`HOME` /
   `%USERPROFILE%`); `prefs.rs` stays at `~/.limnium/app-settings.json`
-  on every platform.
+  on every platform. On Windows the tray `Open` action restores and
+  foregrounds the main window through the saved GPUI window handle
+  (`Window::activate_window`), because GPUI's `Platform::activate` is a
+  no-op on Windows.
+- `win_tray.rs` implements the Windows notification-area tray
+  (`Shell_NotifyIconW`, hidden message window, `TrackPopupMenu`) for
+  `cfg(windows)` using the `windows` 0.58 crate (same audited-`unsafe`
+  pattern as `limnium-cli/src/pipe.rs` and `limnium-core/src/trash.rs`);
+  tooltip/icon/menu entries are derived from the shared
+  `statusbar::StatusDisplay` and `tray::menu_entries` model and the pure
+  helpers are tested on every platform. On Windows only an Explorer
+  shell taskbar is required; without it the tray is a graceful no-op.
 
 Linux build dependencies for GPUI 0.2.2 (Ubuntu 22.04):
 `build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev
@@ -321,6 +341,17 @@ CI: `.github/workflows/app-linux.yml` runs `cargo clippy -p limnium-app
 filters as `app.yml`. It is marked `continue-on-error: true`
 (informational) until it has a green history; drop that flag to make it
 a blocking gate alongside `app.yml`.
+
+The Windows app builds with GPUI's Win32/DirectX backend via the
+runner's MSVC toolchain (`windows` 0.58 bindings and `ring`'s C build
+run locally on `windows-latest`); no extra apt/choco packages are
+needed. `.github/workflows/app.yml` now has a `windows` job
+(`windows-latest`, 60 min timeout) running the same clippy/test/build
+commands as the macOS job, and `app.yml` path filters already cover the
+app and workspace manifests. Cross-checking `x86_64-pc-windows-msvc`
+from macOS without MSVC headers stops at `ring`'s C compile, so the
+Windows CI runner (or a Windows dev box) is the authoritative compile
+gate for `cfg(windows)` code.
 
 ### Linux packaging (`scripts/package-linux.sh`)
 
@@ -341,9 +372,9 @@ scripts/package-linux.sh --dry-run
 Flags: `--output`, `--version` (default workspace version), `--arch`
 (`x86_64`/`aarch64`, default host), `--bin-dir` (with `--skip-build`),
 `--skip-build`, `--with-app` (build the GPUI app too), `--no-app`,
-`--no-deb`, `--checksums-name`, `--host-only` (default; no cross builds
-are configured), `--dry-run`. Output layout in the tarball root
-`limnium-X.Y.Z-<arch>-linux/`:
+`--no-deb`, `--no-rpm`, `--checksums-name`, `--host-only` (default; no
+cross builds are configured), `--dry-run`. Output layout in the tarball
+root `limnium-X.Y.Z-<arch>-linux/`:
 
 ```
 bin/limnium, bin/limniumd, bin/limnium-app (optional)
@@ -358,9 +389,16 @@ Determinism: `SOURCE_DATE_EPOCH` (default: tag/HEAD commit time),
 `SOURCE_DATE_EPOCH`, GNU tar `--sort=name --format=gnu --owner=0
 --group=0 --numeric-owner --mtime`, and `gzip -n`. A `.deb` is built
 with `dpkg-deb --root-owner-group --build` when `dpkg-deb` exists and is
-skipped with a note on other hosts; `--no-deb` disables it. The outer
-checksum file defaults to `SHA256SUMS` and is named `SHA256SUMS-linux`
-in the release workflow to keep the macOS `SHA256SUMS` intact.
+skipped with a note on other hosts; `--no-deb` disables it. A `.rpm`
+(`limnium-X.Y.Z-1.<arch>.rpm`) is rendered from
+`packaging/linux/limnium.spec.in` and built with `rpmbuild -bb` (using a
+private `_topdir` under the work directory, `_build_id_links none`, and
+the staged binaries/README/unit in `SOURCES`) when `rpmbuild` exists and
+is skipped with a note otherwise; `--no-rpm` disables it. Both optional
+package formats are included in the outer checksums when built. The
+outer checksum file defaults to `SHA256SUMS` and is named
+`SHA256SUMS-linux` in the release workflow to keep the macOS
+`SHA256SUMS` intact.
 
 Install (tar):
 
@@ -374,7 +412,8 @@ limnium daemon install          # systemd user unit, enabled + started
 limnium daemon status
 ```
 
-or `sudo dpkg -i limnium_X.Y.Z_amd64.deb`. Manual systemd install:
+or `sudo dpkg -i limnium_X.Y.Z_amd64.deb` / `sudo rpm -i
+limnium-X.Y.Z-1.x86_64.rpm`. Manual systemd install:
 
 ```sh
 install -Dm0644 share/systemd/user/limniumd.service \
@@ -395,8 +434,11 @@ actions live under `limnium daemon install|status|uninstall`.)
 ### Windows packaging (`scripts/package-windows.ps1`)
 
 ```powershell
-# Build limnium.exe + limniumd.exe and package (Windows host):
-pwsh ./scripts/package-windows.ps1 -OutputDir dist -ChecksumsName SHA256SUMS-windows
+# Build limnium.exe + limniumd.exe + limnium-app.exe and package (Windows host):
+pwsh ./scripts/package-windows.ps1 -WithApp -OutputDir dist -ChecksumsName SHA256SUMS-windows
+
+# CLI + daemon only:
+pwsh ./scripts/package-windows.ps1 -NoApp -OutputDir dist -ChecksumsName SHA256SUMS-windows
 
 # Plan only:
 pwsh ./scripts/package-windows.ps1 -DryRun
@@ -404,16 +446,30 @@ pwsh ./scripts/package-windows.ps1 -DryRun
 
 Parameters: `-Version` (default workspace version), `-Arch` (default
 `x86_64`), `-OutputDir`, `-BinDir` (with `-SkipBuild`), `-SkipBuild`,
-`-ChecksumsName`, `-DryRun`. Output:
-`limnium-X.Y.Z-x86_64-windows.zip` containing
-`limnium-X.Y.Z-x86_64-windows/{limnium.exe,limniumd.exe,README.md,SHA256SUMS}`
-plus the outer `SHA256SUMS-windows` (or `-ChecksumsName`). The zip is
-written in a fixed entry order with `SOURCE_DATE_EPOCH` timestamps
-(clamped to the zip format's 1980 floor) and `Optimal` compression.
+`-WithApp` (also build `limnium-app` and require `limnium-app.exe`),
+`-NoApp` (never include `limnium-app.exe` even if present in `BinDir`),
+`-NoMsi` (skip the optional WiX MSI), `-ChecksumsName`, `-DryRun`.
+Without `-NoApp`, an existing `limnium-app.exe` in `BinDir` is included
+automatically. Output: `limnium-X.Y.Z-x86_64-windows.zip` containing
+`limnium-X.Y.Z-x86_64-windows/{limnium.exe,limniumd.exe,limnium-app.exe,README.md,SHA256SUMS}`
+(`limnium-app.exe` omitted when excluded) plus the outer
+`SHA256SUMS-windows` (or `-ChecksumsName`). The zip is written in a
+fixed entry order with `SOURCE_DATE_EPOCH` timestamps (clamped to the
+zip format's 1980 floor) and `Optimal` compression.
+
+Optional MSI: when WiX v3 `candle.exe` and `light.exe` are on `PATH`,
+the script renders `packaging/windows/limnium.wxs` (substituting the
+version, optional `limnium-app.exe` component, and staged source
+directory), runs `candle.exe -arch x64` + `light.exe`, and writes
+`limnium-X.Y.Z-x86_64.msi` (same binaries under `Program Files\Limnium`;
+`MajorUpgrade` enabled). Without WiX — or if candle/light fail — the
+script warns and skips the MSI; the zip is complete either way, and
+`-NoMsi` forces the skip.
 
 The Windows README (`packaging/windows/README.md.in`) documents:
 
-- `limnium.exe --version`, `--help`, `limniumd.exe --version`;
+- `limnium.exe --version`, `--help`, `limniumd.exe --version`, and
+  (`limnium-app.exe --version`, `--help`, `--self-test` when included);
 - verify with `Get-FileHash -Algorithm SHA256 <file>` or
   `certutil -hashfile <file> SHA256` against `SHA256SUMS-windows` (and
   the inner `SHA256SUMS`);
@@ -427,12 +483,16 @@ The Windows README (`packaging/windows/README.md.in`) documents:
   30 s start timeout (error 1053) while the daemon process runs
   (`limnium-cli/src/service.rs`);
 - `limniumd.exe --once` for Task Scheduler; default vault
-  `%USERPROFILE%\.limnium\vault` (`--vault` or `%LIMNIUM_VAULT%`).
-- **No Windows desktop app under GPUI 0.2.2**: the pinned `gpui` crate
-  does not support the Windows target. The CLI and daemon are the
-  Windows product; they speak the same JSON-RPC protocol over
-  `\\.\pipe\limnium-<vault-hash>` as the macOS/Linux app over its Unix
-  socket.
+  `%USERPROFILE%\.limnium\vault` (`--vault` or `%LIMNIUM_VAULT%`);
+- the GPUI desktop app (`limnium-app.exe`): a daemon client over the
+  same named pipe (`\\.\pipe\limnium-<vault-hash>`) as the CLI, with the
+  in-app status bar and a Windows notification-area tray (status
+  tooltip/icon, Open Limnium — restores and foregrounds the window —
+  Back Up Now, Pause/Resume, live progress) when the Explorer shell is
+  present, graceful no-op otherwise. Native OS notifications are
+  macOS-only in this build; alerts stay in the in-app history and
+  webhooks. The app binary is a console-subsystem executable, so the
+  headless `--self-test` / `--help` smoke flags print to stdout.
 
 ### Release workflow integration
 
@@ -440,22 +500,24 @@ The Windows README (`packaging/windows/README.md.in`) documents:
   `build-and-release` (macOS signing/notarization/Sparkle/appcast) and
   `smoke-test` (DMG) jobs untouched and adds:
   - `linux-package` (`ubuntu-22.04`, `needs: build-and-release`):
-    checks out the release tag, installs the GPUI apt dependencies,
-    runs `scripts/package-linux.sh --with-app --checksums-name
+    checks out the release tag, installs the GPUI apt dependencies plus
+    `rpm`, runs `scripts/package-linux.sh --with-app --checksums-name
     SHA256SUMS-linux`, verifies `SHA256SUMS-linux` + inner `SHA256SUMS`,
     unpacks the tarball, smoke-tests `bin/limnium --version`, `--help`,
     `bin/limniumd --version`, `bin/limnium-app --version`, `--help`,
-    `--self-test`, inspects the `.deb` when built, and attaches
-    `limnium-X.Y.Z-<arch>-linux.tar.gz`, optional
-    `limnium_X.Y.Z_<deb-arch>.deb`, and `SHA256SUMS-linux` to the
+    `--self-test`, inspects the `.deb` and `.rpm` when built, and
+    attaches `limnium-X.Y.Z-<arch>-linux.tar.gz`, optional
+    `limnium_X.Y.Z_<deb-arch>.deb`, optional
+    `limnium-X.Y.Z-1.<arch>.rpm`, and `SHA256SUMS-linux` to the
     existing GitHub Release via `gh release upload --clobber`.
   - `windows-package` (`windows-latest`, `needs: build-and-release`):
     checks out the release tag, runs `scripts/package-windows.ps1
-    -Version $env:VERSION -OutputDir dist -ChecksumsName
+    -WithApp -Version $env:VERSION -OutputDir dist -ChecksumsName
     SHA256SUMS-windows`, verifies outer/inner checksums, runs
-    `limnium.exe --version`, `--help`, `limniumd.exe --version` from
-    the unpacked zip, and attaches the zip and `SHA256SUMS-windows` to
-    the release.
+    `limnium.exe --version`, `--help`, `limniumd.exe --version`, and
+    `limnium-app.exe --version`, `--help`, `--self-test` from the
+    unpacked zip, and attaches the zip, optional MSI (when the runner
+    had WiX), and `SHA256SUMS-windows` to the release.
   - Both jobs consume
     `needs.build-and-release.outputs.{tag,version}`, so the
     `workflow_dispatch` `version` input / `v*` tag-push semantics and
@@ -465,13 +527,14 @@ The Windows README (`packaging/windows/README.md.in`) documents:
 - `.github/workflows/release-dry-run.yml` adds two no-secret jobs:
   - `linux-dry-run` (`ubuntu-22.04`) runs
     `scripts/ci-release-dry-run-cross.sh` (build CLI + daemon, package
-    unsigned tarball + optional `.deb`, verify checksums, unpack and
-    smoke-test `limnium --version`, `--help`, `limniumd --version`) and
-    uploads the artifacts. Set `CI_DRY_RUN_WITH_APP=1` (and install the
-    GPUI apt deps) to include the app.
+    unsigned tarball + optional `.deb`/`.rpm`, verify checksums, unpack
+    and smoke-test `limnium --version`, `--help`, `limniumd --version`)
+    and uploads the artifacts. Set `CI_DRY_RUN_WITH_APP=1` (and install
+    the GPUI apt deps) to include the app.
   - `windows-dry-run` (`windows-latest`) runs
-    `scripts/package-windows.ps1`, verifies checksums, and smoke-tests
-    the unpacked zip.
+    `scripts/package-windows.ps1 -WithApp`, verifies checksums, and
+    smoke-tests the unpacked zip including `limnium-app.exe --version`,
+    `--help`, `--self-test` (and uploads the optional MSI when built).
   Both are `continue-on-error: true` and are triggered by the same
   packaging/script paths as the macOS dry-run.
 - `scripts/ci-release-dry-run-cross.sh` on non-Linux hosts validates
@@ -499,17 +562,25 @@ The Windows README (`packaging/windows/README.md.in`) documents:
 
 - GPUI 0.2.2 exposes no system-tray, menu-bar-extra, or status-item
   API on any platform (the internal macOS `StatusItem` module is
-  unexported). The macOS menu-bar extra is delivered through the
-  `LimniumStatus.dylib` `NSStatusItem` shim (see
-  `docs/onboarding-alerts-diagnostics.md` §2); it requires the packaged
-  `Limnium.app`.
-- **Linux**: the GPUI backend ignores `set_menus` (no in-app menu bar)
-  and there is no tray icon; the app is a plain Wayland/X11 window.
-  Background operation is via `limniumd` / `limnium`. Pause/resume
-  scheduled snapshots via `limnium schedule --pause` / `--resume`.
-- **Windows**: not supported by the pinned GPUI 0.2.2 at all — there is
-  no Windows desktop app, only CLI + daemon (named-pipe IPC + service
-  installer).
+  unexported), so each platform's tray is implemented natively from the
+  shared `statusbar::StatusDisplay` / `tray::menu_entries` model. The
+  macOS menu-bar extra is delivered through the `LimniumStatus.dylib`
+  `NSStatusItem` shim (see `docs/onboarding-alerts-diagnostics.md` §2);
+  it requires the packaged `Limnium.app`.
+- **Linux**: the GPUI backend ignores `set_menus` (no in-app menu bar),
+  but the app serves a pure-Rust `org.kde.StatusNotifierItem` +
+  `com.canonical.dbusmenu` session-D-Bus tray (`tray.rs`, `zbus` on a
+  background thread) when a session bus and tray host are present, with
+  a graceful no-op otherwise. Pause/resume scheduled snapshots via
+  `limnium schedule --pause` / `--resume` stays available.
+- **Windows**: the GPUI Win32/DirectX backend runs the app; the tray is
+  a Win32 notification-area icon (`win_tray.rs`: `Shell_NotifyIconW`,
+  hidden message window, `TrackPopupMenu`, tooltip/icon updates via
+  `NIM_MODIFY`, re-added after Explorer restarts via `TaskbarCreated`)
+  when the Explorer shell is present, graceful no-op otherwise. `Open`
+  restores/foregrounds the app window; menu actions share the same
+  `StatusAction` queue as macOS/Linux. Native OS notifications are not
+  implemented on Windows (alerts stay in-app and in webhooks).
 - **macOS**: app menu (Check for Updates…, Quit), menu bar, and the
   menu-bar extra (`LimniumStatus.dylib`: status title/menu, Open
   Limnium, Back Up Now, Pause/Resume scheduled snapshots, live progress;
@@ -517,16 +588,17 @@ The Windows README (`packaging/windows/README.md.in`) documents:
   macOS alert notifications are delivered through the
   `LimniumNotify.dylib` shim, Quick Look preview through
   `LimniumQuickLook.dylib`, and native move-to-Trash through
-  `LimniumTrash.dylib`; Linux/Windows builds have no native notification,
-  tray, or Quick Look shim and keep alerts in-app and in webhooks.
+  `LimniumTrash.dylib`; Linux/Windows builds have no native
+  notification or Quick Look shim and keep alerts in-app and in
+  webhooks (the Windows/Linux trays are described above).
 - **Move-to-Trash per platform** (#137): packaged macOS helpers load
   `LimniumTrash.dylib` (`NSFileManager trashItemAtURL:`) for
   Finder-restorable Trash moves; Linux uses the pure-Rust freedesktop.org
   Trash specification (`.trashinfo` + `files/`, `$XDG_DATA_HOME/Trash` or
-  same-filesystem `$topdir/.Trash-$uid`); Windows has no native
-  `IFileOperation` wrapper yet and requires `--trash-dir`. An explicit
-  `--trash-dir` always uses same-volume rename, and any unavailable
-  native API falls back to the rename-into-Trash path.
+  same-filesystem `$topdir/.Trash-$uid`); Windows uses the Recycle Bin
+  via `SHFileOperationW` (`FOF_ALLOWUNDO`; no programmatic undo). An
+  explicit `--trash-dir` always uses same-volume rename, and any
+  unavailable native API falls back to the rename-into-Trash path.
 
 ## Reproducible builds
 
@@ -882,8 +954,9 @@ Safe-cleanup execution on packaged macOS uses the native Trash shim
   resulting Trash path for `CleanupMove.to`. When the shim is absent or
   fails, `execute_cleanup_plan` falls back to the legacy rename into
   `~/.Trash`. Linux uses the pure-Rust freedesktop.org Trash
-  implementation in the same module (no shim); Windows keeps
-  `--trash-dir`.
+  implementation in the same module (no shim); Windows uses the Recycle
+  Bin through `SHFileOperationW` (`FOF_ALLOWUNDO`) when available,
+  falling back to `--trash-dir`.
 - **Preflight / self-test**: `release-preflight.sh` fails when
   `LimniumTrash.dylib` is missing (and when non-universal under
   `--require-universal`); `Limnium --self-test` checks it is present and
@@ -977,22 +1050,30 @@ Use these instructions when updating it:
 - Linux and Windows artifacts are unsigned (SHA-256 checksums + GitHub
   Actions build provenance only); platform signing (Linux repo/checksum
   signing, Windows Authenticode) is a follow-up. The Linux release
-  packaging, the GPUI Linux app build, and the Windows packaging were
-  authored without a local Linux/Windows host (checked locally by
-  inspection, shell/YAML lint, and a macOS `--skip-build` packaging
-  smoke with stub binaries); they are verified on CI by
-  `app-linux.yml`, `release-dry-run.yml` (Linux/Windows jobs), and the
+  packaging, the GPUI Linux app build, the Windows packaging, and the
+  Windows app build were authored without a local Linux/Windows host
+  (checked locally by inspection, shell/YAML lint, a macOS `--skip-build`
+  packaging smoke with stub binaries, and an MSVC-target `clippy`
+  cross-check of `win_tray.rs` via a standalone Windows-target crate;
+  the full workspace cross-build stops at `ring`'s C compile without
+  MSVC headers); they are verified on CI by `app-linux.yml`, `app.yml`'s
+  Windows job, `release-dry-run.yml` (Linux/Windows jobs), and the
   `release.yml` `linux-package` / `windows-package` jobs.
 - `app-linux.yml` is informational (`continue-on-error: true`) until it
   has a green CI history; promote it to blocking once verified.
-- No Windows desktop app under the pinned GPUI 0.2.2. GPUI exposes no
-  Linux/Windows tray/menu-bar-extra API (the Linux GPUI backend ignores
-  `set_menus`); the macOS menu-bar extra ships through the
-  `LimniumStatus.dylib` shim. Windows has no native `IFileOperation`
-  move-to-Trash wrapper (pass `--trash-dir`); the macOS/Linux native
-  Trash paths and the macOS Quick Look preview shim are described above.
+- GPUI exposes no tray/menu-bar-extra API (the Linux GPUI backend
+  ignores `set_menus`); the native trays are the macOS
+  `LimniumStatus.dylib` shim, the Linux pure-Rust `StatusNotifierItem`
+  service (`tray.rs`, needs a session bus + tray host), and the Windows
+  `win_tray.rs` notification-area tray (needs the Explorer shell
+  taskbar). Native alert notifications and Quick Look remain macOS-only;
+  Windows has no native notifications yet. The Windows Recycle Bin
+  move-to-Trash (`SHFileOperationW`) has no programmatic undo; explicit
+  `--trash-dir` stays available.
 - The Windows service uses `sc.exe`; `limniumd` has no SCM dispatcher
   handshake, so `sc query` can show a start timeout (1053) while the
   daemon runs (documented tradeoff in `limnium-cli/src/service.rs`).
-- Linux `.deb` output depends on `dpkg-deb` being present (skipped
-  gracefully otherwise); there is no `.rpm` yet and no AppImage.
+- Linux `.deb` output depends on `dpkg-deb` and `.rpm` output depends on
+  `rpmbuild` (each skipped gracefully with a note when absent); the
+  Windows MSI depends on WiX `candle.exe`/`light.exe` (skipped gracefully
+  with a warning when absent); there is no AppImage yet.
