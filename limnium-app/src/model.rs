@@ -2660,10 +2660,10 @@ mod tests {
         let home = Path::new("/Users/lake");
         assert_eq!(
             expand_home("~/Documents", Some(home)),
-            "/Users/lake/Documents"
+            home.join("Documents").display().to_string()
         );
         assert_eq!(expand_home("  /data/src ", Some(home)), "/data/src");
-        assert_eq!(expand_home("~", Some(home)), "/Users/lake");
+        assert_eq!(expand_home("~", Some(home)), home.display().to_string());
         assert_eq!(expand_home("~/Docs", None), "~/Docs");
         assert_eq!(expand_home("relative/dir", Some(home)), "relative/dir");
     }

@@ -1378,7 +1378,7 @@ mod tests {
             ..SpaceForm::default()
         };
         let request = form.build_scan(Some(home)).expect("scan request");
-        assert_eq!(request.path, "/Users/lake/Downloads");
+        assert_eq!(request.path, home.join("Downloads").display().to_string());
         assert_eq!(request.top, limnium_core::space::DEFAULT_TOP);
         assert_eq!(request.summary_depth, None);
         assert_eq!(
@@ -1486,7 +1486,8 @@ mod tests {
         assert_eq!(request.retention.monthly, Some(12));
         assert_eq!(request.retention.yearly, Some(2));
         assert_eq!(request.retention.keep_latest, Some(1));
-        assert_eq!(request.source.as_deref(), Some("/Users/lake/scratch"));
+        let scratch = home.join("scratch").display().to_string();
+        assert_eq!(request.source.as_deref(), Some(scratch.as_str()));
         let paths: Vec<&str> = request
             .candidates
             .iter()
@@ -1982,13 +1983,14 @@ mod tests {
         let request = form
             .build_cleanup_plan(true, Some(" pre-cleanup "), Some(home))
             .expect("plan request");
-        assert_eq!(request.source, "/Users/lake/scratch");
+        assert_eq!(request.source, home.join("scratch").display().to_string());
         let paths: Vec<&str> = request
             .candidates
             .iter()
             .map(|candidate| candidate.path.as_str())
             .collect();
-        assert_eq!(paths, vec!["a.bin", "/Users/lake/scratch/b.bin"]);
+        let scratch_candidate = home.join("scratch/b.bin").display().to_string();
+        assert_eq!(paths, vec!["a.bin", scratch_candidate.as_str()]);
         assert!(request.backup);
         assert_eq!(request.tag.as_deref(), Some("pre-cleanup"));
         assert!(request.selector.is_none());
@@ -2066,9 +2068,14 @@ mod tests {
     fn cleanup_undo_request_and_report_lines() {
         let plan = sample_cleanup_plan("abcdef0123456789", Some(3));
         let home = Path::new("/Users/lake");
+        let restore = home
+            .join("Limnium Restore")
+            .join("cleanup-abcdef012345")
+            .display()
+            .to_string();
         assert_eq!(
             cleanup_restore_dir(&plan, Some(home)).as_deref(),
-            Some("/Users/lake/Limnium Restore/cleanup-abcdef012345")
+            Some(restore.as_str())
         );
         assert_eq!(cleanup_restore_dir(&plan, None), None);
         let request = cleanup_undo_request(
