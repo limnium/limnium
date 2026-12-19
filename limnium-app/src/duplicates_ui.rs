@@ -822,13 +822,10 @@ mod tests {
             ..DuplicatesForm::default()
         };
         let request = form.build_request(Some(home)).expect("request");
+        let pictures = home.join("Pictures").display().to_string();
         assert_eq!(
             request.paths,
-            vec![
-                "/Users/lake/Pictures".to_string(),
-                "/Volumes/External".to_string(),
-                "/Users/lake/Pictures".to_string()
-            ]
+            vec![pictures.clone(), "/Volumes/External".to_string(), pictures]
         );
         assert!(request.include_snapshots);
         assert!(!request.from_snapshots);
@@ -1123,7 +1120,10 @@ mod tests {
                 Some(home),
             )
             .expect("cleanup plan request");
-        assert_eq!(request.scan.paths, vec!["/Users/lake/Pictures".to_string()]);
+        assert_eq!(
+            request.scan.paths,
+            vec![home.join("Pictures").display().to_string()]
+        );
         assert_eq!(request.scan.min_file_size, 1000);
         assert_eq!(request.policy, DuplicatePolicy::NewestWins);
         assert!(request.backup);
