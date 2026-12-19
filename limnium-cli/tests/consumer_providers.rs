@@ -10,7 +10,9 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{MockDropbox, MockGdrive, MockOAuth, MockOneDrive};
+#[cfg(unix)]
+use common::MockOneDrive;
+use common::{MockDropbox, MockGdrive, MockOAuth};
 use limnium_core::oauth::{save_token_file, OAuthToken};
 
 fn workdir(name: &str) -> PathBuf {
