@@ -274,13 +274,23 @@ notifications:
   display/flag/action/drain/prefs helpers only; live menu clicks are a
   manual checklist item.
 
-### Linux and Windows tray / menu-bar extra — GPUI 0.2.2 API limit
+### Linux tray (delivered) and Windows tray — GPUI 0.2.2 API limit
 
-GPUI **0.2.2** still exposes no Linux or Windows system-tray /
-menu-bar-extra API (the Linux backend ignores `set_menus`; there is no
-Windows desktop app under the pinned GPUI). Those platforms keep the
-in-app status bar and the CLI `limnium schedule --pause` / `--resume`;
-no tray icon is installed. The macOS menu-bar extra above is delivered
+GPUI **0.2.2** exposes no system-tray API (the Linux backend ignores
+`set_menus`; there is no Windows desktop app under the pinned GPUI). On
+Linux the app serves the same tray model through a pure-Rust
+`org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` session-D-Bus
+service (`limnium-app/src/tray.rs`, `zbus` background thread): Status
+title/status/icon/tooltip, DBusMenu Open Limnium / Back Up Now /
+Pause-Resume + status/progress lines, `Activate` = Open, action queue
+polled by the existing 1 s timer. It is active only when a D-Bus session
+bus and a StatusNotifierItem host (KDE Plasma, XFCE panel, GNOME
+AppIndicator extension, waybar, ...) are present; otherwise both
+`runtime_status` and `set_enabled` degrade to an explanatory unavailable
+state and the in-app status bar and CLI `limnium schedule --pause` /
+`--resume` remain. No tests create a real tray item (pure model tests
+only; live tray clicks are a manual checklist item). Windows keeps the
+in-app status bar/CLI. The macOS menu-bar extra above is delivered
 through the audited `NSStatusItem` shim and requires the packaged
 `Limnium.app` (dev builds show `menu-bar extra unavailable`).
 
@@ -423,20 +433,24 @@ FFI pattern.
     the packaged bundle and confirm the moved file appears in `~/.Trash`
     with Finder's Put Back available; on Linux confirm
     `$XDG_DATA_HOME/Trash/files/<name>` plus
-    `$XDG_DATA_HOME/Trash/info/<name>.trashinfo`; an explicit
-    `--trash-dir` still moves into that directory.
+    `$XDG_DATA_HOME/Trash/info/<name>.trashinfo`; on Windows confirm the
+    file appears in the Recycle Bin (the report's `to` is the
+    deterministic `$Recycle.Bin` marker); an explicit `--trash-dir` still
+    moves into that directory.
 
 ## 6. Acceptance gaps (honest status)
 
-* **Linux / Windows tray / menu-bar extra** — the macOS menu-bar extra
-  is delivered through the audited `LimniumStatus.dylib` Objective-C
-  shim (`NSStatusItem` + `NSMenu`; actions Open, Back Up Now,
-  Pause/Resume; persisted `menu_bar_status` toggle; CLI `limnium
-  schedule --pause`/`--resume` pause semantics). GPUI 0.2.2 still
-  exposes no Linux or Windows tray API and Windows has no GPUI desktop
-  app; those platforms keep the in-app status bar and CLI pause/resume.
-  No tests create real status items (pure helpers/prefs only; live menu
-  clicks are a manual checklist item, and the bundled dylib is required).
+* **Linux tray / Windows tray** — the macOS menu-bar extra is delivered
+  through the audited `LimniumStatus.dylib` Objective-C shim
+  (`NSStatusItem` + `NSMenu`; actions Open, Back Up Now, Pause/Resume;
+  persisted `menu_bar_status` toggle; CLI `limnium schedule
+  --pause`/`--resume` pause semantics). The Linux tray is delivered as a
+  pure-Rust `StatusNotifierItem` + `DBusMenu` service (`tray.rs`) when a
+  session bus and tray host are present, with a graceful no-op otherwise.
+  Windows has no GPUI desktop app and GPUI 0.2.2 exposes no Windows tray
+  API; Windows keeps the in-app status bar and CLI pause/resume. No tests
+  create real status/tray items (pure helpers/prefs only; live clicks are
+  a manual checklist item, and the bundled dylib is required on macOS).
 * **OS-native notifications** — delivered on macOS through the audited
   `LimniumNotify.dylib` Objective-C shim (`UNUserNotificationCenter`
   with `NSUserNotificationCenter` fallback), with a persisted
