@@ -72,6 +72,23 @@ fn is_mpeg_audio_sync(data: &[u8]) -> bool {
     data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0 && (data[1] & 0x06) != 0
 }
 
+/// `ftyp` major brands that name ISO BMFF video or HEIF/AVIF image
+/// containers rather than M4A audio. Image sniffing runs first; this
+/// keeps video containers from being misrouted to the audio decoder.
+fn ftyp_is_non_audio_brand(data: &[u8]) -> bool {
+    if data.len() < 12 || &data[4..8] != b"ftyp" {
+        return false;
+    }
+    let brand = &data[8..12];
+    [
+        b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"av01", b"qt  ",
+        b"m4v ", b"dash", b"msdh", b"msix", b"avif", b"avis", b"heic", b"heix", b"hevc", b"hevx",
+        b"mif1", b"mif2", b"msf1",
+    ]
+    .iter()
+    .any(|expected| brand == expected.as_slice())
+}
+
 /// Sniff an audio container/codec from magic bytes and return the
 /// canonical extension hint for the decoder. Returns `None` when the
 /// payload does not start with a known audio signature.
@@ -84,7 +101,7 @@ pub(crate) fn sniff_audio_extension(data: &[u8]) -> Option<&'static str> {
         Some("ogg")
     } else if data.starts_with(b"ID3") {
         Some("mp3")
-    } else if data.len() >= 12 && &data[4..8] == b"ftyp" {
+    } else if data.len() >= 12 && &data[4..8] == b"ftyp" && !ftyp_is_non_audio_brand(data) {
         Some("m4a")
     } else if is_adts_aac(data) {
         Some("aac")

@@ -849,13 +849,15 @@ explicit exact-plan-id confirmation and offers vault-backed undo). Issue
 #96/#111 added the Review **Live duplicates & similarity scan** panel
 over `Request::DuplicatesScan` with the exact-only cleanup plan
 (`Request::DuplicatesCleanupPlan`) and the same confirmed execute/undo
-flow. Perceptual hashing now covers PNG, JPEG, WebP, and GIF in addition
-to BMP/PNM via pure-Rust crates; HEIC/AVIF and audio/video fingerprints
-remain documented gaps.
-Finder File Provider / Spotlight importer remain
-GPUI/platform gaps (§6.7); macOS Quick Look preview for live-disk and
-live duplicate rows is delivered through the audited
-`LimniumQuickLook.dylib` shim. Human visual/pixel
+flow. Perceptual hashing now covers PNG, JPEG, WebP, GIF, TIFF, HEIC/HEIF,
+and AVIF still images, AV1 video keyframes in ISOBMFF (MP4/MOV), and
+WAV/MP3/FLAC/Ogg Vorbis/M4A/AAC audio in addition to BMP/PNM via
+pure-Rust crates; HEVC/H.264/VP9 video, AV1 in Matroska/WebM, and
+HEIC/AVIF image sequences remain documented gaps.
+Finder File Provider / Spotlight importer remain GPUI/platform gaps
+(§6.7); macOS Quick Look preview for live-disk and live duplicate rows is
+delivered through the audited `LimniumQuickLook.dylib` shim. Human
+visual/pixel
 review is issue #60; GPUI Windows/Linux maturity remains a platform
 follow-up.
 
