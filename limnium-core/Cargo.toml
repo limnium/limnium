@@ -45,8 +45,9 @@ heifer = { version = "=0.10.1", default-features = false, features = ["avif"] }
 # track in an ISOBMFF container (#133): MIT OR Apache-2.0, MSRV 1.85,
 # pure Rust, no unsafe. Same crate family heifer uses for AVIF items.
 heifer-av1-dec = "=0.10.1"
-# Pure-Rust audio decoding for perceptual hashing (#111): WAV/PCM, MP3,
-# FLAC, Ogg Vorbis, and MP4/M4A AAC. MPL-2.0 (allowed in deny.toml),
+# Pure-Rust audio decoding for perceptual hashing (#111, #133):
+# WAV/PCM, MP3, FLAC, Ogg Vorbis, MP4/M4A AAC/ALAC, AIFF/AIFC, CAF,
+# and ADPCM (WAV MS/IMA, CAF IMA4). MPL-2.0 (allowed in deny.toml),
 # MSRV 1.85, pure Rust. SIMD features stay off for deterministic
 # cross-platform decoding.
 symphonia = { version = "0.6.1", default-features = false, features = [
@@ -56,10 +57,18 @@ symphonia = { version = "0.6.1", default-features = false, features = [
     "vorbis",
     "isomp4",
     "aac",
+    "alac",
+    "aiff",
+    "caf",
+    "adpcm",
     "pcm",
     "wav",
     "all-meta",
 ] }
+# Pure-Rust Opus decoder for Symphonia 0.6 (#133): MPL-2.0, MSRV 1.85,
+# #![forbid(unsafe_code)], zero C dependencies; plugs into a custom
+# CodecRegistry (log/symphonia-core/thiserror are already in the tree).
+symphonia-opus = "=0.1.3"
 # FFT for the audio spectral fingerprint. MIT OR Apache-2.0, MSRV 1.61,
 # pure Rust (already in the symphonia tree); SIMD features stay off for
 # deterministic results.

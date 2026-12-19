@@ -12,17 +12,19 @@
 //! * **Perceptual similarity** is a pure-Rust, no-C-dependency
 //!   `aHash` + `dHash` (128 bits, rotation-canonicalized) over PNG,
 //!   JPEG, BMP, PNM (`P2`/`P3`/`P5`/`P6`), WebP (first frame), GIF
-//!   (first frame), TIFF (first page, classic or `BigTIFF`), HEIC/HEIF,
-//!   and AVIF still images, a first-keyframe fingerprint over AV1 video
-//!   tracks in ISOBMFF (MP4/MOV), plus a 128-bit pitch-contour +
-//!   energy-envelope fingerprint over WAV/PCM, MP3, FLAC, Ogg Vorbis,
-//!   and M4A/AAC audio. Decoding uses pure-Rust crates (`png`,
+//!   (first frame), TIFF (first page, classic or `BigTIFF`, chunky or
+//!   planar), HEIC/HEIF, and AVIF still images, a first-keyframe
+//!   fingerprint over AV1 video tracks in ISOBMFF (MP4/MOV), plus a
+//!   128-bit pitch-contour + energy-envelope fingerprint over WAV/PCM,
+//!   MP3, FLAC, Ogg Vorbis, Ogg Opus, M4A/AAC, ALAC, AIFF/AIFC, CAF,
+//!   and ADPCM audio. Decoding uses pure-Rust crates (`png`,
 //!   `zune-jpeg`, `image-webp`, `gif`, `tiff`, `heifer`, `symphonia`,
-//!   `rustfft`); formats are sniffed from magic bytes, with the
-//!   extension as a fallback for malformed payloads. Audio, image, and
-//!   video fingerprints never cluster with each other. HEVC/H.264/VP9
-//!   video and AV1 in Matroska remain out of scope (see the module docs
-//!   in `docs/space-duplicates.md`).
+//!   `symphonia-opus`, `rustfft`); formats are sniffed from magic
+//!   bytes, with the extension as a fallback for malformed payloads.
+//!   Audio, image, and video fingerprints never cluster with each
+//!   other. HEVC/H.264/VP9 video, AV1 in Matroska, TIFF `RGBPalette`,
+//!   and AIFF ADPCM remain out of scope (see the module docs in
+//!   `docs/space-duplicates.md`).
 //! * The scanner accepts live directories, vault snapshots (reusing
 //!   manifest drop lists; multi-host catalogs work through the shared
 //!   `Vault`), or both together for cross live↔snapshot clusters.
@@ -1125,9 +1127,11 @@ fn decode_gif(data: &[u8]) -> std::result::Result<RgbImage, String> {
 
 /// Decode the first page of a baseline or `BigTIFF` image into an RGB
 /// raster. Little/big endian and 8/16/32-bit unsigned or 32/64-bit
-/// float gray, gray+alpha, RGB, and RGBA samples are supported; LZW,
-/// Deflate, `PackBits`, and JPEG-in-TIFF compression decode through the
-/// pure-Rust `tiff` crate.
+/// float gray, gray+alpha, RGB, and RGBA samples are supported in
+/// chunky or planar layouts; LZW, Deflate, `PackBits`, and
+/// JPEG-in-TIFF compression decode through the pure-Rust `tiff` crate.
+/// `RGBPalette` images are rejected by the `tiff` crate before pixel
+/// decoding and remain unsupported.
 #[allow(clippy::too_many_lines)]
 fn decode_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
     let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(data))
@@ -1165,6 +1169,15 @@ fn decode_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
         },
         _ => return Err("unsupported TIFF color type".to_string()),
     };
+    let planar_configuration = decoder
+        .find_tag_unsigned::<u16>(tiff::tags::Tag::PlanarConfiguration)
+        .map_err(|error| format!("invalid TIFF planar configuration: {error}"))?
+        .unwrap_or(1);
+    let planar = match planar_configuration {
+        1 => false,
+        2 => true,
+        other => return Err(format!("unsupported TIFF planar configuration {other}")),
+    };
     let limit_bytes = PERCEPTUAL_MAX_PIXELS
         .saturating_mul(4)
         .saturating_add(16 * 1024 * 1024);
@@ -1173,10 +1186,18 @@ fn decode_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
     limits.ifd_value_size = 1024 * 1024;
     limits.intermediate_buffer_size = limit_bytes;
     let mut decoder = decoder.with_limits(limits);
-    let result = decoder
-        .read_image()
+    let mut result = tiff::decoder::DecodingResult::U8(Vec::new());
+    let layout = decoder
+        .read_image_to_buffer(&mut result)
         .map_err(|error| format!("TIFF decode failed: {error}"))?;
-    let samples: Vec<u8> = match result {
+    let decoded_bytes = result.as_buffer(0).byte_len();
+    if decoded_bytes < layout.complete_len {
+        return Err(format!(
+            "TIFF pixel data truncated: {decoded_bytes} of {} bytes (decode limits)",
+            layout.complete_len
+        ));
+    }
+    let mut samples: Vec<u8> = match result {
         tiff::decoder::DecodingResult::U8(values) => values,
         tiff::decoder::DecodingResult::U16(values) => {
             values.into_iter().map(|value| (value >> 8) as u8).collect()
@@ -1204,9 +1225,25 @@ fn decode_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
         .ok_or_else(|| "TIFF sample count overflow".to_string())?;
     if samples.len() != expected {
         return Err(format!(
-            "TIFF pixel data has {} samples, expected {expected} (unsupported planar layout?)",
+            "TIFF pixel data has {} samples, expected {expected}",
             samples.len()
         ));
+    }
+    if planar && samples_per_pixel > 1 {
+        let planes: Vec<&[u8]> = samples.chunks_exact(pixels).collect();
+        if planes.len() != samples_per_pixel {
+            return Err(format!(
+                "TIFF planar data has {} planes, expected {samples_per_pixel}",
+                planes.len()
+            ));
+        }
+        let mut chunky = Vec::with_capacity(expected);
+        for pixel in 0..pixels {
+            for plane in &planes {
+                chunky.push(plane[pixel]);
+            }
+        }
+        samples = chunky;
     }
     let mut rgb = Vec::with_capacity(pixels);
     match (is_gray, samples_per_pixel) {
@@ -1526,8 +1563,9 @@ fn perceptual_hash_bytes_maybe(
 /// Decode a PNG, JPEG, BMP, PNM (P2/P3/P5/P6), WebP, GIF, TIFF,
 /// HEIC/HEIF, or AVIF still image, an AV1 video track's first keyframe
 /// in an ISOBMFF (MP4/MOV) container, or a supported audio file
-/// (WAV/PCM, MP3, FLAC, Ogg Vorbis, M4A/AAC), and compute its
-/// perceptual fingerprint. Formats are sniffed from magic bytes first;
+/// (WAV/PCM, MP3, FLAC, Ogg Vorbis, Ogg Opus, M4A/AAC, ALAC, AIFF/AIFC,
+/// CAF, ADPCM), and compute its perceptual fingerprint. Formats are
+/// sniffed from magic bytes first;
 /// `extension` is only a fallback for payloads without a recognized
 /// magic. Returns a human error string for unsupported formats,
 /// containers without an AV1 video track, or malformed/oversized
@@ -3152,18 +3190,17 @@ mod tests {
     fn perceptual_extension_gate_covers_supported_formats() {
         for ext in [
             "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif", "mp4",
-            "m4v", "mov", "wav", "mp3", "flac", "ogg", "m4a", "aac", "PNG", "JPG", "WEBP", "GIF",
-            "TIFF", "HEIC", "HEIF", "AVIF", "MP4", "M4V", "MOV", "WAV", "MP3", "FLAC", "OGG",
-            "M4A",
+            "m4v", "mov", "wav", "wave", "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac", "aif",
+            "aiff", "aifc", "caf", "PNG", "JPG", "WEBP", "GIF", "TIFF", "HEIC", "HEIF", "AVIF",
+            "MP4", "M4V", "MOV", "WAV", "MP3", "FLAC", "OGG", "OPUS", "M4A", "AIF", "AIFF", "AIFC",
+            "CAF",
         ] {
             assert!(
                 is_perceptual_extension(ext.to_ascii_lowercase().as_str()),
                 "{ext} must be perceptually hashed"
             );
         }
-        for ext in [
-            "mkv", "webm", "opus", "heics", "avis", "aiff", "caf", "alac", "ogv",
-        ] {
+        for ext in ["mkv", "webm", "heics", "avis", "alac", "ogv"] {
             assert!(
                 !is_perceptual_extension(ext),
                 "{ext} stays outside the perceptual set"
@@ -3423,6 +3460,142 @@ mod tests {
         for &sample in samples {
             let value = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
             out.extend_from_slice(&value.to_le_bytes());
+        }
+        out
+    }
+
+    fn extended80(value: f64) -> [u8; 10] {
+        let mut bytes = [0u8; 10];
+        if value == 0.0 {
+            return bytes;
+        }
+        let sign = if value < 0.0 { 0x8000u16 } else { 0 };
+        let exponent = value.abs().log2().floor() as i32;
+        let mantissa = value.abs() / 2f64.powi(exponent);
+        let significand = (mantissa * 2f64.powi(63)) as u64;
+        let biased = (exponent + 16_383) as u16 | sign;
+        bytes[0] = (biased >> 8) as u8;
+        bytes[1] = (biased & 0xff) as u8;
+        bytes[2..].copy_from_slice(&significand.to_be_bytes());
+        bytes
+    }
+
+    fn aiff_pcm16(sample_rate: u32, samples: &[f32]) -> Vec<u8> {
+        let data_len = samples.len() * 2;
+        let mut body = Vec::with_capacity(46 + data_len);
+        body.extend_from_slice(b"AIFF");
+        body.extend_from_slice(b"COMM");
+        body.extend_from_slice(&18u32.to_be_bytes());
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+        body.extend_from_slice(&16u16.to_be_bytes());
+        body.extend_from_slice(&extended80(f64::from(sample_rate)));
+        body.extend_from_slice(b"SSND");
+        body.extend_from_slice(&((8 + data_len) as u32).to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        for &sample in samples {
+            let value = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            body.extend_from_slice(&value.to_be_bytes());
+        }
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(b"FORM");
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn aifc_sowt_pcm16(sample_rate: u32, samples: &[f32]) -> Vec<u8> {
+        let data_len = samples.len() * 2;
+        let mut body = Vec::with_capacity(48 + data_len);
+        body.extend_from_slice(b"AIFC");
+        body.extend_from_slice(b"COMM");
+        body.extend_from_slice(&24u32.to_be_bytes());
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+        body.extend_from_slice(&16u16.to_be_bytes());
+        body.extend_from_slice(&extended80(f64::from(sample_rate)));
+        body.extend_from_slice(b"sowt");
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(b"SSND");
+        body.extend_from_slice(&((8 + data_len) as u32).to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        for &sample in samples {
+            let value = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(b"FORM");
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn align4(value: usize) -> usize {
+        (value + 3) & !3
+    }
+
+    fn write_ifd_entry(out: &mut Vec<u8>, tag: u16, field_type: u16, count: u32, value: u32) {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&field_type.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn planar_rgb_tiff(width: u16, height: u16, rgb: &[u8]) -> Vec<u8> {
+        let pixels = width as usize * height as usize;
+        let plane_len = pixels;
+        assert_eq!(rgb.len(), pixels * 3, "planar RGB input must be chunky RGB");
+        let entry_count = 11u16;
+        let ifd_start = 8usize;
+        let aux_start = ifd_start + 2 + usize::from(entry_count) * 12 + 4;
+        let bits_off = align4(aux_start);
+        let sample_format_off = align4(bits_off + 6);
+        let strip_offsets_off = align4(sample_format_off + 6);
+        let strip_byte_counts_off = align4(strip_offsets_off + 12);
+        let pixel_off = align4(strip_byte_counts_off + 12);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&(ifd_start as u32).to_le_bytes());
+        assert_eq!(out.len(), ifd_start);
+        out.extend_from_slice(&entry_count.to_le_bytes());
+        write_ifd_entry(&mut out, 256, 3, 1, u32::from(width));
+        write_ifd_entry(&mut out, 257, 3, 1, u32::from(height));
+        write_ifd_entry(&mut out, 258, 3, 3, bits_off as u32);
+        write_ifd_entry(&mut out, 259, 3, 1, 1);
+        write_ifd_entry(&mut out, 262, 3, 1, 2);
+        write_ifd_entry(&mut out, 273, 4, 3, strip_offsets_off as u32);
+        write_ifd_entry(&mut out, 277, 3, 1, 3);
+        write_ifd_entry(&mut out, 278, 4, 1, u32::from(height));
+        write_ifd_entry(&mut out, 279, 4, 3, strip_byte_counts_off as u32);
+        write_ifd_entry(&mut out, 284, 3, 1, 2);
+        write_ifd_entry(&mut out, 339, 3, 3, sample_format_off as u32);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(out.len(), aux_start);
+        out.resize(bits_off, 0);
+        for _ in 0..3 {
+            out.extend_from_slice(&8u16.to_le_bytes());
+        }
+        out.resize(sample_format_off, 0);
+        for _ in 0..3 {
+            out.extend_from_slice(&1u16.to_le_bytes());
+        }
+        out.resize(strip_offsets_off, 0);
+        for plane in 0..3 {
+            let offset = pixel_off + plane * plane_len;
+            out.extend_from_slice(&(offset as u32).to_le_bytes());
+        }
+        out.resize(strip_byte_counts_off, 0);
+        for _ in 0..3 {
+            out.extend_from_slice(&(plane_len as u32).to_le_bytes());
+        }
+        out.resize(pixel_off, 0);
+        for channel in 0..3 {
+            for pixel in 0..pixels {
+                out.push(rgb[pixel * 3 + channel]);
+            }
         }
         out
     }
@@ -3747,11 +3920,12 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn perceptual_hash_audio_compressed_fixtures_match_wav_melody() {
         let melody = [261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25];
         let wav = wav_pcm16(16_000, &sine_notes(&melody, 0.18, 16_000));
         let base = perceptual_hash_bytes(&wav, "wav").expect("wav melody");
-        let cases: [(&str, &[u8], &str); 5] = [
+        let cases: [(&str, &[u8], &str); 10] = [
             (
                 "mp3",
                 include_bytes!("../tests/fixtures/perceptual/audio/melody.mp3"),
@@ -3777,6 +3951,31 @@ mod tests {
                 include_bytes!("../tests/fixtures/perceptual/audio/melody.aac"),
                 "aac",
             ),
+            (
+                "alac",
+                include_bytes!("../tests/fixtures/perceptual/audio/melody-alac.m4a"),
+                "m4a",
+            ),
+            (
+                "opus",
+                include_bytes!("../tests/fixtures/perceptual/audio/melody.opus"),
+                "opus",
+            ),
+            (
+                "adpcm-ima",
+                include_bytes!("../tests/fixtures/perceptual/audio/melody-adpcm-ima.wav"),
+                "wav",
+            ),
+            (
+                "adpcm-ms",
+                include_bytes!("../tests/fixtures/perceptual/audio/melody-adpcm-ms.wav"),
+                "wav",
+            ),
+            (
+                "adpcm-caf",
+                include_bytes!("../tests/fixtures/perceptual/audio/melody-adpcm-caf.caf"),
+                "caf",
+            ),
         ];
         for (name, bytes, extension) in cases {
             let hash = perceptual_hash_bytes(bytes, extension)
@@ -3800,6 +3999,16 @@ mod tests {
             sniff_audio_extension(b"RIFF\x10\x00\x00\x00WAVE"),
             Some("wav")
         );
+        assert_eq!(
+            sniff_audio_extension(b"FORM\x00\x00\x00\x0cAIFF"),
+            Some("aiff")
+        );
+        assert_eq!(
+            sniff_audio_extension(b"FORM\x00\x00\x00\x0cAIFC"),
+            Some("aiff")
+        );
+        assert_eq!(sniff_audio_extension(b"FORM\x00\x00\x00\x0cJUNK"), None);
+        assert_eq!(sniff_audio_extension(b"caff\x00\x01\x00\x00"), Some("caf"));
         assert_eq!(sniff_audio_extension(b"fLaC\x00\x00"), Some("flac"));
         assert_eq!(sniff_audio_extension(b"OggS\x00\x00"), Some("ogg"));
         assert_eq!(sniff_audio_extension(b"ID3\x04\x00"), Some("mp3"));
@@ -3833,6 +4042,78 @@ mod tests {
         let error =
             perceptual_hash_bytes(b"fLaC\x00\x00not a flac stream", "").expect_err("bad flac");
         assert!(error.contains("FLAC"), "{error}");
+    }
+
+    #[test]
+    #[allow(clippy::similar_names)]
+    fn perceptual_hash_audio_aiff_and_aifc_melody_matches_wav() {
+        let melody = [261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25];
+        let samples = sine_notes(&melody, 0.18, 16_000);
+        let base = perceptual_hash_bytes(&wav_pcm16(16_000, &samples), "wav").expect("wav melody");
+        let aiff_data = aiff_pcm16(16_000, &samples);
+        let aifc_data = aifc_sowt_pcm16(16_000, &samples);
+        for (name, bytes, extension) in [
+            ("aiff", aiff_data.as_slice(), "aiff"),
+            ("aif", aiff_data.as_slice(), "aif"),
+            ("aifc", aifc_data.as_slice(), "aifc"),
+        ] {
+            let hash = perceptual_hash_bytes(bytes, extension)
+                .unwrap_or_else(|error| panic!("{name} decode failed: {error}"));
+            assert!(hash.is_audio(), "{name} must hash as audio");
+            assert_eq!(
+                hash.distance(&base),
+                0,
+                "{name} must match the WAV melody fingerprint"
+            );
+            let sniffed = perceptual_hash_bytes(bytes, "")
+                .unwrap_or_else(|error| panic!("{name} magic dispatch failed: {error}"));
+            assert_eq!(
+                sniffed.distance(&hash),
+                0,
+                "{name} magic dispatch must match extension dispatch"
+            );
+        }
+        for (bytes, extension, label) in [
+            (b"FORM\x00\x00\x00\x04AIFF".as_slice(), "aiff", "AIFF"),
+            (b"FORM\x00\x00\x00\x04AIFC".as_slice(), "aifc", "AIFF"),
+            (b"caff\x00\x01\x00\x00".as_slice(), "caf", "CAF"),
+        ] {
+            let error =
+                perceptual_hash_bytes(bytes, extension).expect_err("malformed audio must fail");
+            assert!(
+                error.contains(label),
+                "{extension} error must name {label}: {error}"
+            );
+        }
+        let error =
+            perceptual_hash_bytes(b"FORM\x00\x00\x00\x04AIFF", "").expect_err("bad aiff magic");
+        assert!(error.contains("AIFF"), "{error}");
+        let error = perceptual_hash_bytes(b"caff\x00\x01\x00\x00", "").expect_err("bad caf magic");
+        assert!(error.contains("CAF"), "{error}");
+    }
+
+    #[test]
+    fn perceptual_hash_tiff_planar_layout_matches_chunky() {
+        let (width, height) = (48usize, 48usize);
+        let ppm = gradient_ppm(width, height);
+        let body_start = ppm
+            .windows(4)
+            .position(|window| window == b"255\n")
+            .map_or(0, |index| index + 4);
+        let planar = planar_rgb_tiff(width as u16, height as u16, &ppm[body_start..]);
+        let planar_hash = perceptual_hash_bytes(&planar, "tif").expect("planar tiff");
+        assert_eq!(
+            (planar_hash.width, planar_hash.height),
+            (width as u32, height as u32)
+        );
+        let ppm_hash = perceptual_hash_bytes(&ppm, "ppm").expect("ppm");
+        assert_eq!(
+            planar_hash.distance(&ppm_hash),
+            0,
+            "planar RGB TIFF must decode to the same raster as chunky PPM"
+        );
+        let extensionless = perceptual_hash_bytes(&planar, "").expect("extensionless planar tiff");
+        assert_eq!(extensionless.distance(&planar_hash), 0);
     }
 
     #[test]
