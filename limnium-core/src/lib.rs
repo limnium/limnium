@@ -56,6 +56,7 @@ pub mod target;
 pub mod tier;
 pub mod tierpolicy;
 pub mod tombstone;
+pub mod trash;
 pub mod vault;
 pub mod vault_config;
 pub mod vaultkeys;

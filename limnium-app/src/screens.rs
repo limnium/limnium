@@ -1047,8 +1047,9 @@ impl LimniumApp {
 
     /// Restore a single version to a deterministic preview copy and hand
     /// it to the platform file manager (`reveal_path`) or the system
-    /// default app (`open_with_system`). GPUI 0.2.2 exposes no Quick
-    /// Look panel API, so "Open" uses the platform's default handler.
+    /// default app (`open_with_system`). Search preview copies use
+    /// Reveal/Open; live-disk and live duplicate rows carry the separate
+    /// macOS Quick Look action.
     fn preview_version(
         &mut self,
         action: PreviewAction,
@@ -1115,13 +1116,7 @@ impl LimniumApp {
         entry: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = space_ui::resolve_live_path(root, entry) else {
-            self.toast = Some(
-                format!(
-                    "{entry} is no longer available under {root} (missing or outside the scan root)"
-                )
-                .into(),
-            );
+        let Some(path) = self.resolve_live_entry(root, entry) else {
             return;
         };
         match action {
@@ -1133,6 +1128,42 @@ impl LimniumApp {
                 cx.open_with_system(&path);
                 self.toast =
                     Some(format!("Opened {} with the system default app", path.display()).into());
+            }
+        }
+    }
+
+    /// Open the macOS Quick Look panel for a live-scan report entry,
+    /// re-resolving the path against the scan root first.
+    fn live_disk_quicklook(&mut self, root: &str, entry: &str) {
+        let Some(path) = self.resolve_live_entry(root, entry) else {
+            return;
+        };
+        self.quicklook_path(&path);
+    }
+
+    fn resolve_live_entry(&mut self, root: &str, entry: &str) -> Option<PathBuf> {
+        if let Some(path) = space_ui::resolve_live_path(root, entry) {
+            Some(path)
+        } else {
+            self.toast = Some(
+                format!(
+                    "{entry} is no longer available under {root} (missing or outside the scan root)"
+                )
+                .into(),
+            );
+            None
+        }
+    }
+
+    fn quicklook_path(&mut self, path: &Path) {
+        match crate::quicklook::preview(path) {
+            Ok(()) => {
+                self.toast =
+                    Some(format!("Opened Quick Look preview for {}", path.display()).into());
+            }
+            Err(error) => {
+                self.toast =
+                    Some(format!("Quick Look unavailable for {}: {error}", path.display()).into());
             }
         }
     }
@@ -1823,7 +1854,7 @@ impl LimniumApp {
         }
         if live && (!report.top_directories.is_empty() || !report.largest_files.is_empty()) {
             block = block.child(Self::hint(format!(
-                "Live results: {} / Open hand a listed path to the system file manager or default app. Nonexistent or out-of-root paths are refused; snapshot rows stay manifest-only.",
+                "Live results: {} / Quick Look / Open hand a listed path to the system file manager, the macOS Quick Look panel (packaged app), or the default app. Nonexistent or out-of-root paths are refused; snapshot rows stay manifest-only.",
                 reveal_label()
             )));
         }
@@ -1864,12 +1895,15 @@ impl LimniumApp {
                 .collect();
             block = block.child(Self::render_text_lines("SCAN ERRORS", &issue_lines));
         }
+        if let Some(hint) = report.privilege_hint.clone() {
+            block = block.child(Self::hint(format!("Privilege note: {hint}")));
+        }
         block
     }
 
     /// One live-scan report row. Live rows with an existing, in-root
-    /// target get compact Reveal (and, for largest files, Open) actions;
-    /// snapshot rows and stale/escaping paths stay text-only.
+    /// target get compact Reveal / Quick Look (and, for largest files,
+    /// Open) actions; snapshot rows and stale/escaping paths stay text-only.
     fn space_report_row(
         text: String,
         root: &str,
@@ -1913,6 +1947,19 @@ impl LimniumApp {
             FG,
             move |this, _, _, cx| {
                 this.live_disk_action(PreviewAction::Reveal, &reveal_root, &reveal_entry, cx);
+                cx.notify();
+            },
+        ));
+        let quicklook_root = root.to_string();
+        let quicklook_entry = entry.to_string();
+        actions = actions.child(Self::button(
+            cx,
+            SharedString::from(format!("{id_base}-quicklook")),
+            crate::quicklook::QUICKLOOK_LABEL,
+            MUTED,
+            FG,
+            move |this, _, _, cx| {
+                this.live_disk_quicklook(&quicklook_root, &quicklook_entry);
                 cx.notify();
             },
         ));
@@ -2604,6 +2651,12 @@ impl LimniumApp {
             let keep = duplicates_ui::is_keep(cluster, &self.duplicates_keeps, &member.path);
             let cluster_id = cluster.id.clone();
             let member_path = member.path.clone();
+            let live_root = match &member.origin {
+                limnium_core::duplicates::MemberOrigin::Live { root } => Some(root.clone()),
+                limnium_core::duplicates::MemberOrigin::Snapshot { .. } => None,
+            };
+            let quicklook_ready =
+                live_root.is_some() && duplicates_ui::resolve_live_member_path(member).is_some();
             let mut row = div()
                 .id(SharedString::from(format!(
                     "dup-member-{}-{}",
@@ -2617,6 +2670,7 @@ impl LimniumApp {
                 .py_2()
                 .min_h(px(MIN_HIT))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_3()
                 .border_1()
@@ -2661,6 +2715,26 @@ impl LimniumApp {
                 );
             if !member.origin.is_live() {
                 row = row.child(Self::chip("snapshot history — immutable", FG_MUTED));
+            }
+            if quicklook_ready {
+                if let Some(root) = live_root {
+                    let ql_path = member.path.clone();
+                    row = row.child(Self::button(
+                        cx,
+                        SharedString::from(format!(
+                            "dup-member-quicklook-{}-{}",
+                            cluster.id, member.path
+                        )),
+                        crate::quicklook::QUICKLOOK_LABEL,
+                        MUTED,
+                        FG,
+                        move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.live_disk_quicklook(&root, &ql_path);
+                            cx.notify();
+                        },
+                    ));
+                }
             }
             members = members.child(row);
         }
@@ -5209,7 +5283,7 @@ impl LimniumApp {
         panel = panel.child(Self::section_label("VERSION HISTORY"));
         panel = panel.child(Self::hint(
             if cfg!(target_os = "macos") {
-                "Reveal in Finder / Open restore that version to a preview copy under ~/Limnium Restore/preview/snapshot-<seq>/… and hand it to Finder or the system default app (GPUI 0.2.2 exposes no Quick Look panel API)."
+                "Reveal in Finder / Open restore that version to a preview copy under ~/Limnium Restore/preview/snapshot-<seq>/… and hand it to Finder or the system default app. Live-disk and live duplicate rows additionally offer Quick Look in the packaged macOS app."
             } else {
                 "Show in file manager / Open restore that version to a preview copy under ~/Limnium Restore/preview/snapshot-<seq>/… and hand it to the system file manager or the default app."
             }
@@ -10617,6 +10691,7 @@ impl LimniumApp {
                     },
                 )),
         );
+        card = card.child(Self::hint(crate::quicklook::runtime_status().summary()));
         if let Some(bundle) = self.diag_panel.clone() {
             for line in crate::diagnostics_ui::summary_lines(&bundle) {
                 card = card.child(div().text_size(px(11.5)).text_color(FG_MUTED).child(line));

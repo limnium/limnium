@@ -72,7 +72,7 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
 
 | Platform | Artifact | Install |
 |---|---|---|
-| macOS 14+ | `Limnium-X.Y.Z.dmg` — signed + notarized `Limnium.app` (GPUI app + embedded `limnium`/`limniumd` helpers, Sparkle auto-update, native alert notifications, macOS menu-bar extra via the embedded `NSStatusItem` shim) | Open the DMG, drag `Limnium` to `/Applications`; verify with `shasum -a 256 -c SHA256SUMS`. Homebrew cask/formula templates live in `packaging/homebrew-*`. |
+| macOS 14+ | `Limnium-X.Y.Z.dmg` — signed + notarized `Limnium.app` (GPUI app + embedded `limnium`/`limniumd` helpers, Sparkle auto-update, native alert notifications, macOS menu-bar extra via the embedded `NSStatusItem` shim, Quick Look preview via the embedded `QLPreviewView` shim, native Finder-restorable Trash via the embedded `NSFileManager` shim) | Open the DMG, drag `Limnium` to `/Applications`; verify with `shasum -a 256 -c SHA256SUMS`. Homebrew cask/formula templates live in `packaging/homebrew-*`. |
 | Linux (`x86_64`, `aarch64`) | `limnium-X.Y.Z-<arch>-linux.tar.gz` (CLI, `limniumd`, GPUI app when built, README, sample systemd user unit, inner `SHA256SUMS`) and optional `limnium_X.Y.Z_<deb-arch>.deb` | `tar -xzf ...` then install `bin/limnium`, `bin/limniumd` (and `bin/limnium-app` when present) into `~/.local/bin` or `/usr/local/bin`; `limnium daemon install` installs the systemd **user** service (`~/.config/systemd/user/limniumd.service`). Verify with `sha256sum -c SHA256SUMS-linux` and the inner `SHA256SUMS`. |
 | Windows (`x86_64`) | `limnium-X.Y.Z-x86_64-windows.zip` (`limnium.exe`, `limniumd.exe`, README, inner `SHA256SUMS`) | Unpack to a directory on `PATH`; from an elevated prompt `limnium.exe daemon install` registers `limniumd` with the Windows Service Control Manager (`sc.exe`). Verify with `Get-FileHash`/`certutil` against `SHA256SUMS-windows`. |
 
@@ -101,7 +101,20 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
   `schedule_paused` / `paused.reason = "user"`. The macOS app also
   posts native OS notifications for new daemon alerts through its
   embedded notification shim (Settings → Alerts toggle; Linux/Windows
-  keep alerts in-app and in opt-in webhooks).
+  keep alerts in-app and in opt-in webhooks), and offers **Quick Look**
+  preview on live-disk rows and live duplicate members through the
+  embedded `LimniumQuickLook.dylib` shim (dev builds and non-macOS builds
+  toast `Quick Look unavailable`; Finder/Quick Look time-travel browsing
+  for snapshots is still the read-only WebDAV bridge, not an app
+  extension). Safe-cleanup moves use the OS-native Trash when available:
+  the macOS `NSFileManager` shim (`LimniumTrash.dylib`, Finder Put Back)
+  or the pure-Rust Linux freedesktop.org Trash implementation
+  (`.trashinfo` + `files/`), with the previous same-volume rename as the
+  fallback; Windows requires `--trash-dir`. `space scan` / `space junk`
+  report a deterministic `privilege_hint` for permission-denied paths
+  (re-run with `sudo`/Administrator; no escalation is attempted).
+  Linux/Windows tray/menu-bar extra and the Windows native Trash API
+  remain documented gaps under GPUI 0.2.2.
 - **Services**: `limnium daemon install|status|uninstall` is the single
   service command across platforms — launchd agent on macOS, systemd
   user unit on Linux, `sc.exe` service on Windows (the SCM shows a
@@ -322,7 +335,8 @@ limnium reclaim simulate --keep-latest 1 --source ~/Downloads --free 50GB
                                                # read-only: retention + cleanup + tier + cost + fill forecast
 limnium reclaim cleanup --source ~/Downloads --candidate scratch.log   --backup --out ~/cleanup-plan.json           # optional vault snapshot before listing files for Trash
 limnium reclaim execute --plan ~/cleanup-plan.json --confirm <plan_id>
-                                               # explicit confirm: moves listed files to Trash (never deletes)
+                                               # explicit confirm: moves listed files to OS-native Trash
+                                               # (macOS/Linux; rename fallback; never deletes)
 limnium reclaim undo --plan ~/cleanup-plan.json --to ~/restored
 limnium duplicates scan --path ~/Pictures --chunk-kb 256
                                                # exact + near (chunk overlap) + perceptual images, JSON/text
@@ -336,12 +350,15 @@ limnium duplicates monitor --json              # one-shot tick; daemon runs it w
 
 Safety boundary: simulations are read-only; plans never touch files;
 the only file-moving command is the explicitly confirmed `reclaim
-execute` (Trash via same-volume rename, full plan/file revalidation,
-rollback on failure), and the vault snapshot created with `--backup` is
+execute` (moves files to the OS-native Trash when available — macOS
+`NSFileManager` shim, Linux freedesktop.org Trash — with same-volume
+rename fallback, full plan/file revalidation, rollback on failure), and
+the vault snapshot created with `--backup` is
 the undo point. Symlinks are never followed; hardlinks are accounted
 once; snapshots are immutable and never cleanup candidates. Full
-reference, clustering/evidence details, honest limits (BMP/PNM
-perceptual only; no GUI/Finder hooks yet) and tests:
+reference, clustering/evidence details, honest limits (Quick Look is
+macOS packaged-app only; Linux/Windows tray and Windows native Trash
+remain gaps) and tests:
 [`docs/space-duplicates.md`](docs/space-duplicates.md).
 
 ### AI assistance — opt-in, advisory, deterministic

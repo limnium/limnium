@@ -231,12 +231,18 @@ panel combines three cards:
   `Request::SpaceScan` / `Request::SpaceSnapshot` render the headline
   logical/unique/allocated bytes, files/folders/symlinks/other and
   hardlink-saved counts, `depth limited` / `truncated` / unreadable-path
-  flags, top directories, largest files, and scan errors, plus a
+  flags, top directories, largest files, and scan errors (permission-denied
+  errors also show the report's `privilege_hint`: re-run with
+  `sudo`/Administrator for protected locations; no escalation is attempted),
+  plus a
   **sunburst** of the scanned tree (`usage_tree_to_tree_node` →
   `partition_segments` / `sunburst_map`; logical bytes, deterministic
   report order, a legend with labels and sizes, and the summary/rollup
   lists as its accessible text-labelled twin; an empty or depth-0 tree
-  shows an explicit empty state). Symlinks are never followed; hardlinks
+  shows an explicit empty state). Live rows carry Reveal / Quick Look /
+  Open actions when the path resolves inside the root (Quick Look uses
+  the macOS packaged-app shim; unavailable builds toast the reason).
+  Symlinks are never followed; hardlinks
   count once.
 - **Snapshot history & time travel** — source substring + newest-limit
   filters load `Request::SpaceHistory` rows (per-snapshot bytes, delta
@@ -266,7 +272,9 @@ panel combines three cards:
   undo report. A rebuilt plan clears confirmation; a plan without a
   vault snapshot offers no vault undo (files remain in Trash). Errors
   surface inline; nothing moves without confirmation, and files are
-  moved to Trash (a rename), never deleted. `Enter` in a field runs its
+  moved to the OS-native Trash when available (macOS `NSFileManager`
+  shim; Linux freedesktop.org Trash) with a same-volume rename fallback,
+  never deleted. `Enter` in a field runs its
   action; `Esc` clears the panel state. Offline sample data never
   fabricates scan reports or plans and says `limniumd` is needed.
 
@@ -400,7 +408,10 @@ moves files only after explicit confirmation:
   (path, size, origin label — snapshot members carry an immutable
   history chip), evidence chips, the policy suggestion with reason,
   the effective keep path, and a click-to-select **keep** row (a review
-  aid only; nothing here moves or deletes). Trust-law badges say
+  aid only; nothing here moves or deletes). Live member rows whose path
+  resolves inside their live root also carry a compact **Quick Look**
+  button (macOS packaged app; unavailable builds toast the reason;
+  snapshot members stay immutable text). Trust-law badges say
   `auto-selectable · exact content match` only for exact clusters and
   `never auto-selected — review only` for similar clusters.
 - **Exact-only cleanup plan (Trust law)**: policy pills
@@ -415,8 +426,9 @@ moves files only after explicit confirmation:
   explicit **Confirm plan \<id\>** click is required before **Move files
   to Trash (confirmed)** appears; execution uses the same confirmed
   `Request::SpaceCleanupExecute` flow (daemon revalidates the plan
-  digest and every file, then moves to Trash — a rename, never a
-  delete), and the report offers **Undo — restore from vault**
+  digest and every file, then moves to the OS-native Trash when
+  available with a rename fallback — never a delete), and the report
+  offers **Undo — restore from vault**
   (`Request::SpaceCleanupUndo`) into the deterministic
   `~/Limnium Restore/cleanup-<short plan id>` folder. A rebuilt scan or
   plan clears any prior confirmation; errors surface inline; offline
@@ -576,7 +588,7 @@ element role/label API). Mitigations applied in the app:
 True AX-tree/VoiceOver exposure remains an upstream GPUI gap; re-check
 when the pinned GPUI version is upgraded.
 
-### 6.7 Platform integration limits (Finder / Spotlight / Quick Look, #113)
+### 6.7 Platform integration limits (Finder / Spotlight / Quick Look, #113, #137)
 
 GPUI 0.2.2 exposes `App::reveal_path` and `App::open_with_system`; it has
 no Finder File Provider API, no Spotlight importer API, and no Quick Look
@@ -589,9 +601,17 @@ panel API. The app therefore:
   `Request::Restore { path }` over daemon IPC (CLI twin: `limnium restore
   <seq> --path <path> --to <dir>`), so cold-tier retrieval rules and cost
   ceilings still apply.
-- does not claim Quick Look panel support: no `qlmanage` subprocess is
-  spawned (no-subprocess product rule) and no Objective-C FFI is added
-  (`unsafe` denied); **Open** hands the file to the platform handler.
+- delivers **Quick Look preview** for live-disk top-directory/largest-file
+  rows and live duplicate member rows through the audited Objective-C
+  shim `packaging/macos/quicklook/LimniumQuickLook.m` (`QLPreviewView`
+  in a reusable `NSPanel`, main-thread marshalled), compiled into
+  `Contents/Frameworks/LimniumQuickLook.dylib` and `dlopen()`ed by
+  `limnium-app/src/quicklook.rs`. The button is shown with a visible
+  **Quick Look** label only when `space_ui::resolve_live_path` /
+  `duplicates_ui::resolve_live_member_path` resolves the path inside its
+  scan root; no `qlmanage` subprocess is spawned (no-subprocess product
+  rule). Dev builds without the bundled shim and non-macOS builds toast
+  `Quick Look unavailable` and keep Reveal/Open.
 - does not ship a Finder File Provider extension or Spotlight importer —
   those require a separately entitled, sandboxed, notarized extension
   bundle and remain the documented platform roadmap item (strictly
@@ -668,7 +688,9 @@ and the sunburst centre control is 76 pt.
   `space-snapshot`, `space-history`, `space-diff`, `space-reclaim`,
   `space-cleanup-plan`, `space-cleanup-execute`, `space-cleanup-undo`);
   Enter submits, Esc clears, every control is text-labelled and
-  focusable; pure helpers and conversion/gating tested in `space_ui`.
+  focusable; live rows carry Quick Look and permission-denied scan errors
+  show the `privilege_hint`; pure helpers and conversion/gating tested in
+  `space_ui`.
 - [x] Review live duplicates & similarity scan panel (#96, #111): live
   path picker/input, snapshot inclusion toggles, size/extension/Jaccard/
   perceptual/max-files filters, exact/near/perceptual cluster cards with
@@ -676,7 +698,26 @@ and the sunburst centre control is 76 pt.
   exact-only cleanup preview and plan build (`duplicates-cleanup-plan`)
   and the same confirmed execute/undo flow (snapshot-first toggle on by
   default, exact plan-id confirmation required, undo restores from
-  vault); Trust-law gating and helpers tested in `duplicates_ui`.
+  vault); live member rows carry Quick Look via
+  `resolve_live_member_path`; Trust-law gating and helpers tested in
+  `duplicates_ui`.
+- [x] macOS Quick Look preview (#137): audited `LimniumQuickLook.dylib`
+  shim (`QLPreviewView` in `NSPanel`, thread-safe main-thread marshalling,
+  graceful errors for missing paths/unbundled/dev builds) + `quicklook.rs`
+  loader; wired into live-disk and live duplicate rows; self-test and
+  preflight check the embedded dylib; Settings → Help & diagnostics shows
+  runtime status.
+- [x] OS-native move-to-Trash (#137): macOS `LimniumTrash.dylib`
+  (`NSFileManager` Trash, Finder Put Back) and pure-Rust freedesktop.org
+  Trash on Linux (`.trashinfo` + topdir fallback) with rename fallback and
+  explicit `--trash-dir`; reports record actual destinations.
+- [x] Admin/root scan UX (#137): deterministic `privilege_hint` on
+  `space scan` / `space junk` reports and text output when permission is
+  denied; no escalation attempted.
+- [ ] Remaining #137 gaps: Linux/Windows tray / menu-bar extra (GPUI
+  0.2.2 has no tray API; macOS menu-bar extra ships via
+  `LimniumStatus.dylib`), Windows native `IFileOperation` Trash (use
+  `--trash-dir`), Finder File Provider / Spotlight importer extensions.
 
 ### 6.8 Localization (issue #106)
 
@@ -811,8 +852,10 @@ over `Request::DuplicatesScan` with the exact-only cleanup plan
 flow. Perceptual hashing now covers PNG, JPEG, WebP, and GIF in addition
 to BMP/PNM via pure-Rust crates; HEIC/AVIF and audio/video fingerprints
 remain documented gaps.
-Finder File Provider / Spotlight and a
-Quick Look panel API remain GPUI/platform gaps (§6.7). Human visual/pixel
+Finder File Provider / Spotlight importer remain
+GPUI/platform gaps (§6.7); macOS Quick Look preview for live-disk and
+live duplicate rows is delivered through the audited
+`LimniumQuickLook.dylib` shim. Human visual/pixel
 review is issue #60; GPUI Windows/Linux maturity remains a platform
 follow-up.
 

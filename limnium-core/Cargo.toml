@@ -75,6 +75,12 @@ xattr = "1"
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
+# Linux/Unix effective uid for the freedesktop.org Trash directory
+# (`.Trash-$uid`); the single `geteuid` call is a tiny audited `unsafe`
+# block in `src/trash.rs`. libc is MIT/Apache-2.0 and already in the lockfile.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+libc = "0.2"
+
 # Windows FILE_ATTRIBUTE_* restoration (`SetFileAttributesW`, #23).
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

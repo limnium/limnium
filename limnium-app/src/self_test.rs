@@ -3,8 +3,9 @@
 //! packaging verification; it exits before any window is created.
 //!
 //! The macOS build audits the `Limnium.app` bundle (Info.plist,
-//! resources, Sparkle, notification shim). Other platforms check the
-//! `limnium` and `limniumd` helpers next to the executable.
+//! resources, Sparkle, notification, menu-bar, Quick Look, and Trash
+//! shims). Other platforms check the `limnium` and `limniumd` helpers
+//! next to the executable.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,9 +13,13 @@ use std::process::Command;
 #[cfg(target_os = "macos")]
 use crate::notify::NOTIFY_SHIM_FILE;
 #[cfg(target_os = "macos")]
+use crate::quicklook::QUICKLOOK_SHIM_FILE;
+#[cfg(target_os = "macos")]
 use crate::statusbar::STATUS_SHIM_FILE;
 #[cfg(target_os = "macos")]
 use crate::updater::{APPCAST_URL, SPARKLE_SHIM_FILE};
+#[cfg(target_os = "macos")]
+use limnium_core::trash::TRASH_SHIM_FILE;
 
 #[cfg(target_os = "macos")]
 const BUNDLE_ID: &str = "com.limnium.Limnium";
@@ -107,6 +112,8 @@ fn check_bundle(contents: &Path, failures: &mut Vec<String>) {
     check_sparkle(contents, failures);
     check_notify_shim(contents, failures);
     check_status_shim(contents, failures);
+    check_quicklook_shim(contents, failures);
+    check_trash_shim(contents, failures);
 }
 
 /// The packaged app always embeds the native notification shim; a bundle
@@ -133,6 +140,34 @@ fn check_status_shim(contents: &Path, failures: &mut Vec<String>) {
     } else {
         failures.push(format!(
             "missing or empty Contents/Frameworks/{STATUS_SHIM_FILE}"
+        ));
+    }
+}
+
+/// The packaged app always embeds the Quick Look shim; a bundle without it
+/// would silently lose the Quick Look actions.
+#[cfg(target_os = "macos")]
+fn check_quicklook_shim(contents: &Path, failures: &mut Vec<String>) {
+    let shim = contents.join("Frameworks").join(QUICKLOOK_SHIM_FILE);
+    if shim.is_file() && std::fs::metadata(&shim).is_ok_and(|meta| meta.len() > 0) {
+        println!("ok: Frameworks/{QUICKLOOK_SHIM_FILE}");
+    } else {
+        failures.push(format!(
+            "missing or empty Contents/Frameworks/{QUICKLOOK_SHIM_FILE}"
+        ));
+    }
+}
+
+/// The packaged app always embeds the native Trash shim used by the
+/// bundled `limnium`/`limniumd` helpers for Finder-restorable Trash moves.
+#[cfg(target_os = "macos")]
+fn check_trash_shim(contents: &Path, failures: &mut Vec<String>) {
+    let shim = contents.join("Frameworks").join(TRASH_SHIM_FILE);
+    if shim.is_file() && std::fs::metadata(&shim).is_ok_and(|meta| meta.len() > 0) {
+        println!("ok: Frameworks/{TRASH_SHIM_FILE}");
+    } else {
+        failures.push(format!(
+            "missing or empty Contents/Frameworks/{TRASH_SHIM_FILE}"
         ));
     }
 }

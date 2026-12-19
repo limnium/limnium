@@ -725,7 +725,10 @@ enum PhotosAction {
 #[derive(Clone, Subcommand)]
 enum SpaceAction {
     /// Scan a live directory or volume (symlinks are never followed;
-    /// hardlinks are accounted once).
+    /// hardlinks are accounted once). Permission-denied paths are
+    /// reported with a deterministic `privilege_hint` (re-run with
+    /// sudo/Administrator for protected locations; no escalation is
+    /// attempted automatically).
     Scan {
         /// Directory or volume root to scan.
         path: PathBuf,
@@ -798,6 +801,9 @@ enum SpaceAction {
     /// Smart junk discovery: cache/temp/log directories and files, stale
     /// installers, old large files, and empty files/directories under
     /// explicit roots. Read-only; optionally write a safe cleanup plan.
+    /// Permission-denied paths are reported with a deterministic
+    /// `privilege_hint` (re-run with sudo/Administrator; no escalation
+    /// is attempted automatically).
     Junk {
         /// Directory root to scan (repeatable; required; symlinks are
         /// never followed).
@@ -7757,6 +7763,11 @@ fn print_space_scan(value: &serde_json::Value) {
             }
         }
     }
+    if let Some(hint) = value["privilege_hint"].as_str() {
+        if !hint.is_empty() {
+            println!("  privilege hint: {hint}");
+        }
+    }
 }
 
 fn print_space_history(value: &serde_json::Value) {
@@ -7989,6 +8000,11 @@ fn print_space_junk(value: &serde_json::Value) {
                     issue["error"].as_str().unwrap_or("?"),
                 );
             }
+        }
+    }
+    if let Some(hint) = report["privilege_hint"].as_str() {
+        if !hint.is_empty() {
+            println!("  privilege hint: {hint}");
         }
     }
     if let Some(plan) = value.get("plan") {

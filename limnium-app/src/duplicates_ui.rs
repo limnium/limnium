@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use limnium_core::duplicates::{
     select_exact_cleanup, DuplicateCluster, DuplicateKind, DuplicateMember, DuplicatePolicy,
@@ -438,6 +438,17 @@ pub fn member_origin_label(origin: &MemberOrigin) -> String {
                 format!("snapshot #{seq} · {tag}")
             }
         }
+    }
+}
+
+/// Resolve a live duplicate member to an existing path inside its scan
+/// root (the same safety checks as `space_ui::resolve_live_path`).
+/// Snapshot members and stale or escaping paths return `None`.
+#[must_use]
+pub fn resolve_live_member_path(member: &DuplicateMember) -> Option<PathBuf> {
+    match &member.origin {
+        MemberOrigin::Live { root } => crate::space_ui::resolve_live_path(root, &member.path),
+        MemberOrigin::Snapshot { .. } => None,
     }
 }
 
@@ -1222,6 +1233,77 @@ mod tests {
         assert_eq!(
             confirm_cleanup_plan(plan, Some("plan-abc")),
             Ok("plan-abc".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_live_member_path_guards_origin_existence_and_root() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let work =
+            std::env::temp_dir().join(format!("limnium-dups-ui-test-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let root = work.join("live");
+        std::fs::create_dir_all(&root).expect("root");
+        let file = root.join("a.bin");
+        std::fs::write(&file, b"bytes").expect("file");
+        let outside = work.join("outside.bin");
+        std::fs::write(&outside, b"secret").expect("outside");
+        let root_s = root.display().to_string();
+        let member = |origin: MemberOrigin, path: String| DuplicateMember {
+            origin,
+            source: root_s.clone(),
+            path,
+            size: 5,
+            modified_ms: 0,
+            chunks: 1,
+            fingerprint: "f".to_string(),
+        };
+
+        let live = member(
+            MemberOrigin::Live {
+                root: root_s.clone(),
+            },
+            file.display().to_string(),
+        );
+        assert_eq!(resolve_live_member_path(&live), Some(file.clone()));
+
+        let missing = member(
+            MemberOrigin::Live {
+                root: root_s.clone(),
+            },
+            root.join("missing.bin").display().to_string(),
+        );
+        assert_eq!(
+            resolve_live_member_path(&missing),
+            None,
+            "missing live member is refused"
+        );
+
+        let escaping = member(
+            MemberOrigin::Live {
+                root: root_s.clone(),
+            },
+            outside.display().to_string(),
+        );
+        assert_eq!(
+            resolve_live_member_path(&escaping),
+            None,
+            "out-of-root live member is refused"
+        );
+
+        let snapshot = member(
+            MemberOrigin::Snapshot {
+                seq: 2,
+                tag: "t".to_string(),
+            },
+            "docs/a.bin".to_string(),
+        );
+        assert_eq!(
+            resolve_live_member_path(&snapshot),
+            None,
+            "snapshot members are never resolved against live disk"
         );
     }
 }

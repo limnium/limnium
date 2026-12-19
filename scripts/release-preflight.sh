@@ -14,8 +14,8 @@
 #      /opt/homebrew (or other non-system) linkage.
 #   7. Sparkle.framework + LimniumSparkle.dylib embedded (checked when
 #      present; --require-sparkle makes their absence a failure), and
-#      LimniumNotify.dylib / LimniumStatus.dylib embedded (always built
-#      by package-macos-app.sh).
+#      LimniumNotify.dylib / LimniumStatus.dylib / LimniumQuickLook.dylib /
+#      LimniumTrash.dylib embedded (always built by package-macos-app.sh).
 #   8. spctl assessment (informational; ad-hoc builds fail pre-notarization).
 #
 # Usage:
@@ -292,6 +292,8 @@ SPARKLE_FW="${APP_PATH}/Contents/Frameworks/Sparkle.framework"
 SPARKLE_SHIM="${APP_PATH}/Contents/Frameworks/LimniumSparkle.dylib"
 NOTIFY_SHIM="${APP_PATH}/Contents/Frameworks/LimniumNotify.dylib"
 STATUS_SHIM="${APP_PATH}/Contents/Frameworks/LimniumStatus.dylib"
+QUICKLOOK_SHIM="${APP_PATH}/Contents/Frameworks/LimniumQuickLook.dylib"
+TRASH_SHIM="${APP_PATH}/Contents/Frameworks/LimniumTrash.dylib"
 if [[ -f "${NOTIFY_SHIM}" ]]; then
     pass "LimniumNotify.dylib embedded"
     if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
@@ -317,6 +319,32 @@ if [[ -f "${STATUS_SHIM}" ]]; then
     fi
 else
     fail "LimniumStatus.dylib missing (Contents/Frameworks)"
+fi
+if [[ -f "${QUICKLOOK_SHIM}" ]]; then
+    pass "LimniumQuickLook.dylib embedded"
+    if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
+        quicklook_archs="$(lipo -archs "${QUICKLOOK_SHIM}" 2>/dev/null || true)"
+        if [[ "${quicklook_archs}" == *arm64* && "${quicklook_archs}" == *x86_64* ]]; then
+            pass "LimniumQuickLook.dylib universal (${quicklook_archs})"
+        else
+            fail "LimniumQuickLook.dylib is not universal: ${quicklook_archs}"
+        fi
+    fi
+else
+    fail "LimniumQuickLook.dylib missing (Contents/Frameworks)"
+fi
+if [[ -f "${TRASH_SHIM}" ]]; then
+    pass "LimniumTrash.dylib embedded"
+    if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
+        trash_archs="$(lipo -archs "${TRASH_SHIM}" 2>/dev/null || true)"
+        if [[ "${trash_archs}" == *arm64* && "${trash_archs}" == *x86_64* ]]; then
+            pass "LimniumTrash.dylib universal (${trash_archs})"
+        else
+            fail "LimniumTrash.dylib is not universal: ${trash_archs}"
+        fi
+    fi
+else
+    fail "LimniumTrash.dylib missing (Contents/Frameworks)"
 fi
 if [[ -d "${SPARKLE_FW}" ]]; then
     if [[ -f "${SPARKLE_FW}/Versions/Current/Sparkle" || -f "${SPARKLE_FW}/Sparkle" || -f "${SPARKLE_FW}/Versions/B/Sparkle" ]]; then

@@ -240,8 +240,12 @@ the GUI):
 **Finder / Spotlight (macOS-first)** — still a roadmap decision, not part
 of the app build: a read-only File Provider or Spotlight importer would
 expose snapshot paths and metadata for browsing/search. GPUI 0.2.2 has no
-Finder/Spotlight/Quick Look extension API, so no subprocess or FFI shim is
-faked. Security scope when built: strictly **read-only** (no writes into
+Finder/Spotlight extension API, so no subprocess is spawned and no
+Finder/Spotlight extension is faked. (Live-disk and live duplicate rows
+in the app do get macOS Quick Look preview through the audited
+`LimniumQuickLook.dylib` `QLPreviewView` shim — see
+[design/app-ux.md](design/app-ux.md) §6.7 — which previews live files, not
+snapshot paths.) Security scope when built: strictly **read-only** (no writes into
 snapshots or the vault), local-only (no network), driven by the daemon's
 IPC or a sandboxed extension with user-granted vault access, and content
 indexing off unless explicitly enabled with the same secret exclusions as
