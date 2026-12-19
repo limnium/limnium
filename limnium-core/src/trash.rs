@@ -1039,7 +1039,7 @@ mod tests {
         }
         #[cfg(not(unix))]
         {
-            let _ = (victim, trash_files);
+            let _ = (victim, trash_files, env);
         }
     }
 
