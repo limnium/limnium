@@ -279,9 +279,13 @@ struct SftpAddArgs {
     #[arg(long = "sftp-username")]
     sftp_username: Option<String>,
     /// Password reference (`env:VAR` or `file:PATH`; never a raw password).
+    /// Also answers keyboard-interactive prompts when the server offers that
+    /// method instead of plain password auth.
     #[arg(long = "sftp-password-ref")]
     sftp_password_ref: Option<String>,
-    /// Ed25519 OpenSSH private key reference (`env:VAR` or `file:PATH`).
+    /// OpenSSH private key reference (`env:VAR` or `file:PATH`) for
+    /// `ssh-ed25519`, `ecdsa-sha2-nistp256`/`nistp384`, or `ssh-rsa`
+    /// (rsa-sha2-256/512 signatures).
     #[arg(long = "sftp-key-ref")]
     sftp_key_ref: Option<String>,
     /// Passphrase reference for an encrypted private key (`env:VAR` or `file:PATH`).
@@ -290,10 +294,11 @@ struct SftpAddArgs {
     /// Remote directory prefix (e.g. `/srv/limnium/slabs`).
     #[arg(long = "sftp-prefix")]
     sftp_prefix: Option<String>,
-    /// Expected host key fingerprint (`SHA256:<base64>`).
+    /// Expected host key fingerprint (`SHA256:<base64>`; any supported key type).
     #[arg(long = "sftp-host-key-fingerprint")]
     sftp_host_key_fingerprint: Option<String>,
-    /// `known_hosts` entry reference (`env:VAR` or `file:PATH`).
+    /// `known_hosts` entry reference (`env:VAR` or `file:PATH`; plain, hashed
+    /// `|1|...`, wildcard, negated, and `@revoked` entries).
     #[arg(long = "sftp-known-hosts-ref")]
     sftp_known_hosts_ref: Option<String>,
     /// Connect/read/write timeout in milliseconds (default 30000).
