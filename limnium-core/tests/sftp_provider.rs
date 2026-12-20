@@ -865,6 +865,7 @@ fn sftp_cipher_negotiation_aes256_ctr_and_aes_gcm() {
         "aes256-ctr",
         "aes128-gcm@openssh.com",
         "aes256-gcm@openssh.com",
+        "chacha20-poly1305@openssh.com",
     ]
     .iter()
     .enumerate()
@@ -883,6 +884,10 @@ fn sftp_cipher_negotiation_aes256_ctr_and_aes_gcm() {
         let transport = base_password_transport(&mock, "slabs/", &pass_env);
         let client = SftpClient::from_transport(&transport).expect("client");
         client.ensure_root().expect("ensure root");
+        assert!(
+            mock.negotiated_cipher_count(cipher) >= 1,
+            "negotiated cipher {cipher}"
+        );
         let payload = noise(70_000, index as u64 + 5);
         client.put_object("c.bin", &payload).expect("put");
         assert_eq!(
@@ -910,6 +915,7 @@ fn sftp_cipher_negotiation_aes256_ctr_and_aes_gcm() {
         ciphers: vec![
             "aes128-ctr".to_string(),
             "aes256-gcm@openssh.com".to_string(),
+            "chacha20-poly1305@openssh.com".to_string(),
         ],
         ..MockSftpConfig::default()
     };
@@ -919,6 +925,16 @@ fn sftp_cipher_negotiation_aes256_ctr_and_aes_gcm() {
     client.ensure_root().expect("ensure root");
     client.put_object("pref.bin", b"preference").expect("put");
     assert_eq!(client.get_object("pref.bin").expect("get"), b"preference");
+    assert_eq!(
+        mock.negotiated_cipher_count("chacha20-poly1305@openssh.com"),
+        1,
+        "client preference order selects chacha20-poly1305 over GCM/CTR"
+    );
+    assert_eq!(
+        mock.negotiated_cipher_count("aes256-gcm@openssh.com"),
+        0,
+        "only the preferred cipher is negotiated"
+    );
 }
 
 #[test]

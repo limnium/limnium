@@ -12,10 +12,12 @@
 //!   reference (plain, negated, `@revoked`, wildcard, and hashed
 //!   `|1|salt|hash` entries) — fail closed, no TOFU. Legacy `ssh-rsa`
 //!   (SHA-1) signatures are refused.
-//! - Ciphers/MAC: `aes256-gcm@openssh.com` and
-//!   `aes128-gcm@openssh.com` (RFC 5647 AEAD, no separate MAC),
-//!   `aes256-ctr` and `aes128-ctr` with `hmac-sha2-256` (RFC 4253 key
-//!   derivation), negotiated by KEXINIT preference.
+//! - Ciphers/MAC: `chacha20-poly1305@openssh.com` (OpenSSH's
+//!   two-key ChaCha20 + Poly1305 construction, no separate MAC),
+//!   `aes256-gcm@openssh.com` and `aes128-gcm@openssh.com` (RFC 5647
+//!   AEAD, no separate MAC), `aes256-ctr` and `aes128-ctr` with
+//!   `hmac-sha2-256` (RFC 4253 key derivation), negotiated by KEXINIT
+//!   preference.
 //! - Auth: `password`, `publickey` (Ed25519, ECDSA P-256/P-384, and
 //!   RSA with `rsa-sha2-256`/`rsa-sha2-512`; unencrypted or bcrypt
 //!   passphrase-protected OpenSSH private keys), and
@@ -37,13 +39,16 @@ use aes::{Aes128, Aes256};
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit};
 use base64::Engine as _;
-use cipher::{KeyIvInit, StreamCipher};
+use chacha20::{ChaCha20Legacy, LegacyNonce};
+use cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use ctr::Ctr128BE;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey};
 use p384::ecdsa::{SigningKey as P384SigningKey, VerifyingKey as P384VerifyingKey};
+use poly1305::universal_hash::KeyInit as _;
+use poly1305::Poly1305;
 use rsa::sha2::{Sha256 as RsaSha256, Sha512 as RsaSha512};
 use rsa::traits::PublicKeyParts as _;
 use rsa::BoxedUint;
@@ -78,6 +83,7 @@ pub const HOST_KEY_ALGORITHMS: &[&str] = &[
 pub const CIPHER_ALGORITHM: &str = "aes128-ctr";
 /// Cipher algorithms offered, in preference order.
 pub const CIPHER_ALGORITHMS: &[&str] = &[
+    "chacha20-poly1305@openssh.com",
     "aes256-gcm@openssh.com",
     "aes128-gcm@openssh.com",
     "aes256-ctr",
@@ -103,6 +109,9 @@ const MAX_EXT_INFO_ENTRIES: usize = 256;
 const MAX_KBDINT_PROMPTS: usize = 32;
 const GCM_TAG_LEN: usize = 16;
 const GCM_NONCE_LEN: usize = 12;
+const CHACHA_KEY_LEN: usize = 64;
+const CHACHA_TAG_LEN: usize = 16;
+const CHACHA_BLOCK_SIZE: usize = 8;
 
 const MSG_DISCONNECT: u8 = 1;
 const MSG_IGNORE: u8 = 2;
@@ -1121,6 +1130,7 @@ enum CipherKind {
     Aes256Ctr,
     Aes128Gcm,
     Aes256Gcm,
+    ChaCha20Poly1305,
 }
 
 impl CipherKind {
@@ -1130,6 +1140,7 @@ impl CipherKind {
             "aes256-ctr" => Some(Self::Aes256Ctr),
             "aes128-gcm@openssh.com" => Some(Self::Aes128Gcm),
             "aes256-gcm@openssh.com" => Some(Self::Aes256Gcm),
+            "chacha20-poly1305@openssh.com" => Some(Self::ChaCha20Poly1305),
             _ => None,
         }
     }
@@ -1138,6 +1149,7 @@ impl CipherKind {
         match self {
             Self::Aes128Ctr | Self::Aes128Gcm => 16,
             Self::Aes256Ctr | Self::Aes256Gcm => 32,
+            Self::ChaCha20Poly1305 => CHACHA_KEY_LEN,
         }
     }
 
@@ -1145,11 +1157,12 @@ impl CipherKind {
         match self {
             Self::Aes128Ctr | Self::Aes256Ctr => 16,
             Self::Aes128Gcm | Self::Aes256Gcm => GCM_NONCE_LEN,
+            Self::ChaCha20Poly1305 => 0,
         }
     }
 
     fn is_aead(self) -> bool {
-        matches!(self, Self::Aes128Gcm | Self::Aes256Gcm)
+        matches!(self, Self::Aes128Gcm | Self::Aes256Gcm | Self::ChaCha20Poly1305)
     }
 }
 
@@ -1245,11 +1258,131 @@ impl GcmState {
     }
 }
 
+/// `chacha20-poly1305@openssh.com` packet cipher state.
+///
+/// OpenSSH's construction (PROTOCOL.chacha20poly1305) splits the 64-byte
+/// session key into a 32-byte payload key (`key[..32]`) and a 32-byte
+/// length-field key (`key[32..]`). Both use the original ChaCha20 with a
+/// 64-bit nonce holding the packet sequence number as a big-endian
+/// integer (zero-extended to 64 bits; represented as the last 8 bytes of
+/// the RFC 8439 nonce). Per packet:
+///
+/// - the 4-byte plaintext length is encrypted with the length key at
+///   block counter 0;
+/// - the Poly1305 one-time key is the first 32 bytes of the payload-key
+///   keystream at block counter 0;
+/// - the packet body (`padding_length || payload || padding`) is
+///   encrypted with the payload key starting at block counter 1;
+/// - Poly1305 authenticates `encrypted_length || encrypted_body`.
+///
+/// There is no separate MAC and no cleartext length field.
+struct ChachaState {
+    key: [u8; CHACHA_KEY_LEN],
+}
+
+impl ChachaState {
+    fn new(key: &[u8]) -> Result<Self, SshError> {
+        let key: [u8; CHACHA_KEY_LEN] = key
+            .try_into()
+            .map_err(|_| SshError::Protocol("invalid ChaCha20-Poly1305 key length".to_string()))?;
+        Ok(Self { key })
+    }
+
+    fn nonce(seq: u32) -> LegacyNonce {
+        let mut nonce = LegacyNonce::default();
+        nonce.copy_from_slice(&u64::from(seq).to_be_bytes());
+        nonce
+    }
+
+    fn stream(&self, key: &[u8], seq: u32, block: u32) -> Result<ChaCha20Legacy, SshError> {
+        let mut cipher = ChaCha20Legacy::new_from_slices(key, &Self::nonce(seq))
+            .map_err(|_| SshError::Protocol("invalid ChaCha20 key".to_string()))?;
+        if block != 0 {
+            let offset = block
+                .checked_mul(64)
+                .ok_or_else(|| SshError::Protocol("ChaCha20 block counter overflow".to_string()))?;
+            cipher.seek(offset);
+        }
+        Ok(cipher)
+    }
+
+    fn poly_key(&self, seq: u32) -> Result<[u8; 32], SshError> {
+        let mut poly_key = [0u8; 32];
+        let mut cipher = self.stream(&self.key[..32], seq, 0)?;
+        cipher.apply_keystream(&mut poly_key);
+        Ok(poly_key)
+    }
+
+    fn compute_tag(&self, seq: u32, encrypted_length: &[u8; 4], encrypted_body: &[u8]) -> Result<[u8; 16], SshError> {
+        let poly_key = self.poly_key(seq)?;
+        let mut message = Vec::with_capacity(4 + encrypted_body.len());
+        message.extend_from_slice(encrypted_length);
+        message.extend_from_slice(encrypted_body);
+        let tag = Poly1305::new(&poly_key.into()).compute_unpadded(&message);
+        let mut out = [0u8; CHACHA_TAG_LEN];
+        out.copy_from_slice(tag.as_slice());
+        Ok(out)
+    }
+
+    /// Decrypt a 4-byte encrypted packet length (unauthenticated until
+    /// [`Self::open`] verifies the tag).
+    fn decrypt_length(&self, seq: u32, encrypted_length: &[u8; 4]) -> Result<[u8; 4], SshError> {
+        let mut plain = *encrypted_length;
+        let mut cipher = self.stream(&self.key[32..], seq, 0)?;
+        cipher.apply_keystream(&mut plain);
+        Ok(plain)
+    }
+
+    /// Encrypt and authenticate one packet. `plain_length` is the
+    /// packet-length field (body length, excluding the 4-byte length
+    /// itself); `body` is `padding_length || payload || padding`.
+    fn seal(
+        &self,
+        seq: u32,
+        plain_length: &[u8; 4],
+        body: &[u8],
+    ) -> Result<Vec<u8>, SshError> {
+        let mut encrypted_length = *plain_length;
+        let mut length_cipher = self.stream(&self.key[32..], seq, 0)?;
+        length_cipher.apply_keystream(&mut encrypted_length);
+        let mut encrypted_body = body.to_vec();
+        let mut body_cipher = self.stream(&self.key[..32], seq, 1)?;
+        body_cipher.apply_keystream(&mut encrypted_body);
+        let tag = self.compute_tag(seq, &encrypted_length, &encrypted_body)?;
+        let mut frame = Vec::with_capacity(4 + encrypted_body.len() + CHACHA_TAG_LEN);
+        frame.extend_from_slice(&encrypted_length);
+        frame.extend_from_slice(&encrypted_body);
+        frame.extend_from_slice(&tag);
+        Ok(frame)
+    }
+
+    /// Verify the Poly1305 tag and decrypt the packet body.
+    fn open(
+        &self,
+        seq: u32,
+        encrypted_length: &[u8; 4],
+        encrypted_body: &[u8],
+        tag: &[u8],
+    ) -> Result<Vec<u8>, SshError> {
+        let expected = self.compute_tag(seq, encrypted_length, encrypted_body)?;
+        if !constant_time_eq(&expected, tag) {
+            return Err(SshError::Protocol(
+                "SSH packet AEAD authentication failed".to_string(),
+            ));
+        }
+        let mut body = encrypted_body.to_vec();
+        let mut cipher = self.stream(&self.key[..32], seq, 1)?;
+        cipher.apply_keystream(&mut body);
+        Ok(body)
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 enum PacketCipher {
     Aes128Ctr(Aes128Ctr),
     Aes256Ctr(Aes256Ctr),
     Gcm(GcmState),
+    ChaCha(ChachaState),
 }
 
 impl PacketCipher {
@@ -1264,11 +1397,8 @@ impl PacketCipher {
             CipherKind::Aes128Gcm | CipherKind::Aes256Gcm => {
                 Ok(Self::Gcm(GcmState::new(kind, key, iv)?))
             }
+            CipherKind::ChaCha20Poly1305 => Ok(Self::ChaCha(ChachaState::new(key)?)),
         }
-    }
-
-    fn is_aead(&self) -> bool {
-        matches!(self, Self::Gcm(_))
     }
 
     fn apply_stream(&mut self, buf: &mut [u8]) -> Result<(), SshError> {
@@ -1281,7 +1411,7 @@ impl PacketCipher {
                 cipher.apply_keystream(buf);
                 Ok(())
             }
-            Self::Gcm(_) => Err(SshError::Protocol(
+            Self::Gcm(_) | Self::ChaCha(_) => Err(SshError::Protocol(
                 "stream operation on an AEAD cipher".to_string(),
             )),
         }
@@ -1340,7 +1470,8 @@ impl PacketCodec {
     fn encode_packet(&mut self, payload: &[u8]) -> Result<Vec<u8>, SshError> {
         let padding = match &self.out_cipher {
             None => padding_length(payload.len(), 8),
-            Some(cipher) if cipher.is_aead() => gcm_padding_length(payload.len()),
+            Some(PacketCipher::Gcm(_)) => gcm_padding_length(payload.len()),
+            Some(PacketCipher::ChaCha(_)) => padding_length(payload.len(), CHACHA_BLOCK_SIZE),
             Some(_) => padding_length(payload.len(), BLOCK_SIZE),
         };
         if padding > 255 {
@@ -1383,6 +1514,7 @@ impl PacketCodec {
                 frame.extend_from_slice(&ciphertext);
                 frame
             }
+            Some(PacketCipher::ChaCha(chacha)) => chacha.seal(seq, &length_bytes, &body)?,
             Some(cipher) => {
                 let key = mac_key
                     .ok_or_else(|| SshError::Protocol("missing outbound MAC key".to_string()))?;
@@ -1402,10 +1534,14 @@ impl PacketCodec {
     fn read_packet(&mut self, stream: &mut TcpStream) -> Result<Vec<u8>, SshError> {
         let seq = self.recv_seq;
         let first = read_exact_vec(stream, 4)?;
-        let mut length_plain = [0u8; 4];
-        length_plain.copy_from_slice(&first);
+        let mut encrypted_length = [0u8; 4];
+        encrypted_length.copy_from_slice(&first);
+        let mut length_plain = encrypted_length;
         match self.in_cipher.as_mut() {
             None | Some(PacketCipher::Gcm(_)) => {}
+            Some(PacketCipher::ChaCha(chacha)) => {
+                length_plain = chacha.decrypt_length(seq, &encrypted_length)?;
+            }
             Some(cipher) => cipher.apply_stream(&mut length_plain)?,
         }
         let packet_len = u32::from_be_bytes(length_plain) as usize;
@@ -1426,6 +1562,12 @@ impl PacketCodec {
                     ));
                 }
                 plaintext
+            }
+            Some(PacketCipher::ChaCha(chacha)) => {
+                let mut packet = read_exact_vec(stream, packet_len + CHACHA_TAG_LEN)?;
+                let tag_start = packet_len;
+                let tag = packet.split_off(tag_start);
+                chacha.open(seq, &encrypted_length, &packet, &tag)?
             }
             Some(cipher) => {
                 let mut body = read_exact_vec(stream, packet_len)?;
@@ -3288,6 +3430,131 @@ mod tests {
             b"next",
             "counter stayed in sync after tamper and success"
         );
+    }
+
+    #[test]
+    fn chacha20_poly1305_openssh_reference_vector_and_tamper_rejection() {
+        // Reference vector computed from OpenSSH's own
+        // cipher-chachapoly.c/chacha.c/poly1305.c: payload key bytes
+        // 0..32, length key bytes 32..64, sequence number 7.
+        let key = hex(
+            "8bbff6855fc102338c373e73aac0c914f076a905b2444a32eecaffea2b2becc5\
+             e9b7a7a5825a8249346ec1c28301cf394543fc7569887d76e168f37562ac0740",
+        );
+        assert_eq!(key.len(), CHACHA_KEY_LEN, "test key is 64 bytes");
+        let state = ChachaState::new(&key).expect("chacha state");
+        let length_plain = [0x00u8, 0x00, 0x00, 0x48];
+        let plaintext = hex(
+            "065e0000000000000000384c6f72656d20697073756d20646f6c6f722073697420616d65742c\
+             20636f6e73656374657475722061646970697363696e6720656c69744e43e804dc6c",
+        );
+        assert_eq!(plaintext.len(), 72, "reference body length");
+        let frame = state.seal(7, &length_plain, &plaintext).expect("seal");
+        let encrypted_length = hex("2c3ecce4");
+        let expected_ciphertext = hex(
+            "e4bd6a73475f6fd54d05f8ffab8cae1e66e0e79275ccb1c6aa14fd6372d21e3f\
+             41b19f114725c412875df59495a5c8f1936e08649d8a197af1e163e0abc8a965\
+             7c92e935634a7cc3",
+        );
+        let expected_tag = hex("e0f6eadb01f98c24c0069bc467c34496");
+        assert_eq!(&frame[..4], &encrypted_length[..], "encrypted length");
+        assert_eq!(
+            &frame[4..4 + plaintext.len()],
+            &expected_ciphertext[..],
+            "encrypted body"
+        );
+        assert_eq!(
+            &frame[4 + plaintext.len()..],
+            &expected_tag[..],
+            "Poly1305 tag"
+        );
+        assert_eq!(frame.len(), 4 + plaintext.len() + CHACHA_TAG_LEN);
+
+        let enc_len: [u8; 4] = frame[..4].try_into().expect("length");
+        assert_eq!(
+            state.decrypt_length(7, &enc_len).expect("length"),
+            length_plain,
+            "length decrypts"
+        );
+        let opened = state
+            .open(7, &enc_len, &expected_ciphertext, &expected_tag)
+            .expect("open");
+        assert_eq!(opened, plaintext, "reference plaintext round-trips");
+
+        // Tampered tag, ciphertext body, and encrypted length are all
+        // rejected.
+        let mut bad_tag = expected_tag.clone();
+        bad_tag[15] ^= 0x01;
+        let error = state
+            .open(7, &enc_len, &expected_ciphertext, &bad_tag)
+            .expect_err("tampered tag rejected");
+        assert!(error.to_string().contains("AEAD"), "{error}");
+        let mut bad_body = expected_ciphertext.clone();
+        bad_body[0] ^= 0x80;
+        assert!(
+            state.open(7, &enc_len, &bad_body, &expected_tag).is_err(),
+            "tampered ciphertext rejected"
+        );
+        assert!(
+            state
+                .open(8, &enc_len, &expected_ciphertext, &expected_tag)
+                .is_err(),
+            "wrong sequence number rejected"
+        );
+
+        // Packet framing round-trip through the codec plus tamper
+        // rejection on the receive path.
+        let kind = CipherKind::ChaCha20Poly1305;
+        assert!(kind.is_aead(), "chacha is an AEAD construction");
+        assert_eq!(kind.key_len(), 64);
+        assert_eq!(kind.iv_len(), 0);
+        let key = vec![0x5au8; kind.key_len()];
+        let iv: Vec<u8> = Vec::new();
+        let (mut sender, mut receiver) = socket_pair();
+        let mut outbound = PacketCodec::new();
+        let mut inbound = PacketCodec::new();
+        outbound
+            .install_out(kind, &key, &iv, [0u8; 32])
+            .expect("install out");
+        inbound
+            .install_in(kind, &key, &iv, [0u8; 32])
+            .expect("install in");
+        for message_index in 0..4u8 {
+            let message = vec![0x33 ^ message_index; 19 + usize::from(message_index) * 27];
+            let frame = outbound.encode_packet(&message).expect("encode");
+            assert!(
+                frame.len() >= 4 + 1 + CHACHA_TAG_LEN,
+                "chacha frame carries ciphertext and tag"
+            );
+            sender.write_all(&frame).expect("write");
+            sender.flush().expect("flush");
+            let decoded = inbound.read_packet(&mut receiver).expect("read");
+            assert_eq!(decoded, message, "chacha packet round-trips");
+        }
+        assert_eq!(outbound.send_seq, 4);
+        assert_eq!(inbound.recv_seq, 4);
+
+        // A tampered tag on the wire is rejected and does not advance
+        // the receive sequence number.
+        let mut outbound = PacketCodec::new();
+        outbound
+            .install_out(kind, &key, &iv, [0u8; 32])
+            .expect("install out");
+        let mut inbound = PacketCodec::new();
+        inbound
+            .install_in(kind, &key, &iv, [0u8; 32])
+            .expect("install in");
+        let (mut sender, mut receiver) = socket_pair();
+        let mut frame = outbound.encode_packet(b"tampered chacha").expect("encode");
+        let last = frame.len() - 1;
+        frame[last] ^= 0x01;
+        sender.write_all(&frame).expect("write");
+        sender.flush().expect("flush");
+        let error = inbound
+            .read_packet(&mut receiver)
+            .expect_err("AEAD rejects");
+        assert!(error.to_string().contains("AEAD"), "{error}");
+        assert_eq!(inbound.recv_seq, 0, "failed packet does not advance seq");
     }
 
     #[test]
