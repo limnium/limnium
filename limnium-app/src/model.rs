@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 
 use limnium_cli::config::{CloudSyncSchedule, DaemonConfig};
 use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
-use limnium_core::ai::{AiDuplicateReviewReport, AiTestReport};
+use limnium_core::ai::{AiAskReport, AiDuplicateReviewReport, AiTestReport};
 use limnium_core::cost::StorageClass;
 use limnium_core::dropbox::DropboxTransport;
 use limnium_core::duplicates::{DuplicatePolicy, DuplicateReport, SelectedCleanup};
@@ -2068,11 +2068,16 @@ pub struct AiConfigSetRequest {
     pub temperature: Option<f64>,
 }
 
-/// Advisory duplicate review over a live scan (`Request::AiDuplicates`).
-/// Defaults mirror the CLI/core review defaults.
+/// Advisory duplicate review over a live and/or vault snapshot scan
+/// (`Request::AiDuplicates`). Snapshot flags mirror `duplicates scan`;
+/// defaults mirror the CLI/core review defaults.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // independent request flags match the IPC shape
 pub struct AiDuplicatesRequest {
     pub paths: Vec<String>,
+    pub from_snapshots: bool,
+    pub include_snapshots: bool,
+    pub seqs: Vec<u64>,
     pub min_jaccard: f64,
     pub chunk_kb: Option<u32>,
     pub min_file_size: u64,
@@ -2091,6 +2096,9 @@ impl Default for AiDuplicatesRequest {
     fn default() -> Self {
         Self {
             paths: Vec::new(),
+            from_snapshots: false,
+            include_snapshots: false,
+            seqs: Vec::new(),
             min_jaccard: limnium_core::duplicates::DEFAULT_MIN_JACCARD,
             chunk_kb: None,
             min_file_size: 0,
@@ -2105,6 +2113,17 @@ impl Default for AiDuplicatesRequest {
             dry_run: false,
         }
     }
+}
+
+/// Read-only Q&A request (`Request::AiAsk`). Context is deterministic
+/// vault/space metadata only; file contents are never sent and nothing
+/// is mutated.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AiAskRequest {
+    pub question: String,
+    pub include_vault: bool,
+    pub path: Option<String>,
+    pub dry_run: bool,
 }
 
 /// Organize plan request (`Request::AiOrganizePlan`). Read-only: never
@@ -2412,8 +2431,15 @@ pub trait VaultClient {
         let _ = dry_run;
         None
     }
-    /// Advisory duplicate-cluster review over a live scan
-    /// (`Request::AiDuplicates`). Never deletes or moves files.
+    /// Read-only Q&A over deterministic vault/space metadata context
+    /// (`Request::AiAsk`). Never sends file contents and never mutates.
+    fn ai_ask(&self, request: &AiAskRequest) -> Option<Result<AiAskReport, String>> {
+        let _ = request;
+        None
+    }
+    /// Advisory duplicate-cluster review over a live and/or vault
+    /// snapshot scan (`Request::AiDuplicates`). Never deletes or moves
+    /// files.
     fn ai_review_duplicates(
         &self,
         request: &AiDuplicatesRequest,
@@ -2848,6 +2874,11 @@ impl VaultClient for MockClient {
 
     fn test_ai(&self, dry_run: bool) -> Option<Result<AiTestReport, String>> {
         let _ = dry_run;
+        None
+    }
+
+    fn ai_ask(&self, request: &AiAskRequest) -> Option<Result<AiAskReport, String>> {
+        let _ = request;
         None
     }
 

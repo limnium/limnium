@@ -8,10 +8,14 @@
 //! * The plan is validated against the scanned inventory and on-disk
 //!   state; only relative paths inside the canonical root are allowed,
 //!   and no destination may already exist or collide with a source.
+//! * Each move records the source file's SHA-256 content fingerprint
+//!   at plan time (the source contents are never sent to the model).
+//!   Apply re-hashes each source and refuses if it changed; older
+//!   plans without fingerprints keep the metadata checks only.
 //! * `plan_id` is a SHA-256 prefix over the canonical serialized plan
-//!   content (schema + canonical root + sorted moves); `apply` requires
-//!   an exact `--confirm <plan_id>` match and revalidates the plan and
-//!   filesystem before any move.
+//!   content (schema + canonical root + sorted moves, hashes included);
+//!   `apply` requires an exact `--confirm <plan_id>` match and
+//!   revalidates the plan and filesystem before any move.
 //! * A pre-organize vault snapshot is taken by default before the first
 //!   move. A journal at `<vault>/organize-<plan_id>.json` records
 //!   completed moves and created directories as they proceed.
@@ -21,11 +25,13 @@
 //!   removes only empty directories the plan itself created.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::ai::{self, AiClient, AiConfig, AiRequestPreview, AiUsage};
 use crate::error::{Result, VaultError};
@@ -240,6 +246,34 @@ pub struct InventoryFile {
     pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<String>,
+    /// Optional SHA-256 content fingerprint. `inventory_directory` leaves
+    /// this unset (the inventory scan reads metadata only and never file
+    /// contents); organize plans record a per-move fingerprint on
+    /// [`OrganizeMove::source_sha256`] at plan time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+}
+
+/// SHA-256 hex digest of one file's bytes (streamed with bounded
+/// memory). Used to record organize source content fingerprints at plan
+/// time and to revalidate them before apply.
+pub fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(out)
 }
 
 /// Deterministic bounded inventory of regular files under a root.
@@ -365,6 +399,7 @@ pub fn inventory_directory(root: &Path, max_files: usize) -> Result<DirectoryInv
                     path: rel,
                     size,
                     extension,
+                    source_sha256: None,
                 });
                 continue;
             }
@@ -401,6 +436,12 @@ pub struct OrganizeMove {
     pub to: String,
     #[serde(default)]
     pub reason: String,
+    /// SHA-256 hex of the source file's bytes recorded at plan time
+    /// (never sent to the model). Apply re-hashes the source and refuses
+    /// if it changed. `None` for older plans, which keep the
+    /// existence/type/absence checks only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
 }
 
 /// A validated, canonical organize plan. Building it never touches
@@ -500,7 +541,9 @@ struct OrganizePlanDigestInput<'a> {
 
 /// Canonical plan digest: the first [`ORGANIZE_PLAN_ID_HEX`] hex
 /// characters of SHA-256 over the serialized schema, canonical root
-/// path, and sorted moves.
+/// path, and sorted moves (including recorded source content
+/// fingerprints when present; `None` fingerprints serialize omitted so
+/// older plans keep their digest).
 pub fn organize_plan_digest(plan: &OrganizePlan) -> Result<String> {
     let input = OrganizePlanDigestInput {
         schema: plan.schema,
@@ -554,12 +597,23 @@ pub fn verify_organize_plan(plan: &OrganizePlan) -> Result<PathBuf> {
 }
 
 /// Validate the on-disk state for applying `plan`: every source is a
-/// regular non-symlink file under real directories, every destination
-/// is absent, and every existing destination ancestor is a real
-/// directory (never a symlink).
+/// regular non-symlink file under real directories, every recorded
+/// source content fingerprint still matches (plans without one are
+/// accepted with the metadata checks only), every destination is
+/// absent, and every existing destination ancestor is a real directory
+/// (never a symlink).
 pub fn validate_organize_filesystem(root: &Path, plan: &OrganizePlan) -> Result<()> {
     for item in &plan.moves {
         check_source_path(root, &item.from)?;
+        if let Some(expected) = &item.source_sha256 {
+            let actual = file_sha256(&root.join(&item.from))?;
+            if actual != *expected {
+                return Err(VaultError::InvalidInput(format!(
+                    "organize move source `{}` content changed since the plan was built (SHA-256 fingerprint mismatch; expected {expected}, found {actual}) — rebuild the plan",
+                    item.from
+                )));
+            }
+        }
         check_destination_path(root, &item.to)?;
     }
     Ok(())
@@ -673,7 +727,12 @@ pub fn build_organize_plan(
                 "moves[{index}].reason must not be empty"
             )));
         }
-        moves.push(OrganizeMove { from, to, reason });
+        moves.push(OrganizeMove {
+            from,
+            to,
+            reason,
+            source_sha256: None,
+        });
     }
     validate_move_set(&moves).map_err(|error| organize_error(invalid_message(error)))?;
     let inventory_paths: BTreeSet<&str> = inventory.files.iter().map(|f| f.path.as_str()).collect();
@@ -693,9 +752,13 @@ pub fn build_organize_plan(
     }
     moves.sort_by(|a, b| a.from.cmp(&b.from));
     let root_canon = validate_organize_root(root)?;
-    for item in &moves {
+    for item in &mut moves {
         check_source_path(&root_canon, &item.from)?;
         check_destination_path(&root_canon, &item.to)?;
+        let digest = file_sha256(&root_canon.join(&item.from)).map_err(|error| {
+            organize_error(format!("hashing source `{}` failed: {error}", item.from))
+        })?;
+        item.source_sha256 = Some(digest);
     }
     let mut plan = OrganizePlan {
         schema: ORGANIZE_PLAN_SCHEMA,
@@ -707,6 +770,8 @@ pub fn build_organize_plan(
             "plan only — no files were moved; review it, then run `limnium ai organize apply --plan <file> --confirm <plan_id>`"
                 .to_string(),
             "model-proposed moves are advisory; every move was validated against the scanned inventory (metadata only — file contents are never sent)"
+                .to_string(),
+            "source content fingerprints (SHA-256) were recorded per move and are re-checked at apply"
                 .to_string(),
         ],
     };
@@ -981,6 +1046,20 @@ fn execute_moves(
                     ));
                 }
                 Err(error) => return Err(format!("source `{}` is missing: {error}", item.from)),
+            }
+            if let Some(expected) = &item.source_sha256 {
+                match file_sha256(&from_abs) {
+                    Ok(actual) if actual == *expected => {}
+                    Ok(actual) => {
+                        return Err(format!(
+                            "source `{}` content changed since the plan was built (SHA-256 fingerprint mismatch; expected {expected}, found {actual}) — rebuild the plan",
+                            item.from
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(format!("hashing source `{}` failed: {error}", item.from));
+                    }
+                }
             }
             match fs::symlink_metadata(&to_abs) {
                 Ok(_) => {
@@ -1396,6 +1475,7 @@ mod tests {
                     from: from.to_string(),
                     to: to.to_string(),
                     reason: "unit test".to_string(),
+                    source_sha256: None,
                 })
                 .collect(),
             total_files: 0,

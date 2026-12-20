@@ -1506,13 +1506,18 @@ fn handle_ai_ask_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Repl
     }
 }
 
-/// Advisory duplicate review over a live scan (`limnium ai duplicates`).
-/// Read-only: scans live paths, sends cluster metadata only, and never
-/// deletes or moves files (Trust law).
+/// Advisory duplicate review over a live and/or vault snapshot scan
+/// (`limnium ai duplicates`). Read-only: scans live paths and/or vault
+/// snapshots, sends cluster metadata only, and never deletes or moves
+/// files (Trust law; snapshot members are immutable and suggestions
+/// remain advisory).
 #[allow(clippy::too_many_lines)]
 fn handle_ai_duplicates_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
     let Request::AiDuplicates {
         paths,
+        from_snapshots,
+        include_snapshots,
+        seqs,
         min_jaccard,
         chunk_kb,
         min_file_size,
@@ -1529,9 +1534,6 @@ fn handle_ai_duplicates_request(shared: &Arc<Mutex<Shared>>, request: &Request) 
     else {
         return Reply::err("internal: not an ai duplicates request");
     };
-    if paths.is_empty() {
-        return Reply::err("ai duplicates requires at least one --path <dir>");
-    }
     let opts = match duplicate_options_from_fields(
         *min_jaccard,
         *chunk_kb,
@@ -1546,9 +1548,33 @@ fn handle_ai_duplicates_request(shared: &Arc<Mutex<Shared>>, request: &Request) 
         Err(error) => return Reply::err(error),
     };
     let roots: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    let report = match limnium_core::duplicates::scan_live_duplicates(&roots, &opts) {
-        Ok(report) => report,
-        Err(error) => return Reply::err(error.to_string()),
+    let live_paths: Vec<PathBuf> = if *from_snapshots && !*include_snapshots {
+        Vec::new()
+    } else {
+        roots
+    };
+    let scan_vault = *from_snapshots || *include_snapshots || !seqs.is_empty();
+    if *from_snapshots && !*include_snapshots && !paths.is_empty() {
+        return Reply::err(
+            "--from-snapshots scans snapshots instead of live paths; drop --path or add --include-snapshots",
+        );
+    }
+    if live_paths.is_empty() && !scan_vault {
+        return Reply::err("ai duplicates requires at least one --path <dir> or --from-snapshots");
+    }
+    let report = if scan_vault {
+        match with_vault(shared, |vault| {
+            limnium_core::duplicates::scan_duplicates(Some(&*vault), &live_paths, seqs, &opts)
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(report) => report,
+            Err(reply) => return reply,
+        }
+    } else {
+        match limnium_core::duplicates::scan_duplicates(None, &live_paths, &[], &opts) {
+            Ok(report) => report,
+            Err(error) => return Reply::err(error.to_string()),
+        }
     };
     let vault_dir = match shared_vault_dir(shared) {
         Ok(dir) => dir,
@@ -5207,6 +5233,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn ai_duplicates_review_over_ipc_returns_advisory_suggestions() {
         let dir = temp_dir("ai-duplicates-ipc");
         let vault_dir = dir.join("vault");
@@ -5256,6 +5283,9 @@ mod tests {
         let dry = handle_request(
             &Request::AiDuplicates {
                 paths: vec![root.display().to_string()],
+                from_snapshots: false,
+                include_snapshots: false,
+                seqs: Vec::new(),
                 min_jaccard: limnium_core::duplicates::DEFAULT_MIN_JACCARD,
                 chunk_kb: Some(16),
                 min_file_size: 0,
@@ -5282,6 +5312,9 @@ mod tests {
         let live = handle_request(
             &Request::AiDuplicates {
                 paths: vec![root.display().to_string()],
+                from_snapshots: false,
+                include_snapshots: false,
+                seqs: Vec::new(),
                 min_jaccard: limnium_core::duplicates::DEFAULT_MIN_JACCARD,
                 chunk_kb: Some(16),
                 min_file_size: 0,
@@ -5312,6 +5345,214 @@ mod tests {
         assert_eq!(mock.request_count(), 1);
         // Nothing was deleted or moved.
         assert!(root.join("a.bin").exists() && root.join("copy/b.bin").exists());
+
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ai_duplicates_snapshot_only_review_over_ipc_is_advisory() {
+        let dir = temp_dir("ai-duplicates-snapshot-ipc");
+        let vault_dir = dir.join("vault");
+        let shared = test_shared(&vault_dir);
+        let mock = MockAi::start();
+        configure_mock_ai(&vault_dir, &shared, mock.endpoint());
+
+        let src = dir.join("src");
+        std::fs::create_dir_all(src.join("copy")).expect("src dirs");
+        let bytes: Vec<u8> = (0..120_000u32)
+            .map(|i| (i.wrapping_mul(17) % 251) as u8)
+            .collect();
+        std::fs::write(src.join("a.bin"), &bytes).expect("write a");
+        std::fs::write(src.join("copy/b.bin"), &bytes).expect("write b");
+        let vault_arc = vault_arc(&shared).expect("vault arc");
+        let snap = vault_arc
+            .lock()
+            .expect("vault lock")
+            .snapshot(&src, "snap-only", &limnium_core::SnapshotOptions::default())
+            .expect("snapshot");
+        assert_eq!(snap.seq, 1, "one snapshot");
+
+        let opts = duplicate_options_from_fields(
+            limnium_core::duplicates::DEFAULT_MIN_JACCARD,
+            Some(16),
+            0,
+            None,
+            &[],
+            false,
+            limnium_core::duplicates::DEFAULT_PERCEPTUAL_DISTANCE,
+            None,
+        )
+        .expect("duplicate options");
+        let scan = {
+            let guard = vault_arc.lock().expect("vault lock");
+            limnium_core::duplicates::scan_duplicates(Some(&*guard), &[], &[], &opts)
+                .expect("scan snapshots")
+        };
+        assert_eq!(scan.snapshots_scanned, vec![1], "snapshot scanned");
+        assert!(scan.roots.is_empty(), "no live roots scanned");
+        let cluster = scan.exact_clusters.first().expect("one exact cluster");
+        assert_eq!(cluster.members.len(), 2, "expected a two-member cluster");
+        assert!(
+            cluster.members.iter().all(|member| matches!(
+                member.origin,
+                limnium_core::duplicates::MemberOrigin::Snapshot { seq: 1, .. }
+            )),
+            "snapshot members only: {:?}",
+            cluster.members
+        );
+        let keep = cluster.members[0].path.clone();
+        let delete = cluster.members[1].path.clone();
+        mock.set_content(
+            &serde_json::json!({
+                "clusters": [{
+                    "id": cluster.id,
+                    "keep": [keep],
+                    "delete": [delete],
+                    "confidence": 0.9,
+                    "reason": "identical snapshot copies"
+                }]
+            })
+            .to_string(),
+        );
+
+        // Missing --path and snapshot flags is refused.
+        let missing = handle_request(
+            &Request::AiDuplicates {
+                paths: Vec::new(),
+                from_snapshots: false,
+                include_snapshots: false,
+                seqs: Vec::new(),
+                min_jaccard: limnium_core::duplicates::DEFAULT_MIN_JACCARD,
+                chunk_kb: Some(16),
+                min_file_size: 0,
+                max_file_size: None,
+                extensions: Vec::new(),
+                perceptual: false,
+                perceptual_max_distance: limnium_core::duplicates::DEFAULT_PERCEPTUAL_DISTANCE,
+                max_files: None,
+                max_clusters: 10,
+                max_members_per_cluster: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_MEMBERS,
+                max_prompt_bytes: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_PROMPT_BYTES,
+                dry_run: true,
+            },
+            &shared,
+        );
+        assert!(
+            !missing.ok,
+            "no paths and no snapshot flags fails: {missing:?}"
+        );
+        assert!(
+            missing.error.as_deref().unwrap_or("").contains("--path")
+                && missing
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("--from-snapshots"),
+            "{:?}",
+            missing.error
+        );
+
+        // Conflicting live path + snapshot-only flag is refused.
+        let conflict = handle_request(
+            &Request::AiDuplicates {
+                paths: vec![src.display().to_string()],
+                from_snapshots: true,
+                include_snapshots: false,
+                seqs: Vec::new(),
+                min_jaccard: limnium_core::duplicates::DEFAULT_MIN_JACCARD,
+                chunk_kb: Some(16),
+                min_file_size: 0,
+                max_file_size: None,
+                extensions: Vec::new(),
+                perceptual: false,
+                perceptual_max_distance: limnium_core::duplicates::DEFAULT_PERCEPTUAL_DISTANCE,
+                max_files: None,
+                max_clusters: 10,
+                max_members_per_cluster: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_MEMBERS,
+                max_prompt_bytes: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_PROMPT_BYTES,
+                dry_run: true,
+            },
+            &shared,
+        );
+        assert!(
+            !conflict.ok,
+            "snapshot-only plus --path is refused: {conflict:?}"
+        );
+
+        // Snapshot-only dry run uses the snapshot scan and sends nothing.
+        let dry = handle_request(
+            &Request::AiDuplicates {
+                paths: Vec::new(),
+                from_snapshots: true,
+                include_snapshots: false,
+                seqs: vec![1],
+                min_jaccard: limnium_core::duplicates::DEFAULT_MIN_JACCARD,
+                chunk_kb: Some(16),
+                min_file_size: 0,
+                max_file_size: None,
+                extensions: Vec::new(),
+                perceptual: false,
+                perceptual_max_distance: limnium_core::duplicates::DEFAULT_PERCEPTUAL_DISTANCE,
+                max_files: None,
+                max_clusters: 10,
+                max_members_per_cluster: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_MEMBERS,
+                max_prompt_bytes: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_PROMPT_BYTES,
+                dry_run: true,
+            },
+            &shared,
+        );
+        assert!(dry.ok, "{dry:?}");
+        let value = dry.result.expect("snapshot dry review");
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["sent"], false);
+        assert_eq!(value["clusters_sent"], 1, "{value}");
+        assert!(value["preview"].is_object(), "{value}");
+        assert_eq!(mock.request_count(), 0, "dry run sends nothing");
+
+        // Live snapshot-only review returns validated advisory suggestions.
+        let live = handle_request(
+            &Request::AiDuplicates {
+                paths: Vec::new(),
+                from_snapshots: true,
+                include_snapshots: false,
+                seqs: vec![1],
+                min_jaccard: limnium_core::duplicates::DEFAULT_MIN_JACCARD,
+                chunk_kb: Some(16),
+                min_file_size: 0,
+                max_file_size: None,
+                extensions: Vec::new(),
+                perceptual: false,
+                perceptual_max_distance: limnium_core::duplicates::DEFAULT_PERCEPTUAL_DISTANCE,
+                max_files: None,
+                max_clusters: 10,
+                max_members_per_cluster: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_MEMBERS,
+                max_prompt_bytes: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_PROMPT_BYTES,
+                dry_run: false,
+            },
+            &shared,
+        );
+        assert!(live.ok, "{live:?}");
+        let value = live.result.expect("snapshot live review");
+        assert_eq!(value["sent"], true);
+        let suggestions = value["suggestions"].as_array().expect("suggestions");
+        assert_eq!(suggestions.len(), 1, "{value}");
+        let suggestion = &suggestions[0];
+        assert_eq!(suggestion["cluster_id"], cluster.id);
+        assert_eq!(suggestion["trust"], "exact");
+        assert_eq!(suggestion["advisory"], true);
+        assert_eq!(mock.request_count(), 1);
+        // Snapshot members are immutable; live files and the vault stay intact.
+        assert!(
+            src.join("a.bin").exists() && src.join("copy/b.bin").exists(),
+            "snapshot review never deletes or moves files"
+        );
+        assert_eq!(
+            vault_arc.lock().expect("vault lock").snapshots().len(),
+            1,
+            "snapshot untouched"
+        );
 
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);

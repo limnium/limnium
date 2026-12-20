@@ -1,20 +1,22 @@
-//! Pure AI-assistant UI helpers (Settings → AI assistant, duplicate
-//! review, folder organizer) — no GPUI types, so everything here is
-//! unit-testable without a window.
+//! Pure AI-assistant UI helpers (Settings → AI assistant, read-only Q&A,
+//! duplicate review, folder organizer) — no GPUI types, so everything
+//! here is unit-testable without a window.
 //!
 //! The GUI never implements AI logic or filesystem mutations: it only
 //! assembles the same daemon IPC requests the CLI builds
-//! (`Request::AiConfigGet` / `AiConfigSet` / `AiTest` / `AiDuplicates` /
-//! `AiOrganizePlan` / `AiOrganizeApply` / `AiOrganizeUndo`) and formats
-//! their replies. Everything the assistant proposes is advisory: only
-//! exact content-hash duplicates are auto-selectable (and only through
-//! the confirmed cleanup flow), organize plans require the exact plan
-//! id to be typed before apply, and undo relies on the core journal.
+//! (`Request::AiConfigGet` / `AiConfigSet` / `AiTest` / `AiAsk` /
+//! `AiDuplicates` / `AiOrganizePlan` / `AiOrganizeApply` /
+//! `AiOrganizeUndo`) and formats their replies. Everything the assistant
+//! proposes is advisory: only exact content-hash duplicates are
+//! auto-selectable (and only through the confirmed cleanup flow),
+//! organize plans require the exact plan id to be typed before apply,
+//! and undo relies on the core journal.
 
 use std::fmt::Write as _;
 
 use limnium_core::ai::{
-    AiDuplicateReviewReport, AiDuplicateSuggestion, AiRequestPreview, AiTestReport, AiUsage,
+    AiAskReport, AiDuplicateReviewReport, AiDuplicateSuggestion, AiRequestPreview, AiTestReport,
+    AiUsage,
 };
 use limnium_core::organize::{
     OrganizeApplyReport, OrganizeApplyStatus, OrganizePlan, OrganizePlanReport, OrganizeUndoReport,
@@ -23,7 +25,7 @@ use limnium_core::organize::{
 
 use crate::geometry::fmt_bytes;
 use crate::model::{
-    AiConfigSetRequest, AiConfigView, AiDuplicatesRequest, AiOrganizeApplyRequest,
+    AiAskRequest, AiConfigSetRequest, AiConfigView, AiDuplicatesRequest, AiOrganizeApplyRequest,
     AiOrganizePlanRequest, DuplicatesScanRequest,
 };
 
@@ -32,6 +34,8 @@ use crate::model::{
 pub const MAX_MOVE_LINES: usize = 20;
 /// Maximum paths rendered per keep/delete list before summarizing.
 pub const MAX_PATH_LINES: usize = 8;
+/// Maximum answer characters rendered in the GUI Q&A panel.
+pub const MAX_ANSWER_CHARS: usize = 4_000;
 
 /// Honest offline/unavailable sentence.
 #[must_use]
@@ -414,25 +418,237 @@ pub fn bounded_paths(paths: &[String], max: usize) -> String {
     line
 }
 
-/// Build the live-scan duplicate review request from the existing scan
-/// form request. AI review only scans live folders (metadata only).
+// ---------------------------------------------------------------------------
+// Read-only Q&A (Ask) form + report formatting
+// ---------------------------------------------------------------------------
+
+/// Raw inputs of the Settings → AI assistant read-only Q&A panel.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AiAskForm {
+    pub question: String,
+    /// Include the deterministic vault status/latest-snapshot summary
+    /// (metadata only — never file contents).
+    pub include_vault: bool,
+    /// Optional live folder whose bounded space-scan summary is included.
+    pub path: String,
+}
+
+impl AiAskForm {
+    /// Build a `Request::AiAsk` from the form fields.
+    ///
+    /// # Errors
+    ///
+    /// Empty question or a question over `ASK_MAX_QUESTION_CHARS`.
+    pub fn build_request(&self, dry_run: bool) -> Result<AiAskRequest, String> {
+        let question = self.question.trim();
+        if question.is_empty() {
+            return Err("enter a question to ask the AI assistant".to_string());
+        }
+        let chars = question.chars().count();
+        if chars > limnium_core::ai::ASK_MAX_QUESTION_CHARS {
+            return Err(format!(
+                "question is too long ({chars} characters; max {})",
+                limnium_core::ai::ASK_MAX_QUESTION_CHARS
+            ));
+        }
+        let path = self.path.trim();
+        let path = if path.is_empty() {
+            None
+        } else {
+            Some(path.to_string())
+        };
+        Ok(AiAskRequest {
+            question: question.to_string(),
+            include_vault: self.include_vault,
+            path,
+            dry_run,
+        })
+    }
+}
+
+/// One text input in the Q&A panel (fixed order matches the focus-handle
+/// array).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiAskField {
+    Question,
+    Path,
+}
+
+impl AiAskField {
+    /// Every field in display order.
+    pub const ALL: [AiAskField; 2] = [AiAskField::Question, AiAskField::Path];
+
+    /// Index into the app's per-field focus handles.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            AiAskField::Question => 0,
+            AiAskField::Path => 1,
+        }
+    }
+
+    /// Short label above the input.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            AiAskField::Question => "QUESTION",
+            AiAskField::Path => "LIVE PATH (OPTIONAL)",
+        }
+    }
+
+    /// Placeholder shown when the input is empty.
+    #[must_use]
+    pub const fn placeholder(self) -> &'static str {
+        match self {
+            AiAskField::Question => "Ask about vault snapshots, sizes, or a folder's scan summary",
+            AiAskField::Path => "e.g. ~/Downloads (metadata summary only)",
+        }
+    }
+
+    /// Read the field from the form.
+    #[must_use]
+    pub fn get(self, form: &AiAskForm) -> &str {
+        match self {
+            AiAskField::Question => &form.question,
+            AiAskField::Path => &form.path,
+        }
+    }
+
+    /// Mutable access for the key handler.
+    pub fn get_mut(self, form: &mut AiAskForm) -> &mut String {
+        match self {
+            AiAskField::Question => &mut form.question,
+            AiAskField::Path => &mut form.path,
+        }
+    }
+}
+
+/// Bound an answer for display (`… (truncated, N chars total)` suffix
+/// when the answer exceeds `max` characters).
+#[must_use]
+pub fn bounded_answer(answer: &str, max: usize) -> String {
+    let total = answer.chars().count();
+    if total <= max {
+        return answer.to_string();
+    }
+    let mut out: String = answer.chars().take(max).collect();
+    let _ = write!(out, "… (truncated, {total} chars total)");
+    out
+}
+
+/// Honest state sentence for a Q&A reply.
+#[must_use]
+pub fn ask_state_line(report: &AiAskReport) -> String {
+    if report.dry_run {
+        "dry run — no request was sent; nothing was changed".to_string()
+    } else if !report.sent {
+        "no answer was requested; nothing was changed".to_string()
+    } else {
+        "read-only answer — advisory only; nothing was changed".to_string()
+    }
+}
+
+/// Context provenance sentence (metadata only, never file contents).
+#[must_use]
+pub fn ask_context_line(report: &AiAskReport) -> String {
+    if !report.context_included {
+        return "context: none — the question alone was sent (no vault or folder metadata)"
+            .to_string();
+    }
+    let sources = if report.context_sources.is_empty() {
+        "(none)".to_string()
+    } else {
+        report.context_sources.join(", ")
+    };
+    let digest = report.context_digest.as_deref().unwrap_or("none");
+    format!(
+        "context: {} bytes from {sources} · digest {digest} (metadata only — file contents are never sent)",
+        report.context_bytes
+    )
+}
+
+/// Preview sentence for a dry-run Q&A reply.
+#[must_use]
+pub fn ask_preview_line(report: &AiAskReport) -> Option<String> {
+    report
+        .preview
+        .as_ref()
+        .map(|preview| format!("would send: {}", preview_line(preview)))
+}
+
+/// Headline for a Q&A reply.
+#[must_use]
+pub fn ask_headline(report: &AiAskReport) -> String {
+    let state = if report.dry_run {
+        "dry run — no request sent"
+    } else if report.sent {
+        "answered (read-only)"
+    } else {
+        "nothing sent"
+    };
+    format!(
+        "AI ask ({state}) · model {} · context {} bytes",
+        report.model, report.context_bytes
+    )
+}
+
+/// Full Q&A report as plain lines (headline, state, context, preview or
+/// bounded answer, usage/cost, notes).
+#[must_use]
+pub fn ask_report_lines(report: &AiAskReport) -> Vec<String> {
+    let mut lines = vec![
+        ask_headline(report),
+        ask_state_line(report),
+        ask_context_line(report),
+    ];
+    if !report.question.trim().is_empty() {
+        lines.push(format!("question: {}", report.question));
+    }
+    if let Some(preview) = ask_preview_line(report) {
+        lines.push(preview);
+    }
+    if !report.dry_run && report.sent {
+        lines.push(format!(
+            "answer: {}",
+            bounded_answer(&report.answer, MAX_ANSWER_CHARS)
+        ));
+        lines.push(usage_line(&report.usage, report.estimated_cost_usd));
+    }
+    lines.extend(report.notes.iter().cloned());
+    lines
+}
+
+/// Build a duplicate review request from the existing scan form request
+/// (live folders, vault snapshots, or both — mirrors `duplicates scan`).
+/// Only metadata is sent; snapshot members stay immutable and
+/// suggestions are advisory.
 ///
 /// # Errors
 ///
-/// When the scan request has no live paths (snapshot-only scans cannot
-/// be reviewed over the live scanner).
+/// When the scan request has neither live paths nor snapshot settings,
+/// or when snapshot-only mode conflicts with live paths.
 pub fn build_ai_review_request(
     scan: &DuplicatesScanRequest,
     dry_run: bool,
 ) -> Result<AiDuplicatesRequest, String> {
-    if scan.paths.is_empty() {
+    let scan_vault = scan.from_snapshots || scan.include_snapshots || !scan.seqs.is_empty();
+    if scan.from_snapshots && !scan.include_snapshots && !scan.paths.is_empty() {
         return Err(
-            "AI duplicate review scans live folders only — enter at least one live folder path"
+            "--from-snapshots scans snapshots instead of live paths; drop --path or add --include-snapshots"
+                .to_string(),
+        );
+    }
+    if scan.paths.is_empty() && !scan_vault {
+        return Err(
+            "AI duplicate review needs at least one live folder path or snapshot scan settings (--from-snapshots)"
                 .to_string(),
         );
     }
     Ok(AiDuplicatesRequest {
         paths: scan.paths.clone(),
+        from_snapshots: scan.from_snapshots,
+        include_snapshots: scan.include_snapshots,
+        seqs: scan.seqs.clone(),
         min_jaccard: scan.min_jaccard,
         chunk_kb: scan.chunk_kb,
         min_file_size: scan.min_file_size,
@@ -968,11 +1184,13 @@ mod tests {
                     from: "a.txt".to_string(),
                     to: "docs/a.txt".to_string(),
                     reason: "document".to_string(),
+                    source_sha256: None,
                 },
                 OrganizeMove {
                     from: "b.txt".to_string(),
                     to: "docs/b.txt".to_string(),
                     reason: "document".to_string(),
+                    source_sha256: None,
                 },
             ],
             total_files: 2,
@@ -1134,17 +1352,44 @@ mod tests {
     }
 
     #[test]
-    fn ai_review_request_requires_live_paths_and_copies_filters() {
-        let snapshot_only = DuplicatesScanRequest {
+    fn ai_review_request_copies_live_and_snapshot_scan_settings() {
+        let empty = DuplicatesScanRequest::default();
+        let error =
+            build_ai_review_request(&empty, true).expect_err("empty scan cannot be AI-reviewed");
+        assert!(
+            error.contains("at least one live folder path or snapshot"),
+            "{error}"
+        );
+
+        let conflicting = DuplicatesScanRequest {
+            paths: vec!["/tmp/live".to_string()],
             from_snapshots: true,
             ..DuplicatesScanRequest::default()
         };
-        let error = build_ai_review_request(&snapshot_only, true)
-            .expect_err("snapshot-only scan cannot be AI-reviewed");
-        assert!(error.contains("live folders only"), "{error}");
+        let conflict = build_ai_review_request(&conflicting, true)
+            .expect_err("from_snapshots with live paths is rejected");
+        assert!(conflict.contains("--from-snapshots"), "{conflict}");
+
+        let snapshot_only = DuplicatesScanRequest {
+            from_snapshots: true,
+            seqs: vec![2, 3],
+            ..DuplicatesScanRequest::default()
+        };
+        let snapshot_request = build_ai_review_request(&snapshot_only, true)
+            .expect("snapshot-only scan can be AI-reviewed");
+        assert!(
+            snapshot_request.paths.is_empty(),
+            "snapshot-only scan carries no live paths"
+        );
+        assert!(snapshot_request.from_snapshots);
+        assert!(!snapshot_request.include_snapshots);
+        assert_eq!(snapshot_request.seqs, vec![2, 3]);
+        assert!(snapshot_request.dry_run);
 
         let scan = DuplicatesScanRequest {
             paths: vec!["/tmp/live".to_string()],
+            include_snapshots: true,
+            seqs: vec![7],
             min_jaccard: 0.4,
             chunk_kb: Some(16),
             min_file_size: 1000,
@@ -1157,6 +1402,9 @@ mod tests {
         };
         let request = build_ai_review_request(&scan, true).expect("live scan");
         assert_eq!(request.paths, vec!["/tmp/live".to_string()]);
+        assert!(!request.from_snapshots);
+        assert!(request.include_snapshots);
+        assert_eq!(request.seqs, vec![7]);
         assert!(
             (request.min_jaccard - 0.4).abs() < f64::EPSILON,
             "min_jaccard copied: {}",
@@ -1171,6 +1419,111 @@ mod tests {
         assert_eq!(request.max_files, Some(50));
         assert_eq!(request.max_clusters, DEFAULT_DUPLICATE_REVIEW_CLUSTERS);
         assert!(request.dry_run);
+    }
+
+    #[test]
+    fn ask_form_builds_request_and_formats_bounded_read_only_report() {
+        let mut form = AiAskForm::default();
+        assert!(!form.include_vault, "vault context is opt-in");
+        let empty = form
+            .build_request(true)
+            .expect_err("empty question is refused");
+        assert!(empty.contains("enter a question"), "{empty}");
+
+        form.question = "  how many snapshots?  ".to_string();
+        form.include_vault = true;
+        form.path = "  /tmp/space  ".to_string();
+        let request = form.build_request(true).expect("valid ask");
+        assert_eq!(request.question, "how many snapshots?");
+        assert!(request.include_vault);
+        assert_eq!(request.path.as_deref(), Some("/tmp/space"));
+        assert!(request.dry_run);
+
+        form.path = "   ".to_string();
+        let no_path = form.build_request(false).expect("blank path omitted");
+        assert!(no_path.path.is_none(), "blank path is omitted");
+        assert!(!no_path.dry_run);
+
+        form.question = "x".repeat(limnium_core::ai::ASK_MAX_QUESTION_CHARS + 1);
+        let too_long = form
+            .build_request(true)
+            .expect_err("over-long question refused");
+        assert!(too_long.contains("too long"), "{too_long}");
+
+        let dry = AiAskReport {
+            schema: 1,
+            dry_run: true,
+            sent: false,
+            endpoint: "http://127.0.0.1:1/v1".to_string(),
+            model: "mock".to_string(),
+            prompt_digest: "digest".to_string(),
+            question: "how many snapshots?".to_string(),
+            context_included: true,
+            context_bytes: 128,
+            context_digest: Some("ctxdigest".to_string()),
+            context_sources: vec!["vault".to_string()],
+            preview: Some(AiRequestPreview {
+                purpose: "ask".to_string(),
+                endpoint: "http://127.0.0.1:1/v1".to_string(),
+                model: "mock".to_string(),
+                authorization: "none".to_string(),
+                api_key_ref: None,
+                json_mode: false,
+                temperature: 0.0,
+                max_output_tokens: 1024,
+                system_chars: 10,
+                user_chars: 20,
+                total_prompt_chars: 30,
+                request_bytes: 100,
+                prompt_digest: "digest".to_string(),
+            }),
+            usage: AiUsage::default(),
+            estimated_cost_usd: None,
+            answer: String::new(),
+            notes: vec!["dry run: no request sent".to_string()],
+        };
+        let dry_lines = ask_report_lines(&dry).join("\n");
+        assert!(dry_lines.contains("AI ask (dry run"), "{dry_lines}");
+        assert!(dry_lines.contains("no request was sent"), "{dry_lines}");
+        assert!(dry_lines.contains("would send:"), "{dry_lines}");
+        assert!(dry_lines.contains("vault"), "{dry_lines}");
+        assert!(dry_lines.contains("metadata only"), "{dry_lines}");
+
+        let long_answer = "a".repeat(MAX_ANSWER_CHARS + 100);
+        let live = AiAskReport {
+            dry_run: false,
+            sent: true,
+            context_included: false,
+            context_bytes: 0,
+            context_digest: None,
+            context_sources: Vec::new(),
+            preview: None,
+            usage: AiUsage {
+                prompt_tokens: Some(5),
+                completion_tokens: Some(7),
+                total_tokens: Some(12),
+            },
+            estimated_cost_usd: Some(0.0025),
+            answer: long_answer,
+            notes: vec!["advisory only".to_string()],
+            ..dry
+        };
+        let live_lines = ask_report_lines(&live);
+        let joined = live_lines.join("\n");
+        assert!(joined.contains("read-only answer"), "{joined}");
+        assert!(joined.contains("nothing was changed"), "{joined}");
+        assert!(joined.contains("context: none"), "{joined}");
+        assert!(
+            joined.contains("truncated, 4100 chars total"),
+            "answer preview bounded: {joined}"
+        );
+        assert!(joined.contains("total 12"), "{joined}");
+        assert!(joined.contains("estimated cost $0.0025"), "{joined}");
+        assert!(joined.contains("advisory only"), "{joined}");
+        assert!(
+            bounded_answer("short", 10) == "short",
+            "short answers unchanged"
+        );
     }
 
     #[test]
@@ -1318,6 +1671,7 @@ mod tests {
                     from: format!("f{i:02}.txt"),
                     to: format!("docs/f{i:02}.txt"),
                     reason: "collect".to_string(),
+                    source_sha256: None,
                 })
                 .collect(),
             total_files: 25,

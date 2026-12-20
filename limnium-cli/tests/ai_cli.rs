@@ -974,6 +974,192 @@ fn ai_duplicates_dry_run_review_and_review_out() {
     );
 }
 
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ai_duplicates_snapshot_scan_review_and_flag_validation() {
+    let work = Work::new("duplicates-snapshots");
+    let vault = work.join("vault");
+    let src = work.join("src");
+    let content = b"SNAP-AI-DUPLICATE-CONTENT-MARKER-0123456789".repeat(4_000);
+    write(&src.join("one.bin"), &content);
+    write(&src.join("nested/two.bin"), &content);
+    write(&src.join("unique.bin"), &doc_bytes(9, 40_000));
+    assert_ok(&run_in(&vault, &["--json", "init"]), "init");
+    assert_ok(
+        &run_in(&vault, &["--json", "backup", path_str(&src)]),
+        "backup",
+    );
+    let mock = Mock::start();
+    configure_ai(&vault, &mock, true);
+
+    // Missing both --path and snapshot flags is a clear error, no network.
+    let (_err, missing) = error_json(
+        &vault,
+        &["--json", "ai", "duplicates"],
+        "no path or snapshot flags",
+    );
+    let missing_text = missing["error"].as_str().unwrap_or("");
+    assert!(
+        missing_text.contains("--path") && missing_text.contains("--from-snapshots"),
+        "{missing}"
+    );
+
+    // Snapshot-only flag combined with a live --path is refused.
+    let live = work.join("live");
+    write(&live.join("copy.bin"), &content);
+    let (_err, conflict) = error_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "duplicates",
+            "--path",
+            path_str(&live),
+            "--from-snapshots",
+        ],
+        "conflicting snapshot flag and path",
+    );
+    assert!(
+        conflict["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--from-snapshots"),
+        "{conflict}"
+    );
+
+    // Discover the snapshot-only cluster with the existing scan command.
+    let scan = ok_json(
+        &vault,
+        &[
+            "--json",
+            "duplicates",
+            "scan",
+            "--from-snapshots",
+            "--seq",
+            "1",
+            "--no-perceptual",
+        ],
+        "snapshot duplicates scan",
+    );
+    assert_eq!(scan["snapshots_scanned"], serde_json::json!([1]));
+    let cluster = &scan["exact_clusters"][0];
+    let cluster_id = cluster["id"].as_str().expect("cluster id").to_string();
+    let members: Vec<String> = cluster["members"]
+        .as_array()
+        .expect("members")
+        .iter()
+        .map(|member| member["path"].as_str().expect("path").to_string())
+        .collect();
+    assert_eq!(members.len(), 2, "two exact snapshot copies");
+    for member in cluster["members"].as_array().expect("members") {
+        assert_eq!(member["origin"]["kind"].as_str(), Some("snapshot"));
+        assert_eq!(member["origin"]["seq"].as_u64(), Some(1));
+    }
+
+    // Dry run previews the snapshot cluster and sends nothing.
+    let dry = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "duplicates",
+            "--from-snapshots",
+            "--seq",
+            "1",
+            "--no-perceptual",
+            "--dry-run",
+        ],
+        "snapshot review dry run",
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["sent"], false);
+    assert_eq!(dry["clusters_in_scan"], 1, "{dry}");
+    assert_eq!(dry["clusters_sent"], 1, "{dry}");
+    assert!(dry["preview"].is_object(), "{dry}");
+    assert_eq!(mock.count(), 0, "dry run sends nothing");
+
+    // Live folders plus --include-snapshots also previews (no network).
+    let combined = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "duplicates",
+            "--path",
+            path_str(&live),
+            "--include-snapshots",
+            "--seq",
+            "1",
+            "--no-perceptual",
+            "--dry-run",
+        ],
+        "combined live+snapshot review dry run",
+    );
+    assert_eq!(combined["dry_run"], true);
+    assert_eq!(combined["sent"], false);
+    assert!(combined["preview"].is_object(), "{combined}");
+    assert!(
+        combined["clusters_in_scan"].as_u64().unwrap_or(0) >= 1,
+        "combined scan sees at least one cluster: {combined}"
+    );
+    assert_eq!(mock.count(), 0, "dry run sends nothing");
+
+    // Valid reply: snapshot review stays advisory and writes --review-out.
+    let response = serde_json::json!({
+        "clusters": [{
+            "id": cluster_id,
+            "keep": [members[0]],
+            "delete": [members[1]],
+            "confidence": 0.9,
+            "reason": "byte-identical snapshot copies"
+        }]
+    });
+    mock.set_content(&response.to_string());
+    let review_out = work.join("snapshot-review.json");
+    let review = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "duplicates",
+            "--from-snapshots",
+            "--seq",
+            "1",
+            "--no-perceptual",
+            "--review-out",
+            path_str(&review_out),
+        ],
+        "snapshot review live",
+    );
+    assert_eq!(review["sent"], true, "{review}");
+    assert_eq!(review["clusters_sent"], 1, "{review}");
+    let suggestions = review["suggestions"].as_array().expect("suggestions");
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0]["cluster_id"], cluster_id.as_str());
+    assert_eq!(suggestions[0]["trust"], "exact");
+    assert_eq!(suggestions[0]["advisory"], true);
+    assert_eq!(mock.count(), 1);
+    assert!(review_out.is_file(), "--review-out written");
+    let request = mock.requests().pop().expect("request");
+    assert!(
+        request.body_text.contains("snapshot:1"),
+        "snapshot origin in prompt"
+    );
+    assert!(
+        !request
+            .body_text
+            .contains("SNAP-AI-DUPLICATE-CONTENT-MARKER"),
+        "file contents never sent"
+    );
+    // Snapshot members are immutable; live files and the snapshot stay.
+    assert!(
+        src.join("one.bin").exists() && live.join("copy.bin").exists(),
+        "snapshot review never deletes or moves files"
+    );
+    let snapshots = ok_json(&vault, &["--json", "snapshots"], "snapshots after review");
+    assert_eq!(snapshots.as_array().map(Vec::len), Some(1));
+}
+
 // ---------------------------------------------------------------------------
 // Organizer
 // ---------------------------------------------------------------------------
@@ -1045,6 +1231,11 @@ fn ai_organize_plan_apply_undo_roundtrip_cli() {
     assert_eq!(plan_id.len(), 16, "16-hex plan id: {plan_id}");
     assert_eq!(plan["schema"], 1);
     assert_eq!(plan["moves"][0]["from"], "a.txt", "moves sorted by from");
+    assert_eq!(
+        plan["moves"][0]["source_sha256"].as_str().map(str::len),
+        Some(64),
+        "plan records source content fingerprint: {plan}"
+    );
     assert!(plan_path.is_file(), "plan file written");
     let written_plan: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&plan_path).expect("plan file")).expect("json");
@@ -1118,6 +1309,32 @@ fn ai_organize_plan_apply_undo_roundtrip_cli() {
         "{tamper_error}"
     );
     assert!(root.join("a.txt").is_file(), "tampered plan moved nothing");
+
+    // Source content changed after the plan was built is refused.
+    write(&root.join("a.txt"), b"alpha modified after plan");
+    let (_err, changed) = error_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "organize",
+            "apply",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            &plan_id,
+        ],
+        "changed source content",
+    );
+    assert!(
+        changed["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("content changed"),
+        "{changed}"
+    );
+    assert!(root.join("a.txt").is_file(), "changed source moved nothing");
+    write(&root.join("a.txt"), b"alpha");
 
     // Confirmed apply: backup snapshot + journal + moves.
     let applied = ok_json(
@@ -1425,7 +1642,14 @@ fn ai_daemon_cli_parity_config_test_ask_duplicates_and_organize() {
     let vault = work.join("vault");
     let src = work.join("src");
     write(&src.join("keep.txt"), b"keep me");
+    let snap_content = b"DAEMON-AI-SNAPSHOT-MARKER".repeat(4_000);
+    write(&src.join("snap_one.bin"), &snap_content);
+    write(&src.join("snap_two.bin"), &snap_content);
     assert_ok(&run_in(&vault, &["--json", "init"]), "init");
+    assert_ok(
+        &run_in(&vault, &["--json", "backup", path_str(&src)]),
+        "backup",
+    );
     let _daemon = start_ai_daemon(&vault, &src);
     let mock = Mock::start();
 
@@ -1579,6 +1803,74 @@ fn ai_daemon_cli_parity_config_test_ask_duplicates_and_organize() {
     assert!(
         live_dir.join("one.bin").exists() && live_dir.join("nested/two.bin").exists(),
         "advisory review never deletes or moves files"
+    );
+
+    // Snapshot-only duplicate review over IPC (mirrors duplicates scan flags).
+    let snapshot_scan = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "duplicates",
+            "scan",
+            "--from-snapshots",
+            "--seq",
+            "1",
+            "--no-perceptual",
+        ],
+        "daemon snapshot duplicates scan",
+    );
+    let snap_cluster = &snapshot_scan["exact_clusters"][0];
+    let snap_cluster_id = snap_cluster["id"].as_str().expect("cluster id").to_string();
+    let snap_members: Vec<String> = snap_cluster["members"]
+        .as_array()
+        .expect("members")
+        .iter()
+        .map(|member| member["path"].as_str().expect("path").to_string())
+        .collect();
+    assert_eq!(snap_members.len(), 2, "two exact snapshot copies");
+    mock.set_content(
+        &serde_json::json!({
+            "clusters": [{
+                "id": snap_cluster_id,
+                "keep": [snap_members[0]],
+                "delete": [snap_members[1]],
+                "confidence": 0.93,
+                "reason": "byte-identical snapshot copies"
+            }]
+        })
+        .to_string(),
+    );
+    let snap_review_out = work.join("daemon-snapshot-review.json");
+    let snap_review = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "duplicates",
+            "--from-snapshots",
+            "--seq",
+            "1",
+            "--no-perceptual",
+            "--review-out",
+            path_str(&snap_review_out),
+        ],
+        "daemon ai duplicates snapshots",
+    );
+    assert_eq!(snap_review["sent"], true, "{snap_review}");
+    let snap_suggestions = snap_review["suggestions"].as_array().expect("suggestions");
+    assert_eq!(snap_suggestions.len(), 1);
+    assert_eq!(snap_suggestions[0]["cluster_id"], snap_cluster_id.as_str());
+    assert_eq!(snap_suggestions[0]["trust"], "exact");
+    assert_eq!(snap_suggestions[0]["advisory"], true);
+    assert!(
+        snap_review_out.is_file(),
+        "--review-out written from daemon snapshot review reply"
+    );
+    assert!(
+        src.join("snap_one.bin").exists() && src.join("snap_two.bin").exists(),
+        "snapshot review never deletes or moves files"
     );
 
     // Organize plan dry run with --plan-out: note parity, no file written.
