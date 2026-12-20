@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, UNIX_EPOCH};
 
-use aes::{Aes128, Aes256};
+use aes::{Aes128, Aes192, Aes256};
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit};
 use base64::Engine as _;
@@ -38,12 +38,14 @@ use rsa::sha2::{Sha256 as RsaSha256, Sha512 as RsaSha512};
 use rsa::traits::PublicKeyParts as _;
 use rsa::BoxedUint;
 use sha1::Sha1;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
 type Aes128Ctr = Ctr128BE<Aes128>;
+type Aes192Ctr = Ctr128BE<Aes192>;
 type Aes256Ctr = Ctr128BE<Aes256>;
 type HmacSha256 = Hmac<Sha256>;
+type HmacSha512 = Hmac<Sha512>;
 type HmacSha1 = Hmac<Sha1>;
 type MockResult<T> = Result<T, String>;
 
@@ -135,6 +137,7 @@ pub struct MockSftpConfig {
     pub host_key: MockHostKey,
     pub host_key_algorithms: Vec<String>,
     pub ciphers: Vec<String>,
+    pub macs: Vec<String>,
     pub server_sig_algs: Option<Vec<String>>,
     pub sftp_extensions: bool,
     pub direct_tcpip_allowed: bool,
@@ -150,6 +153,7 @@ impl Default for MockSftpConfig {
             host_key: MockHostKey::Ed25519,
             host_key_algorithms: Vec::new(),
             ciphers: vec!["aes128-ctr".to_string()],
+            macs: vec!["hmac-sha2-256".to_string()],
             server_sig_algs: None,
             sftp_extensions: true,
             direct_tcpip_allowed: false,
@@ -388,6 +392,7 @@ struct MockSftpState {
     auth_methods: BTreeMap<String, u64>,
     auth_algorithms: BTreeMap<String, u64>,
     negotiated_ciphers: BTreeMap<String, u64>,
+    negotiated_macs: BTreeMap<String, u64>,
     operations: BTreeMap<String, u64>,
     fail_next_writes: u32,
 }
@@ -436,6 +441,7 @@ impl MockSftp {
             auth_methods: BTreeMap::new(),
             auth_algorithms: BTreeMap::new(),
             negotiated_ciphers: BTreeMap::new(),
+            negotiated_macs: BTreeMap::new(),
             operations: BTreeMap::new(),
             fail_next_writes: 0,
         }));
@@ -540,6 +546,7 @@ impl MockSftp {
         state.auth_methods.clear();
         state.auth_algorithms.clear();
         state.negotiated_ciphers.clear();
+        state.negotiated_macs.clear();
         state.operations.clear();
     }
 
@@ -567,6 +574,14 @@ impl MockSftp {
         self.state_lock()
             .negotiated_ciphers
             .get(cipher)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn negotiated_mac_count(&self, mac: &str) -> u64 {
+        self.state_lock()
+            .negotiated_macs
+            .get(mac)
             .copied()
             .unwrap_or(0)
     }
@@ -756,6 +771,7 @@ impl MockChacha {
 #[allow(clippy::large_enum_variant)]
 enum MockCipher {
     Aes128Ctr(Aes128Ctr),
+    Aes192Ctr(Aes192Ctr),
     Aes256Ctr(Aes256Ctr),
     Gcm(MockGcm),
     ChaCha(MockChacha),
@@ -765,6 +781,7 @@ impl MockCipher {
     fn key_iv_len(name: &str) -> MockResult<(usize, usize)> {
         match name {
             "aes128-ctr" => Ok((16, 16)),
+            "aes192-ctr" => Ok((24, 16)),
             "aes256-ctr" => Ok((32, 16)),
             "aes128-gcm@openssh.com" => Ok((16, 12)),
             "aes256-gcm@openssh.com" => Ok((32, 12)),
@@ -778,6 +795,9 @@ impl MockCipher {
             "aes128-ctr" => Aes128Ctr::new_from_slices(key, iv)
                 .map(Self::Aes128Ctr)
                 .map_err(|_| "bad aes128-ctr key/iv".to_string()),
+            "aes192-ctr" => Aes192Ctr::new_from_slices(key, iv)
+                .map(Self::Aes192Ctr)
+                .map_err(|_| "bad aes192-ctr key/iv".to_string()),
             "aes256-ctr" => Aes256Ctr::new_from_slices(key, iv)
                 .map(Self::Aes256Ctr)
                 .map_err(|_| "bad aes256-ctr key/iv".to_string()),
@@ -795,11 +815,79 @@ impl MockCipher {
                 cipher.apply_keystream(buf);
                 Ok(())
             }
+            Self::Aes192Ctr(cipher) => {
+                cipher.apply_keystream(buf);
+                Ok(())
+            }
             Self::Aes256Ctr(cipher) => {
                 cipher.apply_keystream(buf);
                 Ok(())
             }
             Self::Gcm(_) | Self::ChaCha(_) => Err("stream op on AEAD cipher".to_string()),
+        }
+    }
+
+    fn is_aead(&self) -> bool {
+        matches!(self, Self::Gcm(_) | Self::ChaCha(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MockMacKind {
+    Sha256,
+    Sha512,
+    Sha256Etm,
+    Sha512Etm,
+}
+
+impl MockMacKind {
+    fn from_name(name: &str) -> MockResult<Self> {
+        match name {
+            "hmac-sha2-256" => Ok(Self::Sha256),
+            "hmac-sha2-512" => Ok(Self::Sha512),
+            "hmac-sha2-256-etm@openssh.com" => Ok(Self::Sha256Etm),
+            "hmac-sha2-512-etm@openssh.com" => Ok(Self::Sha512Etm),
+            other => Err(format!("unsupported mock MAC {other}")),
+        }
+    }
+
+    fn key_len(self) -> usize {
+        match self {
+            Self::Sha256 | Self::Sha256Etm => 32,
+            Self::Sha512 | Self::Sha512Etm => 64,
+        }
+    }
+
+    fn mac_len(self) -> usize {
+        self.key_len()
+    }
+
+    fn is_etm(self) -> bool {
+        matches!(self, Self::Sha256Etm | Self::Sha512Etm)
+    }
+}
+
+#[derive(Clone)]
+struct MockMac {
+    kind: MockMacKind,
+    key: Vec<u8>,
+}
+
+fn mock_mac(key: &[u8], kind: MockMacKind, seq: u32, packet: &[u8]) -> MockResult<Vec<u8>> {
+    match kind {
+        MockMacKind::Sha256 | MockMacKind::Sha256Etm => {
+            let mut mac =
+                <HmacSha256 as Mac>::new_from_slice(key).map_err(|_| "bad HMAC key".to_string())?;
+            mac.update(&seq.to_be_bytes());
+            mac.update(packet);
+            Ok(mac.finalize().into_bytes().to_vec())
+        }
+        MockMacKind::Sha512 | MockMacKind::Sha512Etm => {
+            let mut mac =
+                <HmacSha512 as Mac>::new_from_slice(key).map_err(|_| "bad HMAC key".to_string())?;
+            mac.update(&seq.to_be_bytes());
+            mac.update(packet);
+            Ok(mac.finalize().into_bytes().to_vec())
         }
     }
 }
@@ -809,8 +897,8 @@ struct ServerCodec {
     recv_seq: u32,
     out_cipher: Option<MockCipher>,
     in_cipher: Option<MockCipher>,
-    out_mac: Option<[u8; 32]>,
-    in_mac: Option<[u8; 32]>,
+    out_mac: Option<MockMac>,
+    in_mac: Option<MockMac>,
 }
 
 impl ServerCodec {
@@ -825,22 +913,11 @@ impl ServerCodec {
         }
     }
 
-    fn derive_mac(key: &[u8; 32], seq: u32, packet: &[u8]) -> MockResult<[u8; 32]> {
-        let mut mac =
-            <HmacSha256 as Mac>::new_from_slice(key).map_err(|_| "bad HMAC key".to_string())?;
-        mac.update(&seq.to_be_bytes());
-        mac.update(packet);
-        let digest = mac.finalize().into_bytes();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&digest);
-        Ok(out)
-    }
-
     fn write_packet(&mut self, stream: &mut TcpStream, payload: &[u8]) -> MockResult<()> {
         write_mock_packet(
             &mut self.send_seq,
             &mut self.out_cipher,
-            self.out_mac,
+            self.out_mac.as_ref(),
             stream,
             payload,
         )
@@ -848,6 +925,8 @@ impl ServerCodec {
 
     fn read_packet(&mut self, stream: &mut TcpStream) -> MockResult<Vec<u8>> {
         let seq = self.recv_seq;
+        let etm = self.in_mac.as_ref().is_some_and(|mac| mac.kind.is_etm())
+            && self.in_cipher.as_ref().is_some_and(|c| !c.is_aead());
         let mut len_bytes = [0u8; 4];
         stream
             .read_exact(&mut len_bytes)
@@ -858,13 +937,17 @@ impl ServerCodec {
             Some(MockCipher::ChaCha(chacha)) => {
                 length_plain = chacha.decrypt_length(seq, len_bytes)?;
             }
-            Some(cipher) => cipher.apply_stream(&mut length_plain)?,
+            Some(cipher) => {
+                if !etm {
+                    cipher.apply_stream(&mut length_plain)?;
+                }
+            }
         }
         let packet_len = u32::from_be_bytes(length_plain) as usize;
         if !(5..=MAX_PACKET).contains(&packet_len) {
             return Err(format!("bad packet length {packet_len}"));
         }
-        let mac_key = self.in_mac;
+        let mac = self.in_mac.clone();
         let body = match self.in_cipher.as_mut() {
             None => {
                 let mut body = vec![0u8; packet_len];
@@ -889,24 +972,44 @@ impl ServerCodec {
                 chacha.open(seq, len_bytes, &packet, &tag)?
             }
             Some(cipher) => {
-                let mut body = vec![0u8; packet_len];
-                stream
-                    .read_exact(&mut body)
-                    .map_err(|error| error.to_string())?;
-                cipher.apply_stream(&mut body)?;
-                let mut mac_bytes = [0u8; 32];
-                stream
-                    .read_exact(&mut mac_bytes)
-                    .map_err(|error| error.to_string())?;
-                let key = mac_key.as_ref().ok_or("missing in mac")?;
-                let mut plain = Vec::with_capacity(4 + packet_len);
-                plain.extend_from_slice(&length_plain);
-                plain.extend_from_slice(&body);
-                let expected = Self::derive_mac(key, seq, &plain)?;
-                if expected != mac_bytes {
-                    return Err("mock MAC mismatch".to_string());
+                let mac = mac.ok_or("missing in mac")?;
+                if mac.kind.is_etm() {
+                    let mut ciphertext = vec![0u8; packet_len];
+                    stream
+                        .read_exact(&mut ciphertext)
+                        .map_err(|error| error.to_string())?;
+                    let mut mac_bytes = vec![0u8; mac.kind.mac_len()];
+                    stream
+                        .read_exact(&mut mac_bytes)
+                        .map_err(|error| error.to_string())?;
+                    let mut input = Vec::with_capacity(4 + packet_len);
+                    input.extend_from_slice(&len_bytes);
+                    input.extend_from_slice(&ciphertext);
+                    let expected = mock_mac(&mac.key, mac.kind, seq, &input)?;
+                    if expected != mac_bytes {
+                        return Err("mock MAC mismatch".to_string());
+                    }
+                    cipher.apply_stream(&mut ciphertext)?;
+                    ciphertext
+                } else {
+                    let mut body = vec![0u8; packet_len];
+                    stream
+                        .read_exact(&mut body)
+                        .map_err(|error| error.to_string())?;
+                    cipher.apply_stream(&mut body)?;
+                    let mut mac_bytes = vec![0u8; mac.kind.mac_len()];
+                    stream
+                        .read_exact(&mut mac_bytes)
+                        .map_err(|error| error.to_string())?;
+                    let mut plain = Vec::with_capacity(4 + packet_len);
+                    plain.extend_from_slice(&length_plain);
+                    plain.extend_from_slice(&body);
+                    let expected = mock_mac(&mac.key, mac.kind, seq, &plain)?;
+                    if expected != mac_bytes {
+                        return Err("mock MAC mismatch".to_string());
+                    }
+                    body
                 }
-                body
             }
         };
         self.recv_seq = self.recv_seq.wrapping_add(1);
@@ -921,10 +1024,11 @@ impl ServerCodec {
 fn write_mock_packet(
     send_seq: &mut u32,
     out_cipher: &mut Option<MockCipher>,
-    out_mac: Option<[u8; 32]>,
+    out_mac: Option<&MockMac>,
     stream: &mut TcpStream,
     payload: &[u8],
 ) -> MockResult<()> {
+    let etm = out_mac.is_some_and(|mac| mac.kind.is_etm());
     let padding = match out_cipher {
         Some(MockCipher::Gcm(_)) => {
             let mut padding = 16 - ((1 + payload.len()) % 16);
@@ -937,6 +1041,13 @@ fn write_mock_packet(
             let mut padding = 8 - ((4 + 1 + payload.len()) % 8);
             if padding < 4 {
                 padding += 8;
+            }
+            padding
+        }
+        Some(_) if etm => {
+            let mut padding = 16 - ((1 + payload.len()) % 16);
+            if padding < 4 {
+                padding += 16;
             }
             padding
         }
@@ -973,14 +1084,28 @@ fn write_mock_packet(
         }
         Some(MockCipher::ChaCha(chacha)) => chacha.seal(seq, length_bytes, &body)?,
         Some(cipher) => {
-            let key = out_mac.as_ref().ok_or("missing out mac")?;
-            let mut plain = Vec::with_capacity(4 + packet_len);
-            plain.extend_from_slice(&length_bytes);
-            plain.extend_from_slice(&body);
-            let mac = ServerCodec::derive_mac(key, seq, &plain)?;
-            cipher.apply_stream(&mut plain)?;
-            plain.extend_from_slice(&mac);
-            plain
+            let mac = out_mac.ok_or("missing out mac")?;
+            if mac.kind.is_etm() {
+                let mut ciphertext = body;
+                cipher.apply_stream(&mut ciphertext)?;
+                let mut input = Vec::with_capacity(4 + packet_len);
+                input.extend_from_slice(&length_bytes);
+                input.extend_from_slice(&ciphertext);
+                let tag = mock_mac(&mac.key, mac.kind, seq, &input)?;
+                let mut frame = Vec::with_capacity(4 + packet_len + tag.len());
+                frame.extend_from_slice(&length_bytes);
+                frame.extend_from_slice(&ciphertext);
+                frame.extend_from_slice(&tag);
+                frame
+            } else {
+                let mut plain = Vec::with_capacity(4 + packet_len);
+                plain.extend_from_slice(&length_bytes);
+                plain.extend_from_slice(&body);
+                let tag = mock_mac(&mac.key, mac.kind, seq, &plain)?;
+                cipher.apply_stream(&mut plain)?;
+                plain.extend_from_slice(&tag);
+                plain
+            }
         }
     };
     *send_seq = send_seq.wrapping_add(1);
@@ -991,7 +1116,7 @@ fn write_mock_packet(
 struct TunnelSender {
     send_seq: u32,
     out_cipher: Option<MockCipher>,
-    out_mac: Option<[u8; 32]>,
+    out_mac: Option<MockMac>,
     stream: TcpStream,
     client_channel: u32,
     peer_window: u32,
@@ -1003,7 +1128,7 @@ impl TunnelSender {
         write_mock_packet(
             &mut self.send_seq,
             &mut self.out_cipher,
-            self.out_mac,
+            self.out_mac.as_ref(),
             &mut self.stream,
             payload,
         )
@@ -1101,8 +1226,8 @@ struct ServerKeys {
     iv_s2c: Vec<u8>,
     key_c2s: Vec<u8>,
     key_s2c: Vec<u8>,
-    mac_c2s: [u8; 32],
-    mac_s2c: [u8; 32],
+    mac_c2s: Vec<u8>,
+    mac_s2c: Vec<u8>,
 }
 
 fn derive_server_keys(
@@ -1111,24 +1236,26 @@ fn derive_server_keys(
     shared: &[u8],
     c2s_len: (usize, usize),
     s2c_len: (usize, usize),
+    mac_c2s_kind: MockMacKind,
+    mac_s2c_kind: MockMacKind,
 ) -> ServerKeys {
     let k = k_mpint(shared);
     let derive = |letter: u8, len: usize| derive_key(&k, hash, letter, sid, len);
-    let mut mac_c2s = [0u8; 32];
-    mac_c2s.copy_from_slice(&derive(b'E', 32));
-    let mut mac_s2c = [0u8; 32];
-    mac_s2c.copy_from_slice(&derive(b'F', 32));
     ServerKeys {
         iv_c2s: derive(b'A', c2s_len.1),
         iv_s2c: derive(b'B', s2c_len.1),
         key_c2s: derive(b'C', c2s_len.0),
         key_s2c: derive(b'D', s2c_len.0),
-        mac_c2s,
-        mac_s2c,
+        mac_c2s: derive(b'E', mac_c2s_kind.key_len()),
+        mac_s2c: derive(b'F', mac_s2c_kind.key_len()),
     }
 }
 
-fn build_server_kexinit(host_key_algorithms: &[String], ciphers: &[String]) -> Vec<u8> {
+fn build_server_kexinit(
+    host_key_algorithms: &[String],
+    ciphers: &[String],
+    macs: &[String],
+) -> Vec<u8> {
     let mut writer = Writer::new();
     writer.u8(MSG_KEXINIT);
     writer.bytes(&[0x11; 16]);
@@ -1136,8 +1263,8 @@ fn build_server_kexinit(host_key_algorithms: &[String], ciphers: &[String]) -> V
     writer.name(&host_key_algorithms.join(","));
     writer.name(&ciphers.join(","));
     writer.name(&ciphers.join(","));
-    writer.name("hmac-sha2-256");
-    writer.name("hmac-sha2-256");
+    writer.name(&macs.join(","));
+    writer.name(&macs.join(","));
     writer.name("none");
     writer.name("none");
     writer.name("");
@@ -2080,7 +2207,7 @@ impl MockConn {
         let sender = Arc::new(Mutex::new(TunnelSender {
             send_seq: self.codec.send_seq,
             out_cipher: self.codec.out_cipher.take(),
-            out_mac: self.codec.out_mac,
+            out_mac: self.codec.out_mac.clone(),
             stream: write_stream,
             client_channel: self.client_channel,
             peer_window: self.peer_window,
@@ -2289,6 +2416,7 @@ fn run_connection(
     };
     let server_host_key_algorithms = conn.config.resolved_host_key_algorithms();
     let server_ciphers = conn.config.ciphers.clone();
+    let server_macs = conn.config.macs.clone();
     let (
         client_kex,
         client_host_key,
@@ -2324,21 +2452,37 @@ fn run_connection(
     }
     let c2s_len = MockCipher::key_iv_len(&cipher_c2s)?;
     let s2c_len = MockCipher::key_iv_len(&cipher_s2c)?;
-    if c2s_len.1 == 16
-        && !client_mac_c2s
-            .split(',')
-            .any(|name| name == "hmac-sha2-256")
-    {
-        return Err("client does not offer hmac-sha2-256".to_string());
-    }
-    if s2c_len.1 == 16
-        && !client_mac_s2c
-            .split(',')
-            .any(|name| name == "hmac-sha2-256")
-    {
-        return Err("client does not offer hmac-sha2-256".to_string());
-    }
-    let server_kexinit = build_server_kexinit(&server_host_key_algorithms, &server_ciphers);
+    let aead_c2s = matches!(
+        cipher_c2s.as_str(),
+        "aes128-gcm@openssh.com" | "aes256-gcm@openssh.com" | "chacha20-poly1305@openssh.com"
+    );
+    let aead_s2c = matches!(
+        cipher_s2c.as_str(),
+        "aes128-gcm@openssh.com" | "aes256-gcm@openssh.com" | "chacha20-poly1305@openssh.com"
+    );
+    let mac_c2s_name = choose(&client_mac_c2s, &server_macs);
+    let mac_s2c_name = choose(&client_mac_s2c, &server_macs);
+    let mac_c2s_kind = if aead_c2s {
+        MockMacKind::Sha256
+    } else {
+        let name = mac_c2s_name
+            .as_deref()
+            .ok_or("client does not offer the mock's MAC set")?;
+        let kind = MockMacKind::from_name(name)?;
+        let mut st = conn.state_lock();
+        *st.negotiated_macs.entry(name.to_string()).or_insert(0) += 1;
+        kind
+    };
+    let mac_s2c_kind = if aead_s2c {
+        MockMacKind::Sha256
+    } else {
+        let name = mac_s2c_name
+            .as_deref()
+            .ok_or("client does not offer the mock's MAC set")?;
+        MockMacKind::from_name(name)?
+    };
+    let server_kexinit =
+        build_server_kexinit(&server_host_key_algorithms, &server_ciphers, &server_macs);
     conn.codec.write_packet(&mut stream, &server_kexinit)?;
 
     let init = conn.codec.read_packet(&mut stream)?;
@@ -2378,11 +2522,25 @@ fn run_connection(
     if client_newkeys.first() != Some(&MSG_NEWKEYS) {
         return Err("expected NEWKEYS".to_string());
     }
-    let keys = derive_server_keys(&hash, &hash, &shared, c2s_len, s2c_len);
+    let keys = derive_server_keys(
+        &hash,
+        &hash,
+        &shared,
+        c2s_len,
+        s2c_len,
+        mac_c2s_kind,
+        mac_s2c_kind,
+    );
     conn.codec.in_cipher = Some(MockCipher::new(&cipher_c2s, &keys.key_c2s, &keys.iv_c2s)?);
-    conn.codec.in_mac = Some(keys.mac_c2s);
+    conn.codec.in_mac = Some(MockMac {
+        kind: mac_c2s_kind,
+        key: keys.mac_c2s,
+    });
     conn.codec.out_cipher = Some(MockCipher::new(&cipher_s2c, &keys.key_s2c, &keys.iv_s2c)?);
-    conn.codec.out_mac = Some(keys.mac_s2c);
+    conn.codec.out_mac = Some(MockMac {
+        kind: mac_s2c_kind,
+        key: keys.mac_s2c,
+    });
 
     if let Some(server_sig_algs) = &conn.config.server_sig_algs {
         let mut writer = Writer::new();

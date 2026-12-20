@@ -39,7 +39,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use aes::{Aes128, Aes256};
+use aes::{Aes128, Aes192, Aes256};
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit};
 use base64::Engine as _;
@@ -57,7 +57,7 @@ use rsa::sha2::{Sha256 as RsaSha256, Sha512 as RsaSha512};
 use rsa::traits::PublicKeyParts as _;
 use rsa::BoxedUint;
 use sha1::Sha1;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
 use crate::ssh_agent::SshAgent;
@@ -65,8 +65,10 @@ use crate::ssh_config::MAX_PROXY_JUMP_HOPS;
 use crate::wire::{WireReader, WireWriter};
 
 type Aes128Ctr = Ctr128BE<Aes128>;
+type Aes192Ctr = Ctr128BE<Aes192>;
 type Aes256Ctr = Ctr128BE<Aes256>;
 type HmacSha256 = Hmac<Sha256>;
+type HmacSha512 = Hmac<Sha512>;
 type HmacSha1 = Hmac<Sha1>;
 
 /// Client identification string sent in the version exchange.
@@ -93,16 +95,25 @@ pub const CIPHER_ALGORITHMS: &[&str] = &[
     "aes256-gcm@openssh.com",
     "aes128-gcm@openssh.com",
     "aes256-ctr",
+    "aes192-ctr",
     "aes128-ctr",
 ];
-/// Message authentication algorithm name.
+/// Message authentication algorithm name (retained for API compatibility).
 pub const MAC_ALGORITHM: &str = "hmac-sha2-256";
 /// Message authentication algorithms offered, in preference order.
-pub const MAC_ALGORITHMS: &[&str] = &[MAC_ALGORITHM];
+/// Encrypt-then-MAC variants are preferred, then the strongest HMAC;
+/// legacy SHA-1 MACs are intentionally not offered.
+pub const MAC_ALGORITHMS: &[&str] = &[
+    "hmac-sha2-512-etm@openssh.com",
+    "hmac-sha2-256-etm@openssh.com",
+    "hmac-sha2-512",
+    "hmac-sha2-256",
+];
 /// Default connect/read/write timeout in milliseconds.
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 const BLOCK_SIZE: usize = 16;
+#[cfg(test)]
 const MAC_LEN: usize = 32;
 const MAX_PACKET_LEN: usize = 256 * 1024;
 const MAX_VERSION_LINE: usize = 255;
@@ -1122,15 +1133,26 @@ fn parse_known_hosts(text: &str, host: &str, port: u16) -> Result<KnownHosts, Ss
     Ok(KnownHosts { keys, revoked })
 }
 
-fn compute_mac(key: &[u8; 32], seq: u32, packet: &[u8]) -> Result<[u8; 32], SshError> {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(key)
-        .map_err(|_| SshError::Protocol("invalid HMAC key length".to_string()))?;
-    mac.update(&seq.to_be_bytes());
-    mac.update(packet);
-    let digest = mac.finalize().into_bytes();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    Ok(out)
+fn compute_mac(kind: MacKind, key: &[u8], seq: u32, packet: &[u8]) -> Result<Vec<u8>, SshError> {
+    if key.len() != kind.key_len() {
+        return Err(SshError::Protocol("invalid HMAC key length".to_string()));
+    }
+    match kind {
+        MacKind::HmacSha2_256 | MacKind::HmacSha2_256Etm => {
+            let mut mac = <HmacSha256 as Mac>::new_from_slice(key)
+                .map_err(|_| SshError::Protocol("invalid HMAC key length".to_string()))?;
+            mac.update(&seq.to_be_bytes());
+            mac.update(packet);
+            Ok(mac.finalize().into_bytes().to_vec())
+        }
+        MacKind::HmacSha2_512 | MacKind::HmacSha2_512Etm => {
+            let mut mac = <HmacSha512 as Mac>::new_from_slice(key)
+                .map_err(|_| SshError::Protocol("invalid HMAC key length".to_string()))?;
+            mac.update(&seq.to_be_bytes());
+            mac.update(packet);
+            Ok(mac.finalize().into_bytes().to_vec())
+        }
+    }
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -1184,6 +1206,7 @@ fn read_exact_vec<S: Read + ?Sized>(stream: &mut S, len: usize) -> Result<Vec<u8
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CipherKind {
     Aes128Ctr,
+    Aes192Ctr,
     Aes256Ctr,
     Aes128Gcm,
     Aes256Gcm,
@@ -1194,6 +1217,7 @@ impl CipherKind {
     fn from_name(name: &str) -> Option<Self> {
         match name {
             "aes128-ctr" => Some(Self::Aes128Ctr),
+            "aes192-ctr" => Some(Self::Aes192Ctr),
             "aes256-ctr" => Some(Self::Aes256Ctr),
             "aes128-gcm@openssh.com" => Some(Self::Aes128Gcm),
             "aes256-gcm@openssh.com" => Some(Self::Aes256Gcm),
@@ -1205,6 +1229,7 @@ impl CipherKind {
     fn key_len(self) -> usize {
         match self {
             Self::Aes128Ctr | Self::Aes128Gcm => 16,
+            Self::Aes192Ctr => 24,
             Self::Aes256Ctr | Self::Aes256Gcm => 32,
             Self::ChaCha20Poly1305 => CHACHA_KEY_LEN,
         }
@@ -1212,7 +1237,7 @@ impl CipherKind {
 
     fn iv_len(self) -> usize {
         match self {
-            Self::Aes128Ctr | Self::Aes256Ctr => 16,
+            Self::Aes128Ctr | Self::Aes192Ctr | Self::Aes256Ctr => 16,
             Self::Aes128Gcm | Self::Aes256Gcm => GCM_NONCE_LEN,
             Self::ChaCha20Poly1305 => 0,
         }
@@ -1223,6 +1248,43 @@ impl CipherKind {
             self,
             Self::Aes128Gcm | Self::Aes256Gcm | Self::ChaCha20Poly1305
         )
+    }
+}
+
+/// Non-AEAD packet MAC algorithm (`hmac-sha2-*` and OpenSSH
+/// encrypt-then-MAC variants).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacKind {
+    HmacSha2_256,
+    HmacSha2_512,
+    HmacSha2_256Etm,
+    HmacSha2_512Etm,
+}
+
+impl MacKind {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "hmac-sha2-256" => Some(Self::HmacSha2_256),
+            "hmac-sha2-512" => Some(Self::HmacSha2_512),
+            "hmac-sha2-256-etm@openssh.com" => Some(Self::HmacSha2_256Etm),
+            "hmac-sha2-512-etm@openssh.com" => Some(Self::HmacSha2_512Etm),
+            _ => None,
+        }
+    }
+
+    fn key_len(self) -> usize {
+        match self {
+            Self::HmacSha2_256 | Self::HmacSha2_256Etm => 32,
+            Self::HmacSha2_512 | Self::HmacSha2_512Etm => 64,
+        }
+    }
+
+    fn mac_len(self) -> usize {
+        self.key_len()
+    }
+
+    fn is_etm(self) -> bool {
+        matches!(self, Self::HmacSha2_256Etm | Self::HmacSha2_512Etm)
     }
 }
 
@@ -1440,6 +1502,7 @@ impl ChachaState {
 #[allow(clippy::large_enum_variant)]
 enum PacketCipher {
     Aes128Ctr(Aes128Ctr),
+    Aes192Ctr(Aes192Ctr),
     Aes256Ctr(Aes256Ctr),
     Gcm(GcmState),
     ChaCha(ChachaState),
@@ -1450,6 +1513,9 @@ impl PacketCipher {
         match kind {
             CipherKind::Aes128Ctr => Aes128Ctr::new_from_slices(key, iv)
                 .map(Self::Aes128Ctr)
+                .map_err(|_| SshError::Protocol("invalid AES key/IV length".to_string())),
+            CipherKind::Aes192Ctr => Aes192Ctr::new_from_slices(key, iv)
+                .map(Self::Aes192Ctr)
                 .map_err(|_| SshError::Protocol("invalid AES key/IV length".to_string())),
             CipherKind::Aes256Ctr => Aes256Ctr::new_from_slices(key, iv)
                 .map(Self::Aes256Ctr)
@@ -1467,6 +1533,10 @@ impl PacketCipher {
                 cipher.apply_keystream(buf);
                 Ok(())
             }
+            Self::Aes192Ctr(cipher) => {
+                cipher.apply_keystream(buf);
+                Ok(())
+            }
             Self::Aes256Ctr(cipher) => {
                 cipher.apply_keystream(buf);
                 Ok(())
@@ -1478,13 +1548,19 @@ impl PacketCipher {
     }
 }
 
+#[derive(Clone)]
+struct MacState {
+    kind: MacKind,
+    key: Vec<u8>,
+}
+
 struct PacketCodec {
     send_seq: u32,
     recv_seq: u32,
     out_cipher: Option<PacketCipher>,
     in_cipher: Option<PacketCipher>,
-    out_mac_key: Option<[u8; 32]>,
-    in_mac_key: Option<[u8; 32]>,
+    out_mac: Option<MacState>,
+    in_mac: Option<MacState>,
 }
 
 impl PacketCodec {
@@ -1494,9 +1570,21 @@ impl PacketCodec {
             recv_seq: 0,
             out_cipher: None,
             in_cipher: None,
-            out_mac_key: None,
-            in_mac_key: None,
+            out_mac: None,
+            in_mac: None,
         }
+    }
+
+    fn mac_state(kind: MacKind, key: &[u8]) -> Result<MacState, SshError> {
+        if key.len() != kind.key_len() {
+            return Err(SshError::Protocol(
+                "invalid MAC key length for negotiated algorithm".to_string(),
+            ));
+        }
+        Ok(MacState {
+            kind,
+            key: key.to_vec(),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1505,11 +1593,13 @@ impl PacketCodec {
         kind: CipherKind,
         key: &[u8],
         iv: &[u8],
-        mac_key: [u8; 32],
+        mac_kind: MacKind,
+        mac_key: &[u8],
     ) -> Result<(), SshError> {
         let cipher = PacketCipher::new(kind, key, iv)?;
+        let mac = Self::mac_state(mac_kind, mac_key)?;
         self.out_cipher = Some(cipher);
-        self.out_mac_key = Some(mac_key);
+        self.out_mac = Some(mac);
         Ok(())
     }
 
@@ -1519,19 +1609,23 @@ impl PacketCodec {
         kind: CipherKind,
         key: &[u8],
         iv: &[u8],
-        mac_key: [u8; 32],
+        mac_kind: MacKind,
+        mac_key: &[u8],
     ) -> Result<(), SshError> {
         let cipher = PacketCipher::new(kind, key, iv)?;
+        let mac = Self::mac_state(mac_kind, mac_key)?;
         self.in_cipher = Some(cipher);
-        self.in_mac_key = Some(mac_key);
+        self.in_mac = Some(mac);
         Ok(())
     }
 
     fn encode_packet(&mut self, payload: &[u8]) -> Result<Vec<u8>, SshError> {
+        let etm = self.out_mac.as_ref().is_some_and(|mac| mac.kind.is_etm());
         let padding = match &self.out_cipher {
             None => padding_length(payload.len(), 8),
             Some(PacketCipher::Gcm(_)) => gcm_padding_length(payload.len()),
             Some(PacketCipher::ChaCha(_)) => padding_length(payload.len(), CHACHA_BLOCK_SIZE),
+            Some(_) if etm => gcm_padding_length(payload.len()),
             Some(_) => padding_length(payload.len(), BLOCK_SIZE),
         };
         if padding > 255 {
@@ -1559,7 +1653,7 @@ impl PacketCodec {
         getrandom::getrandom(&mut body[pad_start..])
             .map_err(|error| SshError::Transport(io::Error::other(error.to_string())))?;
         let seq = self.send_seq;
-        let mac_key = self.out_mac_key;
+        let mac = self.out_mac.clone();
         let frame = match self.out_cipher.as_mut() {
             None => {
                 let mut frame = Vec::with_capacity(4 + packet_len);
@@ -1576,15 +1670,32 @@ impl PacketCodec {
             }
             Some(PacketCipher::ChaCha(chacha)) => chacha.seal(seq, length_bytes, &body)?,
             Some(cipher) => {
-                let key = mac_key
-                    .ok_or_else(|| SshError::Protocol("missing outbound MAC key".to_string()))?;
-                let mut plain = Vec::with_capacity(4 + packet_len);
-                plain.extend_from_slice(&length_bytes);
-                plain.extend_from_slice(&body);
-                let mac = compute_mac(&key, seq, &plain)?;
-                cipher.apply_stream(&mut plain)?;
-                plain.extend_from_slice(&mac);
-                plain
+                let mac =
+                    mac.ok_or_else(|| SshError::Protocol("missing outbound MAC key".to_string()))?;
+                if mac.kind.is_etm() {
+                    // Encrypt-then-MAC: the 4-byte length stays in cleartext,
+                    // the body is encrypted, and the MAC covers
+                    // seq || cleartext_length || ciphertext.
+                    let mut ciphertext = body;
+                    cipher.apply_stream(&mut ciphertext)?;
+                    let mut mac_input = Vec::with_capacity(4 + packet_len);
+                    mac_input.extend_from_slice(&length_bytes);
+                    mac_input.extend_from_slice(&ciphertext);
+                    let tag = compute_mac(mac.kind, &mac.key, seq, &mac_input)?;
+                    let mut frame = Vec::with_capacity(4 + packet_len + tag.len());
+                    frame.extend_from_slice(&length_bytes);
+                    frame.extend_from_slice(&ciphertext);
+                    frame.extend_from_slice(&tag);
+                    frame
+                } else {
+                    let mut plain = Vec::with_capacity(4 + packet_len);
+                    plain.extend_from_slice(&length_bytes);
+                    plain.extend_from_slice(&body);
+                    let tag = compute_mac(mac.kind, &mac.key, seq, &plain)?;
+                    cipher.apply_stream(&mut plain)?;
+                    plain.extend_from_slice(&tag);
+                    plain
+                }
             }
         };
         self.send_seq = self.send_seq.wrapping_add(1);
@@ -1593,6 +1704,7 @@ impl PacketCodec {
 
     fn read_packet<S: Read + ?Sized>(&mut self, stream: &mut S) -> Result<Vec<u8>, SshError> {
         let seq = self.recv_seq;
+        let etm = self.in_mac.as_ref().is_some_and(|mac| mac.kind.is_etm());
         let first = read_exact_vec(stream, 4)?;
         let mut encrypted_length = [0u8; 4];
         encrypted_length.copy_from_slice(&first);
@@ -1602,7 +1714,12 @@ impl PacketCodec {
             Some(PacketCipher::ChaCha(chacha)) => {
                 length_plain = chacha.decrypt_length(seq, encrypted_length)?;
             }
-            Some(cipher) => cipher.apply_stream(&mut length_plain)?,
+            Some(cipher) => {
+                // Encrypt-then-MAC leaves the length field in cleartext.
+                if !etm {
+                    cipher.apply_stream(&mut length_plain)?;
+                }
+            }
         }
         let packet_len = u32::from_be_bytes(length_plain) as usize;
         if !(5..=MAX_PACKET_LEN).contains(&packet_len) {
@@ -1610,7 +1727,7 @@ impl PacketCodec {
                 "SSH packet length {packet_len} outside bounds"
             )));
         }
-        let mac_key = self.in_mac_key;
+        let mac = self.in_mac.clone();
         let body = match self.in_cipher.as_mut() {
             None => read_exact_vec(stream, packet_len)?,
             Some(PacketCipher::Gcm(gcm)) => {
@@ -1630,21 +1747,37 @@ impl PacketCodec {
                 chacha.open(seq, encrypted_length, &packet, &tag)?
             }
             Some(cipher) => {
-                let mut body = read_exact_vec(stream, packet_len)?;
-                cipher.apply_stream(&mut body)?;
-                let mac_bytes = read_exact_vec(stream, MAC_LEN)?;
-                let key = mac_key
-                    .ok_or_else(|| SshError::Protocol("missing inbound MAC key".to_string()))?;
-                let mut plain = Vec::with_capacity(4 + packet_len);
-                plain.extend_from_slice(&length_plain);
-                plain.extend_from_slice(&body);
-                let expected = compute_mac(&key, seq, &plain)?;
-                if !constant_time_eq(&expected, &mac_bytes) {
-                    return Err(SshError::Protocol(
-                        "SSH packet MAC verification failed".into(),
-                    ));
+                let mac =
+                    mac.ok_or_else(|| SshError::Protocol("missing inbound MAC key".to_string()))?;
+                if mac.kind.is_etm() {
+                    let mut ciphertext = read_exact_vec(stream, packet_len)?;
+                    let mac_bytes = read_exact_vec(stream, mac.kind.mac_len())?;
+                    let mut mac_input = Vec::with_capacity(4 + packet_len);
+                    mac_input.extend_from_slice(&encrypted_length);
+                    mac_input.extend_from_slice(&ciphertext);
+                    let expected = compute_mac(mac.kind, &mac.key, seq, &mac_input)?;
+                    if !constant_time_eq(&expected, &mac_bytes) {
+                        return Err(SshError::Protocol(
+                            "SSH packet MAC verification failed".into(),
+                        ));
+                    }
+                    cipher.apply_stream(&mut ciphertext)?;
+                    ciphertext
+                } else {
+                    let mut body = read_exact_vec(stream, packet_len)?;
+                    cipher.apply_stream(&mut body)?;
+                    let mac_bytes = read_exact_vec(stream, mac.kind.mac_len())?;
+                    let mut plain = Vec::with_capacity(4 + packet_len);
+                    plain.extend_from_slice(&length_plain);
+                    plain.extend_from_slice(&body);
+                    let expected = compute_mac(mac.kind, &mac.key, seq, &plain)?;
+                    if !constant_time_eq(&expected, &mac_bytes) {
+                        return Err(SshError::Protocol(
+                            "SSH packet MAC verification failed".into(),
+                        ));
+                    }
+                    body
                 }
-                body
             }
         };
         self.recv_seq = self.recv_seq.wrapping_add(1);
@@ -1804,6 +1937,17 @@ fn negotiate_cipher(server: &[String], label: &str) -> Result<CipherKind, SshErr
         .ok_or_else(|| SshError::Protocol(format!("unsupported negotiated cipher `{chosen}`")))
 }
 
+fn negotiate_mac(server: &[String], label: &str) -> Result<MacKind, SshError> {
+    let chosen = negotiate(MAC_ALGORITHMS, server).ok_or_else(|| {
+        SshError::Protocol(format!(
+            "no common {label} MAC algorithm (supported: {})",
+            MAC_ALGORITHMS.join(", ")
+        ))
+    })?;
+    MacKind::from_name(chosen)
+        .ok_or_else(|| SshError::Protocol(format!("unsupported negotiated MAC `{chosen}`")))
+}
+
 fn wire_mpint(raw: &[u8]) -> Vec<u8> {
     let mut writer = WireWriter::new();
     writer.mpint(raw);
@@ -1839,32 +1983,31 @@ struct SessionKeys {
     iv_server_to_client: Vec<u8>,
     key_client_to_server: Vec<u8>,
     key_server_to_client: Vec<u8>,
-    mac_client_to_server: [u8; 32],
-    mac_server_to_client: [u8; 32],
+    mac_client_to_server: Vec<u8>,
+    mac_server_to_client: Vec<u8>,
 }
 
 impl SessionKeys {
+    #[allow(clippy::too_many_arguments)]
     fn derive(
         exchange_hash: &[u8; 32],
         session_id: &[u8; 32],
         shared: &[u8; 32],
         client_to_server: CipherKind,
         server_to_client: CipherKind,
+        mac_client_to_server: MacKind,
+        mac_server_to_client: MacKind,
     ) -> Self {
         let k_mpint = wire_mpint(shared);
         let derive =
             |letter: u8, len: usize| derive_key(&k_mpint, exchange_hash, letter, session_id, len);
-        let mut mac_client_to_server = [0u8; 32];
-        mac_client_to_server.copy_from_slice(&derive(b'E', 32));
-        let mut mac_server_to_client = [0u8; 32];
-        mac_server_to_client.copy_from_slice(&derive(b'F', 32));
         Self {
             iv_client_to_server: derive(b'A', client_to_server.iv_len()),
             iv_server_to_client: derive(b'B', server_to_client.iv_len()),
             key_client_to_server: derive(b'C', client_to_server.key_len()),
             key_server_to_client: derive(b'D', server_to_client.key_len()),
-            mac_client_to_server,
-            mac_server_to_client,
+            mac_client_to_server: derive(b'E', mac_client_to_server.key_len()),
+            mac_server_to_client: derive(b'F', mac_server_to_client.key_len()),
         }
     }
 }
@@ -2215,20 +2358,16 @@ impl SshConnection {
             negotiate_cipher(&server.cipher_client_to_server, "client-to-server")?;
         let cipher_server_to_client =
             negotiate_cipher(&server.cipher_server_to_client, "server-to-client")?;
-        if !cipher_client_to_server.is_aead()
-            && negotiate(MAC_ALGORITHMS, &server.mac_client_to_server).is_none()
-        {
-            return Err(SshError::Protocol(
-                "no common MAC client-to-server algorithm".to_string(),
-            ));
-        }
-        if !cipher_server_to_client.is_aead()
-            && negotiate(MAC_ALGORITHMS, &server.mac_server_to_client).is_none()
-        {
-            return Err(SshError::Protocol(
-                "no common MAC server-to-client algorithm".to_string(),
-            ));
-        }
+        let mac_client_to_server = if cipher_client_to_server.is_aead() {
+            MacKind::HmacSha2_256
+        } else {
+            negotiate_mac(&server.mac_client_to_server, "client-to-server")?
+        };
+        let mac_server_to_client = if cipher_server_to_client.is_aead() {
+            MacKind::HmacSha2_256
+        } else {
+            negotiate_mac(&server.mac_server_to_client, "server-to-client")?
+        };
         if negotiate(&["none"], &server.compression_client_to_server).is_none()
             || negotiate(&["none"], &server.compression_server_to_client).is_none()
         {
@@ -2313,12 +2452,15 @@ impl SshConnection {
             shared_bytes,
             cipher_client_to_server,
             cipher_server_to_client,
+            mac_client_to_server,
+            mac_server_to_client,
         );
         codec.install_out(
             cipher_client_to_server,
             &keys.key_client_to_server,
             &keys.iv_client_to_server,
-            keys.mac_client_to_server,
+            mac_client_to_server,
+            &keys.mac_client_to_server,
         )?;
 
         loop {
@@ -2339,7 +2481,8 @@ impl SshConnection {
             cipher_server_to_client,
             &keys.key_server_to_client,
             &keys.iv_server_to_client,
-            keys.mac_server_to_client,
+            mac_server_to_client,
+            &keys.mac_server_to_client,
         )?;
 
         let mut connection = Self {
@@ -3352,10 +3495,22 @@ mod tests {
         let iv = [0x22u8; 16];
         let mac_key = [0x33u8; 32];
         outbound
-            .install_out(CipherKind::Aes128Ctr, &key, &iv, mac_key)
+            .install_out(
+                CipherKind::Aes128Ctr,
+                &key,
+                &iv,
+                MacKind::HmacSha2_256,
+                &mac_key,
+            )
             .expect("install out");
         inbound
-            .install_in(CipherKind::Aes128Ctr, &key, &iv, mac_key)
+            .install_in(
+                CipherKind::Aes128Ctr,
+                &key,
+                &iv,
+                MacKind::HmacSha2_256,
+                &mac_key,
+            )
             .expect("install in");
         for index in 0..3u8 {
             let message = vec![index; 100 + index as usize];
@@ -3383,10 +3538,22 @@ mod tests {
         let iv = [0x55u8; 16];
         let mac_key = [0x66u8; 32];
         outbound
-            .install_out(CipherKind::Aes128Ctr, &key, &iv, mac_key)
+            .install_out(
+                CipherKind::Aes128Ctr,
+                &key,
+                &iv,
+                MacKind::HmacSha2_256,
+                &mac_key,
+            )
             .expect("out");
         inbound
-            .install_in(CipherKind::Aes128Ctr, &key, &iv, mac_key)
+            .install_in(
+                CipherKind::Aes128Ctr,
+                &key,
+                &iv,
+                MacKind::HmacSha2_256,
+                &mac_key,
+            )
             .expect("in");
         let mut frame = outbound.encode_packet(b"tamper me").expect("encode");
         let last = frame.len() - 1;
@@ -3401,10 +3568,22 @@ mod tests {
         let mut outbound = PacketCodec::new();
         let mut inbound = PacketCodec::new();
         outbound
-            .install_out(CipherKind::Aes128Ctr, &key, &iv, mac_key)
+            .install_out(
+                CipherKind::Aes128Ctr,
+                &key,
+                &iv,
+                MacKind::HmacSha2_256,
+                &mac_key,
+            )
             .expect("out");
         inbound
-            .install_in(CipherKind::Aes128Ctr, &key, &iv, mac_key)
+            .install_in(
+                CipherKind::Aes128Ctr,
+                &key,
+                &iv,
+                MacKind::HmacSha2_256,
+                &mac_key,
+            )
             .expect("in");
         let mut frame = outbound.encode_packet(b"tamper body").expect("encode");
         frame[8] ^= 0x80;
@@ -3458,6 +3637,8 @@ mod tests {
             &shared,
             CipherKind::Aes128Ctr,
             CipherKind::Aes128Ctr,
+            MacKind::HmacSha2_256,
+            MacKind::HmacSha2_256,
         );
         assert_eq!(
             keys.iv_client_to_server,
@@ -3665,6 +3846,7 @@ mod tests {
     #[test]
     fn packet_ciphers_roundtrip_and_aead_tamper_rejection() {
         for kind in [
+            CipherKind::Aes192Ctr,
             CipherKind::Aes256Ctr,
             CipherKind::Aes128Gcm,
             CipherKind::Aes256Gcm,
@@ -3676,10 +3858,10 @@ mod tests {
             let iv = vec![0x3cu8; kind.iv_len()];
             let mac_key = [0x77u8; 32];
             outbound
-                .install_out(kind, &key, &iv, mac_key)
+                .install_out(kind, &key, &iv, MacKind::HmacSha2_256, &mac_key)
                 .expect("install out");
             inbound
-                .install_in(kind, &key, &iv, mac_key)
+                .install_in(kind, &key, &iv, MacKind::HmacSha2_256, &mac_key)
                 .expect("install in");
             for index in 0..4u8 {
                 let message = vec![index; 17 + usize::from(index) * 31];
@@ -3722,8 +3904,12 @@ mod tests {
                 let (mut sender, mut receiver) = socket_pair();
                 let mut outbound = PacketCodec::new();
                 let mut inbound = PacketCodec::new();
-                outbound.install_out(kind, &key, &iv, mac_key).expect("out");
-                inbound.install_in(kind, &key, &iv, mac_key).expect("in");
+                outbound
+                    .install_out(kind, &key, &iv, MacKind::HmacSha2_256, &mac_key)
+                    .expect("out");
+                inbound
+                    .install_in(kind, &key, &iv, MacKind::HmacSha2_256, &mac_key)
+                    .expect("in");
                 let mut frame = outbound
                     .encode_packet(b"tamper aead packet")
                     .expect("encode");
@@ -3846,10 +4032,10 @@ mod tests {
         let mut outbound = PacketCodec::new();
         let mut inbound = PacketCodec::new();
         outbound
-            .install_out(kind, &key, &iv, [0u8; 32])
+            .install_out(kind, &key, &iv, MacKind::HmacSha2_256, &[0u8; 32])
             .expect("install out");
         inbound
-            .install_in(kind, &key, &iv, [0u8; 32])
+            .install_in(kind, &key, &iv, MacKind::HmacSha2_256, &[0u8; 32])
             .expect("install in");
         for message_index in 0..4u8 {
             let message = vec![0x33 ^ message_index; 19 + usize::from(message_index) * 27];
@@ -3870,11 +4056,11 @@ mod tests {
         // the receive sequence number.
         let mut outbound = PacketCodec::new();
         outbound
-            .install_out(kind, &key, &iv, [0u8; 32])
+            .install_out(kind, &key, &iv, MacKind::HmacSha2_256, &[0u8; 32])
             .expect("install out");
         let mut inbound = PacketCodec::new();
         inbound
-            .install_in(kind, &key, &iv, [0u8; 32])
+            .install_in(kind, &key, &iv, MacKind::HmacSha2_256, &[0u8; 32])
             .expect("install in");
         let (mut sender, mut receiver) = socket_pair();
         let mut frame = outbound.encode_packet(b"tampered chacha").expect("encode");
@@ -4158,6 +4344,8 @@ mod tests {
             &shared,
             CipherKind::Aes256Ctr,
             CipherKind::Aes256Gcm,
+            MacKind::HmacSha2_256,
+            MacKind::HmacSha2_256,
         );
         assert_eq!(keys.key_client_to_server.len(), 32);
         assert_eq!(keys.key_server_to_client.len(), 32);
@@ -4169,10 +4357,201 @@ mod tests {
             &shared,
             CipherKind::Aes128Ctr,
             CipherKind::Aes128Gcm,
+            MacKind::HmacSha2_256,
+            MacKind::HmacSha2_256,
         );
         assert_eq!(keys.key_client_to_server.len(), 16);
         assert_eq!(keys.key_server_to_client.len(), 16);
         assert_eq!(keys.iv_client_to_server.len(), 16);
         assert_eq!(keys.iv_server_to_client.len(), 12);
+
+        // AES-192-CTR needs a 24-byte key and HMAC-SHA2-512 a 64-byte
+        // MAC key; the ETM variants derive the same key length.
+        let keys = SessionKeys::derive(
+            &exchange_hash,
+            &session_id,
+            &shared,
+            CipherKind::Aes192Ctr,
+            CipherKind::Aes192Ctr,
+            MacKind::HmacSha2_512,
+            MacKind::HmacSha2_512Etm,
+        );
+        assert_eq!(keys.key_client_to_server.len(), 24);
+        assert_eq!(keys.key_server_to_client.len(), 24);
+        assert_eq!(keys.iv_client_to_server.len(), 16);
+        assert_eq!(keys.mac_client_to_server.len(), 64);
+        assert_eq!(keys.mac_server_to_client.len(), 64);
+    }
+
+    #[test]
+    fn mac_and_cipher_preferences_and_parsing() {
+        assert_eq!(
+            CipherKind::from_name("aes192-ctr"),
+            Some(CipherKind::Aes192Ctr)
+        );
+        assert_eq!(CipherKind::Aes192Ctr.key_len(), 24);
+        assert_eq!(CipherKind::Aes192Ctr.iv_len(), 16);
+        assert_eq!(
+            MacKind::from_name("hmac-sha2-512"),
+            Some(MacKind::HmacSha2_512)
+        );
+        assert_eq!(
+            MacKind::from_name("hmac-sha2-256-etm@openssh.com"),
+            Some(MacKind::HmacSha2_256Etm)
+        );
+        assert_eq!(
+            MacKind::from_name("hmac-sha2-512-etm@openssh.com"),
+            Some(MacKind::HmacSha2_512Etm)
+        );
+        assert_eq!(MacKind::HmacSha2_512.mac_len(), 64);
+        assert!(MacKind::HmacSha2_256Etm.is_etm(), "ETM flag");
+        assert!(!MacKind::HmacSha2_512.is_etm(), "non-ETM flag");
+        assert!(
+            MAC_ALGORITHMS.iter().all(|name| !name.contains("sha1")),
+            "legacy SHA-1 MACs are never offered: {MAC_ALGORITHMS:?}"
+        );
+        // Encrypt-then-MAC variants are preferred over plain HMACs.
+        let server: Vec<String> = [
+            "hmac-sha2-256",
+            "hmac-sha2-512",
+            "hmac-sha2-256-etm@openssh.com",
+            "hmac-sha2-512-etm@openssh.com",
+        ]
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+        assert_eq!(
+            negotiate(MAC_ALGORITHMS, &server),
+            Some("hmac-sha2-512-etm@openssh.com")
+        );
+        let server = vec!["hmac-sha2-512".to_string(), "hmac-sha2-256".to_string()];
+        assert_eq!(negotiate(MAC_ALGORITHMS, &server), Some("hmac-sha2-512"));
+        let server = vec!["hmac-sha1".to_string()];
+        assert_eq!(
+            negotiate(MAC_ALGORITHMS, &server),
+            None,
+            "SHA-1-only server is refused"
+        );
+        assert!(CIPHER_ALGORITHMS.contains(&"aes192-ctr"));
+        assert!(
+            !CIPHER_ALGORITHMS.iter().any(|name| name.contains("cbc")),
+            "AES-CBC is intentionally refused"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hmac_sha2_512_and_etm_packets_roundtrip_and_reject_tampering() {
+        let cases = [
+            (CipherKind::Aes192Ctr, MacKind::HmacSha2_512),
+            (CipherKind::Aes128Ctr, MacKind::HmacSha2_256Etm),
+            (CipherKind::Aes192Ctr, MacKind::HmacSha2_512Etm),
+            (CipherKind::Aes256Ctr, MacKind::HmacSha2_512Etm),
+        ];
+        for (kind, mac_kind) in cases {
+            let (mut sender, mut receiver) = socket_pair();
+            let mut outbound = PacketCodec::new();
+            let mut inbound = PacketCodec::new();
+            let key = vec![0x5au8; kind.key_len()];
+            let iv = vec![0x3cu8; kind.iv_len()];
+            let mac_key = vec![0x77u8; mac_kind.key_len()];
+            outbound
+                .install_out(kind, &key, &iv, mac_kind, &mac_key)
+                .expect("install out");
+            inbound
+                .install_in(kind, &key, &iv, mac_kind, &mac_key)
+                .expect("install in");
+            for index in 0..4u8 {
+                let message = vec![index; 23 + usize::from(index) * 29];
+                let frame = outbound.encode_packet(&message).expect("encode");
+                if mac_kind.is_etm() {
+                    let packet_len =
+                        u32::from_be_bytes(frame[..4].try_into().expect("len")) as usize;
+                    assert_eq!(
+                        frame.len(),
+                        4 + packet_len + mac_kind.mac_len(),
+                        "ETM frame is cleartext length || ciphertext || MAC"
+                    );
+                    assert_eq!(
+                        packet_len % BLOCK_SIZE,
+                        0,
+                        "ETM ciphertext body is block aligned"
+                    );
+                } else {
+                    assert_eq!(
+                        (frame.len() - mac_kind.mac_len()) % BLOCK_SIZE,
+                        0,
+                        "non-ETM packet is block aligned"
+                    );
+                }
+                sender.write_all(&frame).expect("write");
+                sender.flush().expect("flush");
+                let decoded = inbound.read_packet(&mut receiver).expect("read");
+                assert_eq!(decoded, message, "{kind:?}/{mac_kind:?}");
+            }
+            assert_eq!(outbound.send_seq, 4);
+            assert_eq!(inbound.recv_seq, 4);
+
+            // Tampered MAC bytes are rejected for both ETM and non-ETM.
+            let (mut sender, mut receiver) = socket_pair();
+            let mut outbound = PacketCodec::new();
+            let mut inbound = PacketCodec::new();
+            outbound
+                .install_out(kind, &key, &iv, mac_kind, &mac_key)
+                .expect("out");
+            inbound
+                .install_in(kind, &key, &iv, mac_kind, &mac_key)
+                .expect("in");
+            let mut frame = outbound.encode_packet(b"tamper mac").expect("encode");
+            let last = frame.len() - 1;
+            frame[last] ^= 0x01;
+            sender.write_all(&frame).expect("write");
+            sender.flush().expect("flush");
+            let error = inbound.read_packet(&mut receiver).expect_err("MAC rejects");
+            assert!(error.to_string().contains("MAC"), "{error}");
+            assert_eq!(inbound.recv_seq, 0, "failed packet does not advance seq");
+
+            if mac_kind.is_etm() {
+                // Tampering with the ciphertext body (not the length)
+                // fails the encrypt-then-MAC check.
+                let (mut sender, mut receiver) = socket_pair();
+                let mut outbound = PacketCodec::new();
+                let mut inbound = PacketCodec::new();
+                outbound
+                    .install_out(kind, &key, &iv, mac_kind, &mac_key)
+                    .expect("out");
+                inbound
+                    .install_in(kind, &key, &iv, mac_kind, &mac_key)
+                    .expect("in");
+                let mut frame = outbound.encode_packet(b"tamper body").expect("encode");
+                frame[6] ^= 0x80;
+                sender.write_all(&frame).expect("write");
+                sender.flush().expect("flush");
+                let error = inbound
+                    .read_packet(&mut receiver)
+                    .expect_err("ETM MAC rejects ciphertext tamper");
+                assert!(error.to_string().contains("MAC"), "{error}");
+
+                // A cleartext length that is out of bounds is refused
+                // before any body read.
+                let (mut sender, mut receiver) = socket_pair();
+                let mut outbound = PacketCodec::new();
+                let mut inbound = PacketCodec::new();
+                outbound
+                    .install_out(kind, &key, &iv, mac_kind, &mac_key)
+                    .expect("out");
+                inbound
+                    .install_in(kind, &key, &iv, mac_kind, &mac_key)
+                    .expect("in");
+                let mut frame = outbound.encode_packet(b"bad length").expect("encode");
+                frame[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+                sender.write_all(&frame[..4]).expect("write length");
+                sender.flush().expect("flush");
+                let error = inbound
+                    .read_packet(&mut receiver)
+                    .expect_err("bad cleartext length rejected");
+                assert!(error.to_string().contains("outside bounds"), "{error}");
+            }
+        }
     }
 }

@@ -938,6 +938,92 @@ fn sftp_cipher_negotiation_aes256_ctr_and_aes_gcm() {
 }
 
 #[test]
+fn sftp_cipher_negotiation_aes192_hmac512_and_etm() {
+    let work = WorkDir::new("newmacs");
+    for (index, (cipher, mac)) in [
+        ("aes192-ctr", "hmac-sha2-512"),
+        ("aes192-ctr", "hmac-sha2-256-etm@openssh.com"),
+        ("aes256-ctr", "hmac-sha2-512-etm@openssh.com"),
+        ("aes192-ctr", "hmac-sha2-512-etm@openssh.com"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let root = work.path().join(format!("remote-{index}"));
+        std::fs::create_dir_all(&root).expect("remote root");
+        let password = format!("newmac-password-{index}");
+        let pass_env = format!("LIMNIUM_TEST_SFTP_NEWMAC_PASS_{index}");
+        std::env::set_var(&pass_env, &password);
+        let config = MockSftpConfig {
+            password: Some(password),
+            ciphers: vec![(*cipher).to_string()],
+            macs: vec![(*mac).to_string()],
+            ..MockSftpConfig::default()
+        };
+        let mock = MockSftp::start_with_config(root.clone(), config);
+        let transport = base_password_transport(&mock, "slabs/", &pass_env);
+        let client = SftpClient::from_transport(&transport).expect("client");
+        client.ensure_root().expect("ensure root");
+        assert_eq!(
+            mock.negotiated_cipher_count(cipher),
+            1,
+            "negotiated cipher {cipher}"
+        );
+        assert_eq!(
+            mock.negotiated_mac_count(mac),
+            1,
+            "negotiated MAC {mac} for {cipher}"
+        );
+        let payload = noise(90_000, index as u64 + 17);
+        client.put_object("m.bin", &payload).expect("put");
+        assert_eq!(
+            client.get_object("m.bin").expect("get"),
+            payload,
+            "cipher {cipher} with MAC {mac}"
+        );
+        client
+            .put_object("m.bin", b"overwrite-etm")
+            .expect("overwrite");
+        assert_eq!(
+            client.get_object("m.bin").expect("get overwrite"),
+            b"overwrite-etm"
+        );
+    }
+
+    // Client preference: ETM HMAC-SHA2-512 wins when the server offers
+    // all of the new MACs alongside the old default.
+    let root = work.path().join("mac-preference");
+    std::fs::create_dir_all(&root).expect("remote root");
+    let pass_env = "LIMNIUM_TEST_SFTP_NEWMAC_PREF_PASS";
+    std::env::set_var(pass_env, "pref-mac-password");
+    let config = MockSftpConfig {
+        password: Some("pref-mac-password".to_string()),
+        ciphers: vec!["aes192-ctr".to_string()],
+        macs: vec![
+            "hmac-sha2-256".to_string(),
+            "hmac-sha2-512-etm@openssh.com".to_string(),
+            "hmac-sha2-256-etm@openssh.com".to_string(),
+        ],
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root.clone(), config);
+    let transport = base_password_transport(&mock, "slabs/", pass_env);
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    client.put_object("p.bin", b"pref").expect("put");
+    assert_eq!(
+        mock.negotiated_mac_count("hmac-sha2-512-etm@openssh.com"),
+        1,
+        "client preference selects ETM SHA-512"
+    );
+    assert_eq!(
+        mock.negotiated_mac_count("hmac-sha2-256"),
+        0,
+        "non-ETM MAC not negotiated when ETM is available"
+    );
+}
+
+#[test]
 fn sftp_host_keys_ecdsa_rsa_fingerprint_and_hashed_known_hosts() {
     let work = WorkDir::new("hostkeys");
     for (index, kind) in [
