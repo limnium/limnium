@@ -16,9 +16,12 @@
 //! the saved preference, and the system locale (see
 //! `limnium_cli::i18n` and docs/i18n.md).
 
-use gpui::{prelude::*, px, size, App, Application, Bounds, WindowBounds, WindowOptions};
+use std::cell::RefCell;
+use std::rc::Rc;
 
-use limnium_app::screens::LimniumApp;
+use gpui::{prelude::*, App, Application, Entity};
+
+use limnium_app::screens::{open_app_window, LimniumApp};
 use limnium_app::{notify, quicklook, self_test, statusbar, updater};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -40,26 +43,38 @@ fn main() {
     }
     let cli_locale = limnium_cli::i18n::locale_flag_value(&args);
 
-    Application::new().run(move |cx: &mut App| {
+    // Shared handle to the shell entity so the platform's reopen callback
+    // (Dock click / Finder activation) can reopen the main window after
+    // the user closed it.
+    let root_slot: Rc<RefCell<Option<Entity<LimniumApp>>>> = Rc::new(RefCell::new(None));
+    let reopen_slot = Rc::clone(&root_slot);
+    let app = Application::new();
+    app.on_reopen(move |cx: &mut App| {
+        let Some(root) = reopen_slot.borrow().clone() else {
+            return;
+        };
+        if cx.windows().is_empty() {
+            let _ = open_app_window(cx, root);
+        } else {
+            for handle in cx.windows() {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+        }
+        cx.activate(true);
+    });
+    app.run(move |cx: &mut App| {
         // Windows notification balloons ride the tray runtime, so the tray
         // runtime must be probed before the notification runtime.
         statusbar::start_runtime();
         notify::start_runtime();
         quicklook::start_runtime();
         updater::install(cx);
-        let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("Limnium".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            move |_, cx| cx.new(move |cx| LimniumApp::new_with_locale(cx, cli_locale.as_deref())),
-        )
-        .unwrap();
+        let root = cx.new(|cx| LimniumApp::new_with_locale(cx, cli_locale.as_deref()));
+        // The shell entity is retained across window closes so the
+        // menu-bar extra and alert polling keep running with no window
+        // open, and Dock/Finder activation reopens the window.
+        *root_slot.borrow_mut() = Some(root.clone());
+        let _ = open_app_window(cx, root);
         cx.activate(true);
     });
 }

@@ -230,6 +230,13 @@ notifications:
   calls `NSApp activateIgnoringOtherApps:YES`. AppKit work is
   marshalled to the main thread, AppKit exceptions become negative error
   codes, and a missing status bar degrades cleanly without crashing.
+* **Icon**: the status item button shows a template `NSImage`
+  (`imageWithSystemSymbolName:`) chosen from the state flags
+  (`drop.fill` default, `arrow.triangle.2.circlepath` backing up,
+  `pause.circle.fill` paused, `exclamationmark.triangle.fill` at risk,
+  `wifi.slash` offline); the button title falls back to the text title
+  when no symbol is available, and the full title rides the tooltip and
+  accessibility label.
 * **Packaging**: `scripts/package-macos-app.sh` compiles the shim with
   `xcrun --sdk macosx clang -fobjc-arc -dynamiclib -Wall` for the same
   host/universal `-arch` slices as the app and links only system
@@ -455,11 +462,16 @@ which drives the Linux urgency hint and the Windows balloon icon.
    dev build (`cargo run` / no dylib) shows `native notifications
    unavailable` and stays usable.
 9. Menu-bar extra (packaged `Limnium.app` only): launch the bundle →
-   the macOS menu bar shows the Limnium status item (`Limnium` while
-   protected, `Limnium (paused)` when paused, `Limnium (backing up)`
-   with a live progress line during a snapshot; offline shows
-   `Limnium (offline)`). Open the menu → status line, Open Limnium,
-   Back Up Now, Pause/Resume, separator, progress line. Back Up Now
+   the macOS menu bar shows the Limnium status item as a template SF
+   Symbol glyph (`drop.fill` while protected, `pause.circle.fill` when
+   paused, `arrow.triangle.2.circlepath` during a snapshot with a live
+   progress line, `exclamationmark.triangle.fill` at risk, `wifi.slash`
+   offline) whose tooltip carries the full state title (`Limnium`,
+   `Limnium (paused)`, `Limnium (backing up)`, `Limnium (offline)`).
+   Opening the menu shows the status line, Open Limnium, Back Up Now,
+   Pause/Resume, separator, progress line. Closing the window keeps the
+   menu-bar extra live (polling continues with no window open); Open
+   Limnium or a Dock click reopens the window. Back Up Now
    triggers a daemon snapshot and a toast; Pause flips the item to
    Resume, persists `"paused": true` in `daemon.json`, shows
    `schedule_paused` / `paused.reason = "user"` in `limnium --daemon
