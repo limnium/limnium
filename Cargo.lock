@@ -3713,6 +3713,7 @@ dependencies = [
  "windows 0.58.0",
  "x25519-dalek",
  "xattr 1.7.0",
+ "zbus",
  "zune-jpeg",
 ]
 

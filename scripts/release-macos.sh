@@ -203,6 +203,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "    Contents/Frameworks/LimniumStatus.dylib        menu-bar extra shim (compiled from packaging/macos/status/LimniumStatus.m)"
     echo "    Contents/Frameworks/LimniumQuickLook.dylib     Quick Look preview shim (compiled from packaging/macos/quicklook/LimniumQuickLook.m)"
     echo "    Contents/Frameworks/LimniumTrash.dylib         native Trash shim (compiled from packaging/macos/trash/LimniumTrash.m)"
+    echo "    Contents/Frameworks/LimniumKeychain.dylib      OS keychain shim (compiled from packaging/macos/keychain/LimniumKeychain.m)"
     if [[ "${SPARKLE_ALLOW_MISSING}" == "1" ]]; then
         echo "    Contents/Frameworks/Sparkle.framework  optional (SPARKLE_ALLOW_MISSING=1; releases-page fallback)"
     else

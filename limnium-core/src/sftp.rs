@@ -1,9 +1,9 @@
 //! Opt-in SFTP v3 provider client (#105) over the pure-Rust SSH-2
 //! transport in [`crate::ssh`].
 //!
-//! Credentials are `env:VAR` / `file:PATH` references stored in
-//! `providers.json` (never raw secrets) and resolve only when a
-//! connection is opened. Host keys (`ssh-ed25519`, ECDSA P-256/P-384, or
+//! Credentials are `env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT`
+//! references stored in `providers.json` (never raw secrets) and resolve
+//! only when a connection is opened. Host keys (`ssh-ed25519`, ECDSA P-256/P-384, or
 //! RSA SHA-2) are verified against a configured SHA-256 fingerprint
 //! and/or `known_hosts` reference (plain, hashed, wildcard, negated, or
 //! `@revoked`); verification fails closed (there is no
@@ -96,17 +96,18 @@ pub struct SftpTransport {
     pub port: u16,
     /// SSH user name.
     pub username: String,
-    /// Password reference (`env:VAR` or `file:PATH`) — never a raw
-    /// secret.
+    /// Password reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`) — never a raw secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_ref: Option<String>,
-    /// OpenSSH private key reference (`env:VAR` or `file:PATH`):
-    /// `ssh-ed25519`, `ecdsa-sha2-nistp256`/`nistp384`, or `ssh-rsa`
-    /// (SHA-2 signatures), optionally bcrypt-passphrase encrypted.
+    /// OpenSSH private key reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`): `ssh-ed25519`, `ecdsa-sha2-nistp256`/
+    /// `nistp384`, or `ssh-rsa` (SHA-2 signatures), optionally
+    /// bcrypt-passphrase encrypted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_ref: Option<String>,
-    /// Passphrase reference for an encrypted private key (`env:VAR` or
-    /// `file:PATH`).
+    /// Passphrase reference for an encrypted private key (`env:VAR`,
+    /// `file:PATH`, or `keychain:SERVICE/ACCOUNT`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_passphrase_ref: Option<String>,
     /// Remote POSIX directory root (absolute or relative; empty means
@@ -118,9 +119,9 @@ pub struct SftpTransport {
     /// `known_hosts_ref` is configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_key_fingerprint: Option<String>,
-    /// `known_hosts` entry reference (`env:VAR` or `file:PATH`; plain,
-    /// hashed `|1|...`, wildcard, negated, and `@revoked` entries are
-    /// supported).
+    /// `known_hosts` entry reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`; plain, hashed `|1|...`, wildcard,
+    /// negated, and `@revoked` entries are supported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known_hosts_ref: Option<String>,
     /// Connect/read/write timeout in milliseconds.
@@ -1605,5 +1606,13 @@ mod tests {
         });
         let error = serde_json::from_value::<SftpTransport>(json).unwrap_err();
         assert!(error.to_string().contains("password"), "{error}");
+
+        // Keychain references validate without touching the OS keychain.
+        let mut keychain = SftpTransport::new("127.0.0.1", "backup");
+        keychain.password_ref = Some("keychain:limnium/sftp-password".to_string());
+        keychain.key_ref = Some("keychain:limnium/sftp-key".to_string());
+        keychain.key_passphrase_ref = Some("keychain:limnium/sftp-passphrase".to_string());
+        keychain.known_hosts_ref = Some("keychain:limnium/known-hosts".to_string());
+        keychain.validate().expect("keychain refs validate");
     }
 }

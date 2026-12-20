@@ -4,7 +4,9 @@
 //! Secrets never enter `providers.json` or logs. A transport stores a
 //! token *reference* (`file:PATH`, a JSON file with `access_token` /
 //! `refresh_token` / `expires_at_ms`) plus a client id and optional
-//! client-secret reference (`env:VAR` or `file:PATH`). Tokens resolve at
+//! client-secret reference (`env:VAR`, `file:PATH`, or
+//! `keychain:SERVICE/ACCOUNT`). OAuth token files stay `file:PATH`
+//! (they are JSON documents, not single secrets). Tokens resolve at
 //! call time over the pure-Rust HTTPS client in [`crate::http`], are
 //! refreshed with bounded timeouts and retries when expired (or after a
 //! `401`), and the rotated token is written back atomically with `0600`
@@ -299,15 +301,28 @@ fn restrict_permissions(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Resolve an `env:VAR` or `file:PATH` client-secret reference in memory
-/// (never persisted or logged). Reuses the target credential-reference
-/// validator so raw secrets are refused.
+/// Resolve an `env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT`
+/// client-secret reference in memory (never persisted or logged). Reuses
+/// the target credential-reference validator so raw secrets are refused.
 fn resolve_secret_ref(reference: &str) -> Result<String, OAuthError> {
+    resolve_secret_ref_with(reference, &crate::credentials::SystemKeychain)
+}
+
+fn resolve_secret_ref_with(
+    reference: &str,
+    backend: &dyn crate::credentials::KeychainBackend,
+) -> Result<String, OAuthError> {
     crate::target::validate_token_ref(reference).map_err(|error| {
         OAuthError::Config(format!("invalid OAuth client secret reference: {error}"))
     })?;
-    crate::target::resolve_token_ref(reference)
-        .map_err(|error| OAuthError::Credentials(error.to_string()))
+    crate::credentials::resolve_reference_with(
+        reference,
+        backend,
+        |name| std::env::var(name).ok(),
+        |path| std::fs::read_to_string(path),
+    )
+    .map(|secret| secret.expose().to_string())
+    .map_err(|error| OAuthError::Credentials(error.to_string()))
 }
 
 fn validate_secret_ref(reference: &str) -> Result<(), OAuthError> {
@@ -1440,7 +1455,31 @@ mod tests {
             err.to_string().contains("file:PATH"),
             "only file refs accepted: {err}"
         );
+        let err = validate_token_ref("keychain:limnium/oauth-token").unwrap_err();
+        assert!(
+            err.to_string().contains("file:PATH"),
+            "keychain token refs are rejected: {err}"
+        );
         assert!(validate_token_ref("file:").is_err(), "empty path rejected");
+    }
+
+    #[test]
+    fn client_secret_ref_accepts_keychain_with_mock_backend() {
+        use crate::credentials::{KeychainBackend as _, MemoryKeychain};
+
+        validate_secret_ref("keychain:limnium/oauth-client").expect("keychain client secret ref");
+        let backend = MemoryKeychain::new();
+        backend
+            .set("limnium", "oauth-client", "KEYCHAIN-CLIENT-SECRET")
+            .expect("seed");
+        let resolved = resolve_secret_ref_with("keychain:limnium/oauth-client", &backend)
+            .expect("resolve keychain client secret");
+        assert_eq!(resolved, "KEYCHAIN-CLIENT-SECRET");
+        let error = resolve_secret_ref_with("keychain:limnium/missing", &backend)
+            .expect_err("missing keychain client secret")
+            .to_string();
+        assert!(error.contains("keychain:limnium/missing"), "{error}");
+        assert!(!error.contains("KEYCHAIN-CLIENT-SECRET"), "{error}");
     }
 
     #[test]

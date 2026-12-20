@@ -15,7 +15,8 @@
 #   7. Sparkle.framework + LimniumSparkle.dylib embedded (checked when
 #      present; --require-sparkle makes their absence a failure), and
 #      LimniumNotify.dylib / LimniumStatus.dylib / LimniumQuickLook.dylib /
-#      LimniumTrash.dylib embedded (always built by package-macos-app.sh).
+#      LimniumTrash.dylib / LimniumKeychain.dylib embedded (always built by
+#      package-macos-app.sh).
 #   8. spctl assessment (informational; ad-hoc builds fail pre-notarization).
 #
 # Usage:
@@ -294,6 +295,7 @@ NOTIFY_SHIM="${APP_PATH}/Contents/Frameworks/LimniumNotify.dylib"
 STATUS_SHIM="${APP_PATH}/Contents/Frameworks/LimniumStatus.dylib"
 QUICKLOOK_SHIM="${APP_PATH}/Contents/Frameworks/LimniumQuickLook.dylib"
 TRASH_SHIM="${APP_PATH}/Contents/Frameworks/LimniumTrash.dylib"
+KEYCHAIN_SHIM="${APP_PATH}/Contents/Frameworks/LimniumKeychain.dylib"
 if [[ -f "${NOTIFY_SHIM}" ]]; then
     pass "LimniumNotify.dylib embedded"
     if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
@@ -345,6 +347,24 @@ if [[ -f "${TRASH_SHIM}" ]]; then
     fi
 else
     fail "LimniumTrash.dylib missing (Contents/Frameworks)"
+fi
+if [[ -f "${KEYCHAIN_SHIM}" ]]; then
+    pass "LimniumKeychain.dylib embedded"
+    if otool -L "${KEYCHAIN_SHIM}" 2>/dev/null | grep -F "Security.framework" >/dev/null; then
+        pass "LimniumKeychain.dylib links Security.framework"
+    else
+        fail "LimniumKeychain.dylib does not link Security.framework"
+    fi
+    if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
+        keychain_archs="$(lipo -archs "${KEYCHAIN_SHIM}" 2>/dev/null || true)"
+        if [[ "${keychain_archs}" == *arm64* && "${keychain_archs}" == *x86_64* ]]; then
+            pass "LimniumKeychain.dylib universal (${keychain_archs})"
+        else
+            fail "LimniumKeychain.dylib is not universal: ${keychain_archs}"
+        fi
+    fi
+else
+    fail "LimniumKeychain.dylib missing (Contents/Frameworks)"
 fi
 if [[ -d "${SPARKLE_FW}" ]]; then
     if [[ -f "${SPARKLE_FW}/Versions/Current/Sparkle" || -f "${SPARKLE_FW}/Sparkle" || -f "${SPARKLE_FW}/Versions/B/Sparkle" ]]; then

@@ -10361,19 +10361,19 @@ impl LimniumApp {
                 let access_env = self.provider_text_field(
                     cx,
                     ProviderField::AccessKeyEnv,
-                    "Access key env var",
+                    "Access key env var or ref",
                     "AWS_ACCESS_KEY_ID",
                 );
                 let secret_env = self.provider_text_field(
                     cx,
                     ProviderField::SecretKeyEnv,
-                    "Secret key env var",
+                    "Secret key env var or ref",
                     "AWS_SECRET_ACCESS_KEY",
                 );
                 let session_env = self.provider_text_field(
                     cx,
                     ProviderField::SessionTokenEnv,
-                    "Session token env var (optional)",
+                    "Session token env var or ref (optional)",
                     "",
                 );
                 let creds_file = self.provider_text_field(
@@ -10433,13 +10433,13 @@ impl LimniumApp {
                 let user_env = self.provider_text_field(
                     cx,
                     ProviderField::UsernameEnv,
-                    "Username env var",
+                    "Username env var or ref",
                     "WEBDAV_USERNAME",
                 );
                 let pass_env = self.provider_text_field(
                     cx,
                     ProviderField::PasswordEnv,
-                    "Password env var",
+                    "Password env var or ref",
                     "WEBDAV_PASSWORD",
                 );
                 let creds_file = self.provider_text_field(
@@ -10499,13 +10499,13 @@ impl LimniumApp {
                 let password_ref = self.provider_text_field(
                     cx,
                     ProviderField::SftpPasswordRef,
-                    "Password reference (env:VAR or file:PATH; also answers keyboard-interactive)",
+                    "Password reference (env:VAR, file:PATH, or keychain:SERVICE/ACCOUNT; also answers keyboard-interactive)",
                     "env:LIMNIUM_SFTP_PASSWORD",
                 );
                 let key_ref = self.provider_text_field(
                     cx,
                     ProviderField::SftpKeyRef,
-                    "Private key reference (Ed25519/ECDSA/RSA; env:VAR or file:PATH)",
+                    "Private key reference (Ed25519/ECDSA/RSA; env:VAR, file:PATH, or keychain:SERVICE/ACCOUNT)",
                     "file:/home/me/.ssh/id_ed25519",
                 );
                 let passphrase_ref = self.provider_text_field(
@@ -10523,7 +10523,7 @@ impl LimniumApp {
                 let known_hosts = self.provider_text_field(
                     cx,
                     ProviderField::SftpKnownHostsRef,
-                    "known_hosts reference (plain or hashed; env:VAR or file:PATH)",
+                    "known_hosts reference (plain or hashed; env:VAR, file:PATH, or keychain:SERVICE/ACCOUNT)",
                     "file:/home/me/.ssh/known_hosts",
                 );
                 form_rows.push(
@@ -10571,7 +10571,7 @@ impl LimniumApp {
                 let client_secret_ref = self.provider_text_field(
                     cx,
                     ProviderField::ClientSecretRef,
-                    "Client secret reference (env:VAR or file:PATH, optional)",
+                    "Client secret reference (env:VAR, file:PATH, or keychain:SERVICE/ACCOUNT, optional)",
                     "env:LIMNIUM_OAUTH_CLIENT_SECRET",
                 );
                 let prefix = self.provider_text_field(

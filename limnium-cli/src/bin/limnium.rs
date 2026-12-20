@@ -187,15 +187,19 @@ struct S3AddArgs {
     /// Key prefix inside the bucket (e.g. `limnium/slabs/`).
     #[arg(long)]
     prefix: Option<String>,
-    /// Environment variable holding the access key id
-    /// (default `AWS_ACCESS_KEY_ID`).
+    /// Credential reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`) or bare environment variable holding the
+    /// access key id (default `AWS_ACCESS_KEY_ID`).
     #[arg(long = "access-key-env")]
     access_key_env: Option<String>,
-    /// Environment variable holding the secret access key
-    /// (default `AWS_SECRET_ACCESS_KEY`).
+    /// Credential reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`) or bare environment variable holding the
+    /// secret access key (default `AWS_SECRET_ACCESS_KEY`).
     #[arg(long = "secret-key-env")]
     secret_key_env: Option<String>,
-    /// Environment variable holding a session token.
+    /// Credential reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`) or environment variable holding a session
+    /// token.
     #[arg(long = "session-token-env")]
     session_token_env: Option<String>,
     /// AWS-style INI credentials file (only the path is stored).
@@ -240,12 +244,14 @@ struct WebDavAddArgs {
     /// Key prefix inside the `WebDAV` collection (e.g. `limnium/slabs/`).
     #[arg(long = "webdav-prefix")]
     webdav_prefix: Option<String>,
-    /// Environment variable holding the `WebDAV` user name
-    /// (default `WEBDAV_USERNAME`).
+    /// Credential reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`) or bare environment variable holding the
+    /// `WebDAV` user name (default `WEBDAV_USERNAME`).
     #[arg(long = "webdav-username-env")]
     webdav_username_env: Option<String>,
-    /// Environment variable holding the `WebDAV` password
-    /// (default `WEBDAV_PASSWORD`).
+    /// Credential reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`) or bare environment variable holding the
+    /// `WebDAV` password (default `WEBDAV_PASSWORD`).
     #[arg(long = "webdav-password-env")]
     webdav_password_env: Option<String>,
     /// INI credentials file with `[profile]` username/password keys
@@ -278,17 +284,20 @@ struct SftpAddArgs {
     /// SSH user name.
     #[arg(long = "sftp-username")]
     sftp_username: Option<String>,
-    /// Password reference (`env:VAR` or `file:PATH`; never a raw password).
-    /// Also answers keyboard-interactive prompts when the server offers that
-    /// method instead of plain password auth.
+    /// Password reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`; never a raw password). Also answers
+    /// keyboard-interactive prompts when the server offers that method
+    /// instead of plain password auth.
     #[arg(long = "sftp-password-ref")]
     sftp_password_ref: Option<String>,
-    /// OpenSSH private key reference (`env:VAR` or `file:PATH`) for
-    /// `ssh-ed25519`, `ecdsa-sha2-nistp256`/`nistp384`, or `ssh-rsa`
-    /// (rsa-sha2-256/512 signatures).
+    /// OpenSSH private key reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`) for `ssh-ed25519`,
+    /// `ecdsa-sha2-nistp256`/`nistp384`, or `ssh-rsa` (rsa-sha2-256/512
+    /// signatures).
     #[arg(long = "sftp-key-ref")]
     sftp_key_ref: Option<String>,
-    /// Passphrase reference for an encrypted private key (`env:VAR` or `file:PATH`).
+    /// Passphrase reference for an encrypted private key (`env:VAR`,
+    /// `file:PATH`, or `keychain:SERVICE/ACCOUNT`).
     #[arg(long = "sftp-key-passphrase-ref")]
     sftp_key_passphrase_ref: Option<String>,
     /// Remote directory prefix (e.g. `/srv/limnium/slabs`).
@@ -297,8 +306,9 @@ struct SftpAddArgs {
     /// Expected host key fingerprint (`SHA256:<base64>`; any supported key type).
     #[arg(long = "sftp-host-key-fingerprint")]
     sftp_host_key_fingerprint: Option<String>,
-    /// `known_hosts` entry reference (`env:VAR` or `file:PATH`; plain, hashed
-    /// `|1|...`, wildcard, negated, and `@revoked` entries).
+    /// `known_hosts` entry reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`; plain, hashed `|1|...`, wildcard,
+    /// negated, and `@revoked` entries).
     #[arg(long = "sftp-known-hosts-ref")]
     sftp_known_hosts_ref: Option<String>,
     /// Connect/read/write timeout in milliseconds (default 30000).
@@ -330,7 +340,8 @@ struct OAuthAddArgs {
     /// OAuth client id stored for refresh-token exchange.
     #[arg(long = "oauth-client-id")]
     client_id: Option<String>,
-    /// OAuth client-secret reference (`env:VAR` or `file:PATH`).
+    /// OAuth client-secret reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`).
     #[arg(long = "oauth-client-secret-ref")]
     client_secret_ref: Option<String>,
     /// Key prefix / folder for the consumer provider.
@@ -399,7 +410,8 @@ enum ProviderAction {
         /// OAuth client id.
         #[arg(long)]
         client_id: String,
-        /// Client-secret reference (`env:VAR` or `file:PATH`), optional.
+        /// Client-secret reference (`env:VAR`, `file:PATH`, or
+        /// `keychain:SERVICE/ACCOUNT`), optional.
         #[arg(long = "client-secret-ref")]
         client_secret_ref: Option<String>,
         /// Token file path to write (0600, atomic).
@@ -1207,6 +1219,10 @@ enum AiAction {
         /// File holding the API key (stored as `file:PATH`; the value is never persisted or printed).
         #[arg(long = "key-file")]
         key_file: Option<PathBuf>,
+        /// Credential reference holding the API key (`env:VAR`, `file:PATH`, or
+        /// `keychain:SERVICE/ACCOUNT`; the value is never persisted or printed).
+        #[arg(long = "key-ref")]
+        key_ref: Option<String>,
         /// Clear the stored API key reference.
         #[arg(long = "clear-key")]
         clear_key: bool,
@@ -1960,6 +1976,12 @@ enum Cmd {
         #[command(subcommand)]
         action: TargetAction,
     },
+    /// Store or delete OS-keychain credential entries
+    /// (`keychain:SERVICE/ACCOUNT`).
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
+    },
     /// Local-only "set and forget" onboarding preset (#93): initialize a
     /// vault, add common sources, set RPO/retention defaults, and configure
     /// health notification hooks.
@@ -2028,8 +2050,8 @@ enum RecoveryAction {
 enum TargetAction {
     /// Pair a local/mounted-volume target or a `limnium serve` endpoint.
     /// Validates writability/connectivity with a tiny probe, stores only
-    /// credential references (`env:VAR` / `file:PATH`), and optionally
-    /// enables scheduled cloud sync for local targets.
+    /// credential references (`env:VAR` / `file:PATH` / `keychain:SERVICE/ACCOUNT`),
+    /// and optionally enables scheduled cloud sync for local targets.
     Add {
         /// Target id (letters, digits, '-', '_', '.' only).
         id: String,
@@ -2047,6 +2069,11 @@ enum TargetAction {
         /// value is never persisted or printed).
         #[arg(long = "token-file")]
         token_file: Option<PathBuf>,
+        /// Credential reference holding the serve bearer token (`env:VAR`,
+        /// `file:PATH`, or `keychain:SERVICE/ACCOUNT`; the value is never
+        /// persisted or printed).
+        #[arg(long = "token-ref")]
+        token_ref: Option<String>,
         /// Skip the connectivity/authentication probe.
         #[arg(long = "no-test")]
         no_test: bool,
@@ -2066,6 +2093,25 @@ enum TargetAction {
     Remove {
         /// Target id.
         id: String,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum SecretAction {
+    /// Store a secret for a `keychain:SERVICE/ACCOUNT` reference. The secret
+    /// is read from standard input (one trailing newline is stripped) and is
+    /// never printed.
+    Set {
+        /// Keychain credential reference (`keychain:SERVICE/ACCOUNT`).
+        reference: String,
+        /// Read the secret from standard input (required; no terminal prompt).
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Delete the OS-keychain entry for a `keychain:SERVICE/ACCOUNT` reference.
+    Delete {
+        /// Keychain credential reference (`keychain:SERVICE/ACCOUNT`).
+        reference: String,
     },
 }
 
@@ -2329,6 +2375,7 @@ fn run_cli() -> ExitCode {
                 | Cmd::Photos { .. }
                 | Cmd::Recovery { .. }
                 | Cmd::Target { .. }
+                | Cmd::Secret { .. }
                 | Cmd::Setup { .. }
                 | Cmd::Restore { from: Some(_), .. }
         )
@@ -3069,6 +3116,120 @@ fn update_target_schedule(
     Ok(serde_json::json!(cfg.cloud_sync))
 }
 
+/// `limnium secret set/delete`: store or remove a `keychain:SERVICE/ACCOUNT`
+/// entry in the OS keychain. The secret is read from STDIN only (no
+/// terminal prompt) and is never echoed or logged.
+fn secret_cmd(action: SecretAction) -> CmdResult {
+    match action {
+        SecretAction::Set { reference, stdin } => {
+            let reference = keychain_reference(&reference)?;
+            if !stdin {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "reading a secret from a terminal is not supported: pipe it with --stdin"
+                        .to_string(),
+                ));
+            }
+            let secret = read_secret_from_stdin()?;
+            secret_set_with(
+                &reference,
+                &secret,
+                &limnium_core::credentials::SystemKeychain,
+            )
+        }
+        SecretAction::Delete { reference } => {
+            secret_delete_with(&reference, &limnium_core::credentials::SystemKeychain)
+        }
+    }
+}
+
+fn keychain_reference(reference: &str) -> Result<String, limnium_core::VaultError> {
+    let parsed = limnium_core::credentials::CredentialRef::parse(reference)
+        .map_err(|error| limnium_core::VaultError::InvalidInput(error.to_string()))?;
+    if parsed.keychain_parts().is_none() {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "only keychain:SERVICE/ACCOUNT references can be stored or deleted in the OS keychain \
+             (env: and file: references are read-only)"
+                .to_string(),
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
+const MAX_STDIN_SECRET_BYTES: usize = 1024 * 1024;
+
+fn read_secret_from_stdin() -> Result<String, limnium_core::VaultError> {
+    use std::io::Read as _;
+
+    let mut buffer = String::new();
+    let mut stdin = std::io::stdin()
+        .lock()
+        .take((MAX_STDIN_SECRET_BYTES as u64) + 1);
+    stdin.read_to_string(&mut buffer).map_err(|error| {
+        limnium_core::VaultError::InvalidInput(format!(
+            "cannot read the secret from stdin: {error}"
+        ))
+    })?;
+    if buffer.len() > MAX_STDIN_SECRET_BYTES {
+        return Err(limnium_core::VaultError::InvalidInput(format!(
+            "secret from stdin exceeds {MAX_STDIN_SECRET_BYTES} bytes"
+        )));
+    }
+    let secret = buffer.trim().to_string();
+    if secret.is_empty() {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "refusing to store an empty secret".to_string(),
+        ));
+    }
+    Ok(secret)
+}
+
+fn secret_set_with(
+    reference: &str,
+    secret: &str,
+    backend: &dyn limnium_core::credentials::KeychainBackend,
+) -> CmdResult {
+    let reference = keychain_reference(reference)?;
+    limnium_core::credentials::store_with_backend(&reference, secret, backend)
+        .map_err(|error| limnium_core::VaultError::InvalidInput(error.to_string()))?;
+    Ok(serde_json::json!({"reference": reference, "stored": true}))
+}
+
+fn secret_delete_with(
+    reference: &str,
+    backend: &dyn limnium_core::credentials::KeychainBackend,
+) -> CmdResult {
+    let reference = keychain_reference(reference)?;
+    let deleted = limnium_core::credentials::delete_with_backend(&reference, backend)
+        .map_err(|error| limnium_core::VaultError::InvalidInput(error.to_string()))?;
+    Ok(serde_json::json!({"reference": reference, "deleted": deleted}))
+}
+
+fn serve_target_token_ref(
+    token_env: Option<String>,
+    token_file: Option<PathBuf>,
+    token_ref: Option<String>,
+) -> Result<Option<String>, limnium_core::VaultError> {
+    let token_actions = usize::from(token_env.is_some())
+        + usize::from(token_file.is_some())
+        + usize::from(token_ref.is_some());
+    if token_actions > 1 {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "pass only one of --token-env, --token-file, or --token-ref".to_string(),
+        ));
+    }
+    if let Some(variable) = token_env {
+        return limnium_core::target::env_token_ref(&variable).map(Some);
+    }
+    if let Some(file) = token_file {
+        return limnium_core::target::file_token_ref(&file).map(Some);
+    }
+    if let Some(reference) = token_ref {
+        limnium_core::target::validate_token_ref(&reference)?;
+        return Ok(Some(reference.trim().to_string()));
+    }
+    Ok(None)
+}
+
 fn target_cmd(vault_dir: &Path, action: TargetAction) -> CmdResult {
     match action {
         TargetAction::Add {
@@ -3077,13 +3238,15 @@ fn target_cmd(vault_dir: &Path, action: TargetAction) -> CmdResult {
             serve_url,
             token_env,
             token_file,
+            token_ref,
             no_test,
             schedule,
         } => match (path, serve_url) {
             (Some(root), None) => {
-                if token_env.is_some() || token_file.is_some() {
+                if token_env.is_some() || token_file.is_some() || token_ref.is_some() {
                     return Err(limnium_core::VaultError::InvalidInput(
-                        "--token-env/--token-file apply to --serve-url targets".to_string(),
+                        "--token-env/--token-file/--token-ref apply to --serve-url targets"
+                            .to_string(),
                     ));
                 }
                 let report = limnium_core::target::add_local_target(vault_dir, &id, &root)?;
@@ -3103,18 +3266,7 @@ fn target_cmd(vault_dir: &Path, action: TargetAction) -> CmdResult {
                 Ok(value)
             }
             (None, Some(url)) => {
-                if token_env.is_some() && token_file.is_some() {
-                    return Err(limnium_core::VaultError::InvalidInput(
-                        "pass only one of --token-env or --token-file".to_string(),
-                    ));
-                }
-                let token_ref = if let Some(variable) = token_env {
-                    Some(limnium_core::target::env_token_ref(&variable)?)
-                } else if let Some(file) = token_file {
-                    Some(limnium_core::target::file_token_ref(&file)?)
-                } else {
-                    None
-                };
+                let token_ref = serve_target_token_ref(token_env, token_file, token_ref)?;
                 let report = limnium_core::target::add_serve_target(
                     vault_dir,
                     &id,
@@ -3403,6 +3555,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Photos { action } => photos_cmd(vault_dir, identity, &action),
         Cmd::Recovery { action } => recovery_cmd(vault_dir, action),
         Cmd::Target { action } => target_cmd(vault_dir, action),
+        Cmd::Secret { action } => secret_cmd(action),
         Cmd::Setup {
             local: _,
             sources,
@@ -7452,6 +7605,7 @@ fn ai_cmd(vault_dir: &Path, identity: Option<&Path>, action: AiAction) -> CmdRes
             model,
             key_env,
             key_file,
+            key_ref,
             clear_key,
             max_output_tokens,
             timeout_secs,
@@ -7465,10 +7619,11 @@ fn ai_cmd(vault_dir: &Path, identity: Option<&Path>, action: AiAction) -> CmdRes
         } => {
             let key_actions = usize::from(key_env.is_some())
                 + usize::from(key_file.is_some())
+                + usize::from(key_ref.is_some())
                 + usize::from(clear_key);
             if key_actions > 1 {
                 return Err(limnium_core::VaultError::InvalidInput(
-                    "pass only one of --key-env, --key-file, or --clear-key".to_string(),
+                    "pass only one of --key-env, --key-file, --key-ref, or --clear-key".to_string(),
                 ));
             }
             if json_mode && no_json_mode {
@@ -7499,6 +7654,10 @@ fn ai_cmd(vault_dir: &Path, identity: Option<&Path>, action: AiAction) -> CmdRes
             }
             if let Some(file) = key_file {
                 config.api_key_ref = Some(limnium_core::target::file_token_ref(&file)?);
+                changed = true;
+            }
+            if let Some(reference) = key_ref {
+                config.api_key_ref = Some(reference.trim().to_string());
                 changed = true;
             }
             if clear_key {
@@ -9397,6 +9556,22 @@ fn print_duplicates_cleanup(value: &serde_json::Value) {
     }
 }
 
+fn print_secret(value: &serde_json::Value) {
+    let reference = value["reference"].as_str().unwrap_or("?");
+    if value.get("stored").is_some() {
+        println!("stored OS keychain entry {reference}");
+    } else {
+        println!(
+            "OS keychain entry {reference}: {}",
+            if value["deleted"].as_bool().unwrap_or(false) {
+                "deleted"
+            } else {
+                "not found"
+            }
+        );
+    }
+}
+
 fn print_report(cmd: &str, value: &serde_json::Value) {
     match cmd {
         "restore" => print_restore(value),
@@ -9460,6 +9635,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "ai-organize-apply" => print_ai_organize_apply(value),
         "ai-organize-undo" => print_ai_organize_undo(value),
         "duplicates-monitor" => print_duplicates_monitor(value),
+        "secret" => print_secret(value),
         "notify" => print_notify(value),
         "parity" => {
             println!(
@@ -11346,6 +11522,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         },
         Cmd::Recovery { .. } => "recovery",
         Cmd::Target { .. } => "target",
+        Cmd::Secret { .. } => "secret",
         Cmd::Setup { .. } => "setup",
     }
 }
@@ -11419,5 +11596,45 @@ mod tests {
             let english_backup = i18n::tr(Locale::En, "cli.cmd.backup.about");
             assert_ne!(i18n::tr(Locale::De, "cli.cmd.backup.about"), english_backup);
         });
+    }
+
+    #[test]
+    fn secret_set_and_delete_use_backend_and_never_echo_secret() {
+        use limnium_core::credentials::{KeychainBackend as _, MemoryKeychain};
+
+        let backend = MemoryKeychain::new();
+        let stored = secret_set_with("keychain:limnium-test/api", "TOP-SECRET-VALUE", &backend)
+            .expect("store secret");
+        assert_eq!(stored["reference"], "keychain:limnium-test/api");
+        assert_eq!(stored["stored"], true);
+        assert!(
+            !stored.to_string().contains("TOP-SECRET-VALUE"),
+            "secret never echoed: {stored}"
+        );
+        let entry = backend
+            .get("limnium-test", "api")
+            .expect("backend get")
+            .expect("entry present");
+        assert_eq!(entry.expose(), "TOP-SECRET-VALUE");
+
+        let deleted =
+            secret_delete_with("keychain:limnium-test/api", &backend).expect("delete secret");
+        assert_eq!(deleted["deleted"], true);
+        let again = secret_delete_with("keychain:limnium-test/api", &backend)
+            .expect("delete missing secret");
+        assert_eq!(again["deleted"], false);
+
+        let error = secret_set_with("env:MY_TOKEN", "value", &backend)
+            .expect_err("env reference is read-only")
+            .to_string();
+        assert!(error.contains("only keychain"), "{error}");
+        let error = secret_delete_with("file:/tmp/key", &backend)
+            .expect_err("file reference is read-only")
+            .to_string();
+        assert!(error.contains("only keychain"), "{error}");
+        assert!(
+            secret_set_with("keychain:limnium-test", "value", &backend).is_err(),
+            "malformed keychain reference is refused"
+        );
     }
 }

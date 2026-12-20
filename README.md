@@ -417,8 +417,8 @@ limnium ai organize undo --plan ~/organize-plan.json
 
 Air-gapped by default: nothing is sent until you configure an endpoint
 and invoke a live command; `--dry-run` prints the redacted request
-preview. The API key is stored only as an `env:VAR` or `file:PATH`
-reference and resolved at call time. Prompts carry paths and metadata
+preview. The API key is stored only as an `env:VAR`, `file:PATH`, or
+`keychain:SERVICE/ACCOUNT` reference and resolved at call time. Prompts carry paths and metadata
 (size, timestamps, evidence) — never file contents. Duplicate review is
 advisory under the Trust law (exact clusters get `trust: "exact"`,
 similar clusters `review_required`; this command never deletes).
@@ -514,8 +514,12 @@ retrieval cost. Details:
 (AWS S3, Backblaze B2, Cloudflare R2, MinIO, Ceph RGW, Garage) over a
 pure-Rust SigV4 client — no new dependencies, no C, and no network
 calls until you explicitly configure and use a provider. Credentials
-live in environment variables or an AWS-style credentials file;
-`providers.json` stores only a reference (env var names/file path).
+live in environment variables, files, or the OS keychain
+(macOS Keychain, Linux Secret Service, Windows Credential Manager);
+`providers.json` stores only a reference (`env:VAR`, `file:PATH`, or
+`keychain:SERVICE/ACCOUNT`). Store a keychain entry with
+`printf '%s' "$SECRET" | limnium secret set keychain:SERVICE/ACCOUNT --stdin`
+(read from STDIN, never echoed) and delete it with `limnium secret delete`.
 
 ```sh
 # One-command setup: add endpoint, bootstrap bucket, test, initial sync,
@@ -554,8 +558,9 @@ examples: [`docs/providers.md`](docs/providers.md).
 Self-hosted NAS/WebDAV collections are a first-class opt-in provider
 transport (pure Rust over the std HTTP/1.1 client; `http://` and
 `https://` endpoints use the same in-process rustls TLS layer as S3,
-no C): Basic auth from environment variable names or an INI credentials
-file (only references are stored; resolved credentials are redacted),
+no C): Basic auth from credential references (`env:VAR`, `file:PATH`, or
+`keychain:SERVICE/ACCOUNT`) or an INI credentials file (only references
+are stored; resolved credentials are redacted),
 `PUT`/whole+ranged `GET`/`HEAD`/`DELETE`, `PROPFIND` listing with a
 `HEAD` probe fallback for servers that refuse PROPFIND, idempotent
 `MKCOL` collection bootstrap, bounded retries, and the same
@@ -578,16 +583,18 @@ The GPUI app's **Settings → Provider setup** card adds/edits/tests/
 bootstraps/syncs/schedules/removes providers entirely over daemon IPC
 (`ProviderList`, `ProviderSet`, `ProviderRemove`, `ProviderTest`,
 `ProviderBootstrap`, `CloudSync`, `CloudSyncSchedule`), with credential
-fields restricted to env var names / credentials-file paths and
-validation errors as toasts. CLI parity: `limnium --daemon provider …`.
+fields restricted to credential references (`env:` / `file:` /
+`keychain:`) / env var names / credentials-file paths and validation
+errors as toasts. CLI parity: `limnium --daemon provider …`.
 
 OAuth consumer storages are also providers (#105): **Dropbox**, **Google
 Drive**, and **OneDrive** speak their HTTPS REST APIs over the same
 pure-Rust HTTP client. `limnium provider oauth <provider>` runs a
 device-code or loopback PKCE flow and writes a `0600` token file
 atomically; `providers.json` stores only a `file:PATH` token reference
-(plus `env:`/`file:` client-secret reference and client id — raw tokens
-are rejected). Tokens refresh on expiry/`401` with bounded retries and
+(plus an `env:`/`file:`/`keychain:` client-secret reference and client
+id — raw tokens are rejected; token files stay `file:PATH`). Tokens
+refresh on expiry/`401` with bounded retries and
 redacted errors; list/put/ranged-get/metadata/delete, upload sessions/
 resumable uploads, cloud sync/resume/restore, and WORM refusal all mirror
 the WebDAV path. SFTP/SSH remains blocked by the no-C/no-asm/MSRV-1.85

@@ -228,6 +228,71 @@ replica is tried. `limnium cost` prices every replica: storage and PUT
 requests are billed per provider that holds a slab (`Vault::costs()`
 splits the storage-class bytes across replica providers by slab weight).
 
+## Credential references and the OS keychain
+
+Every provider/OAuth/SFTP/AI/webhook secret is configured as a
+**credential reference** — Limnium never stores secret values in
+`providers.json` (or `ai.json`, `targets.json`, `policy.json`,
+`daemon.json`):
+
+| Reference | Resolution |
+|---|---|
+| `env:VAR` | environment variable `VAR` (ASCII letters/digits/`_`, no leading digit) |
+| `file:PATH` | trimmed contents of a file |
+| `keychain:SERVICE/ACCOUNT` | OS keychain generic-password entry (`service`, `account`) |
+
+Legacy S3/WebDAV `*_env` fields also accept a bare environment variable
+name (e.g. `B2_ACCESS_KEY_ID`), equivalent to `env:B2_ACCESS_KEY_ID`;
+raw secrets and malformed references are refused at validation time.
+Resolved values are redacted from `Debug`/`Display` and errors name only
+references, variables, paths, and OS status details.
+
+### OS keychain backends
+
+| OS | Backend | Entry layout |
+|---|---|---|
+| macOS | login Keychain via `Security.framework` generic passwords, through the bundled `LimniumKeychain.dylib` shim (`packaging/macos/keychain/LimniumKeychain.m`) | `kSecAttrService = SERVICE`, `kSecAttrAccount = ACCOUNT`; new items `AfterFirstUnlockThisDeviceOnly` (never iCloud-synced) |
+| Linux | freedesktop.org Secret Service (`org.freedesktop.secrets`) over the session D-Bus (pure-Rust `zbus`) | default collection; attributes `service` and `account` |
+| Windows | Credential Manager generic credential (`CredReadW`/`CredWriteW`/`CredDeleteW`) | target `limnium:SERVICE/ACCOUNT`, user name `ACCOUNT` |
+| others | unavailable — explicit error | — |
+
+Windows Credential Manager limits a generic-credential blob to 2560 bytes;
+larger values (for example a large private key) return a clear error there —
+use `file:PATH` or `env:VAR` for those.
+
+There is **no plaintext fallback**: if the OS keychain is unavailable
+(no session bus/Secret Service on Linux, locked keyring, missing macOS
+shim in an unpackaged dev build), resolution fails with a clear error.
+The first macOS access to an item created by another tool may prompt
+once for Keychain access (choose Always Allow).
+
+Store and delete entries with the CLI (the secret is read from STDIN
+only, never echoed or logged):
+
+```sh
+printf '%s' "$SECRET" | limnium secret set keychain:limnium/s3-secret --stdin
+limnium secret delete keychain:limnium/s3-secret
+```
+
+Only `keychain:SERVICE/ACCOUNT` references can be stored or deleted;
+`env:` and `file:` references are read-only. Equivalent OS tools:
+
+```sh
+# macOS (may prompt Limnium for access on first read)
+security add-generic-password -s limnium -a s3-secret -w
+# Linux (GNOME Keyring / KWallet Secret Service)
+secret-tool store --label='Limnium credential' service limnium account s3-secret
+# Windows (note: /pass on the command line is visible in shell history;
+# prefer `limnium secret set`)
+cmdkey /generic:limnium:limnium/s3-secret /user:s3-secret /pass:<secret>
+```
+
+OAuth token files stay `file:PATH` (they are JSON documents with access
+and refresh tokens, rotated atomically on refresh); OAuth client
+secrets, passwords, API keys, SSH/SFTP passwords/keys/passphrases, S3
+keys, WebDAV passwords, serve bearer tokens, and alert webhook URLs may
+all use `keychain:SERVICE/ACCOUNT`.
+
 ## S3-compatible transport (#89)
 
 Providers can also be an S3-compatible bucket. The client is pure Rust
@@ -250,16 +315,25 @@ limnium provider add --id b2 \
 limnium provider add --id r2 --s3-endpoint http://127.0.0.1:9000 \
   --bucket limnium --prefix vault/ --credentials-file ~/.aws/credentials \
   --credentials-profile backup
+
+# Or keep the keys in the OS keychain (store once with `limnium secret set`)
+limnium provider add --id b2 --s3-endpoint http://127.0.0.1:9000 \
+  --bucket limnium-backups --prefix slabs/ \
+  --access-key-env keychain:limnium/b2-access \
+  --secret-key-env keychain:limnium/b2-secret
 ```
 
 What lands in `<vault>/providers.json` is the endpoint/bucket/prefix
-plus a **credential reference** — environment variable names and/or a
-credentials-file path. Secret values are never written to
-`providers.json`, `provider-usage.json`, logs, or error messages;
-`Debug` output for resolved credentials is redacted. Credentials
-resolve from the named environment variables first, then the optional
-INI file (`[profile]` section, profile from `--credentials-profile`,
-`$AWS_PROFILE`, or `default`).
+plus a **credential reference** — `env:VAR`, `file:PATH`, or
+`keychain:SERVICE/ACCOUNT` (bare names in the `*_env` fields remain
+environment variable names) and/or a credentials-file path. Secret
+values are never written to `providers.json`, `provider-usage.json`,
+logs, or error messages; `Debug` output for resolved credentials is
+redacted. Each credential slot resolves from its reference first
+(environment variable, file, or OS keychain), then the optional INI
+file (`[profile]` section, profile from `--credentials-profile`,
+`$AWS_PROFILE`, or `default`) when the environment-variable slots are
+unset.
 
 Supported operations: `ListObjectsV2` (paginated), `CreateBucket`, `PUT`
 (single or multipart for objects at/above `--multipart-threshold`,
@@ -326,7 +400,8 @@ The opt-in AI model endpoint (`limnium ai config`, see
 loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) or with an explicit
 `allow_insecure_http` opt-in for a trusted LAN server, `https://` uses
 the same in-process TLS client, and credentials are stored only as
-`env:VAR` / `file:PATH` references resolved in memory at call time.
+`env:VAR` / `file:PATH` / `keychain:SERVICE/ACCOUNT` references resolved
+in memory at call time.
 
 ## Serve TLS (in-process HTTPS) (#30)
 
@@ -441,6 +516,12 @@ limnium provider add --id nas \
   --webdav-url http://127.0.0.1:8080/dav --webdav-prefix limnium/slabs/ \
   --webdav-username-env WEBDAV_USERNAME --webdav-password-env WEBDAV_PASSWORD
 
+# OS-keychain credential references
+limnium provider add --id nas \
+  --webdav-url http://127.0.0.1:8080/dav --webdav-prefix limnium/slabs/ \
+  --webdav-username-env keychain:limnium/webdav-user \
+  --webdav-password-env keychain:limnium/webdav-password
+
 # Or an INI credentials file (only its path is stored)
 limnium provider add --id nas --webdav-url http://nas.lan:8080/dav \
   --webdav-prefix limnium/slabs/ \
@@ -463,11 +544,13 @@ limnium provider setup --id nas --webdav-url http://127.0.0.1:8080/dav \
   credentials-file syntax is INI with `[profile]` sections and
   `username` / `password` keys (`$WEBDAV_PROFILE` or `default` selects a
   profile when `profile` is unset).
-- **Credentials are references only**: environment variable names
-  and/or a credentials-file path are stored — never secret values.
-  Values resolve at call time, `Debug` output for resolved credentials
-  is redacted, and errors/logs name variables/paths only. Basic auth is
-  sent per request (`Authorization: Basic …`), never URL-embedded.
+- **Credentials are references only**: credential references
+  (`env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT`; bare names in the
+  `*_env` fields remain environment variable names) and/or a
+  credentials-file path are stored — never secret values. Values resolve
+  at call time, `Debug` output for resolved credentials is redacted, and
+  errors/logs name references/variables/paths only. Basic auth is sent
+  per request (`Authorization: Basic …`), never URL-embedded.
 - **Operations**: `PUT` (whole object), `GET` (whole or `Range: bytes=a-b`
   ranged, honoring `206`, `200`, and `416`), `HEAD` (length; `None` on
   404), `DELETE` (404 is idempotent success), and `PROPFIND` with
@@ -582,13 +665,13 @@ implementation in the GUI):
 
 - **List**: configured endpoints (`ProviderList`), transport kind
   (`local-dir` / `http` / `s3` / `webdav` / `sftp` / consumer backends), location/prefix/detail,
-  credential-reference summary (env var names or credentials-file path
-  only), latency, per-provider upload/read counters, and the current
-  cloud-sync schedule.
+  credential-reference summary (references, env var names, or
+  credentials-file path only), latency, per-provider upload/read
+  counters, and the current cloud-sync schedule.
 - **Add / edit**: a provider form with kind selection and fields for
   every transport (`ProviderSet`; saving an existing id replaces it).
   S3, WebDAV, OAuth, and SFTP fields are **credential references only**
-  (`env:VAR` / `file:PATH`); the form has no raw secret inputs,
+  (`env:VAR` / `file:PATH` / `keychain:SERVICE/ACCOUNT`); the form has no raw secret inputs,
   and validation errors (missing id, empty bucket/path, bad scheme,
   invalid endpoint/TLS host, invalid latency/storage class) appear as
   toasts.
@@ -710,7 +793,7 @@ limnium provider oauth dropbox --client-id <id> --flow loopback \
 - **References only**: `providers.json` stores only `token_ref`
   (`file:PATH`, validated — raw tokens are rejected with an error that
   names the field) plus `client_id` and an optional `client_secret_ref`
-  (`env:VAR` or `file:PATH`). The provider transport structs deny
+  (`env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT`). The provider transport structs deny
   unknown fields (`access_token` / `refresh_token` keys in
   `providers.json` fail deserialization). `Debug` for resolved tokens,
   `TokenManager`, and client wrappers redacts token strings.
@@ -879,7 +962,8 @@ limnium provider setup --id nas \
   negotiated algorithm. Configure `host_key_fingerprint`
   (`SHA256:<unpadded base64>` of the host key blob over any supported
   key type, as printed by `ssh-keygen -lf host_key.pub -E sha256`) and/or
-  `known_hosts_ref` (`env:VAR` or `file:PATH` containing OpenSSH
+  `known_hosts_ref` (`env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT`
+  containing OpenSSH
   known_hosts lines for the host / `[host]:port`). known_hosts entries
   may be plain, wildcard (`*`/`?`), comma-separated, negated (`!host`),
   `@revoked` (always fails verification), or hashed (`|1|salt|hash`
@@ -891,7 +975,8 @@ limnium provider setup --id nas \
   fingerprint or known_hosts out of band.
 - **Credentials are references only.** `providers.json` stores
   `password_ref`, `key_ref`, `key_passphrase_ref`, and `known_hosts_ref`
-  as `env:VAR` or `file:PATH` references — raw values are rejected by
+  as `env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT` references —
+  raw values are rejected by
   validation (`SftpTransport` denies unknown fields, so a raw
   `"password"` key fails deserialization). Values resolve in memory at
   connection time, `Debug` output for resolved auth/transport is

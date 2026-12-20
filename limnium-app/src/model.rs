@@ -729,10 +729,11 @@ pub enum ProviderField {
     LatencyMs,
 }
 
-/// Settings → Providers setup form. Credentials are environment-variable
-/// names, a credentials-file path, or an OAuth token-file reference
-/// (`file:PATH`) only — raw secrets are never fields of this struct and
-/// never leave the app.
+/// Settings → Providers setup form. Credentials are credential references
+/// (`env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT`), bare environment
+/// variable names, a credentials-file path, or an OAuth token-file
+/// reference (`file:PATH`) only — raw secrets are never fields of this
+/// struct and never leave the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderForm {
     pub id: String,
@@ -754,7 +755,8 @@ pub struct ProviderForm {
     pub token_ref: String,
     /// OAuth client id (not a secret).
     pub client_id: String,
-    /// OAuth client-secret reference (`env:VAR` or `file:PATH`).
+    /// OAuth client-secret reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`).
     pub client_secret_ref: String,
     /// SFTP host name or IP address.
     pub sftp_host: String,
@@ -762,18 +764,22 @@ pub struct ProviderForm {
     pub sftp_port: String,
     /// SFTP user name.
     pub sftp_username: String,
-    /// SFTP password reference (`env:VAR` or `file:PATH`), never a raw
-    /// password. Also answers keyboard-interactive prompts when offered.
+    /// SFTP password reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`), never a raw password. Also answers
+    /// keyboard-interactive prompts when offered.
     pub sftp_password_ref: String,
-    /// SFTP private key reference (`env:VAR` or `file:PATH`):
-    /// `ssh-ed25519`, `ecdsa-sha2-nistp256`/`nistp384`, or `ssh-rsa`.
+    /// SFTP private key reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`): `ssh-ed25519`,
+    /// `ecdsa-sha2-nistp256`/`nistp384`, or `ssh-rsa`.
     pub sftp_key_ref: String,
-    /// SFTP private key passphrase reference (`env:VAR` or `file:PATH`).
+    /// SFTP private key passphrase reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`).
     pub sftp_key_passphrase_ref: String,
     /// Expected SFTP host key fingerprint (`SHA256:<base64>`, any key type).
     pub sftp_host_key_fingerprint: String,
-    /// SFTP `known_hosts` reference (`env:VAR` or `file:PATH`; plain or
-    /// hashed `|1|...` entries, wildcards, negation, `@revoked`).
+    /// SFTP `known_hosts` reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`; plain or hashed `|1|...` entries,
+    /// wildcards, negation, `@revoked`).
     pub sftp_known_hosts_ref: String,
     pub latency_ms: String,
     /// `default` (empty), `hot`, `warm`, or `cold`.
@@ -3995,6 +4001,79 @@ mod consumer_provider_tests {
         bad.sftp_host_key_fingerprint.clear();
         bad.sftp_known_hosts_ref.clear();
         assert!(bad.build_endpoint().is_err(), "host key policy required");
+    }
+
+    #[test]
+    fn provider_form_accepts_keychain_references_without_touching_keychain() {
+        let mut s3 = ProviderForm {
+            id: "b2".to_string(),
+            kind: ProviderKind::S3,
+            endpoint: "http://127.0.0.1:9000".to_string(),
+            bucket: "limnium-backups".to_string(),
+            access_key_env: "keychain:limnium/app-s3-access".to_string(),
+            secret_key_env: "keychain:limnium/app-s3-secret".to_string(),
+            ..ProviderForm::default()
+        };
+        let endpoint = s3.build_endpoint().expect("s3 keychain refs");
+        let ProviderTransport::S3(transport) = &endpoint.transport else {
+            panic!("expected S3 transport");
+        };
+        assert_eq!(
+            transport.credentials.access_key_env,
+            "keychain:limnium/app-s3-access"
+        );
+        assert_eq!(
+            transport.credentials.secret_key_env,
+            "keychain:limnium/app-s3-secret"
+        );
+        s3.secret_key_env = "raw secret value".to_string();
+        assert!(s3.build_endpoint().is_err(), "raw S3 secret refused");
+
+        let dav = ProviderForm {
+            id: "nas".to_string(),
+            kind: ProviderKind::WebDav,
+            endpoint: "http://127.0.0.1:8080/dav".to_string(),
+            username_env: "keychain:limnium/app-dav-user".to_string(),
+            password_env: "keychain:limnium/app-dav-password".to_string(),
+            ..ProviderForm::default()
+        };
+        let endpoint = dav.build_endpoint().expect("webdav keychain refs");
+        let ProviderTransport::WebDav(transport) = &endpoint.transport else {
+            panic!("expected WebDAV transport");
+        };
+        assert_eq!(
+            transport.credentials.password_env,
+            "keychain:limnium/app-dav-password"
+        );
+
+        let sftp = ProviderForm {
+            id: "nas-sftp".to_string(),
+            kind: ProviderKind::Sftp,
+            sftp_host: "nas.lan".to_string(),
+            sftp_username: "backup".to_string(),
+            sftp_password_ref: "keychain:limnium/app-sftp-password".to_string(),
+            sftp_host_key_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                .to_string(),
+            ..ProviderForm::default()
+        };
+        sftp.build_endpoint().expect("sftp keychain refs");
+
+        let mut oauth = form_for(ProviderKind::Dropbox);
+        oauth.client_secret_ref = "keychain:limnium/app-oauth-secret".to_string();
+        let endpoint = oauth
+            .build_endpoint()
+            .expect("oauth keychain client secret");
+        let ProviderTransport::Dropbox(transport) = &endpoint.transport else {
+            panic!("expected Dropbox transport");
+        };
+        assert_eq!(
+            transport.client_secret_ref.as_deref(),
+            Some("keychain:limnium/app-oauth-secret")
+        );
+        // OAuth token files stay file:PATH only.
+        oauth.token_ref = "keychain:limnium/app-oauth-token".to_string();
+        let error = oauth.build_endpoint().unwrap_err();
+        assert!(error.contains("file:PATH"), "{error}");
     }
 
     #[test]

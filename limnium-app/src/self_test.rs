@@ -3,9 +3,9 @@
 //! packaging verification; it exits before any window is created.
 //!
 //! The macOS build audits the `Limnium.app` bundle (Info.plist,
-//! resources, Sparkle, notification, menu-bar, Quick Look, and Trash
-//! shims). Other platforms check the `limnium` and `limniumd` helpers
-//! next to the executable.
+//! resources, Sparkle, notification, menu-bar, Quick Look, Trash, and
+//! keychain shims). Other platforms check the `limnium` and `limniumd`
+//! helpers next to the executable.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,6 +18,8 @@ use crate::quicklook::QUICKLOOK_SHIM_FILE;
 use crate::statusbar::STATUS_SHIM_FILE;
 #[cfg(target_os = "macos")]
 use crate::updater::{APPCAST_URL, SPARKLE_SHIM_FILE};
+#[cfg(target_os = "macos")]
+use limnium_core::credentials::KEYCHAIN_SHIM_FILE;
 #[cfg(target_os = "macos")]
 use limnium_core::trash::TRASH_SHIM_FILE;
 
@@ -114,6 +116,7 @@ fn check_bundle(contents: &Path, failures: &mut Vec<String>) {
     check_status_shim(contents, failures);
     check_quicklook_shim(contents, failures);
     check_trash_shim(contents, failures);
+    check_keychain_shim(contents, failures);
 }
 
 /// The packaged app always embeds the native notification shim; a bundle
@@ -168,6 +171,21 @@ fn check_trash_shim(contents: &Path, failures: &mut Vec<String>) {
     } else {
         failures.push(format!(
             "missing or empty Contents/Frameworks/{TRASH_SHIM_FILE}"
+        ));
+    }
+}
+
+/// The packaged app always embeds the OS keychain shim used by the bundled
+/// `limnium`/`limniumd` helpers and the app for `keychain:` credential
+/// references.
+#[cfg(target_os = "macos")]
+fn check_keychain_shim(contents: &Path, failures: &mut Vec<String>) {
+    let shim = contents.join("Frameworks").join(KEYCHAIN_SHIM_FILE);
+    if shim.is_file() && std::fs::metadata(&shim).is_ok_and(|meta| meta.len() > 0) {
+        println!("ok: Frameworks/{KEYCHAIN_SHIM_FILE}");
+    } else {
+        failures.push(format!(
+            "missing or empty Contents/Frameworks/{KEYCHAIN_SHIM_FILE}"
         ));
     }
 }
@@ -377,5 +395,29 @@ mod tests {
         } else {
             assert_eq!(helper_file_name("limnium"), "limnium");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keychain_shim_check_requires_a_nonempty_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-selftest-keychain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        let frameworks = dir.join("Frameworks");
+        std::fs::create_dir_all(&frameworks).expect("test frameworks dir");
+
+        let mut failures = Vec::new();
+        super::check_keychain_shim(&dir, &mut failures);
+        assert_eq!(failures.len(), 1, "missing shim fails: {failures:?}");
+
+        std::fs::write(frameworks.join(super::KEYCHAIN_SHIM_FILE), b"stub").expect("stub shim");
+        let mut failures = Vec::new();
+        super::check_keychain_shim(&dir, &mut failures);
+        assert!(failures.is_empty(), "non-empty shim passes: {failures:?}");
+        std::fs::remove_dir_all(&dir).expect("cleanup test dir");
     }
 }

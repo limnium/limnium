@@ -8,9 +8,9 @@
 //!   when the id is custom) so routed reads and scheduled cloud sync
 //!   work unchanged.
 //! * **serve endpoint** — a `limnium serve` URL paired with a bearer
-//!   token *reference* (`env:VAR` or `file:PATH`); the secret value is
-//!   never persisted or printed, only resolved in memory to probe
-//!   `/health` + `/catalog`.
+//!   token *reference* (`env:VAR`, `file:PATH`, or
+//!   `keychain:SERVICE/ACCOUNT`); the secret value is never persisted or
+//!   printed, only resolved in memory to probe `/health` + `/catalog`.
 //!
 //! Pairing validates writability with a tiny probe file, stores the
 //! target in `<vault>/targets.json`, and reports deterministic JSON.
@@ -34,9 +34,11 @@ pub const TARGETS_FILE: &str = "targets.json";
 /// Targets file schema version.
 pub const TARGETS_SCHEMA: u32 = 1;
 /// Prefix for an environment-variable credential reference.
-pub const CREDENTIAL_REF_ENV_PREFIX: &str = "env:";
+pub use crate::credentials::CREDENTIAL_REF_ENV_PREFIX;
 /// Prefix for a file credential reference.
-pub const CREDENTIAL_REF_FILE_PREFIX: &str = "file:";
+pub use crate::credentials::CREDENTIAL_REF_FILE_PREFIX;
+/// Prefix for an OS-keychain credential reference.
+pub use crate::credentials::CREDENTIAL_REF_KEYCHAIN_PREFIX;
 
 const PROBE_CONTENT: &[u8] = b"limnium target write probe";
 
@@ -265,71 +267,41 @@ fn valid_env_name(name: &str) -> bool {
         && !name.starts_with(|c: char| c.is_ascii_digit())
 }
 
+/// Build a `keychain:SERVICE/ACCOUNT` credential reference.
+pub fn keychain_token_ref(service: &str, account: &str) -> Result<String> {
+    crate::credentials::keychain_ref(service, account)
+        .map_err(|error| VaultError::InvalidInput(error.to_string()))
+}
+
 /// Validate a stored credential reference. Raw tokens are refused:
-/// only `env:VAR` and `file:PATH` references are accepted so secret
-/// values never enter `targets.json`.
+/// only `env:VAR`, `file:PATH`, and `keychain:SERVICE/ACCOUNT` references
+/// are accepted so secret values never enter `targets.json`.
 pub fn validate_token_ref(reference: &str) -> Result<()> {
-    let trimmed = reference.trim();
-    if let Some(name) = trimmed.strip_prefix(CREDENTIAL_REF_ENV_PREFIX) {
-        if valid_env_name(name) {
-            return Ok(());
-        }
-        return Err(VaultError::InvalidInput(format!(
-            "invalid env credential reference `{reference}` (expected env:NAME)"
-        )));
-    }
-    if let Some(path) = trimmed.strip_prefix(CREDENTIAL_REF_FILE_PREFIX) {
-        if !path.is_empty() {
-            return Ok(());
-        }
-        return Err(VaultError::InvalidInput(format!(
-            "invalid file credential reference `{reference}` (expected file:PATH)"
-        )));
-    }
-    Err(VaultError::InvalidInput(
-        "credential reference must be `env:NAME` or `file:PATH` — never a secret value".to_string(),
-    ))
+    crate::credentials::validate_reference(reference)
+        .map_err(|error| VaultError::InvalidInput(error.to_string()))
 }
 
 /// Resolve a credential reference in memory (never persisted).
 pub fn resolve_token_ref(reference: &str) -> Result<String> {
-    resolve_token_ref_with(
-        reference,
-        |name| std::env::var(name).ok(),
-        |path| fs::read_to_string(path),
-    )
+    crate::credentials::resolve_reference(reference)
+        .map(|secret| secret.expose().to_string())
+        .map_err(|error| VaultError::InvalidInput(error.to_string()))
 }
 
+#[cfg(test)]
 fn resolve_token_ref_with(
     reference: &str,
     env_lookup: impl Fn(&str) -> Option<String>,
     read_file: impl Fn(&Path) -> std::io::Result<String>,
 ) -> Result<String> {
-    validate_token_ref(reference)?;
-    let trimmed = reference.trim();
-    let token = if let Some(name) = trimmed.strip_prefix(CREDENTIAL_REF_ENV_PREFIX) {
-        env_lookup(name).ok_or_else(|| {
-            VaultError::InvalidInput(format!(
-                "credential reference env:{name} is not set in the environment"
-            ))
-        })?
-    } else {
-        let path = trimmed
-            .strip_prefix(CREDENTIAL_REF_FILE_PREFIX)
-            .unwrap_or(trimmed);
-        read_file(Path::new(path)).map_err(|error| {
-            VaultError::InvalidInput(format!(
-                "credential reference file:{path} is unreadable: {error}"
-            ))
-        })?
-    };
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        return Err(VaultError::InvalidInput(format!(
-            "credential reference `{reference}` resolved to an empty token"
-        )));
-    }
-    Ok(token)
+    crate::credentials::resolve_reference_with(
+        reference,
+        &crate::credentials::MemoryKeychain::new(),
+        env_lookup,
+        read_file,
+    )
+    .map(|secret| secret.expose().to_string())
+    .map_err(|error| VaultError::InvalidInput(error.to_string()))
 }
 
 fn next_probe_name() -> String {
@@ -877,10 +849,25 @@ mod tests {
         assert!(file_token_ref(Path::new("")).is_err());
         validate_token_ref("env:MY_TOKEN").expect("valid env");
         validate_token_ref("file:/tmp/token").expect("valid file");
+        validate_token_ref("keychain:limnium/serve-token").expect("valid keychain");
+        assert_eq!(
+            keychain_token_ref("limnium", "serve-token").expect("keychain ref"),
+            "keychain:limnium/serve-token"
+        );
+        assert!(keychain_token_ref("", "serve-token").is_err());
+        let err = validate_token_ref("keychain:limnium").expect_err("malformed keychain");
+        assert!(err.to_string().contains("invalid keychain"), "{err}");
         let err = validate_token_ref("raw-secret-value").expect_err("raw token refused");
         assert!(err.to_string().contains("never a secret value"), "{err}");
         let err = validate_token_ref("env:").expect_err("empty env");
         assert!(err.to_string().contains("invalid env"), "{err}");
+        let err =
+            resolve_token_ref_with("keychain:limnium/serve-token", |_| None, |_| unreachable!())
+                .expect_err("missing keychain entry");
+        assert!(
+            err.to_string().contains("is not set in the OS keychain"),
+            "{err}"
+        );
 
         let resolved = resolve_token_ref_with(
             "env:MY_TOKEN",

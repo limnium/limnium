@@ -5,9 +5,10 @@
 //! Air-gapped by default: nothing in this module touches the network
 //! unless a caller explicitly configures an endpoint (`<vault>/ai.json`)
 //! and invokes a completions call. The API key is stored only as a
-//! credential reference (`env:VAR` or `file:PATH`) and resolved in
-//! memory at call time; resolved secrets never appear in config JSON,
-//! `Debug` output, previews, or errors.
+//! credential reference (`env:VAR`, `file:PATH`, or
+//! `keychain:SERVICE/ACCOUNT`) and resolved in memory at call time;
+//! resolved secrets never appear in config JSON, `Debug` output,
+//! previews, or errors.
 //!
 //! All outputs are deterministic and advisory: the Trust law still
 //! applies (only exact duplicates are auto-selectable, and only through
@@ -215,7 +216,8 @@ pub fn validate_ai_endpoint(endpoint: &str, allow_insecure_http: bool) -> Result
     }
     if authority.contains('@') {
         return Err(VaultError::InvalidInput(
-            "AI endpoint must not embed credentials: use api_key_ref (env:VAR or file:PATH) instead"
+            "AI endpoint must not embed credentials: use api_key_ref (env:VAR, file:PATH, \
+             or keychain:SERVICE/ACCOUNT) instead"
                 .to_string(),
         ));
     }
@@ -235,10 +237,10 @@ pub fn validate_ai_endpoint(endpoint: &str, allow_insecure_http: bool) -> Result
 /// Opt-in AI provider configuration persisted at `<vault>/ai.json`.
 ///
 /// Every field is serde-defaulted so hand-edited or partial configs
-/// load. `api_key_ref` is a credential *reference* (`env:VAR` or
-/// `file:PATH`), never the secret value; the secret is resolved only
-/// at call time. `Debug` redacts the reference and any endpoint
-/// userinfo.
+/// load. `api_key_ref` is a credential *reference* (`env:VAR`,
+/// `file:PATH`, or `keychain:SERVICE/ACCOUNT`), never the secret value;
+/// the secret is resolved only at call time. `Debug` redacts the
+/// reference and any endpoint userinfo.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiConfig {
@@ -247,7 +249,8 @@ pub struct AiConfig {
     pub endpoint: String,
     /// Model name sent in the request body.
     pub model: String,
-    /// Credential reference (`env:VAR` or `file:PATH`); resolved at call time.
+    /// Credential reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`); resolved at call time.
     pub api_key_ref: Option<String>,
     /// Maximum output tokens requested per completion.
     pub max_output_tokens: u32,
@@ -472,8 +475,8 @@ pub struct AiRequestPreview {
     pub model: String,
     /// `"bearer"` when `api_key_ref` is configured, else `"none"`.
     pub authorization: String,
-    /// The stored credential reference (`env:VAR` / `file:PATH`), never
-    /// the resolved secret.
+    /// The stored credential reference (`env:VAR` / `file:PATH` /
+    /// `keychain:SERVICE/ACCOUNT`), never the resolved secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_ref: Option<String>,
     /// Effective JSON-mode hint for this request.

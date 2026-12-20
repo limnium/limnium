@@ -13,8 +13,10 @@
 //! zero network calls.
 //!
 //! Credentials are never embedded in `providers.json` or logs: the
-//! transport stores a [`WebDavCredentialRef`] (environment variable
-//! names and/or a credentials-file path), resolved at call time, and
+//! transport stores a [`WebDavCredentialRef`] (credential references —
+//! `env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT` — and/or a
+//! credentials-file path; bare names in the `*_env` fields remain
+//! environment variable names), resolved at call time, and
 //! [`WebDavCredentials`] has a redacted `Debug` implementation.
 //!
 //! TLS: `http://` and `https://` endpoints are both accepted. HTTPS
@@ -59,13 +61,18 @@ impl fmt::Debug for WebDavCredentials {
 }
 
 /// Portable credential reference stored in `providers.json`: variable
-/// names and/or a shared credentials file path — never secret values.
+/// names/credential references and/or a shared credentials file path —
+/// never secret values.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebDavCredentialRef {
-    /// Environment variable holding the user name.
+    /// Credential reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`) or bare environment variable name
+    /// holding the user name (default `WEBDAV_USERNAME`).
     #[serde(default = "default_username_env")]
     pub username_env: String,
-    /// Environment variable holding the password.
+    /// Credential reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`) or bare environment variable name
+    /// holding the password (default `WEBDAV_PASSWORD`).
     #[serde(default = "default_password_env")]
     pub password_env: String,
     /// Optional INI credentials file (`[profile]` sections with
@@ -98,20 +105,32 @@ fn default_password_env() -> String {
 }
 
 impl WebDavCredentialRef {
-    /// Resolve credentials from the environment, then an optional
-    /// credentials file. Error messages name variables/paths, never
-    /// values.
+    /// Resolve credentials from the referenced environment variables, files,
+    /// or OS keychain entries, then an optional credentials file. Error
+    /// messages name references/variables/paths, never values.
     pub fn resolve(&self) -> Result<WebDavCredentials, WebDavError> {
+        self.resolve_with(&crate::credentials::SystemKeychain)
+    }
+
+    /// Resolve with an injected keychain backend (tests inject an in-memory
+    /// backend so they never touch a real OS keychain).
+    pub fn resolve_with(
+        &self,
+        backend: &dyn crate::credentials::KeychainBackend,
+    ) -> Result<WebDavCredentials, WebDavError> {
         if self.username_env.trim().is_empty() || self.password_env.trim().is_empty() {
             return Err(WebDavError::Credentials(
                 "credential environment variable names must not be empty".to_string(),
             ));
         }
-        let env_user = non_empty_env(&self.username_env);
-        let env_password = non_empty_env(&self.password_env);
+        let env_user = slot_value(&self.username_env, "username_env", backend)?;
+        let env_password = slot_value(&self.password_env, "password_env", backend)?;
         match (env_user, env_password) {
             (Some(username), Some(password)) => {
-                return Ok(WebDavCredentials { username, password });
+                return Ok(WebDavCredentials {
+                    username: username.expose().to_string(),
+                    password: password.expose().to_string(),
+                });
             }
             (Some(_), None) => {
                 return Err(WebDavError::Credentials(format!(
@@ -141,6 +160,20 @@ impl WebDavCredentialRef {
     pub fn is_resolvable(&self) -> bool {
         self.resolve().is_ok()
     }
+}
+
+fn slot_value(
+    value: &str,
+    field: &str,
+    backend: &dyn crate::credentials::KeychainBackend,
+) -> Result<Option<crate::credentials::SecretString>, WebDavError> {
+    crate::credentials::resolve_slot_with(
+        value,
+        backend,
+        |name| std::env::var(name).ok(),
+        |path| std::fs::read_to_string(path),
+    )
+    .map_err(|error| WebDavError::Credentials(format!("{field}: {error}")))
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -223,7 +256,7 @@ pub struct WebDavTransport {
     /// (slab names are appended).
     #[serde(default)]
     pub prefix: String,
-    /// Credential reference (env var names / credentials file path).
+    /// Credential reference (references / credentials file path).
     #[serde(default)]
     pub credentials: WebDavCredentialRef,
     /// Attempts per request for retryable failures (minimum 1).
@@ -295,6 +328,13 @@ impl WebDavTransport {
             return Err(WebDavError::Config(
                 "credential environment variable names must not be empty".to_string(),
             ));
+        }
+        for (field, value) in [
+            ("username_env", &self.credentials.username_env),
+            ("password_env", &self.credentials.password_env),
+        ] {
+            crate::credentials::validate_slot(value)
+                .map_err(|error| WebDavError::Config(format!("{field}: {error}")))?;
         }
         Ok(())
     }
@@ -1058,6 +1098,56 @@ mod tests {
         assert!(!debug.contains("TOPSECRET"), "{debug}");
         assert!(!debug.contains("TESTUSER"), "{debug}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn credential_ref_accepts_keychain_references_with_mock_backend() {
+        use crate::credentials::{KeychainBackend as _, MemoryKeychain};
+
+        let backend = MemoryKeychain::new();
+        backend
+            .set("limnium-dav-test", "user", "KEYCHAINUSER")
+            .expect("seed user");
+        backend
+            .set("limnium-dav-test", "password", "KEYCHAINSECRET")
+            .expect("seed password");
+        let reference = WebDavCredentialRef {
+            username_env: "keychain:limnium-dav-test/user".to_string(),
+            password_env: "keychain:limnium-dav-test/password".to_string(),
+            credentials_file: None,
+            profile: None,
+        };
+        let resolved = reference.resolve_with(&backend).expect("resolve keychain");
+        assert_eq!(resolved.username, "KEYCHAINUSER");
+        assert_eq!(resolved.password, "KEYCHAINSECRET");
+        let debug = format!("{resolved:?}");
+        assert!(!debug.contains("KEYCHAINSECRET"), "{debug}");
+
+        let missing = WebDavCredentialRef {
+            username_env: "keychain:limnium-dav-test/user".to_string(),
+            password_env: "keychain:limnium-dav-test/missing".to_string(),
+            credentials_file: None,
+            profile: None,
+        };
+        let error = missing
+            .resolve_with(&backend)
+            .expect_err("missing keychain entry")
+            .to_string();
+        assert!(
+            error.contains("keychain:limnium-dav-test/missing"),
+            "{error}"
+        );
+
+        let mut transport = WebDavTransport::new("http://127.0.0.1:8080/dav");
+        transport.credentials = reference;
+        transport.validate().expect("keychain refs validate");
+        transport.credentials.password_env = "raw secret with space".to_string();
+        let error = transport
+            .validate()
+            .expect_err("raw secret refused")
+            .to_string();
+        assert!(error.contains("password_env"), "{error}");
+        assert!(!error.contains("raw secret"), "{error}");
     }
 
     #[test]

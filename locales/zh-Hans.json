@@ -222,6 +222,7 @@
     "cli.cmd.photos.about": "检查、备份并导出照片图库（`.photoslibrary`）(#94)",
     "cli.cmd.recovery.about": "Bootable recovery orchestration (#93): recovery plan, self-contained recovery kit (binaries, runbook, checksums, restore scripts), kit verification, and the explicit macOS APFS local-snapshot hook",
     "cli.cmd.target.about": "Guided network / Time-Capsule-class target pairing (#93): local mounted volumes (registered as `local-dir` provider endpoints) and `limnium serve` endpoints (credential references only)",
+    "cli.cmd.secret.about": "存储、解析或删除操作系统钥匙串凭据条目（`keychain:SERVICE/ACCOUNT`）",
     "cli.cmd.setup.about": "Local-only \"set and forget\" onboarding preset (#93): initialize a vault, add common sources, set RPO/retention defaults, and configure health notification hooks",
     "cli.cmd.ai.about": "可选 AI 助手：兼容 OpenAI 的模型端点，用于只读问答、重复项审阅和文件夹整理方案（仅作建议）"
   }

@@ -12,8 +12,10 @@
 //! zero network calls.
 //!
 //! Credentials are never embedded in `providers.json` or logs: the
-//! transport stores a [`S3CredentialRef`] (environment variable names
-//! and/or a credentials-file path), resolved at call time, and
+//! transport stores a [`S3CredentialRef`] (credential references —
+//! `env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT` — and/or a
+//! credentials-file path; bare names in the `*_env` fields remain
+//! environment variable names), resolved at call time, and
 //! [`S3Credentials`] has a redacted `Debug` implementation.
 //!
 //! TLS: `http://` and `https://` endpoints are both accepted. HTTPS
@@ -66,16 +68,22 @@ impl fmt::Debug for S3Credentials {
 }
 
 /// Portable credential reference stored in `providers.json`: variable
-/// names and/or a shared-credentials file path — never secret values.
+/// names/credential references and/or a shared-credentials file path —
+/// never secret values.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct S3CredentialRef {
-    /// Environment variable holding the access key id.
+    /// Credential reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`) or bare environment variable name
+    /// holding the access key id (default `AWS_ACCESS_KEY_ID`).
     #[serde(default = "default_access_env")]
     pub access_key_env: String,
-    /// Environment variable holding the secret access key.
+    /// Credential reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`) or bare environment variable name
+    /// holding the secret access key (default `AWS_SECRET_ACCESS_KEY`).
     #[serde(default = "default_secret_env")]
     pub secret_key_env: String,
-    /// Optional environment variable holding a session token.
+    /// Optional credential reference or environment variable holding a
+    /// session token.
     #[serde(default)]
     pub session_token_env: Option<String>,
     /// Optional AWS-style INI credentials file (`[profile]` sections).
@@ -108,23 +116,40 @@ fn default_secret_env() -> String {
 }
 
 impl S3CredentialRef {
-    /// Resolve credentials from the environment, then an optional
-    /// credentials file. Error messages name variables/paths, never
-    /// values.
+    /// Resolve credentials from the referenced environment variables, files,
+    /// or OS keychain entries, then an optional credentials file. Error
+    /// messages name references/variables/paths, never values.
     pub fn resolve(&self) -> Result<S3Credentials, S3Error> {
+        self.resolve_with(&crate::credentials::SystemKeychain)
+    }
+
+    /// Resolve with an injected keychain backend (tests inject an in-memory
+    /// backend so they never touch a real OS keychain).
+    pub fn resolve_with(
+        &self,
+        backend: &dyn crate::credentials::KeychainBackend,
+    ) -> Result<S3Credentials, S3Error> {
         if self.access_key_env.trim().is_empty() || self.secret_key_env.trim().is_empty() {
             return Err(S3Error::Credentials(
                 "credential environment variable names must not be empty".to_string(),
             ));
         }
-        let env_access = non_empty_env(&self.access_key_env);
-        let env_secret = non_empty_env(&self.secret_key_env);
+        let env_access = slot_value(&self.access_key_env, "access_key_env", backend)?;
+        let env_secret = slot_value(&self.secret_key_env, "secret_key_env", backend)?;
         match (env_access, env_secret) {
             (Some(access_key_id), Some(secret_access_key)) => {
-                let session_token = self.session_token_env.as_deref().and_then(non_empty_env);
+                let session_token = match self
+                    .session_token_env
+                    .as_deref()
+                    .filter(|slot| !slot.trim().is_empty())
+                {
+                    Some(slot) => slot_value(slot, "session_token_env", backend)?
+                        .map(|secret| secret.expose().to_string()),
+                    None => None,
+                };
                 return Ok(S3Credentials {
-                    access_key_id,
-                    secret_access_key,
+                    access_key_id: access_key_id.expose().to_string(),
+                    secret_access_key: secret_access_key.expose().to_string(),
                     session_token,
                 });
             }
@@ -156,6 +181,20 @@ impl S3CredentialRef {
     pub fn is_resolvable(&self) -> bool {
         self.resolve().is_ok()
     }
+}
+
+fn slot_value(
+    value: &str,
+    field: &str,
+    backend: &dyn crate::credentials::KeychainBackend,
+) -> Result<Option<crate::credentials::SecretString>, S3Error> {
+    crate::credentials::resolve_slot_with(
+        value,
+        backend,
+        |name| std::env::var(name).ok(),
+        |path| std::fs::read_to_string(path),
+    )
+    .map_err(|error| S3Error::Credentials(format!("{field}: {error}")))
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -451,15 +490,31 @@ impl S3Transport {
                 )));
             }
         }
-        if self.credentials.access_key_env.trim().is_empty()
-            || self.credentials.secret_key_env.trim().is_empty()
-        {
-            return Err(S3Error::Config(
-                "credential environment variable names must not be empty".to_string(),
-            ));
-        }
-        Ok(())
+        validate_credentials(&self.credentials)
     }
+}
+
+fn validate_credentials(credentials: &S3CredentialRef) -> Result<(), S3Error> {
+    if credentials.access_key_env.trim().is_empty() || credentials.secret_key_env.trim().is_empty()
+    {
+        return Err(S3Error::Config(
+            "credential environment variable names must not be empty".to_string(),
+        ));
+    }
+    for (field, value) in [
+        ("access_key_env", &credentials.access_key_env),
+        ("secret_key_env", &credentials.secret_key_env),
+    ] {
+        crate::credentials::validate_slot(value)
+            .map_err(|error| S3Error::Config(format!("{field}: {error}")))?;
+    }
+    if let Some(slot) = &credentials.session_token_env {
+        if !slot.trim().is_empty() {
+            crate::credentials::validate_slot(slot)
+                .map_err(|error| S3Error::Config(format!("session_token_env: {error}")))?;
+        }
+    }
+    Ok(())
 }
 
 fn valid_bucket(bucket: &str) -> bool {
@@ -1690,6 +1745,65 @@ mod tests {
         assert!(!debug.contains("SESSION123"), "{debug}");
         assert!(!debug.contains("TESTKEY"), "{debug}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn credential_ref_accepts_keychain_references_with_mock_backend() {
+        use crate::credentials::{KeychainBackend as _, MemoryKeychain};
+
+        let backend = MemoryKeychain::new();
+        backend
+            .set("limnium-s3-test", "access", "KEYCHAINACCESS")
+            .expect("seed access");
+        backend
+            .set("limnium-s3-test", "secret", "KEYCHAINSECRET")
+            .expect("seed secret");
+        backend
+            .set("limnium-s3-test", "session", "KEYCHAINSESSION")
+            .expect("seed session");
+        let reference = S3CredentialRef {
+            access_key_env: "keychain:limnium-s3-test/access".to_string(),
+            secret_key_env: "keychain:limnium-s3-test/secret".to_string(),
+            session_token_env: Some("keychain:limnium-s3-test/session".to_string()),
+            credentials_file: None,
+            profile: None,
+        };
+        let resolved = reference.resolve_with(&backend).expect("resolve keychain");
+        assert_eq!(resolved.access_key_id, "KEYCHAINACCESS");
+        assert_eq!(resolved.secret_access_key, "KEYCHAINSECRET");
+        assert_eq!(resolved.session_token.as_deref(), Some("KEYCHAINSESSION"));
+        let debug = format!("{resolved:?}");
+        assert!(!debug.contains("KEYCHAINSECRET"), "{debug}");
+        assert!(!debug.contains("KEYCHAINSESSION"), "{debug}");
+
+        // Missing keychain entries name the reference, never a secret.
+        let missing = S3CredentialRef {
+            access_key_env: "keychain:limnium-s3-test/access".to_string(),
+            secret_key_env: "keychain:limnium-s3-test/missing".to_string(),
+            session_token_env: None,
+            credentials_file: None,
+            profile: None,
+        };
+        let error = missing
+            .resolve_with(&backend)
+            .expect_err("missing keychain entry")
+            .to_string();
+        assert!(
+            error.contains("keychain:limnium-s3-test/missing"),
+            "{error}"
+        );
+
+        // Validation accepts keychain references and rejects raw secrets.
+        let mut transport = transport();
+        transport.credentials = reference;
+        transport.validate().expect("keychain refs validate");
+        transport.credentials.secret_key_env = "sk-raw-secret".to_string();
+        let error = transport
+            .validate()
+            .expect_err("raw secret refused")
+            .to_string();
+        assert!(error.contains("secret_key_env"), "{error}");
+        assert!(!error.contains("sk-raw-secret"), "{error}");
     }
 
     #[test]

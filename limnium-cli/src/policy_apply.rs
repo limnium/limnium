@@ -547,30 +547,27 @@ fn map_notifications(
 }
 
 fn resolve_secret_ref(reference: &str) -> limnium_core::Result<String> {
-    if let Some(var) = reference.strip_prefix("env:") {
-        return std::env::var(var).map_err(|_| {
-            VaultError::Corrupt(format!(
-                "alerting.webhook_ref: environment variable `{var}` is not set"
-            ))
-        });
+    resolve_secret_ref_with(reference, &limnium_core::credentials::SystemKeychain)
+}
+
+fn resolve_secret_ref_with(
+    reference: &str,
+    backend: &dyn limnium_core::credentials::KeychainBackend,
+) -> limnium_core::Result<String> {
+    let secret = limnium_core::credentials::resolve_reference_with(
+        reference,
+        backend,
+        |name| std::env::var(name).ok(),
+        |path| std::fs::read_to_string(path),
+    )
+    .map_err(|error| VaultError::Corrupt(format!("alerting.webhook_ref: {error}")))?;
+    let url = secret.expose().trim().to_string();
+    if url.is_empty() {
+        return Err(VaultError::Corrupt(format!(
+            "alerting.webhook_ref: `{reference}` resolved to an empty value"
+        )));
     }
-    if let Some(path) = reference.strip_prefix("file:") {
-        let text = std::fs::read_to_string(path).map_err(|error| {
-            VaultError::Corrupt(format!(
-                "alerting.webhook_ref: cannot read `{path}`: {error}"
-            ))
-        })?;
-        let url = text.trim().to_string();
-        if url.is_empty() {
-            return Err(VaultError::Corrupt(format!(
-                "alerting.webhook_ref: `{path}` is empty"
-            )));
-        }
-        return Ok(url);
-    }
-    Err(VaultError::Corrupt(
-        "alerting.webhook_ref must be a reference (env:VAR or file:PATH)".to_string(),
-    ))
+    Ok(url)
 }
 
 /// Apply a policy directly to a vault directory (CLI without a running
@@ -957,5 +954,27 @@ mod tests {
             "expected empty"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keychain_webhook_ref_resolves_with_mock_backend() {
+        use limnium_core::credentials::{KeychainBackend as _, MemoryKeychain};
+
+        let backend = MemoryKeychain::new();
+        backend
+            .set(
+                "limnium-test",
+                "alert-webhook",
+                "http://127.0.0.1:9/keychain-hook",
+            )
+            .expect("seed webhook");
+        let url = resolve_secret_ref_with("keychain:limnium-test/alert-webhook", &backend)
+            .expect("keychain webhook resolution");
+        assert_eq!(url, "http://127.0.0.1:9/keychain-hook");
+        let error = resolve_secret_ref_with("keychain:limnium-test/missing", &backend)
+            .expect_err("missing keychain webhook")
+            .to_string();
+        assert!(error.contains("alerting.webhook_ref"), "{error}");
+        assert!(error.contains("keychain:limnium-test/missing"), "{error}");
     }
 }

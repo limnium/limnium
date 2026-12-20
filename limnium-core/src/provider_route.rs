@@ -1596,4 +1596,25 @@ mod tests {
         assert!(bad.validate().is_err(), "bad scheme refused");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn provider_endpoint_validation_accepts_keychain_refs_without_resolving() {
+        let mut sftp = crate::sftp::SftpTransport::new("127.0.0.1", "backup");
+        sftp.password_ref = Some("keychain:limnium/provider-sftp-password".to_string());
+        sftp.key_ref = Some("keychain:limnium/provider-sftp-key".to_string());
+        sftp.key_passphrase_ref = Some("keychain:limnium/provider-sftp-passphrase".to_string());
+        sftp.known_hosts_ref = Some("keychain:limnium/provider-known-hosts".to_string());
+        let config = ProviderConfig {
+            providers: vec![ProviderEndpoint {
+                id: "nas".to_string(),
+                transport: ProviderTransport::Sftp(sftp),
+                latency_ms: 0,
+                storage_class: None,
+            }],
+            ..ProviderConfig::default()
+        };
+        config
+            .validate()
+            .expect("keychain credential references validate without touching the keychain");
+    }
 }

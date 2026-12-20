@@ -47,8 +47,8 @@ remain before 1.0.
    bytes and metadata, and to detect tampering/corruption.
 3. **Key material** — vault master key, recipient (X25519) secret keys,
    manifest signing (Ed25519) secret keys.
-4. **Credentials** — `serve` bearer tokens, any future provider
-   credentials, signing keys.
+4. **Credentials** — `serve` bearer tokens, provider/OAuth/SFTP/AI/
+   webhook credential references, signing keys.
 5. **Host integrity** — the daemon process and the user's filesystem.
 6. **Release integrity** — source, binaries, and SBOM.
 
@@ -350,25 +350,43 @@ Secrets in process memory are not locked or zeroized by the product.
 
 - **Current state**: `providers.json` endpoints are local-directory
   roots (`LocalDir`), read-only HTTP(S) range base URLs (`Http`),
-  S3-compatible buckets (`S3`, SigV4 — #89), or `WebDAV` collections
-  (`WebDav`, Basic auth — #105). Credentials are stored **only as
-  references** — environment variable names and/or a credentials-file
-  path — never as secret values; resolved credentials have redacted
-  `Debug` output and error messages name variables/paths only. S3,
-  `WebDAV`, and read-only HTTP-range provider clients accept both
-  `http://` and `https://`; HTTPS runs in-process over rustls 0.23 with
-  the pure-Rust RustCrypto provider and the OS native trust store
-  (`rustls-native-certs`), verifying the endpoint host via SNI/hostname (or IP
-  SAN) checks. There is no skip-verify switch and no private/enterprise
-  CA root override in this pass; plain `http://` remains accepted.
+  S3-compatible buckets (`S3`, SigV4 — #89), `WebDAV` collections
+  (`WebDav`, Basic auth — #105), SFTP (`#105`), or OAuth consumer
+  storages. Credentials — S3/WebDAV keys, OAuth client secrets, SFTP
+  passwords/keys/passphrases, AI API keys, serve bearer tokens, and
+  alert webhook URLs — are stored **only as credential references**:
+  `env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT` (and/or a
+  credentials-file path) — never as secret values; resolved credentials
+  have redacted `Debug` output and error messages name references,
+  variables, or paths only. The OS keychain backend is
+  `LimniumKeychain.dylib` (`Security.framework` `SecItemCopyMatching` /
+  `SecItemAdd` / `SecItemUpdate` / `SecItemDelete`, generic passwords)
+  on macOS, the freedesktop.org Secret Service
+  (`org.freedesktop.secrets` over the session D-Bus, pure-Rust `zbus`)
+  on Linux, and Windows Credential Manager generic credentials
+  (`CredReadW`/`CredWriteW`/`CredDeleteW`) on Windows; unsupported
+  platforms and unavailable/locked keychains return an explicit error
+  with no plaintext fallback. S3, `WebDAV`, and read-only HTTP-range
+  provider clients accept both `http://` and `https://`; HTTPS runs
+  in-process over rustls 0.23 with the pure-Rust RustCrypto provider
+  and the OS native trust store (`rustls-native-certs`), verifying the
+  endpoint host via SNI/hostname (or IP SAN) checks. There is no
+  skip-verify switch and no private/enterprise CA root override in this
+  pass; plain `http://` remains accepted.
 - **Handling**: prefer `https://` endpoints (verified in-process) or
   terminate TLS and any additional provider auth in front of the
   endpoint (private network/VPN/Tailscale, reverse proxy, or
-  object-store gateway), or rely on the reference-based env/file
-  credentials for S3/WebDAV. Never embed credentials in URLs or
-  `providers.json` — the file is plaintext vault metadata. Limit env
-  files and the credentials file to the API user (vault metadata never
-  contains the values).
+  object-store gateway), or rely on the reference-based env/file/
+  keychain credentials for S3/WebDAV/SFTP/OAuth. Never embed credentials
+  in URLs or `providers.json` — the file is plaintext vault metadata.
+  Limit env files and the credentials file to the API user (vault
+  metadata never contains the values). Keychain entries are stored with
+  the OS user's keychain protection (macOS `AfterFirstUnlockThisDeviceOnly`,
+  not iCloud-synced; Linux Secret Service default collection attributes
+  `service`/`account`; Windows `CRED_PERSIST_LOCAL_MACHINE` target
+  `limnium:SERVICE/ACCOUNT`). `limnium secret set` reads the value from
+  STDIN only (no terminal prompt, no echo, never logged); macOS may
+  prompt once for access to items created by another tool.
 - **Remote restore / agent**: the only Limnium-managed credential is
   the `serve` bearer token (§5); it is not persisted in the vault and
   not logged. The product HTTP client (`serve` clients / agent / remote
@@ -385,12 +403,21 @@ Secrets in process memory are not locked or zeroized by the product.
   expose plaintext metadata it already had access to). Provider-side
   credentials should be least-privilege and never allow deleting
   Object Lock-protected history.
-- **Future requirement**: any future provider credential storage must
-  use the OS keychain or environment references (never vault metadata,
+- **Keychain backend threats**: the OS keychain protects entries at rest
+  and gates access per user/application; a same-UID process can read
+  entries it is allowed to access (same trust boundary as the env/file
+  references). The macOS shim is loaded from `Contents/Frameworks` via
+  `dlopen` with an ABI-version check and has no link-time dependency;
+  the Linux backend speaks the session-bus Secret Service `plain`
+  algorithm over the local same-user D-Bus socket (no network exposure);
+  Windows uses the user's credential store. No keychain backend falls
+  back to plaintext on failure.
+- **Future requirement**: any future credential storage must use the OS
+  keychain or environment/file references (never vault metadata,
   manifests, or logs), with least privilege and rotation; document it
-  here before shipping. (S3/WebDAV credential references already follow
-  this rule: env var names / credentials-file path only, redacted
-  `Debug`/errors.)
+  here before shipping. (Provider/OAuth/SFTP/AI/webhook credential
+  references follow this rule: env/file/keychain references only,
+  redacted `Debug`/errors.)
 
 ## 7. Supply chain, SBOM, and release integrity
 
@@ -546,7 +573,7 @@ CI runners.
 | `serve` transport | Plain HTTP by default (token/bytes cleartext on wire); optional in-process TLS with static cert/key loaded at startup; no mTLS/OCSP/rotation | Use `--tls-cert`/`--tls-key` (`https://` verified by clients) or TLS proxy/Tailscale/loopback; `0600` key; constant-time token compare |
 | Provider transport | `serve` supports in-process HTTPS on server and clients; the engine's `http:` locator still speaks plain HTTP; S3/WebDAV/HTTP-provider clients support in-process HTTPS (rustls + pure-Rust RustCrypto provider + OS native trust store) | Use `https://` for `serve` and S3/WebDAV/HTTP providers; TLS proxy for the engine `http:` locator; no secrets in `providers.json` |
 | `serve` authz | Token grants whole served vault within quota; no per-host ACL | Trusted-device model; per-host tokens + quotas; rotate |
-| Provider credentials | References only: S3/WebDAV store env var names / credentials-file path (never values), redacted `Debug`/errors; HTTP range has no auth | Out-of-band env/file with least privilege; never put secrets in `providers.json` |
+| Provider credentials | References only: `env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT` (and/or a credentials-file path; never values), redacted `Debug`/errors; OS keychain backends on macOS/Linux/Windows with no plaintext fallback; HTTP range has no auth | Out-of-band env/file/keychain with least privilege; never put secrets in `providers.json`; fallback error if the OS keychain is unavailable |
 | Ransomware / local tampering | Local vault mutable; no local WORM | Offsite append-only `serve`, multi-provider redundancy, Object Lock (operator/provider-enforced) |
 | Rollback | Catalog/index unsigned; old state replay possible | Immutable/offsite copies; signed manifests; future signed catalog |
 | Process memory | No mlock/zeroize guarantee for secrets | Accepted pre-1.0; review item |
@@ -576,8 +603,10 @@ release pipeline must produce signed releases and an SBOM.
   4. Restore/metadata path: crafted manifests/slabs, symlink/hardlink
      handling, path traversal, xattr/ACL application, strict fidelity
      semantics.
-  5. Provider credentials and remote endpoint design (as shipped; and
-     any credential store added before the review).
+  5. Provider credentials and remote endpoint design (as shipped,
+     including the `env:`/`file:`/`keychain:` reference layer, the macOS
+     Keychain ObjC shim, the Linux Secret Service `zbus` backend, and
+     the Windows Credential Manager FFI boundary).
   6. Supply chain and release pipeline: lockfile, license boundary,
      build reproducibility, SBOM and signing/provenance verification,
      CI permissions.

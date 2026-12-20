@@ -499,8 +499,9 @@ which drives the Linux urgency hint and the Windows balloon icon.
     `cargo test -p limnium-app` are green; `limnium --self-test` checks
     `Contents/Frameworks/LimniumNotify.dylib`,
     `Contents/Frameworks/LimniumStatus.dylib`,
-    `Contents/Frameworks/LimniumQuickLook.dylib`, and
-    `Contents/Frameworks/LimniumTrash.dylib` and passes in a bundle.
+    `Contents/Frameworks/LimniumQuickLook.dylib`,
+    `Contents/Frameworks/LimniumTrash.dylib`, and
+    `Contents/Frameworks/LimniumKeychain.dylib` and passes in a bundle.
 14. Quick Look (#137): in the packaged app, scan a live folder and click
     **Quick Look** on a largest-file or top-directory row (the panel
     opens and updates on a second click; Esc/close hides it), then click

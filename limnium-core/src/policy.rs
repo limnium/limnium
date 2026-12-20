@@ -345,7 +345,8 @@ pub struct CloudSyncPolicy {
     /// Remote endpoint (`http://...` `limnium serve` URL, or a provider id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
-    /// Reference to a token: `env:NAME` or `file:PATH` — never the secret.
+    /// Reference to a token: `env:NAME`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT` — never the secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_ref: Option<String>,
     /// Sync cadence in seconds; `None` follows the snapshot schedule.
@@ -408,33 +409,12 @@ fn looks_like_secret_material(text: &str) -> bool {
 fn validate_secret_ref(name: &str, value: &str) -> Result<()> {
     if looks_like_secret_material(value) {
         return Err(VaultError::Corrupt(format!(
-            "{name} must be a reference (env:VAR or file:PATH), never secret material"
+            "{name} must be a reference (env:VAR, file:PATH, or keychain:SERVICE/ACCOUNT), \
+             never secret material"
         )));
     }
-    let trimmed = value.trim();
-    if let Some(var) = trimmed.strip_prefix("env:") {
-        if var.is_empty()
-            || !var
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-        {
-            return Err(VaultError::Corrupt(format!(
-                "{name}: `env:{var}` is not a valid environment variable name"
-            )));
-        }
-        return Ok(());
-    }
-    if let Some(path) = trimmed.strip_prefix("file:") {
-        if path.trim().is_empty() {
-            return Err(VaultError::Corrupt(format!(
-                "{name}: `file:` reference needs a path"
-            )));
-        }
-        return Ok(());
-    }
-    Err(VaultError::Corrupt(format!(
-        "{name} must be a reference with an `env:` or `file:` prefix"
-    )))
+    crate::credentials::validate_reference(value)
+        .map_err(|error| VaultError::Corrupt(format!("{name}: {error}")))
 }
 
 /// One bandwidth window (`HH:MM` UTC, days of week).
@@ -626,7 +606,8 @@ impl MaintenancePolicy {
 }
 
 /// Alerting policy. Notification delivery is a daemon/transport concern;
-/// targets are references (`env:` / `file:`), never inline secrets.
+/// targets are references (`env:`, `file:`, or `keychain:`), never inline
+/// secrets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)] // independent alert toggles
@@ -642,7 +623,8 @@ pub struct AlertingPolicy {
     /// Minimum anomaly severity that pages.
     #[serde(default = "default_min_severity")]
     pub min_severity: Severity,
-    /// Webhook target reference (`env:VAR` / `file:PATH`).
+    /// Webhook target reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_ref: Option<String>,
 }
@@ -2325,6 +2307,23 @@ mod tests {
         assert!(policy.validate().is_err());
         policy.cloud_sync.token_ref = Some("env:LIMNIUM_TOKEN".to_string());
         policy.validate().expect("env reference is valid");
+        policy.cloud_sync.token_ref = Some("keychain:limnium/policy-token".to_string());
+        policy.validate().expect("keychain reference is valid");
+        policy.cloud_sync.token_ref = Some("keychain:limnium".to_string());
+        assert!(
+            policy.validate().is_err(),
+            "malformed keychain reference is refused"
+        );
+        policy.cloud_sync.token_ref = Some("env:LIMNIUM_TOKEN".to_string());
+        policy.alerting.webhook_ref = Some("keychain:limnium/alert-webhook".to_string());
+        policy
+            .validate()
+            .expect("keychain webhook reference is valid");
+        policy.alerting.webhook_ref = Some("https://user:pass@hook.test/x".to_string());
+        assert!(
+            policy.validate().is_err(),
+            "inline webhook secret is refused"
+        );
 
         let mut policy = Policy::default();
         policy.encryption.recipients = vec!["-----BEGIN PRIVATE KEY-----".to_string()];

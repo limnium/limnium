@@ -22,6 +22,8 @@
 #                                               packaging/macos/quicklook/LimniumQuickLook.m
 #   Contents/Frameworks/LimniumTrash.dylib      native Trash shim compiled from
 #                                               packaging/macos/trash/LimniumTrash.m
+#   Contents/Frameworks/LimniumKeychain.dylib   OS keychain shim compiled from
+#                                               packaging/macos/keychain/LimniumKeychain.m
 #
 # Sparkle 2 is fetched from its pinned GitHub release, verified against a
 # checked-in SHA-256, and cached in $SPARKLE_CACHE_DIR (default
@@ -539,6 +541,39 @@ build_trash_shim() {
 
 build_trash_shim "${APP}"
 
+# Compile the OS keychain shim (Security.framework generic passwords) and
+# embed it in Contents/Frameworks. Loaded at runtime with dlopen() by
+# limnium-core/src/credentials.rs for the bundled limnium/limniumd helpers and
+# the app; a missing shim reports an explicit keychain-unavailable error.
+build_keychain_shim() {
+    local app="$1"
+    app="$(cd "${app}" && pwd)"
+    local src="${REPO_ROOT}/packaging/macos/keychain/LimniumKeychain.m"
+    local dest="${app}/Contents/Frameworks/LimniumKeychain.dylib"
+    if [[ ! -f "${src}" ]]; then
+        echo "error: missing keychain shim source: ${src}" >&2
+        exit 1
+    fi
+    if ! command -v "${XCODE_BIN:-xcrun}" >/dev/null 2>&1; then
+        echo "error: ${XCODE_BIN:-xcrun} is required to compile the keychain shim (${src}); install the Xcode command line tools" >&2
+        exit 1
+    fi
+    mkdir -p "${app}/Contents/Frameworks"
+    echo "=== Compiling keychain shim (${SHIM_ARCH_FLAGS[*]}) ==="
+    "${XCODE_BIN:-xcrun}" --sdk macosx clang -fobjc-arc -dynamiclib -Wall \
+        "${SHIM_ARCH_FLAGS[@]}" \
+        -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
+        -framework Foundation -framework Security \
+        -install_name "@rpath/LimniumKeychain.dylib" \
+        "-Wl,-rpath,@loader_path" \
+        "-Wl,-rpath,@executable_path/../Frameworks" \
+        -o "${dest}" "${src}"
+    chmod 0755 "${dest}"
+    echo "  $(lipo -archs "${dest}")  Frameworks/LimniumKeychain.dylib"
+}
+
+build_keychain_shim "${APP}"
+
 # Sparkle 2 framework + shim (resolved above).
 if [[ -n "${SPARKLE_FRAMEWORK}" ]]; then
     mkdir -p "${APP}/Contents/Frameworks"
@@ -601,7 +636,7 @@ elif [[ -n "${SIGN_IDENTITY}" ]]; then
 else
     echo "=== Ad-hoc codesigning (Hardened Runtime; no Developer ID identity) ==="
     SIGN_ENTITLEMENTS="${ENTITLEMENTS}"
-    if [[ -n "${SPARKLE_FRAMEWORK}" || -f "${APP}/Contents/Frameworks/LimniumNotify.dylib" || -f "${APP}/Contents/Frameworks/LimniumStatus.dylib" || -f "${APP}/Contents/Frameworks/LimniumQuickLook.dylib" || -f "${APP}/Contents/Frameworks/LimniumTrash.dylib" ]]; then
+    if [[ -n "${SPARKLE_FRAMEWORK}" || -f "${APP}/Contents/Frameworks/LimniumNotify.dylib" || -f "${APP}/Contents/Frameworks/LimniumStatus.dylib" || -f "${APP}/Contents/Frameworks/LimniumQuickLook.dylib" || -f "${APP}/Contents/Frameworks/LimniumTrash.dylib" || -f "${APP}/Contents/Frameworks/LimniumKeychain.dylib" ]]; then
         # Ad-hoc signatures carry no Team ID, so dyld's library validation
         # rejects loading the in-bundle shims/framework into the hardened
         # process ("mapping process and mapped file have different Team

@@ -38,7 +38,7 @@ refuses).
 | `encryption` | `encrypt`, `identity_key` (path), `signing_key` (path), `recipients` (public keys) | references only — never secrets |
 | `tiers` | `hot_days`, `warm_days`, `hot_slabs`, `cold_class`, `billable_horizons` | hot → warm → cold age schedule + billable horizons |
 | `placement` | `providers`, `topology`, `tier_providers`, `price_overrides` | provider placement/replication/redundancy + price book |
-| `cloud_sync` | `enabled`, `endpoint`, `token_ref`, `every_secs` | sync intent; `token_ref` is `env:VAR` or `file:PATH` |
+| `cloud_sync` | `enabled`, `endpoint`, `token_ref`, `every_secs` | sync intent; `token_ref` is `env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT` |
 | `bandwidth` | `upload_kbps`, `download_kbps`, `windows[]` | caps and `HH:MM` UTC windows (`daily` / `mon`…`sun`) |
 | `maintenance` | `scrub_every_days`, `scrub_mode`, `scrub_percent`, `audit_every_days`, `restore_drill_every_days`, `health_check_every_secs` | audit/scrub/drill cadence |
 | `alerting` | `on_snapshot_failure`, `on_anomaly`, `on_cost_cap`, `on_scrub_failure`, `min_severity`, `webhook_ref` | alerts; `webhook_ref` is a reference |
@@ -241,7 +241,7 @@ atomically (temp + fsync + rename) with best-effort rollback on failure:
 | Target | Mapping |
 |---|---|
 | `policy.json` | canonical policy document (`Policy::to_json`) |
-| `daemon.json` | `sources` (enabled policy sources; existing sources kept when the policy lists none), `rpo_secs`, `power_policy`, `retention` (existing legal holds are unioned, never dropped), `cloud_sync` (`endpoint` → provider id(s), `every_secs` → schedule cadence), `limits` (`bandwidth.upload_kbps` / `download_kbps` → bytes/s `*_bps`, daily windows → UTC pause windows), `notifications` (`alerting.webhook_ref` resolved from `env:` / `file:` into a webhook; existing webhooks kept when the reference is unset), `encryption.signing_key` / `identity_key` (when set) |
+| `daemon.json` | `sources` (enabled policy sources; existing sources kept when the policy lists none), `rpo_secs`, `power_policy`, `retention` (existing legal holds are unioned, never dropped), `cloud_sync` (`endpoint` → provider id(s), `every_secs` → schedule cadence), `limits` (`bandwidth.upload_kbps` / `download_kbps` → bytes/s `*_bps`, daily windows → UTC pause windows), `notifications` (`alerting.webhook_ref` resolved from `env:` / `file:` / `keychain:` into a webhook; existing webhooks kept when the reference is unset), `encryption.signing_key` / `identity_key` (when set) |
 | `vault.toml` | `[tiers] hot_days`, `warm_days` (other vault fields preserved) |
 | `tier.json` | `hot_slabs`, `cold_class`, `billable_horizons`, `max_retrieval_tier` |
 | `cost.json` | `placement.tier_providers`, `placement.price_overrides` |
