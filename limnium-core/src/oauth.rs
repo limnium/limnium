@@ -1339,6 +1339,11 @@ pub fn run_loopback_flow(
     let code = loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
+                // Accepted sockets inherit O_NONBLOCK from the listener on
+                // macOS; make the callback stream blocking before reading.
+                stream
+                    .set_nonblocking(false)
+                    .map_err(|error| OAuthError::Flow(format!("loopback stream: {error}")))?;
                 let request_line = read_callback_request(&mut stream).unwrap_or_default();
                 let mut parts = request_line.split_whitespace();
                 let method = parts.next().unwrap_or("");
