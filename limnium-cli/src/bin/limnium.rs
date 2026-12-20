@@ -321,7 +321,8 @@ struct SftpAddArgs {
     #[arg(long = "sftp-retry-delay-ms")]
     sftp_retry_delay_ms: Option<u64>,
     /// OpenSSH client config file (`ssh_config` subset: `Host` patterns,
-    /// `HostName`, `Port`, `User`, `IdentityFile`, `ProxyJump`, `Include`;
+    /// `Match` criteria `all`/`host`/`originalhost`/`user`, `HostName`,
+    /// `Port`, `User`, `IdentityFile`, `ProxyJump`, `Include`;
     /// `ProxyCommand` is unsupported).
     #[arg(long = "sftp-config")]
     sftp_config: Option<PathBuf>,
@@ -6117,7 +6118,9 @@ fn build_sftp_transport(
     sftp: &SftpAddArgs,
 ) -> Result<Option<limnium_core::provider_route::ProviderTransport>, limnium_core::VaultError> {
     use limnium_core::sftp::{SftpTransport, DEFAULT_PORT};
-    use limnium_core::ssh_config::{expand_config_path, load_config_ref, parse_proxy_jump_for};
+    use limnium_core::ssh_config::{
+        expand_config_path, load_config_ref, parse_proxy_jump_for, SshResolveContext,
+    };
     let wants_sftp = sftp.sftp_host.is_some()
         || sftp.sftp_host_alias.is_some()
         || sftp.sftp_config.is_some()
@@ -6148,10 +6151,20 @@ fn build_sftp_transport(
         })?),
         None => None,
     };
+    let resolve_context = SshResolveContext {
+        user: sftp
+            .sftp_username
+            .clone()
+            .filter(|name| !name.trim().is_empty()),
+    };
     let resolved = match (&config, &sftp.sftp_host_alias) {
-        (Some(config), Some(alias)) => Some(config.resolve_effective(alias).map_err(|error| {
-            limnium_core::VaultError::Corrupt(format!("invalid SSH config: {error}"))
-        })?),
+        (Some(config), Some(alias)) => Some(
+            config
+                .resolve_effective_with_context(alias, &resolve_context)
+                .map_err(|error| {
+                    limnium_core::VaultError::Corrupt(format!("invalid SSH config: {error}"))
+                })?,
+        ),
         _ => None,
     };
     let host = sftp
