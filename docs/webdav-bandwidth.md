@@ -8,12 +8,13 @@ subprocesses in product paths).
 
 ## Why WebDAV, not FUSE
 
-FUSE is not implemented. FUSE bindings for macOS (macFUSE / FSKit) and
-Linux (libfuse) require linking a C library or an out-of-process helper
-and, on macOS, a kernel extension or Apple-only FSKit framework. That
-violates Limnium's no-C / `unsafe`-denied / no-subprocess product law,
-and would not build on Windows. The supported filesystem bridge is
-**WebDAV over the existing HTTP endpoint**:
+FUSE is not implemented (current status: WebDAV remains the supported
+filesystem bridge; no FUSE crate or bindings are in-tree). FUSE bindings
+for macOS (macFUSE / FSKit) and Linux (libfuse) require linking a C
+library or an out-of-process helper and, on macOS, a kernel extension or
+Apple-only FSKit framework. That violates Limnium's no-C / `unsafe`-denied /
+no-subprocess product law, and would not build on Windows. The supported
+filesystem bridge is **WebDAV over the existing HTTP endpoint**:
 
 - Finder (macOS), Windows Explorer and Linux `davfs2` all mount WebDAV
   natively or with a standard OS client.
@@ -242,7 +243,7 @@ Evaluated setups and their status:
 | Remote agent → `limnium serve` over HTTP/HTTPS | **Supported + tested** | The existing append-only serve protocol (`/slabs`, `/manifests`, `/catalog`, `/locate`) is the writable target; agents push idempotently. In-process TLS (`--tls-cert`/`--tls-key`) or a TLS-terminating reverse proxy / Tailscale covers transport; clients verify `https://` certificates against the OS trust store. |
 | NAS/local share mounted as a filesystem | **Supported via OS mount** | Put the vault directory on the mounted share; slab/snapshot files are ordinary immutable files and `file:` locators read them. Advisory single-writer locking (`limnium.lock` / `vault.lock`) depends on the share honoring POSIX/Windows advisory locks; SMB/NFS lock semantics vary, so run one writer (daemon) per share and avoid concurrent writers across hosts. Not covered by an automated SMB/NFS test harness in this repo. |
 | SMB provider transport | **Not implemented** | No SMB client in-tree; use an OS-mounted SMB share as a vault/provider `LocalDir` root. |
-| SFTP/SSH target | **Not implemented** | Out of scope for #97; no subprocesses in product paths means no `ssh`/`sftp` CLI shim, and no pure-Rust SSH/SFTP client dependency is in-tree (#105). |
+| SFTP/SSH target | **Supported + tested** | Shipped pure-Rust SSH-2 + SFTP v3 provider client (no subprocess `ssh`/`sftp` shim, no C/asm, MSRV 1.85); see [`providers.md`](providers.md#sftp-provider-105). |
 | macOS File Provider native extension | **Planned / documented** | See the File Provider plan above; requires the Swift/Apple-SDK app extension, not pure-Rust core. |
 
 ## Tests

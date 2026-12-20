@@ -51,9 +51,10 @@ impl LocatorClass {
     }
 }
 
-/// Client-side encryption profile. `none` is the only profile today —
-/// the engine carries encryption configuration but Limnium has no key
-/// management yet, so claiming otherwise would be dishonest.
+/// Client-side encryption profile. `none` is the only value accepted in
+/// `vault.toml` today; encryption keys themselves live in the engine
+/// `vault.key` envelopes managed by `limnium key` (see
+/// `docs/design/encryption.md`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EncryptionProfile {
@@ -151,7 +152,7 @@ impl VaultConfig {
              band_target_bytes = {}\n\
              # Locator class: \"local\" (only class implemented today).\n\
              locator_class = \"{}\"\n\
-             # Encryption profile: \"none\" (key management not implemented yet).\n\
+             # Config profile: \"none\" (the only accepted value today; vault encryption keys are managed separately by `limnium key`).\n\
              encryption_profile = \"{}\"\n\
              \n\
              [tiers]\n\

@@ -598,8 +598,9 @@ id — raw tokens are rejected; token files stay `file:PATH`). Tokens
 refresh on expiry/`401` with bounded retries and
 redacted errors; list/put/ranged-get/metadata/delete, upload sessions/
 resumable uploads, cloud sync/resume/restore, and WORM refusal all mirror
-the WebDAV path. SFTP/SSH remains blocked by the no-C/no-asm/MSRV-1.85
-rules (see `docs/providers.md` — SFTP status).
+the WebDAV path. SFTP/SSH is implemented with a self-contained pure-Rust
+SSH-2 + SFTP v3 client (no C/assembly, MSRV 1.85; see `docs/providers.md`
+— SFTP provider).
 
 ### Ransomware detection, WORM/Object Lock, and holds (#115)
 
