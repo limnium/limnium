@@ -64,6 +64,8 @@ const MSG_USERAUTH_SUCCESS: u8 = 52;
 const MSG_USERAUTH_INFO_REQUEST: u8 = 60;
 const MSG_USERAUTH_PK_OK: u8 = 60;
 const MSG_USERAUTH_INFO_RESPONSE: u8 = 61;
+const MSG_GLOBAL_REQUEST: u8 = 80;
+const MSG_REQUEST_FAILURE: u8 = 82;
 const MSG_CHANNEL_OPEN: u8 = 90;
 const MSG_CHANNEL_OPEN_CONFIRMATION: u8 = 91;
 const MSG_CHANNEL_OPEN_FAILURE: u8 = 92;
@@ -124,6 +126,7 @@ pub enum MockHostKey {
 /// baseline: `ssh-ed25519` host key, `aes128-ctr` + `hmac-sha2-256`, and
 /// SFTP `posix-rename@openssh.com`/`fsync@openssh.com` extensions.
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct MockSftpConfig {
     pub password: Option<String>,
     pub password_auth_enabled: bool,
@@ -134,6 +137,7 @@ pub struct MockSftpConfig {
     pub ciphers: Vec<String>,
     pub server_sig_algs: Option<Vec<String>>,
     pub sftp_extensions: bool,
+    pub direct_tcpip_allowed: bool,
 }
 
 impl Default for MockSftpConfig {
@@ -148,6 +152,7 @@ impl Default for MockSftpConfig {
             ciphers: vec!["aes128-ctr".to_string()],
             server_sig_algs: None,
             sftp_extensions: true,
+            direct_tcpip_allowed: false,
         }
     }
 }
@@ -682,7 +687,7 @@ impl MockChacha {
         Ok(Self { key })
     }
 
-    fn stream(&self, key: &[u8], seq: u32, block: u32) -> MockResult<ChaCha20Legacy> {
+    fn stream(key: &[u8], seq: u32, block: u32) -> MockResult<ChaCha20Legacy> {
         let mut nonce = LegacyNonce::default();
         nonce.copy_from_slice(&u64::from(seq).to_be_bytes());
         let mut cipher = ChaCha20Legacy::new_from_slices(key, &nonce)
@@ -695,17 +700,17 @@ impl MockChacha {
 
     fn poly_key(&self, seq: u32) -> MockResult<[u8; 32]> {
         let mut poly_key = [0u8; 32];
-        let mut cipher = self.stream(&self.key[..32], seq, 0)?;
+        let mut cipher = Self::stream(&self.key[..32], seq, 0)?;
         cipher.apply_keystream(&mut poly_key);
         Ok(poly_key)
     }
 
-    fn seal(&self, seq: u32, plain_length: &[u8; 4], body: &[u8]) -> MockResult<Vec<u8>> {
-        let mut encrypted_length = *plain_length;
-        let mut length_cipher = self.stream(&self.key[32..], seq, 0)?;
+    fn seal(&self, seq: u32, plain_length: [u8; 4], body: &[u8]) -> MockResult<Vec<u8>> {
+        let mut encrypted_length = plain_length;
+        let mut length_cipher = Self::stream(&self.key[32..], seq, 0)?;
         length_cipher.apply_keystream(&mut encrypted_length);
         let mut encrypted_body = body.to_vec();
-        let mut body_cipher = self.stream(&self.key[..32], seq, 1)?;
+        let mut body_cipher = Self::stream(&self.key[..32], seq, 1)?;
         body_cipher.apply_keystream(&mut encrypted_body);
         let poly_key = self.poly_key(seq)?;
         let mut message = Vec::with_capacity(4 + encrypted_body.len());
@@ -719,9 +724,9 @@ impl MockChacha {
         Ok(frame)
     }
 
-    fn decrypt_length(&self, seq: u32, encrypted_length: &[u8; 4]) -> MockResult<[u8; 4]> {
-        let mut plain = *encrypted_length;
-        let mut cipher = self.stream(&self.key[32..], seq, 0)?;
+    fn decrypt_length(&self, seq: u32, encrypted_length: [u8; 4]) -> MockResult<[u8; 4]> {
+        let mut plain = encrypted_length;
+        let mut cipher = Self::stream(&self.key[32..], seq, 0)?;
         cipher.apply_keystream(&mut plain);
         Ok(plain)
     }
@@ -729,20 +734,20 @@ impl MockChacha {
     fn open(
         &self,
         seq: u32,
-        encrypted_length: &[u8; 4],
+        encrypted_length: [u8; 4],
         encrypted_body: &[u8],
         tag: &[u8],
     ) -> MockResult<Vec<u8>> {
         let poly_key = self.poly_key(seq)?;
         let mut message = Vec::with_capacity(4 + encrypted_body.len());
-        message.extend_from_slice(encrypted_length);
+        message.extend_from_slice(&encrypted_length);
         message.extend_from_slice(encrypted_body);
         let expected = Poly1305::new(&poly_key.into()).compute_unpadded(&message);
         if expected.as_slice() != tag {
             return Err("mock chacha tag mismatch".to_string());
         }
         let mut body = encrypted_body.to_vec();
-        let mut cipher = self.stream(&self.key[..32], seq, 1)?;
+        let mut cipher = Self::stream(&self.key[..32], seq, 1)?;
         cipher.apply_keystream(&mut body);
         Ok(body)
     }
@@ -832,68 +837,13 @@ impl ServerCodec {
     }
 
     fn write_packet(&mut self, stream: &mut TcpStream, payload: &[u8]) -> MockResult<()> {
-        let padding = match &self.out_cipher {
-            Some(MockCipher::Gcm(_)) => {
-                let mut padding = 16 - ((1 + payload.len()) % 16);
-                if padding < 4 {
-                    padding += 16;
-                }
-                padding
-            }
-            Some(MockCipher::ChaCha(_)) | None => {
-                let mut padding = 8 - ((4 + 1 + payload.len()) % 8);
-                if padding < 4 {
-                    padding += 8;
-                }
-                padding
-            }
-            Some(_) => {
-                let mut padding = 16 - ((4 + 1 + payload.len()) % 16);
-                if padding < 4 {
-                    padding += 16;
-                }
-                padding
-            }
-        };
-        let packet_len = 1 + payload.len() + padding;
-        let length_bytes = u32::try_from(packet_len).map_err(|_| "len")?.to_be_bytes();
-        let mut body = Vec::with_capacity(packet_len);
-        body.push(u8::try_from(padding).map_err(|_| "pad")?);
-        body.extend_from_slice(payload);
-        for index in 0..padding {
-            body.push(u8::try_from(index + 1).unwrap_or(0));
-        }
-        let seq = self.send_seq;
-        let mac_key = self.out_mac;
-        let buf = match self.out_cipher.as_mut() {
-            None => {
-                let mut frame = Vec::with_capacity(4 + packet_len);
-                frame.extend_from_slice(&length_bytes);
-                frame.extend_from_slice(&body);
-                frame
-            }
-            Some(MockCipher::Gcm(gcm)) => {
-                let ciphertext = gcm.seal(&length_bytes, &body)?;
-                let mut frame = Vec::with_capacity(4 + ciphertext.len());
-                frame.extend_from_slice(&length_bytes);
-                frame.extend_from_slice(&ciphertext);
-                frame
-            }
-            Some(MockCipher::ChaCha(chacha)) => chacha.seal(seq, &length_bytes, &body)?,
-            Some(cipher) => {
-                let key = mac_key.as_ref().ok_or("missing out mac")?;
-                let mut plain = Vec::with_capacity(4 + packet_len);
-                plain.extend_from_slice(&length_bytes);
-                plain.extend_from_slice(&body);
-                let mac = Self::derive_mac(key, seq, &plain)?;
-                cipher.apply_stream(&mut plain)?;
-                plain.extend_from_slice(&mac);
-                plain
-            }
-        };
-        self.send_seq = self.send_seq.wrapping_add(1);
-        stream.write_all(&buf).map_err(|error| error.to_string())?;
-        stream.flush().map_err(|error| error.to_string())
+        write_mock_packet(
+            &mut self.send_seq,
+            &mut self.out_cipher,
+            self.out_mac,
+            stream,
+            payload,
+        )
     }
 
     fn read_packet(&mut self, stream: &mut TcpStream) -> MockResult<Vec<u8>> {
@@ -906,7 +856,7 @@ impl ServerCodec {
         match self.in_cipher.as_mut() {
             Some(MockCipher::Gcm(_)) | None => {}
             Some(MockCipher::ChaCha(chacha)) => {
-                length_plain = chacha.decrypt_length(seq, &len_bytes)?;
+                length_plain = chacha.decrypt_length(seq, len_bytes)?;
             }
             Some(cipher) => cipher.apply_stream(&mut length_plain)?,
         }
@@ -936,7 +886,7 @@ impl ServerCodec {
                     .read_exact(&mut packet)
                     .map_err(|error| error.to_string())?;
                 let tag = packet.split_off(packet_len);
-                chacha.open(seq, &len_bytes, &packet, &tag)?
+                chacha.open(seq, len_bytes, &packet, &tag)?
             }
             Some(cipher) => {
                 let mut body = vec![0u8; packet_len];
@@ -966,6 +916,131 @@ impl ServerCodec {
         }
         Ok(body[1..1 + packet_len - padding - 1].to_vec())
     }
+}
+
+fn write_mock_packet(
+    send_seq: &mut u32,
+    out_cipher: &mut Option<MockCipher>,
+    out_mac: Option<[u8; 32]>,
+    stream: &mut TcpStream,
+    payload: &[u8],
+) -> MockResult<()> {
+    let padding = match out_cipher {
+        Some(MockCipher::Gcm(_)) => {
+            let mut padding = 16 - ((1 + payload.len()) % 16);
+            if padding < 4 {
+                padding += 16;
+            }
+            padding
+        }
+        Some(MockCipher::ChaCha(_)) | None => {
+            let mut padding = 8 - ((4 + 1 + payload.len()) % 8);
+            if padding < 4 {
+                padding += 8;
+            }
+            padding
+        }
+        Some(_) => {
+            let mut padding = 16 - ((4 + 1 + payload.len()) % 16);
+            if padding < 4 {
+                padding += 16;
+            }
+            padding
+        }
+    };
+    let packet_len = 1 + payload.len() + padding;
+    let length_bytes = u32::try_from(packet_len).map_err(|_| "len")?.to_be_bytes();
+    let mut body = Vec::with_capacity(packet_len);
+    body.push(u8::try_from(padding).map_err(|_| "pad")?);
+    body.extend_from_slice(payload);
+    for index in 0..padding {
+        body.push(u8::try_from(index + 1).unwrap_or(0));
+    }
+    let seq = *send_seq;
+    let buf = match out_cipher.as_mut() {
+        None => {
+            let mut frame = Vec::with_capacity(4 + packet_len);
+            frame.extend_from_slice(&length_bytes);
+            frame.extend_from_slice(&body);
+            frame
+        }
+        Some(MockCipher::Gcm(gcm)) => {
+            let ciphertext = gcm.seal(&length_bytes, &body)?;
+            let mut frame = Vec::with_capacity(4 + ciphertext.len());
+            frame.extend_from_slice(&length_bytes);
+            frame.extend_from_slice(&ciphertext);
+            frame
+        }
+        Some(MockCipher::ChaCha(chacha)) => chacha.seal(seq, length_bytes, &body)?,
+        Some(cipher) => {
+            let key = out_mac.as_ref().ok_or("missing out mac")?;
+            let mut plain = Vec::with_capacity(4 + packet_len);
+            plain.extend_from_slice(&length_bytes);
+            plain.extend_from_slice(&body);
+            let mac = ServerCodec::derive_mac(key, seq, &plain)?;
+            cipher.apply_stream(&mut plain)?;
+            plain.extend_from_slice(&mac);
+            plain
+        }
+    };
+    *send_seq = send_seq.wrapping_add(1);
+    stream.write_all(&buf).map_err(|error| error.to_string())?;
+    stream.flush().map_err(|error| error.to_string())
+}
+
+struct TunnelSender {
+    send_seq: u32,
+    out_cipher: Option<MockCipher>,
+    out_mac: Option<[u8; 32]>,
+    stream: TcpStream,
+    client_channel: u32,
+    peer_window: u32,
+    peer_max_packet: u32,
+}
+
+impl TunnelSender {
+    fn send_packet(&mut self, payload: &[u8]) -> MockResult<()> {
+        write_mock_packet(
+            &mut self.send_seq,
+            &mut self.out_cipher,
+            self.out_mac,
+            &mut self.stream,
+            payload,
+        )
+    }
+}
+
+fn tunnel_channel_write(sender: &Arc<Mutex<TunnelSender>>, mut data: &[u8]) -> MockResult<()> {
+    while !data.is_empty() {
+        let chunk = {
+            let mut guard = sender.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.peer_window == 0 {
+                drop(guard);
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            let max_packet = usize::try_from(guard.peer_max_packet)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(64)
+                .clamp(1024, 16 * 1024);
+            let chunk_len = data
+                .len()
+                .min(max_packet)
+                .min(usize::try_from(guard.peer_window).unwrap_or(usize::MAX));
+            if chunk_len == 0 {
+                return Err("peer window too small".to_string());
+            }
+            let mut writer = Writer::new();
+            writer.u8(MSG_CHANNEL_DATA);
+            writer.u32(guard.client_channel);
+            writer.string(&data[..chunk_len]);
+            guard.send_packet(&writer.0)?;
+            guard.peer_window -= u32::try_from(chunk_len).unwrap_or(u32::MAX);
+            chunk_len
+        };
+        data = &data[chunk..];
+    }
+    Ok(())
 }
 
 fn derive_key(
@@ -1998,6 +2073,129 @@ impl MockConn {
     }
 }
 
+impl MockConn {
+    #[allow(clippy::too_many_lines)]
+    fn direct_tcpip_loop(&mut self, stream: &mut TcpStream, target: TcpStream) -> MockResult<()> {
+        let write_stream = try_clone_stream(&self.stream)?;
+        let sender = Arc::new(Mutex::new(TunnelSender {
+            send_seq: self.codec.send_seq,
+            out_cipher: self.codec.out_cipher.take(),
+            out_mac: self.codec.out_mac,
+            stream: write_stream,
+            client_channel: self.client_channel,
+            peer_window: self.peer_window,
+            peer_max_packet: self.peer_max_packet,
+        }));
+        let mut target_write = target;
+        let mut target_read = try_clone_stream(&target_write)?;
+        let reader_sender = Arc::clone(&sender);
+        let reader = thread::spawn(move || -> MockResult<()> {
+            let mut buf = [0u8; 8192];
+            loop {
+                match target_read.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(count) => tunnel_channel_write(&reader_sender, &buf[..count])?,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let mut guard = reader_sender.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut eof = Writer::new();
+            eof.u8(MSG_CHANNEL_EOF);
+            eof.u32(guard.client_channel);
+            let _ = guard.send_packet(&eof.0);
+            let mut close = Writer::new();
+            close.u8(MSG_CHANNEL_CLOSE);
+            close.u32(guard.client_channel);
+            let _ = guard.send_packet(&close.0);
+            Ok(())
+        });
+        let mut local_window = self.local_window;
+        let mut pending_adjust = 0u32;
+        let result = loop {
+            let payload = match self.codec.read_packet(stream) {
+                Ok(payload) => payload,
+                Err(error) => break Err(error),
+            };
+            let Some(kind) = payload.first().copied() else {
+                break Err("empty SSH packet".to_string());
+            };
+            match kind {
+                MSG_CHANNEL_DATA => {
+                    let mut reader = Reader::new(&payload[1..]);
+                    let recipient = reader.u32()?;
+                    let data = reader.string()?;
+                    if recipient != self.client_channel {
+                        break Err("channel data for unknown channel".to_string());
+                    }
+                    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+                    if len > local_window {
+                        break Err("client exceeded server window".to_string());
+                    }
+                    local_window -= len;
+                    if let Err(error) = target_write.write_all(data) {
+                        break Err(io_error(error));
+                    }
+                    pending_adjust = pending_adjust.saturating_add(len);
+                    if pending_adjust >= WINDOW_ADJUST_THRESHOLD {
+                        let amount = pending_adjust;
+                        pending_adjust = 0;
+                        let mut guard = sender.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut adjust = Writer::new();
+                        adjust.u8(MSG_CHANNEL_WINDOW_ADJUST);
+                        adjust.u32(guard.client_channel);
+                        adjust.u32(amount);
+                        if let Err(error) = guard.send_packet(&adjust.0) {
+                            break Err(error);
+                        }
+                        local_window = local_window.saturating_add(amount);
+                    }
+                }
+                MSG_CHANNEL_WINDOW_ADJUST => {
+                    let mut reader = Reader::new(&payload[1..]);
+                    let _recipient = reader.u32()?;
+                    let bytes = reader.u32()?;
+                    let mut guard = sender.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.peer_window = guard.peer_window.saturating_add(bytes);
+                }
+                MSG_CHANNEL_EOF => {
+                    let _ = target_write.shutdown(std::net::Shutdown::Write);
+                }
+                MSG_CHANNEL_CLOSE | MSG_DISCONNECT => break Ok(()),
+                MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED | MSG_EXT_INFO => {}
+                MSG_CHANNEL_REQUEST => {
+                    let mut reader = Reader::new(&payload[1..]);
+                    let _recipient = reader.u32()?;
+                    let _request = reader.name()?;
+                    let want_reply = reader.bool()?;
+                    if want_reply {
+                        let mut guard = sender.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut reply = Writer::new();
+                        reply.u8(MSG_CHANNEL_FAILURE);
+                        reply.u32(guard.client_channel);
+                        let _ = guard.send_packet(&reply.0);
+                    }
+                }
+                MSG_GLOBAL_REQUEST => {
+                    let mut reader = Reader::new(&payload[1..]);
+                    let _name = reader.name()?;
+                    let want_reply = reader.bool()?;
+                    if want_reply {
+                        let mut guard = sender.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut reply = Writer::new();
+                        reply.u8(MSG_REQUEST_FAILURE);
+                        let _ = guard.send_packet(&reply.0);
+                    }
+                }
+                other => break Err(format!("unexpected message {other} during direct-tcpip")),
+            }
+        };
+        let _ = target_write.shutdown(std::net::Shutdown::Both);
+        let _ = reader.join();
+        result
+    }
+}
+
 fn skip_attrs(reader: &mut Reader<'_>, flags: u32) -> MockResult<()> {
     if flags & 0x1 != 0 {
         reader.u64()?;
@@ -2226,7 +2424,7 @@ fn run_connection(
         }
     }
 
-    // Channel open + subsystem request.
+    // Channel open + subsystem request (or direct-tcpip forwarding).
     let mut channel_open = false;
     loop {
         let payload = conn.codec.read_packet(&mut stream)?;
@@ -2237,6 +2435,66 @@ fn run_connection(
                 let sender = reader.u32()?;
                 let window = reader.u32()?;
                 let max_packet = reader.u32()?;
+                if channel_type == "direct-tcpip" {
+                    let dest_host = reader.name()?.to_string();
+                    let dest_port = reader.u32()?;
+                    let _origin_host = reader.name()?;
+                    let _origin_port = reader.u32()?;
+                    if !conn.config.direct_tcpip_allowed {
+                        let mut failure = Writer::new();
+                        failure.u8(MSG_CHANNEL_OPEN_FAILURE);
+                        failure.u32(sender);
+                        failure.u32(1);
+                        failure.name("direct-tcpip disabled");
+                        failure.name("");
+                        conn.send_packet(&failure.0)?;
+                        continue;
+                    }
+                    if !matches!(dest_host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+                        let mut failure = Writer::new();
+                        failure.u8(MSG_CHANNEL_OPEN_FAILURE);
+                        failure.u32(sender);
+                        failure.u32(1);
+                        failure.name("mock direct-tcpip only allows loopback destinations");
+                        failure.name("");
+                        conn.send_packet(&failure.0)?;
+                        continue;
+                    }
+                    let Some(port) = u16::try_from(dest_port).ok().filter(|port| *port != 0) else {
+                        let mut failure = Writer::new();
+                        failure.u8(MSG_CHANNEL_OPEN_FAILURE);
+                        failure.u32(sender);
+                        failure.u32(2);
+                        failure.name("invalid direct-tcpip port");
+                        failure.name("");
+                        conn.send_packet(&failure.0)?;
+                        continue;
+                    };
+                    if let Ok(target) = TcpStream::connect((dest_host.as_str(), port)) {
+                        let _ = target.set_nodelay(true);
+                        let _ = target.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = target.set_write_timeout(Some(Duration::from_secs(10)));
+                        conn.client_channel = sender;
+                        conn.peer_window = window;
+                        conn.peer_max_packet = max_packet;
+                        conn.record_op("DIRECT_TCPIP");
+                        let mut confirm = Writer::new();
+                        confirm.u8(MSG_CHANNEL_OPEN_CONFIRMATION);
+                        confirm.u32(sender);
+                        confirm.u32(0);
+                        confirm.u32(SERVER_WINDOW);
+                        confirm.u32(SERVER_MAX_PACKET);
+                        conn.send_packet(&confirm.0)?;
+                        return conn.direct_tcpip_loop(&mut stream, target);
+                    }
+                    let mut failure = Writer::new();
+                    failure.u8(MSG_CHANNEL_OPEN_FAILURE);
+                    failure.u32(sender);
+                    failure.u32(2);
+                    failure.name("direct-tcpip connect failed");
+                    failure.name("");
+                    conn.send_packet(&failure.0)?;
+                }
                 if channel_type != "session" {
                     let mut failure = Writer::new();
                     failure.u8(MSG_CHANNEL_OPEN_FAILURE);

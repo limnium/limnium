@@ -17,6 +17,13 @@
 //! advertised, falling back to v3 `RENAME`; `fsync@openssh.com` is used
 //! when advertised. Paths are POSIX paths rooted at the configured remote
 //! `prefix`; object names stay flat and traversal (`..`) is rejected.
+//!
+//! Optional transport features: an OpenSSH `ssh_config` file reference
+//! (`config_ref` + `host_alias`) parsed by [`crate::ssh_config`],
+//! `ProxyJump` hop chains tunnelled through SSH `direct-tcpip` channels
+//! (hops resolve config aliases and reuse credential/host-key references),
+//! and local ssh-agent publickey authentication (`agent` / `agent_socket`,
+//! Unix only). `ProxyCommand` is deliberately unsupported.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -27,6 +34,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::ssh::{SshConnection, SshError, SshTarget, DEFAULT_TIMEOUT_MS};
+use crate::ssh_config::{load_config_ref, parse_proxy_jump_for, ProxyJumpHop, SshConfigError};
 use crate::wire::{WireReader, WireWriter};
 
 /// Default SFTP/SSH port.
@@ -133,6 +141,35 @@ pub struct SftpTransport {
     /// Base retry delay in milliseconds (exponential).
     #[serde(default = "default_retry_delay_ms")]
     pub retry_delay_ms: u64,
+    /// Optional OpenSSH client-config reference (`env:VAR` or
+    /// `file:PATH`) used to resolve `host_alias` and `ProxyJump` hop
+    /// aliases (`Host`/`HostName`/`Port`/`User`/`IdentityFile`/
+    /// `ProxyJump`/`Include`; `ProxyCommand` is unsupported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_ref: Option<String>,
+    /// Optional SSH config host alias (requires `config_ref`) used to
+    /// resolve `ProxyJump` and defaults at configuration time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_alias: Option<String>,
+    /// Comma-separated `ProxyJump` hop list (`[user@]host[:port]`,
+    /// nearest-first; `none` disables jumping). Hops may name aliases
+    /// resolved through `config_ref`. `ProxyCommand` is unsupported (no
+    /// subprocesses in product paths).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_jump: Option<String>,
+    /// Authenticate using keys from a local ssh-agent (`SSH_AUTH_SOCK`
+    /// on Unix; an explicit socket may be set with `agent_socket`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub agent: bool,
+    /// Optional explicit ssh-agent socket path (Unix); setting it also
+    /// enables agent authentication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_socket: Option<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_port() -> u16 {
@@ -168,10 +205,19 @@ impl SftpTransport {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             retry_delay_ms: DEFAULT_RETRY_DELAY_MS,
+            config_ref: None,
+            host_alias: None,
+            proxy_jump: None,
+            agent: false,
+            agent_socket: None,
         }
     }
 
-    fn target(&self) -> SshTarget {
+    fn agent_enabled(&self) -> bool {
+        self.agent || self.agent_socket.is_some()
+    }
+
+    fn base_target(&self) -> SshTarget {
         SshTarget {
             host: self.host.clone(),
             port: self.port,
@@ -182,13 +228,147 @@ impl SftpTransport {
             host_key_fingerprint: self.host_key_fingerprint.clone(),
             known_hosts_ref: self.known_hosts_ref.clone(),
             timeout_ms: self.timeout_ms,
+            agent: self.agent_enabled(),
+            agent_socket: self.agent_socket.clone(),
+            jumps: Vec::new(),
         }
     }
 
+    /// Resolve `ProxyJump` hops (explicit or from the SSH config alias
+    /// in `config_ref`) into fully configured `SshTarget`s. Jump hops
+    /// reuse this transport's credential/host-key references unless the
+    /// hop's SSH config block provides `IdentityFile`/`User`/`Port`/
+    /// `HostName`.
+    fn jump_targets(&self) -> Result<Vec<SshTarget>, SftpError> {
+        let config = match &self.config_ref {
+            Some(reference) => {
+                Some(load_config_ref(reference).map_err(|error| config_error(&error))?)
+            }
+            None => None,
+        };
+        let hops: Vec<ProxyJumpHop> = if let Some(value) = &self.proxy_jump {
+            parse_proxy_jump_for(value, &self.host, self.port, Some(&self.username))
+                .map_err(|error| config_error(&error))?
+        } else if let (Some(config), Some(alias)) = (&config, &self.host_alias) {
+            let resolved = config
+                .resolve(alias)
+                .map_err(|error| config_error(&error))?;
+            resolved
+                .effective_proxy_jump()
+                .map_err(|error| config_error(&error))?
+        } else {
+            Vec::new()
+        };
+        let mut targets = Vec::with_capacity(hops.len());
+        for (index, hop) in hops.iter().enumerate() {
+            let mut host = hop.host.clone();
+            let mut port = hop.port.unwrap_or(DEFAULT_PORT);
+            let mut username = hop.user.clone().unwrap_or_else(|| self.username.clone());
+            let mut key_ref = self.key_ref.clone();
+            if let Some(config) = &config {
+                let resolved = config
+                    .resolve(&hop.host)
+                    .map_err(|error| hop_error(index, &hop.host, &error.to_string()))?;
+                let has_jump = resolved.proxy_jump.as_deref().is_some_and(|value| {
+                    !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("none")
+                });
+                if !has_jump && resolved.proxy_command.is_some() {
+                    return Err(hop_error(
+                        index,
+                        &hop.host,
+                        "ProxyCommand is not supported (no subprocesses in product paths); use ProxyJump",
+                    ));
+                }
+                if has_jump {
+                    return Err(hop_error(
+                        index,
+                        &hop.host,
+                        "nested ProxyJump from ssh config is not supported; list the full hop chain",
+                    ));
+                }
+                host = resolved.hostname;
+                port = hop.port.unwrap_or(resolved.port);
+                if hop.user.is_none() {
+                    if let Some(user) = resolved.user {
+                        username = user;
+                    }
+                }
+                if key_ref.is_none() {
+                    if let Some(path) = resolved.identity_files.first() {
+                        key_ref = Some(format!("file:{path}"));
+                    }
+                }
+            }
+            let target = SshTarget {
+                host,
+                port,
+                username,
+                password_ref: self.password_ref.clone(),
+                key_ref,
+                key_passphrase_ref: self.key_passphrase_ref.clone(),
+                host_key_fingerprint: self.host_key_fingerprint.clone(),
+                known_hosts_ref: self.known_hosts_ref.clone(),
+                timeout_ms: self.timeout_ms,
+                agent: self.agent_enabled(),
+                agent_socket: self.agent_socket.clone(),
+                jumps: Vec::new(),
+            };
+            target.validate().map_err(|error| {
+                hop_error(
+                    index,
+                    &hop.host,
+                    &match error {
+                        SshError::Config(message) => message,
+                        other => other.to_string(),
+                    },
+                )
+            })?;
+            targets.push(target);
+        }
+        Ok(targets)
+    }
+
+    fn target(&self) -> Result<SshTarget, SftpError> {
+        let mut target = self.base_target();
+        target.jumps = self.jump_targets()?;
+        Ok(target)
+    }
+
     /// Validate configuration syntax without resolving credentials or
-    /// touching the network.
+    /// touching the network. SSH config files are only read when a
+    /// connection is opened.
     pub fn validate(&self) -> Result<(), SftpError> {
-        self.target().validate().map_err(SftpError::from)?;
+        let target = self.base_target();
+        target.validate().map_err(SftpError::from)?;
+        if let Some(reference) = &self.config_ref {
+            crate::ssh::validate_credential_ref(reference, "config_ref")
+                .map_err(SftpError::from)?;
+        }
+        if let Some(alias) = &self.host_alias {
+            if self.config_ref.is_none() {
+                return Err(SftpError::Config(
+                    "host_alias requires config_ref".to_string(),
+                ));
+            }
+            if alias.is_empty()
+                || alias
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\'))
+            {
+                return Err(SftpError::Config("invalid SSH host alias".to_string()));
+            }
+        }
+        if let Some(value) = &self.proxy_jump {
+            parse_proxy_jump_for(value, &self.host, self.port, Some(&self.username))
+                .map_err(|error| config_error(&error))?;
+        }
+        if let Some(socket) = &self.agent_socket {
+            if socket.trim().is_empty() || socket.chars().any(char::is_control) {
+                return Err(SftpError::Config(
+                    "invalid ssh-agent socket path".to_string(),
+                ));
+            }
+        }
         if !valid_remote_prefix(&self.prefix) {
             return Err(SftpError::Config(format!(
                 "invalid SFTP prefix `{}` (no '..' segments, backslashes, or control characters)",
@@ -258,6 +438,14 @@ fn valid_object_name(name: &str) -> bool {
 
 fn temp_object_name(name: &str) -> String {
     format!("{TEMP_OBJECT_PREFIX}{name}")
+}
+
+fn config_error(error: &SshConfigError) -> SftpError {
+    SftpError::Config(error.to_string())
+}
+
+fn hop_error(index: usize, host: &str, message: &str) -> SftpError {
+    SftpError::Config(format!("jump hop {} (`{host}`): {message}", index + 1))
 }
 
 fn extension_fallback(error: &SftpError) -> bool {
@@ -569,7 +757,8 @@ struct SftpSession {
 
 impl SftpSession {
     fn open(transport: &SftpTransport) -> Result<Self, SftpError> {
-        let connection = SshConnection::connect(&transport.target())?;
+        let target = transport.target()?;
+        let connection = SshConnection::connect(&target)?;
         let mut session = Self {
             connection,
             next_request_id: 1,

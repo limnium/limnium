@@ -13,18 +13,21 @@
 //!   `|1|salt|hash` entries) — fail closed, no TOFU. Legacy `ssh-rsa`
 //!   (SHA-1) signatures are refused.
 //! - Ciphers/MAC: `chacha20-poly1305@openssh.com` (OpenSSH's
-//!   two-key ChaCha20 + Poly1305 construction, no separate MAC),
+//!   two-key `ChaCha20` + `Poly1305` construction, no separate MAC),
 //!   `aes256-gcm@openssh.com` and `aes128-gcm@openssh.com` (RFC 5647
 //!   AEAD, no separate MAC), `aes256-ctr` and `aes128-ctr` with
 //!   `hmac-sha2-256` (RFC 4253 key derivation), negotiated by KEXINIT
 //!   preference.
 //! - Auth: `password`, `publickey` (Ed25519, ECDSA P-256/P-384, and
 //!   RSA with `rsa-sha2-256`/`rsa-sha2-512`; unencrypted or bcrypt
-//!   passphrase-protected OpenSSH private keys), and
+//!   passphrase-protected OpenSSH private keys), `publickey` through a
+//!   local Unix ssh-agent (`SSH_AUTH_SOCK` / explicit socket), and
 //!   `keyboard-interactive` (answering each prompt with the configured
 //!   password). Credentials resolve from `env:VAR`, `file:PATH`, or
 //!   `keychain:SERVICE/ACCOUNT` references and are never logged.
-//! - One `session` channel with the `sftp` subsystem.
+//! - One `session` channel with the `sftp` subsystem, or a chain of
+//!   `direct-tcpip` channels to reach a target through `ProxyJump`
+//!   hops (nested sessions over the forwarded channel stream).
 //!
 //! Everything else is refused during algorithm negotiation, and packet
 //! sizes, windows, and timeouts are bounded.
@@ -33,6 +36,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use aes::{Aes128, Aes256};
@@ -56,6 +60,8 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
+use crate::ssh_agent::SshAgent;
+use crate::ssh_config::MAX_PROXY_JUMP_HOPS;
 use crate::wire::{WireReader, WireWriter};
 
 type Aes128Ctr = Ctr128BE<Aes128>;
@@ -205,6 +211,14 @@ pub struct SshTarget {
     pub host_key_fingerprint: Option<String>,
     pub known_hosts_ref: Option<String>,
     pub timeout_ms: u64,
+    /// Use a local ssh-agent (`SSH_AUTH_SOCK`) for publickey auth.
+    pub agent: bool,
+    /// Optional explicit local ssh-agent socket path (Unix); defaults
+    /// to `SSH_AUTH_SOCK` when `agent` is true.
+    pub agent_socket: Option<String>,
+    /// Ordered `ProxyJump` hop chain (closest to the client first). Each
+    /// hop is a full `SshTarget` whose own `jumps` list must be empty.
+    pub jumps: Vec<SshTarget>,
 }
 
 impl SshTarget {
@@ -216,10 +230,36 @@ impl SshTarget {
             return Err(SshError::Config("SFTP port must be non-zero".to_string()));
         }
         validate_username(&self.username)?;
-        if self.password_ref.is_none() && self.key_ref.is_none() {
+        if self.password_ref.is_none() && self.key_ref.is_none() && !self.agent {
             return Err(SshError::Config(
-                "SFTP transport needs password_ref or key_ref".to_string(),
+                "SFTP transport needs password_ref, key_ref, or agent".to_string(),
             ));
+        }
+        if let Some(socket) = &self.agent_socket {
+            if socket.trim().is_empty() || socket.chars().any(char::is_control) {
+                return Err(SshError::Config(
+                    "invalid ssh-agent socket path".to_string(),
+                ));
+            }
+        }
+        if self.jumps.len() > MAX_PROXY_JUMP_HOPS {
+            return Err(SshError::Config(format!(
+                "SFTP proxy jump chain exceeds {MAX_PROXY_JUMP_HOPS} hops"
+            )));
+        }
+        for (index, hop) in self.jumps.iter().enumerate() {
+            if !hop.jumps.is_empty() {
+                return Err(SshError::Config(format!(
+                    "jump hop {} must not contain a nested jump chain",
+                    index + 1
+                )));
+            }
+            hop.validate().map_err(|error| match error {
+                SshError::Config(message) => {
+                    SshError::Config(format!("jump hop {}: {message}", index + 1))
+                }
+                other => other,
+            })?;
         }
         if let Some(reference) = &self.password_ref {
             validate_credential_ref(reference, "password_ref")?;
@@ -311,6 +351,9 @@ pub enum SshAuth {
     EcdsaP384Key(P384SigningKey),
     /// RSA private key (OpenSSH key file; SHA-2 signatures).
     RsaKey(rsa::PrivateKey),
+    /// Use identities from a local ssh-agent (`SSH_AUTH_SOCK` or the
+    /// configured socket path).
+    Agent,
 }
 
 impl fmt::Debug for SshAuth {
@@ -321,12 +364,13 @@ impl fmt::Debug for SshAuth {
             Self::EcdsaP256Key(_) => f.write_str("SshAuth::EcdsaP256Key(<redacted>)"),
             Self::EcdsaP384Key(_) => f.write_str("SshAuth::EcdsaP384Key(<redacted>)"),
             Self::RsaKey(_) => f.write_str("SshAuth::RsaKey(<redacted>)"),
+            Self::Agent => f.write_str("SshAuth::Agent"),
         }
     }
 }
 
 /// Resolve the configured auth references in memory (key first, then
-/// password fallback).
+/// agent, then password fallback).
 pub(crate) fn resolve_auth(target: &SshTarget) -> Result<Vec<SshAuth>, SshError> {
     let mut methods = Vec::new();
     if let Some(reference) = &target.key_ref {
@@ -337,6 +381,9 @@ pub(crate) fn resolve_auth(target: &SshTarget) -> Result<Vec<SshAuth>, SshError>
         };
         let key = parse_openssh_key(&key_text, passphrase.as_deref())?;
         methods.push(key);
+    }
+    if target.agent {
+        methods.push(SshAuth::Agent);
     }
     if let Some(reference) = &target.password_ref {
         let password = resolve_credential_ref(reference, "password_ref")?;
@@ -850,7 +897,7 @@ fn known_host_candidates(host: &str, port: u16) -> Vec<String> {
     }
 }
 
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
     let text: Vec<char> = text.to_ascii_lowercase().chars().collect();
     let mut pi = 0usize;
@@ -1118,7 +1165,17 @@ fn gcm_padding_length(payload_len: usize) -> usize {
     padding
 }
 
-fn read_exact_vec(stream: &mut TcpStream, len: usize) -> Result<Vec<u8>, SshError> {
+trait SshStream: Read + Write + Send {
+    fn shutdown_stream(&mut self) -> io::Result<()>;
+}
+
+impl SshStream for TcpStream {
+    fn shutdown_stream(&mut self) -> io::Result<()> {
+        self.shutdown(std::net::Shutdown::Both)
+    }
+}
+
+fn read_exact_vec<S: Read + ?Sized>(stream: &mut S, len: usize) -> Result<Vec<u8>, SshError> {
     let mut buf = vec![0u8; len];
     stream.read_exact(&mut buf).map_err(SshError::Transport)?;
     Ok(buf)
@@ -1162,7 +1219,10 @@ impl CipherKind {
     }
 
     fn is_aead(self) -> bool {
-        matches!(self, Self::Aes128Gcm | Self::Aes256Gcm | Self::ChaCha20Poly1305)
+        matches!(
+            self,
+            Self::Aes128Gcm | Self::Aes256Gcm | Self::ChaCha20Poly1305
+        )
     }
 }
 
@@ -1262,7 +1322,7 @@ impl GcmState {
 ///
 /// OpenSSH's construction (PROTOCOL.chacha20poly1305) splits the 64-byte
 /// session key into a 32-byte payload key (`key[..32]`) and a 32-byte
-/// length-field key (`key[32..]`). Both use the original ChaCha20 with a
+/// length-field key (`key[32..]`). Both use the original `ChaCha20` with a
 /// 64-bit nonce holding the packet sequence number as a big-endian
 /// integer (zero-extended to 64 bits; represented as the last 8 bytes of
 /// the RFC 8439 nonce). Per packet:
@@ -1294,7 +1354,7 @@ impl ChachaState {
         nonce
     }
 
-    fn stream(&self, key: &[u8], seq: u32, block: u32) -> Result<ChaCha20Legacy, SshError> {
+    fn stream(key: &[u8], seq: u32, block: u32) -> Result<ChaCha20Legacy, SshError> {
         let mut cipher = ChaCha20Legacy::new_from_slices(key, &Self::nonce(seq))
             .map_err(|_| SshError::Protocol("invalid ChaCha20 key".to_string()))?;
         if block != 0 {
@@ -1308,15 +1368,20 @@ impl ChachaState {
 
     fn poly_key(&self, seq: u32) -> Result<[u8; 32], SshError> {
         let mut poly_key = [0u8; 32];
-        let mut cipher = self.stream(&self.key[..32], seq, 0)?;
+        let mut cipher = Self::stream(&self.key[..32], seq, 0)?;
         cipher.apply_keystream(&mut poly_key);
         Ok(poly_key)
     }
 
-    fn compute_tag(&self, seq: u32, encrypted_length: &[u8; 4], encrypted_body: &[u8]) -> Result<[u8; 16], SshError> {
+    fn compute_tag(
+        &self,
+        seq: u32,
+        encrypted_length: [u8; 4],
+        encrypted_body: &[u8],
+    ) -> Result<[u8; 16], SshError> {
         let poly_key = self.poly_key(seq)?;
         let mut message = Vec::with_capacity(4 + encrypted_body.len());
-        message.extend_from_slice(encrypted_length);
+        message.extend_from_slice(&encrypted_length);
         message.extend_from_slice(encrypted_body);
         let tag = Poly1305::new(&poly_key.into()).compute_unpadded(&message);
         let mut out = [0u8; CHACHA_TAG_LEN];
@@ -1326,9 +1391,9 @@ impl ChachaState {
 
     /// Decrypt a 4-byte encrypted packet length (unauthenticated until
     /// [`Self::open`] verifies the tag).
-    fn decrypt_length(&self, seq: u32, encrypted_length: &[u8; 4]) -> Result<[u8; 4], SshError> {
-        let mut plain = *encrypted_length;
-        let mut cipher = self.stream(&self.key[32..], seq, 0)?;
+    fn decrypt_length(&self, seq: u32, encrypted_length: [u8; 4]) -> Result<[u8; 4], SshError> {
+        let mut plain = encrypted_length;
+        let mut cipher = Self::stream(&self.key[32..], seq, 0)?;
         cipher.apply_keystream(&mut plain);
         Ok(plain)
     }
@@ -1336,19 +1401,14 @@ impl ChachaState {
     /// Encrypt and authenticate one packet. `plain_length` is the
     /// packet-length field (body length, excluding the 4-byte length
     /// itself); `body` is `padding_length || payload || padding`.
-    fn seal(
-        &self,
-        seq: u32,
-        plain_length: &[u8; 4],
-        body: &[u8],
-    ) -> Result<Vec<u8>, SshError> {
-        let mut encrypted_length = *plain_length;
-        let mut length_cipher = self.stream(&self.key[32..], seq, 0)?;
+    fn seal(&self, seq: u32, plain_length: [u8; 4], body: &[u8]) -> Result<Vec<u8>, SshError> {
+        let mut encrypted_length = plain_length;
+        let mut length_cipher = Self::stream(&self.key[32..], seq, 0)?;
         length_cipher.apply_keystream(&mut encrypted_length);
         let mut encrypted_body = body.to_vec();
-        let mut body_cipher = self.stream(&self.key[..32], seq, 1)?;
+        let mut body_cipher = Self::stream(&self.key[..32], seq, 1)?;
         body_cipher.apply_keystream(&mut encrypted_body);
-        let tag = self.compute_tag(seq, &encrypted_length, &encrypted_body)?;
+        let tag = self.compute_tag(seq, encrypted_length, &encrypted_body)?;
         let mut frame = Vec::with_capacity(4 + encrypted_body.len() + CHACHA_TAG_LEN);
         frame.extend_from_slice(&encrypted_length);
         frame.extend_from_slice(&encrypted_body);
@@ -1360,7 +1420,7 @@ impl ChachaState {
     fn open(
         &self,
         seq: u32,
-        encrypted_length: &[u8; 4],
+        encrypted_length: [u8; 4],
         encrypted_body: &[u8],
         tag: &[u8],
     ) -> Result<Vec<u8>, SshError> {
@@ -1371,7 +1431,7 @@ impl ChachaState {
             ));
         }
         let mut body = encrypted_body.to_vec();
-        let mut cipher = self.stream(&self.key[..32], seq, 1)?;
+        let mut cipher = Self::stream(&self.key[..32], seq, 1)?;
         cipher.apply_keystream(&mut body);
         Ok(body)
     }
@@ -1514,7 +1574,7 @@ impl PacketCodec {
                 frame.extend_from_slice(&ciphertext);
                 frame
             }
-            Some(PacketCipher::ChaCha(chacha)) => chacha.seal(seq, &length_bytes, &body)?,
+            Some(PacketCipher::ChaCha(chacha)) => chacha.seal(seq, length_bytes, &body)?,
             Some(cipher) => {
                 let key = mac_key
                     .ok_or_else(|| SshError::Protocol("missing outbound MAC key".to_string()))?;
@@ -1531,7 +1591,7 @@ impl PacketCodec {
         Ok(frame)
     }
 
-    fn read_packet(&mut self, stream: &mut TcpStream) -> Result<Vec<u8>, SshError> {
+    fn read_packet<S: Read + ?Sized>(&mut self, stream: &mut S) -> Result<Vec<u8>, SshError> {
         let seq = self.recv_seq;
         let first = read_exact_vec(stream, 4)?;
         let mut encrypted_length = [0u8; 4];
@@ -1540,7 +1600,7 @@ impl PacketCodec {
         match self.in_cipher.as_mut() {
             None | Some(PacketCipher::Gcm(_)) => {}
             Some(PacketCipher::ChaCha(chacha)) => {
-                length_plain = chacha.decrypt_length(seq, &encrypted_length)?;
+                length_plain = chacha.decrypt_length(seq, encrypted_length)?;
             }
             Some(cipher) => cipher.apply_stream(&mut length_plain)?,
         }
@@ -1567,7 +1627,7 @@ impl PacketCodec {
                 let mut packet = read_exact_vec(stream, packet_len + CHACHA_TAG_LEN)?;
                 let tag_start = packet_len;
                 let tag = packet.split_off(tag_start);
-                chacha.open(seq, &encrypted_length, &packet, &tag)?
+                chacha.open(seq, encrypted_length, &packet, &tag)?
             }
             Some(cipher) => {
                 let mut body = read_exact_vec(stream, packet_len)?;
@@ -1599,7 +1659,7 @@ impl PacketCodec {
     }
 }
 
-fn read_version_line(stream: &mut TcpStream) -> Result<String, SshError> {
+fn read_version_line<S: Read + ?Sized>(stream: &mut S) -> Result<String, SshError> {
     let mut bytes = Vec::new();
     loop {
         let mut byte = [0u8; 1];
@@ -1620,7 +1680,9 @@ fn read_version_line(stream: &mut TcpStream) -> Result<String, SshError> {
         .map_err(|_| SshError::Protocol("SSH version line is not valid UTF-8".to_string()))
 }
 
-fn exchange_versions(stream: &mut TcpStream) -> Result<(String, String), SshError> {
+fn exchange_versions<S: Read + Write + ?Sized>(
+    stream: &mut S,
+) -> Result<(String, String), SshError> {
     let client = CLIENT_VERSION.to_string();
     stream
         .write_all(format!("{client}\r\n").as_bytes())
@@ -2054,7 +2116,7 @@ fn connect_tcp(target: &SshTarget) -> Result<TcpStream, SshError> {
 /// arrive through [`Self::read_channel_exact`] and are sent with
 /// [`Self::write_channel`].
 pub struct SshConnection {
-    stream: TcpStream,
+    stream: Box<dyn SshStream>,
     codec: PacketCodec,
     session_id: [u8; 32],
     server_sig_algs: Option<Vec<String>>,
@@ -2081,18 +2143,35 @@ impl fmt::Debug for SshConnection {
 
 impl SshConnection {
     /// Connect, handshake, verify the host key, authenticate, and open
-    /// the `sftp` subsystem channel.
-    #[allow(clippy::too_many_lines)]
+    /// the `sftp` subsystem channel. When `target.jumps` is non-empty
+    /// the connection chains through each jump host using SSH
+    /// `direct-tcpip` channel forwarding before reaching the target.
     pub fn connect(target: &SshTarget) -> Result<Self, SshError> {
         target.validate()?;
+        let mut chain: Vec<&SshTarget> = target.jumps.iter().collect();
+        chain.push(target);
+        let first = chain[0];
+        let mut connection = Self::connect_hop(Box::new(connect_tcp(first)?), first)?;
+        for hop in chain.iter().skip(1) {
+            connection = connection.tunnel_to(hop)?;
+        }
+        connection.open_sftp_channel()?;
+        Ok(connection)
+    }
+
+    /// Perform the SSH version exchange, key exchange, host-key
+    /// verification, and authentication over an already-open byte
+    /// stream (TCP for the first hop, a `direct-tcpip` channel for
+    /// nested hops).
+    #[allow(clippy::too_many_lines)]
+    fn connect_hop(mut stream: Box<dyn SshStream>, target: &SshTarget) -> Result<Self, SshError> {
         let host_key_policy = HostKeyPolicy::from_target(target)?;
         let auth_methods = resolve_auth(target)?;
         if auth_methods.is_empty() {
             return Err(SshError::Config(
-                "SFTP transport needs password_ref or key_ref".to_string(),
+                "SFTP transport needs password_ref, key_ref, or agent".to_string(),
             ));
         }
-        let mut stream = connect_tcp(target)?;
         let (version_client, version_server) = exchange_versions(&mut stream)?;
         let mut codec = PacketCodec::new();
 
@@ -2279,9 +2358,18 @@ impl SshConnection {
             closed: false,
         };
         connection.request_service("ssh-userauth")?;
-        connection.authenticate(&target.username, &auth_methods)?;
-        connection.open_sftp_channel()?;
+        connection.authenticate(target, &auth_methods)?;
         Ok(connection)
+    }
+
+    /// Open a `direct-tcpip` channel to `target` through this
+    /// authenticated connection and run a nested SSH session over it.
+    fn tunnel_to(mut self, target: &SshTarget) -> Result<Self, SshError> {
+        target.validate()?;
+        self.open_direct_tcpip_channel(&target.host, target.port)?;
+        let parent = Arc::new(Mutex::new(self));
+        let stream: Box<dyn SshStream> = Box::new(ChannelStream { parent });
+        Self::connect_hop(stream, target)
     }
 
     fn request_service(&mut self, service: &str) -> Result<(), SshError> {
@@ -2359,41 +2447,108 @@ impl SshConnection {
         }
     }
 
+    fn signed_publickey_data(&self, username: &str, algorithm: &str, key_blob: &[u8]) -> Vec<u8> {
+        let mut signed = WireWriter::new();
+        signed.string(&self.session_id);
+        signed.u8(MSG_USERAUTH_REQUEST);
+        signed.string(username.as_bytes());
+        signed.string(b"ssh-connection");
+        signed.string(b"publickey");
+        signed.bool(true);
+        signed.string(algorithm.as_bytes());
+        signed.string(key_blob);
+        signed.into_vec()
+    }
+
+    fn publickey_request(
+        username: &str,
+        algorithm: &str,
+        key_blob: &[u8],
+        sig_blob: &[u8],
+    ) -> Vec<u8> {
+        let mut writer = WireWriter::new();
+        writer.u8(MSG_USERAUTH_REQUEST);
+        writer.string(username.as_bytes());
+        writer.string(b"ssh-connection");
+        writer.string(b"publickey");
+        writer.bool(true);
+        writer.string(algorithm.as_bytes());
+        writer.string(key_blob);
+        writer.string(sig_blob);
+        writer.into_vec()
+    }
+
+    fn agent_rsa_algorithm(&self) -> Option<(&'static str, u32)> {
+        const RSA_SHA2_256: u32 = 0x02;
+        const RSA_SHA2_512: u32 = 0x04;
+        match &self.server_sig_algs {
+            Some(algs) => {
+                if algs.iter().any(|alg| alg == "rsa-sha2-512") {
+                    Some(("rsa-sha2-512", RSA_SHA2_512))
+                } else if algs.iter().any(|alg| alg == "rsa-sha2-256") {
+                    Some(("rsa-sha2-256", RSA_SHA2_256))
+                } else {
+                    None
+                }
+            }
+            None => Some(("rsa-sha2-256", RSA_SHA2_256)),
+        }
+    }
+
+    /// Choose the SSH signature algorithm (and agent sign flags) for an
+    /// agent identity blob, or `None` when the key type is unsupported.
+    fn agent_key_algorithm(&self, blob: &[u8]) -> Option<(&'static str, u32)> {
+        let mut reader = WireReader::new(blob);
+        let key_type = reader.name().ok()?;
+        match key_type {
+            "ssh-ed25519" => {
+                let key = reader.string().ok()?;
+                if key.len() != 32 {
+                    return None;
+                }
+                reader.finish().ok()?;
+                Some(("ssh-ed25519", 0))
+            }
+            "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" => {
+                let expected_curve = if key_type.ends_with("256") {
+                    "nistp256"
+                } else {
+                    "nistp384"
+                };
+                let curve = reader.name().ok()?;
+                let point = reader.string().ok()?;
+                reader.finish().ok()?;
+                if curve != expected_curve || point.is_empty() || blob.is_empty() {
+                    return None;
+                }
+                if expected_curve == "nistp256" {
+                    Some(("ecdsa-sha2-nistp256", 0))
+                } else {
+                    Some(("ecdsa-sha2-nistp384", 0))
+                }
+            }
+            "ssh-rsa" => {
+                let _exponent = reader.string().ok()?;
+                let _modulus = reader.string().ok()?;
+                reader.finish().ok()?;
+                self.agent_rsa_algorithm()
+            }
+            _ => None,
+        }
+    }
+
     fn publickey_auth_payload(&self, username: &str, auth: &SshAuth) -> Result<Vec<u8>, SshError> {
-        let build_request = |algorithm: &str, key_blob: &[u8], sig_blob: &[u8]| -> Vec<u8> {
-            let mut writer = WireWriter::new();
-            writer.u8(MSG_USERAUTH_REQUEST);
-            writer.string(username.as_bytes());
-            writer.string(b"ssh-connection");
-            writer.string(b"publickey");
-            writer.bool(true);
-            writer.string(algorithm.as_bytes());
-            writer.string(key_blob);
-            writer.string(sig_blob);
-            writer.into_vec()
-        };
-        let signed_data = |algorithm: &str, key_blob: &[u8]| -> Vec<u8> {
-            let mut signed = WireWriter::new();
-            signed.string(&self.session_id);
-            signed.u8(MSG_USERAUTH_REQUEST);
-            signed.string(username.as_bytes());
-            signed.string(b"ssh-connection");
-            signed.string(b"publickey");
-            signed.bool(true);
-            signed.string(algorithm.as_bytes());
-            signed.string(key_blob);
-            signed.into_vec()
-        };
         match auth {
             SshAuth::Ed25519Key(key) => {
                 let public = key.verifying_key().to_bytes();
                 let key_blob = ed25519_public_blob(&public);
-                let signed = signed_data(HOST_KEY_ALGORITHM, &key_blob);
+                let signed = self.signed_publickey_data(username, HOST_KEY_ALGORITHM, &key_blob);
                 let signature: Signature = key.sign(&signed);
                 let mut sig_blob = WireWriter::new();
                 sig_blob.string(HOST_KEY_ALGORITHM.as_bytes());
                 sig_blob.string(&signature.to_bytes());
-                Ok(build_request(
+                Ok(Self::publickey_request(
+                    username,
                     HOST_KEY_ALGORITHM,
                     &key_blob,
                     sig_blob.as_slice(),
@@ -2403,7 +2558,7 @@ impl SshConnection {
                 const ALGORITHM: &str = "ecdsa-sha2-nistp256";
                 let point = key.verifying_key().to_sec1_point(false);
                 let key_blob = ecdsa_public_blob(ALGORITHM, "nistp256", point.as_bytes());
-                let signed = signed_data(ALGORITHM, &key_blob);
+                let signed = self.signed_publickey_data(username, ALGORITHM, &key_blob);
                 let signature: p256::ecdsa::Signature = key.sign(&signed);
                 let raw = signature.to_bytes();
                 let (r, s) = raw.split_at(32);
@@ -2413,13 +2568,18 @@ impl SshConnection {
                 let mut sig_blob = WireWriter::new();
                 sig_blob.name(ALGORITHM);
                 sig_blob.string(inner.as_slice());
-                Ok(build_request(ALGORITHM, &key_blob, sig_blob.as_slice()))
+                Ok(Self::publickey_request(
+                    username,
+                    ALGORITHM,
+                    &key_blob,
+                    sig_blob.as_slice(),
+                ))
             }
             SshAuth::EcdsaP384Key(key) => {
                 const ALGORITHM: &str = "ecdsa-sha2-nistp384";
                 let point = key.verifying_key().to_sec1_point(false);
                 let key_blob = ecdsa_public_blob(ALGORITHM, "nistp384", point.as_bytes());
-                let signed = signed_data(ALGORITHM, &key_blob);
+                let signed = self.signed_publickey_data(username, ALGORITHM, &key_blob);
                 let signature: p384::ecdsa::Signature = key.sign(&signed);
                 let raw = signature.to_bytes();
                 let (r, s) = raw.split_at(48);
@@ -2429,7 +2589,12 @@ impl SshConnection {
                 let mut sig_blob = WireWriter::new();
                 sig_blob.name(ALGORITHM);
                 sig_blob.string(inner.as_slice());
-                Ok(build_request(ALGORITHM, &key_blob, sig_blob.as_slice()))
+                Ok(Self::publickey_request(
+                    username,
+                    ALGORITHM,
+                    &key_blob,
+                    sig_blob.as_slice(),
+                ))
             }
             SshAuth::RsaKey(key) => {
                 let algorithm = self.rsa_auth_algorithm()?;
@@ -2437,7 +2602,7 @@ impl SshConnection {
                 let modulus = public.n().to_be_bytes_trimmed_vartime();
                 let exponent = public.e().to_be_bytes_trimmed_vartime();
                 let key_blob = rsa_public_blob(&modulus, &exponent);
-                let signed = signed_data(algorithm, &key_blob);
+                let signed = self.signed_publickey_data(username, algorithm, &key_blob);
                 let signature = match algorithm {
                     "rsa-sha2-512" => key.pkcs1v15_sign::<RsaSha512>(&signed),
                     _ => key.pkcs1v15_sign::<RsaSha256>(&signed),
@@ -2446,10 +2611,15 @@ impl SshConnection {
                 let mut sig_blob = WireWriter::new();
                 sig_blob.name(algorithm);
                 sig_blob.string(&signature);
-                Ok(build_request(algorithm, &key_blob, sig_blob.as_slice()))
+                Ok(Self::publickey_request(
+                    username,
+                    algorithm,
+                    &key_blob,
+                    sig_blob.as_slice(),
+                ))
             }
-            SshAuth::Password(_) => Err(SshError::Protocol(
-                "password auth is not a publickey method".to_string(),
+            SshAuth::Password(_) | SshAuth::Agent => Err(SshError::Protocol(
+                "not a local publickey method".to_string(),
             )),
         }
     }
@@ -2486,17 +2656,89 @@ impl SshConnection {
         self.send_packet(writer.as_slice())
     }
 
+    fn wait_auth_reply(
+        &mut self,
+        interactive_password: Option<&str>,
+    ) -> Result<AuthReply, SshError> {
+        loop {
+            let response = self.codec.read_packet(&mut self.stream)?;
+            match response.first().copied() {
+                Some(MSG_USERAUTH_SUCCESS) => return Ok(AuthReply::Success),
+                Some(MSG_USERAUTH_FAILURE) => {
+                    let offered_methods = parse_auth_failure(&response[1..])?;
+                    return Ok(AuthReply::Failure(offered_methods));
+                }
+                Some(MSG_USERAUTH_INFO_REQUEST) if interactive_password.is_some() => {
+                    let password = interactive_password.unwrap_or_default();
+                    self.handle_kbdint_info_request(&response, password)?;
+                }
+                Some(MSG_EXT_INFO) => self.handle_ext_info(&response)?,
+                Some(MSG_USERAUTH_BANNER | MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED) => {}
+                Some(MSG_USERAUTH_PK_OK) => {
+                    return Err(SshError::Protocol(
+                        "unexpected SSH_MSG_USERAUTH_PK_OK".to_string(),
+                    ))
+                }
+                Some(MSG_DISCONNECT) => return Err(parse_disconnect(&response)),
+                Some(other) => {
+                    return Err(SshError::Protocol(format!(
+                        "unexpected SSH message {other} during authentication"
+                    )))
+                }
+                None => return Err(SshError::Protocol("empty SSH packet".to_string())),
+            }
+        }
+    }
+
+    fn authenticate_agent(&mut self, target: &SshTarget) -> Result<Option<AuthReply>, SshError> {
+        let timeout = Duration::from_millis(target.timeout_ms);
+        let mut agent = SshAgent::connect(target.agent_socket.as_deref(), timeout)?;
+        let identities = agent.list_identities()?;
+        let mut failures: Option<AuthReply> = None;
+        for identity in identities {
+            let Some((algorithm, flags)) = self.agent_key_algorithm(&identity.blob) else {
+                continue;
+            };
+            let signed = self.signed_publickey_data(&target.username, algorithm, &identity.blob);
+            let signature = match agent.sign(&identity.blob, &signed, flags) {
+                Ok(signature) => signature,
+                Err(SshError::Auth(_)) => continue,
+                Err(other) => return Err(other),
+            };
+            let mut reader = WireReader::new(&signature);
+            let sig_algorithm = reader.name().map_err(wire)?;
+            let _sig = reader.string().map_err(wire)?;
+            reader.finish().map_err(wire)?;
+            if sig_algorithm != algorithm {
+                return Err(SshError::Auth(format!(
+                    "ssh-agent signature algorithm `{sig_algorithm}` does not match requested `{algorithm}`"
+                )));
+            }
+            let payload =
+                Self::publickey_request(&target.username, algorithm, &identity.blob, &signature);
+            self.send_packet(&payload)?;
+            match self.wait_auth_reply(None)? {
+                AuthReply::Success => return Ok(Some(AuthReply::Success)),
+                AuthReply::Failure(offered_methods) => {
+                    failures = Some(AuthReply::Failure(offered_methods));
+                }
+            }
+        }
+        Ok(failures)
+    }
+
     #[allow(clippy::too_many_lines)]
-    fn authenticate(&mut self, username: &str, methods: &[SshAuth]) -> Result<(), SshError> {
+    fn authenticate(&mut self, target: &SshTarget, methods: &[SshAuth]) -> Result<(), SshError> {
         enum Plan {
             PublicKey(usize),
+            Agent,
             Password(usize),
             KeyboardInteractive(usize),
         }
         impl Plan {
             fn method(&self) -> &'static str {
                 match self {
-                    Self::PublicKey(_) => "publickey",
+                    Self::PublicKey(_) | Self::Agent => "publickey",
                     Self::Password(_) => "password",
                     Self::KeyboardInteractive(_) => "keyboard-interactive",
                 }
@@ -2505,11 +2747,13 @@ impl SshConnection {
         let mut plans = Vec::new();
         let mut password_index = None;
         for (index, method) in methods.iter().enumerate() {
-            if matches!(method, SshAuth::Password(_)) {
-                plans.push(Plan::Password(index));
-                password_index = Some(index);
-            } else {
-                plans.push(Plan::PublicKey(index));
+            match method {
+                SshAuth::Password(_) => {
+                    plans.push(Plan::Password(index));
+                    password_index = Some(index);
+                }
+                SshAuth::Agent => plans.push(Plan::Agent),
+                _ => plans.push(Plan::PublicKey(index)),
             }
         }
         if let Some(index) = password_index {
@@ -2522,9 +2766,25 @@ impl SshConnection {
                     continue;
                 }
             }
-            let payload = match &plan {
+            match &plan {
+                Plan::Agent => {
+                    if let Some(reply) = self.authenticate_agent(target)? {
+                        match reply {
+                            AuthReply::Success => return Ok(()),
+                            AuthReply::Failure(offered_methods) => {
+                                offered = Some(offered_methods);
+                            }
+                        }
+                    }
+                }
                 Plan::PublicKey(index) => {
-                    self.publickey_auth_payload(username, &methods[*index])?
+                    let payload =
+                        self.publickey_auth_payload(&target.username, &methods[*index])?;
+                    self.send_packet(&payload)?;
+                    match self.wait_auth_reply(None)? {
+                        AuthReply::Success => return Ok(()),
+                        AuthReply::Failure(offered_methods) => offered = Some(offered_methods),
+                    }
                 }
                 Plan::Password(index) => {
                     let SshAuth::Password(password) = &methods[*index] else {
@@ -2532,65 +2792,42 @@ impl SshConnection {
                     };
                     let mut writer = WireWriter::new();
                     writer.u8(MSG_USERAUTH_REQUEST);
-                    writer.string(username.as_bytes());
+                    writer.string(target.username.as_bytes());
                     writer.string(b"ssh-connection");
                     writer.string(b"password");
                     writer.bool(false);
                     writer.string(password.as_bytes());
-                    writer.into_vec()
+                    self.send_packet(writer.as_slice())?;
+                    match self.wait_auth_reply(None)? {
+                        AuthReply::Success => return Ok(()),
+                        AuthReply::Failure(offered_methods) => offered = Some(offered_methods),
+                    }
                 }
-                Plan::KeyboardInteractive(_) => {
+                Plan::KeyboardInteractive(index) => {
+                    let Some(password) = (match &methods[*index] {
+                        SshAuth::Password(password) => Some(password.as_str()),
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
                     let mut writer = WireWriter::new();
                     writer.u8(MSG_USERAUTH_REQUEST);
-                    writer.string(username.as_bytes());
+                    writer.string(target.username.as_bytes());
                     writer.string(b"ssh-connection");
                     writer.string(b"keyboard-interactive");
                     writer.string(b"");
                     writer.string(b"");
-                    writer.into_vec()
-                }
-            };
-            let interactive_password = match &plan {
-                Plan::KeyboardInteractive(index) => match &methods[*index] {
-                    SshAuth::Password(password) => Some(password.as_str()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let interactive = interactive_password.is_some();
-            self.send_packet(&payload)?;
-            loop {
-                let response = self.codec.read_packet(&mut self.stream)?;
-                match response.first().copied() {
-                    Some(MSG_USERAUTH_SUCCESS) => return Ok(()),
-                    Some(MSG_USERAUTH_FAILURE) => {
-                        let offered_methods = parse_auth_failure(&response[1..])?;
-                        offered = Some(offered_methods);
-                        break;
+                    self.send_packet(writer.as_slice())?;
+                    match self.wait_auth_reply(Some(password))? {
+                        AuthReply::Success => return Ok(()),
+                        AuthReply::Failure(offered_methods) => offered = Some(offered_methods),
                     }
-                    Some(MSG_USERAUTH_INFO_REQUEST) if interactive => {
-                        let password = interactive_password.unwrap_or_default();
-                        self.handle_kbdint_info_request(&response, password)?;
-                    }
-                    Some(MSG_EXT_INFO) => self.handle_ext_info(&response)?,
-                    Some(MSG_USERAUTH_BANNER | MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED) => {}
-                    Some(MSG_USERAUTH_PK_OK) => {
-                        return Err(SshError::Protocol(
-                            "unexpected SSH_MSG_USERAUTH_PK_OK".to_string(),
-                        ))
-                    }
-                    Some(MSG_DISCONNECT) => return Err(parse_disconnect(&response)),
-                    Some(other) => {
-                        return Err(SshError::Protocol(format!(
-                            "unexpected SSH message {other} during authentication"
-                        )))
-                    }
-                    None => return Err(SshError::Protocol("empty SSH packet".to_string())),
                 }
             }
         }
         Err(SshError::Auth(format!(
-            "authentication failed for user `{username}`"
+            "authentication failed for user `{}`",
+            target.username
         )))
     }
 
@@ -2600,14 +2837,14 @@ impl SshConnection {
         self.stream.flush().map_err(SshError::Transport)
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn open_sftp_channel(&mut self) -> Result<(), SshError> {
+    fn open_channel(&mut self, channel_type: &str, extra: &[u8]) -> Result<(), SshError> {
         let mut open = WireWriter::new();
         open.u8(MSG_CHANNEL_OPEN);
-        open.name("session");
+        open.name(channel_type);
         open.u32(self.local_channel);
         open.u32(LOCAL_WINDOW_SIZE);
         open.u32(LOCAL_MAX_PACKET);
+        open.bytes(extra);
         self.send_packet(open.as_slice())?;
         loop {
             let payload = self.codec.read_packet(&mut self.stream)?;
@@ -2632,7 +2869,7 @@ impl SshConnection {
                     self.remote_channel = sender;
                     self.remote_window = window;
                     self.remote_max_packet = max_packet;
-                    break;
+                    return Ok(());
                 }
                 Some(MSG_CHANNEL_OPEN_FAILURE) => {
                     let mut reader = WireReader::new(&payload[1..]);
@@ -2640,11 +2877,11 @@ impl SshConnection {
                     let reason = reader.u32().map_err(wire)?;
                     let description = reader.name().map_err(wire).unwrap_or("channel open failed");
                     return Err(SshError::Protocol(format!(
-                        "SSH channel open refused (reason {reason}): {description}"
+                        "SSH {channel_type} channel open refused (reason {reason}): {description}"
                     )));
                 }
                 Some(MSG_EXT_INFO) => self.handle_ext_info(&payload)?,
-                Some(MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED | MSG_CHANNEL_WINDOW_ADJUST) => {}
+                Some(MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED) => {}
                 Some(MSG_GLOBAL_REQUEST) => {
                     self.reply_global_request(&payload[1..])?;
                 }
@@ -2657,6 +2894,20 @@ impl SshConnection {
                 None => return Err(SshError::Protocol("empty SSH packet".to_string())),
             }
         }
+    }
+
+    fn open_direct_tcpip_channel(&mut self, host: &str, port: u16) -> Result<(), SshError> {
+        let mut extra = WireWriter::new();
+        extra.string(host.as_bytes());
+        extra.u32(u32::from(port));
+        extra.name("127.0.0.1");
+        extra.u32(0);
+        self.open_channel("direct-tcpip", extra.as_slice())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn open_sftp_channel(&mut self) -> Result<(), SshError> {
+        self.open_channel("session", &[])?;
         let mut request = WireWriter::new();
         request.u8(MSG_CHANNEL_REQUEST);
         request.u32(self.remote_channel);
@@ -2930,8 +3181,33 @@ impl SshConnection {
         Ok(())
     }
 
-    /// Send channel EOF/CLOSE (best effort) and close the socket.
-    pub fn close(&mut self) {
+    /// Fill up to `buf.len()` bytes with available channel data. Returns
+    /// `Ok(0)` at channel EOF/close.
+    fn read_channel_some(&mut self, buf: &mut [u8]) -> Result<usize, SshError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if !self.recv_buf.is_empty() {
+                let count = buf.len().min(self.recv_buf.len());
+                for slot in &mut buf[..count] {
+                    if let Some(byte) = self.recv_buf.pop_front() {
+                        *slot = byte;
+                    }
+                }
+                self.consume(count)?;
+                return Ok(count);
+            }
+            if self.eof || self.closed {
+                return Ok(0);
+            }
+            self.pump_one()?;
+        }
+    }
+
+    /// Send channel EOF/CLOSE for this channel (best effort), leaving
+    /// the enclosing connection (used by a jump tunnel) open.
+    fn close_channel(&mut self) {
         if !self.closed {
             let mut eof = WireWriter::new();
             eof.u8(MSG_CHANNEL_EOF);
@@ -2943,8 +3219,60 @@ impl SshConnection {
             let _ = self.send_packet(close.as_slice());
             self.closed = true;
         }
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
+
+    /// Send channel EOF/CLOSE (best effort) and close the underlying
+    /// stream/socket.
+    pub fn close(&mut self) {
+        self.close_channel();
+        let _ = self.stream.shutdown_stream();
+    }
+}
+
+/// Byte stream carried by a `direct-tcpip` channel on a jump connection.
+/// Reads fill from the channel's receive buffer; writes are channel data
+/// packets framed on the parent SSH connection.
+struct ChannelStream {
+    parent: Arc<Mutex<SshConnection>>,
+}
+
+impl ChannelStream {
+    fn lock_parent(&self) -> MutexGuard<'_, SshConnection> {
+        self.parent.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Read for ChannelStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.lock_parent()
+            .read_channel_some(buf)
+            .map_err(io::Error::other)
+    }
+}
+
+impl Write for ChannelStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.lock_parent()
+            .write_channel(buf)
+            .map_err(io::Error::other)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SshStream for ChannelStream {
+    fn shutdown_stream(&mut self) -> io::Result<()> {
+        self.lock_parent().close_channel();
+        Ok(())
+    }
+}
+
+enum AuthReply {
+    Success,
+    Failure(Vec<String>),
 }
 
 fn parse_auth_failure(body: &[u8]) -> Result<Vec<String>, SshError> {
@@ -3260,6 +3588,9 @@ mod tests {
             ),
             known_hosts_ref: None,
             timeout_ms: 1000,
+            agent: false,
+            agent_socket: None,
+            jumps: Vec::new(),
         };
         target.validate().expect("valid target");
         let auth = resolve_auth(&target).expect("resolve auth");
@@ -3433,6 +3764,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn chacha20_poly1305_openssh_reference_vector_and_tamper_rejection() {
         // Reference vector computed from OpenSSH's own
         // cipher-chachapoly.c/chacha.c/poly1305.c: payload key bytes
@@ -3449,7 +3781,7 @@ mod tests {
              20636f6e73656374657475722061646970697363696e6720656c69744e43e804dc6c",
         );
         assert_eq!(plaintext.len(), 72, "reference body length");
-        let frame = state.seal(7, &length_plain, &plaintext).expect("seal");
+        let frame = state.seal(7, length_plain, &plaintext).expect("seal");
         let encrypted_length = hex("2c3ecce4");
         let expected_ciphertext = hex(
             "e4bd6a73475f6fd54d05f8ffab8cae1e66e0e79275ccb1c6aa14fd6372d21e3f\
@@ -3472,12 +3804,12 @@ mod tests {
 
         let enc_len: [u8; 4] = frame[..4].try_into().expect("length");
         assert_eq!(
-            state.decrypt_length(7, &enc_len).expect("length"),
+            state.decrypt_length(7, enc_len).expect("length"),
             length_plain,
             "length decrypts"
         );
         let opened = state
-            .open(7, &enc_len, &expected_ciphertext, &expected_tag)
+            .open(7, enc_len, &expected_ciphertext, &expected_tag)
             .expect("open");
         assert_eq!(opened, plaintext, "reference plaintext round-trips");
 
@@ -3486,18 +3818,18 @@ mod tests {
         let mut bad_tag = expected_tag.clone();
         bad_tag[15] ^= 0x01;
         let error = state
-            .open(7, &enc_len, &expected_ciphertext, &bad_tag)
+            .open(7, enc_len, &expected_ciphertext, &bad_tag)
             .expect_err("tampered tag rejected");
         assert!(error.to_string().contains("AEAD"), "{error}");
         let mut bad_body = expected_ciphertext.clone();
         bad_body[0] ^= 0x80;
         assert!(
-            state.open(7, &enc_len, &bad_body, &expected_tag).is_err(),
+            state.open(7, enc_len, &bad_body, &expected_tag).is_err(),
             "tampered ciphertext rejected"
         );
         assert!(
             state
-                .open(8, &enc_len, &expected_ciphertext, &expected_tag)
+                .open(8, enc_len, &expected_ciphertext, &expected_tag)
                 .is_err(),
             "wrong sequence number rejected"
         );

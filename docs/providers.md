@@ -671,7 +671,9 @@ implementation in the GUI):
 - **Add / edit**: a provider form with kind selection and fields for
   every transport (`ProviderSet`; saving an existing id replaces it).
   S3, WebDAV, OAuth, and SFTP fields are **credential references only**
-  (`env:VAR` / `file:PATH` / `keychain:SERVICE/ACCOUNT`); the form has no raw secret inputs,
+  (`env:VAR` / `file:PATH` / `keychain:SERVICE/ACCOUNT`); the SFTP
+  form also exposes SSH config reference, host alias, `ProxyJump`, and
+  ssh-agent toggle fields; the form has no raw secret inputs,
   and validation errors (missing id, empty bucket/path, bad scheme,
   invalid endpoint/TLS host, invalid latency/storage class) appear as
   toasts.
@@ -947,14 +949,21 @@ limnium provider setup --id nas \
   single `session` channel with the `sftp` subsystem plus bounded
   channel window/`WINDOW_ADJUST` handling. Algorithms outside this set
   are refused at negotiation.
-- **Ciphers/MACs**: `aes256-gcm@openssh.com` and
-  `aes128-gcm@openssh.com` (RFC 5647 AEAD: 4-byte packet length as AAD,
-  12-byte nonce = 4-byte fixed field + 8-byte invocation counter,
-  16-byte tag, no separate MAC), and `aes256-ctr`/`aes128-ctr` with
-  `hmac-sha2-256` (RFC 4253 key derivation). The client offers them in
-  that order and both directions negotiate independently from the
-  KEXINIT lists; CTR and AEAD packet lengths/paddings are bounded and
-  AEAD tag/AAD tampering is rejected.
+- **Ciphers/MACs**: `chacha20-poly1305@openssh.com` (OpenSSH's two-key
+  ChaCha20 + Poly1305 construction: 64-byte key split into the payload
+  key and length-field key, 64-bit big-endian sequence-number nonce,
+  length-field key block 0 encrypts the 4-byte packet length, payload
+  key block 0 derives the Poly1305 one-time key and block 1 encrypts the
+  packet body, Poly1305 covers encrypted length || encrypted body, no
+  separate MAC), `aes256-gcm@openssh.com` and `aes128-gcm@openssh.com`
+  (RFC 5647 AEAD: 4-byte packet length as AAD, 12-byte nonce = 4-byte
+  fixed field + 8-byte invocation counter, 16-byte tag, no separate
+  MAC), and `aes256-ctr`/`aes128-ctr` with `hmac-sha2-256` (RFC 4253 key
+  derivation). The client offers them in that order and both directions
+  negotiate independently from the KEXINIT lists; CTR, ChaCha20 and AEAD
+  packet lengths/paddings are bounded and AEAD tag/AAD tampering is
+  rejected (a tampered tag, ciphertext, or encrypted length drops the
+  connection).
 - **Host keys**: `ssh-ed25519`, `ecdsa-sha2-nistp256`,
   `ecdsa-sha2-nistp384`, `rsa-sha2-512`, and `rsa-sha2-256` (SHA-2 RSA
   host signatures; legacy `ssh-rsa` SHA-1 signatures are refused). The
@@ -989,19 +998,76 @@ limnium provider setup --id nas \
 - **Authentication**: `publickey` (Ed25519, ECDSA P-256/P-384, and RSA
   with `rsa-sha2-256`/`rsa-sha2-512`; RSA algorithm chosen from
   `server-sig-algs` when advertised, defaulting to `rsa-sha2-256`),
+  `publickey` via a local **ssh-agent** (`agent: true` / `--sftp-agent`),
   `password`, and `keyboard-interactive` (when offered by the server,
   every prompt is answered with the configured `password_ref`; plain
   password auth is attempted first and keyboard-interactive is used as
   a fallback). `none` auth is not used.
+- **ssh-agent**: connects to `SSH_AUTH_SOCK` (or an explicit
+  `agent_socket` / `--sftp-agent-socket` path) with a pure-Rust Unix
+  `UnixStream` speaking the OpenSSH agent protocol
+  (`SSH_AGENTC_REQUEST_IDENTITIES` / `SSH_AGENTC_SIGN_REQUEST`), picks
+  supported identities from the agent's list (unsupported key types are
+  skipped), and asks the agent to sign the userauth data
+  (`rsa-sha2-512`/`rsa-sha2-256` flags selected from `server-sig-algs`
+  for RSA keys; plain signatures for Ed25519 / ECDSA P-256/P-384). The
+  private key never leaves the agent. Agent authentication is Unix-only
+  (set `agent: true` / `--sftp-agent`): on Windows the clear error
+  "supported on Unix via SSH_AUTH_SOCK only" is returned (the
+  `\\.\pipe\openssh-ssh-agent` named pipe is not implemented; std has
+  no safe named-pipe client). A missing `SSH_AUTH_SOCK`/socket yields a
+  clear configuration/auth error.
+- **OpenSSH client config (`ssh_config` subset)**: `config_ref`
+  (`file:PATH` or `env:VAR`) points at an OpenSSH client config parsed by
+  the pure-Rust `ssh_config` module. Supported directives: `Host` blocks
+  with `*`/`?` wildcards, comma/whitespace pattern lists, and `!`
+  negation; `HostName`; `Port`; `User`; `IdentityFile` (accumulated in
+  file order, `~`/`%d` expanded); `ProxyJump`; and `Include` when loaded
+  from a file (relative include paths resolve against the including
+  file's directory — not `~/.ssh` — `~/` resolves against the home
+  directory, a trailing `*`/`?` in the file name is expanded in sorted
+  order, and missing includes are skipped). Resolution uses OpenSSH's
+  deterministic first-match semantics per scalar parameter; tokens `%h`,
+  `%p`, `%r`, `%%` are expanded. `Match` blocks are rejected (not
+  supported), `ProxyCommand` is parsed only so it can be refused with an
+  explicit "not supported (no subprocesses)" error when no `ProxyJump`
+  overrides it, and unknown directives are ignored. Nothing is logged.
+  `--sftp-config <file>` + `--sftp-host-alias <alias>` (or the GUI
+  config-reference / host-alias fields) resolve `HostName`/`Port`/
+  `User`/`IdentityFile`/`ProxyJump` into the stored endpoint at
+  `provider add`/`setup` time; `config_ref` and `host_alias` are also
+  stored so jump-hop aliases resolve at connection time.
+- **ProxyJump**: `proxy_jump` (or `--sftp-proxy-jump`, or `ProxyJump`
+  from the resolved alias) accepts one hop or a comma-separated chain
+  `[user@]host[:port]` (max 16 hops; `none` disables jumping). Each hop
+  is reached through an SSH `direct-tcpip` channel opened on the
+  previous authenticated connection and a nested SSH session runs over
+  that channel using the same transport (so protocols/keys/ciphers are
+  identical at every hop). Hop `host` values that match a `config_ref`
+  alias resolve through it for `HostName`/`Port`/`User`/`IdentityFile`;
+  otherwise hops reuse the transport's `password_ref`/`key_ref`/
+  `key_passphrase_ref`/`agent` credentials and host-key references. Use
+  `known_hosts_ref` for multi-hop chains (a single `known_hosts` file
+  normally lists target and jump hosts); a single
+  `host_key_fingerprint` is applied to every hop and therefore only
+  suits setups where hops share that key. Nested `ProxyJump` in a hop's
+  config block is rejected (list the full chain explicitly), and
+  `ProxyCommand` is deliberately unsupported (no subprocesses in product
+  paths). A server refusing `direct-tcpip` yields a clear
+  "direct-tcpip channel open refused (reason …): …" error. No
+  port-forwarding listeners or remote forwarding are implemented.
 - **Configuration**: `providers.json` stores
   `"transport": {"sftp": {"host": "nas.lan", "port": 22,
   "username": "backup", "password_ref": "env:…"|null,
   "key_ref": "file:…"|null, "key_passphrase_ref": null,
   "prefix": "/srv/limnium/slabs", "host_key_fingerprint": "SHA256:…",
   "known_hosts_ref": null, "timeout_ms": 30000, "max_attempts": 3,
-  "retry_delay_ms": 200}}`. Prefixes are POSIX paths (absolute or
-  relative; empty means the SSH user's home); object names stay flat and
-  `..`/backslash/control-character traversal is rejected.
+  "retry_delay_ms": 200, "config_ref": null, "host_alias": null,
+  "proxy_jump": null, "agent": false, "agent_socket": null}}`.
+  Prefixes are POSIX paths (absolute or relative; empty means the SSH
+  user's home); object names stay flat and `..`/backslash/control-
+  character traversal is rejected. `agent_socket` is an optional Unix
+  socket path override and implies agent authentication when set.
 - **Operations** (`limnium-core/src/sftp.rs`): SFTP v3 `INIT`/`VERSION`
   (parsing server extensions), `REALPATH`, `OPEN`/`READ`/`WRITE`/`CLOSE`,
   `STAT`/`LSTAT`, `OPENDIR`/`READDIR`/`CLOSE`, `REMOVE`, `MKDIR`/`RMDIR`,
@@ -1031,15 +1097,31 @@ limnium provider setup --id nas \
   upload slab objects only. Object Lock / WORM is refused for SFTP
   providers with an explicit `PolicyRefused` error (SFTP v3 has no
   Object Lock API).
-- **Limitations**: SSH-2 only; `curve25519-sha256` KEX only;
-  `aes256-gcm@openssh.com`/`aes128-gcm@openssh.com`/`aes256-ctr`/
-  `aes128-ctr` + `hmac-sha2-256` only (no `chacha20-poly1305@openssh.com`,
-  AES-CBC, or compression); OpenSSH certificates, ssh-agent,
-  `ProxyCommand`/`ProxyJump` (no subprocesses in product paths; nested
-  direct-tcpip tunnelling is not implemented), `~/.ssh/config` parsing,
-  DSA/`ssh-dss` keys, and legacy `ssh-rsa` SHA-1 host-key signatures
-  (refused by default) are not supported. Host keys are never
-  auto-trusted (configure a fingerprint or known_hosts reference).
+- **Limitations**: SSH-2 only; `curve25519-sha256` KEX only (`@libssh.org`
+  alias accepted; no `diffie-hellman-group*`, `ecdh-sha2-*`, or
+  hybrid/post-quantum KEX), no compression. Ciphers offered:
+  `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`,
+  `aes128-gcm@openssh.com`, `aes256-ctr`, `aes128-ctr` (with
+  `hmac-sha2-256`, non-ETM). Not offered/refused at negotiation:
+  `aes192-ctr` (an OpenSSH default, feasible with the existing `aes`
+  crate's AES-192 support but not implemented), AES-CBC (`aes128-cbc`/
+  `aes256-cbc`; disabled by default in modern OpenSSH and would require
+  CBC mode plus MAC and careful padding handling), `3des-cbc`,
+  `hmac-sha2-256-etm@openssh.com`/other ETM MACs, UMAC, and SSH-1/none.
+  OpenSSH certificates are not implemented: host certification
+  (`*-cert-v01@openssh.com` host key algorithms) fails negotiation with
+  "no common host key algorithm"; known_hosts `@cert-authority` and
+  certificate key-type lines are skipped (never trusted); user
+  certificates and `CertificateFile` are unsupported, and agent
+  identities whose key blob is a certificate are skipped (only raw
+  `ssh-ed25519`, `ecdsa-sha2-nistp256`/`nistp384`, `ssh-rsa` blobs are
+  accepted). DSA/`ssh-dss` and legacy `ssh-rsa` SHA-1 host-key
+  signatures are refused. `ProxyCommand` is unsupported (no subprocesses
+  in product paths); `ssh_config` `Match` blocks are rejected; relative
+  `Include` paths resolve against the including file's directory;
+  unknown config keywords are ignored. ssh-agent is Unix-only (no
+  Windows named-pipe transport). Host keys are never auto-trusted
+  (configure a fingerprint or known_hosts reference).
 - **Tests**: pure unit tests cover SSH packet framing/padding/sequence/
   MAC and AEAD (GCM tag/AAD) tamper detection, AES-256-CTR and AES-GCM
   round-trips, RFC 4253 key-derivation reference vectors and
@@ -1051,15 +1133,25 @@ limnium provider setup --id nas \
   status mapping, attrs/name parsing bounds, and path safety;
   integration tests use a local loopback mock SSH/SFTP server
   (`MockSftp` in `limnium-core/tests/common/mod.rs`) that speaks
-  AES-128/256-CTR and AES-128/256-GCM, Ed25519/ECDSA-P-256/P-384/RSA
-  host keys, password/Ed25519/ECDSA/RSA publickey and
-  keyboard-interactive auth, `EXT_INFO`/`server-sig-algs`, and the
-  `posix-rename@openssh.com`/`fsync@openssh.com` SFTP extensions to
-  exercise cipher and host-key negotiation, all publickey key types
-  (including encrypted), hashed known_hosts, atomic overwrite and
-  fallback rename, CRUD/ranges/listing, retries, bootstrap/test probes,
-  cloud sync/resume/restore, router placement/routing, and WORM refusal.
-  No real network hosts or credentials are used.
+  AES-128/256-CTR, AES-128/256-GCM and `chacha20-poly1305@openssh.com`,
+  Ed25519/ECDSA-P-256/P-384/RSA host keys,
+  password/Ed25519/ECDSA/RSA publickey and keyboard-interactive auth,
+  `EXT_INFO`/`server-sig-algs`, the
+  `posix-rename@openssh.com`/`fsync@openssh.com` SFTP extensions, and an
+  opt-in loopback `direct-tcpip` channel forwarder for ProxyJump chains
+  (refusal is the default). A local Unix-socket mock ssh-agent
+  (`MockSshAgent`) exercises agent identity listing/signing. Tests cover
+  the ChaCha20-Poly1305 reference vector (computed from OpenSSH's own
+  cipher code) and tamper rejection, cipher preference negotiation, all
+  publickey key types (including encrypted), agent auth (including
+  unsupported-identity skipping and missing-socket errors), single and
+  two-hop ProxyJump chains plus config alias `ProxyJump`/`ProxyCommand`
+  refusal and `direct-tcpip` refusal, config parsing (wildcards,
+  negation, first-match, Include order, Match rejection), hashed
+  known_hosts, atomic overwrite and fallback rename, CRUD/ranges/listing,
+  retries, bootstrap/test probes, cloud sync/resume/restore, router
+  placement/routing, and WORM refusal. No real network hosts or
+  credentials are used.
 
 ### Consumer/object backends beyond S3 (#105) — status
 

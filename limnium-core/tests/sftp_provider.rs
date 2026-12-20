@@ -1301,3 +1301,269 @@ fn sftp_atomic_overwrite_posix_rename_fsync_and_fallback() {
         "no temp uploads left: {temp_entries:?}"
     );
 }
+
+fn jump_capable_mock(root: PathBuf, password: &str) -> MockSftp {
+    std::fs::create_dir_all(&root).expect("jump root");
+    MockSftp::start_with_config(
+        root,
+        MockSftpConfig {
+            password: Some(password.to_string()),
+            direct_tcpip_allowed: true,
+            ..MockSftpConfig::default()
+        },
+    )
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sftp_proxy_jump_single_and_chained_hops() {
+    let work = WorkDir::new("jump");
+    let password = "jump-password";
+    let pass_env = "LIMNIUM_TEST_SFTP_JUMP_PASS";
+    std::env::set_var(pass_env, password);
+
+    // Single jump; both mocks use the fixed Ed25519 test host key, so the
+    // reused fingerprint verifies every hop.
+    let target_root = work.path().join("target-root");
+    std::fs::create_dir_all(&target_root).expect("target root");
+    let target = MockSftp::start_with_password(target_root, password);
+    let jump = jump_capable_mock(work.path().join("jump-root"), password);
+    let mut transport = base_password_transport(&target, "slabs/", pass_env);
+    transport.host_key_fingerprint = Some(target.host_key_fingerprint().to_string());
+    transport.proxy_jump = Some(format!("jumpuser@127.0.0.1:{}", jump.port()));
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    client
+        .put_object("via-jump.bin", b"jump payload")
+        .expect("put via jump");
+    assert_eq!(
+        client.get_object("via-jump.bin").expect("get via jump"),
+        b"jump payload"
+    );
+    assert!(
+        jump.operation_count("DIRECT_TCPIP") >= 1,
+        "jump opened a direct-tcpip channel"
+    );
+    assert!(
+        jump.auth_method_count("password") >= 1,
+        "jump hop authenticated"
+    );
+    assert!(target.operation_count("WRITE") >= 1, "target wrote data");
+
+    // Two-hop chain resolved through a known_hosts file covering all three
+    // hosts (a fingerprint is per-key, known_hosts is the multi-host policy).
+    let chain_target_root = work.path().join("chain-target");
+    let hop1_root = work.path().join("hop1");
+    let hop2_root = work.path().join("hop2");
+    std::fs::create_dir_all(&chain_target_root).expect("chain target root");
+    let chain_target = MockSftp::start_with_password(chain_target_root, password);
+    let hop1 = jump_capable_mock(hop1_root, password);
+    let hop2 = jump_capable_mock(hop2_root, password);
+    let known_hosts = work.path().join("jump_known_hosts");
+    std::fs::write(
+        &known_hosts,
+        format!(
+            "{}\n{}\n{}\n",
+            hop1.known_hosts_line(),
+            hop2.known_hosts_line(),
+            chain_target.known_hosts_line()
+        ),
+    )
+    .expect("write known hosts");
+    let mut chain = base_password_transport(&chain_target, "slabs/", pass_env);
+    chain.host_key_fingerprint = None;
+    chain.known_hosts_ref = Some(format!("file:{}", known_hosts.display()));
+    chain.proxy_jump = Some(format!(
+        "127.0.0.1:{},127.0.0.1:{}",
+        hop1.port(),
+        hop2.port()
+    ));
+    let chain_client = SftpClient::from_transport(&chain).expect("chain client");
+    chain_client.ensure_root().expect("chain root");
+    chain_client
+        .put_object("chain.bin", b"two-hop payload")
+        .expect("put through chain");
+    assert_eq!(
+        chain_client
+            .get_object("chain.bin")
+            .expect("get through chain"),
+        b"two-hop payload"
+    );
+    assert!(
+        hop1.operation_count("DIRECT_TCPIP") >= 1,
+        "first hop tunnelled"
+    );
+    assert!(
+        hop2.operation_count("DIRECT_TCPIP") >= 1,
+        "second hop tunnelled"
+    );
+    assert!(chain_target.operation_count("WRITE") >= 1);
+}
+
+#[test]
+fn sftp_proxy_jump_from_ssh_config_alias_and_proxycommand_refused() {
+    let work = WorkDir::new("jump-config");
+    let password = "config-jump-password";
+    let pass_env = "LIMNIUM_TEST_SFTP_JUMP_CONFIG_PASS";
+    std::env::set_var(pass_env, password);
+    let target_root = work.path().join("target-root");
+    std::fs::create_dir_all(&target_root).expect("target root");
+    let target = MockSftp::start_with_password(target_root, password);
+    let jump = jump_capable_mock(work.path().join("jump-root"), password);
+    let config_path = work.path().join("ssh_config");
+    std::fs::write(
+        &config_path,
+        format!(
+            "Host nas-alias\n  HostName 127.0.0.1\n  Port {}\n  User backup\n  ProxyJump bastion-alias\n\
+             Host bastion-alias\n  HostName 127.0.0.1\n  Port {}\n  User jumpuser\n\
+             Host cmd-only\n  HostName 127.0.0.1\n  Port {}\n  ProxyCommand ssh -W %h:%p bastion\n",
+            target.port(),
+            jump.port(),
+            target.port()
+        ),
+    )
+    .expect("write ssh config");
+    let mut transport = base_password_transport(&target, "slabs/", pass_env);
+    transport.host_key_fingerprint = Some(target.host_key_fingerprint().to_string());
+    transport.config_ref = Some(format!("file:{}", config_path.display()));
+    transport.host_alias = Some("nas-alias".to_string());
+    transport.proxy_jump = None;
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    client
+        .put_object("cfg.bin", b"config alias jump")
+        .expect("put config alias jump");
+    assert_eq!(
+        client.get_object("cfg.bin").expect("get"),
+        b"config alias jump"
+    );
+    assert!(
+        jump.operation_count("DIRECT_TCPIP") >= 1,
+        "config ProxyJump hop used"
+    );
+
+    // ProxyCommand is refused with a clear error (no subprocesses).
+    let mut command = transport.clone();
+    command.host_alias = Some("cmd-only".to_string());
+    let error = SftpClient::from_transport(&command)
+        .expect("client")
+        .list_objects("")
+        .expect_err("ProxyCommand refused")
+        .to_string();
+    assert!(error.contains("ProxyCommand"), "{error}");
+
+    // Invalid jump lists and aliases without a config are rejected at
+    // validation time without echoing any secret.
+    let mut invalid_jump = transport.clone();
+    invalid_jump.proxy_jump = Some("host:notaport".to_string());
+    let error = invalid_jump.validate().expect_err("bad port").to_string();
+    assert!(
+        error.contains("Port") || error.contains("invalid"),
+        "{error}"
+    );
+    let mut alias_without_config = transport.clone();
+    alias_without_config.config_ref = None;
+    let error = alias_without_config
+        .validate()
+        .expect_err("alias needs config")
+        .to_string();
+    assert!(error.contains("config_ref"), "{error}");
+}
+
+#[test]
+fn sftp_proxy_jump_refusal_is_clear() {
+    let work = WorkDir::new("jump-refused");
+    let password = "refused-password";
+    let pass_env = "LIMNIUM_TEST_SFTP_JUMP_REFUSED_PASS";
+    std::env::set_var(pass_env, password);
+    let target_root = work.path().join("target-root");
+    let jump_root = work.path().join("jump-root");
+    std::fs::create_dir_all(&target_root).expect("target root");
+    std::fs::create_dir_all(&jump_root).expect("jump root");
+    let target = MockSftp::start_with_password(target_root, password);
+    // Baseline mock refuses direct-tcpip unless explicitly allowed.
+    let jump = MockSftp::start_with_password(jump_root, password);
+    let mut transport = base_password_transport(&target, "slabs/", pass_env);
+    transport.proxy_jump = Some(format!("127.0.0.1:{}", jump.port()));
+    let error = SftpClient::from_transport(&transport)
+        .expect("client")
+        .list_objects("")
+        .expect_err("direct-tcpip refused")
+        .to_string();
+    assert!(error.contains("direct-tcpip"), "{error}");
+    assert!(error.contains("refused"), "{error}");
+    assert!(
+        error.contains("direct-tcpip disabled"),
+        "server reason surfaced: {error}"
+    );
+    assert_eq!(target.connections(), 0, "target was never contacted");
+}
+
+#[test]
+#[cfg(unix)]
+fn sftp_agent_authentication_uses_mock_agent_identity() {
+    use common::ssh_agent::ed25519_blob;
+    use common::MockSshAgent;
+    use ed25519_dalek::SigningKey;
+
+    let work = WorkDir::new("agent");
+    let root = work.path().join("remote");
+    std::fs::create_dir_all(&root).expect("remote root");
+    let signing = SigningKey::from_bytes(&[0x42; 32]);
+    let key_blob = ed25519_blob(&signing);
+    let config = MockSftpConfig {
+        authorized_blobs: vec![key_blob],
+        password_auth_enabled: false,
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root, config);
+    // An unsupported identity is advertised first and must be skipped.
+    let agent = MockSshAgent::start(signing, vec![vec![1, 2, 3]]);
+    let mut transport = SftpTransport::new(mock.host(), "backup");
+    transport.port = mock.port();
+    transport.prefix = "slabs/".to_string();
+    transport.host_key_fingerprint = Some(mock.host_key_fingerprint().to_string());
+    transport.timeout_ms = 5_000;
+    transport.retry_delay_ms = 1;
+    transport.agent = true;
+    transport.agent_socket = Some(agent.socket_path());
+    transport.validate().expect("valid agent transport");
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    client
+        .put_object("agent.bin", b"agent-auth")
+        .expect("put with agent");
+    assert_eq!(
+        client.get_object("agent.bin").expect("get with agent"),
+        b"agent-auth"
+    );
+    assert!(
+        mock.auth_method_count("publickey") >= 1,
+        "agent authenticated publickey"
+    );
+    assert!(
+        agent.sign_count() >= 1,
+        "mock agent signed the userauth data"
+    );
+    assert!(
+        mock.auth_method_count("password") == 0,
+        "no password fallback used"
+    );
+
+    // A missing agent socket produces a clear error, not a panic.
+    let mut missing = transport.clone();
+    missing.agent_socket = Some(format!(
+        "/tmp/limnium-missing-agent-{}.sock",
+        std::process::id()
+    ));
+    missing.max_attempts = 1;
+    let error = SftpClient::from_transport(&missing)
+        .expect("client")
+        .list_objects("")
+        .expect_err("missing agent socket")
+        .to_string();
+    assert!(
+        error.contains("ssh-agent") || error.contains("SSH_AUTH_SOCK"),
+        "{error}"
+    );
+}

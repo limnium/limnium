@@ -22,6 +22,11 @@ use std::time::Duration;
 pub mod sftp;
 #[allow(unused_imports)]
 pub use sftp::{MockHostKey, MockSftp, MockSftpConfig};
+#[cfg(unix)]
+pub mod ssh_agent;
+#[cfg(unix)]
+#[allow(unused_imports)]
+pub use ssh_agent::MockSshAgent;
 
 /// Static test-only CA + localhost leaf certificate/key (DER) used by
 /// the TLS mock servers. Valid 2020-2040, SAN `localhost` and
