@@ -21,7 +21,7 @@ use std::time::Duration;
 
 pub mod sftp;
 #[allow(unused_imports)]
-pub use sftp::MockSftp;
+pub use sftp::{MockHostKey, MockSftp, MockSftpConfig};
 
 /// Static test-only CA + localhost leaf certificate/key (DER) used by
 /// the TLS mock servers. Valid 2020-2040, SAN `localhost` and

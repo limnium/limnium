@@ -4,14 +4,24 @@
 //! the SFTP provider needs no C, assembly, or subprocess dependency:
 //!
 //! - KEX: `curve25519-sha256` (RFC 8731; also accepts the
-//!   `curve25519-sha256@libssh.org` alias).
-//! - Host key: `ssh-ed25519`, verified against a configured SHA-256
-//!   fingerprint and/or `known_hosts` reference — fail closed, no TOFU.
-//! - Cipher/MAC: `aes128-ctr` + `hmac-sha2-256` (RFC 4253 key
-//!   derivation).
-//! - Auth: `password` and `publickey` (Ed25519, OpenSSH private keys,
-//!   optional bcrypt passphrase protection); credentials resolve from
-//!   `env:VAR` / `file:PATH` references and are never logged.
+//!   `curve25519-sha256@libssh.org` alias) with RFC 8308 `EXT_INFO` /
+//!   `server-sig-algs` tolerance.
+//! - Host keys: `ssh-ed25519`, `ecdsa-sha2-nistp256`,
+//!   `ecdsa-sha2-nistp384`, `rsa-sha2-512`, `rsa-sha2-256`, verified
+//!   against a configured SHA-256 fingerprint and/or `known_hosts`
+//!   reference (plain, negated, `@revoked`, wildcard, and hashed
+//!   `|1|salt|hash` entries) — fail closed, no TOFU. Legacy `ssh-rsa`
+//!   (SHA-1) signatures are refused.
+//! - Ciphers/MAC: `aes256-gcm@openssh.com` and
+//!   `aes128-gcm@openssh.com` (RFC 5647 AEAD, no separate MAC),
+//!   `aes256-ctr` and `aes128-ctr` with `hmac-sha2-256` (RFC 4253 key
+//!   derivation), negotiated by KEXINIT preference.
+//! - Auth: `password`, `publickey` (Ed25519, ECDSA P-256/P-384, and
+//!   RSA with `rsa-sha2-256`/`rsa-sha2-512`; unencrypted or bcrypt
+//!   passphrase-protected OpenSSH private keys), and
+//!   `keyboard-interactive` (answering each prompt with the configured
+//!   password). Credentials resolve from `env:VAR` / `file:PATH`
+//!   references and are never logged.
 //! - One `session` channel with the `sftp` subsystem.
 //!
 //! Everything else is refused during algorithm negotiation, and packet
@@ -24,11 +34,20 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use aes::{Aes128, Aes256};
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit};
 use base64::Engine as _;
 use cipher::{KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
+use p256::ecdsa::signature::Verifier as _;
+use p256::ecdsa::{SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey};
+use p384::ecdsa::{SigningKey as P384SigningKey, VerifyingKey as P384VerifyingKey};
+use rsa::sha2::{Sha256 as RsaSha256, Sha512 as RsaSha512};
+use rsa::traits::PublicKeyParts as _;
+use rsa::BoxedUint;
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
@@ -37,6 +56,7 @@ use crate::wire::{WireReader, WireWriter};
 type Aes128Ctr = Ctr128BE<Aes128>;
 type Aes256Ctr = Ctr128BE<Aes256>;
 type HmacSha256 = Hmac<Sha256>;
+type HmacSha1 = Hmac<Sha1>;
 
 /// Client identification string sent in the version exchange.
 pub const CLIENT_VERSION: &str = "SSH-2.0-Limnium_0.1";
@@ -44,12 +64,29 @@ pub const CLIENT_VERSION: &str = "SSH-2.0-Limnium_0.1";
 pub const KEX_ALGORITHM: &str = "curve25519-sha256";
 /// Legacy alias for `curve25519-sha256`, accepted by common servers.
 pub const KEX_ALGORITHM_LEGACY: &str = "curve25519-sha256@libssh.org";
-/// Host-key algorithm name.
+/// Host-key algorithm name (Ed25519).
 pub const HOST_KEY_ALGORITHM: &str = "ssh-ed25519";
-/// Cipher algorithm name.
+/// Host-key algorithms offered, in preference order.
+pub const HOST_KEY_ALGORITHMS: &[&str] = &[
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "rsa-sha2-512",
+    "rsa-sha2-256",
+];
+/// Cipher algorithm name (retained for API compatibility).
 pub const CIPHER_ALGORITHM: &str = "aes128-ctr";
+/// Cipher algorithms offered, in preference order.
+pub const CIPHER_ALGORITHMS: &[&str] = &[
+    "aes256-gcm@openssh.com",
+    "aes128-gcm@openssh.com",
+    "aes256-ctr",
+    "aes128-ctr",
+];
 /// Message authentication algorithm name.
 pub const MAC_ALGORITHM: &str = "hmac-sha2-256";
+/// Message authentication algorithms offered, in preference order.
+pub const MAC_ALGORITHMS: &[&str] = &[MAC_ALGORITHM];
 /// Default connect/read/write timeout in milliseconds.
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
@@ -62,6 +99,10 @@ const LOCAL_WINDOW_SIZE: u32 = 2 * 1024 * 1024;
 const LOCAL_MAX_PACKET: u32 = 64 * 1024;
 const MAX_CHANNEL_DATA_SEND: usize = 16 * 1024;
 const WINDOW_ADJUST_THRESHOLD: u32 = LOCAL_WINDOW_SIZE / 2;
+const MAX_EXT_INFO_ENTRIES: usize = 256;
+const MAX_KBDINT_PROMPTS: usize = 32;
+const GCM_TAG_LEN: usize = 16;
+const GCM_NONCE_LEN: usize = 12;
 
 const MSG_DISCONNECT: u8 = 1;
 const MSG_IGNORE: u8 = 2;
@@ -79,6 +120,8 @@ const MSG_USERAUTH_FAILURE: u8 = 51;
 const MSG_USERAUTH_SUCCESS: u8 = 52;
 const MSG_USERAUTH_BANNER: u8 = 53;
 const MSG_USERAUTH_PK_OK: u8 = 60;
+const MSG_USERAUTH_INFO_REQUEST: u8 = 60;
+const MSG_USERAUTH_INFO_RESPONSE: u8 = 61;
 const MSG_GLOBAL_REQUEST: u8 = 80;
 const MSG_REQUEST_SUCCESS: u8 = 81;
 const MSG_REQUEST_FAILURE: u8 = 82;
@@ -251,6 +294,12 @@ pub enum SshAuth {
     Password(String),
     /// Ed25519 private key (OpenSSH key file).
     Ed25519Key(SigningKey),
+    /// ECDSA NIST P-256 private key (OpenSSH key file).
+    EcdsaP256Key(P256SigningKey),
+    /// ECDSA NIST P-384 private key (OpenSSH key file).
+    EcdsaP384Key(P384SigningKey),
+    /// RSA private key (OpenSSH key file; SHA-2 signatures).
+    RsaKey(rsa::PrivateKey),
 }
 
 impl fmt::Debug for SshAuth {
@@ -258,6 +307,9 @@ impl fmt::Debug for SshAuth {
         match self {
             Self::Password(_) => f.write_str("SshAuth::Password(<redacted>)"),
             Self::Ed25519Key(_) => f.write_str("SshAuth::Ed25519Key(<redacted>)"),
+            Self::EcdsaP256Key(_) => f.write_str("SshAuth::EcdsaP256Key(<redacted>)"),
+            Self::EcdsaP384Key(_) => f.write_str("SshAuth::EcdsaP384Key(<redacted>)"),
+            Self::RsaKey(_) => f.write_str("SshAuth::RsaKey(<redacted>)"),
         }
     }
 }
@@ -272,14 +324,18 @@ pub(crate) fn resolve_auth(target: &SshTarget) -> Result<Vec<SshAuth>, SshError>
             Some(reference) => Some(resolve_credential_ref(reference, "key_passphrase_ref")?),
             None => None,
         };
-        let key = parse_openssh_ed25519_key(&key_text, passphrase.as_deref())?;
-        methods.push(SshAuth::Ed25519Key(key));
+        let key = parse_openssh_key(&key_text, passphrase.as_deref())?;
+        methods.push(key);
     }
     if let Some(reference) = &target.password_ref {
         let password = resolve_credential_ref(reference, "password_ref")?;
         methods.push(SshAuth::Password(password));
     }
     Ok(methods)
+}
+
+fn credentials_error(message: impl Into<String>) -> SshError {
+    SshError::Credentials(message.into())
 }
 
 fn decode_openssh_pem(text: &str) -> Result<Vec<u8>, SshError> {
@@ -310,13 +366,10 @@ fn decode_openssh_pem(text: &str) -> Result<Vec<u8>, SshError> {
         .map_err(|_| SshError::Credentials("OpenSSH private key is not valid base64".to_string()))
 }
 
-/// Parse an OpenSSH Ed25519 private key (optionally bcrypt/aes-ctr
-/// passphrase encrypted). Only single-key `ssh-ed25519` keys are
-/// supported.
-pub(crate) fn parse_openssh_ed25519_key(
-    text: &str,
-    passphrase: Option<&str>,
-) -> Result<SigningKey, SshError> {
+/// Parse an OpenSSH private key (`openssh-key-v1`, unencrypted or
+/// bcrypt/aes-ctr passphrase encrypted). Supports `ssh-ed25519`,
+/// `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, and `ssh-rsa`.
+pub(crate) fn parse_openssh_key(text: &str, passphrase: Option<&str>) -> Result<SshAuth, SshError> {
     let data = decode_openssh_pem(text)?;
     let mut reader = WireReader::new(&data);
     let magic = reader.take(15).map_err(wire)?;
@@ -352,6 +405,20 @@ pub(crate) fn parse_openssh_ed25519_key(
     let result = parse_openssh_private_section(&public_blob, &private);
     private.fill(0);
     result
+}
+
+/// Parse an OpenSSH Ed25519 private key (test compatibility wrapper).
+#[cfg(test)]
+pub(crate) fn parse_openssh_ed25519_key(
+    text: &str,
+    passphrase: Option<&str>,
+) -> Result<SigningKey, SshError> {
+    match parse_openssh_key(text, passphrase)? {
+        SshAuth::Ed25519Key(key) => Ok(key),
+        _ => Err(credentials_error(
+            "expected an ssh-ed25519 OpenSSH private key",
+        )),
+    }
 }
 
 fn decrypt_openssh_private(
@@ -401,28 +468,47 @@ fn decrypt_openssh_private(
     Ok(data)
 }
 
-fn parse_openssh_private_section(
-    public_blob: &[u8],
-    private: &[u8],
-) -> Result<SigningKey, SshError> {
-    let mut reader = WireReader::new(private);
-    let check_a = reader.u32().map_err(wire)?;
-    let check_b = reader.u32().map_err(wire)?;
-    if check_a != check_b {
-        return Err(SshError::Credentials(
-            "OpenSSH private key checkint mismatch (wrong passphrase?)".to_string(),
-        ));
+/// Strip an SSH `mpint`'s positive sign byte and leading zeroes,
+/// returning big-endian magnitude bytes. Negative values are rejected.
+fn mpint_positive_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
     }
-    let key_type = reader.name().map_err(wire)?;
-    if key_type != HOST_KEY_ALGORITHM {
-        return Err(SshError::Credentials(format!(
-            "unsupported OpenSSH private key type `{key_type}` (only ssh-ed25519 is supported)"
+    if raw[0] & 0x80 != 0 {
+        return Err("negative SSH mpint".to_string());
+    }
+    let start = raw.iter().position(|byte| *byte != 0).unwrap_or(raw.len());
+    Ok(raw[start..].to_vec())
+}
+
+fn mpint_to_scalar(raw: &[u8], width: usize, label: &str) -> Result<Vec<u8>, SshError> {
+    let positive = mpint_positive_bytes(raw)
+        .map_err(|error| credentials_error(format!("{label}: {error}")))?;
+    if positive.is_empty() || positive.len() > width {
+        return Err(credentials_error(format!(
+            "{label}: invalid private scalar length"
         )));
     }
-    let public_key = reader.string().map_err(wire)?;
-    let private_key = reader.string().map_err(wire)?;
-    let _comment = reader.string().map_err(wire)?;
-    let padding = reader.rest();
+    let mut scalar = vec![0u8; width];
+    scalar[width - positive.len()..].copy_from_slice(&positive);
+    Ok(scalar)
+}
+
+fn uint_from_mpint(raw: &[u8], label: &str) -> Result<BoxedUint, SshError> {
+    let positive = mpint_positive_bytes(raw)
+        .map_err(|error| credentials_error(format!("{label}: {error}")))?;
+    if positive.is_empty() {
+        return Err(credentials_error(format!(
+            "{label}: RSA component must be non-zero"
+        )));
+    }
+    let bits = u32::try_from(positive.len().saturating_mul(8))
+        .map_err(|_| credentials_error(format!("{label}: RSA component too large")))?;
+    BoxedUint::from_be_slice(&positive, bits)
+        .map_err(|_| credentials_error(format!("{label}: invalid RSA component")))
+}
+
+fn check_openssh_padding(padding: &[u8]) -> Result<(), SshError> {
     for (index, byte) in padding.iter().enumerate() {
         let expected = u8::try_from((index + 1) % 256).unwrap_or(0);
         if *byte != expected {
@@ -431,6 +517,14 @@ fn parse_openssh_private_section(
             ));
         }
     }
+    Ok(())
+}
+
+fn parse_ed25519_private_section(
+    public_blob: &[u8],
+    public_key: &[u8],
+    private_key: &[u8],
+) -> Result<SshAuth, SshError> {
     if public_key.len() != 32 || private_key.len() != 64 {
         return Err(SshError::Credentials(
             "OpenSSH ed25519 private key has an unexpected length".to_string(),
@@ -460,13 +554,167 @@ fn parse_openssh_private_section(
             "OpenSSH private key does not match its public key".to_string(),
         ));
     }
-    Ok(signing)
+    Ok(SshAuth::Ed25519Key(signing))
+}
+
+fn parse_ecdsa_private_section(
+    public_blob: &[u8],
+    key_type: &str,
+    curve: &str,
+    public_point: &[u8],
+    scalar_raw: &[u8],
+) -> Result<SshAuth, SshError> {
+    let expected_curve = match key_type {
+        "ecdsa-sha2-nistp256" => "nistp256",
+        "ecdsa-sha2-nistp384" => "nistp384",
+        other => {
+            return Err(SshError::Credentials(format!(
+                "unsupported OpenSSH ECDSA key type `{other}`"
+            )))
+        }
+    };
+    if curve != expected_curve {
+        return Err(SshError::Credentials(format!(
+            "OpenSSH {key_type} key has curve `{curve}` (expected `{expected_curve}`)"
+        )));
+    }
+    let mut blob = WireReader::new(public_blob);
+    let blob_type = blob.name().map_err(wire)?;
+    let blob_curve = blob.name().map_err(wire)?;
+    let blob_point = blob.string().map_err(wire)?;
+    blob.finish().map_err(wire)?;
+    if blob_type != key_type || blob_curve != curve || blob_point != public_point {
+        return Err(SshError::Credentials(
+            "OpenSSH private key public blob does not match its private key".to_string(),
+        ));
+    }
+    if key_type == "ecdsa-sha2-nistp256" {
+        let scalar = mpint_to_scalar(scalar_raw, 32, "ecdsa-sha2-nistp256")?;
+        let signing = P256SigningKey::from_slice(&scalar)
+            .map_err(|_| credentials_error("invalid ECDSA P-256 private scalar"))?;
+        let point = signing.verifying_key().to_sec1_point(false);
+        if point.as_bytes() != public_point {
+            return Err(SshError::Credentials(
+                "OpenSSH private key does not match its public key".to_string(),
+            ));
+        }
+        Ok(SshAuth::EcdsaP256Key(signing))
+    } else {
+        let scalar = mpint_to_scalar(scalar_raw, 48, "ecdsa-sha2-nistp384")?;
+        let signing = P384SigningKey::from_slice(&scalar)
+            .map_err(|_| credentials_error("invalid ECDSA P-384 private scalar"))?;
+        let point = signing.verifying_key().to_sec1_point(false);
+        if point.as_bytes() != public_point {
+            return Err(SshError::Credentials(
+                "OpenSSH private key does not match its public key".to_string(),
+            ));
+        }
+        Ok(SshAuth::EcdsaP384Key(signing))
+    }
+}
+
+fn parse_rsa_private_section(
+    public_blob: &[u8],
+    n_raw: &[u8],
+    e_raw: &[u8],
+    d_raw: &[u8],
+    p_raw: &[u8],
+    q_raw: &[u8],
+) -> Result<SshAuth, SshError> {
+    let modulus = uint_from_mpint(n_raw, "RSA n")?;
+    let exponent = uint_from_mpint(e_raw, "RSA e")?;
+    let private_exponent = uint_from_mpint(d_raw, "RSA d")?;
+    let prime1 = uint_from_mpint(p_raw, "RSA p")?;
+    let prime2 = uint_from_mpint(q_raw, "RSA q")?;
+    let key =
+        rsa::PrivateKey::from_components(modulus, exponent, private_exponent, vec![prime1, prime2])
+            .map_err(|_| credentials_error("invalid RSA OpenSSH private key"))?;
+    let mut blob = WireReader::new(public_blob);
+    let blob_type = blob.name().map_err(wire)?;
+    let blob_exponent = mpint_positive_bytes(blob.string().map_err(wire)?)
+        .map_err(|error| credentials_error(format!("RSA public blob: {error}")))?;
+    let blob_modulus = mpint_positive_bytes(blob.string().map_err(wire)?)
+        .map_err(|error| credentials_error(format!("RSA public blob: {error}")))?;
+    blob.finish().map_err(wire)?;
+    let public = key.as_public_key();
+    let key_exponent = public.e().to_be_bytes_trimmed_vartime();
+    let key_modulus = public.n().to_be_bytes_trimmed_vartime();
+    if blob_type != "ssh-rsa"
+        || blob_exponent.as_slice() != key_exponent.as_ref()
+        || blob_modulus.as_slice() != key_modulus.as_ref()
+    {
+        return Err(SshError::Credentials(
+            "OpenSSH private key public blob does not match its private key".to_string(),
+        ));
+    }
+    Ok(SshAuth::RsaKey(key))
+}
+
+fn parse_openssh_private_section(public_blob: &[u8], private: &[u8]) -> Result<SshAuth, SshError> {
+    let mut reader = WireReader::new(private);
+    let check_a = reader.u32().map_err(wire)?;
+    let check_b = reader.u32().map_err(wire)?;
+    if check_a != check_b {
+        return Err(SshError::Credentials(
+            "OpenSSH private key checkint mismatch (wrong passphrase?)".to_string(),
+        ));
+    }
+    let key_type = reader.name().map_err(wire)?.to_string();
+    let result = match key_type.as_str() {
+        HOST_KEY_ALGORITHM => {
+            let public_key = reader.string().map_err(wire)?;
+            let private_key = reader.string().map_err(wire)?;
+            let _comment = reader.string().map_err(wire)?;
+            check_openssh_padding(reader.rest())?;
+            parse_ed25519_private_section(public_blob, public_key, private_key)
+        }
+        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" => {
+            let curve = reader.name().map_err(wire)?.to_string();
+            let public_point = reader.string().map_err(wire)?.to_vec();
+            let scalar_raw = reader.string().map_err(wire)?.to_vec();
+            let _comment = reader.string().map_err(wire)?;
+            check_openssh_padding(reader.rest())?;
+            parse_ecdsa_private_section(public_blob, &key_type, &curve, &public_point, &scalar_raw)
+        }
+        "ssh-rsa" => {
+            let n_raw = reader.string().map_err(wire)?.to_vec();
+            let e_raw = reader.string().map_err(wire)?.to_vec();
+            let d_raw = reader.string().map_err(wire)?.to_vec();
+            let _iqmp = reader.string().map_err(wire)?;
+            let p_raw = reader.string().map_err(wire)?.to_vec();
+            let q_raw = reader.string().map_err(wire)?.to_vec();
+            let _comment = reader.string().map_err(wire)?;
+            check_openssh_padding(reader.rest())?;
+            parse_rsa_private_section(public_blob, &n_raw, &e_raw, &d_raw, &p_raw, &q_raw)
+        }
+        other => Err(SshError::Credentials(format!(
+            "unsupported OpenSSH private key type `{other}` \
+             (supported: ssh-ed25519, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, ssh-rsa)"
+        ))),
+    };
+    result
 }
 
 fn ed25519_public_blob(public_key: &[u8; 32]) -> Vec<u8> {
     let mut writer = WireWriter::new();
     writer.string(HOST_KEY_ALGORITHM.as_bytes());
     writer.string(public_key);
+    writer.into_vec()
+}
+
+fn ecdsa_public_blob(algorithm: &str, curve: &str, point: &[u8]) -> Vec<u8> {
+    let mut writer = WireWriter::new();
+    writer.name(algorithm);
+    writer.name(curve);
+    writer.string(point);
+    writer.into_vec()
+}
+
+fn rsa_public_blob(modulus: &[u8], exponent: &[u8]) -> Vec<u8> {
+    let mut writer = WireWriter::new();
+    writer.name("ssh-rsa");
+    writer.mpint(exponent);
+    writer.mpint(modulus);
     writer.into_vec()
 }
 
@@ -503,11 +751,17 @@ fn fingerprint_bytes(blob: &[u8]) -> [u8; 32] {
     Sha256::digest(blob).into()
 }
 
+#[derive(Debug)]
+struct KnownHosts {
+    keys: Vec<Vec<u8>>,
+    revoked: Vec<Vec<u8>>,
+}
+
 struct HostKeyPolicy {
     host: String,
     port: u16,
     fingerprint: Option<[u8; 32]>,
-    known_hosts: Vec<Vec<u8>>,
+    known_hosts: Option<KnownHosts>,
 }
 
 impl HostKeyPolicy {
@@ -520,9 +774,9 @@ impl HostKeyPolicy {
         let known_hosts = match &target.known_hosts_ref {
             Some(reference) => {
                 let text = resolve_credential_ref(reference, "known_hosts_ref")?;
-                parse_known_hosts(&text, &target.host, target.port)?
+                Some(parse_known_hosts(&text, &target.host, target.port)?)
             }
-            None => Vec::new(),
+            None => None,
         };
         if fingerprint.is_none() && target.known_hosts_ref.is_none() {
             return Err(SshError::Config(
@@ -550,11 +804,19 @@ impl HostKeyPolicy {
                 )));
             }
         }
-        if !self.known_hosts.is_empty() && !self.known_hosts.iter().any(|entry| entry == blob) {
-            return Err(SshError::HostKey(format!(
-                "host key for {}:{} does not match known_hosts",
-                self.host, self.port
-            )));
+        if let Some(known_hosts) = &self.known_hosts {
+            if known_hosts.revoked.iter().any(|entry| entry == blob) {
+                return Err(SshError::HostKey(format!(
+                    "host key for {}:{} is marked @revoked in known_hosts",
+                    self.host, self.port
+                )));
+            }
+            if !known_hosts.keys.iter().any(|entry| entry == blob) {
+                return Err(SshError::HostKey(format!(
+                    "host key for {}:{} does not match known_hosts",
+                    self.host, self.port
+                )));
+            }
         }
         Ok(())
     }
@@ -567,63 +829,239 @@ fn key_fingerprint_of(digest: &[u8; 32]) -> String {
     )
 }
 
-fn parse_known_hosts(text: &str, host: &str, port: u16) -> Result<Vec<Vec<u8>>, SshError> {
-    let mut blobs = Vec::new();
-    let bracketed = format!("[{host}]:{port}");
+fn known_host_candidates(host: &str, port: u16) -> Vec<String> {
+    if port == 22 {
+        vec![host.to_string()]
+    } else if host.starts_with('[') {
+        vec![format!("{host}:{port}")]
+    } else {
+        vec![format!("[{host}]:{port}")]
+    }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let text: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star: Option<usize> = None;
+    let mut star_match = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            star_match = ti;
+        } else if let Some(star_index) = star {
+            pi = star_index + 1;
+            star_match += 1;
+            ti = star_match;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+fn decode_known_hosts_base64(text: &str, host: &str, port: u16) -> Result<Vec<u8>, SshError> {
+    let trimmed = text.trim_end_matches('=');
+    base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(trimmed.as_bytes())
+        .map_err(|_| {
+            SshError::Credentials(format!(
+                "known_hosts entry for {host}:{port} is not valid base64"
+            ))
+        })
+}
+
+fn match_hashed_host(
+    body: &str,
+    candidates: &[String],
+    host: &str,
+    port: u16,
+) -> Result<bool, SshError> {
+    let rest = body.strip_prefix("|1|").unwrap_or(body);
+    let (salt_b64, hash_b64) = rest.split_once('|').ok_or_else(|| {
+        SshError::Credentials(format!(
+            "hashed known_hosts entry for {host}:{port} is malformed"
+        ))
+    })?;
+    let salt = decode_known_hosts_base64(salt_b64, host, port)?;
+    let expected = decode_known_hosts_base64(hash_b64, host, port)?;
+    if salt.is_empty() || expected.len() != 20 {
+        return Err(SshError::Credentials(format!(
+            "hashed known_hosts entry for {host}:{port} is malformed"
+        )));
+    }
+    for candidate in candidates {
+        let mut mac = <HmacSha1 as Mac>::new_from_slice(&salt)
+            .map_err(|_| SshError::Credentials("invalid known_hosts salt".to_string()))?;
+        mac.update(candidate.as_bytes());
+        let digest = mac.finalize().into_bytes();
+        if constant_time_eq(&digest, &expected) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn known_hosts_line_matches(
+    hosts: &str,
+    candidates: &[String],
+    host: &str,
+    port: u16,
+) -> Result<bool, SshError> {
+    let mut positive = false;
+    for pattern in hosts.split(',') {
+        if pattern.is_empty() {
+            continue;
+        }
+        let (negated, body) = match pattern.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, pattern),
+        };
+        let matched = if body.starts_with("|1|") {
+            match_hashed_host(body, candidates, host, port)?
+        } else {
+            candidates
+                .iter()
+                .any(|candidate| glob_match(body, candidate))
+        };
+        if matched && negated {
+            return Ok(false);
+        }
+        if matched {
+            positive = true;
+        }
+    }
+    Ok(positive)
+}
+
+fn validate_known_hosts_blob(
+    key_type: &str,
+    blob: &[u8],
+    host: &str,
+    port: u16,
+) -> Result<bool, SshError> {
+    let invalid = || {
+        SshError::Credentials(format!(
+            "known_hosts entry for {host}:{port} is not a valid {key_type} key"
+        ))
+    };
+    match key_type {
+        "ssh-ed25519" => {
+            let mut reader = WireReader::new(blob);
+            let blob_type = reader.name().map_err(|_| invalid())?;
+            let key = reader.string().map_err(|_| invalid())?;
+            reader.finish().map_err(|_| invalid())?;
+            if blob_type != "ssh-ed25519" || key.len() != 32 {
+                return Err(invalid());
+            }
+            Ok(true)
+        }
+        "ecdsa-sha2-nistp256" => {
+            let mut reader = WireReader::new(blob);
+            let blob_type = reader.name().map_err(|_| invalid())?;
+            let curve = reader.name().map_err(|_| invalid())?;
+            let point = reader.string().map_err(|_| invalid())?;
+            reader.finish().map_err(|_| invalid())?;
+            if blob_type != key_type
+                || curve != "nistp256"
+                || P256VerifyingKey::from_sec1_bytes(point).is_err()
+            {
+                return Err(invalid());
+            }
+            Ok(true)
+        }
+        "ecdsa-sha2-nistp384" => {
+            let mut reader = WireReader::new(blob);
+            let blob_type = reader.name().map_err(|_| invalid())?;
+            let curve = reader.name().map_err(|_| invalid())?;
+            let point = reader.string().map_err(|_| invalid())?;
+            reader.finish().map_err(|_| invalid())?;
+            if blob_type != key_type
+                || curve != "nistp384"
+                || P384VerifyingKey::from_sec1_bytes(point).is_err()
+            {
+                return Err(invalid());
+            }
+            Ok(true)
+        }
+        "ssh-rsa" => {
+            let mut reader = WireReader::new(blob);
+            let blob_type = reader.name().map_err(|_| invalid())?;
+            let e_raw = reader.string().map_err(|_| invalid())?.to_vec();
+            let n_raw = reader.string().map_err(|_| invalid())?.to_vec();
+            reader.finish().map_err(|_| invalid())?;
+            if blob_type != "ssh-rsa" {
+                return Err(invalid());
+            }
+            let e = uint_from_mpint(&e_raw, "known_hosts RSA e").map_err(|_| invalid())?;
+            let n = uint_from_mpint(&n_raw, "known_hosts RSA n").map_err(|_| invalid())?;
+            rsa::PublicKey::new(n, e).map_err(|_| invalid())?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn parse_known_hosts(text: &str, host: &str, port: u16) -> Result<KnownHosts, SshError> {
+    let candidates = known_host_candidates(host, port);
+    let mut keys = Vec::new();
+    let mut revoked = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut fields = line.split_whitespace();
-        let Some(hosts) = fields.next() else {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 3 {
             continue;
-        };
-        let Some(key_type) = fields.next() else {
-            continue;
-        };
-        let Some(key_data) = fields.next() else {
-            continue;
-        };
-        let mut matches = false;
-        for pattern in hosts.split(',') {
-            if pattern.starts_with("|1|") {
-                continue;
+        }
+        let (offset, is_revoked) = if fields[0].starts_with('@') {
+            match fields[0] {
+                "@revoked" => (1usize, true),
+                // OpenSSH certificates are not supported; ignore CA and
+                // unknown marker lines.
+                _ => continue,
             }
-            if pattern == host || pattern == bracketed {
-                matches = true;
-            }
-        }
-        if !matches {
+        } else {
+            (0usize, false)
+        };
+        if fields.len() < offset + 3 {
             continue;
         }
-        if key_type != HOST_KEY_ALGORITHM {
+        let hosts = fields[offset];
+        let key_type = fields[offset + 1];
+        let key_data = fields[offset + 2];
+        if !known_hosts_line_matches(hosts, &candidates, host, port)? {
             continue;
         }
-        let blob = base64::engine::general_purpose::STANDARD
-            .decode(key_data.as_bytes())
-            .map_err(|_| {
-                SshError::Credentials(format!(
-                    "known_hosts entry for {host}:{port} is not valid base64"
-                ))
-            })?;
-        let mut reader = WireReader::new(&blob);
-        let blob_type = reader.name().map_err(wire)?;
-        let key = reader.string().map_err(wire)?;
-        reader.finish().map_err(wire)?;
-        if blob_type != HOST_KEY_ALGORITHM || key.len() != 32 {
-            return Err(SshError::Credentials(format!(
-                "known_hosts entry for {host}:{port} is not a valid ssh-ed25519 key"
-            )));
+        if !matches!(
+            key_type,
+            "ssh-ed25519" | "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ssh-rsa"
+        ) {
+            continue;
         }
-        blobs.push(blob);
+        let blob = decode_known_hosts_base64(key_data, host, port)?;
+        validate_known_hosts_blob(key_type, &blob, host, port)?;
+        if is_revoked {
+            revoked.push(blob);
+        } else {
+            keys.push(blob);
+        }
     }
-    if blobs.is_empty() {
+    if keys.is_empty() && revoked.is_empty() {
         return Err(SshError::HostKey(format!(
-            "known_hosts has no ssh-ed25519 entry for {host}:{port}"
+            "known_hosts has no supported host key entry for {host}:{port}"
         )));
     }
-    Ok(blobs)
+    Ok(KnownHosts { keys, revoked })
 }
 
 fn compute_mac(key: &[u8; 32], seq: u32, packet: &[u8]) -> Result<[u8; 32], SshError> {
@@ -657,17 +1095,202 @@ fn padding_length(payload_len: usize, block_size: usize) -> usize {
     padding
 }
 
+/// AES-GCM packets (RFC 5647) leave the 4-byte packet length in cleartext
+/// as AAD, so the encrypted block (`padding_length || payload || padding`)
+/// alone must be a multiple of the 16-byte block size.
+fn gcm_padding_length(payload_len: usize) -> usize {
+    let base = 1 + payload_len;
+    let mut padding = BLOCK_SIZE - (base % BLOCK_SIZE);
+    if padding < 4 {
+        padding += BLOCK_SIZE;
+    }
+    padding
+}
+
 fn read_exact_vec(stream: &mut TcpStream, len: usize) -> Result<Vec<u8>, SshError> {
     let mut buf = vec![0u8; len];
     stream.read_exact(&mut buf).map_err(SshError::Transport)?;
     Ok(buf)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CipherKind {
+    Aes128Ctr,
+    Aes256Ctr,
+    Aes128Gcm,
+    Aes256Gcm,
+}
+
+impl CipherKind {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "aes128-ctr" => Some(Self::Aes128Ctr),
+            "aes256-ctr" => Some(Self::Aes256Ctr),
+            "aes128-gcm@openssh.com" => Some(Self::Aes128Gcm),
+            "aes256-gcm@openssh.com" => Some(Self::Aes256Gcm),
+            _ => None,
+        }
+    }
+
+    fn key_len(self) -> usize {
+        match self {
+            Self::Aes128Ctr | Self::Aes128Gcm => 16,
+            Self::Aes256Ctr | Self::Aes256Gcm => 32,
+        }
+    }
+
+    fn iv_len(self) -> usize {
+        match self {
+            Self::Aes128Ctr | Self::Aes256Ctr => 16,
+            Self::Aes128Gcm | Self::Aes256Gcm => GCM_NONCE_LEN,
+        }
+    }
+
+    fn is_aead(self) -> bool {
+        matches!(self, Self::Aes128Gcm | Self::Aes256Gcm)
+    }
+}
+
+enum GcmAead {
+    Aes128(Aes128Gcm),
+    Aes256(Aes256Gcm),
+}
+
+/// AES-GCM state (RFC 5647): a 12-byte nonce composed of a 4-byte fixed
+/// field and an 8-byte big-endian invocation counter incremented after
+/// every packet.
+struct GcmState {
+    cipher: GcmAead,
+    fixed: [u8; 4],
+    invocation: u64,
+}
+
+impl GcmState {
+    fn new(kind: CipherKind, key: &[u8], iv: &[u8]) -> Result<Self, SshError> {
+        if iv.len() != GCM_NONCE_LEN {
+            return Err(SshError::Protocol(
+                "invalid AES-GCM nonce length".to_string(),
+            ));
+        }
+        let mut fixed = [0u8; 4];
+        fixed.copy_from_slice(&iv[..4]);
+        let mut counter = [0u8; 8];
+        counter.copy_from_slice(&iv[4..]);
+        let cipher = match kind {
+            CipherKind::Aes128Gcm => GcmAead::Aes128(
+                Aes128Gcm::new_from_slice(key)
+                    .map_err(|_| SshError::Protocol("invalid AES-GCM key length".to_string()))?,
+            ),
+            CipherKind::Aes256Gcm => GcmAead::Aes256(
+                Aes256Gcm::new_from_slice(key)
+                    .map_err(|_| SshError::Protocol("invalid AES-GCM key length".to_string()))?,
+            ),
+            _ => return Err(SshError::Protocol("not an AES-GCM cipher".to_string())),
+        };
+        Ok(Self {
+            cipher,
+            fixed,
+            invocation: u64::from_be_bytes(counter),
+        })
+    }
+
+    fn nonce(&self) -> [u8; GCM_NONCE_LEN] {
+        let mut nonce = [0u8; GCM_NONCE_LEN];
+        nonce[..4].copy_from_slice(&self.fixed);
+        nonce[4..].copy_from_slice(&self.invocation.to_be_bytes());
+        nonce
+    }
+
+    fn advance(&mut self) -> Result<(), SshError> {
+        self.invocation = self.invocation.checked_add(1).ok_or_else(|| {
+            SshError::Protocol("AES-GCM invocation counter exhausted".to_string())
+        })?;
+        Ok(())
+    }
+
+    fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SshError> {
+        let nonce_bytes = self.nonce();
+        let nonce: aes_gcm::aead::Nonce<Aes128Gcm> = nonce_bytes.into();
+        let payload = Payload {
+            msg: plaintext,
+            aad,
+        };
+        let result = match &self.cipher {
+            GcmAead::Aes128(cipher) => cipher.encrypt(&nonce, payload),
+            GcmAead::Aes256(cipher) => cipher.encrypt(&nonce, payload),
+        };
+        let ciphertext =
+            result.map_err(|_| SshError::Protocol("AES-GCM encryption failed".to_string()))?;
+        self.advance()?;
+        Ok(ciphertext)
+    }
+
+    fn open(&mut self, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, SshError> {
+        let nonce_bytes = self.nonce();
+        let nonce: aes_gcm::aead::Nonce<Aes128Gcm> = nonce_bytes.into();
+        let payload = Payload {
+            msg: ciphertext,
+            aad,
+        };
+        let result = match &self.cipher {
+            GcmAead::Aes128(cipher) => cipher.decrypt(&nonce, payload),
+            GcmAead::Aes256(cipher) => cipher.decrypt(&nonce, payload),
+        };
+        let plaintext = result
+            .map_err(|_| SshError::Protocol("SSH packet AEAD authentication failed".to_string()))?;
+        self.advance()?;
+        Ok(plaintext)
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum PacketCipher {
+    Aes128Ctr(Aes128Ctr),
+    Aes256Ctr(Aes256Ctr),
+    Gcm(GcmState),
+}
+
+impl PacketCipher {
+    fn new(kind: CipherKind, key: &[u8], iv: &[u8]) -> Result<Self, SshError> {
+        match kind {
+            CipherKind::Aes128Ctr => Aes128Ctr::new_from_slices(key, iv)
+                .map(Self::Aes128Ctr)
+                .map_err(|_| SshError::Protocol("invalid AES key/IV length".to_string())),
+            CipherKind::Aes256Ctr => Aes256Ctr::new_from_slices(key, iv)
+                .map(Self::Aes256Ctr)
+                .map_err(|_| SshError::Protocol("invalid AES key/IV length".to_string())),
+            CipherKind::Aes128Gcm | CipherKind::Aes256Gcm => {
+                Ok(Self::Gcm(GcmState::new(kind, key, iv)?))
+            }
+        }
+    }
+
+    fn is_aead(&self) -> bool {
+        matches!(self, Self::Gcm(_))
+    }
+
+    fn apply_stream(&mut self, buf: &mut [u8]) -> Result<(), SshError> {
+        match self {
+            Self::Aes128Ctr(cipher) => {
+                cipher.apply_keystream(buf);
+                Ok(())
+            }
+            Self::Aes256Ctr(cipher) => {
+                cipher.apply_keystream(buf);
+                Ok(())
+            }
+            Self::Gcm(_) => Err(SshError::Protocol(
+                "stream operation on an AEAD cipher".to_string(),
+            )),
+        }
+    }
+}
+
 struct PacketCodec {
     send_seq: u32,
     recv_seq: u32,
-    out_cipher: Option<Aes128Ctr>,
-    in_cipher: Option<Aes128Ctr>,
+    out_cipher: Option<PacketCipher>,
+    in_cipher: Option<PacketCipher>,
     out_mac_key: Option<[u8; 32]>,
     in_mac_key: Option<[u8; 32]>,
 }
@@ -685,27 +1308,39 @@ impl PacketCodec {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn install_out(&mut self, key: &[u8], iv: &[u8], mac_key: [u8; 32]) -> Result<(), SshError> {
-        let cipher = Aes128Ctr::new_from_slices(key, iv)
-            .map_err(|_| SshError::Protocol("invalid AES key/IV length".to_string()))?;
+    fn install_out(
+        &mut self,
+        kind: CipherKind,
+        key: &[u8],
+        iv: &[u8],
+        mac_key: [u8; 32],
+    ) -> Result<(), SshError> {
+        let cipher = PacketCipher::new(kind, key, iv)?;
         self.out_cipher = Some(cipher);
         self.out_mac_key = Some(mac_key);
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn install_in(&mut self, key: &[u8], iv: &[u8], mac_key: [u8; 32]) -> Result<(), SshError> {
-        let cipher = Aes128Ctr::new_from_slices(key, iv)
-            .map_err(|_| SshError::Protocol("invalid AES key/IV length".to_string()))?;
+    fn install_in(
+        &mut self,
+        kind: CipherKind,
+        key: &[u8],
+        iv: &[u8],
+        mac_key: [u8; 32],
+    ) -> Result<(), SshError> {
+        let cipher = PacketCipher::new(kind, key, iv)?;
         self.in_cipher = Some(cipher);
         self.in_mac_key = Some(mac_key);
         Ok(())
     }
 
     fn encode_packet(&mut self, payload: &[u8]) -> Result<Vec<u8>, SshError> {
-        let encrypted = self.out_cipher.is_some();
-        let block = if encrypted { BLOCK_SIZE } else { 8 };
-        let padding = padding_length(payload.len(), block);
+        let padding = match &self.out_cipher {
+            None => padding_length(payload.len(), 8),
+            Some(cipher) if cipher.is_aead() => gcm_padding_length(payload.len()),
+            Some(_) => padding_length(payload.len(), BLOCK_SIZE),
+        };
         if padding > 255 {
             return Err(SshError::Protocol(
                 "outgoing SSH payload too large for padding field".to_string(),
@@ -717,45 +1352,59 @@ impl PacketCodec {
                 "outgoing SSH packet exceeds the size limit".to_string(),
             ));
         }
-        let mut buf = Vec::with_capacity(4 + packet_len + if encrypted { MAC_LEN } else { 0 });
-        buf.extend_from_slice(
-            &u32::try_from(packet_len)
-                .map_err(|_| SshError::Protocol("SSH packet length overflow".to_string()))?
-                .to_be_bytes(),
-        );
-        buf.push(
+        let length_bytes = u32::try_from(packet_len)
+            .map_err(|_| SshError::Protocol("SSH packet length overflow".to_string()))?
+            .to_be_bytes();
+        let mut body = Vec::with_capacity(packet_len);
+        body.push(
             u8::try_from(padding)
                 .map_err(|_| SshError::Protocol("SSH padding length overflow".to_string()))?,
         );
-        buf.extend_from_slice(payload);
-        let pad_start = buf.len();
-        buf.resize(pad_start + padding, 0);
-        getrandom::getrandom(&mut buf[pad_start..])
+        body.extend_from_slice(payload);
+        let pad_start = body.len();
+        body.resize(pad_start + padding, 0);
+        getrandom::getrandom(&mut body[pad_start..])
             .map_err(|error| SshError::Transport(io::Error::other(error.to_string())))?;
-        if encrypted {
-            let key = self
-                .out_mac_key
-                .as_ref()
-                .ok_or_else(|| SshError::Protocol("missing outbound MAC key".to_string()))?;
-            let mac = compute_mac(key, self.send_seq, &buf)?;
-            if let Some(cipher) = self.out_cipher.as_mut() {
-                cipher.apply_keystream(&mut buf);
+        let seq = self.send_seq;
+        let mac_key = self.out_mac_key;
+        let frame = match self.out_cipher.as_mut() {
+            None => {
+                let mut frame = Vec::with_capacity(4 + packet_len);
+                frame.extend_from_slice(&length_bytes);
+                frame.extend_from_slice(&body);
+                frame
             }
-            buf.extend_from_slice(&mac);
-        }
+            Some(PacketCipher::Gcm(gcm)) => {
+                let ciphertext = gcm.seal(&length_bytes, &body)?;
+                let mut frame = Vec::with_capacity(4 + ciphertext.len());
+                frame.extend_from_slice(&length_bytes);
+                frame.extend_from_slice(&ciphertext);
+                frame
+            }
+            Some(cipher) => {
+                let key = mac_key
+                    .ok_or_else(|| SshError::Protocol("missing outbound MAC key".to_string()))?;
+                let mut plain = Vec::with_capacity(4 + packet_len);
+                plain.extend_from_slice(&length_bytes);
+                plain.extend_from_slice(&body);
+                let mac = compute_mac(&key, seq, &plain)?;
+                cipher.apply_stream(&mut plain)?;
+                plain.extend_from_slice(&mac);
+                plain
+            }
+        };
         self.send_seq = self.send_seq.wrapping_add(1);
-        Ok(buf)
+        Ok(frame)
     }
 
     fn read_packet(&mut self, stream: &mut TcpStream) -> Result<Vec<u8>, SshError> {
-        let encrypted = self.in_cipher.is_some();
-        let length_bytes = read_exact_vec(stream, 4)?;
+        let seq = self.recv_seq;
+        let first = read_exact_vec(stream, 4)?;
         let mut length_plain = [0u8; 4];
-        length_plain.copy_from_slice(&length_bytes);
-        if encrypted {
-            if let Some(cipher) = self.in_cipher.as_mut() {
-                cipher.apply_keystream(&mut length_plain);
-            }
+        length_plain.copy_from_slice(&first);
+        match self.in_cipher.as_mut() {
+            None | Some(PacketCipher::Gcm(_)) => {}
+            Some(cipher) => cipher.apply_stream(&mut length_plain)?,
         }
         let packet_len = u32::from_be_bytes(length_plain) as usize;
         if !(5..=MAX_PACKET_LEN).contains(&packet_len) {
@@ -763,28 +1412,37 @@ impl PacketCodec {
                 "SSH packet length {packet_len} outside bounds"
             )));
         }
-        let mut body = read_exact_vec(stream, packet_len)?;
-        if encrypted {
-            if let Some(cipher) = self.in_cipher.as_mut() {
-                cipher.apply_keystream(&mut body);
+        let mac_key = self.in_mac_key;
+        let body = match self.in_cipher.as_mut() {
+            None => read_exact_vec(stream, packet_len)?,
+            Some(PacketCipher::Gcm(gcm)) => {
+                let ciphertext = read_exact_vec(stream, packet_len + GCM_TAG_LEN)?;
+                let plaintext = gcm.open(&length_plain, &ciphertext)?;
+                if plaintext.len() != packet_len {
+                    return Err(SshError::Protocol(
+                        "SSH packet AEAD plaintext length mismatch".to_string(),
+                    ));
+                }
+                plaintext
             }
-        }
-        let mut plain = Vec::with_capacity(4 + packet_len);
-        plain.extend_from_slice(&length_plain);
-        plain.extend_from_slice(&body);
-        if encrypted {
-            let mac_bytes = read_exact_vec(stream, MAC_LEN)?;
-            let key = self
-                .in_mac_key
-                .as_ref()
-                .ok_or_else(|| SshError::Protocol("missing inbound MAC key".to_string()))?;
-            let expected = compute_mac(key, self.recv_seq, &plain)?;
-            if !constant_time_eq(&expected, &mac_bytes) {
-                return Err(SshError::Protocol(
-                    "SSH packet MAC verification failed".into(),
-                ));
+            Some(cipher) => {
+                let mut body = read_exact_vec(stream, packet_len)?;
+                cipher.apply_stream(&mut body)?;
+                let mac_bytes = read_exact_vec(stream, MAC_LEN)?;
+                let key = mac_key
+                    .ok_or_else(|| SshError::Protocol("missing inbound MAC key".to_string()))?;
+                let mut plain = Vec::with_capacity(4 + packet_len);
+                plain.extend_from_slice(&length_plain);
+                plain.extend_from_slice(&body);
+                let expected = compute_mac(&key, seq, &plain)?;
+                if !constant_time_eq(&expected, &mac_bytes) {
+                    return Err(SshError::Protocol(
+                        "SSH packet MAC verification failed".into(),
+                    ));
+                }
+                body
             }
-        }
+        };
         self.recv_seq = self.recv_seq.wrapping_add(1);
         let padding = body[0] as usize;
         if padding < 4 || padding + 1 > packet_len {
@@ -792,14 +1450,8 @@ impl PacketCodec {
                 "invalid SSH padding length {padding} for packet {packet_len}"
             )));
         }
-        let payload_start = 5usize;
-        let payload_end = 4 + packet_len - padding;
-        if payload_end < payload_start {
-            return Err(SshError::Protocol(
-                "SSH payload range is malformed".to_string(),
-            ));
-        }
-        Ok(plain[payload_start..payload_end].to_vec())
+        let payload_len = packet_len - padding - 1;
+        Ok(body[1..=payload_len].to_vec())
     }
 }
 
@@ -874,15 +1526,19 @@ fn build_client_kexinit() -> Result<Vec<u8>, SshError> {
     let mut cookie = [0u8; 16];
     getrandom::getrandom(&mut cookie)
         .map_err(|error| SshError::Transport(io::Error::other(error.to_string())))?;
+    let kex = format!("{KEX_ALGORITHM},{KEX_ALGORITHM_LEGACY},ext-info-c");
+    let host_keys = HOST_KEY_ALGORITHMS.join(",");
+    let ciphers = CIPHER_ALGORITHMS.join(",");
+    let macs = MAC_ALGORITHMS.join(",");
     let mut writer = WireWriter::with_capacity(256);
     writer.u8(MSG_KEXINIT);
     writer.bytes(&cookie);
-    writer.name(&format!("{KEX_ALGORITHM},{KEX_ALGORITHM_LEGACY}"));
-    writer.name(HOST_KEY_ALGORITHM);
-    writer.name(CIPHER_ALGORITHM);
-    writer.name(CIPHER_ALGORITHM);
-    writer.name(MAC_ALGORITHM);
-    writer.name(MAC_ALGORITHM);
+    writer.name(&kex);
+    writer.name(&host_keys);
+    writer.name(&ciphers);
+    writer.name(&ciphers);
+    writer.name(&macs);
+    writer.name(&macs);
     writer.name("none");
     writer.name("none");
     writer.name("");
@@ -931,6 +1587,17 @@ fn negotiate(client: &[&'static str], server: &[String]) -> Option<&'static str>
         .copied()
 }
 
+fn negotiate_cipher(server: &[String], label: &str) -> Result<CipherKind, SshError> {
+    let chosen = negotiate(CIPHER_ALGORITHMS, server).ok_or_else(|| {
+        SshError::Protocol(format!(
+            "no common {label} cipher algorithm (supported: {})",
+            CIPHER_ALGORITHMS.join(", ")
+        ))
+    })?;
+    CipherKind::from_name(chosen)
+        .ok_or_else(|| SshError::Protocol(format!("unsupported negotiated cipher `{chosen}`")))
+}
+
 fn wire_mpint(raw: &[u8]) -> Vec<u8> {
     let mut writer = WireWriter::new();
     writer.mpint(raw);
@@ -971,7 +1638,13 @@ struct SessionKeys {
 }
 
 impl SessionKeys {
-    fn derive(exchange_hash: &[u8; 32], session_id: &[u8; 32], shared: &[u8; 32]) -> Self {
+    fn derive(
+        exchange_hash: &[u8; 32],
+        session_id: &[u8; 32],
+        shared: &[u8; 32],
+        client_to_server: CipherKind,
+        server_to_client: CipherKind,
+    ) -> Self {
         let k_mpint = wire_mpint(shared);
         let derive =
             |letter: u8, len: usize| derive_key(&k_mpint, exchange_hash, letter, session_id, len);
@@ -980,10 +1653,10 @@ impl SessionKeys {
         let mut mac_server_to_client = [0u8; 32];
         mac_server_to_client.copy_from_slice(&derive(b'F', 32));
         Self {
-            iv_client_to_server: derive(b'A', 16),
-            iv_server_to_client: derive(b'B', 16),
-            key_client_to_server: derive(b'C', 16),
-            key_server_to_client: derive(b'D', 16),
+            iv_client_to_server: derive(b'A', client_to_server.iv_len()),
+            iv_server_to_client: derive(b'B', server_to_client.iv_len()),
+            key_client_to_server: derive(b'C', client_to_server.key_len()),
+            key_server_to_client: derive(b'D', server_to_client.key_len()),
             mac_client_to_server,
             mac_server_to_client,
         }
@@ -1013,45 +1686,189 @@ fn compute_exchange_hash(
     Sha256::digest(writer.as_slice()).into()
 }
 
-fn parse_ed25519_host_key(blob: &[u8]) -> Result<[u8; 32], SshError> {
+enum HostKey {
+    Ed25519(VerifyingKey),
+    EcdsaP256(P256VerifyingKey),
+    EcdsaP384(P384VerifyingKey),
+    Rsa(rsa::PublicKey),
+}
+
+fn host_key_error(message: impl Into<String>) -> SshError {
+    SshError::HostKey(message.into())
+}
+
+fn parse_host_key(algorithm: &str, blob: &[u8]) -> Result<HostKey, SshError> {
     let mut reader = WireReader::new(blob);
-    let key_type = reader.name().map_err(wire)?;
-    if key_type != HOST_KEY_ALGORITHM {
-        return Err(SshError::HostKey(format!(
-            "unsupported host key type `{key_type}` (only ssh-ed25519 is supported)"
+    let key_type = reader.name().map_err(wire)?.to_string();
+    match algorithm {
+        "ssh-ed25519" => {
+            if key_type != "ssh-ed25519" {
+                return Err(host_key_error(format!(
+                    "host key blob type `{key_type}` does not match negotiated `{algorithm}`"
+                )));
+            }
+            let key = reader.string().map_err(wire)?;
+            reader.finish().map_err(wire)?;
+            let key: [u8; 32] = key
+                .try_into()
+                .map_err(|_| host_key_error("ssh-ed25519 host key must be 32 bytes"))?;
+            let verifying = VerifyingKey::from_bytes(&key)
+                .map_err(|_| host_key_error("invalid ssh-ed25519 host key"))?;
+            Ok(HostKey::Ed25519(verifying))
+        }
+        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" => {
+            if key_type != algorithm {
+                return Err(host_key_error(format!(
+                    "host key blob type `{key_type}` does not match negotiated `{algorithm}`"
+                )));
+            }
+            let curve = reader.name().map_err(wire)?.to_string();
+            let point = reader.string().map_err(wire)?;
+            reader.finish().map_err(wire)?;
+            let expected_curve = if algorithm.ends_with("nistp256") {
+                "nistp256"
+            } else {
+                "nistp384"
+            };
+            if curve != expected_curve {
+                return Err(host_key_error(format!(
+                    "ECDSA host key curve `{curve}` does not match `{expected_curve}`"
+                )));
+            }
+            if algorithm.ends_with("nistp256") {
+                let verifying = P256VerifyingKey::from_sec1_bytes(point)
+                    .map_err(|_| host_key_error("invalid ECDSA P-256 host key"))?;
+                Ok(HostKey::EcdsaP256(verifying))
+            } else {
+                let verifying = P384VerifyingKey::from_sec1_bytes(point)
+                    .map_err(|_| host_key_error("invalid ECDSA P-384 host key"))?;
+                Ok(HostKey::EcdsaP384(verifying))
+            }
+        }
+        "rsa-sha2-256" | "rsa-sha2-512" => {
+            if key_type != "ssh-rsa" {
+                return Err(host_key_error(format!(
+                    "host key blob type `{key_type}` does not match negotiated `{algorithm}`"
+                )));
+            }
+            let e_raw = reader.string().map_err(wire)?.to_vec();
+            let n_raw = reader.string().map_err(wire)?.to_vec();
+            reader.finish().map_err(wire)?;
+            let e = uint_from_mpint(&e_raw, "host RSA e")
+                .map_err(|error| host_key_error(error.to_string()))?;
+            let n = uint_from_mpint(&n_raw, "host RSA n")
+                .map_err(|error| host_key_error(error.to_string()))?;
+            let public =
+                rsa::PublicKey::new(n, e).map_err(|_| host_key_error("invalid RSA host key"))?;
+            Ok(HostKey::Rsa(public))
+        }
+        other => Err(host_key_error(format!(
+            "unsupported host key algorithm `{other}`"
+        ))),
+    }
+}
+
+fn mpint_unsigned_fixed(raw: &[u8], width: usize, label: &str) -> Result<Vec<u8>, SshError> {
+    let positive =
+        mpint_positive_bytes(raw).map_err(|error| host_key_error(format!("{label}: {error}")))?;
+    if positive.len() > width {
+        return Err(host_key_error(format!(
+            "{label}: value exceeds field width"
         )));
     }
-    let key = reader.string().map_err(wire)?;
+    let mut out = vec![0u8; width];
+    out[width - positive.len()..].copy_from_slice(&positive);
+    Ok(out)
+}
+
+fn parse_ecdsa_signature_components(signature: &[u8], width: usize) -> Result<Vec<u8>, SshError> {
+    let mut reader = WireReader::new(signature);
+    let r_raw = reader.string().map_err(wire)?;
+    let s_raw = reader.string().map_err(wire)?;
     reader.finish().map_err(wire)?;
-    let key: [u8; 32] = key
-        .try_into()
-        .map_err(|_| SshError::HostKey("ssh-ed25519 host key must be 32 bytes".to_string()))?;
-    Ok(key)
+    let r = mpint_unsigned_fixed(r_raw, width, "ECDSA signature r")?;
+    let s = mpint_unsigned_fixed(s_raw, width, "ECDSA signature s")?;
+    let mut combined = Vec::with_capacity(width * 2);
+    combined.extend_from_slice(&r);
+    combined.extend_from_slice(&s);
+    Ok(combined)
 }
 
 fn verify_host_signature(
-    host_key: &[u8; 32],
+    host_key: &HostKey,
+    negotiated_algorithm: &str,
     exchange_hash: &[u8; 32],
     signature_blob: &[u8],
 ) -> Result<(), SshError> {
     let mut reader = WireReader::new(signature_blob);
-    let sig_type = reader.name().map_err(wire)?;
-    if sig_type != HOST_KEY_ALGORITHM {
-        return Err(SshError::HostKey(format!(
-            "unexpected host key signature algorithm `{sig_type}`"
-        )));
-    }
+    let sig_type = reader.name().map_err(wire)?.to_string();
     let sig_bytes = reader.string().map_err(wire)?;
     reader.finish().map_err(wire)?;
-    let sig_bytes: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| SshError::HostKey("ssh-ed25519 signature must be 64 bytes".to_string()))?;
-    let verifying = VerifyingKey::from_bytes(host_key)
-        .map_err(|_| SshError::HostKey("invalid ssh-ed25519 host key".to_string()))?;
-    let signature = Signature::from_bytes(&sig_bytes);
-    verifying
-        .verify_strict(exchange_hash, &signature)
-        .map_err(|_| SshError::HostKey("server host key signature is invalid".to_string()))
+    match host_key {
+        HostKey::Ed25519(verifying) => {
+            if sig_type != "ssh-ed25519" || negotiated_algorithm != "ssh-ed25519" {
+                return Err(host_key_error(format!(
+                    "unexpected host key signature algorithm `{sig_type}`"
+                )));
+            }
+            let sig_bytes: [u8; 64] = sig_bytes
+                .try_into()
+                .map_err(|_| host_key_error("ssh-ed25519 signature must be 64 bytes"))?;
+            let signature = Signature::from_bytes(&sig_bytes);
+            verifying
+                .verify_strict(exchange_hash, &signature)
+                .map_err(|_| host_key_error("server host key signature is invalid"))
+        }
+        HostKey::EcdsaP256(verifying) => {
+            if sig_type != "ecdsa-sha2-nistp256" || negotiated_algorithm != sig_type {
+                return Err(host_key_error(format!(
+                    "unexpected host key signature algorithm `{sig_type}`"
+                )));
+            }
+            let combined = parse_ecdsa_signature_components(sig_bytes, 32)?;
+            let signature = p256::ecdsa::Signature::from_slice(&combined)
+                .map_err(|_| host_key_error("invalid ECDSA P-256 host signature"))?;
+            verifying
+                .verify(exchange_hash, &signature)
+                .map_err(|_| host_key_error("server host key signature is invalid"))
+        }
+        HostKey::EcdsaP384(verifying) => {
+            if sig_type != "ecdsa-sha2-nistp384" || negotiated_algorithm != sig_type {
+                return Err(host_key_error(format!(
+                    "unexpected host key signature algorithm `{sig_type}`"
+                )));
+            }
+            let combined = parse_ecdsa_signature_components(sig_bytes, 48)?;
+            let signature = p384::ecdsa::Signature::from_slice(&combined)
+                .map_err(|_| host_key_error("invalid ECDSA P-384 host signature"))?;
+            verifying
+                .verify(exchange_hash, &signature)
+                .map_err(|_| host_key_error("server host key signature is invalid"))
+        }
+        HostKey::Rsa(public) => {
+            if sig_type == "ssh-rsa" {
+                return Err(host_key_error(
+                    "legacy ssh-rsa (SHA-1) host key signatures are refused; \
+                     rsa-sha2-256 or rsa-sha2-512 is required",
+                ));
+            }
+            if sig_type != negotiated_algorithm {
+                return Err(host_key_error(format!(
+                    "unexpected host key signature algorithm `{sig_type}`"
+                )));
+            }
+            let result = match sig_type.as_str() {
+                "rsa-sha2-256" => public.pkcs1v15_verify::<RsaSha256>(exchange_hash, sig_bytes),
+                "rsa-sha2-512" => public.pkcs1v15_verify::<RsaSha512>(exchange_hash, sig_bytes),
+                other => {
+                    return Err(host_key_error(format!(
+                        "unsupported RSA host signature algorithm `{other}`"
+                    )))
+                }
+            };
+            result.map_err(|_| host_key_error("server host key signature is invalid"))
+        }
+    }
 }
 
 fn connect_tcp(target: &SshTarget) -> Result<TcpStream, SshError> {
@@ -1096,6 +1913,7 @@ pub struct SshConnection {
     stream: TcpStream,
     codec: PacketCodec,
     session_id: [u8; 32],
+    server_sig_algs: Option<Vec<String>>,
     local_channel: u32,
     remote_channel: u32,
     remote_window: u32,
@@ -1162,38 +1980,31 @@ impl SshConnection {
                 )
             })?
             .to_string();
-        let host_key_algorithm = negotiate(&[HOST_KEY_ALGORITHM], &server.host_key)
+        let host_key_algorithm = negotiate(HOST_KEY_ALGORITHMS, &server.host_key)
             .ok_or_else(|| {
-                SshError::Protocol(
-                    "no common host key algorithm (only ssh-ed25519 is supported)".to_string(),
-                )
+                SshError::Protocol(format!(
+                    "no common host key algorithm (supported: {})",
+                    HOST_KEY_ALGORITHMS.join(", ")
+                ))
             })?
             .to_string();
-        for (label, client, offered) in [
-            (
-                "cipher client-to-server",
-                &[CIPHER_ALGORITHM][..],
-                &server.cipher_client_to_server,
-            ),
-            (
-                "cipher server-to-client",
-                &[CIPHER_ALGORITHM][..],
-                &server.cipher_server_to_client,
-            ),
-            (
-                "MAC client-to-server",
-                &[MAC_ALGORITHM][..],
-                &server.mac_client_to_server,
-            ),
-            (
-                "MAC server-to-client",
-                &[MAC_ALGORITHM][..],
-                &server.mac_server_to_client,
-            ),
-        ] {
-            if negotiate(client, offered).is_none() {
-                return Err(SshError::Protocol(format!("no common {label} algorithm")));
-            }
+        let cipher_client_to_server =
+            negotiate_cipher(&server.cipher_client_to_server, "client-to-server")?;
+        let cipher_server_to_client =
+            negotiate_cipher(&server.cipher_server_to_client, "server-to-client")?;
+        if !cipher_client_to_server.is_aead()
+            && negotiate(MAC_ALGORITHMS, &server.mac_client_to_server).is_none()
+        {
+            return Err(SshError::Protocol(
+                "no common MAC client-to-server algorithm".to_string(),
+            ));
+        }
+        if !cipher_server_to_client.is_aead()
+            && negotiate(MAC_ALGORITHMS, &server.mac_server_to_client).is_none()
+        {
+            return Err(SshError::Protocol(
+                "no common MAC server-to-client algorithm".to_string(),
+            ));
         }
         if negotiate(&["none"], &server.compression_client_to_server).is_none()
             || negotiate(&["none"], &server.compression_server_to_client).is_none()
@@ -1241,7 +2052,7 @@ impl SshConnection {
         let q_server: [u8; 32] = q_server.try_into().map_err(|_| {
             SshError::Protocol("server curve25519 public key must be 32 bytes".to_string())
         })?;
-        let host_key = parse_ed25519_host_key(host_key_blob)?;
+        let host_key = parse_host_key(&host_key_algorithm, host_key_blob)?;
         host_key_policy.verify(host_key_blob)?;
         let shared = secret.diffie_hellman(&PublicKey::from(q_server));
         let shared_bytes = shared.as_bytes();
@@ -1260,7 +2071,12 @@ impl SshConnection {
             &q_server,
             shared_bytes,
         );
-        verify_host_signature(&host_key, &exchange_hash, signature_blob)?;
+        verify_host_signature(
+            &host_key,
+            &host_key_algorithm,
+            &exchange_hash,
+            signature_blob,
+        )?;
         let session_id = exchange_hash;
 
         let mut newkeys = WireWriter::new();
@@ -1268,8 +2084,15 @@ impl SshConnection {
         let packet = codec.encode_packet(newkeys.as_slice())?;
         stream.write_all(&packet).map_err(SshError::Transport)?;
         stream.flush().map_err(SshError::Transport)?;
-        let keys = SessionKeys::derive(&exchange_hash, &session_id, shared_bytes);
+        let keys = SessionKeys::derive(
+            &exchange_hash,
+            &session_id,
+            shared_bytes,
+            cipher_client_to_server,
+            cipher_server_to_client,
+        );
         codec.install_out(
+            cipher_client_to_server,
             &keys.key_client_to_server,
             &keys.iv_client_to_server,
             keys.mac_client_to_server,
@@ -1290,6 +2113,7 @@ impl SshConnection {
             }
         }
         codec.install_in(
+            cipher_server_to_client,
             &keys.key_server_to_client,
             &keys.iv_server_to_client,
             keys.mac_server_to_client,
@@ -1299,6 +2123,7 @@ impl SshConnection {
             stream,
             codec,
             session_id,
+            server_sig_algs: None,
             local_channel: 0,
             remote_channel: 0,
             remote_window: 0,
@@ -1334,9 +2159,8 @@ impl SshConnection {
                     }
                     return Ok(());
                 }
-                Some(
-                    MSG_EXT_INFO | MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED | MSG_USERAUTH_BANNER,
-                ) => {}
+                Some(MSG_EXT_INFO) => self.handle_ext_info(&payload)?,
+                Some(MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED | MSG_USERAUTH_BANNER) => {}
                 Some(MSG_DISCONNECT) => return Err(parse_disconnect(&payload)),
                 Some(other) => {
                     return Err(SshError::Protocol(format!(
@@ -1348,10 +2172,220 @@ impl SshConnection {
         }
     }
 
+    fn handle_ext_info(&mut self, payload: &[u8]) -> Result<(), SshError> {
+        if payload.first() != Some(&MSG_EXT_INFO) {
+            return Err(SshError::Protocol("expected SSH_MSG_EXT_INFO".to_string()));
+        }
+        let mut reader = WireReader::new(&payload[1..]);
+        let count = reader.u32().map_err(wire)? as usize;
+        if count > MAX_EXT_INFO_ENTRIES {
+            return Err(SshError::Protocol(
+                "SSH_EXT_INFO entry count exceeds the bound".to_string(),
+            ));
+        }
+        for _ in 0..count {
+            let name = reader.name().map_err(wire)?.to_string();
+            let value = reader.string().map_err(wire)?;
+            if name == "server-sig-algs" {
+                let text = std::str::from_utf8(value).map_err(|_| {
+                    SshError::Protocol("server-sig-algs value is not valid UTF-8".to_string())
+                })?;
+                self.server_sig_algs = Some(split_name_list(text));
+            }
+        }
+        reader.finish().map_err(wire)?;
+        Ok(())
+    }
+
+    fn rsa_auth_algorithm(&self) -> Result<&'static str, SshError> {
+        match &self.server_sig_algs {
+            Some(algs) => {
+                if algs.iter().any(|alg| alg == "rsa-sha2-512") {
+                    Ok("rsa-sha2-512")
+                } else if algs.iter().any(|alg| alg == "rsa-sha2-256") {
+                    Ok("rsa-sha2-256")
+                } else {
+                    Err(SshError::Auth(
+                        "server does not advertise rsa-sha2-256 or rsa-sha2-512 signatures"
+                            .to_string(),
+                    ))
+                }
+            }
+            None => Ok("rsa-sha2-256"),
+        }
+    }
+
+    fn publickey_auth_payload(&self, username: &str, auth: &SshAuth) -> Result<Vec<u8>, SshError> {
+        let build_request = |algorithm: &str, key_blob: &[u8], sig_blob: &[u8]| -> Vec<u8> {
+            let mut writer = WireWriter::new();
+            writer.u8(MSG_USERAUTH_REQUEST);
+            writer.string(username.as_bytes());
+            writer.string(b"ssh-connection");
+            writer.string(b"publickey");
+            writer.bool(true);
+            writer.string(algorithm.as_bytes());
+            writer.string(key_blob);
+            writer.string(sig_blob);
+            writer.into_vec()
+        };
+        let signed_data = |algorithm: &str, key_blob: &[u8]| -> Vec<u8> {
+            let mut signed = WireWriter::new();
+            signed.string(&self.session_id);
+            signed.u8(MSG_USERAUTH_REQUEST);
+            signed.string(username.as_bytes());
+            signed.string(b"ssh-connection");
+            signed.string(b"publickey");
+            signed.bool(true);
+            signed.string(algorithm.as_bytes());
+            signed.string(key_blob);
+            signed.into_vec()
+        };
+        match auth {
+            SshAuth::Ed25519Key(key) => {
+                let public = key.verifying_key().to_bytes();
+                let key_blob = ed25519_public_blob(&public);
+                let signed = signed_data(HOST_KEY_ALGORITHM, &key_blob);
+                let signature: Signature = key.sign(&signed);
+                let mut sig_blob = WireWriter::new();
+                sig_blob.string(HOST_KEY_ALGORITHM.as_bytes());
+                sig_blob.string(&signature.to_bytes());
+                Ok(build_request(
+                    HOST_KEY_ALGORITHM,
+                    &key_blob,
+                    sig_blob.as_slice(),
+                ))
+            }
+            SshAuth::EcdsaP256Key(key) => {
+                const ALGORITHM: &str = "ecdsa-sha2-nistp256";
+                let point = key.verifying_key().to_sec1_point(false);
+                let key_blob = ecdsa_public_blob(ALGORITHM, "nistp256", point.as_bytes());
+                let signed = signed_data(ALGORITHM, &key_blob);
+                let signature: p256::ecdsa::Signature = key.sign(&signed);
+                let raw = signature.to_bytes();
+                let (r, s) = raw.split_at(32);
+                let mut inner = WireWriter::new();
+                inner.mpint(r);
+                inner.mpint(s);
+                let mut sig_blob = WireWriter::new();
+                sig_blob.name(ALGORITHM);
+                sig_blob.string(inner.as_slice());
+                Ok(build_request(ALGORITHM, &key_blob, sig_blob.as_slice()))
+            }
+            SshAuth::EcdsaP384Key(key) => {
+                const ALGORITHM: &str = "ecdsa-sha2-nistp384";
+                let point = key.verifying_key().to_sec1_point(false);
+                let key_blob = ecdsa_public_blob(ALGORITHM, "nistp384", point.as_bytes());
+                let signed = signed_data(ALGORITHM, &key_blob);
+                let signature: p384::ecdsa::Signature = key.sign(&signed);
+                let raw = signature.to_bytes();
+                let (r, s) = raw.split_at(48);
+                let mut inner = WireWriter::new();
+                inner.mpint(r);
+                inner.mpint(s);
+                let mut sig_blob = WireWriter::new();
+                sig_blob.name(ALGORITHM);
+                sig_blob.string(inner.as_slice());
+                Ok(build_request(ALGORITHM, &key_blob, sig_blob.as_slice()))
+            }
+            SshAuth::RsaKey(key) => {
+                let algorithm = self.rsa_auth_algorithm()?;
+                let public = key.as_public_key();
+                let modulus = public.n().to_be_bytes_trimmed_vartime();
+                let exponent = public.e().to_be_bytes_trimmed_vartime();
+                let key_blob = rsa_public_blob(&modulus, &exponent);
+                let signed = signed_data(algorithm, &key_blob);
+                let signature = match algorithm {
+                    "rsa-sha2-512" => key.pkcs1v15_sign::<RsaSha512>(&signed),
+                    _ => key.pkcs1v15_sign::<RsaSha256>(&signed),
+                }
+                .map_err(|_| SshError::Auth("RSA publickey signing failed".to_string()))?;
+                let mut sig_blob = WireWriter::new();
+                sig_blob.name(algorithm);
+                sig_blob.string(&signature);
+                Ok(build_request(algorithm, &key_blob, sig_blob.as_slice()))
+            }
+            SshAuth::Password(_) => Err(SshError::Protocol(
+                "password auth is not a publickey method".to_string(),
+            )),
+        }
+    }
+
+    fn handle_kbdint_info_request(
+        &mut self,
+        payload: &[u8],
+        password: &str,
+    ) -> Result<(), SshError> {
+        let mut reader = WireReader::new(&payload[1..]);
+        let _name = reader.string().map_err(wire)?;
+        let _instruction = reader.string().map_err(wire)?;
+        let _language = reader.string().map_err(wire)?;
+        let prompts = reader.u32().map_err(wire)? as usize;
+        if prompts > MAX_KBDINT_PROMPTS {
+            return Err(SshError::Protocol(
+                "keyboard-interactive prompt count exceeds the bound".to_string(),
+            ));
+        }
+        for _ in 0..prompts {
+            let _prompt = reader.string().map_err(wire)?;
+            let _echo = reader.bool().map_err(wire)?;
+        }
+        reader.finish().map_err(wire)?;
+        let mut writer = WireWriter::with_capacity(1 + 4 + prompts * (4 + password.len()));
+        writer.u8(MSG_USERAUTH_INFO_RESPONSE);
+        writer.u32(
+            u32::try_from(prompts)
+                .map_err(|_| SshError::Protocol("prompt count overflow".to_string()))?,
+        );
+        for _ in 0..prompts {
+            writer.string(password.as_bytes());
+        }
+        self.send_packet(writer.as_slice())
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn authenticate(&mut self, username: &str, methods: &[SshAuth]) -> Result<(), SshError> {
-        for method in methods {
-            let payload = match method {
-                SshAuth::Password(password) => {
+        enum Plan {
+            PublicKey(usize),
+            Password(usize),
+            KeyboardInteractive(usize),
+        }
+        impl Plan {
+            fn method(&self) -> &'static str {
+                match self {
+                    Self::PublicKey(_) => "publickey",
+                    Self::Password(_) => "password",
+                    Self::KeyboardInteractive(_) => "keyboard-interactive",
+                }
+            }
+        }
+        let mut plans = Vec::new();
+        let mut password_index = None;
+        for (index, method) in methods.iter().enumerate() {
+            if matches!(method, SshAuth::Password(_)) {
+                plans.push(Plan::Password(index));
+                password_index = Some(index);
+            } else {
+                plans.push(Plan::PublicKey(index));
+            }
+        }
+        if let Some(index) = password_index {
+            plans.push(Plan::KeyboardInteractive(index));
+        }
+        let mut offered: Option<Vec<String>> = None;
+        for plan in plans {
+            if let Some(offered_methods) = &offered {
+                if !offered_methods.iter().any(|name| name == plan.method()) {
+                    continue;
+                }
+            }
+            let payload = match &plan {
+                Plan::PublicKey(index) => {
+                    self.publickey_auth_payload(username, &methods[*index])?
+                }
+                Plan::Password(index) => {
+                    let SshAuth::Password(password) = &methods[*index] else {
+                        continue;
+                    };
                     let mut writer = WireWriter::new();
                     writer.u8(MSG_USERAUTH_REQUEST);
                     writer.string(username.as_bytes());
@@ -1361,44 +2395,41 @@ impl SshConnection {
                     writer.string(password.as_bytes());
                     writer.into_vec()
                 }
-                SshAuth::Ed25519Key(key) => {
-                    let public = key.verifying_key().to_bytes();
-                    let key_blob = ed25519_public_blob(&public);
-                    let mut signed = WireWriter::new();
-                    signed.string(&self.session_id);
-                    signed.u8(MSG_USERAUTH_REQUEST);
-                    signed.string(username.as_bytes());
-                    signed.string(b"ssh-connection");
-                    signed.string(b"publickey");
-                    signed.bool(true);
-                    signed.string(HOST_KEY_ALGORITHM.as_bytes());
-                    signed.string(&key_blob);
-                    let signature: Signature = key.sign(signed.as_slice());
-                    let mut sig_blob_writer = WireWriter::new();
-                    sig_blob_writer.string(HOST_KEY_ALGORITHM.as_bytes());
-                    sig_blob_writer.string(&signature.to_bytes());
+                Plan::KeyboardInteractive(_) => {
                     let mut writer = WireWriter::new();
                     writer.u8(MSG_USERAUTH_REQUEST);
                     writer.string(username.as_bytes());
                     writer.string(b"ssh-connection");
-                    writer.string(b"publickey");
-                    writer.bool(true);
-                    writer.string(HOST_KEY_ALGORITHM.as_bytes());
-                    writer.string(&key_blob);
-                    writer.string(sig_blob_writer.as_slice());
+                    writer.string(b"keyboard-interactive");
+                    writer.string(b"");
+                    writer.string(b"");
                     writer.into_vec()
                 }
             };
+            let interactive_password = match &plan {
+                Plan::KeyboardInteractive(index) => match &methods[*index] {
+                    SshAuth::Password(password) => Some(password.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let interactive = interactive_password.is_some();
             self.send_packet(&payload)?;
             loop {
                 let response = self.codec.read_packet(&mut self.stream)?;
                 match response.first().copied() {
                     Some(MSG_USERAUTH_SUCCESS) => return Ok(()),
-                    Some(MSG_USERAUTH_FAILURE) => break,
-                    Some(
-                        MSG_USERAUTH_BANNER | MSG_EXT_INFO | MSG_IGNORE | MSG_DEBUG
-                        | MSG_UNIMPLEMENTED,
-                    ) => {}
+                    Some(MSG_USERAUTH_FAILURE) => {
+                        let offered_methods = parse_auth_failure(&response[1..])?;
+                        offered = Some(offered_methods);
+                        break;
+                    }
+                    Some(MSG_USERAUTH_INFO_REQUEST) if interactive => {
+                        let password = interactive_password.unwrap_or_default();
+                        self.handle_kbdint_info_request(&response, password)?;
+                    }
+                    Some(MSG_EXT_INFO) => self.handle_ext_info(&response)?,
+                    Some(MSG_USERAUTH_BANNER | MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED) => {}
                     Some(MSG_USERAUTH_PK_OK) => {
                         return Err(SshError::Protocol(
                             "unexpected SSH_MSG_USERAUTH_PK_OK".to_string(),
@@ -1468,13 +2499,8 @@ impl SshConnection {
                         "SSH channel open refused (reason {reason}): {description}"
                     )));
                 }
-                Some(
-                    MSG_EXT_INFO
-                    | MSG_IGNORE
-                    | MSG_DEBUG
-                    | MSG_UNIMPLEMENTED
-                    | MSG_CHANNEL_WINDOW_ADJUST,
-                ) => {}
+                Some(MSG_EXT_INFO) => self.handle_ext_info(&payload)?,
+                Some(MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED | MSG_CHANNEL_WINDOW_ADJUST) => {}
                 Some(MSG_GLOBAL_REQUEST) => {
                     self.reply_global_request(&payload[1..])?;
                 }
@@ -1512,7 +2538,8 @@ impl SshConnection {
                         "server refused the sftp subsystem".to_string(),
                     ))
                 }
-                Some(MSG_EXT_INFO | MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED) => {}
+                Some(MSG_EXT_INFO) => self.handle_ext_info(&payload)?,
+                Some(MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED) => {}
                 Some(MSG_GLOBAL_REQUEST) => {
                     self.reply_global_request(&payload[1..])?;
                 }
@@ -1559,7 +2586,8 @@ impl SshConnection {
         }
         let (msg, body) = (payload[0], &payload[1..]);
         match msg {
-            MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED | MSG_EXT_INFO | MSG_CHANNEL_SUCCESS
+            MSG_EXT_INFO => self.handle_ext_info(&payload),
+            MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED | MSG_CHANNEL_SUCCESS
             | MSG_CHANNEL_FAILURE | MSG_REQUEST_SUCCESS | MSG_REQUEST_FAILURE => Ok(()),
             MSG_DISCONNECT => Err(parse_disconnect(&payload)),
             MSG_CHANNEL_DATA => {
@@ -1775,6 +2803,13 @@ impl SshConnection {
     }
 }
 
+fn parse_auth_failure(body: &[u8]) -> Result<Vec<String>, SshError> {
+    let mut reader = WireReader::new(body);
+    let methods = reader.name().map_err(wire)?;
+    let _partial_success = reader.bool().unwrap_or(false);
+    Ok(split_name_list(methods))
+}
+
 fn parse_disconnect(payload: &[u8]) -> SshError {
     let mut reader = WireReader::new(&payload[1..]);
     let reason = reader.u32().unwrap_or(0);
@@ -1795,6 +2830,15 @@ mod tests {
     const TEST_KEY_PUB: &str = include_str!("../tests/fixtures/ssh/id_ed25519_test.pub");
     const TEST_KEY_ENC_PEM: &str = include_str!("../tests/fixtures/ssh/id_ed25519_encrypted_test");
     const TEST_KEY_ENC_PASSPHRASE: &str = "limnium-test-passphrase";
+    const TEST_ECDSA_P256_PEM: &str = include_str!("../tests/fixtures/ssh/id_ecdsa_p256_test");
+    const TEST_ECDSA_P256_PUB: &str = include_str!("../tests/fixtures/ssh/id_ecdsa_p256_test.pub");
+    const TEST_ECDSA_P256_ENC_PEM: &str =
+        include_str!("../tests/fixtures/ssh/id_ecdsa_p256_encrypted_test");
+    const TEST_ECDSA_P384_PEM: &str = include_str!("../tests/fixtures/ssh/id_ecdsa_p384_test");
+    const TEST_ECDSA_P384_PUB: &str = include_str!("../tests/fixtures/ssh/id_ecdsa_p384_test.pub");
+    const TEST_RSA_PEM: &str = include_str!("../tests/fixtures/ssh/id_rsa_test");
+    const TEST_RSA_PUB: &str = include_str!("../tests/fixtures/ssh/id_rsa_test.pub");
+    const TEST_RSA_ENC_PEM: &str = include_str!("../tests/fixtures/ssh/id_rsa_encrypted_test");
 
     fn socket_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -1836,9 +2880,11 @@ mod tests {
         let iv = [0x22u8; 16];
         let mac_key = [0x33u8; 32];
         outbound
-            .install_out(&key, &iv, mac_key)
+            .install_out(CipherKind::Aes128Ctr, &key, &iv, mac_key)
             .expect("install out");
-        inbound.install_in(&key, &iv, mac_key).expect("install in");
+        inbound
+            .install_in(CipherKind::Aes128Ctr, &key, &iv, mac_key)
+            .expect("install in");
         for index in 0..3u8 {
             let message = vec![index; 100 + index as usize];
             let frame = outbound.encode_packet(&message).expect("encode encrypted");
@@ -1864,8 +2910,12 @@ mod tests {
         let key = [0x44u8; 16];
         let iv = [0x55u8; 16];
         let mac_key = [0x66u8; 32];
-        outbound.install_out(&key, &iv, mac_key).expect("out");
-        inbound.install_in(&key, &iv, mac_key).expect("in");
+        outbound
+            .install_out(CipherKind::Aes128Ctr, &key, &iv, mac_key)
+            .expect("out");
+        inbound
+            .install_in(CipherKind::Aes128Ctr, &key, &iv, mac_key)
+            .expect("in");
         let mut frame = outbound.encode_packet(b"tamper me").expect("encode");
         let last = frame.len() - 1;
         frame[last] ^= 0x01;
@@ -1878,8 +2928,12 @@ mod tests {
         let (mut sender, mut receiver) = socket_pair();
         let mut outbound = PacketCodec::new();
         let mut inbound = PacketCodec::new();
-        outbound.install_out(&key, &iv, mac_key).expect("out");
-        inbound.install_in(&key, &iv, mac_key).expect("in");
+        outbound
+            .install_out(CipherKind::Aes128Ctr, &key, &iv, mac_key)
+            .expect("out");
+        inbound
+            .install_in(CipherKind::Aes128Ctr, &key, &iv, mac_key)
+            .expect("in");
         let mut frame = outbound.encode_packet(b"tamper body").expect("encode");
         frame[8] ^= 0x80;
         sender.write_all(&frame).expect("write");
@@ -1926,7 +2980,13 @@ mod tests {
             ],
             "mpint layout"
         );
-        let keys = SessionKeys::derive(&exchange_hash, &session_id, &shared);
+        let keys = SessionKeys::derive(
+            &exchange_hash,
+            &session_id,
+            &shared,
+            CipherKind::Aes128Ctr,
+            CipherKind::Aes128Ctr,
+        );
         assert_eq!(
             keys.iv_client_to_server,
             hex("e5ca3a69585cee407383a07470fd1572")
@@ -2013,7 +3073,7 @@ mod tests {
             "# comment\n127.0.0.1 ssh-ed25519 {encoded} comment\nother.example ssh-ed25519 {encoded}\n"
         );
         let entries = parse_known_hosts(&known_hosts, "127.0.0.1", 22).expect("match");
-        assert_eq!(entries, vec![blob.clone()]);
+        assert_eq!(entries.keys, vec![blob.clone()]);
         let bracketed = format!("[127.0.0.1]:2222 ssh-ed25519 {encoded}\n");
         assert!(
             parse_known_hosts(&bracketed, "127.0.0.1", 2222).is_ok(),
@@ -2026,7 +3086,10 @@ mod tests {
             host: "127.0.0.1".to_string(),
             port: 22,
             fingerprint: None,
-            known_hosts: vec![blob],
+            known_hosts: Some(KnownHosts {
+                keys: vec![blob],
+                revoked: Vec::new(),
+            }),
         };
         policy
             .verify(&ed25519_public_blob(&signing.verifying_key().to_bytes()))
@@ -2086,5 +3149,429 @@ mod tests {
             no_host_key.validate().is_err(),
             "host key policy is required"
         );
+    }
+
+    fn pub_blob_fixture(text: &str) -> Vec<u8> {
+        let encoded = text.split_whitespace().nth(1).expect("pub blob token");
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("pub blob base64")
+    }
+
+    fn ecdsa_signature_blob(algorithm: &str, raw: &[u8], width: usize) -> Vec<u8> {
+        let (r, s) = raw.split_at(width);
+        let mut inner = WireWriter::new();
+        inner.mpint(r);
+        inner.mpint(s);
+        let mut outer = WireWriter::new();
+        outer.name(algorithm);
+        outer.string(inner.as_slice());
+        outer.into_vec()
+    }
+
+    fn rsa_signature_blob(algorithm: &str, signature: &[u8]) -> Vec<u8> {
+        let mut outer = WireWriter::new();
+        outer.name(algorithm);
+        outer.string(signature);
+        outer.into_vec()
+    }
+
+    fn hashed_known_host_pattern(salt: &[u8], hostname: &str) -> String {
+        let mut mac = <HmacSha1 as Mac>::new_from_slice(salt).expect("HMAC-SHA1 key");
+        mac.update(hostname.as_bytes());
+        let digest = mac.finalize().into_bytes();
+        format!(
+            "|1|{}|{}",
+            base64::engine::general_purpose::STANDARD.encode(salt),
+            base64::engine::general_purpose::STANDARD.encode(digest)
+        )
+    }
+
+    #[test]
+    fn packet_ciphers_roundtrip_and_aead_tamper_rejection() {
+        for kind in [
+            CipherKind::Aes256Ctr,
+            CipherKind::Aes128Gcm,
+            CipherKind::Aes256Gcm,
+        ] {
+            let (mut sender, mut receiver) = socket_pair();
+            let mut outbound = PacketCodec::new();
+            let mut inbound = PacketCodec::new();
+            let key = vec![0x5au8; kind.key_len()];
+            let iv = vec![0x3cu8; kind.iv_len()];
+            let mac_key = [0x77u8; 32];
+            outbound
+                .install_out(kind, &key, &iv, mac_key)
+                .expect("install out");
+            inbound
+                .install_in(kind, &key, &iv, mac_key)
+                .expect("install in");
+            for index in 0..4u8 {
+                let message = vec![index; 17 + usize::from(index) * 31];
+                let frame = outbound.encode_packet(&message).expect("encode");
+                if kind.is_aead() {
+                    let packet_len =
+                        u32::from_be_bytes(frame[..4].try_into().expect("len")) as usize;
+                    assert_eq!(
+                        frame.len(),
+                        4 + packet_len + GCM_TAG_LEN,
+                        "GCM frame is length || ciphertext || tag"
+                    );
+                    assert_eq!(
+                        packet_len % BLOCK_SIZE,
+                        0,
+                        "GCM ciphertext is block aligned"
+                    );
+                } else {
+                    assert_eq!(
+                        (frame.len() - MAC_LEN) % BLOCK_SIZE,
+                        0,
+                        "CTR packet length is block aligned"
+                    );
+                }
+                sender.write_all(&frame).expect("write");
+                sender.flush().expect("flush");
+                let decoded = inbound.read_packet(&mut receiver).expect("read");
+                assert_eq!(decoded, message);
+            }
+            assert_eq!(outbound.send_seq, 4);
+            assert_eq!(inbound.recv_seq, 4);
+        }
+
+        // GCM tamper rejection: tag, ciphertext body, and AAD length.
+        for kind in [CipherKind::Aes128Gcm, CipherKind::Aes256Gcm] {
+            let key = vec![0x44u8; kind.key_len()];
+            let iv = vec![0x55u8; kind.iv_len()];
+            let mac_key = [0x66u8; 32];
+            for tamper in 0..2 {
+                let (mut sender, mut receiver) = socket_pair();
+                let mut outbound = PacketCodec::new();
+                let mut inbound = PacketCodec::new();
+                outbound.install_out(kind, &key, &iv, mac_key).expect("out");
+                inbound.install_in(kind, &key, &iv, mac_key).expect("in");
+                let mut frame = outbound
+                    .encode_packet(b"tamper aead packet")
+                    .expect("encode");
+                if tamper == 0 {
+                    let last = frame.len() - 1;
+                    frame[last] ^= 0x01;
+                } else {
+                    frame[5] ^= 0x80;
+                }
+                sender.write_all(&frame).expect("write");
+                sender.flush().expect("flush");
+                let error = inbound
+                    .read_packet(&mut receiver)
+                    .expect_err("AEAD rejects");
+                assert!(error.to_string().contains("AEAD"), "{error}");
+            }
+        }
+
+        // AAD (packet length) is authenticated and failed opens do not
+        // advance the GCM invocation counter.
+        let mut enc =
+            GcmState::new(CipherKind::Aes128Gcm, &[0x12u8; 16], &[0x34u8; 12]).expect("enc");
+        let mut dec =
+            GcmState::new(CipherKind::Aes128Gcm, &[0x12u8; 16], &[0x34u8; 12]).expect("dec");
+        let ciphertext = enc.seal(&[0, 0, 0, 10], b"gcm payload").expect("seal");
+        assert!(
+            dec.open(&[0, 0, 0, 11], &ciphertext).is_err(),
+            "length AAD mismatch rejected"
+        );
+        let plaintext = dec.open(&[0, 0, 0, 10], &ciphertext).expect("open");
+        assert_eq!(plaintext, b"gcm payload");
+        let next = enc.seal(&[0, 0, 0, 5], b"next").expect("seal next");
+        assert_eq!(
+            dec.open(&[0, 0, 0, 5], &next).expect("open next"),
+            b"next",
+            "counter stayed in sync after tamper and success"
+        );
+    }
+
+    #[test]
+    fn gcm_padding_rules() {
+        for payload_len in [0usize, 1, 7, 15, 16, 17, 31, 100, 1023] {
+            let padding = gcm_padding_length(payload_len);
+            assert!(padding >= 4, "minimum padding is 4 bytes");
+            assert!(
+                (1 + payload_len + padding) % BLOCK_SIZE == 0,
+                "encrypted GCM block is aligned"
+            );
+            assert!(padding < 64, "padding is small");
+        }
+    }
+
+    #[test]
+    fn openssh_ecdsa_and_rsa_private_key_parsing() {
+        let p256 = parse_openssh_key(TEST_ECDSA_P256_PEM, None).expect("p256 parse");
+        let blob = match &p256 {
+            SshAuth::EcdsaP256Key(key) => {
+                let point = key.verifying_key().to_sec1_point(false);
+                ecdsa_public_blob("ecdsa-sha2-nistp256", "nistp256", point.as_bytes())
+            }
+            other => panic!("expected P-256 key, got {other:?}"),
+        };
+        assert_eq!(blob, pub_blob_fixture(TEST_ECDSA_P256_PUB));
+
+        let p384 = parse_openssh_key(TEST_ECDSA_P384_PEM, None).expect("p384 parse");
+        let blob = match &p384 {
+            SshAuth::EcdsaP384Key(key) => {
+                let point = key.verifying_key().to_sec1_point(false);
+                ecdsa_public_blob("ecdsa-sha2-nistp384", "nistp384", point.as_bytes())
+            }
+            other => panic!("expected P-384 key, got {other:?}"),
+        };
+        assert_eq!(blob, pub_blob_fixture(TEST_ECDSA_P384_PUB));
+
+        let rsa = parse_openssh_key(TEST_RSA_PEM, None).expect("rsa parse");
+        let blob = match &rsa {
+            SshAuth::RsaKey(key) => {
+                let public = key.as_public_key();
+                rsa_public_blob(
+                    &public.n().to_be_bytes_trimmed_vartime(),
+                    &public.e().to_be_bytes_trimmed_vartime(),
+                )
+            }
+            other => panic!("expected RSA key, got {other:?}"),
+        };
+        assert_eq!(blob, pub_blob_fixture(TEST_RSA_PUB));
+
+        // Encrypted RSA/ECDSA OpenSSH keys use the same bcrypt/aes-ctr
+        // wrapper as Ed25519 and therefore parse too.
+        for (pem, pub_text) in [
+            (TEST_ECDSA_P256_ENC_PEM, TEST_ECDSA_P256_PUB),
+            (TEST_RSA_ENC_PEM, TEST_RSA_PUB),
+        ] {
+            let missing = parse_openssh_key(pem, None).expect_err("passphrase required");
+            assert!(
+                missing.to_string().contains("key_passphrase_ref"),
+                "{missing}"
+            );
+            let wrong = parse_openssh_key(pem, Some("wrong-passphrase"))
+                .expect_err("wrong passphrase rejected");
+            assert!(!wrong.to_string().contains("wrong-passphrase"), "{wrong}");
+            let parsed =
+                parse_openssh_key(pem, Some(TEST_KEY_ENC_PASSPHRASE)).expect("encrypted parses");
+            let blob = match parsed {
+                SshAuth::EcdsaP256Key(key) => {
+                    let point = key.verifying_key().to_sec1_point(false);
+                    ecdsa_public_blob("ecdsa-sha2-nistp256", "nistp256", point.as_bytes())
+                }
+                SshAuth::RsaKey(key) => {
+                    let public = key.as_public_key();
+                    rsa_public_blob(
+                        &public.n().to_be_bytes_trimmed_vartime(),
+                        &public.e().to_be_bytes_trimmed_vartime(),
+                    )
+                }
+                other => panic!("unexpected encrypted key variant {other:?}"),
+            };
+            assert_eq!(blob, pub_blob_fixture(pub_text));
+        }
+        let debug = format!("{rsa:?}");
+        assert!(debug.contains("redacted"), "{debug}");
+    }
+
+    #[test]
+    fn host_key_signatures_for_ecdsa_and_rsa_with_legacy_refusal() {
+        let exchange_hash: [u8; 32] = Sha256::digest(b"host-key-verify").into();
+        let other_hash: [u8; 32] = Sha256::digest(b"other").into();
+
+        // ECDSA P-256 host key.
+        let SshAuth::EcdsaP256Key(p256) =
+            parse_openssh_key(TEST_ECDSA_P256_PEM, None).expect("p256")
+        else {
+            panic!("expected P-256 key");
+        };
+        let point = p256.verifying_key().to_sec1_point(false);
+        let blob = ecdsa_public_blob("ecdsa-sha2-nistp256", "nistp256", point.as_bytes());
+        let host_key = parse_host_key("ecdsa-sha2-nistp256", &blob).expect("parse P-256 host key");
+        let signature: p256::ecdsa::Signature = p256.sign(&exchange_hash);
+        let sig_blob = ecdsa_signature_blob("ecdsa-sha2-nistp256", &signature.to_bytes(), 32);
+        verify_host_signature(&host_key, "ecdsa-sha2-nistp256", &exchange_hash, &sig_blob)
+            .expect("verify P-256 signature");
+        assert!(
+            verify_host_signature(&host_key, "ecdsa-sha2-nistp256", &other_hash, &sig_blob)
+                .is_err(),
+            "signature binds the exchange hash"
+        );
+        assert!(
+            verify_host_signature(&host_key, "ecdsa-sha2-nistp384", &exchange_hash, &sig_blob)
+                .is_err(),
+            "negotiated algorithm mismatch rejected"
+        );
+
+        // ECDSA P-384 host key.
+        let SshAuth::EcdsaP384Key(p384) =
+            parse_openssh_key(TEST_ECDSA_P384_PEM, None).expect("p384")
+        else {
+            panic!("expected P-384 key");
+        };
+        let point = p384.verifying_key().to_sec1_point(false);
+        let blob = ecdsa_public_blob("ecdsa-sha2-nistp384", "nistp384", point.as_bytes());
+        let host_key = parse_host_key("ecdsa-sha2-nistp384", &blob).expect("parse P-384 host key");
+        let signature: p384::ecdsa::Signature = p384.sign(&exchange_hash);
+        let sig_blob = ecdsa_signature_blob("ecdsa-sha2-nistp384", &signature.to_bytes(), 48);
+        verify_host_signature(&host_key, "ecdsa-sha2-nistp384", &exchange_hash, &sig_blob)
+            .expect("verify P-384 signature");
+
+        // RSA host key with rsa-sha2-256 and rsa-sha2-512.
+        let SshAuth::RsaKey(rsa_key) = parse_openssh_key(TEST_RSA_PEM, None).expect("rsa") else {
+            panic!("expected RSA key");
+        };
+        let public = rsa_key.as_public_key();
+        let blob = rsa_public_blob(
+            &public.n().to_be_bytes_trimmed_vartime(),
+            &public.e().to_be_bytes_trimmed_vartime(),
+        );
+        let host_key_256 = parse_host_key("rsa-sha2-256", &blob).expect("parse RSA host");
+        let sig256 = rsa_key
+            .pkcs1v15_sign::<RsaSha256>(&exchange_hash)
+            .expect("sign rsa-sha2-256");
+        let sig_blob_256 = rsa_signature_blob("rsa-sha2-256", &sig256);
+        verify_host_signature(&host_key_256, "rsa-sha2-256", &exchange_hash, &sig_blob_256)
+            .expect("verify rsa-sha2-256");
+        assert!(
+            verify_host_signature(&host_key_256, "rsa-sha2-256", &other_hash, &sig_blob_256)
+                .is_err(),
+            "RSA signature binds the exchange hash"
+        );
+
+        let host_key_512 = parse_host_key("rsa-sha2-512", &blob).expect("parse RSA host");
+        let sig512 = rsa_key
+            .pkcs1v15_sign::<RsaSha512>(&exchange_hash)
+            .expect("sign rsa-sha2-512");
+        let sig_blob_512 = rsa_signature_blob("rsa-sha2-512", &sig512);
+        verify_host_signature(&host_key_512, "rsa-sha2-512", &exchange_hash, &sig_blob_512)
+            .expect("verify rsa-sha2-512");
+        assert!(
+            verify_host_signature(&host_key_256, "rsa-sha2-256", &exchange_hash, &sig_blob_512)
+                .is_err(),
+            "signature algorithm must match negotiation"
+        );
+
+        // Legacy ssh-rsa (SHA-1) signatures are rejected explicitly.
+        let legacy = rsa_key
+            .pkcs1v15_sign::<RsaSha256>(&exchange_hash)
+            .expect("legacy sign");
+        let legacy_blob = rsa_signature_blob("ssh-rsa", &legacy);
+        let error =
+            verify_host_signature(&host_key_256, "rsa-sha2-256", &exchange_hash, &legacy_blob)
+                .expect_err("legacy ssh-rsa signature refused");
+        assert!(error.to_string().contains("legacy ssh-rsa"), "{error}");
+
+        // Blob type must match the negotiated host key algorithm.
+        assert!(parse_host_key("ecdsa-sha2-nistp256", &blob).is_err());
+    }
+
+    #[test]
+    fn known_hosts_supports_ecdsa_rsa_hashed_negation_and_markers() {
+        let ed_blob = pub_blob_fixture(TEST_KEY_PUB);
+        let ed_encoded = base64::engine::general_purpose::STANDARD.encode(&ed_blob);
+        let ecdsa_blob = pub_blob_fixture(TEST_ECDSA_P256_PUB);
+        let ecdsa_encoded = base64::engine::general_purpose::STANDARD.encode(&ecdsa_blob);
+        let rsa_blob = pub_blob_fixture(TEST_RSA_PUB);
+        let rsa_encoded = base64::engine::general_purpose::STANDARD.encode(&rsa_blob);
+
+        let known = format!(
+            "# comment\n\
+             example.com ecdsa-sha2-nistp256 {ecdsa_encoded} trailing comment\n\
+             other.example ssh-rsa {rsa_encoded}\n"
+        );
+        let entries = parse_known_hosts(&known, "example.com", 22).expect("ECDSA entry");
+        assert_eq!(entries.keys, vec![ecdsa_blob.clone()]);
+        let entries = parse_known_hosts(&known, "other.example", 22).expect("RSA entry");
+        assert_eq!(entries.keys, vec![rsa_blob.clone()]);
+
+        // Hashed known_hosts: HMAC-SHA1 over the lookup hostname.
+        let salt = vec![0x42u8; 20];
+        let hashed = hashed_known_host_pattern(&salt, "example.com");
+        let line = format!("{hashed} ssh-ed25519 {ed_encoded}\n");
+        let entries = parse_known_hosts(&line, "example.com", 22).expect("hashed entry");
+        assert_eq!(entries.keys, vec![ed_blob.clone()]);
+        assert!(
+            parse_known_hosts(&line, "other.example", 22).is_err(),
+            "hashed entry is bound to the hostname"
+        );
+        let hashed_port = hashed_known_host_pattern(&salt, "[example.com]:2222");
+        let port_line = format!("{hashed_port} ssh-ed25519 {ed_encoded}\n");
+        assert!(
+            parse_known_hosts(&port_line, "example.com", 2222).is_ok(),
+            "hashed bracketed host:port form"
+        );
+        assert!(
+            parse_known_hosts(&port_line, "example.com", 22).is_err(),
+            "port mismatch does not match"
+        );
+        let malformed = format!("|1|not-base64|also-not ssh-ed25519 {ed_encoded}\n");
+        assert!(
+            parse_known_hosts(&malformed, "example.com", 22).is_err(),
+            "malformed hashed pattern fails closed"
+        );
+
+        // Negation beats wildcard matches.
+        let negated = format!("!bad.example,*.example ssh-ed25519 {ed_encoded}\n");
+        assert!(
+            parse_known_hosts(&negated, "bad.example", 22).is_err(),
+            "negated host does not match"
+        );
+        assert!(
+            parse_known_hosts(&negated, "good.example", 22).is_ok(),
+            "wildcard still matches other hosts"
+        );
+
+        // @revoked entries are tracked and fail verification.
+        let revoked = format!("@revoked * ssh-ed25519 {ed_encoded}\n");
+        let entries = parse_known_hosts(&revoked, "example.com", 22).expect("revoked parse");
+        assert!(
+            entries.keys.is_empty(),
+            "revoked lines are not trusted keys"
+        );
+        assert_eq!(entries.revoked, vec![ed_blob.clone()]);
+        let policy = HostKeyPolicy {
+            host: "example.com".to_string(),
+            port: 22,
+            fingerprint: None,
+            known_hosts: Some(entries),
+        };
+        let error = policy.verify(&ed_blob).expect_err("revoked key refused");
+        assert!(error.to_string().contains("revoked"), "{error}");
+
+        // @cert-authority lines are ignored (certificates unsupported).
+        let authority = format!("@cert-authority *.example ssh-ed25519 {ed_encoded}\n");
+        assert!(parse_known_hosts(&authority, "good.example", 22).is_err());
+
+        // Unknown key types are ignored rather than trusted.
+        let unknown = format!("example.com ssh-dss {ed_encoded}\n");
+        assert!(parse_known_hosts(&unknown, "example.com", 22).is_err());
+    }
+
+    #[test]
+    fn kdf_lengths_follow_negotiated_cipher() {
+        let exchange_hash = [1u8; 32];
+        let session_id = [2u8; 32];
+        let shared = [3u8; 32];
+        let keys = SessionKeys::derive(
+            &exchange_hash,
+            &session_id,
+            &shared,
+            CipherKind::Aes256Ctr,
+            CipherKind::Aes256Gcm,
+        );
+        assert_eq!(keys.key_client_to_server.len(), 32);
+        assert_eq!(keys.key_server_to_client.len(), 32);
+        assert_eq!(keys.iv_client_to_server.len(), 16);
+        assert_eq!(keys.iv_server_to_client.len(), 12);
+        let keys = SessionKeys::derive(
+            &exchange_hash,
+            &session_id,
+            &shared,
+            CipherKind::Aes128Ctr,
+            CipherKind::Aes128Gcm,
+        );
+        assert_eq!(keys.key_client_to_server.len(), 16);
+        assert_eq!(keys.key_server_to_client.len(), 16);
+        assert_eq!(keys.iv_client_to_server.len(), 16);
+        assert_eq!(keys.iv_server_to_client.len(), 12);
     }
 }
