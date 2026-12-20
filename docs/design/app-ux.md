@@ -886,10 +886,11 @@ planar layouts and palette images), HEIC/HEIF and AVIF still images and
 image sequences, first keyframes of AV1/HEVC/VP9/H.264 video in
 ISOBMFF (MP4/MOV) and Matroska/WebM, and WAV/MP3/FLAC/Ogg Vorbis/Ogg
 Opus/Matroska/WebM/M4A/AAC/ALAC/AIFF/AIFC/CAF/ADPCM audio in addition to
-BMP/PNM via pure-Rust crates (AIFF-C `ima4` ADPCM, tiled and
-1/2/4/8-bit palette TIFFs, H.264 SPS VUI color metadata, and
-VP9-in-ISOBMFF are covered; AIFF-C MACE, JPEG-in-TIFF palette, and HDR
-tone mapping remain documented gaps).
+BMP/PNM via pure-Rust crates (AIFF-C `ima4` ADPCM and MACE3/MACE6,
+tiled and 1/2/4/8-bit palette TIFFs including JPEG-in-TIFF and packed
+`Predictor` 2, H.264/HEVC/AV1 VUI color metadata with PQ/HLG HDR tone
+mapping, and VP9-in-ISOBMFF are covered; other AIFF-C compression types
+and VP9 transfer metadata remain documented gaps).
 Finder File Provider / Spotlight importer remain GPUI/platform gaps
 (§6.7); macOS Quick Look preview for live-disk and live duplicate rows is
 delivered through the audited `LimniumQuickLook.dylib` shim. Human

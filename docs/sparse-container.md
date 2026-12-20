@@ -25,7 +25,7 @@ an existing file is validated and left untouched):
 [vault]
 band_target_bytes = 62914560   # aligns to the engine slab max (60 MiB)
 locator_class = "local"        # the only locator class implemented today
-encryption_profile = "none"    # key management is not implemented yet
+encryption_profile = "none"    # config profile only (none is the sole accepted value); encryption keys live in vault.key envelopes managed by `limnium key`
 
 [tiers]
 hot_days = 7                   # younger slabs stay hot
