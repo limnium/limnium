@@ -47,7 +47,7 @@ the two-Mac recovery workflow (`consolidate analyze` / `reconstruct` /
 applies the configured retention policy after each one, and serves the
 CLI and GUI over local IPC — the GUI's timeline, explorer, restore
 browser, duplicate-review, and policy screens are live over IPC. Builds on
-engine v0.3.84 (crates.io), whose 0.3.70–0.3.84 releases add platform
+engine v0.3.85 (crates.io), whose 0.3.70–0.3.85 releases add platform
 metadata capture (macOS ACLs, Linux POSIX ACLs + capabilities + inode
 flags, Windows ADS + security descriptors), the max-ratio archive create
 budget (deferred solid-group compression + xz preset 1 metadata),
@@ -61,9 +61,10 @@ omnizip-lzma 0.21.133 BT4-walk speedup, the fourth extract pass
 (seekable extract seam, match-copy and pool tuning), the fifth
 extract pass (CXF2 csv-xform payload, streaming num-xform), the
 max-ratio optimal-parser knobs of omnizip-lzma 0.21.135 (0.3.82), and
-the CXF2 integer column trial-compression fix (0.3.83), and the sixth
-extract pass — zstd seq/lit hot loop, small-file worker cap 8 (0.3.84);
-a nightly
+the CXF2 integer column trial-compression fix (0.3.83), the sixth
+extract pass — zstd seq/lit hot loop, small-file worker cap 8 (0.3.84),
+and the seventh extract pass — CXF2 decode, seekable-drop streaming
+(0.3.85); a nightly
 10k-snapshot soak workflow pins the product-scale contract. The full
 vault feature set is in place: tiered storage locators (#2), tombstone
 prune GC (#3), sparse containers (#4), client-side encryption + key
