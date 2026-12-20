@@ -494,6 +494,7 @@ fn daemon_ipc_provider_requests_and_cli_daemon_parity_over_smb() {
     let work = workdir("daemonipc");
     let _guard = BinGuard(work.clone());
     let mock = smb_mock("");
+    mock.seed_dir("limnium/slabs");
     let vault = work.join("vault");
     let src = work.join("src");
     std::fs::create_dir_all(&src).expect("src");

@@ -22,7 +22,6 @@ use std::time::Duration;
 pub mod sftp;
 pub mod smb;
 #[allow(unused_imports)]
-#[allow(unused_imports)]
 pub use sftp::{
     mock_host_certificate_ca_blob, mock_user_certificate_blob, MockHostKey, MockSftp,
     MockSftpConfig,
