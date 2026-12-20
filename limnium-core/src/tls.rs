@@ -181,6 +181,35 @@ pub(crate) fn load_server_config(
     })
 }
 
+/// Read and validate a PEM file of CA certificates used as additional
+/// trust anchors for client HTTPS (private/enterprise CA).
+///
+/// The file may hold one or more PEM `CERTIFICATE` blocks. Every block
+/// must parse as a valid trust anchor; errors name the file and reason
+/// only.
+///
+/// # Errors
+///
+/// Returns [`VaultError::Corrupt`] for unreadable, empty, malformed, or
+/// invalid CA files.
+pub(crate) fn load_ca_certificates(
+    path: &Path,
+    what: &str,
+) -> Result<Vec<CertificateDer<'static>>> {
+    let pem = read_pem_file(path, what)?;
+    let certs = parse_cert_chain_pem(&pem, path)?;
+    let mut roots = RootCertStore::empty();
+    for cert in &certs {
+        roots.add(cert.clone()).map_err(|error| {
+            VaultError::Corrupt(format!(
+                "invalid {what} certificate in {}: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(certs)
+}
+
 /// Parse and validate a PEM client-certificate chain and private key
 /// for client-side mTLS (`HttpClient::with_client_auth`).
 ///

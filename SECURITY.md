@@ -113,7 +113,13 @@ vulnerability or is out of scope, we will explain why.
   provider) wraps every route; `--tls-client-ca` adds client-certificate
   (mTLS) verification at the handshake, and certificate/key/client-CA
   files are reloaded on change without restart (invalid updates keep
-  the previous configuration and log a warning). Plain HTTP remains the
+  the previous configuration and log a warning). Clients verify the
+  server against the OS native trust store (no skip-verify switch) and
+  can add a private/enterprise CA trust anchor with `--tls-ca <pem>`
+  (validated; added in addition to the OS store) and present an mTLS
+  client certificate with `--tls-client-cert`/`--tls-client-key`
+  (validated pair; paths — never key contents — may be stored in
+  `providers.json` or `targets.json`). Plain HTTP remains the
   default: bind to loopback/private networks or terminate TLS in a
   reverse proxy.
 - **Supply chain**: pinned lockfile, license boundary (`cargo-deny`), CI

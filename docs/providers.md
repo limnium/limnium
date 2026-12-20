@@ -382,8 +382,21 @@ layer.
   Linux CA directories, Windows SChannel store) — no bundled root list
   and no CDLA-licensed root data. The endpoint host is used for SNI and
   hostname/IP verification; invalid server names are rejected at
-  configuration time. Private/enterprise CAs work by installing them in
-  the OS trust store.
+  configuration time. Private/enterprise CAs can be installed in the OS
+  trust store or supplied per endpoint as described below.
+- **Custom CA and mTLS for HTTP-range endpoints**: `providers.json`
+  `http` endpoints accept optional serde-defaulted `ca_file`,
+  `client_cert`, and `client_key` path fields (CLI: `--tls-ca`,
+  `--tls-client-cert`, `--tls-client-key` on `provider add`/`provider
+  setup --url`). `ca_file` is a PEM file holding one or more CA
+  certificates trusted *in addition to* the OS store (private/enterprise
+  CA); `client_cert`/`client_key` (PEM certificate chain plus matching
+  private key, both or neither) present an mTLS client identity. TLS
+  options require an `https://` base URL. Files are validated before
+  use (readable, well-formed PEM, valid trust anchor, key/certificate
+  match); errors name files and reasons only and never include key
+  material. Only paths are stored in `providers.json`, never key
+  contents.
 - **No insecure mode**: there is no skip-verify switch.
 - **`http://` stays supported** for local proxies/gateways and private
   networks, unchanged from before.
@@ -484,13 +497,21 @@ limnium --vault /srv/vault serve --bind 0.0.0.0:7878 \
   add --serve-url`, and their library counterparts use HTTPS
   automatically. Clients verify the certificate against the OS native
   trust store (`rustls-native-certs`) with SNI and hostname/IP checks;
-  there is no skip-verify switch. For a private/self-signed CA, install
-  the CA in the OS trust store on every client. The library
-  `HttpClient::with_client_auth(cert_pem, key_pem)` adds a client
-  certificate for mTLS endpoints (validated before use); the current
-  CLI flags for `agent`/`restore`/`target` do not yet expose client
-  certificate paths, so use a mTLS-capable reverse proxy or the library
-  API for now.
+  there is no skip-verify switch. For a private/self-signed CA either
+  install the CA in the OS trust store on every client or pass `--tls-ca
+  <ca.pem>` (an extra trust anchor, validated before use). mTLS clients
+  pass `--tls-client-cert <chain.pem> --tls-client-key <key.pem>` to
+  `limnium agent`, `limnium restore --from <url>`, and `limnium target
+  add --serve-url <url>`; the pair must be set together and the files are
+  validated before any request (readable PEM, matching key/certificate).
+  Target pairing stores the CA/certificate/key *paths* (never key
+  contents) in `targets.json`, so `target test` and the daemon's
+  scheduled serve pushes use the same TLS options; `limnium agent` and
+  `limnium restore` take the flags per invocation. Private-server TLS
+  options are rejected for `http://` URLs and for local restores/
+  targets. Library callers use `ClientTlsOptions` with
+  `HttpClient::new_with_tls`, or `with_client_auth` / `with_ca_file`
+  (which compose); all paths share the same validation.
 - **Plain HTTP stays the default** when neither TLS file is set. A plain
   HTTP client connecting to a TLS port fails the TLS handshake and
   receives no HTTP response; a TLS client that does not trust the
@@ -505,8 +526,9 @@ limnium --vault /srv/vault serve --bind 0.0.0.0:7878 \
 ### Dev/self-signed certificate example
 
 Use a local CA and a localhost SAN certificate for development — never
-commit these keys, and install `dev-ca.pem` in the client's OS trust
-store (or use a publicly trusted ACME certificate in production):
+commit these keys. Clients can trust `dev-ca.pem` with `--tls-ca
+dev-ca.pem` (or install it in the OS trust store), or use a publicly
+trusted ACME certificate in production:
 
 ```sh
 # 1. Local dev CA (keep dev-ca.key 0600 and offline)
@@ -549,19 +571,31 @@ limnium --vault /srv/vault serve --token laptop=tok-laptop \
 
 Clients present the client certificate with `curl --cert client.pem --key
 client.key`, or in Rust with
-`HttpClient::with_client_auth("client.pem", "client.key")`.
+`HttpClient::with_client_auth("client.pem", "client.key")` (add
+`with_ca_file("dev-ca.pem")` for a private CA, or pass both through
+`ClientTlsOptions` and `HttpClient::new_with_tls`).
 
-Clients point at the HTTPS URL (bearer token plus, for mTLS, a client
-certificate configured in the client library or proxy):
+Clients point at the HTTPS URL with the bearer token; for a private CA
+add `--tls-ca`, and for an mTLS serve endpoint add `--tls-client-cert`
+and `--tls-client-key`:
 
 ```sh
 limnium --vault https://localhost:7878 agent --source ~/Documents \
-  --token tok-laptop
+  --token tok-laptop --tls-ca dev-ca.pem \
+  --tls-client-cert client.pem --tls-client-key client.key
 limnium restore 1 --from https://localhost:7878 --path notes.txt \
-  --to ./restored --token tok-laptop
+  --to ./restored --token tok-laptop --tls-ca dev-ca.pem \
+  --tls-client-cert client.pem --tls-client-key client.key
 limnium target add nas --serve-url https://localhost:7878 \
-  --token-file token.txt --schedule
+  --token-file token.txt --schedule --tls-ca dev-ca.pem \
+  --tls-client-cert client.pem --tls-client-key client.key
 ```
+
+`target add` stores the TLS option paths in `targets.json`; subsequent
+`target test` and daemon scheduled pushes reuse them. HTTP-range
+provider endpoints use the same options via `providers.json` `ca_file` /
+`client_cert` / `client_key` or `limnium provider add --url https://...
+--tls-ca ... --tls-client-cert ... --tls-client-key ...`.
 
 A reverse proxy (ACME/Let's Encrypt, Tailscale, nginx/Caddy) remains
 supported instead of in-process TLS or in front of it, and
@@ -797,7 +831,14 @@ and reports that it is not available over `--daemon`.
   change (new certificate served without restart), client-CA reload
   (trust anchor rotation), reload-failure fallback to the previous
   configuration with a recorded warning, and TLS diagnostics in
-  `serve` JSON (`tls`, `mtls`, `tls_info`).
+  `serve` JSON (`tls`, `mtls`, `tls_info`). Private-CA trust through a
+  `ca_file`/`--tls-ca` is covered without installing the test root (a
+  separate test binary rejects the server until the CA file is passed),
+  along with HTTP provider `ca_file`/`client_cert`/`client_key` config
+  validation and mTLS reads, and CLI `agent`/`restore`/`target add`/
+  `target test`/`provider add` client-certificate and custom-CA flags
+  over a local mTLS server (including missing/invalid/mismatched file
+  rejection and key contents never persisted or echoed).
 - **WebDAV**: a std-TCP mock WebDAV server (`MockWebDav` in the same
   common module) speaks Basic auth, `PROPFIND` depth 0/1, `MKCOL`,
   `PUT`, ranged/full `GET`, `HEAD`, `DELETE`, optional `PROPFIND`

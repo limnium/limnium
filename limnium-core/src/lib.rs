@@ -76,7 +76,9 @@ pub mod webdav_client;
 mod wire;
 pub mod worm;
 
-pub use agent::{run_agent, AgentOptions, AgentReport};
+pub use agent::{
+    push_vault_to_serve, push_vault_to_serve_with_tls, run_agent, AgentOptions, AgentReport,
+};
 pub use ai::{
     answer_question, ask_space_context, ask_vault_context, build_ask_prompt,
     build_duplicate_review_prompt, complete_json, preview_request, prompt_digest, redact_endpoint,
@@ -130,6 +132,7 @@ pub use fidelity::{FidelityLossEntry, FidelityReport};
 pub use gdrive::{
     GoogleDriveClient, GoogleDriveError, GoogleDriveObjectInfo, GoogleDriveTransport,
 };
+pub use http::ClientTlsOptions;
 pub use hydrate::{HydrationCache, HydrationEntry, HydrationStats};
 pub use journal::ChangeJournal;
 pub use junk::{
@@ -193,7 +196,7 @@ pub use redundancy::{
     audit as redundancy_audit, plan_placements, restore_plan, RedundancyAuditReport,
     RedundancyConfig, RestorePlan, Topology,
 };
-pub use remote::{restore_remote, RemoteRestoreReport};
+pub use remote::{restore_remote, restore_remote_with_tls, RemoteRestoreReport};
 pub use restore::{FidelityMode, RestoreOptions, RestoreReport};
 pub use retention::{keep_set, path_matches, PathRule, RetentionPolicy};
 pub use s3::{

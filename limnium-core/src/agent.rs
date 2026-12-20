@@ -19,7 +19,7 @@ use limnifs_core::vault::VaultIndex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
-use crate::http::HttpClient;
+use crate::http::{ClientTlsOptions, HttpClient};
 use crate::ratelimit::{RateLimitConfig, RateLimiter};
 use crate::restore::drop_universe;
 use crate::serve::CatalogReply;
@@ -43,6 +43,10 @@ pub struct AgentOptions {
     /// Upload/download bandwidth limits and pause windows for the
     /// pushes (#97); default unlimited.
     pub limits: RateLimitConfig,
+    /// Client TLS options for an `https://` serve endpoint: optional
+    /// private/enterprise CA trust anchors and/or an mTLS client
+    /// certificate/key pair.
+    pub tls: ClientTlsOptions,
 }
 
 /// What one agent run did.
@@ -83,7 +87,8 @@ pub fn run_agent(opts: &AgentOptions) -> Result<AgentReport> {
     let index = VaultIndex::deserialize(&index_bytes)?;
 
     let limiter = std::sync::Arc::new(RateLimiter::from_config(&opts.limits)?);
-    let client = HttpClient::new(&opts.remote, opts.token.clone())?.with_limiter(limiter);
+    let client = HttpClient::new_with_tls(&opts.remote, opts.token.clone(), &opts.tls)?
+        .with_limiter(limiter);
     let existing = fetch_catalog(&client)?;
 
     let mut report = AgentReport {
@@ -138,6 +143,30 @@ pub fn push_vault_to_serve(
     token: Option<&str>,
     limits: &RateLimitConfig,
 ) -> Result<AgentReport> {
+    push_vault_to_serve_with_tls(
+        vault_dir,
+        remote,
+        token,
+        &ClientTlsOptions::default(),
+        limits,
+    )
+}
+
+/// Like [`push_vault_to_serve`], with client TLS options (custom CA
+/// trust anchors and/or an mTLS client certificate/key) for an
+/// `https://` serve endpoint.
+///
+/// # Errors
+///
+/// Returns [`VaultError`] for unreadable vault files, invalid TLS
+/// options, network, protocol, or integrity failures.
+pub fn push_vault_to_serve_with_tls(
+    vault_dir: &Path,
+    remote: &str,
+    token: Option<&str>,
+    tls: &ClientTlsOptions,
+    limits: &RateLimitConfig,
+) -> Result<AgentReport> {
     let text = fs::read_to_string(vault_dir.join("catalog.json"))?;
     let catalog: CatalogFile = serde_json::from_str(&text)?;
     let mut entries = catalog.snapshots;
@@ -149,7 +178,7 @@ pub fn push_vault_to_serve(
     }
     let index_bytes = fs::read(vault_dir.join("vault.idx"))?;
     let index = VaultIndex::deserialize(&index_bytes)?;
-    let client = HttpClient::new(remote, token.map(str::to_string))?
+    let client = HttpClient::new_with_tls(remote, token.map(str::to_string), tls)?
         .with_limiter(Arc::new(RateLimiter::from_config(limits)?));
     let existing = fetch_catalog(&client)?;
     let mut report = AgentReport {

@@ -467,7 +467,7 @@ pub fn test_provider_endpoint(
                 warnings,
             })
         }
-        ProviderTransport::Http { base_url } => Ok(ConnectionTestReport {
+        ProviderTransport::Http { base_url, .. } => Ok(ConnectionTestReport {
             provider: endpoint.id.clone(),
             transport: "http".to_string(),
             ok: true,

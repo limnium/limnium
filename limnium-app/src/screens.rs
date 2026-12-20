@@ -10464,7 +10464,34 @@ impl LimniumApp {
                     "HTTP range base URL",
                     "http://127.0.0.1:8080/slabs",
                 );
+                let ca = self.provider_text_field(
+                    cx,
+                    ProviderField::TlsCaFile,
+                    "TLS CA PEM (optional)",
+                    "/etc/limnium/ca.pem",
+                );
+                let cert = self.provider_text_field(
+                    cx,
+                    ProviderField::TlsClientCert,
+                    "Client certificate PEM (optional)",
+                    "/etc/limnium/client.pem",
+                );
+                let key = self.provider_text_field(
+                    cx,
+                    ProviderField::TlsClientKey,
+                    "Client key PEM (optional)",
+                    "/etc/limnium/client.key",
+                );
                 form_rows.push(div().flex().flex_wrap().gap_3().child(id_field).child(url));
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(ca)
+                        .child(cert)
+                        .child(key),
+                );
             }
             ProviderKind::S3 => {
                 let endpoint = self.provider_text_field(
@@ -12340,6 +12367,9 @@ fn provider_field_key(field: ProviderField) -> &'static str {
         ProviderField::SftpConfigRef => "sftp-config-ref",
         ProviderField::SftpHostAlias => "sftp-host-alias",
         ProviderField::SftpProxyJump => "sftp-proxy-jump",
+        ProviderField::TlsCaFile => "tls-ca-file",
+        ProviderField::TlsClientCert => "tls-client-cert",
+        ProviderField::TlsClientKey => "tls-client-key",
         ProviderField::LatencyMs => "latency-ms",
     }
 }

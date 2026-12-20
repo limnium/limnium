@@ -283,12 +283,17 @@ Secrets in process memory are not locked or zeroized by the product.
   agent` / remote restore / target probe) accept both `http://` and
   `https://` endpoints and verify the certificate in-process against
   the OS native trust store (`rustls-native-certs`, hostname/IP
-  checked, no skip-verify switch); the library
-  `HttpClient::with_client_auth` can present a client certificate for
-  mTLS (current CLI agent/restore flags do not expose client cert
-  paths). Tokens and vault bytes travel in cleartext on the wire when
-  plain `http://` is used; use `https://` (in-process or proxy),
-  Tailscale, or a private network.
+  checked, no skip-verify switch). `--tls-ca <pem>` adds
+  private/enterprise CA trust anchors (validated; added to the OS store,
+  not replacing it), and `--tls-client-cert`/`--tls-client-key` present
+  an mTLS client certificate on `limnium agent`, `limnium restore
+  --from <url>`, and `limnium target add --serve-url <url>` (validated
+  pair; target pairing stores paths only — never key contents — and
+  reuses them for `target test` and daemon scheduled pushes). Library
+  callers use `ClientTlsOptions` with `HttpClient::new_with_tls` (or
+  `with_client_auth` + `with_ca_file`). Tokens and vault bytes travel
+  in cleartext on the wire when plain `http://` is used; use `https://`
+  (in-process or proxy), Tailscale, or a private network.
 - **TLS configuration and limits.** Certificate/key paths are
   operator-supplied files and are required together; missing,
   malformed, encrypted, mismatched files, and invalid/missing client
@@ -391,8 +396,13 @@ Secrets in process memory are not locked or zeroized by the product.
   in-process over rustls 0.23 with the pure-Rust RustCrypto provider
   and the OS native trust store (`rustls-native-certs`), verifying the
   endpoint host via SNI/hostname (or IP SAN) checks. There is no
-  skip-verify switch and no private/enterprise CA root override in this
-  pass; plain `http://` remains accepted.
+  skip-verify switch. Read-only HTTP-range provider endpoints accept
+  optional serde-defaulted `ca_file` (extra private/enterprise CA trust
+  anchors), `client_cert`, and `client_key` (mTLS; both or neither)
+  path fields in `providers.json` — validated (readable PEM, key/cert
+  match) before use, with errors naming files and reasons only and
+  paths (never key contents) stored; plain `http://` remains accepted
+  and rejects TLS options.
 - **Handling**: prefer `https://` endpoints (verified in-process) or
   terminate TLS and any additional provider auth in front of the
   endpoint (private network/VPN/Tailscale, reverse proxy, or
@@ -591,8 +601,8 @@ CI runners.
 | Key recovery | No escrow; lost identities lose sealed data | By design; offline identity backups |
 | Key freshness | `vault.key`/`state.json` rollback/replay not authenticated | Offline/immutable key-state backups; future signed state |
 | Daemon IPC | No app-level auth or peer-credential check; same-UID trust | Socket `0600` + `0700` vault dir; never share vault dir across users |
-| `serve` transport | Plain HTTP by default (token/bytes cleartext on wire); optional in-process TLS with mTLS (`--tls-client-ca`) and size/mtime-triggered cert/key/CA reload | Use `--tls-cert`/`--tls-key`/`--tls-client-ca` (`https://` verified by clients; mTLS adds a handshake gate) or TLS proxy/Tailscale/loopback; `0600` key; constant-time token compare |
-| Provider transport | `serve` supports in-process HTTPS on server and clients; the engine's `http:` locator still speaks plain HTTP; S3/WebDAV/HTTP-provider clients support in-process HTTPS (rustls + pure-Rust RustCrypto provider + OS native trust store) | Use `https://` for `serve` and S3/WebDAV/HTTP providers; TLS proxy for the engine `http:` locator; no secrets in `providers.json` |
+| `serve` transport | Plain HTTP by default (token/bytes cleartext on wire); optional in-process TLS with mTLS (`--tls-client-ca`) and size/mtime-triggered cert/key/CA reload | Use `--tls-cert`/`--tls-key`/`--tls-client-ca` (`https://` verified by clients; client `--tls-ca`/`--tls-client-cert`/`--tls-client-key` add private CA trust and mTLS identity; mTLS adds a handshake gate) or TLS proxy/Tailscale/loopback; `0600` key; constant-time token compare |
+| Provider transport | `serve` supports in-process HTTPS on server and clients; the engine's `http:` locator still speaks plain HTTP; S3/WebDAV/HTTP-provider clients support in-process HTTPS (rustls + pure-Rust RustCrypto provider + OS native trust store; HTTP-range endpoints also support `ca_file` extra trust anchors and `client_cert`/`client_key` mTLS) | Use `https://` for `serve` and S3/WebDAV/HTTP providers; TLS proxy for the engine `http:` locator; no secrets in `providers.json` (TLS option paths only) |
 | `serve` authz | Token grants whole served vault within quota; no per-host ACL | Trusted-device model; per-host tokens + quotas; rotate |
 | Provider credentials | References only: `env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT` (and/or a credentials-file path; never values), redacted `Debug`/errors; OS keychain backends on macOS/Linux/Windows with no plaintext fallback; HTTP range has no auth | Out-of-band env/file/keychain with least privilege; never put secrets in `providers.json`; fallback error if the OS keychain is unavailable |
 | Ransomware / local tampering | Local vault mutable; no local WORM | Offsite append-only `serve`, multi-provider redundancy, Object Lock (operator/provider-enforced) |

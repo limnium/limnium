@@ -7,20 +7,23 @@
 //! provider (`rustls-rustcrypto`), verifying the server certificate
 //! against the OS native trust store (`rustls-native-certs`) with the endpoint
 //! host as the TLS server name (SNI). There is no insecure-skip-verify
-//! switch. Clients that must present a certificate to an mTLS `serve`
-//! endpoint use [`HttpClient::with_client_auth`] (PEM certificate chain
-//! plus matching private key, validated before use).
+//! switch. [`ClientTlsOptions`] adds optional private/enterprise CA trust
+//! anchors (`ca_file`) and a client certificate/key for mTLS endpoints
+//! (validated before use). [`HttpClient::new_with_tls`] builds a client
+//! with those options consistently; [`HttpClient::with_client_auth`] and
+//! [`HttpClient::with_ca_file`] configure one option at a time.
 
 use std::fmt::{self, Write as _};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
 use crate::ratelimit::{RateLimiter, TransferDirection};
@@ -221,6 +224,78 @@ impl HttpResponse {
     }
 }
 
+/// Client-side TLS options for `https://` endpoints.
+///
+/// * `ca_file` — optional PEM file with one or more CA certificates
+///   trusted in addition to the OS native trust store (private or
+///   enterprise CA).
+/// * `client_cert` / `client_key` — optional PEM client certificate
+///   chain (leaf first) and matching private key presented for mTLS;
+///   both must be set together.
+///
+/// Paths are validated before use (readable, well-formed PEM, matching
+/// key/certificate). Error messages name files and reasons only — never
+/// key material. There is no insecure-skip-verify mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientTlsOptions {
+    /// PEM CA certificate(s) added to the client trust store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+    /// PEM client certificate chain (leaf first) for mTLS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<PathBuf>,
+    /// PEM private key matching `client_cert`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<PathBuf>,
+}
+
+impl ClientTlsOptions {
+    /// Whether no TLS option is configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ca_file.is_none() && self.client_cert.is_none() && self.client_key.is_none()
+    }
+
+    /// Require the client certificate and private key to be set together.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Corrupt`] when only one of the pair is set.
+    pub fn validate_pairing(&self) -> Result<()> {
+        match (&self.client_cert, &self.client_key) {
+            (Some(cert), None) => Err(VaultError::Corrupt(format!(
+                "TLS client certificate and private key must be set together: \
+                 no client private key for {}",
+                cert.display()
+            ))),
+            (None, Some(key)) => Err(VaultError::Corrupt(format!(
+                "TLS client certificate and private key must be set together: \
+                 no client certificate for {}",
+                key.display()
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Validate pairing and read/parse every configured file (CA trust
+    /// anchors, client certificate chain, and key/certificate match).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Corrupt`] naming the offending file and
+    /// reason (never key material).
+    pub fn validate(&self) -> Result<()> {
+        self.validate_pairing()?;
+        if let Some(ca) = &self.ca_file {
+            crate::tls::load_ca_certificates(ca, "TLS CA")?;
+        }
+        if let (Some(cert), Some(key)) = (&self.client_cert, &self.client_key) {
+            crate::tls::load_client_auth(cert, key)?;
+        }
+        Ok(())
+    }
+}
+
 /// Extra trust anchors installed for the test suite (doc-hidden, see
 /// [`install_test_root_certificate`]).
 static EXTRA_TLS_ROOTS: Mutex<Vec<CertificateDer<'static>>> = Mutex::new(Vec::new());
@@ -229,13 +304,30 @@ static EXTRA_TLS_ROOTS: Mutex<Vec<CertificateDer<'static>>> = Mutex::new(Vec::ne
 /// extra anchors. Cleared whenever an extra anchor is installed.
 static TLS_CONFIG_CACHE: Mutex<Option<Arc<ClientConfig>>> = Mutex::new(None);
 
-fn build_root_store(extra: &[CertificateDer<'static>]) -> Result<RootCertStore> {
+fn build_root_store_with_ca(
+    extra: &[CertificateDer<'static>],
+    ca_file: Option<&Path>,
+) -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
     let (added, _invalid) = roots.add_parsable_certificates(native.certs);
-    if added == 0 && extra.is_empty() {
+    let mut custom_added = 0usize;
+    if let Some(path) = ca_file {
+        let certs = crate::tls::load_ca_certificates(path, "TLS CA")?;
+        custom_added = certs.len();
+        for cert in certs {
+            roots.add(cert).map_err(|error| {
+                VaultError::Corrupt(format!(
+                    "invalid TLS CA certificate in {}: {error}",
+                    path.display()
+                ))
+            })?;
+        }
+    }
+    if added == 0 && extra.is_empty() && custom_added == 0 {
         return Err(VaultError::Corrupt(format!(
-            "no usable native TLS root certificates found ({} load error(s)); install/update the OS trust store",
+            "no usable native TLS root certificates found ({} load error(s)); \
+             install/update the OS trust store or pass a custom CA PEM file",
             native.errors.len()
         )));
     }
@@ -248,14 +340,79 @@ fn build_root_store(extra: &[CertificateDer<'static>]) -> Result<RootCertStore> 
 }
 
 fn build_tls_config(extra: &[CertificateDer<'static>]) -> Result<Arc<ClientConfig>> {
-    let roots = build_root_store(extra)?;
+    build_tls_config_with(extra, &ClientTlsOptions::default())
+}
+
+fn build_tls_config_with(
+    extra: &[CertificateDer<'static>],
+    options: &ClientTlsOptions,
+) -> Result<Arc<ClientConfig>> {
+    options.validate_pairing()?;
+    let client_auth = match (&options.client_cert, &options.client_key) {
+        (Some(cert), Some(key)) => Some(crate::tls::load_client_auth(cert, key)?),
+        _ => None,
+    };
+    let roots = build_root_store_with_ca(extra, options.ca_file.as_deref())?;
     let provider = rustls_rustcrypto::provider();
-    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(|error| VaultError::Corrupt(format!("TLS client config: {error}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let config = match client_auth {
+        Some((chain, key)) => builder.with_client_auth_cert(chain, key).map_err(|error| {
+            VaultError::Corrupt(format!(
+                "invalid TLS client certificate/key ({} / {}): {error}",
+                options
+                    .client_cert
+                    .as_ref()
+                    .map_or_else(|| "<none>".to_string(), |path| path.display().to_string()),
+                options
+                    .client_key
+                    .as_ref()
+                    .map_or_else(|| "<none>".to_string(), |path| path.display().to_string())
+            ))
+        })?,
+        None => builder.with_no_client_auth(),
+    };
     Ok(Arc::new(config))
+}
+
+fn tls_for_endpoint(
+    endpoint: &Endpoint,
+    options: &ClientTlsOptions,
+) -> Result<Option<Arc<ClientConfig>>> {
+    if !endpoint.is_https() {
+        if let Some(cert) = &options.client_cert {
+            return Err(VaultError::Corrupt(format!(
+                "TLS client certificate {} requires an https:// endpoint (got {})",
+                cert.display(),
+                endpoint.host_header
+            )));
+        }
+        if let Some(key) = &options.client_key {
+            return Err(VaultError::Corrupt(format!(
+                "TLS client private key {} requires an https:// endpoint (got {})",
+                key.display(),
+                endpoint.host_header
+            )));
+        }
+        if let Some(ca) = &options.ca_file {
+            return Err(VaultError::Corrupt(format!(
+                "TLS CA file {} requires an https:// endpoint (got {})",
+                ca.display(),
+                endpoint.host_header
+            )));
+        }
+        return Ok(None);
+    }
+    if options.is_empty() {
+        return Ok(Some(default_tls_config()?));
+    }
+    let extra = EXTRA_TLS_ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    Ok(Some(build_tls_config_with(&extra, options)?))
 }
 
 fn default_tls_config() -> Result<Arc<ClientConfig>> {
@@ -352,6 +509,8 @@ pub struct HttpClient {
     timeout: Duration,
     /// TLS client config for `https://` endpoints (None for `http://`).
     tls: Option<Arc<ClientConfig>>,
+    /// Client TLS options last applied to this client.
+    tls_options: ClientTlsOptions,
 }
 
 impl fmt::Debug for HttpClient {
@@ -375,12 +534,28 @@ impl HttpClient {
     /// uses an unsupported scheme, or when the TLS client config cannot
     /// be built.
     pub fn new(url: &str, token: Option<String>) -> Result<Self> {
+        Self::new_with_tls(url, token, &ClientTlsOptions::default())
+    }
+
+    /// Create a client for `url` with optional client TLS options
+    /// (custom CA trust anchors and/or an mTLS client certificate/key).
+    ///
+    /// This is the single helper used by `agent`, remote restore, serve
+    /// target pairing, and HTTP provider endpoints so TLS options are
+    /// applied consistently. Options that are configured require an
+    /// `https://` endpoint and are validated before the client is
+    /// returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Corrupt`] when the URL is malformed or
+    /// uses an unsupported scheme, when TLS options are supplied for an
+    /// `http://` endpoint, when client cert/key are not set together, or
+    /// when any configured CA/certificate/key file is unreadable,
+    /// malformed, or mismatched.
+    pub fn new_with_tls(url: &str, token: Option<String>, tls: &ClientTlsOptions) -> Result<Self> {
         let endpoint = Endpoint::parse(url)?;
-        let tls = if endpoint.is_https() {
-            Some(default_tls_config()?)
-        } else {
-            None
-        };
+        let tls_config = tls_for_endpoint(&endpoint, tls)?;
         Ok(Self {
             endpoint,
             token,
@@ -388,8 +563,22 @@ impl HttpClient {
             requests: Arc::new(AtomicU64::new(0)),
             limiter: None,
             timeout: HTTP_TIMEOUT,
-            tls,
+            tls: tls_config,
+            tls_options: tls.clone(),
         })
+    }
+
+    /// Replace the client TLS options (custom CA trust anchors and/or an
+    /// mTLS client certificate/key). An empty option set keeps the
+    /// default OS-trust-store configuration.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`HttpClient::new_with_tls`].
+    pub fn with_tls_options(mut self, tls: &ClientTlsOptions) -> Result<Self> {
+        self.tls = tls_for_endpoint(&self.endpoint, tls)?;
+        self.tls_options = tls.clone();
+        Ok(self)
     }
 
     /// Override the connect/read/write timeout (default 60 s).
@@ -415,33 +604,33 @@ impl HttpClient {
     /// `https://`, or when the certificate/key files are unreadable,
     /// malformed, encrypted, or mismatched.
     pub fn with_client_auth(mut self, cert_path: &Path, key_path: &Path) -> Result<Self> {
-        if !self.endpoint.is_https() {
-            return Err(VaultError::Corrupt(format!(
-                "TLS client certificate {} requires an https:// endpoint (got {})",
-                cert_path.display(),
-                self.endpoint.host_header
-            )));
-        }
-        let (cert_chain, key) = crate::tls::load_client_auth(cert_path, key_path)?;
-        let extra = EXTRA_TLS_ROOTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let roots = build_root_store(&extra)?;
-        let provider = Arc::new(rustls_rustcrypto::provider());
-        let config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|error| VaultError::Corrupt(format!("TLS client config: {error}")))?
-            .with_root_certificates(roots)
-            .with_client_auth_cert(cert_chain, key)
-            .map_err(|error| {
-                VaultError::Corrupt(format!(
-                    "invalid TLS client certificate/key ({} / {}): {error}",
-                    cert_path.display(),
-                    key_path.display()
-                ))
-            })?;
-        self.tls = Some(Arc::new(config));
+        let mut tls = self.tls_options.clone();
+        tls.client_cert = Some(cert_path.to_path_buf());
+        tls.client_key = Some(key_path.to_path_buf());
+        self.tls = tls_for_endpoint(&self.endpoint, &tls)?;
+        self.tls_options = tls;
+        Ok(self)
+    }
+
+    /// Trust extra CA certificate(s) from a PEM file in addition to the
+    /// OS native trust store (private/enterprise CA for `https://`
+    /// endpoints).
+    ///
+    /// The file may hold one or more PEM `CERTIFICATE` blocks; it is
+    /// validated before use (readable, well-formed PEM, valid trust
+    /// anchor). Error messages name the file and reason only. Server
+    /// verification stays on — this only adds a trust anchor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Corrupt`] when the endpoint is not
+    /// `https://`, or when the CA file is unreadable, empty, or
+    /// malformed.
+    pub fn with_ca_file(mut self, ca_path: &Path) -> Result<Self> {
+        let mut tls = self.tls_options.clone();
+        tls.ca_file = Some(ca_path.to_path_buf());
+        self.tls = tls_for_endpoint(&self.endpoint, &tls)?;
+        self.tls_options = tls;
         Ok(self)
     }
 
@@ -951,6 +1140,212 @@ mod tests {
         assert!(
             error.contains("cannot read TLS client private key file"),
             "missing client key error: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pem_block(label: &str, der: &[u8]) -> String {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+        let mut out = format!("-----BEGIN {label}-----\n");
+        for chunk in encoded.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).expect("base64 is ascii"));
+            out.push('\n');
+        }
+        out.push_str("-----END ");
+        out.push_str(label);
+        out.push_str("-----\n");
+        out
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn client_tls_options_validate_pairing_files_and_custom_ca() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-http-tls-options-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        install_test_root_certificate(include_bytes!("../tests/fixtures/tls/ca.der"))
+            .expect("install test root");
+        let cert = dir.join("client.pem");
+        let key = dir.join("client-key.pem");
+        let other_key = dir.join("client-2-key.pem");
+        let ca = dir.join("ca.pem");
+        std::fs::write(&cert, include_str!("../tests/fixtures/tls/client.pem"))
+            .expect("client cert");
+        std::fs::write(&key, include_str!("../tests/fixtures/tls/client-key.pem"))
+            .expect("client key");
+        std::fs::write(
+            &other_key,
+            include_str!("../tests/fixtures/tls/client-2-key.pem"),
+        )
+        .expect("other key");
+        std::fs::write(
+            &ca,
+            pem_block(
+                "CERTIFICATE",
+                include_bytes!("../tests/fixtures/tls/ca.der"),
+            ),
+        )
+        .expect("ca pem");
+
+        let valid = ClientTlsOptions {
+            ca_file: Some(ca.clone()),
+            client_cert: Some(cert.clone()),
+            client_key: Some(key.clone()),
+        };
+        valid.validate().expect("valid TLS options");
+        assert!(!valid.is_empty(), "configured options are non-empty");
+
+        let only_cert = ClientTlsOptions {
+            client_cert: Some(cert.clone()),
+            ..ClientTlsOptions::default()
+        };
+        let error = only_cert
+            .validate()
+            .expect_err("certificate without key rejected")
+            .to_string();
+        assert!(
+            error.contains("must be set together"),
+            "pairing error: {error}"
+        );
+        let only_key = ClientTlsOptions {
+            client_key: Some(key.clone()),
+            ..ClientTlsOptions::default()
+        };
+        let error = only_key
+            .validate()
+            .expect_err("key without certificate rejected")
+            .to_string();
+        assert!(
+            error.contains("must be set together"),
+            "pairing error: {error}"
+        );
+
+        let missing_ca = ClientTlsOptions {
+            ca_file: Some(dir.join("missing-ca.pem")),
+            ..ClientTlsOptions::default()
+        };
+        let error = missing_ca
+            .validate()
+            .expect_err("missing CA file rejected")
+            .to_string();
+        assert!(
+            error.contains("cannot read TLS CA file") && error.contains("missing-ca.pem"),
+            "missing CA error: {error}"
+        );
+        let bad_ca = dir.join("bad-ca.pem");
+        std::fs::write(&bad_ca, "not pem\n").expect("bad ca");
+        let error = ClientTlsOptions {
+            ca_file: Some(bad_ca),
+            ..ClientTlsOptions::default()
+        }
+        .validate()
+        .expect_err("non-PEM CA rejected")
+        .to_string();
+        assert!(
+            error.contains("no CERTIFICATE PEM block found"),
+            "bad CA PEM error: {error}"
+        );
+        let invalid_ca = dir.join("invalid-ca.pem");
+        std::fs::write(&invalid_ca, pem_block("CERTIFICATE", b"not-a-certificate"))
+            .expect("invalid ca");
+        let error = ClientTlsOptions {
+            ca_file: Some(invalid_ca),
+            ..ClientTlsOptions::default()
+        }
+        .validate()
+        .expect_err("invalid CA DER rejected")
+        .to_string();
+        assert!(
+            error.contains("invalid TLS CA certificate"),
+            "invalid CA DER error: {error}"
+        );
+        let mismatch = ClientTlsOptions {
+            client_cert: Some(cert.clone()),
+            client_key: Some(other_key),
+            ..ClientTlsOptions::default()
+        };
+        let error = mismatch
+            .validate()
+            .expect_err("mismatched key rejected")
+            .to_string();
+        assert!(
+            error.contains("does not match the certificate"),
+            "mismatched key error: {error}"
+        );
+
+        let plain = HttpClient::new_with_tls("http://localhost:8080", None, &valid)
+            .expect_err("http:// endpoint rejects TLS options")
+            .to_string();
+        assert!(
+            plain.contains("requires an https:// endpoint"),
+            "plain HTTP error: {plain}"
+        );
+        let plain_ca = HttpClient::new_with_tls(
+            "http://localhost:8080",
+            None,
+            &ClientTlsOptions {
+                ca_file: Some(ca.clone()),
+                ..ClientTlsOptions::default()
+            },
+        )
+        .expect_err("http:// endpoint rejects CA option")
+        .to_string();
+        assert!(
+            plain_ca.contains("requires an https:// endpoint"),
+            "plain HTTP CA error: {plain_ca}"
+        );
+
+        let client = HttpClient::new_with_tls("https://localhost:1", None, &valid)
+            .expect("custom CA + client auth client");
+        assert!(
+            client.tls.is_some(),
+            "client TLS config installed for custom CA + mTLS"
+        );
+        let error = HttpClient::new_with_tls("https://localhost:1", None, &only_cert)
+            .expect_err("pairing enforced by client builder")
+            .to_string();
+        assert!(
+            error.contains("must be set together"),
+            "builder pairing error: {error}"
+        );
+        let error = HttpClient::new("https://localhost:1", None)
+            .expect("default https client")
+            .with_ca_file(&dir.join("missing-ca.pem"))
+            .expect_err("missing CA via with_ca_file rejected")
+            .to_string();
+        assert!(
+            error.contains("cannot read TLS CA file"),
+            "with_ca_file error: {error}"
+        );
+
+        // `with_ca_file` and `with_client_auth` compose in either order.
+        let ca_only = HttpClient::new_with_tls(
+            "https://localhost:1",
+            None,
+            &ClientTlsOptions {
+                ca_file: Some(ca.clone()),
+                ..ClientTlsOptions::default()
+            },
+        )
+        .expect("ca-only client")
+        .with_client_auth(&cert, &key)
+        .expect("client auth added to custom CA client");
+        assert!(ca_only.tls.is_some(), "composed CA + client auth config");
+        let client_only = HttpClient::new("https://localhost:1", None)
+            .expect("default https client")
+            .with_client_auth(&cert, &key)
+            .expect("client auth")
+            .with_ca_file(&ca)
+            .expect("CA added to client-auth client");
+        assert!(
+            client_only.tls.is_some(),
+            "composed client auth + CA config"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cost::{CostConfig, ProviderPricing, StorageClass};
 use crate::error::{Result, VaultError};
-use crate::http::HttpClient;
+use crate::http::{ClientTlsOptions, HttpClient};
 use crate::provider_route::{ProviderConfig, ProviderEndpoint, ProviderTransport};
 use crate::serve::CatalogReply;
 use crate::vault::atomic_write;
@@ -54,6 +54,28 @@ pub enum TargetKind {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token_ref: Option<String>,
+        /// Optional PEM CA certificate file for a private/enterprise CA.
+        #[serde(
+            default,
+            alias = "tls_ca_file",
+            alias = "ca_cert_path",
+            skip_serializing_if = "Option::is_none"
+        )]
+        ca_file: Option<PathBuf>,
+        /// Optional PEM client certificate chain for mTLS.
+        #[serde(
+            default,
+            alias = "tls_client_cert",
+            skip_serializing_if = "Option::is_none"
+        )]
+        client_cert: Option<PathBuf>,
+        /// Optional PEM client private key matching `client_cert`.
+        #[serde(
+            default,
+            alias = "tls_client_key",
+            skip_serializing_if = "Option::is_none"
+        )]
+        client_key: Option<PathBuf>,
     },
 }
 
@@ -92,14 +114,64 @@ impl TargetEntry {
 
     #[must_use]
     pub fn serve(id: impl Into<String>, url: impl Into<String>, token_ref: Option<String>) -> Self {
+        Self::serve_with_tls(id, url, token_ref, &ClientTlsOptions::default())
+    }
+
+    #[must_use]
+    pub fn serve_with_tls(
+        id: impl Into<String>,
+        url: impl Into<String>,
+        token_ref: Option<String>,
+        tls: &ClientTlsOptions,
+    ) -> Self {
         Self {
             id: id.into(),
             kind: TargetKind::Serve {
                 url: url.into(),
                 token_ref,
+                ca_file: tls.ca_file.clone(),
+                client_cert: tls.client_cert.clone(),
+                client_key: tls.client_key.clone(),
             },
             scheduled: false,
         }
+    }
+
+    /// Client TLS options stored for a serve target (empty for local
+    /// targets).
+    #[must_use]
+    pub fn tls_options(&self) -> ClientTlsOptions {
+        match &self.kind {
+            TargetKind::LocalVolume { .. } => ClientTlsOptions::default(),
+            TargetKind::Serve {
+                ca_file,
+                client_cert,
+                client_key,
+                ..
+            } => ClientTlsOptions {
+                ca_file: ca_file.clone(),
+                client_cert: client_cert.clone(),
+                client_key: client_key.clone(),
+            },
+        }
+    }
+
+    /// Attach TLS client options to a serve target (no-op for local
+    /// targets).
+    #[must_use]
+    pub fn with_tls_options(mut self, tls: &ClientTlsOptions) -> Self {
+        if let TargetKind::Serve {
+            ca_file,
+            client_cert,
+            client_key,
+            ..
+        } = &mut self.kind
+        {
+            ca_file.clone_from(&tls.ca_file);
+            client_cert.clone_from(&tls.client_cert);
+            client_key.clone_from(&tls.client_key);
+        }
+        self
     }
 
     #[must_use]
@@ -192,7 +264,13 @@ impl TargetConfig {
                         )));
                     }
                 }
-                TargetKind::Serve { url, token_ref } => {
+                TargetKind::Serve {
+                    url,
+                    token_ref,
+                    ca_file,
+                    client_cert,
+                    client_key,
+                } => {
                     if !url.starts_with("http://") && !url.starts_with("https://") {
                         return Err(VaultError::Corrupt(format!(
                             "target `{}` serve URL must start with http:// or https://: {url}",
@@ -201,6 +279,26 @@ impl TargetConfig {
                     }
                     if let Some(reference) = token_ref {
                         validate_token_ref(reference)?;
+                    }
+                    let tls = ClientTlsOptions {
+                        ca_file: ca_file.clone(),
+                        client_cert: client_cert.clone(),
+                        client_key: client_key.clone(),
+                    };
+                    if !tls.is_empty() {
+                        if !url.starts_with("https://") {
+                            return Err(VaultError::Corrupt(format!(
+                                "target `{}` serve TLS options require an https:// URL (got {})",
+                                target.id,
+                                redact_url(url)
+                            )));
+                        }
+                        tls.validate_pairing().map_err(|error| {
+                            VaultError::Corrupt(format!(
+                                "target `{}` serve TLS options: {error}",
+                                target.id
+                            ))
+                        })?;
                     }
                 }
             }
@@ -387,8 +485,19 @@ pub struct ServeProbeReport {
 /// service and `GET /catalog` (with the resolved bearer token, when
 /// supplied) validates pairing. No write probe: serve is append-only.
 pub fn probe_serve_endpoint(url: &str, token: Option<&str>) -> Result<ServeProbeReport> {
+    probe_serve_endpoint_with_tls(url, token, &ClientTlsOptions::default())
+}
+
+/// Like [`probe_serve_endpoint`], with client TLS options (custom CA
+/// trust anchors and/or an mTLS client certificate/key) used for both
+/// the `/health` and `/catalog` requests.
+pub fn probe_serve_endpoint_with_tls(
+    url: &str,
+    token: Option<&str>,
+    tls: &ClientTlsOptions,
+) -> Result<ServeProbeReport> {
     let endpoint = url.trim().trim_end_matches('/').to_string();
-    let health_client = HttpClient::new(&endpoint, None)?;
+    let health_client = HttpClient::new_with_tls(&endpoint, None, tls)?;
     let health = health_client.get("/health")?;
     if health.status != 200 {
         return Ok(ServeProbeReport {
@@ -417,7 +526,7 @@ pub fn probe_serve_endpoint(url: &str, token: Option<&str>) -> Result<ServeProbe
             warnings: Vec::new(),
         });
     }
-    let catalog_client = HttpClient::new(&endpoint, token.map(str::to_string))?;
+    let catalog_client = HttpClient::new_with_tls(&endpoint, token.map(str::to_string), tls)?;
     let catalog = catalog_client.get("/catalog")?;
     match catalog.status {
         200 => {
@@ -515,6 +624,31 @@ pub fn add_serve_target(
     probe: bool,
     scheduled: bool,
 ) -> Result<ServeTargetReport> {
+    add_serve_target_with_tls(
+        vault_dir,
+        id,
+        url,
+        token_ref,
+        &ClientTlsOptions::default(),
+        probe,
+        scheduled,
+    )
+}
+
+/// Like [`add_serve_target`], with client TLS options stored on the
+/// target (CA file, client certificate/key paths — validated before
+/// use; never key contents) and used for the connectivity probe and
+/// later target tests/scheduled pushes.
+#[allow(clippy::too_many_arguments)]
+pub fn add_serve_target_with_tls(
+    vault_dir: &Path,
+    id: &str,
+    url: &str,
+    token_ref: Option<&str>,
+    tls: &ClientTlsOptions,
+    probe: bool,
+    scheduled: bool,
+) -> Result<ServeTargetReport> {
     if !valid_target_id(id) {
         return Err(VaultError::InvalidInput(format!(
             "invalid target id `{id}` (letters, digits, '-', '_', '.' only)"
@@ -529,12 +663,21 @@ pub fn add_serve_target(
     if let Some(reference) = token_ref {
         validate_token_ref(reference)?;
     }
+    if !tls.is_empty() {
+        if !url.starts_with("https://") {
+            return Err(VaultError::InvalidInput(format!(
+                "serve target TLS options require an https:// URL (got {})",
+                redact_url(&url)
+            )));
+        }
+        tls.validate()?;
+    }
     let probe_report = if probe {
         let token = match token_ref {
             Some(reference) => Some(resolve_token_ref(reference)?),
             None => None,
         };
-        let report = probe_serve_endpoint(&url, token.as_deref())?;
+        let report = probe_serve_endpoint_with_tls(&url, token.as_deref(), tls)?;
         if !report.ok {
             return Err(VaultError::Corrupt(format!(
                 "serve target probe failed: {}",
@@ -546,8 +689,8 @@ pub fn add_serve_target(
         None
     };
     let mut targets = TargetConfig::load(vault_dir)?;
-    let target =
-        TargetEntry::serve(id, url, token_ref.map(str::to_string)).with_scheduled(scheduled);
+    let target = TargetEntry::serve_with_tls(id, url, token_ref.map(str::to_string), tls)
+        .with_scheduled(scheduled);
     targets.upsert(target.clone());
     targets.save(vault_dir)?;
     Ok(ServeTargetReport {
@@ -590,13 +733,14 @@ pub fn test_target_entry(target: &TargetEntry) -> TargetTestReport {
                 serve: None,
             },
         },
-        TargetKind::Serve { url, token_ref } => {
+        TargetKind::Serve { url, token_ref, .. } => {
+            let tls = target.tls_options();
             let resolved = match token_ref {
                 Some(reference) => resolve_token_ref(reference).map(Some),
                 None => Ok(None),
             };
             match resolved {
-                Ok(token) => match probe_serve_endpoint(url, token.as_deref()) {
+                Ok(token) => match probe_serve_endpoint_with_tls(url, token.as_deref(), &tls) {
                     Ok(report) => TargetTestReport {
                         id: target.id.clone(),
                         kind: target.kind.kind_name().to_string(),
@@ -790,6 +934,273 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    fn pem_block(label: &str, der: &[u8]) -> String {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+        let mut out = format!("-----BEGIN {label}-----\n");
+        for chunk in encoded.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).expect("base64 is ascii"));
+            out.push('\n');
+        }
+        out.push_str("-----END ");
+        out.push_str(label);
+        out.push_str("-----\n");
+        out
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn serve_target_tls_options_validate_persist_and_probe_over_mtls() {
+        use crate::serve::{HostConfig, ServeConfig, Server};
+        use std::collections::BTreeMap;
+
+        let root = temp_dir("serve-tls");
+        let serve_vault = root.join("serve-vault");
+        fs::create_dir_all(&serve_vault).expect("serve vault");
+        let server_cert = root.join("server.pem");
+        let server_key = root.join("server-key.pem");
+        fs::write(
+            &server_cert,
+            format!(
+                "{}{}",
+                pem_block(
+                    "CERTIFICATE",
+                    include_bytes!("../tests/fixtures/tls/leaf.der")
+                ),
+                pem_block(
+                    "CERTIFICATE",
+                    include_bytes!("../tests/fixtures/tls/ca.der")
+                )
+            ),
+        )
+        .expect("server cert");
+        fs::write(
+            &server_key,
+            pem_block(
+                "PRIVATE KEY",
+                include_bytes!("../tests/fixtures/tls/leaf-key.der"),
+            ),
+        )
+        .expect("server key");
+        let client_ca = root.join("client-ca.pem");
+        fs::write(
+            &client_ca,
+            include_str!("../tests/fixtures/tls/client-ca.pem"),
+        )
+        .expect("client ca");
+        let client_cert = root.join("client.pem");
+        let client_key = root.join("client-key.pem");
+        let other_key = root.join("client-2-key.pem");
+        fs::write(
+            &client_cert,
+            include_str!("../tests/fixtures/tls/client.pem"),
+        )
+        .expect("client cert");
+        fs::write(
+            &client_key,
+            include_str!("../tests/fixtures/tls/client-key.pem"),
+        )
+        .expect("client key");
+        fs::write(
+            &other_key,
+            include_str!("../tests/fixtures/tls/client-2-key.pem"),
+        )
+        .expect("other key");
+        let ca_pem = root.join("ca.pem");
+        fs::write(
+            &ca_pem,
+            pem_block(
+                "CERTIFICATE",
+                include_bytes!("../tests/fixtures/tls/ca.der"),
+            ),
+        )
+        .expect("ca pem");
+
+        let tls = ClientTlsOptions {
+            ca_file: Some(ca_pem.clone()),
+            client_cert: Some(client_cert.clone()),
+            client_key: Some(client_key.clone()),
+        };
+
+        let mut hosts = BTreeMap::new();
+        hosts.insert(
+            "laptop".to_string(),
+            HostConfig {
+                token: "pair-token".to_string(),
+                quota_bytes: None,
+            },
+        );
+        let mut server = Server::start(
+            &serve_vault,
+            "127.0.0.1:0",
+            ServeConfig {
+                bind: None,
+                hosts,
+                webdav: false,
+                limits: crate::ratelimit::RateLimitConfig::default(),
+                tls_cert: Some(server_cert),
+                tls_key: Some(server_key),
+                tls_client_ca: Some(client_ca),
+                require_client_cert: true,
+            },
+        )
+        .expect("start mTLS server");
+        let url = server.url();
+        assert!(url.starts_with("https://"), "{url}");
+
+        let probe =
+            probe_serve_endpoint_with_tls(&url, Some("pair-token"), &tls).expect("mTLS probe");
+        assert!(probe.ok, "{probe:?}");
+        assert_eq!(probe.service.as_deref(), Some("limnium-serve"));
+        assert!(probe.authenticated, "{probe:?}");
+
+        let ca_only = ClientTlsOptions {
+            ca_file: Some(ca_pem.clone()),
+            ..ClientTlsOptions::default()
+        };
+        let missing_identity = probe_serve_endpoint_with_tls(&url, Some("pair-token"), &ca_only);
+        assert!(
+            missing_identity.is_err(),
+            "mTLS probe without a client certificate must fail: {missing_identity:?}"
+        );
+
+        let token_file = root.join("token");
+        fs::write(&token_file, "pair-token\n").expect("token file");
+        let reference = file_token_ref(&token_file).expect("token ref");
+        let vault = root.join("client-vault");
+        fs::create_dir_all(&vault).expect("client vault");
+        let report =
+            add_serve_target_with_tls(&vault, "nas", &url, Some(&reference), &tls, true, false)
+                .expect("add mTLS target");
+        assert!(
+            report.probe.as_ref().is_some_and(|probe| probe.ok),
+            "{report:?}"
+        );
+        assert_eq!(report.target.tls_options(), tls);
+        let stored = fs::read_to_string(vault.join(TARGETS_FILE)).expect("targets.json");
+        assert!(
+            stored.contains("ca_file")
+                && stored.contains("client_cert")
+                && stored.contains("client_key"),
+            "stored TLS option fields: {stored}"
+        );
+        assert!(
+            !stored.contains("BEGIN PRIVATE KEY"),
+            "key contents must never be persisted: {stored}"
+        );
+        let stored_json: serde_json::Value =
+            serde_json::from_str(&stored).expect("stored targets JSON");
+        let stored_target = &stored_json["targets"][0];
+        assert_eq!(
+            stored_target["ca_file"],
+            serde_json::to_value(&ca_pem).expect("ca path JSON"),
+            "stored ca_file path: {stored}"
+        );
+        assert_eq!(
+            stored_target["client_cert"],
+            serde_json::to_value(&client_cert).expect("client cert path JSON"),
+            "stored client_cert path: {stored}"
+        );
+        assert_eq!(
+            stored_target["client_key"],
+            serde_json::to_value(&client_key).expect("client key path JSON"),
+            "stored client_key path: {stored}"
+        );
+
+        let tested = test_target(&vault, "nas").expect("test stored mTLS target");
+        assert!(tested.ok, "{tested:?}");
+        assert_eq!(tested.kind, "serve");
+
+        let cert_only = ClientTlsOptions {
+            client_cert: Some(client_cert.clone()),
+            ..ClientTlsOptions::default()
+        };
+        let error = add_serve_target_with_tls(
+            &vault,
+            "bad-pair",
+            &url,
+            Some(&reference),
+            &cert_only,
+            false,
+            false,
+        )
+        .expect_err("unpaired TLS options rejected")
+        .to_string();
+        assert!(
+            error.contains("must be set together"),
+            "pairing error: {error}"
+        );
+        let missing_ca = ClientTlsOptions {
+            ca_file: Some(root.join("missing-ca.pem")),
+            client_cert: Some(client_cert.clone()),
+            client_key: Some(client_key.clone()),
+        };
+        let error = add_serve_target_with_tls(
+            &vault,
+            "bad-ca",
+            &url,
+            Some(&reference),
+            &missing_ca,
+            false,
+            false,
+        )
+        .expect_err("missing CA rejected")
+        .to_string();
+        assert!(
+            error.contains("cannot read TLS CA file"),
+            "missing CA error: {error}"
+        );
+        let mismatch = ClientTlsOptions {
+            ca_file: Some(ca_pem.clone()),
+            client_cert: Some(client_cert),
+            client_key: Some(other_key),
+        };
+        let error = add_serve_target_with_tls(
+            &vault,
+            "bad-key",
+            &url,
+            Some(&reference),
+            &mismatch,
+            false,
+            false,
+        )
+        .expect_err("mismatched key rejected")
+        .to_string();
+        assert!(
+            error.contains("does not match the certificate"),
+            "mismatched key error: {error}"
+        );
+        let error = add_serve_target_with_tls(
+            &vault,
+            "http-tls",
+            "http://127.0.0.1:1",
+            None,
+            &tls,
+            false,
+            false,
+        )
+        .expect_err("http URL with TLS options rejected")
+        .to_string();
+        assert!(
+            error.contains("require an https:// URL"),
+            "http TLS error: {error}"
+        );
+
+        let mut config = TargetConfig::load(&vault).expect("targets");
+        config.upsert(TargetEntry::serve("bad-pair", &url, None).with_tls_options(&cert_only));
+        let error = config
+            .validate()
+            .expect_err("stored unpaired TLS options rejected")
+            .to_string();
+        assert!(
+            error.contains("must be set together"),
+            "stored pairing error: {error}"
+        );
+
+        server.stop();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1035,6 +1446,26 @@ mod tests {
             vec!["b2".to_string(), "timecapsule".to_string()]
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_serve_target_json_defaults_tls_option_fields() {
+        let legacy = r#"{
+            "schema": 1,
+            "targets": [{
+                "id": "nas",
+                "kind": "serve",
+                "url": "https://nas.example:7878",
+                "token_ref": "env:NAS_TOKEN"
+            }]
+        }"#;
+        let config: TargetConfig = serde_json::from_str(legacy).expect("legacy targets json");
+        config.validate().expect("legacy serve target validates");
+        let target = config.target("nas").expect("nas target");
+        assert!(
+            target.tls_options().is_empty(),
+            "legacy targets have no TLS options"
+        );
     }
 
     #[test]
