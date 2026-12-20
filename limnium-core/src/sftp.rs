@@ -365,7 +365,7 @@ impl SftpTransport {
                 user: Some(self.username.clone()),
             };
             let resolved = config
-                .resolve_effective_with_context(alias, &context)
+                .resolve_with_context(alias, &context)
                 .map_err(|error| config_error(&error))?;
             if target.key_ref.is_none() {
                 if let Some(path) = resolved.identity_files.first() {
