@@ -2217,6 +2217,7 @@ enum RecoveryAction {
 }
 
 #[derive(Clone, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum TargetAction {
     /// Pair a local/mounted-volume target or a `limnium serve` endpoint.
     /// Validates writability/connectivity with a tiny probe, stores only

@@ -87,7 +87,7 @@ fn mount_without_feature_reports_not_compiled_in() {
     );
 }
 
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 #[test]
 fn mount_rejects_non_empty_mountpoint_with_json_error_shape() {
     let work = workdir("nonempty");
@@ -171,7 +171,7 @@ fn mount_rejects_symlink_and_vault_contained_mountpoints() {
     );
 }
 
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 #[test]
 fn mount_rejects_invalid_selector_and_uninitialized_vault() {
     let work = workdir("selector");
@@ -209,7 +209,7 @@ fn mount_rejects_invalid_selector_and_uninitialized_vault() {
     );
 }
 
-#[cfg(feature = "fuse")]
+#[cfg(all(feature = "fuse", unix))]
 #[test]
 fn mount_resolves_snapshot_and_rejects_bad_subtree() {
     use limnium_core::{SnapshotOptions, Vault};

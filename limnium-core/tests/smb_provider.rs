@@ -301,7 +301,7 @@ fn smb_auth_failure_signing_and_encryption_requirements() {
     std::env::set_var(signed_env, signed_mock.config().password.clone());
     let signed_transport = base_transport(&signed_mock, "", signed_env);
     let signed_client = SmbClient::from_transport(&signed_transport).expect("client");
-    assert!(signed_client.list_objects("").expect("list").is_empty());
+    assert_eq!(signed_client.list_objects("").expect("list"), Vec::new());
     assert!(signed_mock.signed_requests() > 0);
 }
 

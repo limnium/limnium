@@ -1850,6 +1850,7 @@ mod tests {
         fs::write(nonempty.join("x"), b"x").expect("file");
         let file = base.join("file");
         fs::write(&file, b"x").expect("file");
+        #[cfg(unix)]
         let link = base.join("link");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&empty, &link).expect("symlink");
