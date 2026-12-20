@@ -1639,6 +1639,30 @@ enum Cmd {
         #[arg(long = "pause-window")]
         pause_windows: Vec<String>,
     },
+    /// Mount a snapshot read-only over FUSE at an empty directory (opt-in
+    /// `fuse` Cargo feature; Linux /dev/fuse + fuse3, macOS macFUSE;
+    /// Windows: use `serve --webdav`)
+    Mount {
+        /// Snapshot sequence number or `latest`.
+        snapshot: String,
+        /// Empty mount point directory (must not be the vault or inside it).
+        mountpoint: PathBuf,
+        /// Expose only this subtree as the mount root.
+        #[arg(long)]
+        path: Option<String>,
+        /// Explicit foreground assertion (mounts always serve in the
+        /// foreground; Ctrl-C unmounts cleanly).
+        #[arg(long)]
+        foreground: bool,
+        /// Explicit read-only assertion (the mount is always read-only;
+        /// every mutation returns EROFS).
+        #[arg(long = "read-only")]
+        read_only: bool,
+        /// Allow mounting when running as root (Linux `mount(2)` path;
+        /// macOS macFUSE may reject root mounts).
+        #[arg(long = "allow-root")]
+        allow_root: bool,
+    },
     /// Snapshot a source locally (staging vault = offline queue) and push
     /// new slabs + manifests to a `limnium serve` endpoint (idempotent,
     /// offline-tolerant). Pass the endpoint URL as the global `--vault`.
@@ -2397,6 +2421,44 @@ fn run_cli() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("{}", error_line(&e.to_string()));
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    // `mount` blocks in the foreground until the filesystem is unmounted;
+    // it reads the vault directly (no vault lock, no daemon round-trip).
+    if let Cmd::Mount {
+        snapshot,
+        mountpoint,
+        path,
+        foreground,
+        read_only,
+        allow_root,
+    } = &cli.cmd
+    {
+        let args = limnium_cli::mount::MountCli {
+            vault_dir: &vault_dir,
+            snapshot,
+            mountpoint,
+            path: path.as_deref(),
+            foreground: *foreground,
+            read_only: *read_only,
+            allow_root: *allow_root,
+            identity: identity.as_deref(),
+            json,
+        };
+        return match limnium_cli::mount::mount_blocking(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error": e.to_string()})
+                    );
+                } else {
+                    eprintln!("{}", error_line(&e.to_string()));
+                }
                 ExitCode::FAILURE
             }
         };
@@ -3442,6 +3504,9 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             cat_not_dispatched()
         }
         Cmd::Serve { .. } => serve_handled_before_dispatch(),
+        Cmd::Mount { .. } => Err(limnium_core::VaultError::Corrupt(
+            "mount is handled before dispatch".to_string(),
+        )),
         Cmd::Agent {
             source,
             token,
@@ -11615,6 +11680,7 @@ fn print_anomalies(value: &serde_json::Value) {
     );
 }
 
+#[allow(clippy::too_many_lines)]
 fn cmd_kind(cmd: &Cmd) -> &'static str {
     match cmd {
         Cmd::Init { .. } => "init",
@@ -11632,6 +11698,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Diff { .. } => "diff",
         Cmd::Sync { .. } => "sync",
         Cmd::Serve { .. } => "serve",
+        Cmd::Mount { .. } => "mount",
         Cmd::Agent { .. } => "agent",
         Cmd::Prune { .. } => "prune",
         Cmd::Gc { .. } => "gc",

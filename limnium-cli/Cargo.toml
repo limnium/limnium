@@ -12,6 +12,18 @@ homepage.workspace = true
 default = []
 # OS event journal for the daemon: FSEvents / inotify / USN via `notify`.
 watch = ["dep:notify"]
+# Read-only FUSE snapshot mount (`limnium mount <seq|latest> <mountpoint>`).
+# Opt-in so default air-gapped builds keep their dependency set unchanged;
+# pure Rust (fuse3), no C build dependencies. Linux needs /dev/fuse plus
+# fuse3/fusermount3 (or root via mount(2)); macOS needs macFUSE.
+fuse = [
+    "dep:fuse3",
+    "dep:async-notify",
+    "dep:tokio",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:libc",
+]
 
 [dependencies]
 limnium-core.workspace = true
@@ -19,6 +31,18 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 notify = { workspace = true, optional = true }
+
+# Unix-only FUSE adapter dependencies; none of these are selected for the
+# default build (all optional behind the `fuse` feature). `async-notify` is
+# not referenced directly: it pins fuse3's transitive `0.3` requirement to
+# the MSRV-1.85-compatible 0.3.2 (see workspace Cargo.toml).
+[target.'cfg(unix)'.dependencies]
+fuse3 = { workspace = true, optional = true }
+async-notify = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+bytes = { version = "1", optional = true }
+futures-util = { version = "0.3", optional = true }
+libc = { version = "0.2", optional = true }
 
 # Windows named-pipe IPC transport (#55). Declared under the Windows
 # target only so Unix builds see zero new dependencies. MIT/Apache-2.0
