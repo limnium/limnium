@@ -1048,7 +1048,11 @@ mod tests {
             dir.join("main.conf"),
             format!(
                 "Host shared\n  HostName early.lan\nInclude {}\nHost other\n  ProxyJump shared\n",
-                conf_d.join("*.conf").display()
+                conf_d
+                    .join("*.conf")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
             ),
         )
         .expect("main");

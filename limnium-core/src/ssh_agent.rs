@@ -17,17 +17,27 @@
 use std::time::Duration;
 
 use crate::ssh::SshError;
+#[cfg(unix)]
 use crate::wire::{WireReader, WireWriter};
 
+#[cfg(unix)]
 const MAX_AGENT_PACKET: usize = 256 * 1024;
+#[cfg(unix)]
 const MAX_AGENT_IDENTITIES: usize = 256;
+#[cfg(unix)]
 const MAX_AGENT_KEY_BLOB: usize = 64 * 1024;
+#[cfg(unix)]
 const MAX_AGENT_SIGNATURE: usize = 64 * 1024;
 
+#[cfg(unix)]
 const AGENT_FAILURE: u8 = 5;
+#[cfg(unix)]
 const AGENT_REQUEST_IDENTITIES: u8 = 11;
+#[cfg(unix)]
 const AGENT_IDENTITIES_ANSWER: u8 = 12;
+#[cfg(unix)]
 const AGENT_SIGN_REQUEST: u8 = 13;
+#[cfg(unix)]
 const AGENT_SIGN_RESPONSE: u8 = 14;
 
 /// One public-key identity advertised by the agent.
@@ -47,6 +57,7 @@ pub(crate) struct SshAgent {
     _private: (),
 }
 
+#[cfg(unix)]
 #[allow(clippy::needless_pass_by_value)]
 fn wire_agent(err: String) -> SshError {
     SshError::Protocol(format!("ssh-agent wire: {err}"))
@@ -210,6 +221,7 @@ impl SshAgent {
     }
 
     #[cfg(not(unix))]
+    #[allow(clippy::unused_self)]
     pub(crate) fn list_identities(&mut self) -> Result<Vec<AgentIdentity>, SshError> {
         Err(SshError::Config(
             "ssh-agent authentication is supported on Unix only".to_string(),
@@ -217,6 +229,7 @@ impl SshAgent {
     }
 
     #[cfg(not(unix))]
+    #[allow(clippy::unused_self)]
     pub(crate) fn sign(
         &mut self,
         _key_blob: &[u8],
