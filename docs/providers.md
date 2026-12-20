@@ -809,15 +809,23 @@ and reports that it is not available over `--daemon`.
   test/bootstrap/sync/remove, daemon IPC provider requests, CLI
   `--daemon` parity, and scheduled daemon sync after a snapshot.
 - **SFTP**: a std-TCP mock SSH-2/SFTP v3 server (`MockSftp` in
-  `limnium-core/tests/common/sftp.rs`) speaks curve25519-sha256,
+  `limnium-core/tests/common/sftp.rs`) speaks
+  curve25519-sha256, ECDH P-256/P-384
+  (`ecdh-sha2-nistp256`/`ecdh-sha2-nistp384`),
   Ed25519/ECDSA-P-256/P-384/RSA host keys,
-  AES-128/256-CTR and AES-128/256-GCM ciphers, password, Ed25519/ECDSA/
-  RSA publickey and keyboard-interactive auth, `EXT_INFO`/
+  AES-128/256-CTR and AES-128/256-GCM ciphers,
+  `zlib@openssh.com`/`zlib` compression,
+  password, Ed25519/ECDSA/
+  RSA publickey (including OpenSSH user certificates) and
+  keyboard-interactive auth, `EXT_INFO`/
   `server-sig-algs`, one session channel, SFTP v3 operations (including
   `posix-rename@openssh.com`/`fsync@openssh.com` extensions) over a temp
   directory jail with failure injection. Tests cover
-  CRUD/ranges/listing, cipher and host-key negotiation, publickey auth
-  for every key type (including bcrypt-encrypted keys), keyboard-
+  CRUD/ranges/listing, cipher and host-key negotiation, ECDH P-256/P-384
+  KEX negotiation, zlib compression negotiation, publickey auth
+  for every key type (including bcrypt-encrypted keys), user-certificate
+  auth (explicit file and ssh_config `CertificateFile`) and agent
+  certificate identities, keyboard-
   interactive prompts, hashed/negated/`@revoked` known_hosts, atomic
   overwrite and fallback rename, both auth methods, wrong host key
   fingerprint / known_hosts failures, credential redaction,
@@ -1016,18 +1024,40 @@ limnium provider setup --id nas \
   --sftp-key-passphrase-ref env:LIMNIUM_SFTP_KEY_PASSPHRASE \
   --sftp-known-hosts-ref file:$HOME/.ssh/known_hosts \
   --create-bucket --write-probe --schedule
+
+# User-certificate auth: pair the private key with an OpenSSH user
+# certificate (`*-cert-v01@openssh.com`). `CertificateFile` in a matched
+# ssh_config alias supplies the same reference.
+limnium provider setup --id nas \
+  --sftp-host nas.lan --sftp-username backup \
+  --sftp-prefix /srv/limnium/slabs \
+  --sftp-key-ref file:$HOME/.ssh/id_ed25519 \
+  --sftp-key-cert-ref file:$HOME/.ssh/id_ed25519-cert.pub \
+  --sftp-known-hosts-ref file:$HOME/.ssh/known_hosts
 ```
 
 - **Pure-Rust protocol subset** (`limnium-core/src/ssh.rs`):
   SSH-2 version exchange, binary packet framing with padding, sequence
   numbers, bounded packet sizes/timeouts, `KEXINIT` negotiation (client
   preference order), `curve25519-sha256` (RFC 8731, plus the
-  `curve25519-sha256@libssh.org` alias) key exchange + exchange hash,
+  `curve25519-sha256@libssh.org` alias) and ECDH P-256/P-384
+  (`ecdh-sha2-nistp256`/`ecdh-sha2-nistp384`, RFC 5656, SEC1
+  uncompressed points, SHA-256/SHA-384 exchange hash and key
+  derivation) key exchange + exchange hash,
   RFC 8308 `EXT_INFO` parsing (`server-sig-algs` drives RSA signature
   algorithm choice), `NEWKEYS`, `SERVICE_REQUEST ssh-userauth`, and a
   single `session` channel with the `sftp` subsystem plus bounded
   channel window/`WINDOW_ADJUST` handling. Algorithms outside this set
   are refused at negotiation.
+- **Compression**: `zlib@openssh.com`, `zlib`, and `none` are offered
+  (client preference order: `zlib@openssh.com`, `zlib`, `none`).
+  `zlib@openssh.com` activates only after successful authentication
+  (the `SSH_MSG_USERAUTH_SUCCESS` exchange stays uncompressed);
+  plain `zlib` activates immediately after `NEWKEYS`. Each packet
+  payload is compressed with a zlib `Z_SYNC_FLUSH` boundary in a
+  stateful per-direction stream (RFC 4253 §6.2), and decompressed
+  payloads are bounded to the SSH packet payload limit so a
+  compression bomb is refused.
 - **Ciphers/MACs**: `chacha20-poly1305@openssh.com` (OpenSSH's two-key
   ChaCha20 + Poly1305 construction: 64-byte key split into the payload
   key and length-field key, 64-bit big-endian sequence-number nonce,
@@ -1078,7 +1108,8 @@ limnium provider setup --id nas \
   a fingerprint or known_hosts reference — **there is no trust-on-first-use
   mode**; provision the fingerprint or known_hosts out of band.
 - **Credentials are references only.** `providers.json` stores
-  `password_ref`, `key_ref`, `key_passphrase_ref`, and `known_hosts_ref`
+  `password_ref`, `key_ref`, `key_passphrase_ref`, `key_cert_ref`, and
+  `known_hosts_ref`
   as `env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT` references —
   raw values are rejected by
   validation (`SftpTransport` denies unknown fields, so a raw
@@ -1089,10 +1120,21 @@ limnium provider setup --id nas \
   `ecdsa-sha2-nistp256`/`nistp384`, and `ssh-rsa` (SHA-2 signatures),
   unencrypted or passphrase-protected (`bcrypt` KDF with
   `aes128-ctr`/`aes256-ctr` via pure-Rust `bcrypt-pbkdf`); only
-  single-key files are accepted.
+  single-key files are accepted. `key_cert_ref` pairs the private key
+  with an OpenSSH user certificate (`ssh-ed25519-cert-v01@openssh.com`,
+  `ecdsa-sha2-nistp256-cert-v01@openssh.com`,
+  `ecdsa-sha2-nistp384-cert-v01@openssh.com`, or
+  `rsa-sha2-512-cert-v01@openssh.com`/`rsa-sha2-256-cert-v01@openssh.com`
+  lines); the certificate is validated locally (CA signature, user
+  certificate type, validity window, principal exactly matching the
+  username, subject key matching the private key) before it is presented
+  as the `publickey` key blob.
 - **Authentication**: `publickey` (Ed25519, ECDSA P-256/P-384, and RSA
   with `rsa-sha2-256`/`rsa-sha2-512`; RSA algorithm chosen from
   `server-sig-algs` when advertised, defaulting to `rsa-sha2-256`),
+  `publickey` with an OpenSSH user certificate (`user_certificate` /
+  `key_cert_ref` or ssh_config `CertificateFile`; the certificate blob
+  is sent as the key blob and signed by its private key),
   `publickey` via a local **ssh-agent** (`agent: true` / `--sftp-agent`),
   `password`, and `keyboard-interactive` (when offered by the server,
   every prompt is answered with the configured `password_ref`; plain
@@ -1108,9 +1150,14 @@ limnium provider setup --id nas \
   await pending I/O before returning). Both speak the OpenSSH agent
   protocol (`SSH_AGENTC_REQUEST_IDENTITIES` / `SSH_AGENTC_SIGN_REQUEST`),
   pick supported identities from the agent's list (unsupported key
-  types are skipped), and ask the agent to sign the userauth data
+  types, and user certificates that fail local validation, are
+  skipped), and ask the agent to sign the userauth data
   (`rsa-sha2-512`/`rsa-sha2-256` flags selected from `server-sig-algs`
-  for RSA keys; plain signatures for Ed25519 / ECDSA P-256/P-384). The
+  for RSA keys; plain signatures for Ed25519 / ECDSA P-256/P-384). A
+  user-certificate identity advertised by the agent is validated
+  locally and presented with the matching
+  `*-cert-v01@openssh.com` request algorithm while the agent signs with
+  the certified key. The
   private key never leaves the agent. A missing
   `SSH_AUTH_SOCK`/socket or unreachable pipe yields a clear
   configuration/auth error.
@@ -1123,6 +1170,7 @@ limnium provider setup --id nas \
   wildcards, `!` pattern negation, criterion-level `!` negation, and
   multiple criteria combined with AND); `HostName`; `Port`; `User`;
   `IdentityFile` (accumulated in file order, `~`/`%d` expanded);
+  `CertificateFile` (first matched value, tokens expanded);
   `ProxyJump`; and `Include` when loaded from a file (relative include
   paths resolve against the including file's directory — not `~/.ssh` —
   `~/` resolves against the home directory, a trailing `*`/`?` in the
@@ -1141,7 +1189,8 @@ limnium provider setup --id nas \
   subprocesses)" error when no `ProxyJump` overrides it, and unknown
   directives are ignored. Nothing is logged. `--sftp-config <file>` +
   `--sftp-host-alias <alias>` (or the GUI config-reference / host-alias
-  fields) resolve `HostName`/`Port`/`User`/`IdentityFile`/`ProxyJump`
+  fields) resolve `HostName`/`Port`/`User`/`IdentityFile`/
+  `CertificateFile`/`ProxyJump`
   into the stored endpoint at `provider add`/`setup` time; `config_ref`
   and `host_alias` are also stored so jump-hop aliases resolve at
   connection time.
@@ -1168,6 +1217,7 @@ limnium provider setup --id nas \
   `"transport": {"sftp": {"host": "nas.lan", "port": 22,
   "username": "backup", "password_ref": "env:…"|null,
   "key_ref": "file:…"|null, "key_passphrase_ref": null,
+  "key_cert_ref": null,
   "prefix": "/srv/limnium/slabs", "host_key_fingerprint": "SHA256:…",
   "known_hosts_ref": null, "timeout_ms": 30000, "max_attempts": 3,
   "retry_delay_ms": 200, "config_ref": null, "host_alias": null,
@@ -1206,9 +1256,12 @@ limnium provider setup --id nas \
   upload slab objects only. Object Lock / WORM is refused for SFTP
   providers with an explicit `PolicyRefused` error (SFTP v3 has no
   Object Lock API).
-- **Limitations**: SSH-2 only; `curve25519-sha256` KEX only (`@libssh.org`
-  alias accepted; no `diffie-hellman-group*`, `ecdh-sha2-*`, or
-  hybrid/post-quantum KEX), no compression. Ciphers offered:
+- **Limitations**: SSH-2 only; KEX is `curve25519-sha256` (plus the
+  `@libssh.org` alias), `ecdh-sha2-nistp256`, or `ecdh-sha2-nistp384`
+  (no `diffie-hellman-group*`, `ecdh-sha2-nistp521`, or
+  hybrid/post-quantum KEX). Compression is `zlib@openssh.com` (delayed
+  until after authentication), `zlib` (immediate after `NEWKEYS`), or
+  `none`, offered in that order. Ciphers offered:
   `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`,
   `aes128-gcm@openssh.com`, `aes256-ctr`, `aes192-ctr`, `aes128-ctr`
   (with HMAC-SHA2-256/512 and encrypt-then-MAC variants). Not
@@ -1216,11 +1269,17 @@ limnium provider setup --id nas \
   disabled by default in modern OpenSSH), `3des-cbc`, UMAC, and
   SSH-1/none. Host certificates are limited to Ed25519, ECDSA
   P-256/P-384, and RSA (RSA SHA-2) certificate algorithms; P-521 is
-  unsupported, user certificates and `CertificateFile` are unsupported,
-  agent identities whose key blob is a certificate are skipped (only
-  raw `ssh-ed25519`, `ecdsa-sha2-nistp256`/`nistp384`, `ssh-rsa` blobs
-  are accepted), and host certificates with non-empty critical options
-  or a non-empty reserved field are refused. DSA/`ssh-dss` and legacy
+  unsupported. User certificates are supported for Ed25519, ECDSA
+  P-256/P-384, and RSA (RSA SHA-2) subject keys, presented via
+  `key_cert_ref` / ssh_config `CertificateFile` or accepted from an
+  ssh-agent identity; they are validated locally (CA signature, user
+  type, validity window, exact principal match, key match) and
+  certificates with non-empty critical options or a non-empty reserved
+  field are refused. Agent identities whose key blob is a supported user
+  certificate are accepted; plain identities are `ssh-ed25519`,
+  `ecdsa-sha2-nistp256`/`nistp384`, and `ssh-rsa`. Host certificates
+  with non-empty critical options or a non-empty reserved field are
+  refused. DSA/`ssh-dss` and legacy
   `ssh-rsa` SHA-1 host-key or CA signatures are refused. `ProxyCommand`
   is unsupported (no subprocesses in product paths); `ssh_config`
   `Match` criteria other than `all`/`host`/`originalhost`/`user`
@@ -1231,31 +1290,44 @@ limnium provider setup --id nas \
 - **Tests**: pure unit tests cover SSH packet framing/padding/sequence/
   MAC and AEAD (GCM tag/AAD) tamper detection, AES-256-CTR and AES-GCM
   round-trips, RFC 4253 key-derivation reference vectors and
-  cipher-specific KDF lengths, OpenSSH key parsing (Ed25519, ECDSA
+  cipher-specific KDF lengths, curve25519/ECDH P-256/P-384 key-exchange
+  preference, SEC1 point encoding, shared-secret agreement and
+  SHA-256/SHA-384 exchange hashes, zlib compression round-trips
+  (`zlib` and post-auth `zlib@openssh.com`) and the decompression bomb
+  bound, OpenSSH key parsing (Ed25519, ECDSA
   P-256/P-384, RSA; encrypted and unencrypted), ECDSA/RSA host-key
   signature verification and legacy `ssh-rsa` refusal, host
   certificate parsing/verification (Ed25519/ECDSA/RSA certificates;
   CA signature with Ed25519/ECDSA/RSA CA keys; validity window, host
   type, wildcard principals; tampered signature, untrusted CA, expired
   and wrong-type rejection; an OpenSSH-generated `always:forever`
-  fixture), known_hosts verification (ECDSA/RSA, wildcard, negation,
+  fixture), user certificate parsing/validation (Ed25519/ECDSA subject
+  keys, CA signature, user type, validity window, exact principal
+  match, key mismatch, redaction), `CertificateFile` config parsing,
+  known_hosts verification (ECDSA/RSA, wildcard, negation,
   `@revoked`, `@cert-authority`, hashed `|1|` entries), credential
   redaction, SFTP packet encode/decode, status mapping, attrs/name
   parsing bounds, and path safety; integration tests use a local
   loopback mock SSH/SFTP server (`MockSftp` in
   `limnium-core/tests/common/mod.rs`) that speaks
+  curve25519-sha256 and ECDH P-256/P-384 KEX,
   AES-128/256-CTR, AES-192-CTR, AES-128/256-GCM and
   `chacha20-poly1305@openssh.com`, HMAC-SHA2-256/512 and ETM MACs,
+  `zlib@openssh.com`/`zlib` compression,
   Ed25519/ECDSA-P-256/P-384/RSA host keys,
-  password/Ed25519/ECDSA/RSA publickey and keyboard-interactive auth,
+  password/Ed25519/ECDSA/RSA publickey (including user-certificate
+  publickey) and keyboard-interactive auth,
   `EXT_INFO`/`server-sig-algs`, the
   `posix-rename@openssh.com`/`fsync@openssh.com` SFTP extensions, and an
   opt-in loopback `direct-tcpip` channel forwarder for ProxyJump chains
   (refusal is the default). A local Unix-socket mock ssh-agent
-  (`MockSshAgent`) exercises agent identity listing/signing. Tests cover
+  (`MockSshAgent`) exercises agent identity listing/signing (including
+  user-certificate identities). Tests cover
   the ChaCha20-Poly1305 reference vector (computed from OpenSSH's own
-  cipher code) and tamper rejection, cipher/MAC preference negotiation,
-  all publickey key types (including encrypted), agent auth (including
+  cipher code) and tamper rejection, cipher/MAC/KEX/compression
+  preference negotiation, all publickey key types (including encrypted
+  and user-certificate auth via file, ssh_config `CertificateFile`, and
+  agent), agent auth (including
   unsupported-identity skipping and missing-socket errors), single and
   two-hop ProxyJump chains plus config alias `ProxyJump`/`ProxyCommand`
   refusal and `direct-tcpip` refusal, config parsing (wildcards,

@@ -60,6 +60,12 @@ sha1 = "0.10"
 # Test-only: chacha20-poly1305@openssh.com in the shared mock server.
 chacha20 = "0.9"
 poly1305 = "0.8"
+# Test-only: the shared mock SSH server negotiates zlib@openssh.com
+# compression and generates P-256/P-384 ephemeral keys. Mirrors the
+# pure-Rust flate2 (miniz_oxide backend, no C) and getrandom
+# dependencies limnium-core's transport uses.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+getrandom.workspace = true
 
 [lints]
 workspace = true

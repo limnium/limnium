@@ -27,9 +27,12 @@ use chacha20::{ChaCha20Legacy, LegacyNonce};
 use cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use ctr::Ctr128BE;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use hmac::{Hmac, Mac};
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey};
+use p256::elliptic_curve::point::AffineCoordinates as _;
+use p256::elliptic_curve::sec1::ToSec1Point as _;
 use p384::ecdsa::{SigningKey as P384SigningKey, VerifyingKey as P384VerifyingKey};
 use poly1305::universal_hash::KeyInit as _;
 use poly1305::Poly1305;
@@ -38,7 +41,7 @@ use rsa::sha2::{Sha256 as RsaSha256, Sha512 as RsaSha512};
 use rsa::traits::PublicKeyParts as _;
 use rsa::BoxedUint;
 use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
 type Aes128Ctr = Ctr128BE<Aes128>;
@@ -139,8 +142,10 @@ pub struct MockSftpConfig {
     /// the mock CA (`mock_host_certificate_ca_blob`).
     pub host_certificate: bool,
     pub host_key_algorithms: Vec<String>,
+    pub kex: Vec<String>,
     pub ciphers: Vec<String>,
     pub macs: Vec<String>,
+    pub compression: Vec<String>,
     pub server_sig_algs: Option<Vec<String>>,
     pub sftp_extensions: bool,
     pub direct_tcpip_allowed: bool,
@@ -156,8 +161,13 @@ impl Default for MockSftpConfig {
             host_key: MockHostKey::Ed25519,
             host_certificate: false,
             host_key_algorithms: Vec::new(),
+            kex: vec![
+                "curve25519-sha256".to_string(),
+                "curve25519-sha256@libssh.org".to_string(),
+            ],
             ciphers: vec!["aes128-ctr".to_string()],
             macs: vec!["hmac-sha2-256".to_string()],
+            compression: vec!["none".to_string()],
             server_sig_algs: None,
             sftp_extensions: true,
             direct_tcpip_allowed: false,
@@ -200,6 +210,43 @@ impl MockSftpConfig {
 pub fn mock_host_certificate_ca_blob() -> Vec<u8> {
     let ca = SigningKey::from_bytes(&[MOCK_HOST_CERT_CA_SEED; 32]);
     ed25519_public_blob(&ca.verifying_key().to_bytes())
+}
+
+/// Build an OpenSSH user certificate (cert type 1) for an Ed25519 public
+/// key, signed by the same mock CA used for host certificates. Tests use
+/// it with `key_cert_ref`, `CertificateFile`, and ssh-agent certificate
+/// identities.
+#[must_use]
+pub fn mock_user_certificate_blob(
+    public_key: &[u8; 32],
+    principal: &str,
+    valid_after: u64,
+    valid_before: u64,
+) -> Vec<u8> {
+    let ca = SigningKey::from_bytes(&[MOCK_HOST_CERT_CA_SEED; 32]);
+    let ca_blob = ed25519_public_blob(&ca.verifying_key().to_bytes());
+    let mut cert = Writer::new();
+    cert.name("ssh-ed25519-cert-v01@openssh.com");
+    cert.string(&[0x42u8; 32]);
+    cert.string(public_key);
+    cert.u64(7);
+    cert.u32(1);
+    cert.name("limnium-mock-user-cert");
+    let mut principals = Writer::new();
+    principals.name(principal);
+    cert.string(&principals.0);
+    cert.u64(valid_after);
+    cert.u64(valid_before);
+    cert.string(&[]);
+    cert.string(&[]);
+    cert.string(&[]);
+    cert.string(&ca_blob);
+    let signature: Signature = ca.sign(&cert.0);
+    let mut sig_blob = Writer::new();
+    sig_blob.name("ssh-ed25519");
+    sig_blob.string(&signature.to_bytes());
+    cert.string(&sig_blob.0);
+    cert.0
 }
 
 const MOCK_HOST_CERT_CA_SEED: u8 = 0x77;
@@ -468,6 +515,8 @@ struct MockSftpState {
     auth_algorithms: BTreeMap<String, u64>,
     negotiated_ciphers: BTreeMap<String, u64>,
     negotiated_macs: BTreeMap<String, u64>,
+    negotiated_kex: BTreeMap<String, u64>,
+    negotiated_compressions: BTreeMap<String, u64>,
     operations: BTreeMap<String, u64>,
     fail_next_writes: u32,
 }
@@ -527,6 +576,8 @@ impl MockSftp {
             auth_algorithms: BTreeMap::new(),
             negotiated_ciphers: BTreeMap::new(),
             negotiated_macs: BTreeMap::new(),
+            negotiated_kex: BTreeMap::new(),
+            negotiated_compressions: BTreeMap::new(),
             operations: BTreeMap::new(),
             fail_next_writes: 0,
         }));
@@ -632,6 +683,8 @@ impl MockSftp {
         state.auth_algorithms.clear();
         state.negotiated_ciphers.clear();
         state.negotiated_macs.clear();
+        state.negotiated_kex.clear();
+        state.negotiated_compressions.clear();
         state.operations.clear();
     }
 
@@ -667,6 +720,22 @@ impl MockSftp {
         self.state_lock()
             .negotiated_macs
             .get(mac)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn negotiated_kex_count(&self, kex: &str) -> u64 {
+        self.state_lock()
+            .negotiated_kex
+            .get(kex)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn negotiated_compression_count(&self, compression: &str) -> u64 {
+        self.state_lock()
+            .negotiated_compressions
+            .get(compression)
             .copied()
             .unwrap_or(0)
     }
@@ -977,6 +1046,107 @@ fn mock_mac(key: &[u8], kind: MockMacKind, seq: u32, packet: &[u8]) -> MockResul
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MockCompressionKind {
+    Zlib,
+    ZlibOpenSsh,
+}
+
+fn mock_compression_kind(name: &str) -> MockResult<Option<MockCompressionKind>> {
+    match name {
+        "none" => Ok(None),
+        "zlib" => Ok(Some(MockCompressionKind::Zlib)),
+        "zlib@openssh.com" => Ok(Some(MockCompressionKind::ZlibOpenSsh)),
+        other => Err(format!("unsupported mock compression {other}")),
+    }
+}
+
+struct MockCompress {
+    inner: Compress,
+}
+
+impl MockCompress {
+    fn new() -> Self {
+        Self {
+            inner: Compress::new(Compression::default(), true),
+        }
+    }
+
+    fn compress(&mut self, input: &[u8]) -> MockResult<Vec<u8>> {
+        let mut out = Vec::with_capacity(input.len() + 64);
+        let mut consumed = 0usize;
+        loop {
+            if out.capacity() - out.len() < 1024 {
+                out.reserve(out.capacity().max(16 * 1024));
+            }
+            let start = out.len();
+            let spare = out.capacity() - start;
+            out.resize(out.capacity(), 0);
+            let before_in = self.inner.total_in();
+            let before_out = self.inner.total_out();
+            let status = self
+                .inner
+                .compress(&input[consumed..], &mut out, FlushCompress::Sync)
+                .map_err(|error| format!("mock compress: {error}"))?;
+            let used = (self.inner.total_in() - before_in) as usize;
+            let produced = (self.inner.total_out() - before_out) as usize;
+            out.truncate(start + produced);
+            consumed += used;
+            if status == Status::StreamEnd {
+                return Ok(out);
+            }
+            if consumed == input.len() && produced < spare {
+                return Ok(out);
+            }
+            if used == 0 && produced == 0 {
+                return Err("mock compressor made no progress".to_string());
+            }
+        }
+    }
+}
+
+struct MockDecompress {
+    inner: Decompress,
+}
+
+impl MockDecompress {
+    fn new() -> Self {
+        Self {
+            inner: Decompress::new(true),
+        }
+    }
+
+    fn decompress(&mut self, input: &[u8]) -> MockResult<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut consumed = 0usize;
+        let mut scratch = vec![0u8; 16 * 1024];
+        loop {
+            let before_in = self.inner.total_in();
+            let before_out = self.inner.total_out();
+            let status = self
+                .inner
+                .decompress(&input[consumed..], &mut scratch, FlushDecompress::Sync)
+                .map_err(|error| format!("mock decompress: {error}"))?;
+            let used = (self.inner.total_in() - before_in) as usize;
+            let produced = (self.inner.total_out() - before_out) as usize;
+            consumed += used;
+            if out.len().saturating_add(produced) > MAX_PACKET {
+                return Err("decompressed mock packet too large".to_string());
+            }
+            out.extend_from_slice(&scratch[..produced]);
+            if status == Status::StreamEnd {
+                return Ok(out);
+            }
+            if consumed == input.len() && produced < scratch.len() {
+                return Ok(out);
+            }
+            if used == 0 && produced == 0 {
+                return Err("mock decompressor made no progress".to_string());
+            }
+        }
+    }
+}
+
 struct ServerCodec {
     send_seq: u32,
     recv_seq: u32,
@@ -984,6 +1154,10 @@ struct ServerCodec {
     in_cipher: Option<MockCipher>,
     out_mac: Option<MockMac>,
     in_mac: Option<MockMac>,
+    out_compressor: Option<MockCompress>,
+    in_decompressor: Option<MockDecompress>,
+    pending_out_compression: Option<MockCompressionKind>,
+    pending_in_compression: Option<MockCompressionKind>,
 }
 
 impl ServerCodec {
@@ -995,6 +1169,43 @@ impl ServerCodec {
             in_cipher: None,
             out_mac: None,
             in_mac: None,
+            out_compressor: None,
+            in_decompressor: None,
+            pending_out_compression: None,
+            pending_in_compression: None,
+        }
+    }
+
+    fn install_out_compression(&mut self, kind: Option<MockCompressionKind>) {
+        match kind {
+            None => {}
+            Some(MockCompressionKind::Zlib) => {
+                self.out_compressor = Some(MockCompress::new());
+            }
+            Some(MockCompressionKind::ZlibOpenSsh) => {
+                self.pending_out_compression = Some(MockCompressionKind::ZlibOpenSsh);
+            }
+        }
+    }
+
+    fn install_in_compression(&mut self, kind: Option<MockCompressionKind>) {
+        match kind {
+            None => {}
+            Some(MockCompressionKind::Zlib) => {
+                self.in_decompressor = Some(MockDecompress::new());
+            }
+            Some(MockCompressionKind::ZlibOpenSsh) => {
+                self.pending_in_compression = Some(MockCompressionKind::ZlibOpenSsh);
+            }
+        }
+    }
+
+    fn activate_delayed_compression(&mut self) {
+        if self.pending_out_compression.take().is_some() {
+            self.out_compressor = Some(MockCompress::new());
+        }
+        if self.pending_in_compression.take().is_some() {
+            self.in_decompressor = Some(MockDecompress::new());
         }
     }
 
@@ -1003,6 +1214,7 @@ impl ServerCodec {
             &mut self.send_seq,
             &mut self.out_cipher,
             self.out_mac.as_ref(),
+            self.out_compressor.as_mut(),
             stream,
             payload,
         )
@@ -1102,17 +1314,28 @@ impl ServerCodec {
         if padding < 4 || padding + 1 > packet_len {
             return Err("bad padding".to_string());
         }
-        Ok(body[1..1 + packet_len - padding - 1].to_vec())
+        let payload = body[1..1 + packet_len - padding - 1].to_vec();
+        match self.in_decompressor.as_mut() {
+            Some(decompressor) => decompressor.decompress(&payload),
+            None => Ok(payload),
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_mock_packet(
     send_seq: &mut u32,
     out_cipher: &mut Option<MockCipher>,
     out_mac: Option<&MockMac>,
+    out_compressor: Option<&mut MockCompress>,
     stream: &mut TcpStream,
     payload: &[u8],
 ) -> MockResult<()> {
+    let compressed = match out_compressor {
+        Some(compressor) => Some(compressor.compress(payload)?),
+        None => None,
+    };
+    let payload = compressed.as_deref().unwrap_or(payload);
     let etm = out_mac.is_some_and(|mac| mac.kind.is_etm());
     let padding = match out_cipher {
         Some(MockCipher::Gcm(_)) => {
@@ -1202,6 +1425,7 @@ struct TunnelSender {
     send_seq: u32,
     out_cipher: Option<MockCipher>,
     out_mac: Option<MockMac>,
+    out_compressor: Option<MockCompress>,
     stream: TcpStream,
     client_channel: u32,
     peer_window: u32,
@@ -1214,6 +1438,7 @@ impl TunnelSender {
             &mut self.send_seq,
             &mut self.out_cipher,
             self.out_mac.as_ref(),
+            self.out_compressor.as_mut(),
             &mut self.stream,
             payload,
         )
@@ -1253,23 +1478,67 @@ fn tunnel_channel_write(sender: &Arc<Mutex<TunnelSender>>, mut data: &[u8]) -> M
     Ok(())
 }
 
-fn derive_key(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MockKexHash {
+    Sha256,
+    Sha384,
+}
+
+impl MockKexHash {
+    fn digest(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha256 => Sha256::digest(data).to_vec(),
+            Self::Sha384 => Sha384::digest(data).to_vec(),
+        }
+    }
+
+    fn derive(self, k_mpint: &[u8], hash: &[u8], letter: u8, sid: &[u8], needed: usize) -> Vec<u8> {
+        match self {
+            Self::Sha256 => mock_derive::<Sha256>(k_mpint, hash, letter, sid, needed),
+            Self::Sha384 => mock_derive::<Sha384>(k_mpint, hash, letter, sid, needed),
+        }
+    }
+}
+
+fn mock_p256_secret() -> MockResult<p256::SecretKey> {
+    let mut bytes = [0u8; 32];
+    for _ in 0..16 {
+        getrandom::getrandom(&mut bytes).map_err(|error| error.to_string())?;
+        if let Ok(secret) = p256::SecretKey::from_slice(&bytes) {
+            return Ok(secret);
+        }
+    }
+    Err("failed to generate mock P-256 secret".to_string())
+}
+
+fn mock_p384_secret() -> MockResult<p384::SecretKey> {
+    let mut bytes = [0u8; 48];
+    for _ in 0..16 {
+        getrandom::getrandom(&mut bytes).map_err(|error| error.to_string())?;
+        if let Ok(secret) = p384::SecretKey::from_slice(&bytes) {
+            return Ok(secret);
+        }
+    }
+    Err("failed to generate mock P-384 secret".to_string())
+}
+
+fn mock_derive<D: Digest>(
     k_mpint: &[u8],
-    exchange_hash: &[u8; 32],
+    hash: &[u8],
     letter: u8,
-    session_id: &[u8; 32],
+    sid: &[u8],
     needed: usize,
 ) -> Vec<u8> {
-    let mut first = Sha256::new();
+    let mut first = D::new();
     first.update(k_mpint);
-    first.update(exchange_hash);
+    first.update(hash);
     first.update([letter]);
-    first.update(session_id);
+    first.update(sid);
     let mut material = first.finalize().to_vec();
     while material.len() < needed {
-        let mut next = Sha256::new();
+        let mut next = D::new();
         next.update(k_mpint);
-        next.update(exchange_hash);
+        next.update(hash);
         next.update(&material);
         material.extend_from_slice(&next.finalize());
     }
@@ -1285,6 +1554,7 @@ fn k_mpint(shared: &[u8]) -> Vec<u8> {
 
 #[allow(clippy::too_many_arguments)]
 fn exchange_hash(
+    hash: MockKexHash,
     version_client: &str,
     version_server: &str,
     kexinit_client: &[u8],
@@ -1293,7 +1563,7 @@ fn exchange_hash(
     q_client: &[u8],
     q_server: &[u8],
     shared: &[u8],
-) -> [u8; 32] {
+) -> Vec<u8> {
     let mut writer = Writer::new();
     writer.string(version_client.as_bytes());
     writer.string(version_server.as_bytes());
@@ -1303,7 +1573,7 @@ fn exchange_hash(
     writer.string(q_client);
     writer.string(q_server);
     writer.mpint(shared);
-    Sha256::digest(&writer.0).into()
+    hash.digest(&writer.0)
 }
 
 struct ServerKeys {
@@ -1315,9 +1585,11 @@ struct ServerKeys {
     mac_s2c: Vec<u8>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_server_keys(
-    hash: &[u8; 32],
-    sid: &[u8; 32],
+    hash_alg: MockKexHash,
+    hash: &[u8],
+    sid: &[u8],
     shared: &[u8],
     c2s_len: (usize, usize),
     s2c_len: (usize, usize),
@@ -1325,7 +1597,7 @@ fn derive_server_keys(
     mac_s2c_kind: MockMacKind,
 ) -> ServerKeys {
     let k = k_mpint(shared);
-    let derive = |letter: u8, len: usize| derive_key(&k, hash, letter, sid, len);
+    let derive = |letter: u8, len: usize| hash_alg.derive(&k, hash, letter, sid, len);
     ServerKeys {
         iv_c2s: derive(b'A', c2s_len.1),
         iv_s2c: derive(b'B', s2c_len.1),
@@ -1337,21 +1609,23 @@ fn derive_server_keys(
 }
 
 fn build_server_kexinit(
+    kex: &[String],
     host_key_algorithms: &[String],
     ciphers: &[String],
     macs: &[String],
+    compression: &[String],
 ) -> Vec<u8> {
     let mut writer = Writer::new();
     writer.u8(MSG_KEXINIT);
     writer.bytes(&[0x11; 16]);
-    writer.name("curve25519-sha256,curve25519-sha256@libssh.org");
+    writer.name(&kex.join(","));
     writer.name(&host_key_algorithms.join(","));
     writer.name(&ciphers.join(","));
     writer.name(&ciphers.join(","));
     writer.name(&macs.join(","));
     writer.name(&macs.join(","));
-    writer.name("none");
-    writer.name("none");
+    writer.name(&compression.join(","));
+    writer.name(&compression.join(","));
     writer.name("");
     writer.name("");
     writer.bool(false);
@@ -1394,7 +1668,7 @@ fn read_mpint_fixed(reader: &mut Reader<'_>, width: usize) -> MockResult<Vec<u8>
 fn sign_host_key(
     material: &MockHostKeyMaterial,
     algorithm: &str,
-    hash: &[u8; 32],
+    hash: &[u8],
 ) -> MockResult<Vec<u8>> {
     // Certificate host key algorithms sign with the certified key's
     // plain signature algorithm.
@@ -1701,7 +1975,7 @@ struct MockConn {
     state: Arc<Mutex<MockSftpState>>,
     config: MockSftpConfig,
     kbdint_challenge_sent: bool,
-    session_id: [u8; 32],
+    session_id: Vec<u8>,
     client_channel: u32,
     peer_window: u32,
     peer_max_packet: u32,
@@ -1751,7 +2025,9 @@ impl MockConn {
     }
 
     fn send_auth_success(&mut self) -> MockResult<()> {
-        self.send_packet(&[MSG_USERAUTH_SUCCESS])
+        self.send_packet(&[MSG_USERAUTH_SUCCESS])?;
+        self.codec.activate_delayed_compression();
+        Ok(())
     }
 
     fn channel_write(&mut self, mut data: &[u8]) -> MockResult<()> {
@@ -2298,6 +2574,7 @@ impl MockConn {
             send_seq: self.codec.send_seq,
             out_cipher: self.codec.out_cipher.take(),
             out_mac: self.codec.out_mac.clone(),
+            out_compressor: self.codec.out_compressor.take(),
             stream: write_stream,
             client_channel: self.client_channel,
             peer_window: self.peer_window,
@@ -2464,7 +2741,7 @@ fn run_connection(
         state,
         config,
         kbdint_challenge_sent: false,
-        session_id: [0u8; 32],
+        session_id: Vec::new(),
         client_channel: 0,
         peer_window: 0,
         peer_max_packet: 0,
@@ -2505,8 +2782,10 @@ fn run_connection(
             .map(str::to_string)
     };
     let server_host_key_algorithms = conn.config.resolved_host_key_algorithms();
+    let server_kex = conn.config.kex.clone();
     let server_ciphers = conn.config.ciphers.clone();
     let server_macs = conn.config.macs.clone();
+    let server_compression = conn.config.compression.clone();
     let (
         client_kex,
         client_host_key,
@@ -2514,6 +2793,8 @@ fn run_connection(
         client_cipher_s2c,
         client_mac_c2s,
         client_mac_s2c,
+        client_compression_c2s,
+        client_compression_s2c,
     ) = {
         let mut reader = Reader::new(&client_kexinit[1..]);
         reader.take(16)?;
@@ -2523,22 +2804,50 @@ fn run_connection(
         let cipher_s2c = reader.name()?.to_string();
         let mac_c2s = reader.name()?.to_string();
         let mac_s2c = reader.name()?.to_string();
-        (kex, host_key, cipher_c2s, cipher_s2c, mac_c2s, mac_s2c)
+        let compression_c2s = reader.name()?.to_string();
+        let compression_s2c = reader.name()?.to_string();
+        (
+            kex,
+            host_key,
+            cipher_c2s,
+            cipher_s2c,
+            mac_c2s,
+            mac_s2c,
+            compression_c2s,
+            compression_s2c,
+        )
     };
-    let _kex_choice = client_kex
-        .split(',')
-        .find(|name| matches!(*name, "curve25519-sha256" | "curve25519-sha256@libssh.org"))
-        .ok_or("client does not offer curve25519-sha256")?
-        .to_string();
+    let kex_choice =
+        choose(&client_kex, &server_kex).ok_or("client does not offer the mock's KEX set")?;
+    let hash_alg = match kex_choice.as_str() {
+        "curve25519-sha256" | "curve25519-sha256@libssh.org" | "ecdh-sha2-nistp256" => {
+            MockKexHash::Sha256
+        }
+        "ecdh-sha2-nistp384" => MockKexHash::Sha384,
+        other => return Err(format!("unsupported mock KEX {other}")),
+    };
+    {
+        let mut st = conn.state_lock();
+        *st.negotiated_kex.entry(kex_choice.clone()).or_insert(0) += 1;
+    }
     let host_key_algorithm = choose(&client_host_key, &server_host_key_algorithms)
         .ok_or("client does not offer the mock's host key algorithm")?;
     let cipher_c2s = choose(&client_cipher_c2s, &server_ciphers)
         .ok_or("client does not offer the mock's cipher set")?;
     let cipher_s2c = choose(&client_cipher_s2c, &server_ciphers)
         .ok_or("client does not offer the mock's cipher set")?;
+    let compression_c2s_name = choose(&client_compression_c2s, &server_compression)
+        .ok_or("client does not offer the mock's compression set")?;
+    let compression_s2c_name = choose(&client_compression_s2c, &server_compression)
+        .ok_or("client does not offer the mock's compression set")?;
+    let compression_c2s = mock_compression_kind(&compression_c2s_name)?;
+    let compression_s2c = mock_compression_kind(&compression_s2c_name)?;
     {
         let mut st = conn.state_lock();
         *st.negotiated_ciphers.entry(cipher_c2s.clone()).or_insert(0) += 1;
+        *st.negotiated_compressions
+            .entry(compression_c2s_name.clone())
+            .or_insert(0) += 1;
     }
     let c2s_len = MockCipher::key_iv_len(&cipher_c2s)?;
     let s2c_len = MockCipher::key_iv_len(&cipher_s2c)?;
@@ -2571,8 +2880,13 @@ fn run_connection(
             .ok_or("client does not offer the mock's MAC set")?;
         MockMacKind::from_name(name)?
     };
-    let server_kexinit =
-        build_server_kexinit(&server_host_key_algorithms, &server_ciphers, &server_macs);
+    let server_kexinit = build_server_kexinit(
+        &server_kex,
+        &server_host_key_algorithms,
+        &server_ciphers,
+        &server_macs,
+        &server_compression,
+    );
     conn.codec.write_packet(&mut stream, &server_kexinit)?;
 
     let init = conn.codec.read_packet(&mut stream)?;
@@ -2581,14 +2895,53 @@ fn run_connection(
     }
     let mut reader = Reader::new(&init[1..]);
     let q_client = reader.string()?.to_vec();
-    let q_client: [u8; 32] = q_client
-        .try_into()
-        .map_err(|_| "client key length".to_string())?;
-    let secret = EphemeralSecret::random();
-    let q_server = PublicKey::from(&secret).to_bytes();
-    let shared = secret.diffie_hellman(&PublicKey::from(q_client)).to_bytes();
+    let (q_server, shared) = match kex_choice.as_str() {
+        "curve25519-sha256" | "curve25519-sha256@libssh.org" => {
+            let q_client: [u8; 32] = q_client
+                .as_slice()
+                .try_into()
+                .map_err(|_| "client key length".to_string())?;
+            let secret = EphemeralSecret::random();
+            let q_server = PublicKey::from(&secret).to_bytes().to_vec();
+            let shared = secret
+                .diffie_hellman(&PublicKey::from(q_client))
+                .to_bytes()
+                .to_vec();
+            (q_server, shared)
+        }
+        "ecdh-sha2-nistp256" => {
+            let client_public = p256::PublicKey::from_sec1_bytes(&q_client)
+                .map_err(|_| "invalid client P-256 public key".to_string())?;
+            let secret = mock_p256_secret()?;
+            let q_server = secret.public_key().to_sec1_point(false).as_bytes().to_vec();
+            let shared: Vec<u8> = (p256::ProjectivePoint::from(*client_public.as_affine())
+                * secret.to_nonzero_scalar().as_ref())
+            .to_affine()
+            .x()
+            .iter()
+            .copied()
+            .collect();
+            (q_server, shared)
+        }
+        "ecdh-sha2-nistp384" => {
+            let client_public = p384::PublicKey::from_sec1_bytes(&q_client)
+                .map_err(|_| "invalid client P-384 public key".to_string())?;
+            let secret = mock_p384_secret()?;
+            let q_server = secret.public_key().to_sec1_point(false).as_bytes().to_vec();
+            let shared: Vec<u8> = (p384::ProjectivePoint::from(*client_public.as_affine())
+                * secret.to_nonzero_scalar().as_ref())
+            .to_affine()
+            .x()
+            .iter()
+            .copied()
+            .collect();
+            (q_server, shared)
+        }
+        other => return Err(format!("unsupported mock KEX {other}")),
+    };
     let host_blob = host_info.blob.clone();
     let hash = exchange_hash(
+        hash_alg,
         &client_version,
         &server_version,
         &client_kexinit,
@@ -2598,7 +2951,7 @@ fn run_connection(
         &q_server,
         &shared,
     );
-    conn.session_id = hash;
+    conn.session_id.clone_from(&hash);
     let sig_blob = sign_host_key(&host_info.material, &host_key_algorithm, &hash)?;
     let mut reply = Writer::new();
     reply.u8(MSG_KEX_ECDH_REPLY);
@@ -2613,6 +2966,7 @@ fn run_connection(
         return Err("expected NEWKEYS".to_string());
     }
     let keys = derive_server_keys(
+        hash_alg,
         &hash,
         &hash,
         &shared,
@@ -2631,6 +2985,8 @@ fn run_connection(
         kind: mac_s2c_kind,
         key: keys.mac_s2c,
     });
+    conn.codec.install_in_compression(compression_c2s);
+    conn.codec.install_out_compression(compression_s2c);
 
     if let Some(server_sig_algs) = &conn.config.server_sig_algs {
         let mut writer = Writer::new();
@@ -2809,6 +3165,76 @@ fn try_clone_stream(stream: &TcpStream) -> MockResult<TcpStream> {
     stream.try_clone().map_err(io_error)
 }
 
+struct MockAuthKey {
+    key: MockPublicKey,
+    /// Plain subject public-key blob (same as the blob for plain keys).
+    plain_blob: Vec<u8>,
+    /// Certificate blob type when the key blob is an OpenSSH user cert.
+    cert_alg: Option<String>,
+}
+
+fn parse_mock_auth_key(blob: &[u8]) -> MockResult<MockAuthKey> {
+    let mut reader = Reader::new(blob);
+    let key_type = reader.name()?.to_string();
+    if !key_type.ends_with("-cert-v01@openssh.com") {
+        let key = parse_mock_public_key(blob)?;
+        return Ok(MockAuthKey {
+            key,
+            plain_blob: blob.to_vec(),
+            cert_alg: None,
+        });
+    }
+    let plain_type = match key_type.as_str() {
+        "ssh-ed25519-cert-v01@openssh.com" => "ssh-ed25519",
+        "ecdsa-sha2-nistp256-cert-v01@openssh.com" => "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384-cert-v01@openssh.com" => "ecdsa-sha2-nistp384",
+        "ssh-rsa-cert-v01@openssh.com" => "ssh-rsa",
+        other => return Err(format!("unsupported mock certificate type {other}")),
+    };
+    let _nonce = reader.string()?;
+    let mut plain = Writer::new();
+    plain.name(plain_type);
+    match plain_type {
+        "ssh-ed25519" => {
+            let public = reader.string()?;
+            plain.string(public);
+        }
+        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" => {
+            let curve = reader.name()?.to_string();
+            let point = reader.string()?;
+            plain.name(&curve);
+            plain.string(point);
+        }
+        "ssh-rsa" => {
+            let exponent = reader.string()?;
+            let modulus = reader.string()?;
+            plain.string(exponent);
+            plain.string(modulus);
+        }
+        _ => return Err("unsupported mock certificate key type".to_string()),
+    }
+    let _serial = reader.u64()?;
+    let cert_type = reader.u32()?;
+    if cert_type != 1 {
+        return Err("mock server only accepts user certificates".to_string());
+    }
+    let _key_id = reader.string()?;
+    let _principals = reader.string()?;
+    let _valid_after = reader.u64()?;
+    let _valid_before = reader.u64()?;
+    let _critical = reader.string()?;
+    let _extensions = reader.string()?;
+    let _reserved = reader.string()?;
+    let _signature_key = reader.string()?;
+    let _signature = reader.string()?;
+    let key = parse_mock_public_key(&plain.0)?;
+    Ok(MockAuthKey {
+        key,
+        plain_blob: plain.0,
+        cert_alg: Some(key_type),
+    })
+}
+
 fn handle_auth_request(conn: &mut MockConn, payload: &[u8]) -> MockResult<bool> {
     let mut reader = Reader::new(&payload[1..]);
     let username = reader.name()?.to_string();
@@ -2843,22 +3269,54 @@ fn handle_auth_request(conn: &mut MockConn, payload: &[u8]) -> MockResult<bool> 
             let has_signature = reader.bool()?;
             let algorithm = reader.name()?.to_string();
             let key_blob = reader.string()?.to_vec();
+            let Ok(parsed) = parse_mock_auth_key(&key_blob) else {
+                conn.send_auth_failure()?;
+                return Ok(false);
+            };
             let authorized = conn
                 .config
                 .authorized_blobs
                 .iter()
-                .any(|blob| blob == &key_blob);
-            let Ok(public_key) = parse_mock_public_key(&key_blob) else {
-                conn.send_auth_failure()?;
-                return Ok(false);
-            };
-            let compatible = match &public_key {
-                MockPublicKey::Ed25519(_) => algorithm == "ssh-ed25519",
-                MockPublicKey::EcdsaP256(_) => algorithm == "ecdsa-sha2-nistp256",
-                MockPublicKey::EcdsaP384(_) => algorithm == "ecdsa-sha2-nistp384",
-                MockPublicKey::Rsa(_) => {
-                    matches!(algorithm.as_str(), "rsa-sha2-256" | "rsa-sha2-512")
+                .any(|blob| blob == &key_blob || blob == &parsed.plain_blob);
+            let (compatible, signature_algorithm) = match (&parsed.key, parsed.cert_alg.as_deref())
+            {
+                (MockPublicKey::Ed25519(_), None) => {
+                    (algorithm == "ssh-ed25519", algorithm.clone())
                 }
+                (MockPublicKey::EcdsaP256(_), None) => {
+                    (algorithm == "ecdsa-sha2-nistp256", algorithm.clone())
+                }
+                (MockPublicKey::EcdsaP384(_), None) => {
+                    (algorithm == "ecdsa-sha2-nistp384", algorithm.clone())
+                }
+                (MockPublicKey::Rsa(_), None) => (
+                    matches!(algorithm.as_str(), "rsa-sha2-256" | "rsa-sha2-512"),
+                    algorithm.clone(),
+                ),
+                (MockPublicKey::Ed25519(_), Some("ssh-ed25519-cert-v01@openssh.com")) => (
+                    algorithm == "ssh-ed25519-cert-v01@openssh.com",
+                    "ssh-ed25519".to_string(),
+                ),
+                (MockPublicKey::EcdsaP256(_), Some("ecdsa-sha2-nistp256-cert-v01@openssh.com")) => {
+                    (
+                        algorithm == "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+                        "ecdsa-sha2-nistp256".to_string(),
+                    )
+                }
+                (MockPublicKey::EcdsaP384(_), Some("ecdsa-sha2-nistp384-cert-v01@openssh.com")) => {
+                    (
+                        algorithm == "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+                        "ecdsa-sha2-nistp384".to_string(),
+                    )
+                }
+                (MockPublicKey::Rsa(_), Some("ssh-rsa-cert-v01@openssh.com")) => {
+                    match algorithm.as_str() {
+                        "rsa-sha2-512-cert-v01@openssh.com" => (true, "rsa-sha2-512".to_string()),
+                        "rsa-sha2-256-cert-v01@openssh.com" => (true, "rsa-sha2-256".to_string()),
+                        _ => (false, String::new()),
+                    }
+                }
+                _ => (false, String::new()),
             };
             if !authorized || !compatible {
                 conn.send_auth_failure()?;
@@ -2886,7 +3344,14 @@ fn handle_auth_request(conn: &mut MockConn, payload: &[u8]) -> MockResult<bool> 
             signed.bool(true);
             signed.string(algorithm.as_bytes());
             signed.string(&key_blob);
-            if verify_mock_signature(&public_key, &algorithm, &signed.0, &signature_blob).is_ok() {
+            if verify_mock_signature(
+                &parsed.key,
+                &signature_algorithm,
+                &signed.0,
+                &signature_blob,
+            )
+            .is_ok()
+            {
                 conn.send_auth_success()?;
                 return Ok(true);
             }
