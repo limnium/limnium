@@ -207,7 +207,7 @@ pub use search::{
     path_history, HistoryOptions, MatchField, PathHistoryReport, PathVersion, SearchChange,
     SearchHit, SearchKind, SearchQuery, SearchReport,
 };
-pub use serve::{HostConfig, ServeConfig, Server};
+pub use serve::{HostConfig, ServeConfig, Server, TlsInfo};
 pub use sftp::{SftpAttrs, SftpClient, SftpError, SftpObjectInfo, SftpStatus, SftpTransport};
 pub use snapshot_verify::{
     verify_restored_tree, verify_snapshot_from_source, RestoreVerification, VerifyMode,

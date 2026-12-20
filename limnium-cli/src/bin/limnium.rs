@@ -1584,7 +1584,8 @@ enum Cmd {
     /// (prune/delete) is a server-side action with the owner's filesystem
     /// credential, never a client credential. Plain HTTP is the default;
     /// pass --tls-cert and --tls-key for in-process HTTPS (rustls, pure
-    /// Rust, ALPN http/1.1), or terminate TLS via a reverse proxy
+    /// Rust, ALPN http/1.1), add --tls-client-ca for client-certificate
+    /// (mTLS) authentication, or terminate TLS via a reverse proxy
     /// (ACME/Let's Encrypt), Tailscale, or the platform web server and
     /// bind to loopback/private interfaces
     Serve {
@@ -1606,6 +1607,16 @@ enum Cmd {
         /// `tls_key`.
         #[arg(long = "tls-key", value_name = "PEM")]
         tls_key: Option<PathBuf>,
+        /// PEM file with CA certificate(s) trusted for client certificates
+        /// (mTLS). When set, every TLS client must present a valid
+        /// certificate signed by one of these CAs. Overrides `serve.json`
+        /// `tls_client_ca`.
+        #[arg(long = "tls-client-ca", value_name = "PEM")]
+        tls_client_ca: Option<PathBuf>,
+        /// Require a client certificate from every TLS client (already
+        /// implied by `--tls-client-ca`; rejected without one).
+        #[arg(long = "tls-require-client-cert")]
+        tls_require_client_cert: bool,
         /// Enable the read-only `WebDAV` snapshot bridge at `/dav/` (#97):
         /// browse snapshots/versions, HEAD/GET ranged reads; writes
         /// refused. With no `--token`, binds loopback only.
@@ -2353,6 +2364,8 @@ fn run_cli() -> ExitCode {
             config,
             tls_cert,
             tls_key,
+            tls_client_ca,
+            tls_require_client_cert,
             webdav,
             upload_bps,
             download_bps,
@@ -2375,6 +2388,8 @@ fn run_cli() -> ExitCode {
             pause_windows: &pause_windows,
             tls_cert: tls_cert.as_deref(),
             tls_key: tls_key.as_deref(),
+            tls_client_ca: tls_client_ca.as_deref(),
+            tls_require_client_cert,
         };
         return match limnium_cli::serve::serve_blocking(&args) {
             Ok(()) => ExitCode::SUCCESS,

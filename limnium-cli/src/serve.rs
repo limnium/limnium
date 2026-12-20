@@ -7,7 +7,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use limnium_core::agent::{run_agent, AgentOptions, AgentReport};
-use limnium_core::serve::{parse_token_spec, ServeConfig, Server, DEFAULT_BIND};
+use limnium_core::serve::{parse_token_spec, ServeConfig, Server, TlsInfo, DEFAULT_BIND};
 use limnium_core::{parse_pause_window, RateLimitConfig, SnapshotOptions, VaultError};
 
 /// Inputs for `limnium serve`.
@@ -31,6 +31,12 @@ pub struct ServeCli<'a> {
     /// PEM private key file for in-process TLS; `None` keeps the config
     /// value.
     pub tls_key: Option<&'a Path>,
+    /// PEM file with CA certificate(s) trusted for client certificates
+    /// (mTLS); `None` keeps the config value.
+    pub tls_client_ca: Option<&'a Path>,
+    /// Explicitly require a client certificate (implied when
+    /// `tls_client_ca` is set).
+    pub tls_require_client_cert: bool,
 }
 
 /// Build a [`RateLimitConfig`] from CLI bandwidth flags, layered over
@@ -84,6 +90,35 @@ fn is_loopback_bind(bind: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Print the human-readable TLS startup summary (no secrets or
+/// certificate contents).
+fn print_tls_startup(tls_info: &TlsInfo) {
+    println!("tls: enabled");
+    if tls_info.mtls {
+        println!(
+            "tls mtls: {} ({} client CA cert(s), {} certificate(s) in chain)",
+            if tls_info.require_client_cert {
+                "required"
+            } else {
+                "optional"
+            },
+            tls_info.client_ca_count,
+            tls_info.cert_chain_len
+        );
+    } else {
+        println!(
+            "tls certificate chain: {} certificate(s)",
+            tls_info.cert_chain_len
+        );
+    }
+    if !tls_info.protocols.is_empty() {
+        println!("tls protocols: {}", tls_info.protocols.join(", "));
+    }
+    if !tls_info.cipher_suites.is_empty() {
+        println!("tls cipher suites: {}", tls_info.cipher_suites.join(", "));
+    }
+}
+
 /// Load config, bind the server, print its address, and block until
 /// the process is terminated.
 ///
@@ -107,6 +142,12 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
     }
     if let Some(key) = args.tls_key {
         config.tls_key = Some(key.to_path_buf());
+    }
+    if let Some(ca) = args.tls_client_ca {
+        config.tls_client_ca = Some(ca.to_path_buf());
+    }
+    if args.tls_require_client_cert {
+        config.require_client_cert = true;
     }
     config.limits = merge_limit_flags(
         &config.limits,
@@ -138,6 +179,7 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
         }
     }
     let mut server = Server::start(args.vault_dir, &bind, config.clone())?;
+    let tls_info = server.tls_info();
     if args.json {
         println!(
             "{}",
@@ -147,6 +189,8 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
                 "addr": server.local_addr().to_string(),
                 "webdav": config.webdav,
                 "tls": server.is_tls(),
+                "mtls": tls_info.mtls,
+                "tls_info": &tls_info,
                 "dav_url": if config.webdav { Some(format!("{}/dav/", server.url())) } else { None },
                 "limits": config.limits,
             })
@@ -154,7 +198,7 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
     } else {
         println!("serving {} on {}", args.vault_dir.display(), server.url());
         if server.is_tls() {
-            println!("tls: enabled");
+            print_tls_startup(&tls_info);
         }
         if config.webdav {
             println!("webdav (read-only): {}/dav/", server.url());

@@ -408,12 +408,14 @@ in memory at call time.
 `limnium serve` speaks plain HTTP by default. Pass `--tls-cert <chain.pem>
 --tls-key <key.pem>` (or set `tls_cert`/`tls_key` in `<vault>/serve.json`)
 to serve the same append-only endpoint over in-process HTTPS — no reverse
-proxy needed:
+proxy needed. Add `--tls-client-ca <client-ca.pem>` (or `tls_client_ca`
+in `serve.json`) for client-certificate authentication (mTLS):
 
 ```sh
 limnium --vault /srv/vault serve --bind 0.0.0.0:7878 \
   --token laptop=tok-laptop --tls-cert /etc/limnium/server.pem \
-  --tls-key /etc/limnium/server.key
+  --tls-key /etc/limnium/server.key \
+  --tls-client-ca /etc/limnium/client-ca.pem
 ```
 
 - **Transport**: rustls 0.23 with the pure-Rust RustCrypto provider
@@ -429,16 +431,53 @@ limnium --vault /srv/vault serve --bind 0.0.0.0:7878 \
   (`EC PRIVATE KEY`) form. Paths are used as given (relative paths
   resolve against the process working directory). CLI flags override the
   corresponding `serve.json` fields.
-- **Startup validation**: both files are required together; unreadable
-  files, missing PEM blocks, malformed base64, encrypted keys
+- **Client certificates (mTLS)**: `--tls-client-ca <pem>` /
+  `tls_client_ca` names a PEM file holding one or more CA certificates
+  used as the mTLS trust-anchor store. When set, the server requests a
+  client certificate in the TLS handshake and requires one signed by a
+  configured CA (`rustls` `WebPkiClientVerifier`); an anonymous client,
+  a certificate signed by another CA, or an expired/wrong-usage
+  certificate fails the handshake before any HTTP request is parsed.
+  `--tls-require-client-cert` / `require_client_cert` states the
+  requirement explicitly (it is already implied by `tls_client_ca`; a
+  `require_client_cert` without `tls_client_ca` is rejected at startup).
+  The pure-Rust `RustCrypto` provider verifies client `CertificateVerify`
+  signatures for ECDSA P-256/P-384, Ed25519, and RSA PKCS#1 v1.5/PSS
+  (SHA-256/384/512); P-521/Ed448 client certificates are not supported.
+  mTLS is an **additional gate**: every protected route still requires
+  the per-host bearer token, and `/health` remains unauthenticated but
+  sits behind the mTLS handshake when a client CA is configured. Keep
+  the client CA file public (`0644` is fine); client private keys stay
+  on the client.
+- **Startup validation**: certificate/key and client-CA files are
+  validated before the socket is bound and before the vault is touched.
+  Unreadable files, missing PEM blocks, malformed base64, encrypted keys
   (`ENCRYPTED PRIVATE KEY` or legacy `Proc-Type` headers), unsupported
-  OpenSSH keys, and a key that does not match the end-entity certificate
-  are rejected with a clear error before the socket is bound and before
-  the vault is touched. Private-key material is never formatted or
-  logged; errors name files and reasons only. Keep `serve.json` and the
-  private key owner-only (`chmod 600`, e.g. `install -m 0600 server.key
-  /etc/limnium/server.key`); the certificate chain is public (`0644` is
-  fine).
+  OpenSSH keys, invalid CA DER, a client CA without TLS server
+  cert/key, and a key that does not match the end-entity certificate
+  are rejected with a clear error naming files and reasons only.
+  Private-key material is never formatted or logged. Keep `serve.json`
+  and the private key owner-only (`chmod 600`, e.g. `install -m 0600
+  server.key /etc/limnium/server.key`); the certificate chain and client
+  CA are public.
+- **Live reload / rotation**: the certificate chain, private key, and
+  client CA files are re-checked on each accepted connection by file
+  size and mtime. When any of them changes, the complete TLS material is
+  re-loaded and validated; on success new connections use the new
+  configuration (existing connections keep the configuration they
+  handshook with), on failure the previous configuration stays active
+  and a warning is printed to stderr and recorded in `tls_info`
+  (`reload_failures`/`last_reload_error`). No restart or `SIGHUP` is
+  needed; there is no signal handler. Reload checks are stat-only
+  (bounded per-connection cost), not a background watcher.
+- **TLS diagnostics**: `limnium --json serve` reports `"tls": true`,
+  `"mtls": <bool>`, and a `"tls_info"` object with `enabled`, `mtls`,
+  `require_client_cert`, `cert_chain_len`, `client_ca_count`,
+  `protocols`, `cipher_suites`, `alpn`, `reloads`, `reload_failures`,
+  and (after a failed reload) `last_reload_error`. The human-readable
+  startup log prints the same summary (chain length, mTLS mode/client CA
+  count, protocols, cipher suites). No certificate subjects, key
+  material, or tokens are included.
 - **Server URL**: `Server::url()` and `limnium --json serve` report
   `https://<addr>` with JSON `"tls": true` when TLS is configured, so
   `limnium agent`, `limnium restore --from`, `limnium target
@@ -446,16 +485,22 @@ limnium --vault /srv/vault serve --bind 0.0.0.0:7878 \
   automatically. Clients verify the certificate against the OS native
   trust store (`rustls-native-certs`) with SNI and hostname/IP checks;
   there is no skip-verify switch. For a private/self-signed CA, install
-  the CA in the OS trust store on every client.
+  the CA in the OS trust store on every client. The library
+  `HttpClient::with_client_auth(cert_pem, key_pem)` adds a client
+  certificate for mTLS endpoints (validated before use); the current
+  CLI flags for `agent`/`restore`/`target` do not yet expose client
+  certificate paths, so use a mTLS-capable reverse proxy or the library
+  API for now.
 - **Plain HTTP stays the default** when neither TLS file is set. A plain
   HTTP client connecting to a TLS port fails the TLS handshake and
   receives no HTTP response; a TLS client that does not trust the
   server's CA fails verification. Each connection keeps the same
   read/write timeouts (120 s), header/body caps, and `Connection: close`
-  behavior in both modes. Client authentication remains the per-host
-  bearer token layer; client certificates (mTLS) are not implemented.
-  Certificate files are loaded at startup (restart to rotate); there is
-  no automatic ACME client.
+  behavior in both modes. Client authentication is the per-host bearer
+  token layer plus mTLS when configured. Automatic ACME issuance
+  remains out of scope (no external ACME client or dependency is used)
+  and there is no OCSP/CRL checking; a reverse proxy remains supported
+  for ACME/OCSP or in front of in-process TLS.
 
 ### Dev/self-signed certificate example
 
@@ -483,9 +528,31 @@ chmod 600 server.key
 
 limnium --vault /srv/vault serve --token laptop=tok-laptop \
   --tls-cert server.pem --tls-key server.key
+
+# 4. Optional mTLS: client CA + client certificate (clientAuth EKU)
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout client-ca.key -out client-ca.pem -days 3650 \
+  -subj "/CN=Limnium Dev Client CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign"
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout client.key -out client.csr -subj "/CN=laptop"
+printf 'extendedKeyUsage=clientAuth\n' > client.ext
+openssl x509 -req -in client.csr -CA client-ca.pem -CAkey client-ca.key \
+  -CAcreateserial -out client.pem -days 365 -extfile client.ext
+chmod 600 client.key
+
+limnium --vault /srv/vault serve --token laptop=tok-laptop \
+  --tls-cert server.pem --tls-key server.key \
+  --tls-client-ca client-ca.pem
 ```
 
-Clients point at the HTTPS URL:
+Clients present the client certificate with `curl --cert client.pem --key
+client.key`, or in Rust with
+`HttpClient::with_client_auth("client.pem", "client.key")`.
+
+Clients point at the HTTPS URL (bearer token plus, for mTLS, a client
+certificate configured in the client library or proxy):
 
 ```sh
 limnium --vault https://localhost:7878 agent --source ~/Documents \
@@ -707,7 +774,11 @@ and reports that it is not available over `--daemon`.
   cost-preview math, failure/resume, and the daemon's scheduled sync.
 - **TLS**: local TLS mocks (`MockS3::start_tls` / `MockWebDav::start_tls`)
   reuse the same mock servers through rustls with a static test CA/leaf
-  fixture (`limnium-core/tests/fixtures/tls`). Tests cover untrusted-CA
+  fixture (`limnium-core/tests/fixtures/tls`; the client-certificate,
+  second client CA, second server certificate, and their keys are
+  generated once with OpenSSL and committed for the local
+  `127.0.0.1` tests only — test-only keys, never production
+  material). Tests cover untrusted-CA
   handshake failure (verification stays on), S3
   list/PUT/HEAD/ranged-GET/full-GET/DELETE and 404 over HTTPS, WebDAV
   MKCOL/PUT/ranged-GET/HEAD/PROPFIND/DELETE and not-found over HTTPS,
@@ -718,7 +789,15 @@ and reports that it is not available over `--daemon`.
   agent push + remote restore + target probe, plain-HTTP rejection on a
   TLS port, untrusted-cert rejection without the test root, and clear
   errors for missing/invalid/mismatched cert/key files, plus CLI
-  flag/`serve.json` smoke tests.
+  flag/`serve.json` smoke tests. mTLS is covered end to end (trusted
+  client certificate succeeds with the bearer token and still gets 401
+  without it; missing and untrusted client certificates fail the
+  handshake, verified through both `HttpClient::with_client_auth` and a
+  raw rustls test client), together with certificate/key reload on file
+  change (new certificate served without restart), client-CA reload
+  (trust anchor rotation), reload-failure fallback to the previous
+  configuration with a recorded warning, and TLS diagnostics in
+  `serve` JSON (`tls`, `mtls`, `tls_info`).
 - **WebDAV**: a std-TCP mock WebDAV server (`MockWebDav` in the same
   common module) speaks Basic auth, `PROPFIND` depth 0/1, `MKCOL`,
   `PUT`, ranged/full `GET`, `HEAD`, `DELETE`, optional `PROPFIND`

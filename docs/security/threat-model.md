@@ -29,8 +29,9 @@ remain before 1.0.
 - **`limnium serve`**: append-only HTTP/1.1 endpoint over a vault
   directory for remote `limnium agent` pushes and ranged restores.
   Plain HTTP by default; optional in-process TLS (`--tls-cert`/
-  `--tls-key`, rustls + pure-Rust RustCrypto provider); bearer tokens
-  per client host.
+  `--tls-key`, rustls + pure-Rust RustCrypto provider) with optional
+  client-certificate mTLS (`--tls-client-ca`), live certificate/key/CA
+  rotation on file change, and bearer tokens per client host.
 - **`limnium agent`**: snapshots a source into a local staging vault
   and pushes new slabs + manifests to a `serve` endpoint.
 - **Providers**: local-directory or HTTP(S) range endpoints declared in
@@ -270,26 +271,42 @@ Secrets in process memory are not locked or zeroized by the product.
   enables in-process TLS (rustls 0.23 with the pure-Rust RustCrypto
   provider) on every route, validating the PEM chain and
   `PKCS#8`/`PKCS#1`/`SEC1` private key (including key/cert match) at
-  startup and advertising `ALPN` `http/1.1`. A TLS reverse proxy
-  (ACME/Let's Encrypt, Tailscale, or the platform web server) may still
-  be used instead or in front. Clients (`limnium agent` / remote
-  restore / target probe) accept both `http://` and `https://`
-  endpoints and verify the certificate in-process against the OS native
-  trust store (`rustls-native-certs`, hostname/IP checked, no
-  skip-verify switch). Tokens and vault bytes travel in cleartext on
-  the wire when plain `http://` is used; use `https://` (in-process or
-  proxy), Tailscale, or a private network.
+  startup and advertising `ALPN` `http/1.1`. Setting `--tls-client-ca`
+  (or `serve.json` `tls_client_ca`) adds optional client-certificate
+  authentication (mTLS) via rustls's `WebPkiClientVerifier` with the
+  PEM CA certificates as trust anchors; with a client CA configured, a
+  valid client certificate is required at the TLS handshake.
+  `--tls-require-client-cert`/`require_client_cert` states the
+  requirement explicitly (implied by the CA; rejected without one). A
+  TLS reverse proxy (ACME/Let's Encrypt, Tailscale, or the platform web
+  server) may still be used instead or in front. Clients (`limnium
+  agent` / remote restore / target probe) accept both `http://` and
+  `https://` endpoints and verify the certificate in-process against
+  the OS native trust store (`rustls-native-certs`, hostname/IP
+  checked, no skip-verify switch); the library
+  `HttpClient::with_client_auth` can present a client certificate for
+  mTLS (current CLI agent/restore flags do not expose client cert
+  paths). Tokens and vault bytes travel in cleartext on the wire when
+  plain `http://` is used; use `https://` (in-process or proxy),
+  Tailscale, or a private network.
 - **TLS configuration and limits.** Certificate/key paths are
   operator-supplied files and are required together; missing,
-  malformed, encrypted, or mismatched files fail startup before the
-  socket binds with errors naming files only (never key material). Keep
+  malformed, encrypted, mismatched files, and invalid/missing client
+  CA files fail startup before the socket binds with errors naming
+  files and reasons only (never key material). Keep
   the private key file owner-only (`0600`); certificate files are
-  loaded once at startup (restart to rotate). mTLS/client certificates
-  are not supported — client authentication remains the bearer token
-  layer. TLS connections share the same 120 s read/write timeouts,
-  header/body caps, and `Connection: close` behavior as plain HTTP; a
-  plain HTTP request sent to a TLS port fails the handshake and gets no
-  HTTP response.
+  public. Certificate/key and client-CA files are re-checked on each
+  accepted connection by size and mtime; a valid change is loaded and
+  swapped in for new connections without restart, while an invalid
+  update keeps the previous configuration active, logs a warning, and
+  is recorded in `tls_info` (`reload_failures` / `last_reload_error`).
+  There is no `SIGHUP` handler, no background watcher, and no OCSP/CRL
+  checking. mTLS (when configured) is an additional gate: bearer tokens
+  remain required on every protected route and `/health` stays
+  unauthenticated behind the handshake. TLS connections share the same
+  120 s read/write timeouts, header/body caps, and `Connection: close`
+  behavior as plain HTTP; a plain HTTP request sent to a TLS port fails
+  the handshake and gets no HTTP response.
 - **Bearer tokens** are configured per client host in
   `<vault>/serve.json` (`hosts` map: name → `{token, quota_bytes}`) or
   via `limnium serve --token name=token[:quota]` (repeatable). Every
@@ -338,8 +355,11 @@ Secrets in process memory are not locked or zeroized by the product.
   attacker (A3) can steal tokens and read/modify traffic. Use
   in-process HTTPS (`--tls-cert`/`--tls-key`), a trusted TLS reverse
   proxy (`https://` is verified by clients), Tailscale, or loopback.
-  In TLS mode the certificate/key pair is static and loaded at startup:
-  no client certificates (mTLS), OCSP stapling, or automatic rotation.
+  In TLS mode certificate/key/client-CA rotation is automatic on file
+  change (size+mtime checked per new connection) and mTLS is available
+  with `--tls-client-ca`, but there is no OCSP stapling/CRL checking,
+  no automatic ACME client, and no verified-client-certificate identity
+  binding beyond the handshake (the bearer token remains required).
 - The HTTP server is a small custom std implementation; fuzzing and
   external review are planned before 1.0. Do not expose it directly to
   the public internet without TLS (in-process or reverse proxy) and
@@ -535,7 +555,8 @@ CI runners.
 - **Loopback by default.** `serve` binds `127.0.0.1:7878` unless
   overridden; `limniumd` uses a local socket/pipe only. Bind `serve` to
   loopback or a private interface, never a public one without TLS
-  (in-process `--tls-cert`/`--tls-key`) and access controls.
+  (in-process `--tls-cert`/`--tls-key`, optionally with
+  `--tls-client-ca` mTLS) and access controls.
 - **Filesystem permissions.**
   - vault directory: `0700` owned by the running user (e.g.
     `~/.limnium`);
@@ -570,7 +591,7 @@ CI runners.
 | Key recovery | No escrow; lost identities lose sealed data | By design; offline identity backups |
 | Key freshness | `vault.key`/`state.json` rollback/replay not authenticated | Offline/immutable key-state backups; future signed state |
 | Daemon IPC | No app-level auth or peer-credential check; same-UID trust | Socket `0600` + `0700` vault dir; never share vault dir across users |
-| `serve` transport | Plain HTTP by default (token/bytes cleartext on wire); optional in-process TLS with static cert/key loaded at startup; no mTLS/OCSP/rotation | Use `--tls-cert`/`--tls-key` (`https://` verified by clients) or TLS proxy/Tailscale/loopback; `0600` key; constant-time token compare |
+| `serve` transport | Plain HTTP by default (token/bytes cleartext on wire); optional in-process TLS with mTLS (`--tls-client-ca`) and size/mtime-triggered cert/key/CA reload | Use `--tls-cert`/`--tls-key`/`--tls-client-ca` (`https://` verified by clients; mTLS adds a handshake gate) or TLS proxy/Tailscale/loopback; `0600` key; constant-time token compare |
 | Provider transport | `serve` supports in-process HTTPS on server and clients; the engine's `http:` locator still speaks plain HTTP; S3/WebDAV/HTTP-provider clients support in-process HTTPS (rustls + pure-Rust RustCrypto provider + OS native trust store) | Use `https://` for `serve` and S3/WebDAV/HTTP providers; TLS proxy for the engine `http:` locator; no secrets in `providers.json` |
 | `serve` authz | Token grants whole served vault within quota; no per-host ACL | Trusted-device model; per-host tokens + quotas; rotate |
 | Provider credentials | References only: `env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT` (and/or a credentials-file path; never values), redacted `Debug`/errors; OS keychain backends on macOS/Linux/Windows with no plaintext fallback; HTTP range has no auth | Out-of-band env/file/keychain with least privilege; never put secrets in `providers.json`; fallback error if the OS keychain is unavailable |

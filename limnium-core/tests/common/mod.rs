@@ -35,6 +35,21 @@ pub const TEST_TLS_CA_DER: &[u8] = include_bytes!("../fixtures/tls/ca.der");
 pub const TEST_TLS_LEAF_DER: &[u8] = include_bytes!("../fixtures/tls/leaf.der");
 pub const TEST_TLS_LEAF_KEY_DER: &[u8] = include_bytes!("../fixtures/tls/leaf-key.der");
 
+/// Static test-only mTLS fixtures (PEM, clientAuth EKU): two client CAs
+/// with one client leaf/key each. Valid 2026-2046; generated once with
+/// OpenSSL for the local `127.0.0.1` tests only (never production keys).
+pub const TEST_TLS_CLIENT_CA_PEM: &str = include_str!("../fixtures/tls/client-ca.pem");
+pub const TEST_TLS_CLIENT_CERT_PEM: &str = include_str!("../fixtures/tls/client.pem");
+pub const TEST_TLS_CLIENT_KEY_PEM: &str = include_str!("../fixtures/tls/client-key.pem");
+pub const TEST_TLS_CLIENT_CA2_PEM: &str = include_str!("../fixtures/tls/client-ca-2.pem");
+pub const TEST_TLS_CLIENT2_CERT_PEM: &str = include_str!("../fixtures/tls/client-2.pem");
+pub const TEST_TLS_CLIENT2_KEY_PEM: &str = include_str!("../fixtures/tls/client-2-key.pem");
+
+/// Second test-only server certificate/key (self-signed EC P-256,
+/// localhost SAN, serverAuth EKU) used to verify certificate rotation.
+pub const TEST_TLS_LEAF2_PEM: &str = include_str!("../fixtures/tls/leaf-2.pem");
+pub const TEST_TLS_LEAF2_KEY_PEM: &str = include_str!("../fixtures/tls/leaf-2-key.pem");
+
 /// Trust the local TLS mock's test CA for subsequent HTTPS clients in
 /// this test process via the doc-hidden root-store hook. Verification
 /// stays enabled; only this test CA is added to the TLS roots.

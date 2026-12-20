@@ -19,9 +19,10 @@ and would not build on Windows. The supported filesystem bridge is
   natively or with a standard OS client.
 - The server is the same std-only HTTP/1.1 listener as `limnium serve`:
   plain HTTP by default, with optional in-process TLS
-  (`--tls-cert`/`--tls-key` or `serve.json` `tls_cert`/`tls_key`) or a
-  TLS reverse proxy in front; stay on loopback/private networks when
-  running plain HTTP.
+  (`--tls-cert`/`--tls-key` or `serve.json` `tls_cert`/`tls_key`,
+  optionally `--tls-client-ca`/`tls_client_ca` for mTLS, with live
+  cert/key/client-CA reload on file change) or a TLS reverse proxy in
+  front; stay on loopback/private networks when running plain HTTP.
 - Every file byte is read through the vault's slab source with
   BLAKE3-verified decodes; only the drops intersecting a ranged read
   are decoded.
@@ -196,8 +197,12 @@ Flags override the corresponding config-file value; `--pause-window`
 
 - `serve.json` (`limnium serve`):
   `{"webdav": true, "tls_cert": "/etc/limnium/server.pem", "tls_key": "/etc/limnium/server.key", "limits": {"upload_bps": 131072, "download_bps": 524288, "burst_bytes": 65536, "pause_windows": [{"start_minute": 1320, "end_minute": 360}]}}`
-  (`tls_cert`/`tls_key` are optional and must be set together; the CLI
-  `--tls-cert`/`--tls-key` flags override them. Pause windows are stored
+  (`tls_cert`/`tls_key` are optional and must be set together; adding
+  `tls_client_ca` enables mTLS client-certificate verification and
+  `require_client_cert` states the requirement explicitly; the CLI
+  `--tls-cert`/`--tls-key`/`--tls-client-ca` flags override them. TLS
+  cert/key/client-CA changes are picked up on the next connection.
+  Pause windows are stored
   as UTC `start_minute`/`end_minute`, minutes since midnight; the CLI
   `--pause-window HH:MM-HH:MM` flag parses the clock form and converts).
 - `daemon.json` (`limniumd`): top-level `limits` object with the same

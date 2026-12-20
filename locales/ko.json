@@ -188,7 +188,7 @@
     "cli.cmd.cat.about": "스냅샷에서 한 파일의 바이트를 stdout으로 씁니다",
     "cli.cmd.diff.about": "두 스냅샷 간 트리 차이: 추가, 제거, 변경",
     "cli.cmd.sync.about": "델타 복원: `--from` → `--to` 변경 사항을 기존 복원된 트리에 적용합니다",
-    "cli.cmd.serve.about": "볼트 디렉터리를 추가 전용 저장소 엔드포인트로 제공합니다 (#30): 범위 GET, chunked/content-length PUT, 매니페스트 CAS, 호스트별 bearer 인증 토큰/할당량/통계. DELETE 엔드포인트 없음 — 유지 관리(prune/delete)는 소유자의 파일 시스템 자격 증명을 사용하는 서버 측 작업이며 클라이언트 자격 증명이 아닙니다. 기본값은 평문 HTTP입니다. 프로세스 내 HTTPS(rustls, 순수 Rust, ALPN http/1.1)를 사용하려면 --tls-cert와 --tls-key를 전달하거나, 리버스 프록시(ACME/Let's Encrypt), Tailscale 또는 플랫폼 웹 서버에서 TLS를 종료하고 루프백/사설 인터페이스에 바인딩하세요",
+    "cli.cmd.serve.about": "볼트 디렉터리를 추가 전용 저장소 엔드포인트로 제공합니다 (#30): 범위 GET, chunked/content-length PUT, 매니페스트 CAS, 호스트별 bearer 인증 토큰/할당량/통계. DELETE 엔드포인트 없음 — 유지 관리(prune/delete)는 소유자의 파일 시스템 자격 증명을 사용하는 서버 측 작업이며 클라이언트 자격 증명이 아닙니다. 기본값은 평문 HTTP입니다. 프로세스 내 HTTPS(rustls, 순수 Rust, ALPN http/1.1)를 사용하려면 --tls-cert와 --tls-key를 전달하고 클라이언트 인증서 인증(mTLS)에는 --tls-client-ca를 추가하거나, 리버스 프록시(ACME/Let's Encrypt), Tailscale 또는 플랫폼 웹 서버에서 TLS를 종료하고 루프백/사설 인터페이스에 바인딩하세요",
     "cli.cmd.agent.about": "소스를 로컬에서 스냅샷하고(스테이징 볼트 = 오프라인 큐) 새 슬래브와 매니페스트를 `limnium serve` 엔드포인트로 푸시합니다 (멱등, 오프라인 내성). 엔드포인트 URL은 전역 `--vault`로 전달하세요",
     "cli.cmd.prune.about": "GFS 보존 정책(또는 `--keep-latest`)에 따라 오래된 스냅샷을 정리합니다",
     "cli.cmd.gc.about": "만료된 톰스톤 슬래브를 삭제합니다 (`--execute` 없으면 미리보기)",
