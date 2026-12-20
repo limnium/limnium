@@ -542,15 +542,21 @@ and reports that it is not available over `--daemon`.
   `--daemon` parity, and scheduled daemon sync after a snapshot.
 - **SFTP**: a std-TCP mock SSH-2/SFTP v3 server (`MockSftp` in
   `limnium-core/tests/common/sftp.rs`) speaks curve25519-sha256,
-  ssh-ed25519 host keys, aes128-ctr + hmac-sha2-256, password and
-  Ed25519 publickey auth, one session channel, and SFTP v3 operations
-  over a temp directory jail with failure injection. Tests cover
-  CRUD/ranges/listing, both auth methods, wrong host key fingerprint /
-  known_hosts failures, credential redaction, bootstrap/test/write
-  probe/layout validation, cloud sync cost preview + uploads +
-  failure/resume/adoption, router placement/routing, restore through
-  the SFTP replica, WORM refusal, CLI add/setup/test/bootstrap/sync/
-  list/restore/remove, daemon IPC provider requests, and CLI
+  Ed25519/ECDSA-P-256/P-384/RSA host keys,
+  AES-128/256-CTR and AES-128/256-GCM ciphers, password, Ed25519/ECDSA/
+  RSA publickey and keyboard-interactive auth, `EXT_INFO`/
+  `server-sig-algs`, one session channel, SFTP v3 operations (including
+  `posix-rename@openssh.com`/`fsync@openssh.com` extensions) over a temp
+  directory jail with failure injection. Tests cover
+  CRUD/ranges/listing, cipher and host-key negotiation, publickey auth
+  for every key type (including bcrypt-encrypted keys), keyboard-
+  interactive prompts, hashed/negated/`@revoked` known_hosts, atomic
+  overwrite and fallback rename, both auth methods, wrong host key
+  fingerprint / known_hosts failures, credential redaction,
+  bootstrap/test/write probe/layout validation, cloud sync cost preview
+  + uploads + failure/resume/adoption, router placement/routing, restore
+  through the SFTP replica, WORM refusal, CLI add/setup/test/bootstrap/
+  sync/list/restore/remove, daemon IPC provider requests, and CLI
   `--daemon` parity.
 - **GUI**: app model tests cover provider form validation/endpoint
   building/round-tripping for every transport including SFTP,
@@ -732,7 +738,9 @@ limnium provider add --id nas \
   --sftp-password-ref env:LIMNIUM_SFTP_PASSWORD \
   --sftp-host-key-fingerprint SHA256:...
 
-# Ed25519 publickey auth (OpenSSH private key, optional passphrase ref)
+# Publickey auth (OpenSSH private key — Ed25519, ECDSA, or RSA; optional
+# passphrase ref); known_hosts may hold plain, wildcard, negated, @revoked,
+# or hashed (|1|salt|hash) entries
 limnium provider setup --id nas \
   --sftp-host nas.lan --sftp-username backup \
   --sftp-prefix /srv/limnium/slabs \
@@ -744,25 +752,39 @@ limnium provider setup --id nas \
 
 - **Pure-Rust protocol subset** (`limnium-core/src/ssh.rs`):
   SSH-2 version exchange, binary packet framing with padding, sequence
-  numbers, bounded packet sizes/timeouts, `KEXINIT` negotiation,
-  `curve25519-sha256` (RFC 8731, plus the `curve25519-sha256@libssh.org`
-  alias) key exchange + exchange hash, `ssh-ed25519` host keys, cipher
-  `aes128-ctr` + MAC `hmac-sha2-256` with RFC 4253 key derivation,
-  `NEWKEYS`, `EXT_INFO` tolerance, `SERVICE_REQUEST ssh-userauth`,
-  `USERAUTH_REQUEST` `password` and `publickey` (Ed25519), a single
-  `session` channel with `sftp` subsystem, and bounded channel
-  window/`WINDOW_ADJUST` handling. Algorithms outside this set are
-  refused at negotiation.
-- **Host-key verification is fail closed.** Configure
-  `host_key_fingerprint` (`SHA256:<unpadded base64>` of the host key
-  blob, as printed by `ssh-keygen -lf host_key.pub -E sha256`) and/or
+  numbers, bounded packet sizes/timeouts, `KEXINIT` negotiation (client
+  preference order), `curve25519-sha256` (RFC 8731, plus the
+  `curve25519-sha256@libssh.org` alias) key exchange + exchange hash,
+  RFC 8308 `EXT_INFO` parsing (`server-sig-algs` drives RSA signature
+  algorithm choice), `NEWKEYS`, `SERVICE_REQUEST ssh-userauth`, and a
+  single `session` channel with the `sftp` subsystem plus bounded
+  channel window/`WINDOW_ADJUST` handling. Algorithms outside this set
+  are refused at negotiation.
+- **Ciphers/MACs**: `aes256-gcm@openssh.com` and
+  `aes128-gcm@openssh.com` (RFC 5647 AEAD: 4-byte packet length as AAD,
+  12-byte nonce = 4-byte fixed field + 8-byte invocation counter,
+  16-byte tag, no separate MAC), and `aes256-ctr`/`aes128-ctr` with
+  `hmac-sha2-256` (RFC 4253 key derivation). The client offers them in
+  that order and both directions negotiate independently from the
+  KEXINIT lists; CTR and AEAD packet lengths/paddings are bounded and
+  AEAD tag/AAD tampering is rejected.
+- **Host keys**: `ssh-ed25519`, `ecdsa-sha2-nistp256`,
+  `ecdsa-sha2-nistp384`, `rsa-sha2-512`, and `rsa-sha2-256` (SHA-2 RSA
+  host signatures; legacy `ssh-rsa` SHA-1 signatures are refused). The
+  server's signature over the exchange hash is always verified with the
+  negotiated algorithm. Configure `host_key_fingerprint`
+  (`SHA256:<unpadded base64>` of the host key blob over any supported
+  key type, as printed by `ssh-keygen -lf host_key.pub -E sha256`) and/or
   `known_hosts_ref` (`env:VAR` or `file:PATH` containing OpenSSH
-  known_hosts lines for the host / `[host]:port`). Both are verified
-  when present; the server's `ssh-ed25519` signature over the exchange
-  hash is always verified. The transport refuses to validate without a
-  fingerprint or known_hosts reference — **there is no trust-on-first-
-  use mode**; provision the fingerprint out of band. Hashed known_hosts
-  entries (`|1|...`) are not supported.
+  known_hosts lines for the host / `[host]:port`). known_hosts entries
+  may be plain, wildcard (`*`/`?`), comma-separated, negated (`!host`),
+  `@revoked` (always fails verification), or hashed (`|1|salt|hash`
+  HMAC-SHA1 entries); comments and trailing fields are ignored and
+  `@cert-authority`/unsupported key-type lines are skipped. Both a
+  fingerprint and known_hosts entries are enforced when present. The
+  transport refuses to validate without a fingerprint or known_hosts
+  reference — **there is no trust-on-first-use mode**; provision the
+  fingerprint or known_hosts out of band.
 - **Credentials are references only.** `providers.json` stores
   `password_ref`, `key_ref`, `key_passphrase_ref`, and `known_hosts_ref`
   as `env:VAR` or `file:PATH` references — raw values are rejected by
@@ -770,9 +792,18 @@ limnium provider setup --id nas \
   `"password"` key fails deserialization). Values resolve in memory at
   connection time, `Debug` output for resolved auth/transport is
   redacted, and errors name variables/paths, never secrets. OpenSSH
-  Ed25519 private keys are supported unencrypted or passphrase-protected
-  (`bcrypt` KDF with `aes128-ctr`/`aes256-ctr` via pure-Rust
-  `bcrypt-pbkdf`); only single-key `ssh-ed25519` files are accepted.
+  private keys (`openssh-key-v1`) are supported for `ssh-ed25519`,
+  `ecdsa-sha2-nistp256`/`nistp384`, and `ssh-rsa` (SHA-2 signatures),
+  unencrypted or passphrase-protected (`bcrypt` KDF with
+  `aes128-ctr`/`aes256-ctr` via pure-Rust `bcrypt-pbkdf`); only
+  single-key files are accepted.
+- **Authentication**: `publickey` (Ed25519, ECDSA P-256/P-384, and RSA
+  with `rsa-sha2-256`/`rsa-sha2-512`; RSA algorithm chosen from
+  `server-sig-algs` when advertised, defaulting to `rsa-sha2-256`),
+  `password`, and `keyboard-interactive` (when offered by the server,
+  every prompt is answered with the configured `password_ref`; plain
+  password auth is attempted first and keyboard-interactive is used as
+  a fallback). `none` auth is not used.
 - **Configuration**: `providers.json` stores
   `"transport": {"sftp": {"host": "nas.lan", "port": 22,
   "username": "backup", "password_ref": "env:…"|null,
@@ -782,12 +813,18 @@ limnium provider setup --id nas \
   "retry_delay_ms": 200}}`. Prefixes are POSIX paths (absolute or
   relative; empty means the SSH user's home); object names stay flat and
   `..`/backslash/control-character traversal is rejected.
-- **Operations** (`limnium-core/src/sftp.rs`): SFTP v3 `INIT`/`VERSION`,
-  `REALPATH`, `OPEN`/`READ`/`WRITE`/`CLOSE`, `STAT`/`LSTAT`,
-  `OPENDIR`/`READDIR`/`CLOSE`, `REMOVE`, `MKDIR`/`RMDIR`, and `RENAME`.
-  Whole/ranged GET reads chunks of at most 32 KiB; PUT writes chunks of
-  at most 32 KiB and truncates existing files; listing filters `.`/`..`
-  and non-file entries and is sorted deterministically by name.
+- **Operations** (`limnium-core/src/sftp.rs`): SFTP v3 `INIT`/`VERSION`
+  (parsing server extensions), `REALPATH`, `OPEN`/`READ`/`WRITE`/`CLOSE`,
+  `STAT`/`LSTAT`, `OPENDIR`/`READDIR`/`CLOSE`, `REMOVE`, `MKDIR`/`RMDIR`,
+  `RENAME`, and `EXTENDED` (`posix-rename@openssh.com`,
+  `fsync@openssh.com`). Whole/ranged GET reads chunks of at most 32 KiB;
+  PUT writes chunks of at most 32 KiB to a hidden `.limnium-tmp-*`
+  sibling, calls `fsync@openssh.com` when advertised, and commits with
+  `posix-rename@openssh.com` (atomic overwrite) when advertised, falling
+  back to v3 `RENAME` (removing an existing destination first). Temp
+  files are cleaned on failure and hidden from listings; listing filters
+  `.`/`..`, temp files, and non-file entries and is sorted
+  deterministically by name.
 - **Bootstrap**: `provider bootstrap` lists the remote root; when it is
   missing and `--create-bucket` is given, the root path (and parents) is
   created segment-by-segment with idempotent `MKDIR`. The same
@@ -805,22 +842,35 @@ limnium provider setup --id nas \
   upload slab objects only. Object Lock / WORM is refused for SFTP
   providers with an explicit `PolicyRefused` error (SFTP v3 has no
   Object Lock API).
-- **Limitations**: SSH-2 only; `curve25519-sha256` KEX,
-  `ssh-ed25519` host keys, `aes128-ctr` + `hmac-sha2-256`, and Ed25519
-  publickey or password auth only — RSA/ECDSA host or user keys,
-  OpenSSH certificates, ssh-agent, `ProxyJump`, keyboard-interactive
-  auth, and hashed known_hosts entries are not supported. Host keys are
-  never auto-trusted (configure a fingerprint or known_hosts reference).
+- **Limitations**: SSH-2 only; `curve25519-sha256` KEX only;
+  `aes256-gcm@openssh.com`/`aes128-gcm@openssh.com`/`aes256-ctr`/
+  `aes128-ctr` + `hmac-sha2-256` only (no `chacha20-poly1305@openssh.com`,
+  AES-CBC, or compression); OpenSSH certificates, ssh-agent,
+  `ProxyCommand`/`ProxyJump` (no subprocesses in product paths; nested
+  direct-tcpip tunnelling is not implemented), `~/.ssh/config` parsing,
+  DSA/`ssh-dss` keys, and legacy `ssh-rsa` SHA-1 host-key signatures
+  (refused by default) are not supported. Host keys are never
+  auto-trusted (configure a fingerprint or known_hosts reference).
 - **Tests**: pure unit tests cover SSH packet framing/padding/sequence/
-  MAC tamper detection, RFC 4253 key-derivation reference vectors,
-  OpenSSH key parsing (encrypted and unencrypted), known_hosts
-  verification, credential redaction, SFTP packet encode/decode, status
-  mapping, attrs/name parsing bounds, and path safety; integration tests
-  use a local loopback mock SSH/SFTP server (`MockSftp` in
-  `limnium-core/tests/common/mod.rs`) to exercise CRUD/ranges/listing,
-  password and publickey auth, host-key failure, retries, bootstrap/test
-  probes, cloud sync/resume/restore, router placement/routing, and WORM
-  refusal. No real network hosts or credentials are used.
+  MAC and AEAD (GCM tag/AAD) tamper detection, AES-256-CTR and AES-GCM
+  round-trips, RFC 4253 key-derivation reference vectors and
+  cipher-specific KDF lengths, OpenSSH key parsing (Ed25519, ECDSA
+  P-256/P-384, RSA; encrypted and unencrypted), ECDSA/RSA host-key
+  signature verification and legacy `ssh-rsa` refusal, known_hosts
+  verification (ECDSA/RSA, wildcard, negation, `@revoked`, hashed
+  `|1|` entries), credential redaction, SFTP packet encode/decode,
+  status mapping, attrs/name parsing bounds, and path safety;
+  integration tests use a local loopback mock SSH/SFTP server
+  (`MockSftp` in `limnium-core/tests/common/mod.rs`) that speaks
+  AES-128/256-CTR and AES-128/256-GCM, Ed25519/ECDSA-P-256/P-384/RSA
+  host keys, password/Ed25519/ECDSA/RSA publickey and
+  keyboard-interactive auth, `EXT_INFO`/`server-sig-algs`, and the
+  `posix-rename@openssh.com`/`fsync@openssh.com` SFTP extensions to
+  exercise cipher and host-key negotiation, all publickey key types
+  (including encrypted), hashed known_hosts, atomic overwrite and
+  fallback rename, CRUD/ranges/listing, retries, bootstrap/test probes,
+  cloud sync/resume/restore, router placement/routing, and WORM refusal.
+  No real network hosts or credentials are used.
 
 ### Consumer/object backends beyond S3 (#105) — status
 

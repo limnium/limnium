@@ -9819,13 +9819,13 @@ impl LimniumApp {
                 let password_ref = self.provider_text_field(
                     cx,
                     ProviderField::SftpPasswordRef,
-                    "Password reference (env:VAR or file:PATH)",
+                    "Password reference (env:VAR or file:PATH; also answers keyboard-interactive)",
                     "env:LIMNIUM_SFTP_PASSWORD",
                 );
                 let key_ref = self.provider_text_field(
                     cx,
                     ProviderField::SftpKeyRef,
-                    "Private key reference (env:VAR or file:PATH)",
+                    "Private key reference (Ed25519/ECDSA/RSA; env:VAR or file:PATH)",
                     "file:/home/me/.ssh/id_ed25519",
                 );
                 let passphrase_ref = self.provider_text_field(
@@ -9837,13 +9837,13 @@ impl LimniumApp {
                 let fingerprint = self.provider_text_field(
                     cx,
                     ProviderField::SftpHostKeyFingerprint,
-                    "Host key fingerprint (SHA256:...)",
+                    "Host key fingerprint (SHA256:...; any key type)",
                     "SHA256:...",
                 );
                 let known_hosts = self.provider_text_field(
                     cx,
                     ProviderField::SftpKnownHostsRef,
-                    "known_hosts reference (env:VAR or file:PATH)",
+                    "known_hosts reference (plain or hashed; env:VAR or file:PATH)",
                     "file:/home/me/.ssh/known_hosts",
                 );
                 form_rows.push(

@@ -759,15 +759,17 @@ pub struct ProviderForm {
     /// SFTP user name.
     pub sftp_username: String,
     /// SFTP password reference (`env:VAR` or `file:PATH`), never a raw
-    /// password.
+    /// password. Also answers keyboard-interactive prompts when offered.
     pub sftp_password_ref: String,
-    /// SFTP Ed25519 private key reference (`env:VAR` or `file:PATH`).
+    /// SFTP private key reference (`env:VAR` or `file:PATH`):
+    /// `ssh-ed25519`, `ecdsa-sha2-nistp256`/`nistp384`, or `ssh-rsa`.
     pub sftp_key_ref: String,
     /// SFTP private key passphrase reference (`env:VAR` or `file:PATH`).
     pub sftp_key_passphrase_ref: String,
-    /// Expected SFTP host key fingerprint (`SHA256:<base64>`).
+    /// Expected SFTP host key fingerprint (`SHA256:<base64>`, any key type).
     pub sftp_host_key_fingerprint: String,
-    /// SFTP `known_hosts` reference (`env:VAR` or `file:PATH`).
+    /// SFTP `known_hosts` reference (`env:VAR` or `file:PATH`; plain or
+    /// hashed `|1|...` entries, wildcards, negation, `@revoked`).
     pub sftp_known_hosts_ref: String,
     pub latency_ms: String,
     /// `default` (empty), `hot`, `warm`, or `cold`.
