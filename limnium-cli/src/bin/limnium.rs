@@ -4221,10 +4221,10 @@ fn ai_daemon_request(action: &AiAction) -> Result<Request, String> {
                     limnium_core::target::file_token_ref(file)
                         .map_err(|error| error_line(&error.to_string()))?,
                 )
-            } else if let Some(reference) = key_ref {
-                Some(reference.trim().to_string())
             } else {
-                None
+                key_ref
+                    .as_ref()
+                    .map(|reference| reference.trim().to_string())
             };
             let allow_insecure = if *allow_insecure_http {
                 Some(true)
