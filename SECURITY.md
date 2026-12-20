@@ -108,8 +108,13 @@ vulnerability or is out of scope, we will explain why.
   directory should be private to the user (`0700`).
 - **`limnium serve` / agent**: HTTP/1.1 with per-client bearer tokens
   (constant-time comparison, required on every route except `/health`),
-  append-only semantics, and per-host byte quotas. There is **no TLS
-  in-process**: bind to loopback/private networks or terminate TLS in a
+  append-only semantics, and per-host byte quotas. Optional in-process
+  TLS (`--tls-cert`/`--tls-key`, rustls + pure-Rust RustCrypto
+  provider) wraps every route; `--tls-client-ca` adds client-certificate
+  (mTLS) verification at the handshake, and certificate/key/client-CA
+  files are reloaded on change without restart (invalid updates keep
+  the previous configuration and log a warning). Plain HTTP remains the
+  default: bind to loopback/private networks or terminate TLS in a
   reverse proxy.
 - **Supply chain**: pinned lockfile, license boundary (`cargo-deny`), CI
   on three OSes plus MSRV, `unsafe` denied with audited targeted
@@ -124,7 +129,9 @@ vulnerability or is out of scope, we will explain why.
   configured features (`serve`, `agent` / remote restore, HTTP provider
   endpoints).
 - `serve` binds `127.0.0.1:7878` by default; keep it on loopback or a
-  private interface, and put TLS in front for any untrusted network.
+  private interface, and use in-process TLS (`--tls-cert`/`--tls-key`,
+  optionally `--tls-client-ca` for mTLS) or a TLS reverse proxy for any
+  untrusted network.
 - Run `limniumd` as the logged-in user (never root) and keep the vault,
   key, and identity files in private directories.
 - Configure manifest signing (`--signing-key`) and keep the signing key

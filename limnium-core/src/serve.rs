@@ -39,12 +39,20 @@
 //! CLI) wraps every accepted connection in `rustls` 0.23 with the
 //! pure-Rust `RustCrypto` provider (`rustls-rustcrypto`), loading a PEM
 //! certificate chain and a `PKCS#8`/`PKCS#1`/`SEC1` private key from those
-//! files and advertising `ALPN` `http/1.1`. The HTTP/1.1 request/response
-//! handling is unchanged, and each connection keeps the same read/write
-//! timeouts and body/header limits. A reverse proxy may still be used
-//! instead (or in front): the server accepts only plain HTTP unless TLS
-//! is configured. Client certificates (mTLS) are not supported; client
-//! authentication remains the bearer token layer.
+//! files and advertising `ALPN` `http/1.1`. Setting `tls_client_ca`
+//! (`--tls-client-ca <pem>`) additionally enables client-certificate
+//! authentication (mTLS) through `rustls`'s `WebPkiClientVerifier`; a
+//! valid certificate signed by one of the configured client CAs is then
+//! required at the TLS handshake. The HTTP/1.1 request/response handling
+//! is unchanged, and each connection keeps the same read/write timeouts
+//! and body/header limits; bearer tokens remain required on every
+//! protected route (mTLS is an additional gate, never a replacement).
+//! Certificate/key/client-CA files are re-checked on each accepted
+//! connection by size and mtime; a newer set is validated and swapped in
+//! without restart, and an invalid update is logged as a warning while
+//! the previous configuration stays active. A reverse proxy may still be
+//! used instead (or in front): the server accepts only plain HTTP unless
+//! TLS is configured.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -67,6 +75,8 @@ use crate::http::read_chunked_body;
 use crate::ratelimit::{RateLimitConfig, RateLimiter, TransferDirection};
 use crate::vault::{now_ms, parse_manifest, SnapshotEntry};
 use crate::webdav::{DavResponse, WebDavBridge};
+
+pub use crate::tls::TlsInfo;
 
 /// Config file inside the vault directory.
 pub const SERVE_CONFIG_FILE: &str = "serve.json";
@@ -110,6 +120,18 @@ pub struct ServeConfig {
     /// directory).
     #[serde(default)]
     pub tls_key: Option<PathBuf>,
+    /// PEM file holding one or more CA certificates trusted for client
+    /// certificates (mTLS). When set, the TLS listener requests and
+    /// verifies a client certificate and requires a valid certificate
+    /// signed by one of these CAs. Requires `tls_cert`/`tls_key`.
+    #[serde(default)]
+    pub tls_client_ca: Option<PathBuf>,
+    /// Explicitly require a client certificate. A configured
+    /// `tls_client_ca` already implies this requirement; the flag is
+    /// accepted for clarity and CLI parity and is rejected without a
+    /// client CA.
+    #[serde(default)]
+    pub require_client_cert: bool,
 }
 
 /// One client host: bearer token plus optional byte quota.
@@ -199,6 +221,19 @@ impl ServeConfig {
     pub fn tls_enabled(&self) -> bool {
         self.tls_cert.is_some() || self.tls_key.is_some()
     }
+
+    /// Whether client-certificate authentication (mTLS) is configured.
+    #[must_use]
+    pub fn mtls_enabled(&self) -> bool {
+        self.tls_client_ca.is_some()
+    }
+
+    /// Whether the TLS handshake requires a valid client certificate.
+    /// A configured `tls_client_ca` always requires one.
+    #[must_use]
+    pub fn client_cert_required(&self) -> bool {
+        self.tls_client_ca.is_some()
+    }
 }
 
 /// Per-host server statistics (persisted in `serve-stats.json`).
@@ -274,6 +309,7 @@ pub struct LocateReply {
 pub struct Server {
     addr: SocketAddr,
     tls: bool,
+    ctx: Arc<ServerCtx>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -283,17 +319,19 @@ impl Server {
     ///
     /// When `config.tls_cert` and `config.tls_key` are both set, the
     /// listener speaks HTTPS (in-process TLS) and [`Server::url`]
-    /// reports an `https://` URL; otherwise it is plain HTTP.
+    /// reports an `https://` URL; otherwise it is plain HTTP. When
+    /// `config.tls_client_ca` is set, client-certificate verification
+    /// (mTLS) is required at the TLS handshake.
     ///
     /// # Errors
     ///
-    /// Propagates TLS certificate/key load and validation errors,
-    /// bind, vault setup, and persistence errors. TLS errors are
+    /// Propagates TLS certificate/key/client-CA load and validation
+    /// errors, bind, vault setup, and persistence errors. TLS errors are
     /// returned before the socket is bound or the vault is touched.
     pub fn start(vault_dir: &Path, bind: &str, config: ServeConfig) -> Result<Self> {
-        let tls_config = load_tls_config(&config)?;
-        let tls = tls_config.is_some();
-        let ctx = Arc::new(ServerCtx::load(vault_dir, config, tls_config)?);
+        let tls_runtime = load_tls_runtime(&config)?;
+        let tls = tls_runtime.is_some();
+        let ctx = Arc::new(ServerCtx::load(vault_dir, config, tls_runtime)?);
         let listener = TcpListener::bind(bind)
             .map_err(|e| VaultError::Corrupt(format!("cannot bind {bind}: {e}")))?;
         let addr = listener
@@ -308,6 +346,7 @@ impl Server {
         Ok(Self {
             addr,
             tls,
+            ctx,
             stop,
             thread: Some(thread),
         })
@@ -323,6 +362,14 @@ impl Server {
     #[must_use]
     pub fn is_tls(&self) -> bool {
         self.tls
+    }
+
+    /// Current TLS configuration summary (protocols, cipher suites,
+    /// certificate chain length, mTLS status, reload counters). Returns
+    /// the disabled default for a plain-HTTP server.
+    #[must_use]
+    pub fn tls_info(&self) -> TlsInfo {
+        self.ctx.tls_info()
     }
 
     /// The endpoint URL for clients (`https://` when TLS is enabled).
@@ -358,10 +405,33 @@ impl Drop for Server {
     }
 }
 
-fn load_tls_config(config: &ServeConfig) -> Result<Option<Arc<rustls::ServerConfig>>> {
+fn load_tls_runtime(config: &ServeConfig) -> Result<Option<Arc<TlsRuntime>>> {
+    if config.require_client_cert && config.tls_client_ca.is_none() {
+        return Err(VaultError::Corrupt(format!(
+            "require_client_cert is enabled without tls_client_ca: set tls_client_ca in {SERVE_CONFIG_FILE} or pass --tls-client-ca <pem>"
+        )));
+    }
     match (&config.tls_cert, &config.tls_key) {
-        (None, None) => Ok(None),
-        (Some(cert), Some(key)) => Ok(Some(crate::tls::load_server_config(cert, key)?)),
+        (None, None) => {
+            if let Some(ca) = &config.tls_client_ca {
+                return Err(VaultError::Corrupt(format!(
+                    "TLS client CA {} is configured without TLS: set tls_cert and tls_key in {SERVE_CONFIG_FILE} or pass --tls-cert/--tls-key",
+                    ca.display()
+                )));
+            }
+            Ok(None)
+        }
+        (Some(cert), Some(key)) => {
+            let source = TlsSource {
+                cert_path: cert.clone(),
+                key_path: key.clone(),
+                client_ca_path: config.tls_client_ca.clone(),
+                require_client_cert: config.client_cert_required(),
+            };
+            let stamp = source.stamp();
+            let loaded = source.load()?;
+            Ok(Some(Arc::new(TlsRuntime::new(source, loaded, stamp))))
+        }
         (Some(cert), None) => Err(VaultError::Corrupt(format!(
             "TLS certificate {} is configured without a private key: set tls_key in {SERVE_CONFIG_FILE} or pass --tls-key <pem>",
             cert.display()
@@ -370,6 +440,128 @@ fn load_tls_config(config: &ServeConfig) -> Result<Option<Arc<rustls::ServerConf
             "TLS private key {} is configured without a certificate: set tls_cert in {SERVE_CONFIG_FILE} or pass --tls-cert <pem>",
             key.display()
         ))),
+    }
+}
+
+/// File paths that make up the TLS listener configuration.
+struct TlsSource {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    client_ca_path: Option<PathBuf>,
+    require_client_cert: bool,
+}
+
+impl TlsSource {
+    fn load(&self) -> Result<crate::tls::LoadedServerTls> {
+        crate::tls::load_server_config(
+            &self.cert_path,
+            &self.key_path,
+            self.client_ca_path.as_deref(),
+            self.require_client_cert,
+        )
+    }
+
+    fn stamp(&self) -> TlsSourceStamp {
+        TlsSourceStamp {
+            cert: file_stamp(&self.cert_path),
+            key: file_stamp(&self.key_path),
+            client_ca: self.client_ca_path.as_deref().and_then(file_stamp),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TlsSourceStamp {
+    cert: Option<FileStamp>,
+    key: Option<FileStamp>,
+    client_ca: Option<FileStamp>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+/// TLS listener state with live reload on certificate/key/client-CA
+/// file changes (size or mtime). `current_config` is called on each
+/// accepted connection; a changed stamp triggers a full re-load and
+/// validation, swapping in the new `ServerConfig` only on success.
+struct TlsRuntime {
+    source: TlsSource,
+    state: Mutex<TlsRuntimeState>,
+}
+
+struct TlsRuntimeState {
+    config: Arc<rustls::ServerConfig>,
+    info: TlsInfo,
+    stamp: TlsSourceStamp,
+    reloads: u64,
+    reload_failures: u64,
+    last_reload_error: Option<String>,
+}
+
+impl TlsRuntime {
+    fn new(source: TlsSource, loaded: crate::tls::LoadedServerTls, stamp: TlsSourceStamp) -> Self {
+        Self {
+            source,
+            state: Mutex::new(TlsRuntimeState {
+                config: loaded.config,
+                info: loaded.info,
+                stamp,
+                reloads: 0,
+                reload_failures: 0,
+                last_reload_error: None,
+            }),
+        }
+    }
+
+    fn current_config(&self) -> Arc<rustls::ServerConfig> {
+        let stamp = self.source.stamp();
+        {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.stamp == stamp {
+                return Arc::clone(&state.config);
+            }
+        }
+        let loaded = self.source.load();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match loaded {
+            Ok(loaded) => {
+                state.config = loaded.config;
+                state.info = loaded.info;
+                state.stamp = stamp;
+                state.reloads = state.reloads.saturating_add(1);
+                state.last_reload_error = None;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                eprintln!(
+                    "warning: TLS certificate reload failed (keeping previous configuration): {message}"
+                );
+                state.stamp = stamp;
+                state.reload_failures = state.reload_failures.saturating_add(1);
+                state.last_reload_error = Some(message);
+            }
+        }
+        Arc::clone(&state.config)
+    }
+
+    fn info(&self) -> TlsInfo {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut info = state.info.clone();
+        info.reloads = state.reloads;
+        info.reload_failures = state.reload_failures;
+        info.last_reload_error.clone_from(&state.last_reload_error);
+        info
     }
 }
 
@@ -394,17 +586,15 @@ fn accept_loop(listener: &TcpListener, ctx: &Arc<ServerCtx>, stop: &AtomicBool) 
         match stream {
             Ok(stream) => {
                 let ctx = Arc::clone(ctx);
-                match ctx.tls.clone() {
-                    Some(tls_config) => {
-                        thread::spawn(move || {
-                            let _ = handle_tls_connection(stream, tls_config, &ctx);
-                        });
-                    }
-                    None => {
-                        thread::spawn(move || {
-                            let _ = handle_plain_connection(stream, &ctx);
-                        });
-                    }
+                if let Some(tls_runtime) = ctx.tls.clone() {
+                    let tls_config = tls_runtime.current_config();
+                    thread::spawn(move || {
+                        let _ = handle_tls_connection(stream, tls_config, &ctx);
+                    });
+                } else {
+                    thread::spawn(move || {
+                        let _ = handle_plain_connection(stream, &ctx);
+                    });
                 }
             }
             Err(_) => break,
@@ -419,8 +609,8 @@ struct ServerCtx {
     state: Mutex<State>,
     limiter: Arc<RateLimiter>,
     webdav: Option<WebDavBridge>,
-    /// Server TLS configuration when in-process HTTPS is enabled.
-    tls: Option<Arc<rustls::ServerConfig>>,
+    /// TLS listener runtime when in-process HTTPS is enabled.
+    tls: Option<Arc<TlsRuntime>>,
 }
 
 struct State {
@@ -461,11 +651,7 @@ struct LocalCatalog {
 }
 
 impl ServerCtx {
-    fn load(
-        vault_dir: &Path,
-        config: ServeConfig,
-        tls: Option<Arc<rustls::ServerConfig>>,
-    ) -> Result<Self> {
+    fn load(vault_dir: &Path, config: ServeConfig, tls: Option<Arc<TlsRuntime>>) -> Result<Self> {
         fs::create_dir_all(vault_dir)?;
         let manifests_dir = vault_dir.join("snapshots");
         fs::create_dir_all(&manifests_dir)?;
@@ -504,6 +690,16 @@ impl ServerCtx {
             persist_local_catalog(vault_dir, &guard.catalog)?;
         }
         Ok(ctx)
+    }
+
+    fn tls_info(&self) -> TlsInfo {
+        self.tls
+            .as_ref()
+            .map_or_else(TlsInfo::default, |tls| tls.info())
+    }
+
+    fn client_cert_required(&self) -> bool {
+        self.config.client_cert_required()
     }
 }
 
@@ -841,6 +1037,15 @@ fn handle_tls_connection(
     // port (or an unsupported ALPN offer) fails here; the socket
     // timeouts bound the handshake exactly like a request.
     tls.conn.complete_io(&mut tls.sock)?;
+    // Defense in depth for the mTLS gate: rustls's client verifier
+    // already rejects anonymous clients when client authentication is
+    // mandatory, so this only fires if that policy were ever bypassed.
+    if ctx.client_cert_required() && tls.conn.peer_certificates().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "TLS client certificate required",
+        ));
+    }
     let outcome = handle_http_stream(&mut tls, ctx);
     tls.conn.send_close_notify();
     while tls.conn.wants_write() {
@@ -1879,18 +2084,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("dir");
         assert!(!ServeConfig::default().tls_enabled(), "plain HTTP default");
+        assert!(
+            !ServeConfig::default().mtls_enabled(),
+            "mTLS off by default"
+        );
+        assert!(
+            !ServeConfig::default().client_cert_required(),
+            "client certificates not required by default"
+        );
 
         let config = ServeConfig {
             tls_cert: Some(PathBuf::from("/etc/limnium/server.pem")),
             tls_key: Some(PathBuf::from("/etc/limnium/server-key.pem")),
+            tls_client_ca: Some(PathBuf::from("/etc/limnium/client-ca.pem")),
+            require_client_cert: true,
             ..ServeConfig::default()
         };
         assert!(config.tls_enabled(), "TLS configured");
+        assert!(config.mtls_enabled(), "mTLS configured");
+        assert!(config.client_cert_required(), "client cert required");
         config.save(&dir).expect("save config");
         let loaded = ServeConfig::load(&dir).expect("load config");
         assert_eq!(loaded.tls_cert, config.tls_cert);
         assert_eq!(loaded.tls_key, config.tls_key);
+        assert_eq!(loaded.tls_client_ca, config.tls_client_ca);
+        assert!(loaded.require_client_cert, "require_client_cert roundtrips");
         assert!(loaded.tls_enabled());
+        assert!(loaded.mtls_enabled());
 
         // Existing serve.json files without TLS fields still load as
         // plain HTTP.
@@ -1898,7 +2118,16 @@ mod tests {
         let legacy = ServeConfig::load(&dir).expect("load legacy config");
         assert!(legacy.tls_cert.is_none(), "tls_cert defaults to None");
         assert!(legacy.tls_key.is_none(), "tls_key defaults to None");
+        assert!(
+            legacy.tls_client_ca.is_none(),
+            "tls_client_ca defaults to None"
+        );
+        assert!(
+            !legacy.require_client_cert,
+            "require_client_cert defaults to false"
+        );
         assert!(!legacy.tls_enabled(), "legacy config is plain HTTP");
+        assert!(!legacy.mtls_enabled(), "legacy config has mTLS off");
         let _ = fs::remove_dir_all(&dir);
     }
 }

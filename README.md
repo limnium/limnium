@@ -665,11 +665,20 @@ manifests, health, and `/dav/` — serves HTTPS with rustls 0.23 + the
 pure-Rust RustCrypto provider (`rustls-rustcrypto`), `ALPN` `http/1.1`,
 and startup validation of the PEM certificate chain and
 `PKCS#8`/`PKCS#1`/`SEC1` private key (including key/cert match; keep the
-key `0600`). Plain HTTP remains the default. `limnium agent`, remote
+key `0600`). Add `--tls-client-ca <client-ca.pem>` (or `tls_client_ca`
+in `serve.json`) to require client certificates signed by those CAs
+(mTLS); bearer tokens remain required on every protected route.
+Certificate, key, and client-CA files are re-checked by size/mtime on
+each accepted connection and swapped in without restart (an invalid
+update logs a warning and keeps the previous configuration). `limnium
+--json serve` reports `tls`, `mtls`, and a `tls_info` summary (chain
+length, client CA count, protocols, cipher suites, ALPN, reload
+counters). Plain HTTP remains the default. `limnium agent`, remote
 restore (`--from https://…`), and target pairing verify `https://`
 certificates against the OS native trust store with no skip-verify
-switch; `https://` also works through a reverse proxy. Details and a
-dev-cert recipe:
+switch; `https://` also works through a reverse proxy, and library
+clients can present a client certificate via
+`HttpClient::with_client_auth`. Details and a dev-cert recipe:
 [`docs/providers.md`](docs/providers.md#serve-tls-in-process-https-30).
 
 Bandwidth limits and UTC pause windows apply to `serve` (request bodies

@@ -7,11 +7,14 @@
 //! provider (`rustls-rustcrypto`), verifying the server certificate
 //! against the OS native trust store (`rustls-native-certs`) with the endpoint
 //! host as the TLS server name (SNI). There is no insecure-skip-verify
-//! switch.
+//! switch. Clients that must present a certificate to an mTLS `serve`
+//! endpoint use [`HttpClient::with_client_auth`] (PEM certificate chain
+//! plus matching private key, validated before use).
 
 use std::fmt::{self, Write as _};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -226,7 +229,7 @@ static EXTRA_TLS_ROOTS: Mutex<Vec<CertificateDer<'static>>> = Mutex::new(Vec::ne
 /// extra anchors. Cleared whenever an extra anchor is installed.
 static TLS_CONFIG_CACHE: Mutex<Option<Arc<ClientConfig>>> = Mutex::new(None);
 
-fn build_tls_config(extra: &[CertificateDer<'static>]) -> Result<Arc<ClientConfig>> {
+fn build_root_store(extra: &[CertificateDer<'static>]) -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
     let (added, _invalid) = roots.add_parsable_certificates(native.certs);
@@ -241,6 +244,11 @@ fn build_tls_config(extra: &[CertificateDer<'static>]) -> Result<Arc<ClientConfi
             VaultError::Corrupt(format!("invalid extra TLS root certificate: {error}"))
         })?;
     }
+    Ok(roots)
+}
+
+fn build_tls_config(extra: &[CertificateDer<'static>]) -> Result<Arc<ClientConfig>> {
+    let roots = build_root_store(extra)?;
     let provider = rustls_rustcrypto::provider();
     let config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
@@ -389,6 +397,52 @@ impl HttpClient {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Present a client certificate to an `https://` endpoint (mTLS).
+    ///
+    /// `cert_path` is a PEM certificate chain (leaf first) and
+    /// `key_path` is exactly one PEM private key (`PKCS#8`, `PKCS#1`, or
+    /// `SEC1`) matching the leaf certificate. Both files are validated
+    /// before the client is used (including the key/certificate match);
+    /// errors name files and reasons only and never include key
+    /// material. Server verification stays on — the client certificate
+    /// is additive, never a replacement for trust-store verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Corrupt`] when the endpoint is not
+    /// `https://`, or when the certificate/key files are unreadable,
+    /// malformed, encrypted, or mismatched.
+    pub fn with_client_auth(mut self, cert_path: &Path, key_path: &Path) -> Result<Self> {
+        if !self.endpoint.is_https() {
+            return Err(VaultError::Corrupt(format!(
+                "TLS client certificate {} requires an https:// endpoint (got {})",
+                cert_path.display(),
+                self.endpoint.host_header
+            )));
+        }
+        let (cert_chain, key) = crate::tls::load_client_auth(cert_path, key_path)?;
+        let extra = EXTRA_TLS_ROOTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let roots = build_root_store(&extra)?;
+        let provider = Arc::new(rustls_rustcrypto::provider());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| VaultError::Corrupt(format!("TLS client config: {error}")))?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(cert_chain, key)
+            .map_err(|error| {
+                VaultError::Corrupt(format!(
+                    "invalid TLS client certificate/key ({} / {}): {error}",
+                    cert_path.display(),
+                    key_path.display()
+                ))
+            })?;
+        self.tls = Some(Arc::new(config));
+        Ok(self)
     }
 
     fn connect(&self) -> Result<HttpStream> {
@@ -829,5 +883,75 @@ mod tests {
     fn endpoint_rejects_other_schemes() {
         assert!(Endpoint::parse("file:///tmp/x").is_err());
         assert!(Endpoint::parse("ftp://example.com").is_err());
+    }
+
+    #[test]
+    fn client_auth_requires_https_and_validates_files() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-http-client-auth-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let cert = dir.join("client.pem");
+        let key = dir.join("client-key.pem");
+        let other_key = dir.join("client-2-key.pem");
+        std::fs::write(&cert, include_str!("../tests/fixtures/tls/client.pem"))
+            .expect("client cert");
+        std::fs::write(&key, include_str!("../tests/fixtures/tls/client-key.pem"))
+            .expect("client key");
+        std::fs::write(
+            &other_key,
+            include_str!("../tests/fixtures/tls/client-2-key.pem"),
+        )
+        .expect("other key");
+
+        let plain = HttpClient::new("http://localhost:8080", None).expect("plain client");
+        let error = plain
+            .with_client_auth(&cert, &key)
+            .expect_err("http:// endpoint rejects client auth")
+            .to_string();
+        assert!(
+            error.contains("requires an https:// endpoint"),
+            "client auth on plain HTTP error: {error}"
+        );
+
+        // Trust the static test CA so building the https client config
+        // succeeds even on hosts with an empty native trust store.
+        install_test_root_certificate(include_bytes!("../tests/fixtures/tls/ca.der"))
+            .expect("install test root");
+        let https = HttpClient::new("https://localhost:1", None).expect("https client");
+        let configured = https
+            .with_client_auth(&cert, &key)
+            .expect("valid client certificate/key accepted");
+        assert!(
+            configured.tls.is_some(),
+            "client TLS config installed for HTTPS"
+        );
+
+        let error = HttpClient::new("https://localhost:1", None)
+            .expect("https client")
+            .with_client_auth(&cert, &other_key)
+            .expect_err("mismatched client key rejected")
+            .to_string();
+        assert!(
+            error.contains("TLS client private key")
+                && error.contains("does not match the certificate"),
+            "client key mismatch error: {error}"
+        );
+
+        let missing = dir.join("missing-key.pem");
+        let error = HttpClient::new("https://localhost:1", None)
+            .expect("https client")
+            .with_client_auth(&cert, &missing)
+            .expect_err("missing client key rejected")
+            .to_string();
+        assert!(
+            error.contains("cannot read TLS client private key file"),
+            "missing client key error: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

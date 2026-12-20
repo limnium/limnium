@@ -980,6 +980,8 @@ mod tests {
             limits: crate::ratelimit::RateLimitConfig::default(),
             tls_cert: None,
             tls_key: None,
+            tls_client_ca: None,
+            require_client_cert: false,
         };
         let mut server = Server::start(&serve_vault, "127.0.0.1:0", config).expect("start server");
         let url = server.url();

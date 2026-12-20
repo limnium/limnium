@@ -330,6 +330,8 @@ mod tests {
                 limits: crate::ratelimit::RateLimitConfig::default(),
                 tls_cert: None,
                 tls_key: None,
+                tls_client_ca: None,
+                require_client_cert: false,
             },
         )
         .expect("serve");
