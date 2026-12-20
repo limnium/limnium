@@ -179,6 +179,20 @@ fn handle_connection(
     }
 }
 
+fn cert_matches_ed25519_key(blob: &[u8], public: &[u8; 32]) -> bool {
+    let mut pos = 0usize;
+    let Ok(key_type) = read_string(blob, &mut pos) else {
+        return false;
+    };
+    if key_type != b"ssh-ed25519-cert-v01@openssh.com" {
+        return false;
+    }
+    if read_string(blob, &mut pos).is_err() {
+        return false;
+    }
+    matches!(read_string(blob, &mut pos), Ok(key) if key == public)
+}
+
 fn handle_message(
     message: &[u8],
     signing: &SigningKey,
@@ -214,7 +228,8 @@ fn handle_message(
                 return vec![AGENT_FAILURE];
             };
             let primary = ed25519_blob(signing);
-            if key_blob != primary.as_slice() {
+            let public = signing.verifying_key().to_bytes();
+            if key_blob != primary.as_slice() && !cert_matches_ed25519_key(key_blob, &public) {
                 return vec![AGENT_FAILURE];
             }
             let signature: ed25519_dalek::Signature = signing.sign(data);

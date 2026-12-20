@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use limnium_core::agent::{run_agent, AgentOptions, AgentReport};
 use limnium_core::serve::{parse_token_spec, ServeConfig, Server, TlsInfo, DEFAULT_BIND};
-use limnium_core::{parse_pause_window, RateLimitConfig, SnapshotOptions, VaultError};
+use limnium_core::{
+    parse_pause_window, ClientTlsOptions, RateLimitConfig, SnapshotOptions, VaultError,
+};
 
 /// Inputs for `limnium serve`.
 pub struct ServeCli<'a> {
@@ -237,6 +239,35 @@ pub fn agent_once(
     staging: Option<&Path>,
     limits: &RateLimitConfig,
 ) -> Result<AgentReport, VaultError> {
+    agent_once_with_tls(
+        remote,
+        source,
+        token,
+        tag,
+        staging,
+        &ClientTlsOptions::default(),
+        limits,
+    )
+}
+
+/// Like [`agent_once`], with client TLS options (custom CA trust
+/// anchors and/or an mTLS client certificate/key) for an `https://`
+/// serve endpoint.
+///
+/// # Errors
+///
+/// Returns [`VaultError`] on snapshot, TLS-option, network, or protocol
+/// failure.
+#[allow(clippy::too_many_arguments)]
+pub fn agent_once_with_tls(
+    remote: &str,
+    source: &Path,
+    token: Option<&str>,
+    tag: &str,
+    staging: Option<&Path>,
+    tls: &ClientTlsOptions,
+    limits: &RateLimitConfig,
+) -> Result<AgentReport, VaultError> {
     let staging = staging.map_or_else(default_staging_dir, Path::to_path_buf);
     run_agent(&AgentOptions {
         remote: remote.to_string(),
@@ -246,6 +277,7 @@ pub fn agent_once(
         tag: tag.to_string(),
         snapshot_options: SnapshotOptions::default(),
         limits: limits.clone(),
+        tls: tls.clone(),
     })
 }
 

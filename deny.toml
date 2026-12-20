@@ -43,9 +43,11 @@ wildcards = "allow"
 
 [advisories]
 # Every entry below is an `unmaintained` notice (none is a
-# vulnerability) and every one enters exclusively through gpui 0.2.2's
-# subtree. Owner-approved 2026-12-13 with the gpui 0.2.2 pin. This
-# list must be re-derived (not extended) whenever gpui is re-pinned.
+# vulnerability): all but the last enter exclusively through gpui
+# 0.2.2's subtree (owner-approved 2026-12-13 with the gpui 0.2.2 pin;
+# re-derive, not extend, when gpui is re-pinned). RUSTSEC-2025-0141
+# (bincode 1.3.3) enters only through the opt-in `fuse` feature of
+# limnium-cli (fuse3 0.8.1's required dependency; no safe upgrade).
 ignore = [
     { id = "RUSTSEC-2025-0052", reason = "async-std via gpui_http_client (zed-async-tar)" },
     { id = "RUSTSEC-2024-0384", reason = "instant via futures-lite (gpui_util)" },
@@ -58,6 +60,7 @@ ignore = [
     { id = "RUSTSEC-2026-0371", reason = "zbus_names via gpui's Linux a11y stack" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via gpui's Linux a11y stack" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser via gpui font stack (fontdb)" },
+    { id = "RUSTSEC-2025-0141", reason = "unmaintained bincode 1.3.3 via fuse3 0.8.1 (opt-in `fuse` feature)" },
 ]
 
 [sources]

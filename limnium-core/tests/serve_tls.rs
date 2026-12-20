@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use limnium_core::agent::push_vault_to_serve;
-use limnium_core::http::HttpClient;
+use limnium_core::http::{ClientTlsOptions, HttpClient};
 use limnium_core::serve::{
     CatalogReply, HostConfig, LocateReply, LocateRequest, ServeConfig, Server,
 };
@@ -547,6 +547,158 @@ fn https_serve_clients_push_probe_and_remote_restore() {
     );
     assert!(restored.bytes_fetched > 0, "{restored:?}");
     assert!(restored.requests > 0, "{restored:?}");
+
+    server.stop();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mtls_clients_push_probe_and_remote_restore_with_client_auth() {
+    common::trust_test_tls_ca();
+    let work = workdir("mtls-clients");
+    let vault_dir = work.0.join("local-vault");
+    let src = work.0.join("src");
+    let (hello, _big) = build_vault(&vault_dir, &src);
+    let (cert, key) = write_pem_fixtures(&work.0);
+    let ca_path = work.0.join("client-ca.pem");
+    fs::write(&ca_path, common::TEST_TLS_CLIENT_CA_PEM).expect("client ca");
+    let (client_cert, client_key) = write_client_identity(
+        &work.0,
+        "client",
+        common::TEST_TLS_CLIENT_CERT_PEM,
+        common::TEST_TLS_CLIENT_KEY_PEM,
+    );
+    let (other_cert, _other_key) = write_client_identity(
+        &work.0,
+        "client-2",
+        common::TEST_TLS_CLIENT2_CERT_PEM,
+        common::TEST_TLS_CLIENT2_KEY_PEM,
+    );
+
+    let mut config = tls_config(Some(cert), Some(key));
+    config.tls_client_ca = Some(ca_path);
+    config.hosts.insert(
+        "reader".to_string(),
+        HostConfig {
+            token: "tok-reader".to_string(),
+            quota_bytes: None,
+        },
+    );
+    let serve_vault = work.0.join("serve-vault");
+    let mut server = Server::start(&serve_vault, "127.0.0.1:0", config).expect("start mTLS server");
+    let url = server.url();
+    assert!(url.starts_with("https://"), "{url}");
+
+    let tls = ClientTlsOptions {
+        ca_file: None,
+        client_cert: Some(client_cert.clone()),
+        client_key: Some(client_key.clone()),
+    };
+
+    // Agent push with client auth succeeds; without it the handshake fails.
+    let report = limnium_core::agent::push_vault_to_serve_with_tls(
+        &vault_dir,
+        &url,
+        Some("tok-tls"),
+        &tls,
+        &RateLimitConfig::default(),
+    )
+    .expect("mTLS push");
+    assert_eq!(report.latest_seq, Some(1));
+    assert_eq!(report.pushed_manifests, 1);
+    assert!(report.uploaded_slabs >= 1, "{report:?}");
+    let no_auth = limnium_core::agent::push_vault_to_serve(
+        &vault_dir,
+        &url,
+        Some("tok-tls"),
+        &RateLimitConfig::default(),
+    );
+    assert!(
+        no_auth.is_err(),
+        "push without a client certificate must fail the handshake"
+    );
+
+    // Serve-target probe with client auth.
+    let probe = limnium_core::target::probe_serve_endpoint_with_tls(&url, Some("tok-tls"), &tls)
+        .expect("mTLS probe");
+    assert!(probe.ok, "{probe:?}");
+    assert_eq!(probe.service.as_deref(), Some("limnium-serve"));
+    assert_eq!(probe.manifests, 1, "{probe:?}");
+    assert!(
+        limnium_core::target::probe_serve_endpoint(&url, Some("tok-tls")).is_err(),
+        "probe without a client certificate must fail"
+    );
+
+    // Remote restore with client auth.
+    let dest = work.0.join("restored");
+    let restored = limnium_core::restore_remote_with_tls(
+        &url,
+        Some("tok-reader"),
+        Some(1),
+        None,
+        Some("hello.txt"),
+        &dest,
+        false,
+        &tls,
+    )
+    .expect("mTLS remote restore");
+    assert_eq!(restored.restore.files, 1);
+    assert_eq!(
+        fs::read(dest.join("hello.txt")).expect("restored hello.txt"),
+        hello
+    );
+    let dest_plain = work.0.join("restored-plain");
+    assert!(
+        limnium_core::restore_remote(
+            &url,
+            Some("tok-reader"),
+            Some(1),
+            None,
+            Some("hello.txt"),
+            &dest_plain,
+            false,
+        )
+        .is_err(),
+        "restore without a client certificate must fail"
+    );
+
+    // Client option validation: unpaired cert, mismatched key, missing CA.
+    let unpaired = ClientTlsOptions {
+        ca_file: None,
+        client_cert: Some(client_cert.clone()),
+        client_key: None,
+    };
+    let error = limnium_core::http::HttpClient::new_with_tls(&url, None, &unpaired)
+        .expect_err("unpaired client cert rejected")
+        .to_string();
+    assert!(
+        error.contains("must be set together"),
+        "unpaired options error: {error}"
+    );
+    let mismatched = ClientTlsOptions {
+        ca_file: None,
+        client_cert: Some(other_cert),
+        client_key: Some(client_key.clone()),
+    };
+    let error = limnium_core::http::HttpClient::new_with_tls(&url, None, &mismatched)
+        .expect_err("mismatched client key rejected")
+        .to_string();
+    assert!(
+        error.contains("does not match the certificate"),
+        "mismatched key error: {error}"
+    );
+    let missing = ClientTlsOptions {
+        ca_file: Some(work.0.join("missing-ca.pem")),
+        client_cert: Some(client_cert),
+        client_key: Some(client_key),
+    };
+    let error = limnium_core::http::HttpClient::new_with_tls(&url, None, &missing)
+        .expect_err("missing CA file rejected")
+        .to_string();
+    assert!(
+        error.contains("cannot read TLS CA file"),
+        "missing CA error: {error}"
+    );
 
     server.stop();
 }

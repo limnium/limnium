@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
-use common::{MockHostKey, MockSftp, MockSftpConfig};
+use common::{mock_user_certificate_blob, MockHostKey, MockSftp, MockSftpConfig};
 use limnium_core::cloud::{
     bootstrap_provider, cloud_sync, test_provider_endpoint, CloudSyncOptions,
 };
@@ -1730,5 +1730,323 @@ fn sftp_agent_authentication_uses_mock_agent_identity() {
     assert!(
         error.contains("ssh-agent") || error.contains("SSH_AUTH_SOCK"),
         "{error}"
+    );
+}
+
+#[test]
+fn sftp_kex_ecdh_nistp256_and_nistp384_negotiation() {
+    let work = WorkDir::new("ecdh-kex");
+    for (index, kex) in ["ecdh-sha2-nistp256", "ecdh-sha2-nistp384"]
+        .into_iter()
+        .enumerate()
+    {
+        let root = work.path().join(format!("remote-{index}"));
+        std::fs::create_dir_all(&root).expect("remote root");
+        let password = format!("kex-password-{index}");
+        let pass_env = format!("LIMNIUM_TEST_SFTP_KEX_PASS_{index}");
+        std::env::set_var(&pass_env, &password);
+        let config = MockSftpConfig {
+            password: Some(password),
+            kex: vec![kex.to_string()],
+            ..MockSftpConfig::default()
+        };
+        let mock = MockSftp::start_with_config(root, config);
+        let transport = base_password_transport(&mock, "slabs/", &pass_env);
+        let client = SftpClient::from_transport(&transport).expect("client");
+        client.ensure_root().expect("ensure root");
+        assert_eq!(mock.negotiated_kex_count(kex), 1, "negotiated {kex}");
+        let payload = noise(40_000, index as u64 + 31);
+        client.put_object("k.bin", &payload).expect("put");
+        assert_eq!(client.get_object("k.bin").expect("get"), payload, "{kex}");
+        assert_eq!(
+            client.get_object("k.bin").expect("get again"),
+            payload,
+            "repeated {kex} session"
+        );
+    }
+
+    // Without curve25519, client preference selects P-256 over P-384.
+    let root = work.path().join("preference");
+    std::fs::create_dir_all(&root).expect("remote root");
+    let pass_env = "LIMNIUM_TEST_SFTP_KEX_PREF_PASS";
+    std::env::set_var(pass_env, "kex-pref-password");
+    let config = MockSftpConfig {
+        password: Some("kex-pref-password".to_string()),
+        kex: vec![
+            "ecdh-sha2-nistp384".to_string(),
+            "ecdh-sha2-nistp256".to_string(),
+        ],
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root, config);
+    let transport = base_password_transport(&mock, "slabs/", pass_env);
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    client.put_object("pref.bin", b"kex-pref").expect("put");
+    assert_eq!(client.get_object("pref.bin").expect("get"), b"kex-pref");
+    assert_eq!(
+        mock.negotiated_kex_count("ecdh-sha2-nistp256"),
+        1,
+        "client preference selects ECDH P-256 over P-384"
+    );
+    assert_eq!(
+        mock.negotiated_kex_count("ecdh-sha2-nistp384"),
+        0,
+        "only the preferred ECDH curve is negotiated"
+    );
+}
+
+#[test]
+fn sftp_compression_zlib_openssh_delayed_and_immediate() {
+    let work = WorkDir::new("compression");
+    for (index, compression) in ["zlib@openssh.com", "zlib"].into_iter().enumerate() {
+        let root = work.path().join(format!("remote-{index}"));
+        std::fs::create_dir_all(&root).expect("remote root");
+        let password = format!("compression-password-{index}");
+        let pass_env = format!("LIMNIUM_TEST_SFTP_COMPRESSION_PASS_{index}");
+        std::env::set_var(&pass_env, &password);
+        let config = MockSftpConfig {
+            password: Some(password),
+            compression: vec![compression.to_string()],
+            ..MockSftpConfig::default()
+        };
+        let mock = MockSftp::start_with_config(root, config);
+        let transport = base_password_transport(&mock, "slabs/", &pass_env);
+        let client = SftpClient::from_transport(&transport).expect("client");
+        client.ensure_root().expect("ensure root");
+        assert_eq!(
+            mock.negotiated_compression_count(compression),
+            1,
+            "negotiated {compression}"
+        );
+        let payload = noise(70_000, index as u64 + 41);
+        client.put_object("z.bin", &payload).expect("put");
+        assert_eq!(
+            client.get_object("z.bin").expect("get"),
+            payload,
+            "roundtrip with {compression}"
+        );
+        client
+            .put_object("z.bin", b"compressed")
+            .expect("overwrite");
+        assert_eq!(
+            client.get_object("z.bin").expect("get overwrite"),
+            b"compressed",
+            "overwrite with {compression}"
+        );
+    }
+
+    // Client preference: delayed zlib@openssh.com wins over zlib/none.
+    let root = work.path().join("preference");
+    std::fs::create_dir_all(&root).expect("remote root");
+    let pass_env = "LIMNIUM_TEST_SFTP_COMPRESSION_PREF_PASS";
+    std::env::set_var(pass_env, "compression-pref-password");
+    let config = MockSftpConfig {
+        password: Some("compression-pref-password".to_string()),
+        compression: vec![
+            "none".to_string(),
+            "zlib".to_string(),
+            "zlib@openssh.com".to_string(),
+        ],
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root, config);
+    let transport = base_password_transport(&mock, "slabs/", pass_env);
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    client.put_object("p.bin", b"pref").expect("put");
+    assert_eq!(client.get_object("p.bin").expect("get"), b"pref");
+    assert_eq!(
+        mock.negotiated_compression_count("zlib@openssh.com"),
+        1,
+        "client preference selects zlib@openssh.com"
+    );
+    assert_eq!(mock.negotiated_compression_count("zlib"), 0);
+    assert_eq!(mock.negotiated_compression_count("none"), 0);
+}
+
+#[test]
+fn sftp_user_certificate_authentication_presents_certificate() {
+    let work = WorkDir::new("usercert");
+    let root = work.path().join("remote");
+    std::fs::create_dir_all(&root).expect("remote root");
+    let cert_blob = mock_user_certificate_blob(&test_public_key(), "backup", 0, u64::MAX);
+    let config = MockSftpConfig {
+        authorized_blobs: vec![cert_blob.clone()],
+        password_auth_enabled: false,
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root, config);
+    let key_path = write_test_key(work.path());
+    let cert_path = work.path().join("id_ed25519_test-cert.pub");
+    std::fs::write(
+        &cert_path,
+        format!(
+            "# OpenSSH user certificate\nssh-ed25519-cert-v01@openssh.com {}\n",
+            base64::engine::general_purpose::STANDARD.encode(&cert_blob)
+        ),
+    )
+    .expect("write cert");
+    let mut transport = SftpTransport::new(mock.host(), "backup");
+    transport.port = mock.port();
+    transport.prefix = "slabs/".to_string();
+    transport.key_ref = Some(format!("file:{}", key_path.display()));
+    transport.key_cert_ref = Some(format!("file:{}", cert_path.display()));
+    transport.host_key_fingerprint = Some(mock.host_key_fingerprint().to_string());
+    transport.timeout_ms = 5_000;
+    transport.retry_delay_ms = 1;
+    transport.validate().expect("valid certificate transport");
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    client
+        .put_object("cert.bin", b"user-certificate")
+        .expect("put with user certificate");
+    assert_eq!(
+        client
+            .get_object("cert.bin")
+            .expect("get with user certificate"),
+        b"user-certificate"
+    );
+    assert!(
+        mock.auth_algorithm_count("ssh-ed25519-cert-v01@openssh.com") >= 1,
+        "user certificate algorithm presented for publickey auth"
+    );
+    assert_eq!(
+        mock.auth_algorithm_count("ssh-ed25519"),
+        0,
+        "plain key algorithm not used when the certificate authenticates"
+    );
+
+    // A certificate issued for another principal is rejected locally
+    // before the client authenticates.
+    let other = mock_user_certificate_blob(&test_public_key(), "other", 0, u64::MAX);
+    std::fs::write(
+        &cert_path,
+        format!(
+            "ssh-ed25519-cert-v01@openssh.com {}\n",
+            base64::engine::general_purpose::STANDARD.encode(&other)
+        ),
+    )
+    .expect("write other cert");
+    let mut wrong = transport.clone();
+    wrong.max_attempts = 1;
+    let error = SftpClient::from_transport(&wrong)
+        .expect("client")
+        .list_objects("")
+        .expect_err("wrong principal rejected")
+        .to_string();
+    assert!(error.contains("not valid for user"), "{error}");
+}
+
+#[test]
+fn sftp_ssh_config_certificate_file_resolves_key_cert_ref() {
+    let work = WorkDir::new("config-cert");
+    let root = work.path().join("remote");
+    std::fs::create_dir_all(&root).expect("remote root");
+    let cert_blob = mock_user_certificate_blob(&test_public_key(), "backup", 0, u64::MAX);
+    let config = MockSftpConfig {
+        authorized_blobs: vec![cert_blob.clone()],
+        password_auth_enabled: false,
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root, config);
+    let key_path = write_test_key(work.path());
+    let cert_path = work.path().join("id_ed25519_test-cert.pub");
+    std::fs::write(
+        &cert_path,
+        format!(
+            "ssh-ed25519-cert-v01@openssh.com {}\n",
+            base64::engine::general_purpose::STANDARD.encode(&cert_blob)
+        ),
+    )
+    .expect("write cert");
+    let ssh_config = work.path().join("ssh_config");
+    std::fs::write(
+        &ssh_config,
+        format!(
+            "Host nas\n  HostName 127.0.0.1\n  Port {}\n  User backup\n  IdentityFile {}\n  CertificateFile {}\n",
+            mock.port(),
+            key_path.display(),
+            cert_path.display()
+        ),
+    )
+    .expect("write ssh config");
+    let mut transport = SftpTransport::new(mock.host(), "backup");
+    transport.port = mock.port();
+    transport.prefix = "slabs/".to_string();
+    transport.host_key_fingerprint = Some(mock.host_key_fingerprint().to_string());
+    transport.config_ref = Some(format!("file:{}", ssh_config.display()));
+    transport.host_alias = Some("nas".to_string());
+    transport.timeout_ms = 5_000;
+    transport.retry_delay_ms = 1;
+    transport.validate().expect("valid config transport");
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    client
+        .put_object("cfgc.bin", b"config cert")
+        .expect("put with config cert");
+    assert_eq!(
+        client.get_object("cfgc.bin").expect("get with config cert"),
+        b"config cert"
+    );
+    assert!(
+        mock.auth_algorithm_count("ssh-ed25519-cert-v01@openssh.com") >= 1,
+        "CertificateFile from ssh_config authenticated with the certificate"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn sftp_agent_authentication_uses_user_certificate_identity() {
+    use common::MockSshAgent;
+    use ed25519_dalek::SigningKey;
+
+    let work = WorkDir::new("agent-cert");
+    let root = work.path().join("remote");
+    std::fs::create_dir_all(&root).expect("remote root");
+    let signing = SigningKey::from_bytes(&[0x43; 32]);
+    let public = signing.verifying_key().to_bytes();
+    let cert_blob = mock_user_certificate_blob(&public, "backup", 0, u64::MAX);
+    let config = MockSftpConfig {
+        authorized_blobs: vec![cert_blob.clone()],
+        password_auth_enabled: false,
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root, config);
+    // The agent advertises the user certificate first; the client must
+    // present it as a certificate identity and have the agent sign.
+    let agent = MockSshAgent::start(signing, vec![cert_blob]);
+    let mut transport = SftpTransport::new(mock.host(), "backup");
+    transport.port = mock.port();
+    transport.prefix = "slabs/".to_string();
+    transport.host_key_fingerprint = Some(mock.host_key_fingerprint().to_string());
+    transport.timeout_ms = 5_000;
+    transport.retry_delay_ms = 1;
+    transport.agent = true;
+    transport.agent_socket = Some(agent.socket_path());
+    transport.validate().expect("valid agent transport");
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    client
+        .put_object("agent-cert.bin", b"agent-cert")
+        .expect("put with agent certificate");
+    assert_eq!(
+        client
+            .get_object("agent-cert.bin")
+            .expect("get with agent certificate"),
+        b"agent-cert"
+    );
+    assert!(
+        mock.auth_algorithm_count("ssh-ed25519-cert-v01@openssh.com") >= 1,
+        "agent certificate identity authenticated publickey"
+    );
+    assert_eq!(
+        mock.auth_algorithm_count("ssh-ed25519"),
+        0,
+        "plain agent identity not needed"
+    );
+    assert!(
+        agent.sign_count() >= 1,
+        "mock agent signed with the certified key"
     );
 }

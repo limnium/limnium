@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
-use limnifs_core::inode::{ContentHandle, Inode};
+use limnifs_core::inode::Inode;
 use limnifs_core::metadata::MetadataBlob;
 use limnifs_core::query::{self, PathEntry};
 use limnifs_core::slab_source::SlabSource;
@@ -414,16 +414,7 @@ impl WebDavBridge {
 }
 
 fn parse_seq_name(name: &str) -> Option<u64> {
-    let ext = Path::new(name).extension()?;
-    if !ext.eq_ignore_ascii_case("lim") {
-        return None;
-    }
-    let (stem, _ext) = name.rsplit_once('.')?;
-    let (seq_text, root) = stem.split_once('-')?;
-    if root.is_empty() || !root.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    seq_text.parse::<u64>().ok()
+    crate::snapshot_fs::parse_snapshot_manifest_seq(name)
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
@@ -1406,78 +1397,13 @@ fn read_inode_range(
     end_exclusive: u64,
     path: &Path,
 ) -> std::result::Result<Vec<u8>, String> {
-    if end_exclusive <= start {
-        return Ok(Vec::new());
-    }
-    let display = path.to_string_lossy();
-    match &inode.content_handle {
-        ContentHandle::InlineData(bytes) => {
-            let want = usize::try_from(end_exclusive - start)
-                .map_err(|_| "range too large".to_string())?;
-            let start_us =
-                usize::try_from(start).map_err(|_| "range offset too large".to_string())?;
-            let end_us = start_us
-                .checked_add(want)
-                .ok_or_else(|| "range overflow".to_string())?;
-            let slice = bytes
-                .get(start_us..end_us)
-                .ok_or_else(|| format!("{display}: range beyond inline data"))?;
-            Ok(slice.to_vec())
-        }
-        ContentHandle::SliceMap(slices) => {
-            let mut out: Vec<u8> = Vec::new();
-            for slice in slices {
-                if slice.file_byte_end <= start || slice.file_byte_start >= end_exclusive {
-                    continue;
-                }
-                let inter_start = slice.file_byte_start.max(start);
-                let inter_end = slice.file_byte_end.min(end_exclusive);
-                if inter_end <= inter_start {
-                    continue;
-                }
-                let offset_in_slice = inter_start - slice.file_byte_start;
-                let want = inter_end - inter_start;
-                let drop_start = u64::from(slice.drop_byte_start) + offset_in_slice;
-                let drop_end = drop_start + want;
-                let slice_end = u64::from(slice.drop_byte_start) + u64::from(slice.drop_byte_len);
-                if drop_end > slice_end {
-                    return Err(format!(
-                        "{display}: slice range {drop_start}..{drop_end} exceeds drop slice {slice_end}"
-                    ));
-                }
-                let plain = source
-                    .plaintext_for(slice.drop_id.as_bytes())
-                    .ok_or_else(|| format!("drop {} absent from vault", slice.drop_id))?
-                    .map_err(|e| format!("drop {}: {e}", slice.drop_id))?;
-                let d0 =
-                    usize::try_from(drop_start).map_err(|_| "drop offset too large".to_string())?;
-                let d1 =
-                    usize::try_from(drop_end).map_err(|_| "drop offset too large".to_string())?;
-                let chunk = plain
-                    .get(d0..d1)
-                    .ok_or_else(|| format!("{display}: drop range {d0}..{d1} out of bounds"))?;
-                out.extend_from_slice(chunk);
-            }
-            let expected = usize::try_from(end_exclusive - start)
-                .map_err(|_| "range too large".to_string())?;
-            if out.len() != expected {
-                return Err(format!(
-                    "{display}: short read (got {} of {expected} bytes)",
-                    out.len()
-                ));
-            }
-            Ok(out)
-        }
-        ContentHandle::Symlink(target) => {
-            let bytes = target.as_bytes();
-            let start_us =
-                usize::try_from(start).map_err(|_| "range offset too large".to_string())?;
-            let end_us =
-                usize::try_from(end_exclusive).map_err(|_| "range too large".to_string())?;
-            Ok(bytes.get(start_us..end_us).unwrap_or_default().to_vec())
-        }
-        _ => Err(format!("{display}: not a regular file")),
-    }
+    crate::snapshot_fs::read_inode_range(
+        inode,
+        source,
+        start,
+        end_exclusive,
+        &path.to_string_lossy(),
+    )
 }
 
 // ---------------------------------------------------------------------------

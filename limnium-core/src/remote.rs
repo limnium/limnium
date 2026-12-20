@@ -19,7 +19,7 @@ use limnifs_core::query::{self, PathEntry};
 use limnifs_core::slab_source::SlabSource;
 
 use crate::error::{Result, VaultError};
-use crate::http::HttpClient;
+use crate::http::{ClientTlsOptions, HttpClient};
 use crate::restore::{materialize, RestoreReport};
 use crate::serve::{hex_lower, CatalogEntry, CatalogReply, LocateReply, LocateRequest};
 use crate::vault::parse_manifest;
@@ -53,7 +53,38 @@ pub fn restore_remote(
     dest: &Path,
     overwrite: bool,
 ) -> Result<RemoteRestoreReport> {
-    let client = HttpClient::new(remote, token.map(str::to_string))?;
+    restore_remote_with_tls(
+        remote,
+        token,
+        seq,
+        manifest,
+        subpath,
+        dest,
+        overwrite,
+        &ClientTlsOptions::default(),
+    )
+}
+
+/// Like [`restore_remote`], with client TLS options (custom CA trust
+/// anchors and/or an mTLS client certificate/key) for an `https://`
+/// serve endpoint.
+///
+/// # Errors
+///
+/// Returns [`VaultError`] for invalid TLS options, HTTP, integrity, or
+/// filesystem failures.
+#[allow(clippy::too_many_arguments)]
+pub fn restore_remote_with_tls(
+    remote: &str,
+    token: Option<&str>,
+    seq: Option<u64>,
+    manifest: Option<&str>,
+    subpath: Option<&str>,
+    dest: &Path,
+    overwrite: bool,
+    tls: &ClientTlsOptions,
+) -> Result<RemoteRestoreReport> {
+    let client = HttpClient::new_with_tls(remote, token.map(str::to_string), tls)?;
     let manifest_name = resolve_manifest(&client, seq, manifest)?;
     let route = format!("/manifests/{manifest_name}");
     let resp = client.get(&route)?;

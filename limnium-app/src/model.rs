@@ -30,6 +30,10 @@ use limnium_core::sftp::{
     SftpTransport, DEFAULT_MAX_ATTEMPTS as SFTP_DEFAULT_MAX_ATTEMPTS,
     DEFAULT_PORT as SFTP_DEFAULT_PORT, DEFAULT_RETRY_DELAY_MS as SFTP_DEFAULT_RETRY_DELAY_MS,
 };
+use limnium_core::smb::{
+    SmbTransport, DEFAULT_MAX_ATTEMPTS as SMB_DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_PORT as SMB_DEFAULT_PORT, DEFAULT_RETRY_DELAY_MS as SMB_DEFAULT_RETRY_DELAY_MS,
+};
 use limnium_core::space::{
     CleanupCandidate, CleanupExecuteReport, CleanupPlan, HistoryReport, ReclaimReport,
     SpaceScanReport, TimeTravelReport,
@@ -654,10 +658,11 @@ pub enum ProviderKind {
     GoogleDrive,
     OneDrive,
     Sftp,
+    Smb,
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 8] = [
+    pub const ALL: [ProviderKind; 9] = [
         ProviderKind::LocalDir,
         ProviderKind::Http,
         ProviderKind::S3,
@@ -666,6 +671,7 @@ impl ProviderKind {
         ProviderKind::GoogleDrive,
         ProviderKind::OneDrive,
         ProviderKind::Sftp,
+        ProviderKind::Smb,
     ];
 
     #[must_use]
@@ -679,6 +685,7 @@ impl ProviderKind {
             ProviderKind::GoogleDrive => "Google Drive",
             ProviderKind::OneDrive => "OneDrive",
             ProviderKind::Sftp => "SFTP",
+            ProviderKind::Smb => "SMB",
         }
     }
 
@@ -693,6 +700,7 @@ impl ProviderKind {
             ProviderKind::GoogleDrive => "google-drive",
             ProviderKind::OneDrive => "onedrive",
             ProviderKind::Sftp => "sftp",
+            ProviderKind::Smb => "smb",
         }
     }
 }
@@ -729,6 +737,15 @@ pub enum ProviderField {
     SftpConfigRef,
     SftpHostAlias,
     SftpProxyJump,
+    SmbHost,
+    SmbPort,
+    SmbShare,
+    SmbUsername,
+    SmbPasswordRef,
+    SmbDomain,
+    TlsCaFile,
+    TlsClientCert,
+    TlsClientKey,
     LatencyMs,
 }
 
@@ -738,6 +755,7 @@ pub enum ProviderField {
 /// reference (`file:PATH`) only — raw secrets are never fields of this
 /// struct and never leave the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ProviderForm {
     pub id: String,
     pub kind: ProviderKind,
@@ -790,9 +808,35 @@ pub struct ProviderForm {
     pub sftp_host_alias: String,
     /// SFTP `ProxyJump` hop chain (`[user@]host[:port]`, comma-separated).
     pub sftp_proxy_jump: String,
+    /// Optional PEM CA certificate file for `https://` HTTP range
+    /// endpoints (private/enterprise CA).
+    pub tls_ca_file: String,
+    /// Optional PEM client certificate chain for `https://` HTTP range
+    /// endpoints (mTLS; paired with `tls_client_key`).
+    pub tls_client_cert: String,
+    /// Optional PEM client private key path matching `tls_client_cert`
+    /// (only the path is stored; never key contents).
+    pub tls_client_key: String,
     /// Authenticate with keys from a local ssh-agent (`SSH_AUTH_SOCK`
     /// on Unix; `\\.\pipe\openssh-ssh-agent` on Windows).
     pub sftp_agent: bool,
+    /// SMB host name or IP address.
+    pub smb_host: String,
+    /// SMB port (default 445).
+    pub smb_port: String,
+    /// SMB share name.
+    pub smb_share: String,
+    /// SMB account user name.
+    pub smb_username: String,
+    /// SMB password reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`), never a raw password.
+    pub smb_password_ref: String,
+    /// Optional NetBIOS/NT domain for NTLM authentication.
+    pub smb_domain: String,
+    /// Refuse a guest/anonymous (unsigned) session (default true).
+    pub smb_require_signing: bool,
+    /// Require SMB 3 encryption on the negotiated share/session.
+    pub smb_require_encryption: bool,
     pub latency_ms: String,
     /// `default` (empty), `hot`, `warm`, or `cold`.
     pub storage_class: String,
@@ -833,7 +877,18 @@ impl Default for ProviderForm {
             sftp_config_ref: String::new(),
             sftp_host_alias: String::new(),
             sftp_proxy_jump: String::new(),
+            tls_ca_file: String::new(),
+            tls_client_cert: String::new(),
+            tls_client_key: String::new(),
             sftp_agent: false,
+            smb_host: String::new(),
+            smb_port: SMB_DEFAULT_PORT.to_string(),
+            smb_share: String::new(),
+            smb_username: String::new(),
+            smb_password_ref: String::new(),
+            smb_domain: String::new(),
+            smb_require_signing: true,
+            smb_require_encryption: false,
             latency_ms: "0".to_string(),
             storage_class: String::new(),
             allow_archive: false,
@@ -873,6 +928,15 @@ impl ProviderForm {
             ProviderField::SftpConfigRef => &self.sftp_config_ref,
             ProviderField::SftpHostAlias => &self.sftp_host_alias,
             ProviderField::SftpProxyJump => &self.sftp_proxy_jump,
+            ProviderField::SmbHost => &self.smb_host,
+            ProviderField::SmbPort => &self.smb_port,
+            ProviderField::SmbShare => &self.smb_share,
+            ProviderField::SmbUsername => &self.smb_username,
+            ProviderField::SmbPasswordRef => &self.smb_password_ref,
+            ProviderField::SmbDomain => &self.smb_domain,
+            ProviderField::TlsCaFile => &self.tls_ca_file,
+            ProviderField::TlsClientCert => &self.tls_client_cert,
+            ProviderField::TlsClientKey => &self.tls_client_key,
             ProviderField::LatencyMs => &self.latency_ms,
         }
     }
@@ -907,6 +971,15 @@ impl ProviderForm {
             ProviderField::SftpConfigRef => &mut self.sftp_config_ref,
             ProviderField::SftpHostAlias => &mut self.sftp_host_alias,
             ProviderField::SftpProxyJump => &mut self.sftp_proxy_jump,
+            ProviderField::SmbHost => &mut self.smb_host,
+            ProviderField::SmbPort => &mut self.smb_port,
+            ProviderField::SmbShare => &mut self.smb_share,
+            ProviderField::SmbUsername => &mut self.smb_username,
+            ProviderField::SmbPasswordRef => &mut self.smb_password_ref,
+            ProviderField::SmbDomain => &mut self.smb_domain,
+            ProviderField::TlsCaFile => &mut self.tls_ca_file,
+            ProviderField::TlsClientCert => &mut self.tls_client_cert,
+            ProviderField::TlsClientKey => &mut self.tls_client_key,
             ProviderField::LatencyMs => &mut self.latency_ms,
         }
     }
@@ -928,9 +1001,23 @@ impl ProviderForm {
                 form.kind = ProviderKind::LocalDir;
                 form.path = root.display().to_string();
             }
-            ProviderTransport::Http { base_url } => {
+            ProviderTransport::Http {
+                base_url,
+                ca_file,
+                client_cert,
+                client_key,
+            } => {
                 form.kind = ProviderKind::Http;
                 form.base_url.clone_from(base_url);
+                if let Some(path) = ca_file {
+                    form.tls_ca_file = path.display().to_string();
+                }
+                if let Some(path) = client_cert {
+                    form.tls_client_cert = path.display().to_string();
+                }
+                if let Some(path) = client_key {
+                    form.tls_client_key = path.display().to_string();
+                }
             }
             ProviderTransport::S3(s3) => {
                 form.kind = ProviderKind::S3;
@@ -1024,6 +1111,20 @@ impl ProviderForm {
                 }
                 form.sftp_agent = sftp.agent || sftp.agent_socket.is_some();
             }
+            ProviderTransport::Smb(smb) => {
+                form.kind = ProviderKind::Smb;
+                form.smb_host.clone_from(&smb.host);
+                form.smb_port = smb.port.to_string();
+                form.smb_share.clone_from(&smb.share);
+                form.smb_username.clone_from(&smb.username);
+                form.smb_password_ref.clone_from(&smb.password_ref);
+                if let Some(domain) = &smb.domain {
+                    form.smb_domain.clone_from(domain);
+                }
+                form.prefix.clone_from(&smb.prefix);
+                form.smb_require_signing = smb.require_signing;
+                form.smb_require_encryption = smb.require_encryption;
+            }
         }
         form
     }
@@ -1068,8 +1169,24 @@ impl ProviderForm {
                 if !url.starts_with("http://") && !url.starts_with("https://") {
                     return Err("HTTP base URL must start with http:// or https://".to_string());
                 }
+                let ca_file = optional_path(&self.tls_ca_file);
+                let client_cert = optional_path(&self.tls_client_cert);
+                let client_key = optional_path(&self.tls_client_key);
+                if client_cert.is_some() != client_key.is_some() {
+                    return Err(
+                        "TLS client certificate and private key must be set together".to_string(),
+                    );
+                }
+                if (ca_file.is_some() || client_cert.is_some()) && !url.starts_with("https://") {
+                    return Err(
+                        "HTTP provider TLS options require an https:// base URL".to_string()
+                    );
+                }
                 ProviderTransport::Http {
                     base_url: url.to_string(),
+                    ca_file,
+                    client_cert,
+                    client_key,
                 }
             }
             ProviderKind::S3 => {
@@ -1260,6 +1377,44 @@ impl ProviderForm {
                 transport.validate().map_err(|error| error.to_string())?;
                 ProviderTransport::Sftp(transport)
             }
+            ProviderKind::Smb => {
+                let host = self.smb_host.trim();
+                if host.is_empty() {
+                    return Err("SMB host is required".to_string());
+                }
+                let share = self.smb_share.trim();
+                if share.is_empty() {
+                    return Err("SMB share is required".to_string());
+                }
+                let username = self.smb_username.trim();
+                if username.is_empty() {
+                    return Err("SMB username is required".to_string());
+                }
+                let password_ref = self.smb_password_ref.trim();
+                if password_ref.is_empty() {
+                    return Err("SMB password reference (env:VAR, file:PATH, or \
+                         keychain:SERVICE/ACCOUNT) is required"
+                        .to_string());
+                }
+                let port_text = self.smb_port.trim();
+                let port = if port_text.is_empty() {
+                    SMB_DEFAULT_PORT
+                } else {
+                    port_text
+                        .parse::<u16>()
+                        .map_err(|_| "SMB port must be 1-65535".to_string())?
+                };
+                let mut transport = SmbTransport::new(host, share, username, password_ref);
+                transport.port = port;
+                transport.domain = optional_trimmed(&self.smb_domain);
+                transport.prefix = self.prefix.trim().to_string();
+                transport.require_signing = self.smb_require_signing;
+                transport.require_encryption = self.smb_require_encryption;
+                transport.max_attempts = SMB_DEFAULT_MAX_ATTEMPTS;
+                transport.retry_delay_ms = SMB_DEFAULT_RETRY_DELAY_MS;
+                transport.validate().map_err(|error| error.to_string())?;
+                ProviderTransport::Smb(transport)
+            }
         };
         Ok(ProviderEndpoint {
             id: id.to_string(),
@@ -1370,7 +1525,7 @@ pub fn provider_entry_from_value(value: &serde_json::Value) -> Option<ProviderEn
             String::new(),
             String::new(),
         ),
-        ProviderTransport::Http { base_url } => (
+        ProviderTransport::Http { base_url, .. } => (
             "http".to_string(),
             base_url.clone(),
             "read-only".to_string(),
@@ -1456,6 +1611,22 @@ pub fn provider_entry_from_value(value: &serde_json::Value) -> Option<ProviderEn
             ),
             sftp_credential_summary(sftp),
         ),
+        ProviderTransport::Smb(smb) => (
+            "smb".to_string(),
+            format!(
+                "{}@{}:{} (share {})",
+                smb.username, smb.host, smb.port, smb.share
+            ),
+            format!(
+                "prefix {}",
+                if smb.prefix.is_empty() {
+                    "—"
+                } else {
+                    &smb.prefix
+                }
+            ),
+            smb_credential_summary(smb),
+        ),
     };
     Some(ProviderEntry {
         endpoint,
@@ -1527,6 +1698,20 @@ fn sftp_credential_summary(sftp: &SftpTransport) -> String {
     }
     if sftp.agent || sftp.agent_socket.is_some() {
         parts.push("agent ssh-agent".to_string());
+    }
+    parts.join(" · ")
+}
+
+fn smb_credential_summary(smb: &SmbTransport) -> String {
+    let mut parts = vec![format!("password {}", smb.password_ref)];
+    if let Some(domain) = &smb.domain {
+        parts.push(format!("domain {domain}"));
+    }
+    if smb.require_signing {
+        parts.push("signing required".to_string());
+    }
+    if smb.require_encryption {
+        parts.push("encryption required".to_string());
     }
     parts.join(" · ")
 }
@@ -3451,6 +3636,62 @@ mod tests {
     }
 
     #[test]
+    fn provider_form_http_tls_options_roundtrip_and_validate() {
+        let form = ProviderForm {
+            id: "http".to_string(),
+            kind: ProviderKind::Http,
+            base_url: "https://127.0.0.1:7070/slabs".to_string(),
+            tls_ca_file: "/etc/limnium/ca.pem".to_string(),
+            tls_client_cert: "/etc/limnium/client.pem".to_string(),
+            tls_client_key: "/etc/limnium/client.key".to_string(),
+            ..ProviderForm::default()
+        };
+        let endpoint = form.build_endpoint().expect("http TLS endpoint");
+        let ProviderTransport::Http {
+            ca_file,
+            client_cert,
+            client_key,
+            ..
+        } = &endpoint.transport
+        else {
+            panic!("expected HTTP transport");
+        };
+        assert_eq!(ca_file.as_deref(), Some(Path::new("/etc/limnium/ca.pem")));
+        assert_eq!(
+            client_cert.as_deref(),
+            Some(Path::new("/etc/limnium/client.pem"))
+        );
+        assert_eq!(
+            client_key.as_deref(),
+            Some(Path::new("/etc/limnium/client.key"))
+        );
+        assert_eq!(ProviderForm::from_endpoint(&endpoint), form);
+
+        let unpaired = ProviderForm {
+            tls_client_key: String::new(),
+            ..form.clone()
+        };
+        let error = unpaired
+            .build_endpoint()
+            .expect_err("unpaired HTTP client cert");
+        assert!(
+            error.contains("must be set together"),
+            "pairing error: {error}"
+        );
+        let plain = ProviderForm {
+            base_url: "http://127.0.0.1:7070/slabs".to_string(),
+            ..form
+        };
+        let error = plain
+            .build_endpoint()
+            .expect_err("HTTP TLS options with http:// URL");
+        assert!(
+            error.contains("require an https://"),
+            "scheme error: {error}"
+        );
+    }
+
+    #[test]
     fn provider_form_builds_and_roundtrips_every_transport() {
         // Local directory.
         let mut form = ProviderForm {
@@ -3911,7 +4152,7 @@ mod consumer_provider_tests {
 
     #[test]
     fn consumer_provider_kinds_are_listed_with_distinct_keys() {
-        assert_eq!(ProviderKind::ALL.len(), 8);
+        assert_eq!(ProviderKind::ALL.len(), 9);
         let mut keys: Vec<&str> = ProviderKind::ALL.iter().map(|kind| kind.key()).collect();
         keys.sort_unstable();
         keys.dedup();
@@ -4135,6 +4376,90 @@ mod consumer_provider_tests {
     }
 
     #[test]
+    fn smb_provider_form_builds_roundtrips_and_redacts() {
+        let form = ProviderForm {
+            id: "nas-smb".to_string(),
+            kind: ProviderKind::Smb,
+            smb_host: "nas.lan".to_string(),
+            smb_port: "8445".to_string(),
+            smb_share: "backups".to_string(),
+            smb_username: "backup".to_string(),
+            smb_password_ref: "env:LIMNIUM_SMB_PASSWORD".to_string(),
+            smb_domain: "CORP".to_string(),
+            prefix: "limnium/slabs".to_string(),
+            smb_require_encryption: true,
+            latency_ms: "2".to_string(),
+            ..ProviderForm::default()
+        };
+        let endpoint = form.build_endpoint().expect("smb endpoint");
+        assert_eq!(endpoint.id, "nas-smb");
+        assert_eq!(endpoint.latency_ms, 2);
+        let ProviderTransport::Smb(smb) = &endpoint.transport else {
+            panic!("expected SMB transport");
+        };
+        assert_eq!(smb.host, "nas.lan");
+        assert_eq!(smb.port, 8445);
+        assert_eq!(smb.share, "backups");
+        assert_eq!(smb.username, "backup");
+        assert_eq!(smb.password_ref, "env:LIMNIUM_SMB_PASSWORD");
+        assert_eq!(smb.domain.as_deref(), Some("CORP"));
+        assert_eq!(smb.prefix, "limnium/slabs");
+        assert!(smb.require_signing);
+        assert!(smb.require_encryption);
+        assert_eq!(ProviderForm::from_endpoint(&endpoint), form);
+
+        let entry = provider_entry_from_value(
+            &serde_json::to_value(&endpoint).expect("serialize endpoint"),
+        )
+        .expect("provider entry");
+        assert_eq!(entry.kind, "smb");
+        assert!(
+            entry.location.contains("backup@nas.lan:8445"),
+            "{}",
+            entry.location
+        );
+        assert!(
+            entry.location.contains("share backups"),
+            "{}",
+            entry.location
+        );
+        assert!(entry
+            .credential_summary
+            .contains("password env:LIMNIUM_SMB_PASSWORD"));
+        assert!(entry.credential_summary.contains("domain CORP"));
+        assert!(entry.credential_summary.contains("encryption required"));
+        assert!(entry.detail.contains("limnium/slabs"));
+
+        // Raw secrets are rejected; required fields are validated.
+        let mut bad = form.clone();
+        bad.smb_password_ref = "raw-password-value".to_string();
+        let error = bad.build_endpoint().unwrap_err();
+        assert!(error.contains("env:VAR"), "{error}");
+        assert!(!error.contains("raw-password-value"), "{error}");
+        let mut bad = form;
+        bad.smb_share.clear();
+        assert!(bad.build_endpoint().is_err(), "share required");
+    }
+
+    #[test]
+    fn smb_provider_fields_are_editable() {
+        let mut form = ProviderForm::default();
+        for (field, value) in [
+            (ProviderField::SmbHost, "nas.lan"),
+            (ProviderField::SmbPort, "445"),
+            (ProviderField::SmbShare, "backups"),
+            (ProviderField::SmbUsername, "backup"),
+            (ProviderField::SmbPasswordRef, "env:LIMNIUM_SMB_PASSWORD"),
+            (ProviderField::SmbDomain, "CORP"),
+        ] {
+            *form.field_mut(field) = value.to_string();
+            assert_eq!(form.field(field), value);
+        }
+        assert!(form.smb_require_signing, "signing required by default");
+        assert!(!form.smb_require_encryption, "encryption opt-in");
+    }
+
+    #[test]
     fn provider_form_accepts_keychain_references_without_touching_keychain() {
         let mut s3 = ProviderForm {
             id: "b2".to_string(),
@@ -4188,6 +4513,17 @@ mod consumer_provider_tests {
             ..ProviderForm::default()
         };
         sftp.build_endpoint().expect("sftp keychain refs");
+
+        let smb = ProviderForm {
+            id: "nas-smb".to_string(),
+            kind: ProviderKind::Smb,
+            smb_host: "nas.lan".to_string(),
+            smb_share: "backups".to_string(),
+            smb_username: "backup".to_string(),
+            smb_password_ref: "keychain:limnium/app-smb-password".to_string(),
+            ..ProviderForm::default()
+        };
+        smb.build_endpoint().expect("smb keychain refs");
 
         let mut oauth = form_for(ProviderKind::Dropbox);
         oauth.client_secret_ref = "keychain:limnium/app-oauth-secret".to_string();

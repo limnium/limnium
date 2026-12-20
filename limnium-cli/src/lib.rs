@@ -10,6 +10,7 @@ pub mod health;
 pub mod i18n;
 pub mod ipc;
 pub mod maintenance;
+pub mod mount;
 #[cfg(windows)]
 pub mod pipe;
 pub mod policy_apply;

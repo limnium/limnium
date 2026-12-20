@@ -846,3 +846,146 @@ fn cli_sftp_agent_flags_plumb_through() {
     assert!(mock.auth_method_count("publickey") >= 1, "agent authed");
     assert!(agent.sign_count() >= 1, "agent signed");
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_sftp_key_cert_ref_flag_and_config_certificate_file() {
+    use base64::Engine as _;
+
+    let work = workdir("keycert");
+    let _guard = BinGuard(work.clone());
+    let root = work.join("remote");
+    std::fs::create_dir_all(root.join("slabs")).expect("remote root");
+    let key_pem = include_str!("../../limnium-core/tests/fixtures/ssh/id_ed25519_test");
+    let key_pub = include_str!("../../limnium-core/tests/fixtures/ssh/id_ed25519_test.pub");
+    let encoded = key_pub.split_whitespace().nth(1).expect("pub blob");
+    let pub_blob = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("pub blob base64");
+    let public: [u8; 32] = pub_blob[pub_blob.len() - 32..]
+        .try_into()
+        .expect("ed25519 public key");
+    let cert_blob = common::mock_user_certificate_blob(&public, "backup", 0, u64::MAX);
+    let config = MockSftpConfig {
+        authorized_blobs: vec![cert_blob.clone()],
+        password_auth_enabled: false,
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root, config);
+    let key_path = work.join("id_ed25519_test");
+    std::fs::write(&key_path, key_pem).expect("write key");
+    let cert_path = work.join("id_ed25519_test-cert.pub");
+    std::fs::write(
+        &cert_path,
+        format!(
+            "ssh-ed25519-cert-v01@openssh.com {}\n",
+            base64::engine::general_purpose::STANDARD.encode(&cert_blob)
+        ),
+    )
+    .expect("write cert");
+    let vault = work.join("vault");
+    run_ok(&["init"], &vault, &[]);
+
+    let key_ref = format!("file:{}", key_path.display());
+    let cert_ref = format!("file:{}", cert_path.display());
+    let out = run_ok(
+        &[
+            "provider",
+            "add",
+            "--id",
+            "b2",
+            "--sftp-host",
+            "127.0.0.1",
+            "--sftp-port",
+            &mock.port().to_string(),
+            "--sftp-username",
+            "backup",
+            "--sftp-prefix",
+            "slabs/",
+            "--sftp-key-ref",
+            &key_ref,
+            "--sftp-key-cert-ref",
+            &cert_ref,
+            "--sftp-host-key-fingerprint",
+            mock.host_key_fingerprint(),
+            "--sftp-retry-delay-ms",
+            "0",
+            "--json",
+        ],
+        &vault,
+        &[],
+    );
+    let value = json_output(&out);
+    assert_eq!(
+        value["providers"][0]["transport"]["sftp"]["key_cert_ref"].as_str(),
+        Some(cert_ref.as_str()),
+        "{value}"
+    );
+    let tested = json_output(&run_ok(
+        &["provider", "test", "--id", "b2", "--write-probe", "--json"],
+        &vault,
+        &[],
+    ));
+    assert_eq!(tested["ok"], true, "{tested}");
+    assert!(
+        mock.auth_algorithm_count("ssh-ed25519-cert-v01@openssh.com") >= 1,
+        "CLI presented the user certificate"
+    );
+
+    // CertificateFile from an ssh_config alias plumbs into key_cert_ref.
+    let ssh_config = work.join("ssh_config");
+    std::fs::write(
+        &ssh_config,
+        format!(
+            "Host nas\n  HostName 127.0.0.1\n  Port {}\n  User backup\n  IdentityFile {}\n  CertificateFile {}\n",
+            mock.port(),
+            key_path.display(),
+            cert_path.display()
+        ),
+    )
+    .expect("write ssh config");
+    let cfg_out = run_ok(
+        &[
+            "provider",
+            "add",
+            "--id",
+            "r2",
+            "--sftp-config",
+            ssh_config.to_str().expect("utf8"),
+            "--sftp-host-alias",
+            "nas",
+            "--sftp-prefix",
+            "slabs/",
+            "--sftp-host-key-fingerprint",
+            mock.host_key_fingerprint(),
+            "--sftp-retry-delay-ms",
+            "0",
+            "--json",
+        ],
+        &vault,
+        &[],
+    );
+    let cfg_value = json_output(&cfg_out);
+    let sftp = &cfg_value["providers"][1]["transport"]["sftp"];
+    assert_eq!(sftp["username"], "backup", "{cfg_value}");
+    assert_eq!(
+        sftp["key_ref"].as_str(),
+        Some(key_ref.as_str()),
+        "{cfg_value}"
+    );
+    assert_eq!(
+        sftp["key_cert_ref"].as_str(),
+        Some(cert_ref.as_str()),
+        "{cfg_value}"
+    );
+    let tested_cfg = json_output(&run_ok(
+        &["provider", "test", "--id", "r2", "--json"],
+        &vault,
+        &[],
+    ));
+    assert_eq!(tested_cfg["ok"], true, "{tested_cfg}");
+    assert!(
+        mock.auth_algorithm_count("ssh-ed25519-cert-v01@openssh.com") >= 2,
+        "config CertificateFile authenticated with the certificate"
+    );
+}

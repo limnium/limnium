@@ -298,6 +298,7 @@ fn provider_credential_ref(transport: &ProviderTransport) -> Option<String> {
                 sftp.password_ref.as_deref(),
                 sftp.key_ref.as_deref(),
                 sftp.key_passphrase_ref.as_deref(),
+                sftp.key_cert_ref.as_deref(),
                 sftp.known_hosts_ref.as_deref(),
             ]
             .into_iter()
@@ -305,6 +306,9 @@ fn provider_credential_ref(transport: &ProviderTransport) -> Option<String> {
             {
                 refs.push(redact_credential_ref(reference));
             }
+        }
+        ProviderTransport::Smb(smb) => {
+            refs.push(redact_credential_ref(&smb.password_ref));
         }
     }
     if refs.is_empty() {
@@ -342,7 +346,7 @@ fn provider_targets(
                     ProviderTransport::LocalDir { root } => {
                         ("local-dir".to_string(), Some(root.display().to_string()))
                     }
-                    ProviderTransport::Http { base_url } => {
+                    ProviderTransport::Http { base_url, .. } => {
                         ("http".to_string(), Some(redact_url(base_url)))
                     }
                     ProviderTransport::S3(s3) => ("s3".to_string(), Some(redact_url(&s3.endpoint))),
@@ -363,6 +367,13 @@ fn provider_targets(
                     ProviderTransport::Sftp(sftp) => (
                         "sftp".to_string(),
                         Some(format!("{}@{}:{}", sftp.username, sftp.host, sftp.port)),
+                    ),
+                    ProviderTransport::Smb(smb) => (
+                        "smb".to_string(),
+                        Some(format!(
+                            "{}@{}:{}/{}",
+                            smb.username, smb.host, smb.port, smb.share
+                        )),
                     ),
                 };
                 targets.insert(
@@ -394,7 +405,7 @@ fn provider_targets(
                         Some(root.display().to_string()),
                         None,
                     ),
-                    TargetKind::Serve { url, token_ref } => (
+                    TargetKind::Serve { url, token_ref, .. } => (
                         "serve".to_string(),
                         Some(redact_url(url)),
                         token_ref.as_deref().map(redact_credential_ref),

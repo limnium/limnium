@@ -122,6 +122,22 @@ gpui = "0.2.2"
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12"] }
 rustls-rustcrypto = "=0.1.0-pre.0"
 rustls-native-certs = "=0.8.5"
+# Read-only FUSE snapshot mount (opt-in `fuse` feature on limnium-cli).
+# `fuse3` 0.8.1: MIT, MSRV 1.77, pure Rust, no build script and no C
+# deps; it speaks /dev/fuse directly and needs only the OS mount helper
+# at mount time (Linux `fusermount3` when unprivileged, macOS
+# `mount_macfuse`). `fuser` 0.22 was evaluated and rejected: it requires
+# libc >= 0.2.191, which breaks the workspace's libc 0.2.189 pin (gpui's
+# Linux app tree pulls xattr 0.2.3, whose Linux build needs
+# libc::ENOATTR, removed in libc 0.2.190), and its macOS backend targets
+# macFUSE 5.5/FSKit on macOS 27+. fuse3's libc floor (0.2.158) stays
+# inside the existing pin.
+fuse3 = { version = "=0.8.1", default-features = false, features = ["tokio-runtime", "unprivileged"] }
+# Transitive dep of fuse3 0.8 (`async-notify = "0.3"`). 0.3.4 declares
+# rust-version 1.92; pin 0.3.2 so the `--all-features` MSRV 1.85 CI leg
+# compiles the FUSE feature.
+async-notify = "=0.3.2"
+tokio = { version = "1", features = ["rt", "signal", "time", "net"] }
 # Cargo.lock pins getrandom 0.4.3 / libc 0.2.189 / mio 1.2.4 / socket2 0.6.5:
 # gpui's zed-async-tar pulls xattr 0.2.3, whose Linux build needs
 # libc::ENOATTR (removed from libc 0.2.190). Update those together only

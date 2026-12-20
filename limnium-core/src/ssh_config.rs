@@ -156,6 +156,7 @@ struct ConfigBlock {
     port: Option<u16>,
     user: Option<String>,
     identity_files: Vec<String>,
+    certificate_file: Option<String>,
     proxy_jump: Option<String>,
     proxy_command: Option<String>,
 }
@@ -175,6 +176,7 @@ impl ConfigBlock {
             || self.port.is_some()
             || self.user.is_some()
             || !self.identity_files.is_empty()
+            || self.certificate_file.is_some()
             || self.proxy_jump.is_some()
             || self.proxy_command.is_some()
     }
@@ -201,6 +203,8 @@ pub struct ResolvedSshHost {
     pub user: Option<String>,
     /// All matched `IdentityFile` values, in file order.
     pub identity_files: Vec<String>,
+    /// First matched `CertificateFile` path, if configured.
+    pub certificate_file: Option<String>,
     /// Raw matched `ProxyJump` value, if any.
     pub proxy_jump: Option<String>,
     /// Raw matched `ProxyCommand` value, if any (unsupported; callers
@@ -327,6 +331,7 @@ impl SshConfig {
         let mut port: Option<u16> = None;
         let mut user: Option<String> = None;
         let mut identity_files: Vec<String> = Vec::new();
+        let mut certificate_file: Option<String> = None;
         let mut proxy_jump: Option<String> = None;
         let mut proxy_command: Option<String> = None;
         for block in &self.blocks {
@@ -367,6 +372,9 @@ impl SshConfig {
                     identity_files.push(identity.clone());
                 }
             }
+            if certificate_file.is_none() {
+                certificate_file.clone_from(&block.certificate_file);
+            }
             if proxy_jump.is_none() {
                 proxy_jump.clone_from(&block.proxy_jump);
             }
@@ -382,6 +390,8 @@ impl SshConfig {
             .into_iter()
             .map(|path| expand_tokens(&path, alias, port, token_user, true))
             .collect();
+        let certificate_file =
+            certificate_file.map(|path| expand_tokens(&path, alias, port, token_user, true));
         let proxy_jump =
             proxy_jump.map(|value| expand_tokens(&value, alias, port, token_user, false));
         let proxy_command =
@@ -392,6 +402,7 @@ impl SshConfig {
             port,
             user,
             identity_files,
+            certificate_file,
             proxy_jump,
             proxy_command,
         })
@@ -482,6 +493,17 @@ impl SshConfig {
                     }
                     let value = args.join(" ");
                     current.identity_files.push(value);
+                }
+                "certificatefile" => {
+                    if args.is_empty() {
+                        return Err(SshConfigError::new(format!(
+                            "{location}: CertificateFile requires a path"
+                        )));
+                    }
+                    let value = args.join(" ");
+                    if current.certificate_file.is_none() {
+                        current.certificate_file = Some(value);
+                    }
                 }
                 "proxyjump" => {
                     let value = args.join(" ");
@@ -873,12 +895,12 @@ fn tokenize(line: &str) -> Result<Vec<String>, String> {
     let mut current = String::new();
     let mut in_token = false;
     let mut quote: Option<char> = None;
-    let mut chars = line.chars();
+    let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         if let Some(active) = quote {
             if c == active {
                 quote = None;
-            } else if c == '\\' && active == '"' {
+            } else if c == '\\' && active == '"' && matches!(chars.peek(), Some('"' | '\\')) {
                 if let Some(next) = chars.next() {
                     current.push(next);
                 }
@@ -892,12 +914,6 @@ fn tokenize(line: &str) -> Result<Vec<String>, String> {
             '"' | '\'' => {
                 quote = Some(c);
                 in_token = true;
-            }
-            '\\' => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                    in_token = true;
-                }
             }
             c if c.is_whitespace() => {
                 if in_token {
@@ -1346,6 +1362,23 @@ mod tests {
     }
 
     #[test]
+    fn windows_paths_keep_unquoted_backslashes() {
+        let config = SshConfig::parse(
+            "Host win\n  HostName win.lan\n  IdentityFile C:\\Users\\me\\.ssh\\id_ed25519\n  CertificateFile \"C:\\Users\\me\\.ssh\\id_ed25519-cert.pub\"\n",
+        )
+        .expect("parse");
+        let host = config.resolve("win").expect("resolve");
+        assert_eq!(
+            host.identity_files.first().map(String::as_str),
+            Some("C:\\Users\\me\\.ssh\\id_ed25519")
+        );
+        assert_eq!(
+            host.certificate_file.as_deref(),
+            Some("C:\\Users\\me\\.ssh\\id_ed25519-cert.pub")
+        );
+    }
+
+    #[test]
     fn match_blocks_evaluate_all_host_originalhost_and_patterns() {
         let config = SshConfig::parse(
             "Match all\n  Port 2100\n\
@@ -1549,5 +1582,45 @@ mod tests {
         let error = load_config_ref("file:").expect_err("empty file ref refused");
         assert!(error.to_string().contains("file:PATH"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn certificate_file_first_match_expands_tokens_and_requires_path() {
+        let config = SshConfig::parse(
+            "Host nas\n  HostName nas.lan\n  User ops\n  CertificateFile ~/.ssh/id_%r-cert-%p.pub\n\
+             Host *\n  CertificateFile /fallback/cert.pub\n",
+        )
+        .expect("parse");
+        let host = config
+            .resolve_with_context("nas", &SshResolveContext::with_user("backup"))
+            .expect("resolve nas");
+        assert_eq!(
+            host.certificate_file.as_deref(),
+            Some(expand_config_path("~/.ssh/id_backup-cert-22.pub").as_str()),
+            "first matching CertificateFile wins with %r/%p expanded"
+        );
+        let other = config.resolve("other").expect("resolve other");
+        assert_eq!(
+            other.certificate_file.as_deref(),
+            Some("/fallback/cert.pub"),
+            "Host * fallback supplies CertificateFile"
+        );
+        assert_eq!(
+            config
+                .resolve("nas")
+                .expect("resolve nas")
+                .certificate_file
+                .as_deref(),
+            Some(expand_config_path("~/.ssh/id_ops-cert-22.pub").as_str()),
+            "config User feeds %r when the context has no user"
+        );
+        let error = SshConfig::parse("Host nas\n  CertificateFile\n")
+            .expect_err("missing CertificateFile path refused");
+        assert!(
+            error
+                .to_string()
+                .contains("CertificateFile requires a path"),
+            "{error}"
+        );
     }
 }

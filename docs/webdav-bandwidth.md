@@ -6,15 +6,11 @@ limits and UTC pause windows on `serve`, `agent`, provider and daemon
 transfers. Everything is pure Rust (std only, no new C dependencies, no
 subprocesses in product paths).
 
-## Why WebDAV, not FUSE
+## Why WebDAV by default, and the FUSE alternative
 
-FUSE is not implemented (current status: WebDAV remains the supported
-filesystem bridge; no FUSE crate or bindings are in-tree). FUSE bindings
-for macOS (macFUSE / FSKit) and Linux (libfuse) require linking a C
-library or an out-of-process helper and, on macOS, a kernel extension or
-Apple-only FSKit framework. That violates Limnium's no-C / `unsafe`-denied /
-no-subprocess product law, and would not build on Windows. The supported
-filesystem bridge is **WebDAV over the existing HTTP endpoint**:
+The default build keeps FUSE out of the dependency graph and works on
+every platform, so WebDAV over the existing HTTP endpoint remains the
+zero-dependency filesystem bridge:
 
 - Finder (macOS), Windows Explorer and Linux `davfs2` all mount WebDAV
   natively or with a standard OS client.
@@ -27,6 +23,16 @@ filesystem bridge is **WebDAV over the existing HTTP endpoint**:
 - Every file byte is read through the vault's slab source with
   BLAKE3-verified decodes; only the drops intersecting a ranged read
   are decoded.
+
+On Linux and macOS, a native read-only FUSE mount of one snapshot is
+also available behind an opt-in Cargo feature:
+`limnium mount <seq|latest> <mountpoint>` built with
+`cargo build -p limnium-cli --features fuse` (pure-Rust `fuse3` crate,
+no C build dependencies, no `unsafe`). It needs `/dev/fuse` plus
+`fusermount3` on Linux or macFUSE on macOS at runtime, is read-only
+(every mutation returns `EROFS`), and never locks or writes the vault.
+Windows has no FUSE build — use `serve --webdav`. See
+[`fuse-mount.md`](fuse-mount.md).
 
 ### macOS File Provider / Finder integration plan
 
@@ -242,7 +248,7 @@ Evaluated setups and their status:
 | WebDAV **provider target** (`provider add --webdav-url`, #105) | **Supported + tested** | Opt-in client push target: Basic auth from env/file refs (redacted), `PUT`/ranged `GET`/`HEAD`/`DELETE`, `PROPFIND` listing with `HEAD` probe fallback, `MKCOL` bootstrap, retries; see [`providers.md`](providers.md#webdav-provider-105). |
 | Remote agent → `limnium serve` over HTTP/HTTPS | **Supported + tested** | The existing append-only serve protocol (`/slabs`, `/manifests`, `/catalog`, `/locate`) is the writable target; agents push idempotently. In-process TLS (`--tls-cert`/`--tls-key`) or a TLS-terminating reverse proxy / Tailscale covers transport; clients verify `https://` certificates against the OS trust store. |
 | NAS/local share mounted as a filesystem | **Supported via OS mount** | Put the vault directory on the mounted share; slab/snapshot files are ordinary immutable files and `file:` locators read them. Advisory single-writer locking (`limnium.lock` / `vault.lock`) depends on the share honoring POSIX/Windows advisory locks; SMB/NFS lock semantics vary, so run one writer (daemon) per share and avoid concurrent writers across hosts. Not covered by an automated SMB/NFS test harness in this repo. |
-| SMB provider transport | **Not implemented** | No SMB client in-tree; use an OS-mounted SMB share as a vault/provider `LocalDir` root. |
+| SMB provider transport | **Supported + tested** | Pure-Rust SMB2/3 client over the `smb2` crate (named-account NTLM, signed sessions by default, optional SMB3 encryption, no C/FFI, no subprocess `smbclient`, no OS mount, MSRV 1.85); see [`providers.md`](providers.md#smb-provider-wave-19). |
 | SFTP/SSH target | **Supported + tested** | Shipped pure-Rust SSH-2 + SFTP v3 provider client (no subprocess `ssh`/`sftp` shim, no C/asm, MSRV 1.85); see [`providers.md`](providers.md#sftp-provider-105). |
 | macOS File Provider native extension | **Planned / documented** | See the File Provider plan above; requires the Swift/Apple-SDK app extension, not pure-Rust core. |
 

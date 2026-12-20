@@ -22,6 +22,55 @@ const TEST_TLS_CLIENT_CERT_PEM: &str =
     include_str!("../../limnium-core/tests/fixtures/tls/client.pem");
 const TEST_TLS_CLIENT_KEY_PEM: &str =
     include_str!("../../limnium-core/tests/fixtures/tls/client-key.pem");
+const TEST_TLS_CLIENT2_KEY_PEM: &str =
+    include_str!("../../limnium-core/tests/fixtures/tls/client-2-key.pem");
+
+fn write_ca_pem(dir: &Path) -> PathBuf {
+    let path = dir.join("ca.pem");
+    std::fs::write(&path, pem_block("CERTIFICATE", TEST_TLS_CA_DER)).expect("ca pem");
+    path
+}
+
+fn write_client_fixtures(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let ca = dir.join("client-ca.pem");
+    let cert = dir.join("client.pem");
+    let key = dir.join("client-key.pem");
+    std::fs::write(&ca, TEST_TLS_CLIENT_CA_PEM).expect("client ca");
+    std::fs::write(&cert, TEST_TLS_CLIENT_CERT_PEM).expect("client cert");
+    std::fs::write(&key, TEST_TLS_CLIENT_KEY_PEM).expect("client key");
+    (ca, cert, key)
+}
+
+fn run_cli(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args(args)
+        .output()
+        .expect("run limnium")
+}
+
+fn run_cli_owned(args: &[String]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args(args)
+        .output()
+        .expect("run limnium")
+}
+
+fn combined_output(output: &std::process::Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn parse_json(output: &std::process::Output) -> serde_json::Value {
+    serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap_or_else(|error| {
+        panic!(
+            "stdout is not JSON ({error}): {:?}",
+            combined_output(output)
+        )
+    })
+}
 
 struct TempDir(PathBuf);
 
@@ -421,6 +470,520 @@ fn cli_serve_mtls_flags_and_json_diagnostics() {
     assert!(
         no_cert.get("/health").is_err(),
         "client without a certificate must be rejected"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_mtls_clients_agent_restore_and_target_use_client_cert_and_ca() {
+    install_test_root_certificate(TEST_TLS_CA_DER).expect("install test root CA");
+    let work = workdir("mtls-clients");
+    let (cert, key) = write_pem_fixtures(&work.0);
+    let (client_ca, client_cert, client_key) = write_client_fixtures(&work.0);
+    let ca_pem = write_ca_pem(&work.0);
+    let vault = work.0.join("serve-vault");
+    let server = start_serve(
+        &vault,
+        &[
+            "--token",
+            "laptop=tok-laptop",
+            "--tls-cert",
+            cert.to_str().expect("cert path"),
+            "--tls-key",
+            key.to_str().expect("key path"),
+            "--tls-client-ca",
+            client_ca.to_str().expect("client ca path"),
+        ],
+    );
+    assert_eq!(server.json["mtls"].as_bool(), Some(true), "{}", server.json);
+
+    let src = work.0.join("src");
+    std::fs::create_dir_all(&src).expect("src dir");
+    std::fs::write(src.join("hello.txt"), b"hello over mTLS\n").expect("source file");
+    let big: Vec<u8> = (0..200_000usize)
+        .map(|i| u8::try_from((i * 31 + 7) % 251).expect("byte"))
+        .collect();
+    std::fs::write(src.join("big.bin"), &big).expect("large source file");
+    let staging = work.0.join("staging");
+
+    // Agent push over mTLS with client cert + private CA file.
+    let out = run_cli(&[
+        "--json",
+        "--vault",
+        &server.url,
+        "agent",
+        "--source",
+        src.to_str().expect("src"),
+        "--token",
+        "tok-laptop",
+        "--tag",
+        "tls-agent",
+        "--staging",
+        staging.to_str().expect("staging"),
+        "--tls-ca",
+        ca_pem.to_str().expect("ca"),
+        "--tls-client-cert",
+        client_cert.to_str().expect("client cert"),
+        "--tls-client-key",
+        client_key.to_str().expect("client key"),
+    ]);
+    assert!(
+        out.status.success(),
+        "CLI mTLS agent failed: {}",
+        combined_output(&out)
+    );
+    let report = parse_json(&out);
+    assert_eq!(report["latest_seq"].as_u64(), Some(1), "{report}");
+    assert_eq!(report["pushed_manifests"].as_u64(), Some(1), "{report}");
+    assert!(
+        report["uploaded_slabs"].as_u64().is_some_and(|n| n >= 1),
+        "{report}"
+    );
+
+    // Without a client certificate the mTLS handshake fails.
+    let out = run_cli(&[
+        "--json",
+        "--vault",
+        &server.url,
+        "agent",
+        "--source",
+        src.to_str().expect("src"),
+        "--token",
+        "tok-laptop",
+        "--staging",
+        staging.to_str().expect("staging"),
+        "--tls-ca",
+        ca_pem.to_str().expect("ca"),
+    ]);
+    assert!(
+        !out.status.success(),
+        "CLI agent without a client certificate must fail: {}",
+        combined_output(&out)
+    );
+
+    // Remote restore over mTLS.
+    let restored = work.0.join("restored");
+    let restore_vault = work.0.join("restore-vault");
+    let out = run_cli(&[
+        "--json",
+        "--vault",
+        restore_vault.to_str().expect("restore vault"),
+        "restore",
+        "1",
+        "--from",
+        &server.url,
+        "--token",
+        "tok-laptop",
+        "--path",
+        "hello.txt",
+        "--to",
+        restored.to_str().expect("dest"),
+        "--tls-ca",
+        ca_pem.to_str().expect("ca"),
+        "--tls-client-cert",
+        client_cert.to_str().expect("client cert"),
+        "--tls-client-key",
+        client_key.to_str().expect("client key"),
+    ]);
+    assert!(
+        out.status.success(),
+        "CLI mTLS remote restore failed: {}",
+        combined_output(&out)
+    );
+    let report = parse_json(&out);
+    assert_eq!(report["files"].as_u64(), Some(1), "{report}");
+    assert_eq!(
+        std::fs::read(restored.join("hello.txt")).expect("restored hello.txt"),
+        b"hello over mTLS\n"
+    );
+
+    // TLS flags without --from are rejected for local restores.
+    let out = run_cli(&[
+        "--json",
+        "--vault",
+        restore_vault.to_str().expect("restore vault"),
+        "restore",
+        "1",
+        "--to",
+        work.0.join("local-dest").to_str().expect("local dest"),
+        "--tls-ca",
+        ca_pem.to_str().expect("ca"),
+    ]);
+    assert!(
+        !out.status.success(),
+        "local restore with TLS flags must fail: {}",
+        combined_output(&out)
+    );
+    assert!(
+        combined_output(&out).contains("only apply to remote restores"),
+        "unexpected local-restore TLS error: {}",
+        combined_output(&out)
+    );
+
+    // Target pairing over mTLS: probe uses flags and stores paths.
+    let token_file = work.0.join("token");
+    std::fs::write(&token_file, "tok-laptop\n").expect("token file");
+    let targets_vault = work.0.join("targets-vault");
+    std::fs::create_dir_all(&targets_vault).expect("targets vault dir");
+    let out = run_cli(&[
+        "--json",
+        "--vault",
+        targets_vault.to_str().expect("targets vault"),
+        "target",
+        "add",
+        "nas",
+        "--serve-url",
+        &server.url,
+        "--token-file",
+        token_file.to_str().expect("token file"),
+        "--tls-ca",
+        ca_pem.to_str().expect("ca"),
+        "--tls-client-cert",
+        client_cert.to_str().expect("client cert"),
+        "--tls-client-key",
+        client_key.to_str().expect("client key"),
+    ]);
+    assert!(
+        out.status.success(),
+        "CLI mTLS target add failed: {}",
+        combined_output(&out)
+    );
+    let added = parse_json(&out);
+    assert_eq!(added["probe"]["ok"].as_bool(), Some(true), "{added}");
+    assert_eq!(
+        added["probe"]["authenticated"].as_bool(),
+        Some(true),
+        "{added}"
+    );
+    assert_eq!(added["target"]["kind"].as_str(), Some("serve"), "{added}");
+    let targets_text =
+        std::fs::read_to_string(targets_vault.join("targets.json")).expect("targets.json");
+    assert!(
+        targets_text.contains("ca_file")
+            && targets_text.contains("client_cert")
+            && targets_text.contains("client_key"),
+        "stored TLS option paths: {targets_text}"
+    );
+    assert!(
+        !targets_text.contains("BEGIN PRIVATE KEY"),
+        "client key contents must never be stored: {targets_text}"
+    );
+    assert!(
+        !targets_text.contains("tok-laptop"),
+        "token value must never be stored: {targets_text}"
+    );
+
+    // `target test` uses the stored TLS option paths (fresh process, no
+    // test root installed).
+    let out = run_cli(&[
+        "--json",
+        "--vault",
+        targets_vault.to_str().expect("targets vault"),
+        "target",
+        "test",
+        "nas",
+    ]);
+    assert!(
+        out.status.success(),
+        "CLI stored mTLS target test failed: {}",
+        combined_output(&out)
+    );
+    let tested = parse_json(&out);
+    assert_eq!(tested["ok"].as_bool(), Some(true), "{tested}");
+
+    // TLS flags on a local target are rejected.
+    let out = run_cli(&[
+        "--json",
+        "--vault",
+        targets_vault.to_str().expect("targets vault"),
+        "target",
+        "add",
+        "local",
+        "--path",
+        work.0.join("local").to_str().expect("local"),
+        "--tls-ca",
+        ca_pem.to_str().expect("ca"),
+    ]);
+    assert!(
+        !out.status.success(),
+        "local target with TLS flags must fail: {}",
+        combined_output(&out)
+    );
+    assert!(
+        combined_output(&out).contains("apply to --serve-url targets"),
+        "unexpected local-target TLS error: {}",
+        combined_output(&out)
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_client_tls_flags_reject_missing_invalid_mismatched_files_and_provider_config() {
+    let work = workdir("mtls-errors");
+    let (client_ca, client_cert, client_key) = write_client_fixtures(&work.0);
+    let _ = client_ca;
+    let ca_pem = write_ca_pem(&work.0);
+    let other_key = work.0.join("client-2-key.pem");
+    std::fs::write(&other_key, TEST_TLS_CLIENT2_KEY_PEM).expect("other key");
+    let missing_cert = work.0.join("missing-client.pem");
+    let missing_key = work.0.join("missing-client-key.pem");
+    let missing_ca = work.0.join("missing-ca.pem");
+    let fake_url = "https://127.0.0.1:1";
+    let restore_vault = work.0.join("restore-vault");
+    let dest = work.0.join("dest");
+
+    let restore_args = |extra: &[&str]| -> Vec<String> {
+        let mut args: Vec<String> = [
+            "--json",
+            "--vault",
+            restore_vault.to_str().expect("restore vault"),
+            "restore",
+            "1",
+            "--from",
+            fake_url,
+            "--token",
+            "tok",
+            "--to",
+            dest.to_str().expect("dest"),
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        for value in extra {
+            args.push((*value).to_string());
+        }
+        args
+    };
+
+    let out = run_cli_owned(&restore_args(&[
+        "--tls-ca",
+        ca_pem.to_str().expect("ca"),
+        "--tls-client-cert",
+        client_cert.to_str().expect("cert"),
+    ]));
+    assert!(
+        !out.status.success(),
+        "restore with unpaired client cert must fail"
+    );
+    assert!(
+        combined_output(&out).contains("must be set together"),
+        "unpaired cert error: {}",
+        combined_output(&out)
+    );
+
+    let out = run_cli_owned(&restore_args(&[
+        "--tls-ca",
+        ca_pem.to_str().expect("ca"),
+        "--tls-client-cert",
+        missing_cert.to_str().expect("missing cert"),
+        "--tls-client-key",
+        missing_key.to_str().expect("missing key"),
+    ]));
+    assert!(
+        !out.status.success(),
+        "restore with missing client cert/key must fail"
+    );
+    let message = combined_output(&out);
+    assert!(
+        message.contains("cannot read TLS client certificate file")
+            && message.contains("missing-client.pem"),
+        "missing cert error: {message}"
+    );
+    assert!(
+        !message.contains("BEGIN PRIVATE KEY"),
+        "error output must not echo key material: {message}"
+    );
+
+    let out = run_cli_owned(&restore_args(&[
+        "--tls-ca",
+        ca_pem.to_str().expect("ca"),
+        "--tls-client-cert",
+        client_cert.to_str().expect("cert"),
+        "--tls-client-key",
+        other_key.to_str().expect("other key"),
+    ]));
+    assert!(
+        !out.status.success(),
+        "restore with mismatched client key must fail"
+    );
+    assert!(
+        combined_output(&out).contains("does not match the certificate"),
+        "mismatched key error: {}",
+        combined_output(&out)
+    );
+
+    // Agent also validates TLS options before any network call succeeds.
+    let src = work.0.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("agent.txt"), b"agent source\n").expect("agent source file");
+    let staging = work.0.join("staging");
+    let out = run_cli(&[
+        "--json",
+        "--vault",
+        fake_url,
+        "agent",
+        "--source",
+        src.to_str().expect("src"),
+        "--token",
+        "tok",
+        "--staging",
+        staging.to_str().expect("staging"),
+        "--tls-client-cert",
+        client_cert.to_str().expect("cert"),
+    ]);
+    assert!(!out.status.success(), "agent with unpaired cert must fail");
+    assert!(
+        combined_output(&out).contains("must be set together"),
+        "agent pairing error: {}",
+        combined_output(&out)
+    );
+
+    // Target add validates TLS files before persisting.
+    let targets_vault = work.0.join("targets-vault");
+    std::fs::create_dir_all(&targets_vault).expect("targets vault dir");
+    let out = run_cli(&[
+        "--json",
+        "--vault",
+        targets_vault.to_str().expect("targets vault"),
+        "target",
+        "add",
+        "nas",
+        "--serve-url",
+        fake_url,
+        "--no-test",
+        "--tls-ca",
+        missing_ca.to_str().expect("missing ca"),
+        "--tls-client-cert",
+        client_cert.to_str().expect("cert"),
+        "--tls-client-key",
+        client_key.to_str().expect("key"),
+    ]);
+    assert!(
+        !out.status.success(),
+        "target add with missing CA must fail"
+    );
+    assert!(
+        combined_output(&out).contains("cannot read TLS CA file")
+            && combined_output(&out).contains("missing-ca.pem"),
+        "target missing CA error: {}",
+        combined_output(&out)
+    );
+
+    // Provider HTTP endpoint config via CLI: valid persistence and
+    // rejected invalid configurations.
+    let provider_vault = work.0.join("provider-vault");
+    let out = run_cli(&[
+        "--vault",
+        provider_vault.to_str().expect("provider vault"),
+        "init",
+    ]);
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        combined_output(&out)
+    );
+    let out = run_cli(&[
+        "--json",
+        "--vault",
+        provider_vault.to_str().expect("provider vault"),
+        "provider",
+        "add",
+        "--id",
+        "r2",
+        "--url",
+        "https://127.0.0.1:1/slabs",
+        "--tls-ca",
+        ca_pem.to_str().expect("ca"),
+        "--tls-client-cert",
+        client_cert.to_str().expect("cert"),
+        "--tls-client-key",
+        client_key.to_str().expect("key"),
+    ]);
+    assert!(
+        out.status.success(),
+        "CLI provider add with HTTP TLS options failed: {}",
+        combined_output(&out)
+    );
+    let providers_text =
+        std::fs::read_to_string(provider_vault.join("providers.json")).expect("providers.json");
+    assert!(
+        providers_text.contains("ca_file")
+            && providers_text.contains("client_cert")
+            && providers_text.contains("client_key"),
+        "providers.json stores TLS option paths: {providers_text}"
+    );
+    assert!(
+        !providers_text.contains("BEGIN PRIVATE KEY"),
+        "providers.json must not store key contents: {providers_text}"
+    );
+
+    let out = run_cli(&[
+        "--json",
+        "--vault",
+        provider_vault.to_str().expect("provider vault"),
+        "provider",
+        "add",
+        "--id",
+        "r2",
+        "--url",
+        "https://127.0.0.1:1/slabs",
+        "--tls-client-cert",
+        client_cert.to_str().expect("cert"),
+    ]);
+    assert!(
+        !out.status.success(),
+        "provider add with unpaired TLS options must fail"
+    );
+    assert!(
+        combined_output(&out).contains("must be set together"),
+        "provider pairing error: {}",
+        combined_output(&out)
+    );
+
+    let out = run_cli(&[
+        "--json",
+        "--vault",
+        provider_vault.to_str().expect("provider vault"),
+        "provider",
+        "add",
+        "--id",
+        "r2",
+        "--url",
+        "http://127.0.0.1:1/slabs",
+        "--tls-ca",
+        ca_pem.to_str().expect("ca"),
+    ]);
+    assert!(
+        !out.status.success(),
+        "provider add with http URL and TLS options must fail"
+    );
+    assert!(
+        combined_output(&out).contains("require an https://"),
+        "provider http TLS error: {}",
+        combined_output(&out)
+    );
+
+    let out = run_cli(&[
+        "--json",
+        "--vault",
+        provider_vault.to_str().expect("provider vault"),
+        "provider",
+        "add",
+        "--id",
+        "r2",
+        "--dir",
+        work.0.join("dir").to_str().expect("dir"),
+        "--tls-ca",
+        ca_pem.to_str().expect("ca"),
+    ]);
+    assert!(
+        !out.status.success(),
+        "provider add with dir and TLS options must fail"
+    );
+    assert!(
+        combined_output(&out).contains("apply only to an --url"),
+        "provider non-http TLS error: {}",
+        combined_output(&out)
     );
 }
 

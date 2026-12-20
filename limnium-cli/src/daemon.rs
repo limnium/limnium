@@ -723,9 +723,10 @@ fn run_scheduled_serve_sync(shared: &Arc<Mutex<Shared>>) {
         if !target.scheduled {
             continue;
         }
-        let limnium_core::target::TargetKind::Serve { url, token_ref } = &target.kind else {
+        let limnium_core::target::TargetKind::Serve { url, token_ref, .. } = &target.kind else {
             continue;
         };
+        let tls = target.tls_options();
         let token = match token_ref {
             Some(reference) => match limnium_core::target::resolve_token_ref(reference) {
                 Ok(token) => Some(token),
@@ -739,10 +740,11 @@ fn run_scheduled_serve_sync(shared: &Arc<Mutex<Shared>>) {
             },
             None => None,
         };
-        match limnium_core::agent::push_vault_to_serve(
+        match limnium_core::agent::push_vault_to_serve_with_tls(
             &vault_dir,
             url,
             token.as_deref(),
+            &tls,
             &limnium_core::RateLimitConfig::default(),
         ) {
             Ok(report) => telemetry(

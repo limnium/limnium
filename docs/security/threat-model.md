@@ -48,7 +48,7 @@ remain before 1.0.
    bytes and metadata, and to detect tampering/corruption.
 3. **Key material** — vault master key, recipient (X25519) secret keys,
    manifest signing (Ed25519) secret keys.
-4. **Credentials** — `serve` bearer tokens, provider/OAuth/SFTP/AI/
+4. **Credentials** — `serve` bearer tokens, provider/OAuth/SFTP/SMB/AI/
    webhook credential references, signing keys.
 5. **Host integrity** — the daemon process and the user's filesystem.
 6. **Release integrity** — source, binaries, and SBOM.
@@ -283,12 +283,17 @@ Secrets in process memory are not locked or zeroized by the product.
   agent` / remote restore / target probe) accept both `http://` and
   `https://` endpoints and verify the certificate in-process against
   the OS native trust store (`rustls-native-certs`, hostname/IP
-  checked, no skip-verify switch); the library
-  `HttpClient::with_client_auth` can present a client certificate for
-  mTLS (current CLI agent/restore flags do not expose client cert
-  paths). Tokens and vault bytes travel in cleartext on the wire when
-  plain `http://` is used; use `https://` (in-process or proxy),
-  Tailscale, or a private network.
+  checked, no skip-verify switch). `--tls-ca <pem>` adds
+  private/enterprise CA trust anchors (validated; added to the OS store,
+  not replacing it), and `--tls-client-cert`/`--tls-client-key` present
+  an mTLS client certificate on `limnium agent`, `limnium restore
+  --from <url>`, and `limnium target add --serve-url <url>` (validated
+  pair; target pairing stores paths only — never key contents — and
+  reuses them for `target test` and daemon scheduled pushes). Library
+  callers use `ClientTlsOptions` with `HttpClient::new_with_tls` (or
+  `with_client_auth` + `with_ca_file`). Tokens and vault bytes travel
+  in cleartext on the wire when plain `http://` is used; use `https://`
+  (in-process or proxy), Tailscale, or a private network.
 - **TLS configuration and limits.** Certificate/key paths are
   operator-supplied files and are required together; missing,
   malformed, encrypted, mismatched files, and invalid/missing client
@@ -371,10 +376,12 @@ Secrets in process memory are not locked or zeroized by the product.
 - **Current state**: `providers.json` endpoints are local-directory
   roots (`LocalDir`), read-only HTTP(S) range base URLs (`Http`),
   S3-compatible buckets (`S3`, SigV4 — #89), `WebDAV` collections
-  (`WebDav`, Basic auth — #105), SFTP (`#105`), or OAuth consumer
-  storages. Credentials — S3/WebDAV keys, OAuth client secrets, SFTP
-  passwords/keys/passphrases, AI API keys, serve bearer tokens, and
-  alert webhook URLs — are stored **only as credential references**:
+  (`WebDav`, Basic auth — #105), SFTP (`#105`), SMB2/3 shares (`Smb`,
+  named-account NTLM — wave 19), or OAuth consumer storages.
+  Credentials — S3/WebDAV keys, OAuth client secrets, SFTP
+  passwords/keys/passphrases, SMB passwords, AI API keys, serve bearer
+  tokens, and alert webhook URLs — are stored **only as credential
+  references**:
   `env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT` (and/or a
   credentials-file path) — never as secret values; resolved credentials
   have redacted `Debug` output and error messages name references,
@@ -391,14 +398,20 @@ Secrets in process memory are not locked or zeroized by the product.
   in-process over rustls 0.23 with the pure-Rust RustCrypto provider
   and the OS native trust store (`rustls-native-certs`), verifying the
   endpoint host via SNI/hostname (or IP SAN) checks. There is no
-  skip-verify switch and no private/enterprise CA root override in this
-  pass; plain `http://` remains accepted.
+  skip-verify switch. Read-only HTTP-range provider endpoints accept
+  optional serde-defaulted `ca_file` (extra private/enterprise CA trust
+  anchors), `client_cert`, and `client_key` (mTLS; both or neither)
+  path fields in `providers.json` — validated (readable PEM, key/cert
+  match) before use, with errors naming files and reasons only and
+  paths (never key contents) stored; plain `http://` remains accepted
+  and rejects TLS options.
 - **Handling**: prefer `https://` endpoints (verified in-process) or
   terminate TLS and any additional provider auth in front of the
   endpoint (private network/VPN/Tailscale, reverse proxy, or
   object-store gateway), or rely on the reference-based env/file/
-  keychain credentials for S3/WebDAV/SFTP/OAuth. Never embed credentials
-  in URLs or `providers.json` — the file is plaintext vault metadata.
+  keychain credentials for S3/WebDAV/SFTP/SMB/OAuth. Never embed
+  credentials in URLs or `providers.json` — the file is plaintext vault
+  metadata.
   Limit env files and the credentials file to the API user (vault
   metadata never contains the values). Keychain entries are stored with
   the OS user's keychain protection (macOS `AfterFirstUnlockThisDeviceOnly`,
@@ -411,7 +424,11 @@ Secrets in process memory are not locked or zeroized by the product.
   the `serve` bearer token (§5); it is not persisted in the vault and
   not logged. The product HTTP client (`serve` clients / agent / remote
   restore) and the S3/WebDAV/HTTP-range provider transports implement
-  TLS in-process for `https://` endpoints. The engine's tiered `http:`
+  TLS in-process for `https://` endpoints. SMB does not use TLS: it
+  rides SMB2/3 over TCP with request signing verified by the `smb2`
+  client on named-account sessions (unsigned guest sessions are refused
+  by default via `require_signing`), and `require_encryption` refuses a
+  session without SMB3 encryption. The engine's tiered `http:`
   locator (`limnifs_core::http_locator`) still speaks plain HTTP;
   terminate TLS in a proxy, Tailscale, or a private network for that
   locator.
@@ -435,7 +452,7 @@ Secrets in process memory are not locked or zeroized by the product.
 - **Future requirement**: any future credential storage must use the OS
   keychain or environment/file references (never vault metadata,
   manifests, or logs), with least privilege and rotation; document it
-  here before shipping. (Provider/OAuth/SFTP/AI/webhook credential
+  here before shipping. (Provider/OAuth/SFTP/SMB/AI/webhook credential
   references follow this rule: env/file/keychain references only,
   redacted `Debug`/errors.)
 
@@ -591,8 +608,8 @@ CI runners.
 | Key recovery | No escrow; lost identities lose sealed data | By design; offline identity backups |
 | Key freshness | `vault.key`/`state.json` rollback/replay not authenticated | Offline/immutable key-state backups; future signed state |
 | Daemon IPC | No app-level auth or peer-credential check; same-UID trust | Socket `0600` + `0700` vault dir; never share vault dir across users |
-| `serve` transport | Plain HTTP by default (token/bytes cleartext on wire); optional in-process TLS with mTLS (`--tls-client-ca`) and size/mtime-triggered cert/key/CA reload | Use `--tls-cert`/`--tls-key`/`--tls-client-ca` (`https://` verified by clients; mTLS adds a handshake gate) or TLS proxy/Tailscale/loopback; `0600` key; constant-time token compare |
-| Provider transport | `serve` supports in-process HTTPS on server and clients; the engine's `http:` locator still speaks plain HTTP; S3/WebDAV/HTTP-provider clients support in-process HTTPS (rustls + pure-Rust RustCrypto provider + OS native trust store) | Use `https://` for `serve` and S3/WebDAV/HTTP providers; TLS proxy for the engine `http:` locator; no secrets in `providers.json` |
+| `serve` transport | Plain HTTP by default (token/bytes cleartext on wire); optional in-process TLS with mTLS (`--tls-client-ca`) and size/mtime-triggered cert/key/CA reload | Use `--tls-cert`/`--tls-key`/`--tls-client-ca` (`https://` verified by clients; client `--tls-ca`/`--tls-client-cert`/`--tls-client-key` add private CA trust and mTLS identity; mTLS adds a handshake gate) or TLS proxy/Tailscale/loopback; `0600` key; constant-time token compare |
+| Provider transport | `serve` supports in-process HTTPS on server and clients; the engine's `http:` locator still speaks plain HTTP; S3/WebDAV/HTTP-provider clients support in-process HTTPS (rustls + pure-Rust RustCrypto provider + OS native trust store; HTTP-range endpoints also support `ca_file` extra trust anchors and `client_cert`/`client_key` mTLS); SMB2/3 uses request signing (required by default) and optional SMB3 encryption | Use `https://` for `serve` and S3/WebDAV/HTTP providers; keep SMB `require_signing` on and enable `require_encryption`; TLS proxy for the engine `http:` locator; no secrets in `providers.json` (TLS option paths only) |
 | `serve` authz | Token grants whole served vault within quota; no per-host ACL | Trusted-device model; per-host tokens + quotas; rotate |
 | Provider credentials | References only: `env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT` (and/or a credentials-file path; never values), redacted `Debug`/errors; OS keychain backends on macOS/Linux/Windows with no plaintext fallback; HTTP range has no auth | Out-of-band env/file/keychain with least privilege; never put secrets in `providers.json`; fallback error if the OS keychain is unavailable |
 | Ransomware / local tampering | Local vault mutable; no local WORM | Offsite append-only `serve`, multi-provider redundancy, Object Lock (operator/provider-enforced) |

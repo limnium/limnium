@@ -300,6 +300,11 @@ struct SftpAddArgs {
     /// `file:PATH`, or `keychain:SERVICE/ACCOUNT`).
     #[arg(long = "sftp-key-passphrase-ref")]
     sftp_key_passphrase_ref: Option<String>,
+    /// OpenSSH user-certificate public file reference (`env:VAR`,
+    /// `file:PATH`, or `keychain:SERVICE/ACCOUNT`) paired with
+    /// `--sftp-key-ref`; sent as the publickey certificate.
+    #[arg(long = "sftp-key-cert-ref")]
+    sftp_key_cert_ref: Option<String>,
     /// Remote directory prefix (e.g. `/srv/limnium/slabs`).
     #[arg(long = "sftp-prefix")]
     sftp_prefix: Option<String>,
@@ -342,6 +347,57 @@ struct SftpAddArgs {
     /// Explicit ssh-agent socket/pipe path (implies `--sftp-agent`).
     #[arg(long = "sftp-agent-socket")]
     sftp_agent_socket: Option<String>,
+}
+
+/// SMB2/3 provider transport options shared by `provider add`,
+/// `provider setup` (wave 19).
+#[derive(Clone, Debug, Default, clap::Args)]
+#[allow(clippy::struct_field_names)]
+struct SmbAddArgs {
+    /// SMB host name or IP address (enables the SMB transport).
+    #[arg(long = "smb-host")]
+    smb_host: Option<String>,
+    /// SMB port (default 445).
+    #[arg(long = "smb-port")]
+    smb_port: Option<u16>,
+    /// SMB share name (e.g. `backups`).
+    #[arg(long = "smb-share")]
+    smb_share: Option<String>,
+    /// SMB account user name (a named account signs the session).
+    #[arg(long = "smb-username")]
+    smb_username: Option<String>,
+    /// Password reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`; never a raw password).
+    #[arg(long = "smb-password-ref")]
+    smb_password_ref: Option<String>,
+    /// Optional NetBIOS/NT domain for NTLM authentication.
+    #[arg(long = "smb-domain")]
+    smb_domain: Option<String>,
+    /// Share-relative directory prefix (e.g. `limnium/slabs`; empty means
+    /// the share root).
+    #[arg(long = "smb-prefix")]
+    smb_prefix: Option<String>,
+    /// Refuse a guest/anonymous (unsigned) session (default true; pass
+    /// `--smb-require-signing false` to allow an unsigned session).
+    #[arg(
+        long = "smb-require-signing",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    smb_require_signing: bool,
+    /// Require SMB 3 encryption on the negotiated share/session (default
+    /// false: encryption follows what the server offers).
+    #[arg(long = "smb-require-encryption")]
+    smb_require_encryption: bool,
+    /// Connect/response timeout in milliseconds (default 30000).
+    #[arg(long = "smb-timeout-ms")]
+    smb_timeout_ms: Option<u64>,
+    /// Attempts per operation for retryable failures (default 3).
+    #[arg(long = "smb-max-attempts")]
+    smb_max_attempts: Option<u32>,
+    /// Base retry delay in milliseconds (default 200).
+    #[arg(long = "smb-retry-delay-ms")]
+    smb_retry_delay_ms: Option<u64>,
 }
 
 /// Consumer OAuth provider transport options shared by `provider add`,
@@ -392,6 +448,39 @@ struct OAuthAddArgs {
     onedrive_graph_base: Option<String>,
 }
 
+/// Client TLS options shared by `serve` clients (`agent`, remote
+/// `restore`, `target add`, HTTP provider endpoints).
+#[derive(Clone, Debug, Default, clap::Args)]
+#[allow(clippy::struct_field_names)]
+struct TlsClientArgs {
+    /// PEM file with CA certificate(s) trusted in addition to the OS
+    /// trust store for `https://` endpoints (private/enterprise CA).
+    #[arg(long = "tls-ca", value_name = "PEM")]
+    tls_ca: Option<PathBuf>,
+    /// PEM client certificate chain (leaf first) presented for mTLS on
+    /// `https://` endpoints; must be paired with `--tls-client-key`.
+    #[arg(long = "tls-client-cert", value_name = "PEM")]
+    tls_client_cert: Option<PathBuf>,
+    /// PEM private key (`PKCS#8`/`PKCS#1`/`SEC1`) matching
+    /// `--tls-client-cert`; keep it owner-only (`0600`).
+    #[arg(long = "tls-client-key", value_name = "PEM")]
+    tls_client_key: Option<PathBuf>,
+}
+
+impl TlsClientArgs {
+    fn to_options(&self) -> limnium_core::http::ClientTlsOptions {
+        limnium_core::http::ClientTlsOptions {
+            ca_file: self.tls_ca.clone(),
+            client_cert: self.tls_client_cert.clone(),
+            client_key: self.tls_client_key.clone(),
+        }
+    }
+
+    fn is_set(&self) -> bool {
+        self.tls_ca.is_some() || self.tls_client_cert.is_some() || self.tls_client_key.is_some()
+    }
+}
+
 #[derive(Clone, Subcommand)]
 enum ProviderAction {
     /// Add or replace a provider endpoint in `<vault>/providers.json`.
@@ -399,12 +488,12 @@ enum ProviderAction {
         /// Provider id matching a price-book row (`b2`, `r2`, custom).
         #[arg(long)]
         id: String,
+        /// HTTP(S) range endpoint base URL (`<base_url>/<name>`).
+        #[arg(long)]
+        url: Option<String>,
         /// Local directory object-store root (`<root>/<name>`).
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Plain-HTTP range endpoint base URL (`<base_url>/<name>`).
-        #[arg(long)]
-        url: Option<String>,
         /// Tie-break latency in milliseconds (default 0).
         #[arg(long)]
         latency_ms: Option<u32>,
@@ -422,6 +511,10 @@ enum ProviderAction {
         oauth: OAuthAddArgs,
         #[command(flatten)]
         sftp: SftpAddArgs,
+        #[command(flatten)]
+        smb: SmbAddArgs,
+        #[command(flatten)]
+        tls: TlsClientArgs,
     },
     /// Run an OAuth 2.0 authorization flow and write a token file (0600,
     /// atomic) for a consumer provider (#105).
@@ -527,7 +620,7 @@ enum ProviderAction {
         /// Local directory object-store root.
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Plain-HTTP range endpoint base URL.
+        /// HTTP(S) range endpoint base URL.
         #[arg(long)]
         url: Option<String>,
         /// Tie-break latency in milliseconds (default 0).
@@ -544,6 +637,10 @@ enum ProviderAction {
         oauth: OAuthAddArgs,
         #[command(flatten)]
         sftp: SftpAddArgs,
+        #[command(flatten)]
+        smb: SmbAddArgs,
+        #[command(flatten)]
+        tls: TlsClientArgs,
         /// Create the bucket if it does not exist.
         #[arg(long)]
         create_bucket: bool,
@@ -1538,6 +1635,9 @@ enum Cmd {
         /// report; strict refuses lossy restores.
         #[arg(long, value_enum)]
         fidelity: Option<FidelityArg>,
+        /// Client TLS options for remote restores (`--from https://...`).
+        #[command(flatten)]
+        tls: TlsClientArgs,
     },
     /// List one level of a snapshot's tree (or a single file).
     Ls {
@@ -1639,6 +1739,30 @@ enum Cmd {
         #[arg(long = "pause-window")]
         pause_windows: Vec<String>,
     },
+    /// Mount a snapshot read-only over FUSE at an empty directory (opt-in
+    /// `fuse` Cargo feature; Linux /dev/fuse + fuse3, macOS macFUSE;
+    /// Windows: use `serve --webdav`)
+    Mount {
+        /// Snapshot sequence number or `latest`.
+        snapshot: String,
+        /// Empty mount point directory (must not be the vault or inside it).
+        mountpoint: PathBuf,
+        /// Expose only this subtree as the mount root.
+        #[arg(long)]
+        path: Option<String>,
+        /// Explicit foreground assertion (mounts always serve in the
+        /// foreground; Ctrl-C unmounts cleanly).
+        #[arg(long)]
+        foreground: bool,
+        /// Explicit read-only assertion (the mount is always read-only;
+        /// every mutation returns EROFS).
+        #[arg(long = "read-only")]
+        read_only: bool,
+        /// Allow mounting when running as root (Linux `mount(2)` path;
+        /// macOS macFUSE may reject root mounts).
+        #[arg(long = "allow-root")]
+        allow_root: bool,
+    },
     /// Snapshot a source locally (staging vault = offline queue) and push
     /// new slabs + manifests to a `limnium serve` endpoint (idempotent,
     /// offline-tolerant). Pass the endpoint URL as the global `--vault`.
@@ -1670,6 +1794,9 @@ enum Cmd {
         /// Daily UTC pause window `HH:MM-HH:MM` (repeatable, #97).
         #[arg(long = "pause-window")]
         pause_windows: Vec<String>,
+        /// Client TLS options for an `https://` serve endpoint.
+        #[command(flatten)]
+        tls: TlsClientArgs,
     },
     /// Prune old snapshots under a GFS retention policy (or `--keep-latest`).
     Prune {
@@ -2090,6 +2217,7 @@ enum RecoveryAction {
 }
 
 #[derive(Clone, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum TargetAction {
     /// Pair a local/mounted-volume target or a `limnium serve` endpoint.
     /// Validates writability/connectivity with a tiny probe, stores only
@@ -2123,6 +2251,10 @@ enum TargetAction {
         /// Enable scheduled cloud sync in `daemon.json` for a local target.
         #[arg(long)]
         schedule: bool,
+        /// Client TLS options for a `--serve-url https://...` target
+        /// (paths are stored in `targets.json`; never key contents).
+        #[command(flatten)]
+        tls: TlsClientArgs,
     },
     /// List paired targets (deterministic, credential references only).
     List,
@@ -2402,6 +2534,44 @@ fn run_cli() -> ExitCode {
         };
     }
 
+    // `mount` blocks in the foreground until the filesystem is unmounted;
+    // it reads the vault directly (no vault lock, no daemon round-trip).
+    if let Cmd::Mount {
+        snapshot,
+        mountpoint,
+        path,
+        foreground,
+        read_only,
+        allow_root,
+    } = &cli.cmd
+    {
+        let args = limnium_cli::mount::MountCli {
+            vault_dir: &vault_dir,
+            snapshot,
+            mountpoint,
+            path: path.as_deref(),
+            foreground: *foreground,
+            read_only: *read_only,
+            allow_root: *allow_root,
+            identity: identity.as_deref(),
+            json,
+        };
+        return match limnium_cli::mount::mount_blocking(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error": e.to_string()})
+                    );
+                } else {
+                    eprintln!("{}", error_line(&e.to_string()));
+                }
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     // Daemon-first commands: when the daemon is running, drive it.
     if cli.daemon
         && !matches!(
@@ -2470,6 +2640,7 @@ struct RestoreCliArgs {
     max_retrieval_tier: Option<String>,
     fidelity: Option<FidelityArg>,
     identity: Option<PathBuf>,
+    tls: limnium_core::http::ClientTlsOptions,
 }
 
 struct AgentCliArgs {
@@ -2479,9 +2650,16 @@ struct AgentCliArgs {
     staging: Option<PathBuf>,
     interval: Option<u64>,
     limits: limnium_core::RateLimitConfig,
+    tls: limnium_core::http::ClientTlsOptions,
 }
 
 fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult {
+    if !args.tls.is_empty() && args.from.is_none() {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "--tls-ca/--tls-client-cert/--tls-client-key only apply to remote restores (--from https://...)"
+                .to_string(),
+        ));
+    }
     if let Some(from) = args.from.as_deref() {
         if args.fidelity.is_some() {
             return Err(limnium_core::VaultError::Corrupt(
@@ -2493,7 +2671,7 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
                 "--identity is only supported for local restores".to_string(),
             ));
         }
-        let report = limnium_core::restore_remote(
+        let report = limnium_core::restore_remote_with_tls(
             from,
             args.token.as_deref(),
             args.seq,
@@ -2501,6 +2679,7 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
             args.path.as_deref(),
             &args.to,
             args.overwrite,
+            &args.tls,
         )?;
         return serde_json::to_value(&report)
             .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()));
@@ -2548,24 +2727,26 @@ fn agent_cmd(vault_dir: &Path, json: bool, args: &AgentCliArgs) -> CmdResult {
     if let Some(secs) = args.interval {
         let secs = secs.max(1);
         loop {
-            let report = limnium_cli::serve::agent_once(
+            let report = limnium_cli::serve::agent_once_with_tls(
                 &remote,
                 &args.source,
                 args.token.as_deref(),
                 &args.tag,
                 args.staging.as_deref(),
+                &args.tls,
                 &args.limits,
             )?;
             print_agent(json, &report);
             std::thread::sleep(std::time::Duration::from_secs(secs));
         }
     }
-    let report = limnium_cli::serve::agent_once(
+    let report = limnium_cli::serve::agent_once_with_tls(
         &remote,
         &args.source,
         args.token.as_deref(),
         &args.tag,
         args.staging.as_deref(),
+        &args.tls,
         &args.limits,
     )?;
     serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
@@ -3288,11 +3469,18 @@ fn target_cmd(vault_dir: &Path, action: TargetAction) -> CmdResult {
             token_ref,
             no_test,
             schedule,
+            tls,
         } => match (path, serve_url) {
             (Some(root), None) => {
                 if token_env.is_some() || token_file.is_some() || token_ref.is_some() {
                     return Err(limnium_core::VaultError::InvalidInput(
                         "--token-env/--token-file/--token-ref apply to --serve-url targets"
+                            .to_string(),
+                    ));
+                }
+                if tls.is_set() {
+                    return Err(limnium_core::VaultError::InvalidInput(
+                        "--tls-ca/--tls-client-cert/--tls-client-key apply to --serve-url targets"
                             .to_string(),
                     ));
                 }
@@ -3314,11 +3502,13 @@ fn target_cmd(vault_dir: &Path, action: TargetAction) -> CmdResult {
             }
             (None, Some(url)) => {
                 let token_ref = serve_target_token_ref(token_env, token_file, token_ref)?;
-                let report = limnium_core::target::add_serve_target(
+                let tls_options = tls.to_options();
+                let report = limnium_core::target::add_serve_target_with_tls(
                     vault_dir,
                     &id,
                     &url,
                     token_ref.as_deref(),
+                    &tls_options,
                     !no_test,
                     schedule,
                 )?;
@@ -3422,6 +3612,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             token,
             max_retrieval_tier,
             fidelity,
+            tls,
         } => restore_cmd(
             vault_dir,
             json,
@@ -3436,12 +3627,16 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 max_retrieval_tier,
                 fidelity,
                 identity: identity.map(Path::to_path_buf),
+                tls: tls.to_options(),
             },
         ),
         Cmd::Ls { .. } | Cmd::Cat { .. } | Cmd::Diff { .. } | Cmd::Sync { .. } => {
             cat_not_dispatched()
         }
         Cmd::Serve { .. } => serve_handled_before_dispatch(),
+        Cmd::Mount { .. } => Err(limnium_core::VaultError::Corrupt(
+            "mount is handled before dispatch".to_string(),
+        )),
         Cmd::Agent {
             source,
             token,
@@ -3452,6 +3647,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             download_bps,
             burst_bytes,
             pause_windows,
+            tls,
         } => agent_cmd(
             vault_dir,
             json,
@@ -3468,6 +3664,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                     burst_bytes,
                     &pause_windows,
                 )?,
+                tls: tls.to_options(),
             },
         ),
         Cmd::Prune { policy, dry_run } => prune_cmd(vault_dir, policy.into_policy(), dry_run),
@@ -4431,6 +4628,8 @@ fn provider_daemon_request(action: &ProviderAction) -> Result<Request, String> {
             webdav,
             oauth,
             sftp,
+            smb,
+            tls,
         } => {
             let class = storage_class
                 .as_deref()
@@ -4450,6 +4649,8 @@ fn provider_daemon_request(action: &ProviderAction) -> Result<Request, String> {
                 webdav,
                 oauth,
                 sftp,
+                smb,
+                tls,
             )
             .map_err(|error| format!("error: {error}"))?;
             Ok(Request::ProviderSet {
@@ -5620,6 +5821,8 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             webdav,
             oauth,
             sftp,
+            smb,
+            tls,
         } => provider_add_cmd(
             vault_dir,
             &id,
@@ -5629,6 +5832,8 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             &webdav,
             &oauth,
             &sftp,
+            &smb,
+            &tls,
             latency_ms.unwrap_or(0),
             storage_class.as_deref(),
             allow_archive,
@@ -5770,6 +5975,8 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             webdav,
             oauth,
             sftp,
+            smb,
+            tls,
             create_bucket,
             no_test,
             no_sync,
@@ -5789,6 +5996,8 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
                 &webdav,
                 &oauth,
                 &sftp,
+                &smb,
+                &tls,
             )?;
             let latency = latency_ms.unwrap_or(0);
             with_vault(vault_dir, |vault| -> CmdResult {
@@ -6126,7 +6335,8 @@ fn build_sftp_transport(
         || sftp.sftp_config.is_some()
         || sftp.sftp_proxy_jump.is_some()
         || sftp.sftp_agent
-        || sftp.sftp_agent_socket.is_some();
+        || sftp.sftp_agent_socket.is_some()
+        || sftp.sftp_key_cert_ref.is_some();
     if !wants_sftp {
         return Ok(None);
     }
@@ -6202,6 +6412,15 @@ fn build_sftp_transport(
     transport
         .key_passphrase_ref
         .clone_from(&sftp.sftp_key_passphrase_ref);
+    transport.key_cert_ref.clone_from(&sftp.sftp_key_cert_ref);
+    if transport.key_cert_ref.is_none() {
+        if let Some(cert) = resolved
+            .as_ref()
+            .and_then(|host| host.certificate_file.as_ref())
+        {
+            transport.key_cert_ref = Some(format!("file:{cert}"));
+        }
+    }
     if let Some(prefix) = &sftp.sftp_prefix {
         transport.prefix.clone_from(prefix);
     }
@@ -6259,6 +6478,65 @@ fn build_sftp_transport(
     )))
 }
 
+fn build_smb_transport(
+    smb: &SmbAddArgs,
+) -> Result<Option<limnium_core::provider_route::ProviderTransport>, limnium_core::VaultError> {
+    use limnium_core::smb::{SmbTransport, DEFAULT_MAX_ATTEMPTS, DEFAULT_RETRY_DELAY_MS};
+    let Some(host) = &smb.smb_host else {
+        let stray = smb.smb_port.is_some()
+            || smb.smb_share.is_some()
+            || smb.smb_username.is_some()
+            || smb.smb_password_ref.is_some()
+            || smb.smb_domain.is_some()
+            || smb.smb_prefix.is_some();
+        if stray {
+            return Err(limnium_core::VaultError::Corrupt(
+                "--smb-host is required for the SMB transport".to_string(),
+            ));
+        }
+        return Ok(None);
+    };
+    let share = smb.smb_share.clone().ok_or_else(|| {
+        limnium_core::VaultError::Corrupt("--smb-share is required with --smb-host".to_string())
+    })?;
+    let username = smb.smb_username.clone().ok_or_else(|| {
+        limnium_core::VaultError::Corrupt("--smb-username is required with --smb-host".to_string())
+    })?;
+    let password_ref = smb.smb_password_ref.clone().ok_or_else(|| {
+        limnium_core::VaultError::Corrupt(
+            "--smb-password-ref is required (env:VAR, file:PATH, or keychain:SERVICE/ACCOUNT)"
+                .to_string(),
+        )
+    })?;
+    let mut transport = SmbTransport::new(host.clone(), share, username, password_ref);
+    if let Some(port) = smb.smb_port {
+        transport.port = port;
+    }
+    transport.domain = smb
+        .smb_domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|domain| !domain.is_empty())
+        .map(str::to_string);
+    if let Some(prefix) = &smb.smb_prefix {
+        transport.prefix.clone_from(prefix);
+    }
+    transport.require_signing = smb.smb_require_signing;
+    transport.require_encryption = smb.smb_require_encryption;
+    if let Some(timeout) = smb.smb_timeout_ms {
+        transport.timeout_ms = timeout;
+    }
+    transport.max_attempts = smb.smb_max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
+    transport.retry_delay_ms = smb.smb_retry_delay_ms.unwrap_or(DEFAULT_RETRY_DELAY_MS);
+    transport.validate().map_err(|error| {
+        limnium_core::VaultError::Corrupt(format!("invalid SMB transport: {error}"))
+    })?;
+    Ok(Some(limnium_core::provider_route::ProviderTransport::Smb(
+        transport,
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_provider_transport(
     _id: &str,
     dir: Option<&Path>,
@@ -6267,11 +6545,21 @@ fn build_provider_transport(
     webdav: &WebDavAddArgs,
     oauth: &OAuthAddArgs,
     sftp: &SftpAddArgs,
+    smb: &SmbAddArgs,
+    tls: &TlsClientArgs,
 ) -> Result<limnium_core::provider_route::ProviderTransport, limnium_core::VaultError> {
     let s3_transport = build_s3_transport(s3)?;
     let webdav_transport = build_webdav_transport(webdav)?;
     let oauth_transport = build_oauth_transport(oauth)?;
     let sftp_transport = build_sftp_transport(sftp)?;
+    let smb_transport = build_smb_transport(smb)?;
+    let tls_options = tls.to_options();
+    if !tls_options.is_empty() && url.is_none() {
+        return Err(limnium_core::VaultError::Corrupt(
+            "--tls-ca/--tls-client-cert/--tls-client-key apply only to an --url HTTP(S) provider endpoint"
+                .to_string(),
+        ));
+    }
     match (
         dir,
         url,
@@ -6279,13 +6567,14 @@ fn build_provider_transport(
         webdav_transport,
         oauth_transport,
         sftp_transport,
+        smb_transport,
     ) {
-        (Some(root), None, None, None, None, None) => {
+        (Some(root), None, None, None, None, None, None) => {
             Ok(limnium_core::provider_route::ProviderTransport::LocalDir {
                 root: root.to_path_buf(),
             })
         }
-        (None, Some(base_url), None, None, None, None) => {
+        (None, Some(base_url), None, None, None, None, None) => {
             if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
                 return Err(limnium_core::VaultError::Corrupt(format!(
                     "provider URL must start with http:// or https://: {base_url}"
@@ -6293,16 +6582,20 @@ fn build_provider_transport(
             }
             Ok(limnium_core::provider_route::ProviderTransport::Http {
                 base_url: base_url.to_string(),
+                ca_file: tls_options.ca_file,
+                client_cert: tls_options.client_cert,
+                client_key: tls_options.client_key,
             })
         }
-        (None, None, Some(transport), None, None, None)
-        | (None, None, None, Some(transport), None, None)
-        | (None, None, None, None, Some(transport), None)
-        | (None, None, None, None, None, Some(transport)) => Ok(transport),
+        (None, None, Some(transport), None, None, None, None)
+        | (None, None, None, Some(transport), None, None, None)
+        | (None, None, None, None, Some(transport), None, None)
+        | (None, None, None, None, None, Some(transport), None)
+        | (None, None, None, None, None, None, Some(transport)) => Ok(transport),
         _ => Err(limnium_core::VaultError::Corrupt(
             "provider needs exactly one of --dir, --url, --s3-endpoint/--bucket, \
              --webdav-url, --dropbox-token-ref, --google-drive-token-ref, \
-             --onedrive-token-ref, or --sftp-host"
+             --onedrive-token-ref, --sftp-host, or --smb-host"
                 .to_string(),
         )),
     }
@@ -6344,11 +6637,13 @@ fn provider_add_cmd(
     webdav: &WebDavAddArgs,
     oauth: &OAuthAddArgs,
     sftp: &SftpAddArgs,
+    smb: &SmbAddArgs,
+    tls: &TlsClientArgs,
     latency_ms: u32,
     storage_class: Option<&str>,
     allow_archive: bool,
 ) -> CmdResult {
-    let transport = build_provider_transport(id, dir, url, s3, webdav, oauth, sftp)?;
+    let transport = build_provider_transport(id, dir, url, s3, webdav, oauth, sftp, smb, tls)?;
     with_vault(vault_dir, |vault| -> CmdResult {
         let config = apply_provider_endpoint(
             vault,
@@ -10255,6 +10550,15 @@ fn print_provider(value: &serde_json::Value) {
                             sftp["port"].as_u64().unwrap_or(22),
                             sftp["prefix"].as_str().unwrap_or(""),
                         )
+                    } else if let Some(smb) = transport.get("smb") {
+                        format!(
+                            "smb {}@{}:{} (share {}, prefix {})",
+                            smb["username"].as_str().unwrap_or("?"),
+                            smb["host"].as_str().unwrap_or("?"),
+                            smb["port"].as_u64().unwrap_or(445),
+                            smb["share"].as_str().unwrap_or("?"),
+                            smb["prefix"].as_str().unwrap_or(""),
+                        )
                     } else {
                         "?".to_string()
                     }
@@ -11615,6 +11919,7 @@ fn print_anomalies(value: &serde_json::Value) {
     );
 }
 
+#[allow(clippy::too_many_lines)]
 fn cmd_kind(cmd: &Cmd) -> &'static str {
     match cmd {
         Cmd::Init { .. } => "init",
@@ -11632,6 +11937,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Diff { .. } => "diff",
         Cmd::Sync { .. } => "sync",
         Cmd::Serve { .. } => "serve",
+        Cmd::Mount { .. } => "mount",
         Cmd::Agent { .. } => "agent",
         Cmd::Prune { .. } => "prune",
         Cmd::Gc { .. } => "gc",

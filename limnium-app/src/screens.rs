@@ -10464,7 +10464,34 @@ impl LimniumApp {
                     "HTTP range base URL",
                     "http://127.0.0.1:8080/slabs",
                 );
+                let ca = self.provider_text_field(
+                    cx,
+                    ProviderField::TlsCaFile,
+                    "TLS CA PEM (optional)",
+                    "/etc/limnium/ca.pem",
+                );
+                let cert = self.provider_text_field(
+                    cx,
+                    ProviderField::TlsClientCert,
+                    "Client certificate PEM (optional)",
+                    "/etc/limnium/client.pem",
+                );
+                let key = self.provider_text_field(
+                    cx,
+                    ProviderField::TlsClientKey,
+                    "Client key PEM (optional)",
+                    "/etc/limnium/client.key",
+                );
                 form_rows.push(div().flex().flex_wrap().gap_3().child(id_field).child(url));
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(ca)
+                        .child(cert)
+                        .child(key),
+                );
             }
             ProviderKind::S3 => {
                 let endpoint = self.provider_text_field(
@@ -10724,6 +10751,99 @@ impl LimniumApp {
                 );
                 form_rows.push(agent_row);
             }
+            ProviderKind::Smb => {
+                let host =
+                    self.provider_text_field(cx, ProviderField::SmbHost, "SMB host", "nas.lan");
+                let port = self.provider_text_field(cx, ProviderField::SmbPort, "SMB port", "445");
+                let share =
+                    self.provider_text_field(cx, ProviderField::SmbShare, "SMB share", "backups");
+                let username = self.provider_text_field(
+                    cx,
+                    ProviderField::SmbUsername,
+                    "SMB username",
+                    "backup",
+                );
+                let prefix = self.provider_text_field(
+                    cx,
+                    ProviderField::Prefix,
+                    "Share-relative directory prefix",
+                    "limnium/slabs",
+                );
+                let password_ref = self.provider_text_field(
+                    cx,
+                    ProviderField::SmbPasswordRef,
+                    "Password reference (env:VAR, file:PATH, or keychain:SERVICE/ACCOUNT)",
+                    "env:LIMNIUM_SMB_PASSWORD",
+                );
+                let domain = self.provider_text_field(
+                    cx,
+                    ProviderField::SmbDomain,
+                    "NetBIOS/NT domain (optional)",
+                    "CORP",
+                );
+                let signing_label = if self.provider_form.smb_require_signing {
+                    "Require signing: on"
+                } else {
+                    "Require signing: off"
+                };
+                let signing_row = div().flex().items_center().gap_2().child(Self::button(
+                    cx,
+                    "provider-smb-require-signing",
+                    signing_label,
+                    MUTED,
+                    FG,
+                    |this, _, _, cx| {
+                        this.provider_form.smb_require_signing =
+                            !this.provider_form.smb_require_signing;
+                        cx.notify();
+                    },
+                ));
+                let encryption_label = if self.provider_form.smb_require_encryption {
+                    "Require encryption: on"
+                } else {
+                    "Require encryption: off"
+                };
+                let encryption_row = div().flex().items_center().gap_2().child(Self::button(
+                    cx,
+                    "provider-smb-require-encryption",
+                    encryption_label,
+                    MUTED,
+                    FG,
+                    |this, _, _, cx| {
+                        this.provider_form.smb_require_encryption =
+                            !this.provider_form.smb_require_encryption;
+                        cx.notify();
+                    },
+                ));
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(id_field)
+                        .child(host)
+                        .child(port)
+                        .child(share)
+                        .child(username)
+                        .child(prefix),
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(password_ref)
+                        .child(domain),
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(signing_row)
+                        .child(encryption_row),
+                );
+            }
             ProviderKind::Dropbox | ProviderKind::GoogleDrive | ProviderKind::OneDrive => {
                 let token_ref = self.provider_text_field(
                     cx,
@@ -10870,7 +10990,8 @@ impl LimniumApp {
         card.child(Self::hint(
             "CLI: limnium provider add --sftp-host --sftp-username --sftp-key-ref \
              --sftp-host-key-fingerprint [--sftp-config --sftp-host-alias] \
-             [--sftp-proxy-jump] [--sftp-agent] … · limnium provider test/bootstrap/sync · \
+             [--sftp-proxy-jump] [--sftp-agent] … · --smb-host --smb-share \
+             --smb-username --smb-password-ref … · limnium provider test/bootstrap/sync · \
              limnium schedule --cloud-sync-providers …"
                 .to_string(),
         ))
@@ -12340,6 +12461,15 @@ fn provider_field_key(field: ProviderField) -> &'static str {
         ProviderField::SftpConfigRef => "sftp-config-ref",
         ProviderField::SftpHostAlias => "sftp-host-alias",
         ProviderField::SftpProxyJump => "sftp-proxy-jump",
+        ProviderField::SmbHost => "smb-host",
+        ProviderField::SmbPort => "smb-port",
+        ProviderField::SmbShare => "smb-share",
+        ProviderField::SmbUsername => "smb-username",
+        ProviderField::SmbPasswordRef => "smb-password-ref",
+        ProviderField::SmbDomain => "smb-domain",
+        ProviderField::TlsCaFile => "tls-ca-file",
+        ProviderField::TlsClientCert => "tls-client-cert",
+        ProviderField::TlsClientKey => "tls-client-key",
         ProviderField::LatencyMs => "latency-ms",
     }
 }

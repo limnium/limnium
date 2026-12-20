@@ -177,6 +177,7 @@ limnium backup ~/Documents --profile max-ratio-fast   # compression ladder (#10)
 limnium snapshots                              # list
 limnium status                                 # "5.2 TB logical → 1.8 TB stored (2.9×)"
 limnium restore 1 --to /tmp/restored            # whole snapshot, or --path sub/tree
+limnium mount latest /mnt/snap                  # read-only FUSE mount (build with --features fuse)
 limnium verify                                 # BLAKE3-verify every drop
 limnium verify --frames --sample 64            # sub-drop LMSK v2 frame audit (#58)
 limnium prune --keep-latest 30                 # refcount prune, dead slabs reclaimed
@@ -555,6 +556,9 @@ in-process: the std HTTP/1.1 stream is wrapped in rustls 0.23 with the
 pure-Rust RustCrypto provider (`rustls-rustcrypto`) and server
 certificates are verified against the OS native trust store
 (`rustls-native-certs`) — no C crypto dependency and no skip-verify switch;
+a private/enterprise CA can be trusted per HTTP-range endpoint via the
+`ca_file` config field (`--tls-ca`), with optional mTLS
+`client_cert`/`client_key` (`--tls-client-cert`/`--tls-client-key`);
 `http://` remains supported for local proxies/gateways. Details and
 examples: [`docs/providers.md`](docs/providers.md).
 
@@ -604,7 +608,10 @@ redacted errors; list/put/ranged-get/metadata/delete, upload sessions/
 resumable uploads, cloud sync/resume/restore, and WORM refusal all mirror
 the WebDAV path. SFTP/SSH is implemented with a self-contained pure-Rust
 SSH-2 + SFTP v3 client (no C/assembly, MSRV 1.85; see `docs/providers.md`
-— SFTP provider).
+— SFTP provider). SMB2/3 is implemented with a pure-Rust client over the
+`smb2` crate (named-account NTLM, signed sessions by default, optional
+SMB3 encryption, no `libsmbclient`/subprocesses/OS mount; see
+`docs/providers.md` — SMB provider).
 
 ### Ransomware detection, WORM/Object Lock, and holds (#115)
 
@@ -663,6 +670,29 @@ With no tokens configured, `--webdav` is allowed on a loopback bind only
 `/dav/snapshots/<seq>/<path>`, `/dav/latest/<path>`,
 `/dav/versions/<path>/<seq>`.
 
+### Read-only FUSE snapshot mount (`limnium mount`)
+
+With the opt-in `fuse` Cargo feature (`cargo build -p limnium-cli --features fuse`,
+pure-Rust `fuse3`, no C build dependencies), any snapshot can be mounted
+directly as a read-only filesystem:
+
+```sh
+limnium --vault /srv/vault mount latest /mnt/snap
+limnium --vault /srv/vault mount 12 /mnt/snap --path Documents --json
+umount /mnt/snap            # Linux/macOS; or `fusermount3 -u /mnt/snap`
+```
+
+`<seq|latest>` selects the snapshot and `--path <subtree>` exposes only
+one subtree as the mount root. Runtime prerequisites: Linux needs
+`/dev/fuse` plus the `fuse3` package (`fusermount3`) for unprivileged
+mounts (root mounts use `mount(2)` and require `--allow-root`); macOS
+needs macFUSE. Windows has no FUSE build — use `serve --webdav`.
+The mount is strictly read-only (every mutation returns `EROFS`), runs in
+the foreground (Ctrl-C unmounts cleanly), never takes the vault lock or
+writes to the vault, and requires an empty real directory outside the
+vault as the mount point. Encrypted vaults unlock with `--identity`.
+Details: [`docs/fuse-mount.md`](docs/fuse-mount.md).
+
 `limnium serve` can also terminate TLS in-process: pass `--tls-cert
 <chain.pem> --tls-key <key.pem>` (or set `tls_cert`/`tls_key` in
 `serve.json`) and the same endpoint — catalog, locate, ranged slabs,
@@ -681,9 +711,14 @@ length, client CA count, protocols, cipher suites, ALPN, reload
 counters). Plain HTTP remains the default. `limnium agent`, remote
 restore (`--from https://…`), and target pairing verify `https://`
 certificates against the OS native trust store with no skip-verify
-switch; `https://` also works through a reverse proxy, and library
-clients can present a client certificate via
-`HttpClient::with_client_auth`. Details and a dev-cert recipe:
+switch; `https://` also works through a reverse proxy. `--tls-ca <pem>`
+adds a private/enterprise CA trust anchor and
+`--tls-client-cert`/`--tls-client-key` present an mTLS client certificate
+(validated before use, paths stored in `targets.json` for paired targets
+and reused by `target test` and daemon scheduled pushes; never key
+contents). Library clients use `HttpClient::new_with_tls` /
+`ClientTlsOptions` or `with_client_auth` + `with_ca_file`. Details and a
+dev-cert recipe:
 [`docs/providers.md`](docs/providers.md#serve-tls-in-process-https-30).
 
 Bandwidth limits and UTC pause windows apply to `serve` (request bodies
