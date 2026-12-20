@@ -726,6 +726,9 @@ pub enum ProviderField {
     SftpKeyPassphraseRef,
     SftpHostKeyFingerprint,
     SftpKnownHostsRef,
+    SftpConfigRef,
+    SftpHostAlias,
+    SftpProxyJump,
     LatencyMs,
 }
 
@@ -781,6 +784,14 @@ pub struct ProviderForm {
     /// `keychain:SERVICE/ACCOUNT`; plain or hashed `|1|...` entries,
     /// wildcards, negation, `@revoked`).
     pub sftp_known_hosts_ref: String,
+    /// SFTP OpenSSH config reference (`env:VAR` or `file:PATH`).
+    pub sftp_config_ref: String,
+    /// SFTP SSH config host alias resolved through `sftp_config_ref`.
+    pub sftp_host_alias: String,
+    /// SFTP `ProxyJump` hop chain (`[user@]host[:port]`, comma-separated).
+    pub sftp_proxy_jump: String,
+    /// Authenticate with keys from a local ssh-agent (`SSH_AUTH_SOCK`).
+    pub sftp_agent: bool,
     pub latency_ms: String,
     /// `default` (empty), `hot`, `warm`, or `cold`.
     pub storage_class: String,
@@ -818,6 +829,10 @@ impl Default for ProviderForm {
             sftp_key_passphrase_ref: String::new(),
             sftp_host_key_fingerprint: String::new(),
             sftp_known_hosts_ref: String::new(),
+            sftp_config_ref: String::new(),
+            sftp_host_alias: String::new(),
+            sftp_proxy_jump: String::new(),
+            sftp_agent: false,
             latency_ms: "0".to_string(),
             storage_class: String::new(),
             allow_archive: false,
@@ -854,6 +869,9 @@ impl ProviderForm {
             ProviderField::SftpKeyPassphraseRef => &self.sftp_key_passphrase_ref,
             ProviderField::SftpHostKeyFingerprint => &self.sftp_host_key_fingerprint,
             ProviderField::SftpKnownHostsRef => &self.sftp_known_hosts_ref,
+            ProviderField::SftpConfigRef => &self.sftp_config_ref,
+            ProviderField::SftpHostAlias => &self.sftp_host_alias,
+            ProviderField::SftpProxyJump => &self.sftp_proxy_jump,
             ProviderField::LatencyMs => &self.latency_ms,
         }
     }
@@ -885,6 +903,9 @@ impl ProviderForm {
             ProviderField::SftpKeyPassphraseRef => &mut self.sftp_key_passphrase_ref,
             ProviderField::SftpHostKeyFingerprint => &mut self.sftp_host_key_fingerprint,
             ProviderField::SftpKnownHostsRef => &mut self.sftp_known_hosts_ref,
+            ProviderField::SftpConfigRef => &mut self.sftp_config_ref,
+            ProviderField::SftpHostAlias => &mut self.sftp_host_alias,
+            ProviderField::SftpProxyJump => &mut self.sftp_proxy_jump,
             ProviderField::LatencyMs => &mut self.latency_ms,
         }
     }
@@ -991,6 +1012,16 @@ impl ProviderForm {
                 if let Some(reference) = &sftp.known_hosts_ref {
                     form.sftp_known_hosts_ref.clone_from(reference);
                 }
+                if let Some(reference) = &sftp.config_ref {
+                    form.sftp_config_ref.clone_from(reference);
+                }
+                if let Some(alias) = &sftp.host_alias {
+                    form.sftp_host_alias.clone_from(alias);
+                }
+                if let Some(jump) = &sftp.proxy_jump {
+                    form.sftp_proxy_jump.clone_from(jump);
+                }
+                form.sftp_agent = sftp.agent || sftp.agent_socket.is_some();
             }
         }
         form
@@ -1143,17 +1174,47 @@ impl ProviderForm {
                 ProviderTransport::OneDrive(transport)
             }
             ProviderKind::Sftp => {
-                let host = self.sftp_host.trim();
-                if host.is_empty() {
-                    return Err("SFTP host is required".to_string());
+                let config_ref = optional_trimmed(&self.sftp_config_ref);
+                let host_alias = optional_trimmed(&self.sftp_host_alias);
+                if host_alias.is_some() && config_ref.is_none() {
+                    return Err("SFTP host alias requires an SSH config reference".to_string());
                 }
-                let username = self.sftp_username.trim();
-                if username.is_empty() {
-                    return Err("SFTP username is required".to_string());
-                }
+                let config = match &config_ref {
+                    Some(reference) => Some(
+                        limnium_core::ssh_config::load_config_ref(reference)
+                            .map_err(|error| error.to_string())?,
+                    ),
+                    None => None,
+                };
+                let resolved = match (&config, &host_alias) {
+                    (Some(config), Some(alias)) => Some(
+                        config
+                            .resolve_effective(alias)
+                            .map_err(|error| error.to_string())?,
+                    ),
+                    _ => None,
+                };
+                let host = if self.sftp_host.trim().is_empty() {
+                    resolved
+                        .as_ref()
+                        .map(|resolved| resolved.hostname.clone())
+                        .ok_or_else(|| "SFTP host is required".to_string())?
+                } else {
+                    self.sftp_host.trim().to_string()
+                };
+                let username = if self.sftp_username.trim().is_empty() {
+                    resolved
+                        .as_ref()
+                        .and_then(|resolved| resolved.user.clone())
+                        .ok_or_else(|| "SFTP username is required".to_string())?
+                } else {
+                    self.sftp_username.trim().to_string()
+                };
                 let port_text = self.sftp_port.trim();
                 let port = if port_text.is_empty() {
-                    SFTP_DEFAULT_PORT
+                    resolved
+                        .as_ref()
+                        .map_or(SFTP_DEFAULT_PORT, |resolved| resolved.port)
                 } else {
                     port_text
                         .parse::<u16>()
@@ -1164,9 +1225,32 @@ impl ProviderForm {
                 transport.prefix = self.prefix.trim().to_string();
                 transport.password_ref = optional_trimmed(&self.sftp_password_ref);
                 transport.key_ref = optional_trimmed(&self.sftp_key_ref);
+                if transport.key_ref.is_none() {
+                    if let Some(identity) = resolved
+                        .as_ref()
+                        .and_then(|resolved| resolved.identity_files.first())
+                    {
+                        transport.key_ref = Some(format!("file:{identity}"));
+                    }
+                }
                 transport.key_passphrase_ref = optional_trimmed(&self.sftp_key_passphrase_ref);
                 transport.host_key_fingerprint = optional_trimmed(&self.sftp_host_key_fingerprint);
                 transport.known_hosts_ref = optional_trimmed(&self.sftp_known_hosts_ref);
+                transport.config_ref = config_ref;
+                transport.host_alias = host_alias;
+                transport.proxy_jump = optional_trimmed(&self.sftp_proxy_jump).or_else(|| {
+                    resolved.as_ref().and_then(|resolved| {
+                        resolved.proxy_jump.as_deref().and_then(|value| {
+                            let trimmed = value.trim();
+                            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                                None
+                            } else {
+                                Some(trimmed.to_string())
+                            }
+                        })
+                    })
+                });
+                transport.agent = self.sftp_agent;
                 transport.max_attempts = SFTP_DEFAULT_MAX_ATTEMPTS;
                 transport.retry_delay_ms = SFTP_DEFAULT_RETRY_DELAY_MS;
                 transport.validate().map_err(|error| error.to_string())?;
@@ -1427,6 +1511,18 @@ fn sftp_credential_summary(sftp: &SftpTransport) -> String {
     }
     if let Some(fingerprint) = &sftp.host_key_fingerprint {
         parts.push(format!("host key {fingerprint}"));
+    }
+    if let Some(reference) = &sftp.config_ref {
+        parts.push(format!("config {reference}"));
+    }
+    if let Some(alias) = &sftp.host_alias {
+        parts.push(format!("alias {alias}"));
+    }
+    if let Some(jump) = &sftp.proxy_jump {
+        parts.push(format!("proxy_jump {jump}"));
+    }
+    if sftp.agent || sftp.agent_socket.is_some() {
+        parts.push("agent ssh-agent".to_string());
     }
     parts.join(" · ")
 }

@@ -9,7 +9,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::MockSftp;
+use common::{MockSftp, MockSftpConfig};
 
 const PASS_ENV: &str = "LIMNIUM_CLI_TEST_SFTP_PASS";
 const PASS_VALUE: &str = "cli-sftp-secret-value";
@@ -679,4 +679,170 @@ fn daemon_ipc_provider_requests_and_cli_daemon_parity_over_sftp() {
     );
     drop(child);
     assert_no_secret_leaked(&work, "");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_sftp_ssh_config_alias_and_proxy_jump() {
+    let work = workdir("cfg-jump");
+    let _guard = BinGuard(work.clone());
+    std::env::set_var(PASS_ENV, PASS_VALUE);
+    let target_root = work.join("remote");
+    std::fs::create_dir_all(&target_root).expect("target root");
+    let target = MockSftp::start_with_password(target_root, PASS_VALUE);
+    let jump_root = work.join("jump-remote");
+    std::fs::create_dir_all(&jump_root).expect("jump root");
+    let jump = MockSftp::start_with_config(
+        jump_root,
+        MockSftpConfig {
+            password: Some(PASS_VALUE.to_string()),
+            direct_tcpip_allowed: true,
+            ..MockSftpConfig::default()
+        },
+    );
+    let vault = work.join("vault");
+    run_ok(&["init"], &vault, &[]);
+    let config_path = work.join("ssh_config");
+    std::fs::write(
+        &config_path,
+        format!(
+            "Host nas\n  HostName 127.0.0.1\n  Port {}\n  User backup\n  ProxyJump bastion\n\
+             Host bastion\n  HostName 127.0.0.1\n  Port {}\n  User jumpuser\n",
+            target.port(),
+            jump.port()
+        ),
+    )
+    .expect("write ssh config");
+    let out = run_ok(
+        &[
+            "provider",
+            "add",
+            "--id",
+            "b2",
+            "--sftp-config",
+            config_path.to_str().expect("utf8"),
+            "--sftp-host-alias",
+            "nas",
+            "--sftp-prefix",
+            "slabs/",
+            "--sftp-password-ref",
+            &format!("env:{PASS_ENV}"),
+            "--sftp-host-key-fingerprint",
+            target.host_key_fingerprint(),
+            "--sftp-retry-delay-ms",
+            "0",
+            "--json",
+        ],
+        &vault,
+        &[(PASS_ENV, PASS_VALUE)],
+    );
+    let value = json_output(&out);
+    let sftp = &value["providers"][0]["transport"]["sftp"];
+    assert_eq!(sftp["host"], "127.0.0.1", "{value}");
+    assert_eq!(sftp["port"].as_u64(), Some(target.port() as u64), "{value}");
+    assert_eq!(sftp["username"], "backup", "{value}");
+    assert_eq!(sftp["host_alias"], "nas", "{value}");
+    assert!(
+        sftp["config_ref"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("file:"),
+        "{value}"
+    );
+    assert_eq!(sftp["proxy_jump"], "bastion", "{value}");
+    let boot = json_output(&run_ok(
+        &[
+            "provider",
+            "bootstrap",
+            "--id",
+            "b2",
+            "--create-bucket",
+            "--json",
+        ],
+        &vault,
+        &[(PASS_ENV, PASS_VALUE)],
+    ));
+    assert_eq!(boot["bucket_created"], true, "{boot}");
+    let tested = json_output(&run_ok(
+        &["provider", "test", "--id", "b2", "--write-probe", "--json"],
+        &vault,
+        &[(PASS_ENV, PASS_VALUE)],
+    ));
+    assert_eq!(tested["ok"], true, "{tested}");
+    assert!(
+        jump.operation_count("DIRECT_TCPIP") >= 1,
+        "config ProxyJump hop opened a direct-tcpip channel"
+    );
+    assert!(
+        target.operation_count("OPEN") >= 1,
+        "target handled the SFTP write probe"
+    );
+    assert_no_secret_leaked(&work, &String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_sftp_agent_flags_plumb_through() {
+    use common::ssh_agent::ed25519_blob;
+    use common::MockSshAgent;
+    use ed25519_dalek::SigningKey;
+
+    let work = workdir("agent");
+    let _guard = BinGuard(work.clone());
+    let root = work.join("remote");
+    std::fs::create_dir_all(root.join("slabs")).expect("remote root");
+    let signing = SigningKey::from_bytes(&[0x24; 32]);
+    let config = MockSftpConfig {
+        authorized_blobs: vec![ed25519_blob(&signing)],
+        password_auth_enabled: false,
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root, config);
+    let agent = MockSshAgent::start(signing, Vec::new());
+    let vault = work.join("vault");
+    run_ok(&["init"], &vault, &[]);
+    let out = run_ok(
+        &[
+            "provider",
+            "add",
+            "--id",
+            "b2",
+            "--sftp-host",
+            "127.0.0.1",
+            "--sftp-port",
+            &mock.port().to_string(),
+            "--sftp-username",
+            "backup",
+            "--sftp-prefix",
+            "slabs/",
+            "--sftp-agent",
+            "--sftp-agent-socket",
+            &agent.socket_path(),
+            "--sftp-host-key-fingerprint",
+            mock.host_key_fingerprint(),
+            "--sftp-retry-delay-ms",
+            "0",
+            "--json",
+        ],
+        &vault,
+        &[],
+    );
+    let value = json_output(&out);
+    assert_eq!(
+        value["providers"][0]["transport"]["sftp"]["agent"], true,
+        "{value}"
+    );
+    assert_eq!(
+        value["providers"][0]["transport"]["sftp"]["agent_socket"],
+        agent.socket_path(),
+        "{value}"
+    );
+    let tested = json_output(&run_ok(
+        &["provider", "test", "--id", "b2", "--json"],
+        &vault,
+        &[],
+    ));
+    assert_eq!(tested["ok"], true, "{tested}");
+    assert!(mock.auth_method_count("publickey") >= 1, "agent authed");
+    assert!(agent.sign_count() >= 1, "agent signed");
 }
