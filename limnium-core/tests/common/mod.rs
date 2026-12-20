@@ -21,7 +21,7 @@ use std::time::Duration;
 
 pub mod sftp;
 #[allow(unused_imports)]
-pub use sftp::{MockHostKey, MockSftp, MockSftpConfig};
+pub use sftp::{mock_host_certificate_ca_blob, MockHostKey, MockSftp, MockSftpConfig};
 #[cfg(unix)]
 pub mod ssh_agent;
 #[cfg(unix)]
