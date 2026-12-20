@@ -21,7 +21,9 @@
 //! - Auth: `password`, `publickey` (Ed25519, ECDSA P-256/P-384, and
 //!   RSA with `rsa-sha2-256`/`rsa-sha2-512`; unencrypted or bcrypt
 //!   passphrase-protected OpenSSH private keys), `publickey` through a
-//!   local Unix ssh-agent (`SSH_AUTH_SOCK` / explicit socket), and
+//!   local ssh-agent (`SSH_AUTH_SOCK` or an explicit socket on Unix;
+//!   `\\.\pipe\openssh-ssh-agent`, `SSH_AUTH_SOCK`, or an explicit pipe
+//!   path on Windows), and
 //!   `keyboard-interactive` (answering each prompt with the configured
 //!   password). Credentials resolve from `env:VAR`, `file:PATH`, or
 //!   `keychain:SERVICE/ACCOUNT` references and are never logged.
@@ -222,10 +224,13 @@ pub struct SshTarget {
     pub host_key_fingerprint: Option<String>,
     pub known_hosts_ref: Option<String>,
     pub timeout_ms: u64,
-    /// Use a local ssh-agent (`SSH_AUTH_SOCK`) for publickey auth.
+    /// Use a local ssh-agent (`SSH_AUTH_SOCK` on Unix;
+    /// `\\.\pipe\openssh-ssh-agent` or `SSH_AUTH_SOCK` on Windows) for
+    /// publickey auth.
     pub agent: bool,
-    /// Optional explicit local ssh-agent socket path (Unix); defaults
-    /// to `SSH_AUTH_SOCK` when `agent` is true.
+    /// Optional explicit local ssh-agent socket/pipe path; defaults to
+    /// `SSH_AUTH_SOCK` when `agent` is true (and, on Windows, to
+    /// `\\.\pipe\openssh-ssh-agent` when `SSH_AUTH_SOCK` is unset).
     pub agent_socket: Option<String>,
     /// Ordered `ProxyJump` hop chain (closest to the client first). Each
     /// hop is a full `SshTarget` whose own `jumps` list must be empty.
@@ -3657,11 +3662,11 @@ mod tests {
             hex("7842894857d51ed587451c20f5a5cdd1")
         );
         assert_eq!(
-            keys.mac_client_to_server.to_vec(),
+            keys.mac_client_to_server.clone(),
             hex("32b2277f60887c3546d65178bf0e41c24dd42aaedd42192768c04bdd6fc656cd")
         );
         assert_eq!(
-            keys.mac_server_to_client.to_vec(),
+            keys.mac_server_to_client.clone(),
             hex("1c6f90638d9287514249cacd3d5baaf0622200ebe287efe0fb9eb1803bfa72bf")
         );
     }

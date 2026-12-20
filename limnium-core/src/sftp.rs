@@ -23,7 +23,8 @@
 //! `ProxyJump` hop chains tunnelled through SSH `direct-tcpip` channels
 //! (hops resolve config aliases and reuse credential/host-key references),
 //! and local ssh-agent publickey authentication (`agent` / `agent_socket`,
-//! Unix only). `ProxyCommand` is deliberately unsupported.
+//! Unix socket or Windows named pipe). `ProxyCommand` is deliberately
+//! unsupported.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -158,10 +159,11 @@ pub struct SftpTransport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_jump: Option<String>,
     /// Authenticate using keys from a local ssh-agent (`SSH_AUTH_SOCK`
-    /// on Unix; an explicit socket may be set with `agent_socket`).
+    /// on Unix; `SSH_AUTH_SOCK` or `\\.\pipe\openssh-ssh-agent` on
+    /// Windows; an explicit socket/pipe may be set with `agent_socket`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub agent: bool,
-    /// Optional explicit ssh-agent socket path (Unix); setting it also
+    /// Optional explicit ssh-agent socket/pipe path; setting it also
     /// enables agent authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_socket: Option<String>,
