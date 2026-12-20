@@ -345,7 +345,7 @@ fn provider_targets(
                     ProviderTransport::LocalDir { root } => {
                         ("local-dir".to_string(), Some(root.display().to_string()))
                     }
-                    ProviderTransport::Http { base_url } => {
+                    ProviderTransport::Http { base_url, .. } => {
                         ("http".to_string(), Some(redact_url(base_url)))
                     }
                     ProviderTransport::S3(s3) => ("s3".to_string(), Some(redact_url(&s3.endpoint))),
@@ -404,7 +404,7 @@ fn provider_targets(
                         Some(root.display().to_string()),
                         None,
                     ),
-                    TargetKind::Serve { url, token_ref } => (
+                    TargetKind::Serve { url, token_ref, .. } => (
                         "serve".to_string(),
                         Some(redact_url(url)),
                         token_ref.as_deref().map(redact_credential_ref),

@@ -410,6 +410,9 @@ fn https_http_provider_reads_use_tls() {
             id: "r2".to_string(),
             transport: ProviderTransport::Http {
                 base_url: format!("{}/limnium-test/slabs", mock.endpoint()),
+                ca_file: None,
+                client_cert: None,
+                client_key: None,
             },
             latency_ms: 0,
             storage_class: None,

@@ -30,7 +30,7 @@ use crate::cost::{
 use crate::dropbox::{DropboxClient, DropboxError, DropboxTransport};
 use crate::error::{Result, VaultError};
 use crate::gdrive::{GoogleDriveClient, GoogleDriveError, GoogleDriveTransport};
-use crate::http::HttpClient;
+use crate::http::{ClientTlsOptions, HttpClient};
 use crate::locator::{LocateError, RestoreJobState, RestoreJournal};
 use crate::onedrive::{OneDriveClient, OneDriveError, OneDriveTransport};
 use crate::ratelimit::{RateLimitConfig, RateLimiter, TransferDirection};
@@ -62,7 +62,31 @@ pub enum ProviderTransport {
     /// Local-directory object store: objects live at `<root>/<name>`.
     LocalDir { root: PathBuf },
     /// HTTP(S) range endpoint: object `name` lives at `<base_url>/<name>`.
-    Http { base_url: String },
+    /// `ca_file` adds private/enterprise CA trust anchors and
+    /// `client_cert`/`client_key` (both or neither) present an mTLS
+    /// client identity for `https://` endpoints.
+    Http {
+        base_url: String,
+        #[serde(
+            default,
+            alias = "tls_ca_file",
+            alias = "ca_cert_path",
+            skip_serializing_if = "Option::is_none"
+        )]
+        ca_file: Option<PathBuf>,
+        #[serde(
+            default,
+            alias = "tls_client_cert",
+            skip_serializing_if = "Option::is_none"
+        )]
+        client_cert: Option<PathBuf>,
+        #[serde(
+            default,
+            alias = "tls_client_key",
+            skip_serializing_if = "Option::is_none"
+        )]
+        client_key: Option<PathBuf>,
+    },
     /// S3-compatible object store (AWS S3, B2, R2, `MinIO`, Ceph RGW,
     /// Garage): SigV4-signed list/put/ranged-get/delete (#89).
     S3(S3Transport),
@@ -166,13 +190,18 @@ impl ProviderConfig {
                         )));
                     }
                 }
-                ProviderTransport::Http { base_url } => {
-                    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-                        return Err(VaultError::Corrupt(format!(
-                            "provider `{}` http base_url must start with http:// or https://: {base_url}",
-                            endpoint.id
-                        )));
-                    }
+                ProviderTransport::Http {
+                    base_url,
+                    ca_file,
+                    client_cert,
+                    client_key,
+                } => {
+                    let tls = ClientTlsOptions {
+                        ca_file: ca_file.clone(),
+                        client_cert: client_cert.clone(),
+                        client_key: client_key.clone(),
+                    };
+                    validate_http_transport(&endpoint.id, base_url, &tls)?;
                 }
                 ProviderTransport::S3(s3) => {
                     s3.validate().map_err(|error| {
@@ -239,6 +268,25 @@ impl ProviderConfig {
     pub fn endpoint(&self, id: &str) -> Option<&ProviderEndpoint> {
         self.providers.iter().find(|endpoint| endpoint.id == id)
     }
+}
+
+fn validate_http_transport(id: &str, base_url: &str, tls: &ClientTlsOptions) -> Result<()> {
+    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+        return Err(VaultError::Corrupt(format!(
+            "provider `{id}` http base_url must start with http:// or https://: {base_url}"
+        )));
+    }
+    if tls.is_empty() {
+        return Ok(());
+    }
+    if !base_url.starts_with("https://") {
+        return Err(VaultError::Corrupt(format!(
+            "provider `{id}` http TLS options require an https:// base_url (got {})",
+            crate::target::redact_url(base_url)
+        )));
+    }
+    tls.validate()
+        .map_err(|error| VaultError::Corrupt(format!("provider `{id}` http TLS options: {error}")))
 }
 
 fn valid_provider_id(id: &str) -> bool {
@@ -480,10 +528,16 @@ pub struct ProviderObject {
 }
 
 #[derive(Clone)]
+struct HttpBackend {
+    base_url: String,
+    tls: ClientTlsOptions,
+}
+
+#[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 enum Backend {
     LocalDir(PathBuf),
-    Http(String),
+    Http(HttpBackend),
     S3(S3Backend),
     WebDav(WebDavTransport),
     Dropbox(DropboxTransport),
@@ -501,7 +555,7 @@ impl Backend {
         }
         match self {
             Self::LocalDir(root) => std::fs::read(root.join(name)).map_err(io_to_locator),
-            Self::Http(base) => http_fetch(base, name),
+            Self::Http(http) => http_fetch(&http.base_url, &http.tls, name),
             Self::S3(s3) => {
                 let client = s3.client()?;
                 s3.ensure_restored(&client, name)?;
@@ -546,7 +600,7 @@ impl Backend {
         }
         match self {
             Self::LocalDir(root) => local_range(&root.join(name), offset, length),
-            Self::Http(base) => http_fetch_range(base, name, offset, length),
+            Self::Http(http) => http_fetch_range(&http.base_url, &http.tls, name, offset, length),
             Self::S3(s3) => {
                 let client = s3.client()?;
                 s3.ensure_restored(&client, name)?;
@@ -856,13 +910,24 @@ fn http_request_error(error: VaultError) -> LocatorError {
     }
 }
 
-fn http_fetch(base: &str, name: &str) -> std::result::Result<Vec<u8>, LocatorError> {
-    let client = HttpClient::new(base, None).map_err(|error| match error {
+fn http_client(
+    base: &str,
+    tls: &ClientTlsOptions,
+) -> std::result::Result<HttpClient, LocatorError> {
+    HttpClient::new_with_tls(base, None, tls).map_err(|error| match error {
         VaultError::Io(io) => LocatorError::Io(io),
         other => LocatorError::InvalidUri {
             reason: other.to_string(),
         },
-    })?;
+    })
+}
+
+fn http_fetch(
+    base: &str,
+    tls: &ClientTlsOptions,
+    name: &str,
+) -> std::result::Result<Vec<u8>, LocatorError> {
+    let client = http_client(base, tls)?;
     let response = client
         .get(&format!("/{name}"))
         .map_err(http_request_error)?;
@@ -878,6 +943,7 @@ fn http_fetch(base: &str, name: &str) -> std::result::Result<Vec<u8>, LocatorErr
 
 fn http_fetch_range(
     base: &str,
+    tls: &ClientTlsOptions,
     name: &str,
     offset: u64,
     length: u64,
@@ -888,12 +954,7 @@ fn http_fetch_range(
             reason: format!("offset ({offset}) + length ({length}) overflows u64"),
         })?
         .saturating_sub(1);
-    let client = HttpClient::new(base, None).map_err(|error| match error {
-        VaultError::Io(io) => LocatorError::Io(io),
-        other => LocatorError::InvalidUri {
-            reason: other.to_string(),
-        },
-    })?;
+    let client = http_client(base, tls)?;
     let response = client
         .get_range(&format!("/{name}"), offset, end)
         .map_err(http_request_error)?;
@@ -1039,7 +1100,19 @@ impl ProviderRouter {
                     };
                     Backend::LocalDir(root)
                 }
-                ProviderTransport::Http { base_url } => Backend::Http(base_url.clone()),
+                ProviderTransport::Http {
+                    base_url,
+                    ca_file,
+                    client_cert,
+                    client_key,
+                } => Backend::Http(HttpBackend {
+                    base_url: base_url.clone(),
+                    tls: ClientTlsOptions {
+                        ca_file: ca_file.clone(),
+                        client_cert: client_cert.clone(),
+                        client_key: client_key.clone(),
+                    },
+                }),
                 ProviderTransport::S3(transport) => Backend::S3(S3Backend {
                     transport: transport.clone(),
                     journal: RestoreJournal::open(&vault_dir.join(S3_RESTORE_JOBS_FILE))?,
@@ -1649,6 +1722,9 @@ mod tests {
         let mut bad = config.clone();
         bad.providers[0].transport = ProviderTransport::Http {
             base_url: "ftp://nope".to_string(),
+            ca_file: None,
+            client_cert: None,
+            client_key: None,
         };
         assert!(bad.validate().is_err(), "bad scheme refused");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1673,5 +1749,34 @@ mod tests {
         config
             .validate()
             .expect("keychain credential references validate without touching the keychain");
+    }
+
+    #[test]
+    fn legacy_http_provider_json_defaults_tls_option_fields() {
+        let legacy = r#"{
+            "providers": [{
+                "id": "r2",
+                "transport": { "http": { "base_url": "https://example.test/slabs" } }
+            }]
+        }"#;
+        let config: ProviderConfig = serde_json::from_str(legacy).expect("legacy provider json");
+        assert_eq!(config.providers.len(), 1, "one legacy provider");
+        match &config.providers[0].transport {
+            ProviderTransport::Http {
+                base_url,
+                ca_file,
+                client_cert,
+                client_key,
+            } => {
+                assert_eq!(base_url, "https://example.test/slabs");
+                assert!(ca_file.is_none(), "ca_file defaults to None");
+                assert!(client_cert.is_none(), "client_cert defaults to None");
+                assert!(client_key.is_none(), "client_key defaults to None");
+            }
+            other => panic!("expected http transport, got {other:?}"),
+        }
+        config
+            .validate()
+            .expect("legacy config without TLS options validates");
     }
 }

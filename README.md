@@ -554,6 +554,9 @@ in-process: the std HTTP/1.1 stream is wrapped in rustls 0.23 with the
 pure-Rust RustCrypto provider (`rustls-rustcrypto`) and server
 certificates are verified against the OS native trust store
 (`rustls-native-certs`) — no C crypto dependency and no skip-verify switch;
+a private/enterprise CA can be trusted per HTTP-range endpoint via the
+`ca_file` config field (`--tls-ca`), with optional mTLS
+`client_cert`/`client_key` (`--tls-client-cert`/`--tls-client-key`);
 `http://` remains supported for local proxies/gateways. Details and
 examples: [`docs/providers.md`](docs/providers.md).
 
@@ -706,9 +709,14 @@ length, client CA count, protocols, cipher suites, ALPN, reload
 counters). Plain HTTP remains the default. `limnium agent`, remote
 restore (`--from https://…`), and target pairing verify `https://`
 certificates against the OS native trust store with no skip-verify
-switch; `https://` also works through a reverse proxy, and library
-clients can present a client certificate via
-`HttpClient::with_client_auth`. Details and a dev-cert recipe:
+switch; `https://` also works through a reverse proxy. `--tls-ca <pem>`
+adds a private/enterprise CA trust anchor and
+`--tls-client-cert`/`--tls-client-key` present an mTLS client certificate
+(validated before use, paths stored in `targets.json` for paired targets
+and reused by `target test` and daemon scheduled pushes; never key
+contents). Library clients use `HttpClient::new_with_tls` /
+`ClientTlsOptions` or `with_client_auth` + `with_ca_file`. Details and a
+dev-cert recipe:
 [`docs/providers.md`](docs/providers.md#serve-tls-in-process-https-30).
 
 Bandwidth limits and UTC pause windows apply to `serve` (request bodies

@@ -743,6 +743,9 @@ pub enum ProviderField {
     SmbUsername,
     SmbPasswordRef,
     SmbDomain,
+    TlsCaFile,
+    TlsClientCert,
+    TlsClientKey,
     LatencyMs,
 }
 
@@ -805,6 +808,15 @@ pub struct ProviderForm {
     pub sftp_host_alias: String,
     /// SFTP `ProxyJump` hop chain (`[user@]host[:port]`, comma-separated).
     pub sftp_proxy_jump: String,
+    /// Optional PEM CA certificate file for `https://` HTTP range
+    /// endpoints (private/enterprise CA).
+    pub tls_ca_file: String,
+    /// Optional PEM client certificate chain for `https://` HTTP range
+    /// endpoints (mTLS; paired with `tls_client_key`).
+    pub tls_client_cert: String,
+    /// Optional PEM client private key path matching `tls_client_cert`
+    /// (only the path is stored; never key contents).
+    pub tls_client_key: String,
     /// Authenticate with keys from a local ssh-agent (`SSH_AUTH_SOCK`
     /// on Unix; `\\.\pipe\openssh-ssh-agent` on Windows).
     pub sftp_agent: bool,
@@ -865,6 +877,9 @@ impl Default for ProviderForm {
             sftp_config_ref: String::new(),
             sftp_host_alias: String::new(),
             sftp_proxy_jump: String::new(),
+            tls_ca_file: String::new(),
+            tls_client_cert: String::new(),
+            tls_client_key: String::new(),
             sftp_agent: false,
             smb_host: String::new(),
             smb_port: SMB_DEFAULT_PORT.to_string(),
@@ -919,6 +934,9 @@ impl ProviderForm {
             ProviderField::SmbUsername => &self.smb_username,
             ProviderField::SmbPasswordRef => &self.smb_password_ref,
             ProviderField::SmbDomain => &self.smb_domain,
+            ProviderField::TlsCaFile => &self.tls_ca_file,
+            ProviderField::TlsClientCert => &self.tls_client_cert,
+            ProviderField::TlsClientKey => &self.tls_client_key,
             ProviderField::LatencyMs => &self.latency_ms,
         }
     }
@@ -959,6 +977,9 @@ impl ProviderForm {
             ProviderField::SmbUsername => &mut self.smb_username,
             ProviderField::SmbPasswordRef => &mut self.smb_password_ref,
             ProviderField::SmbDomain => &mut self.smb_domain,
+            ProviderField::TlsCaFile => &mut self.tls_ca_file,
+            ProviderField::TlsClientCert => &mut self.tls_client_cert,
+            ProviderField::TlsClientKey => &mut self.tls_client_key,
             ProviderField::LatencyMs => &mut self.latency_ms,
         }
     }
@@ -980,9 +1001,23 @@ impl ProviderForm {
                 form.kind = ProviderKind::LocalDir;
                 form.path = root.display().to_string();
             }
-            ProviderTransport::Http { base_url } => {
+            ProviderTransport::Http {
+                base_url,
+                ca_file,
+                client_cert,
+                client_key,
+            } => {
                 form.kind = ProviderKind::Http;
                 form.base_url.clone_from(base_url);
+                if let Some(path) = ca_file {
+                    form.tls_ca_file = path.display().to_string();
+                }
+                if let Some(path) = client_cert {
+                    form.tls_client_cert = path.display().to_string();
+                }
+                if let Some(path) = client_key {
+                    form.tls_client_key = path.display().to_string();
+                }
             }
             ProviderTransport::S3(s3) => {
                 form.kind = ProviderKind::S3;
@@ -1134,8 +1169,24 @@ impl ProviderForm {
                 if !url.starts_with("http://") && !url.starts_with("https://") {
                     return Err("HTTP base URL must start with http:// or https://".to_string());
                 }
+                let ca_file = optional_path(&self.tls_ca_file);
+                let client_cert = optional_path(&self.tls_client_cert);
+                let client_key = optional_path(&self.tls_client_key);
+                if client_cert.is_some() != client_key.is_some() {
+                    return Err(
+                        "TLS client certificate and private key must be set together".to_string(),
+                    );
+                }
+                if (ca_file.is_some() || client_cert.is_some()) && !url.starts_with("https://") {
+                    return Err(
+                        "HTTP provider TLS options require an https:// base URL".to_string()
+                    );
+                }
                 ProviderTransport::Http {
                     base_url: url.to_string(),
+                    ca_file,
+                    client_cert,
+                    client_key,
                 }
             }
             ProviderKind::S3 => {
@@ -1474,7 +1525,7 @@ pub fn provider_entry_from_value(value: &serde_json::Value) -> Option<ProviderEn
             String::new(),
             String::new(),
         ),
-        ProviderTransport::Http { base_url } => (
+        ProviderTransport::Http { base_url, .. } => (
             "http".to_string(),
             base_url.clone(),
             "read-only".to_string(),
@@ -3582,6 +3633,62 @@ mod tests {
         assert!(empty.providers.is_empty(), "empty providers list");
         assert!(empty.cloud_sync.is_none());
         assert!(!empty.allow_archive);
+    }
+
+    #[test]
+    fn provider_form_http_tls_options_roundtrip_and_validate() {
+        let form = ProviderForm {
+            id: "http".to_string(),
+            kind: ProviderKind::Http,
+            base_url: "https://127.0.0.1:7070/slabs".to_string(),
+            tls_ca_file: "/etc/limnium/ca.pem".to_string(),
+            tls_client_cert: "/etc/limnium/client.pem".to_string(),
+            tls_client_key: "/etc/limnium/client.key".to_string(),
+            ..ProviderForm::default()
+        };
+        let endpoint = form.build_endpoint().expect("http TLS endpoint");
+        let ProviderTransport::Http {
+            ca_file,
+            client_cert,
+            client_key,
+            ..
+        } = &endpoint.transport
+        else {
+            panic!("expected HTTP transport");
+        };
+        assert_eq!(ca_file.as_deref(), Some(Path::new("/etc/limnium/ca.pem")));
+        assert_eq!(
+            client_cert.as_deref(),
+            Some(Path::new("/etc/limnium/client.pem"))
+        );
+        assert_eq!(
+            client_key.as_deref(),
+            Some(Path::new("/etc/limnium/client.key"))
+        );
+        assert_eq!(ProviderForm::from_endpoint(&endpoint), form);
+
+        let unpaired = ProviderForm {
+            tls_client_key: String::new(),
+            ..form.clone()
+        };
+        let error = unpaired
+            .build_endpoint()
+            .expect_err("unpaired HTTP client cert");
+        assert!(
+            error.contains("must be set together"),
+            "pairing error: {error}"
+        );
+        let plain = ProviderForm {
+            base_url: "http://127.0.0.1:7070/slabs".to_string(),
+            ..form
+        };
+        let error = plain
+            .build_endpoint()
+            .expect_err("HTTP TLS options with http:// URL");
+        assert!(
+            error.contains("require an https://"),
+            "scheme error: {error}"
+        );
     }
 
     #[test]
