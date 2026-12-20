@@ -850,7 +850,7 @@ mod platform {
         ))
     }
 
-    fn classify_error(action: &str, error: zbus::Error) -> CredentialError {
+    fn classify_error(action: &str, error: &zbus::Error) -> CredentialError {
         let text = error.to_string();
         if text.contains("ServiceUnknown")
             || text.contains("NameHasNoOwner")
@@ -917,7 +917,7 @@ mod platform {
                 "OpenSession",
                 &("plain", Value::from("")),
             )
-            .map_err(|error| classify_error("OpenSession", error))?;
+            .map_err(|error| classify_error("OpenSession", &error))?;
         let (_output, session): (OwnedValue, OwnedObjectPath) = reply
             .body()
             .deserialize()
@@ -948,7 +948,7 @@ mod platform {
                 "SearchItems",
                 &(attributes(service, account),),
             )
-            .map_err(|error| classify_error("SearchItems", error))?;
+            .map_err(|error| classify_error("SearchItems", &error))?;
         reply
             .body()
             .deserialize()
@@ -969,7 +969,7 @@ mod platform {
                 "Unlock",
                 &(items.to_vec(),),
             )
-            .map_err(|error| classify_error("Unlock", error))?;
+            .map_err(|error| classify_error("Unlock", &error))?;
         let (unlocked, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) = reply
             .body()
             .deserialize()
@@ -993,18 +993,15 @@ mod platform {
         }
         let session = open_session(&connection)?;
         if unlocked.is_empty() && !locked.is_empty() {
-            match unlock_items(&connection, &locked)? {
-                Some(mut paths) => {
-                    sort_paths(&mut paths);
-                    unlocked = paths;
-                }
-                None => {
-                    close_session(&connection, &session);
-                    return Err(unavailable(format!(
-                        "keychain entry keychain:{service}/{account} is locked; unlock the \
-                         login keyring and retry"
-                    )));
-                }
+            if let Some(mut paths) = unlock_items(&connection, &locked)? {
+                sort_paths(&mut paths);
+                unlocked = paths;
+            } else {
+                close_session(&connection, &session);
+                return Err(unavailable(format!(
+                    "keychain entry keychain:{service}/{account} is locked; unlock the \
+                     login keyring and retry"
+                )));
             }
         }
         let Some(item) = unlocked.first() else {
@@ -1019,7 +1016,7 @@ mod platform {
                 "GetSecret",
                 &(session.clone(),),
             )
-            .map_err(|error| classify_error("GetSecret", error));
+            .map_err(|error| classify_error("GetSecret", &error));
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
@@ -1069,7 +1066,7 @@ mod platform {
                 "CreateItem",
                 &(properties, secret_tuple, true),
             )
-            .map_err(|error| classify_error("CreateItem", error));
+            .map_err(|error| classify_error("CreateItem", &error));
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
@@ -1126,7 +1123,7 @@ mod platform {
                     "Delete",
                     &(),
                 )
-                .map_err(|error| classify_error("Delete", error))?;
+                .map_err(|error| classify_error("Delete", &error))?;
             let prompt: OwnedObjectPath = reply
                 .body()
                 .deserialize()
