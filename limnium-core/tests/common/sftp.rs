@@ -195,7 +195,7 @@ impl MockSftpConfig {
 }
 
 /// CA public-key blob used by the mock server's host certificates; use
-/// it in `@cert-authority` known_hosts lines.
+/// it in `@cert-authority` `known_hosts` lines.
 #[must_use]
 pub fn mock_host_certificate_ca_blob() -> Vec<u8> {
     let ca = SigningKey::from_bytes(&[MOCK_HOST_CERT_CA_SEED; 32]);
