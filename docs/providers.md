@@ -1037,30 +1037,46 @@ limnium provider setup --id nas \
   separate MAC), `aes256-gcm@openssh.com` and `aes128-gcm@openssh.com`
   (RFC 5647 AEAD: 4-byte packet length as AAD, 12-byte nonce = 4-byte
   fixed field + 8-byte invocation counter, 16-byte tag, no separate
-  MAC), and `aes256-ctr`/`aes128-ctr` with `hmac-sha2-256` (RFC 4253 key
-  derivation). The client offers them in that order and both directions
-  negotiate independently from the KEXINIT lists; CTR, ChaCha20 and AEAD
-  packet lengths/paddings are bounded and AEAD tag/AAD tampering is
-  rejected (a tampered tag, ciphertext, or encrypted length drops the
-  connection).
+  MAC), and `aes256-ctr`/`aes192-ctr`/`aes128-ctr` with `hmac-sha2-256`,
+  `hmac-sha2-512`, and the encrypt-then-MAC variants
+  (`hmac-sha2-256-etm@openssh.com`/`hmac-sha2-512-etm@openssh.com`;
+  RFC 4253/6668 key derivation and ETM packet authentication). The client
+  offers them in that order and both directions negotiate independently
+  from the KEXINIT lists; CTR, ChaCha20 and AEAD packet
+  lengths/paddings are bounded and AEAD tag/AAD tampering is rejected (a
+  tampered tag, ciphertext, or encrypted length drops the connection).
 - **Host keys**: `ssh-ed25519`, `ecdsa-sha2-nistp256`,
   `ecdsa-sha2-nistp384`, `rsa-sha2-512`, and `rsa-sha2-256` (SHA-2 RSA
-  host signatures; legacy `ssh-rsa` SHA-1 signatures are refused). The
-  server's signature over the exchange hash is always verified with the
-  negotiated algorithm. Configure `host_key_fingerprint`
-  (`SHA256:<unpadded base64>` of the host key blob over any supported
-  key type, as printed by `ssh-keygen -lf host_key.pub -E sha256`) and/or
-  `known_hosts_ref` (`env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT`
-  containing OpenSSH
-  known_hosts lines for the host / `[host]:port`). known_hosts entries
-  may be plain, wildcard (`*`/`?`), comma-separated, negated (`!host`),
-  `@revoked` (always fails verification), or hashed (`|1|salt|hash`
+  host signatures; legacy `ssh-rsa` SHA-1 signatures are refused), plus
+  OpenSSH host certificates (`ssh-ed25519-cert-v01@openssh.com`,
+  `ecdsa-sha2-nistp256-cert-v01@openssh.com`,
+  `ecdsa-sha2-nistp384-cert-v01@openssh.com`,
+  `rsa-sha2-512-cert-v01@openssh.com`,
+  `rsa-sha2-256-cert-v01@openssh.com`). The server's signature over the
+  exchange hash is always verified with the negotiated algorithm.
+  Configure `host_key_fingerprint` (`SHA256:<unpadded base64>` of the
+  host key—or certificate—blob over any supported key type, as printed
+  by `ssh-keygen -lf host_key.pub -E sha256`) and/or `known_hosts_ref`
+  (`env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT` containing
+  OpenSSH known_hosts lines for the host / `[host]:port`). known_hosts
+  entries may be plain, wildcard (`*`/`?`), comma-separated, negated
+  (`!host`), `@revoked` (always fails verification), `@cert-authority`
+  (trusted CA key for host certificates), or hashed (`|1|salt|hash`
   HMAC-SHA1 entries); comments and trailing fields are ignored and
-  `@cert-authority`/unsupported key-type lines are skipped. Both a
-  fingerprint and known_hosts entries are enforced when present. The
-  transport refuses to validate without a fingerprint or known_hosts
-  reference — **there is no trust-on-first-use mode**; provision the
-  fingerprint or known_hosts out of band.
+  unsupported key-type lines are skipped. A host certificate is
+  accepted only when it parses cleanly, its CA signature verifies
+  (RustCrypto Ed25519/ECDSA P-256/P-384/RSA SHA-2), it is a host
+  certificate, the current time is inside its validity window, a
+  certificate principal matches the target host (shell-style wildcards
+  allowed), and its signing CA is listed by a matching `@cert-authority`
+  line (or the certificate blob itself matches a pinned
+  `host_key_fingerprint`). Certificate algorithms are offered after the
+  plain host-key algorithms, or before them when a `@cert-authority`
+  entry matches the host, so servers offering both use their
+  certificate in that case. Both a fingerprint and known_hosts entries
+  are enforced when present. The transport refuses to validate without
+  a fingerprint or known_hosts reference — **there is no trust-on-first-use
+  mode**; provision the fingerprint or known_hosts out of band.
 - **Credentials are references only.** `providers.json` stores
   `password_ref`, `key_ref`, `key_passphrase_ref`, and `known_hosts_ref`
   as `env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT` references —
@@ -1082,40 +1098,53 @@ limnium provider setup --id nas \
   every prompt is answered with the configured `password_ref`; plain
   password auth is attempted first and keyboard-interactive is used as
   a fallback). `none` auth is not used.
-- **ssh-agent**: connects to `SSH_AUTH_SOCK` (or an explicit
-  `agent_socket` / `--sftp-agent-socket` path) with a pure-Rust Unix
-  `UnixStream` speaking the OpenSSH agent protocol
-  (`SSH_AGENTC_REQUEST_IDENTITIES` / `SSH_AGENTC_SIGN_REQUEST`), picks
-  supported identities from the agent's list (unsupported key types are
-  skipped), and asks the agent to sign the userauth data
+- **ssh-agent**: on Unix connects to `SSH_AUTH_SOCK` (or an explicit
+  `agent_socket` / `--sftp-agent-socket` path) with a pure-Rust
+  `UnixStream`; on Windows connects to the OpenSSH agent named pipe
+  `\\.\pipe\openssh-ssh-agent` (or `SSH_AUTH_SOCK` / an explicit
+  `agent_socket` pipe path when set) through an audited Win32
+  overlapped-I/O client (`CreateFileW`/`ReadFile`/`WriteFile`,
+  `WaitNamedPipeW`, bounded per-operation timeouts that cancel and
+  await pending I/O before returning). Both speak the OpenSSH agent
+  protocol (`SSH_AGENTC_REQUEST_IDENTITIES` / `SSH_AGENTC_SIGN_REQUEST`),
+  pick supported identities from the agent's list (unsupported key
+  types are skipped), and ask the agent to sign the userauth data
   (`rsa-sha2-512`/`rsa-sha2-256` flags selected from `server-sig-algs`
   for RSA keys; plain signatures for Ed25519 / ECDSA P-256/P-384). The
-  private key never leaves the agent. Agent authentication is Unix-only
-  (set `agent: true` / `--sftp-agent`): on Windows the clear error
-  "supported on Unix via SSH_AUTH_SOCK only" is returned (the
-  `\\.\pipe\openssh-ssh-agent` named pipe is not implemented; std has
-  no safe named-pipe client). A missing `SSH_AUTH_SOCK`/socket yields a
-  clear configuration/auth error.
+  private key never leaves the agent. A missing
+  `SSH_AUTH_SOCK`/socket or unreachable pipe yields a clear
+  configuration/auth error.
 - **OpenSSH client config (`ssh_config` subset)**: `config_ref`
   (`file:PATH` or `env:VAR`) points at an OpenSSH client config parsed by
   the pure-Rust `ssh_config` module. Supported directives: `Host` blocks
   with `*`/`?` wildcards, comma/whitespace pattern lists, and `!`
-  negation; `HostName`; `Port`; `User`; `IdentityFile` (accumulated in
-  file order, `~`/`%d` expanded); `ProxyJump`; and `Include` when loaded
-  from a file (relative include paths resolve against the including
-  file's directory — not `~/.ssh` — `~/` resolves against the home
-  directory, a trailing `*`/`?` in the file name is expanded in sorted
-  order, and missing includes are skipped). Resolution uses OpenSSH's
-  deterministic first-match semantics per scalar parameter; tokens `%h`,
-  `%p`, `%r`, `%%` are expanded. `Match` blocks are rejected (not
-  supported), `ProxyCommand` is parsed only so it can be refused with an
-  explicit "not supported (no subprocesses)" error when no `ProxyJump`
-  overrides it, and unknown directives are ignored. Nothing is logged.
-  `--sftp-config <file>` + `--sftp-host-alias <alias>` (or the GUI
-  config-reference / host-alias fields) resolve `HostName`/`Port`/
-  `User`/`IdentityFile`/`ProxyJump` into the stored endpoint at
-  `provider add`/`setup` time; `config_ref` and `host_alias` are also
-  stored so jump-hop aliases resolve at connection time.
+  negation; `Match` blocks with the criteria `all`, `host`,
+  `originalhost`, and `user` (comma/whitespace pattern lists, `*`/`?`
+  wildcards, `!` pattern negation, criterion-level `!` negation, and
+  multiple criteria combined with AND); `HostName`; `Port`; `User`;
+  `IdentityFile` (accumulated in file order, `~`/`%d` expanded);
+  `ProxyJump`; and `Include` when loaded from a file (relative include
+  paths resolve against the including file's directory — not `~/.ssh` —
+  `~/` resolves against the home directory, a trailing `*`/`?` in the
+  file name is expanded in sorted order, and missing includes are
+  skipped). `Match` criteria are evaluated in file order against the
+  resolution context: `host` matches the effective hostname (updated as
+  preceding `HostName` directives take effect), `originalhost` matches
+  the lookup alias, and `user` matches the target username supplied out
+  of band (`--sftp-username` / the app's username field) or the first
+  matching `User` directive seen so far. `Match` criteria `exec`,
+  `canonical`, `final`, `localuser`, `localnetwork`, and `tag` are
+  rejected with explicit unsupported-criterion errors. Resolution uses
+  OpenSSH's deterministic first-match semantics per scalar parameter;
+  tokens `%h`, `%p`, `%r`, `%%` are expanded. `ProxyCommand` is parsed
+  only so it can be refused with an explicit "not supported (no
+  subprocesses)" error when no `ProxyJump` overrides it, and unknown
+  directives are ignored. Nothing is logged. `--sftp-config <file>` +
+  `--sftp-host-alias <alias>` (or the GUI config-reference / host-alias
+  fields) resolve `HostName`/`Port`/`User`/`IdentityFile`/`ProxyJump`
+  into the stored endpoint at `provider add`/`setup` time; `config_ref`
+  and `host_alias` are also stored so jump-hop aliases resolve at
+  connection time.
 - **ProxyJump**: `proxy_jump` (or `--sftp-proxy-jump`, or `ProxyJump`
   from the resolved alias) accepts one hop or a comma-separated chain
   `[user@]host[:port]` (max 16 hops; `none` disables jumping). Each hop
@@ -1146,7 +1175,8 @@ limnium provider setup --id nas \
   Prefixes are POSIX paths (absolute or relative; empty means the SSH
   user's home); object names stay flat and `..`/backslash/control-
   character traversal is rejected. `agent_socket` is an optional Unix
-  socket path override and implies agent authentication when set.
+  socket or Windows named-pipe path override and implies agent
+  authentication when set.
 - **Operations** (`limnium-core/src/sftp.rs`): SFTP v3 `INIT`/`VERSION`
   (parsing server extensions), `REALPATH`, `OPEN`/`READ`/`WRITE`/`CLOSE`,
   `STAT`/`LSTAT`, `OPENDIR`/`READDIR`/`CLOSE`, `REMOVE`, `MKDIR`/`RMDIR`,
@@ -1180,39 +1210,42 @@ limnium provider setup --id nas \
   alias accepted; no `diffie-hellman-group*`, `ecdh-sha2-*`, or
   hybrid/post-quantum KEX), no compression. Ciphers offered:
   `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`,
-  `aes128-gcm@openssh.com`, `aes256-ctr`, `aes128-ctr` (with
-  `hmac-sha2-256`, non-ETM). Not offered/refused at negotiation:
-  `aes192-ctr` (an OpenSSH default, feasible with the existing `aes`
-  crate's AES-192 support but not implemented), AES-CBC (`aes128-cbc`/
-  `aes256-cbc`; disabled by default in modern OpenSSH and would require
-  CBC mode plus MAC and careful padding handling), `3des-cbc`,
-  `hmac-sha2-256-etm@openssh.com`/other ETM MACs, UMAC, and SSH-1/none.
-  OpenSSH certificates are not implemented: host certification
-  (`*-cert-v01@openssh.com` host key algorithms) fails negotiation with
-  "no common host key algorithm"; known_hosts `@cert-authority` and
-  certificate key-type lines are skipped (never trusted); user
-  certificates and `CertificateFile` are unsupported, and agent
-  identities whose key blob is a certificate are skipped (only raw
-  `ssh-ed25519`, `ecdsa-sha2-nistp256`/`nistp384`, `ssh-rsa` blobs are
-  accepted). DSA/`ssh-dss` and legacy `ssh-rsa` SHA-1 host-key
-  signatures are refused. `ProxyCommand` is unsupported (no subprocesses
-  in product paths); `ssh_config` `Match` blocks are rejected; relative
-  `Include` paths resolve against the including file's directory;
-  unknown config keywords are ignored. ssh-agent is Unix-only (no
-  Windows named-pipe transport). Host keys are never auto-trusted
-  (configure a fingerprint or known_hosts reference).
+  `aes128-gcm@openssh.com`, `aes256-ctr`, `aes192-ctr`, `aes128-ctr`
+  (with HMAC-SHA2-256/512 and encrypt-then-MAC variants). Not
+  offered/refused at negotiation: AES-CBC (`aes128-cbc`/`aes256-cbc`;
+  disabled by default in modern OpenSSH), `3des-cbc`, UMAC, and
+  SSH-1/none. Host certificates are limited to Ed25519, ECDSA
+  P-256/P-384, and RSA (RSA SHA-2) certificate algorithms; P-521 is
+  unsupported, user certificates and `CertificateFile` are unsupported,
+  agent identities whose key blob is a certificate are skipped (only
+  raw `ssh-ed25519`, `ecdsa-sha2-nistp256`/`nistp384`, `ssh-rsa` blobs
+  are accepted), and host certificates with non-empty critical options
+  or a non-empty reserved field are refused. DSA/`ssh-dss` and legacy
+  `ssh-rsa` SHA-1 host-key or CA signatures are refused. `ProxyCommand`
+  is unsupported (no subprocesses in product paths); `ssh_config`
+  `Match` criteria other than `all`/`host`/`originalhost`/`user`
+  (`exec`, `canonical`, `final`, `localuser`, `localnetwork`, `tag`)
+  are rejected; relative `Include` paths resolve against the including
+  file's directory; unknown config keywords are ignored. Host keys are
+  never auto-trusted (configure a fingerprint or known_hosts reference).
 - **Tests**: pure unit tests cover SSH packet framing/padding/sequence/
   MAC and AEAD (GCM tag/AAD) tamper detection, AES-256-CTR and AES-GCM
   round-trips, RFC 4253 key-derivation reference vectors and
   cipher-specific KDF lengths, OpenSSH key parsing (Ed25519, ECDSA
   P-256/P-384, RSA; encrypted and unencrypted), ECDSA/RSA host-key
-  signature verification and legacy `ssh-rsa` refusal, known_hosts
-  verification (ECDSA/RSA, wildcard, negation, `@revoked`, hashed
-  `|1|` entries), credential redaction, SFTP packet encode/decode,
-  status mapping, attrs/name parsing bounds, and path safety;
-  integration tests use a local loopback mock SSH/SFTP server
-  (`MockSftp` in `limnium-core/tests/common/mod.rs`) that speaks
-  AES-128/256-CTR, AES-128/256-GCM and `chacha20-poly1305@openssh.com`,
+  signature verification and legacy `ssh-rsa` refusal, host
+  certificate parsing/verification (Ed25519/ECDSA/RSA certificates;
+  CA signature with Ed25519/ECDSA/RSA CA keys; validity window, host
+  type, wildcard principals; tampered signature, untrusted CA, expired
+  and wrong-type rejection; an OpenSSH-generated `always:forever`
+  fixture), known_hosts verification (ECDSA/RSA, wildcard, negation,
+  `@revoked`, `@cert-authority`, hashed `|1|` entries), credential
+  redaction, SFTP packet encode/decode, status mapping, attrs/name
+  parsing bounds, and path safety; integration tests use a local
+  loopback mock SSH/SFTP server (`MockSftp` in
+  `limnium-core/tests/common/mod.rs`) that speaks
+  AES-128/256-CTR, AES-192-CTR, AES-128/256-GCM and
+  `chacha20-poly1305@openssh.com`, HMAC-SHA2-256/512 and ETM MACs,
   Ed25519/ECDSA-P-256/P-384/RSA host keys,
   password/Ed25519/ECDSA/RSA publickey and keyboard-interactive auth,
   `EXT_INFO`/`server-sig-algs`, the
@@ -1221,14 +1254,15 @@ limnium provider setup --id nas \
   (refusal is the default). A local Unix-socket mock ssh-agent
   (`MockSshAgent`) exercises agent identity listing/signing. Tests cover
   the ChaCha20-Poly1305 reference vector (computed from OpenSSH's own
-  cipher code) and tamper rejection, cipher preference negotiation, all
-  publickey key types (including encrypted), agent auth (including
+  cipher code) and tamper rejection, cipher/MAC preference negotiation,
+  all publickey key types (including encrypted), agent auth (including
   unsupported-identity skipping and missing-socket errors), single and
   two-hop ProxyJump chains plus config alias `ProxyJump`/`ProxyCommand`
   refusal and `direct-tcpip` refusal, config parsing (wildcards,
-  negation, first-match, Include order, Match rejection), hashed
-  known_hosts, atomic overwrite and fallback rename, CRUD/ranges/listing,
-  retries, bootstrap/test probes, cloud sync/resume/restore, router
+  negation, first-match, Include order, `Match` criteria and
+  unsupported-criterion rejection), hashed known_hosts, atomic
+  overwrite and fallback rename, CRUD/ranges/listing, retries,
+  bootstrap/test probes, cloud sync/resume/restore, router
   placement/routing, and WORM refusal. No real network hosts or
   credentials are used.
 
