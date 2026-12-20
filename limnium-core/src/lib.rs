@@ -60,6 +60,8 @@ pub mod snapshot_verify;
 pub mod space;
 pub mod sparse;
 pub mod ssh;
+mod ssh_agent;
+pub mod ssh_config;
 pub mod target;
 pub mod tier;
 pub mod tierpolicy;
