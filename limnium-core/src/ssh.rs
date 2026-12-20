@@ -4813,6 +4813,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn host_certificate_algorithms_cover_ecdsa_rsa_and_ca_key_types() {
         let ca = SigningKey::from_bytes(&[0xc3; 32]);
         let ca_blob = test_ca_blob_ed25519(&ca);
