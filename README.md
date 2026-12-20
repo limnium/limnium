@@ -173,6 +173,7 @@ limnium backup ~/Documents --profile max-ratio-fast   # compression ladder (#10)
 limnium snapshots                              # list
 limnium status                                 # "5.2 TB logical → 1.8 TB stored (2.9×)"
 limnium restore 1 --to /tmp/restored            # whole snapshot, or --path sub/tree
+limnium mount latest /mnt/snap                  # read-only FUSE mount (build with --features fuse)
 limnium verify                                 # BLAKE3-verify every drop
 limnium verify --frames --sample 64            # sub-drop LMSK v2 frame audit (#58)
 limnium prune --keep-latest 30                 # refcount prune, dead slabs reclaimed
@@ -658,6 +659,29 @@ With no tokens configured, `--webdav` is allowed on a loopback bind only
 (anonymous read-only); a non-loopback anonymous bind is refused. Mapping:
 `/dav/snapshots/<seq>/<path>`, `/dav/latest/<path>`,
 `/dav/versions/<path>/<seq>`.
+
+### Read-only FUSE snapshot mount (`limnium mount`)
+
+With the opt-in `fuse` Cargo feature (`cargo build -p limnium-cli --features fuse`,
+pure-Rust `fuse3`, no C build dependencies), any snapshot can be mounted
+directly as a read-only filesystem:
+
+```sh
+limnium --vault /srv/vault mount latest /mnt/snap
+limnium --vault /srv/vault mount 12 /mnt/snap --path Documents --json
+umount /mnt/snap            # Linux/macOS; or `fusermount3 -u /mnt/snap`
+```
+
+`<seq|latest>` selects the snapshot and `--path <subtree>` exposes only
+one subtree as the mount root. Runtime prerequisites: Linux needs
+`/dev/fuse` plus the `fuse3` package (`fusermount3`) for unprivileged
+mounts (root mounts use `mount(2)` and require `--allow-root`); macOS
+needs macFUSE. Windows has no FUSE build — use `serve --webdav`.
+The mount is strictly read-only (every mutation returns `EROFS`), runs in
+the foreground (Ctrl-C unmounts cleanly), never takes the vault lock or
+writes to the vault, and requires an empty real directory outside the
+vault as the mount point. Encrypted vaults unlock with `--identity`.
+Details: [`docs/fuse-mount.md`](docs/fuse-mount.md).
 
 `limnium serve` can also terminate TLS in-process: pass `--tls-cert
 <chain.pem> --tls-key <key.pem>` (or set `tls_cert`/`tls_key` in

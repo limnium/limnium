@@ -56,6 +56,7 @@ pub mod search;
 pub mod serve;
 pub mod sftp;
 pub mod sigv4;
+pub mod snapshot_fs;
 pub mod snapshot_verify;
 pub mod space;
 pub mod sparse;
@@ -209,6 +210,12 @@ pub use search::{
 };
 pub use serve::{HostConfig, ServeConfig, Server, TlsInfo};
 pub use sftp::{SftpAttrs, SftpClient, SftpError, SftpObjectInfo, SftpStatus, SftpTransport};
+pub use snapshot_fs::{
+    build_slab_source as build_snapshot_slab_source, load_master_key, load_mount_source,
+    parse_snapshot_manifest_seq, resolve_snapshot, validate_mountpoint, FsAttr, FsDirEntry,
+    FsError, FsKind, FsStats, SnapshotChoice, SnapshotFs, SnapshotMountSource, SnapshotSelector,
+    FUSE_ROOT_INO, MAX_READ_BYTES,
+};
 pub use snapshot_verify::{
     verify_restored_tree, verify_snapshot_from_source, RestoreVerification, VerifyMode,
     DEFAULT_VERIFY_SAMPLE,
