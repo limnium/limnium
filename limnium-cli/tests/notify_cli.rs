@@ -199,17 +199,32 @@ fn notify_cli_manages_webhooks_and_redacts_secrets() {
     assert!(!bad_events.status.success());
     let err = String::from_utf8_lossy(bad_events.stderr.as_slice()).to_string();
     assert!(err.contains("bogus"), "{err}");
-    let https = run_bin_raw(
+    let https_url = "https://hooks.example.com/secret-token-xyz";
+    let out = run_bin(&["notify", "--webhook", https_url, "--json"], &vault);
+    let https_text = String::from_utf8_lossy(out.stdout.as_slice()).to_string();
+    assert!(!https_text.contains("secret-token-xyz"), "{https_text}");
+    let value = json(&out);
+    assert_eq!(
+        value["webhooks"].as_array().map(Vec::len),
+        Some(2),
+        "{value}"
+    );
+    assert_eq!(
+        value["webhooks"][1]["webhook"],
+        "https://hooks.example.com/…"
+    );
+    run_bin(&["notify", "--remove-webhook", https_url], &vault);
+    let bad_scheme = run_bin_raw(
         &[
             "notify",
             "--webhook",
-            "https://hooks.example.com/secret-token-xyz",
+            "ftp://hooks.example.com/secret-token-xyz",
         ],
         &vault,
     );
-    assert!(!https.status.success());
-    let err = String::from_utf8_lossy(https.stderr.as_slice()).to_string();
-    assert!(err.contains("https"), "{err}");
+    assert!(!bad_scheme.status.success());
+    let err = String::from_utf8_lossy(bad_scheme.stderr.as_slice()).to_string();
+    assert!(err.contains("http:// or https://"), "{err}");
     assert!(!err.contains("secret-token-xyz"), "{err}");
     let events_alone = run_bin_raw(&["notify", "--events", "at_risk"], &vault);
     assert!(!events_alone.status.success());

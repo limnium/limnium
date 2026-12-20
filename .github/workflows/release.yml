@@ -8,7 +8,8 @@ name: release
 #   * Linux (ubuntu-22.04): limnium-X.Y.Z-<arch>-linux.tar.gz (CLI,
 #     limniumd, GPUI app, README, sample systemd unit), optional
 #     limnium_X.Y.Z_<deb-arch>.deb, optional limnium-X.Y.Z-1.<arch>.rpm,
-#     SHA256SUMS-linux
+#     optional limnium-X.Y.Z-<arch>.AppImage (when appimagetool is
+#     available on the runner), SHA256SUMS-linux
 #   * Windows (x86_64): limnium-X.Y.Z-x86_64-windows.zip (limnium.exe,
 #     limniumd.exe, limnium-app.exe, README, SHA256SUMS), optional
 #     limnium-X.Y.Z-x86_64.msi (when WiX is available), SHA256SUMS-windows
@@ -340,6 +341,30 @@ jobs:
       - name: Build and package (CLI, daemon, app)
         run: ./scripts/package-linux.sh --with-app --output dist --version "${VERSION}" --checksums-name SHA256SUMS-linux
 
+      - name: Install appimagetool (optional AppImage packaging)
+        id: appimagetool
+        run: |
+          set -euo pipefail
+          tool="${RUNNER_TEMP}/appimagetool/appimagetool"
+          mkdir -p "$(dirname "${tool}")"
+          url="https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage"
+          if curl -fsSL --retry 3 -o "${tool}" "${url}" && chmod +x "${tool}"; then
+            echo "path=${tool}" >> "$GITHUB_OUTPUT"
+            echo "Installed appimagetool (${tool})"
+          else
+            echo "path=" >> "$GITHUB_OUTPUT"
+            echo "::warning::appimagetool download failed — AppImage packaging will be skipped gracefully"
+          fi
+
+      - name: Package Linux AppImage (when appimagetool is available)
+        env:
+          APPIMAGETOOL: ${{ steps.appimagetool.outputs.path }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          set -euo pipefail
+          ./scripts/package-linux-appimage.sh --skip-build --output dist \
+            --version "${VERSION}" --checksums-name SHA256SUMS-linux
+
       - name: Smoke-test packaged Linux artifacts
         run: |
           set -euo pipefail
@@ -370,6 +395,21 @@ jobs:
               rpm -qlp "${rpm_file}" >/dev/null
             done
           fi
+          if ls dist/*.AppImage >/dev/null 2>&1; then
+            APPIMAGE_PATH="$(pwd)/$(find dist -maxdepth 1 -type f -name '*.AppImage' | LC_ALL=C sort | head -n 1)"
+            chmod +x "${APPIMAGE_PATH}"
+            APPSMOKE="${RUNNER_TEMP}/verify-appimage"
+            rm -rf "${APPSMOKE}"
+            mkdir -p "${APPSMOKE}"
+            ( cd "${APPSMOKE}" && "${APPIMAGE_PATH}" --appimage-extract >/dev/null )
+            test -x "${APPSMOKE}/squashfs-root/AppRun"
+            test -f "${APPSMOKE}/squashfs-root/limnium.desktop"
+            test -s "${APPSMOKE}/squashfs-root/limnium.png"
+            test -x "${APPSMOKE}/squashfs-root/bin/limnium-app"
+            "${APPSMOKE}/squashfs-root/AppRun" --version
+            "${APPSMOKE}/squashfs-root/AppRun" --help >/dev/null
+            "${APPSMOKE}/squashfs-root/AppRun" --self-test
+          fi
 
       - name: Attach Linux artifacts to GitHub Release
         env:
@@ -377,7 +417,7 @@ jobs:
         run: |
           set -euo pipefail
           FILES=()
-          for f in dist/limnium-*-linux.tar.gz dist/SHA256SUMS-linux; do
+          for f in dist/limnium-*-linux.tar.gz dist/*.AppImage dist/SHA256SUMS-linux; do
             if [[ -f "$f" ]]; then FILES+=("$f"); fi
           done
           for f in dist/*.deb dist/*.rpm; do
@@ -396,6 +436,7 @@ jobs:
           name: limnium-linux
           path: |
             dist/limnium-*-linux.tar.gz
+            dist/*.AppImage
             dist/*.deb
             dist/*.rpm
             dist/SHA256SUMS-linux

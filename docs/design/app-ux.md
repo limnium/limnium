@@ -740,9 +740,10 @@ and the sunburst centre control is 76 pt.
   message window, and `TrackPopupMenu` (tooltip/icon updates via
   `NIM_MODIFY`, re-added after Explorer restarts, Open restores and
   foregrounds the window, graceful no-op without the Explorer shell).
-- [ ] Remaining #137 gaps: native Windows notifications (alerts stay
-  in-app and in webhooks), Finder File Provider / Spotlight importer
-  extensions; the Windows tray needs an Explorer shell taskbar.
+- [ ] Remaining #137 gaps: Finder File Provider / Spotlight importer
+  extensions; the Windows tray needs an Explorer shell taskbar (native
+  Windows notifications ship as notification-area balloons on that tray,
+  and Linux notifications via `org.freedesktop.Notifications`).
 - [x] Admin/root scan UX (#137): deterministic `privilege_hint` on
   `space scan` / `space junk` reports and text output when permission is
   denied; no escalation attempted.
@@ -906,16 +907,20 @@ and RPO edits use `Request::ScheduleSet`; offline they use the shared
 `limnium_cli::setup::apply_schedule_update` direct path and say plainly
 that changes apply when the daemon starts. Settings gains **Alerts &
 notifications** (webhook add/remove, Send Test Alert, recent in-app
-alert history, and native macOS notifications: the app polls
-`VaultClient::notifications()` every 15 s, baselines existing alerts at
-startup, and posts one `UNUserNotificationCenter` notification per new
-alert through the audited `LimniumNotify.dylib` Objective-C shim, with
-a persisted `native_notifications` toggle and test button; `limnium
-notify` CLI twin over the new `Notifications` / `NotificationsSet` /
-`NotifyTest` IPC requests; the daemon raises `snapshot_success`,
-`snapshot_failure`, `at_risk`, `low_space`, `audit_anomaly`, and
-`duplicates_found` alerts, with opt-in `http://` webhooks over the
-std-only HTTP client and redacted URL labels everywhere),
+alert history, and native OS notifications on all three desktop
+platforms: the app polls `VaultClient::notifications()` every 15 s,
+baselines existing alerts at startup, and posts one native notification
+per new alert — macOS through the audited `LimniumNotify.dylib`
+Objective-C shim, Linux through `org.freedesktop.Notifications.Notify`
+on the session D-Bus (`linux_notify.rs`, `zbus`), Windows through a
+`Shell_NotifyIconW` `NIF_INFO` notification-area balloon
+(`win_tray.rs`) — with a persisted `native_notifications` toggle and
+test button; `limnium notify` CLI twin over the new `Notifications` /
+`NotificationsSet` / `NotifyTest` IPC requests; the daemon raises
+`snapshot_success`, `snapshot_failure`, `at_risk`, `low_space`,
+`audit_anomaly`, and `duplicates_found` alerts, with opt-in `http://`
+and `https://` webhooks over the HTTP client (in-process pure-Rust TLS
+for HTTPS) and redacted URL labels everywhere),
 **Encryption & keys** (read-only status), and **Help & diagnostics**
 (Export Diagnostics via the native `prompt_for_new_path` save panel →
 existing `limnium diagnostics` bundle collector/writer, in-app redacted
@@ -989,13 +994,21 @@ in-app status bar and CLI pause/resume stay available; the pure
 tooltip/icon/menu helpers are unit-tested on every platform and the
 Win32 service lives behind one audited `#[allow(unsafe_code)]` module.
 
-The pinned GPUI also has no notification API; macOS native notifications
-are delivered through the same audited shim pattern as Sparkle:
+The pinned GPUI also has no notification API; notifications dispatch
+through `limnium-app/src/notify.rs` to a platform backend: macOS uses the
+same audited shim pattern as Sparkle —
 `packaging/macos/notify/LimniumNotify.m` compiles to
-`Contents/Frameworks/LimniumNotify.dylib`, loaded with `dlopen()` by
-`limnium-app/src/notify.rs` with raw FFI isolated in one
-`#[allow(unsafe_code)]` module. Without the bundled shim (dev builds)
-the app degrades to in-app history and webhooks; non-macOS builds compile
-the unavailable stub and Linux/Windows keep alerts in-app and in
-webhooks. Other OSes degrade to the same shell and the CLI/daemon path
-is cross-platform.
+`Contents/Frameworks/LimniumNotify.dylib`, loaded with `dlopen()` with
+raw FFI isolated in one `#[allow(unsafe_code)]` module (dev builds
+without the dylib degrade to in-app history and webhooks); Linux uses a
+pure-Rust `zbus` thread calling `org.freedesktop.Notifications.Notify`
+with a stable `replaces_id`, urgency hint, 10 s timeout, and no actions
+(`linux_notify.rs`; unavailable without a session bus or notification
+daemon); and Windows queues `Shell_NotifyIconW` `NIF_INFO` balloons on
+the existing tray icon (`NIIF_INFO`/`NIIF_WARNING`/`NIIF_ERROR` from
+`NotifyLevel`; unavailable without the Explorer shell or enabled tray).
+All three share `NotifyLevel`, `AlertTracker`, the
+`native_notifications` pref, and the Settings → Alerts status row;
+tests cover pure helpers only and never post real OS notifications.
+Other OSes degrade to the same shell and the CLI/daemon path is
+cross-platform.

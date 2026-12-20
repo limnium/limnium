@@ -487,6 +487,25 @@ pub fn take_action() -> Option<StatusAction> {
     }
 }
 
+/// Show one native notification through the Windows notification-area
+/// tray (the Windows native-notification backend): a `Shell_NotifyIconW`
+/// `NIF_INFO` balloon on the existing tray icon. Returns an error when
+/// the tray runtime is unavailable or its icon is disabled; never
+/// panics.
+///
+/// # Errors
+///
+/// Returns a human-readable error when the tray runtime is not active,
+/// its icon is disabled, or the tray window cannot be reached.
+#[cfg(target_os = "windows")]
+pub fn notify(title: &str, body: &str, level: crate::notify::NotifyLevel) -> Result<(), String> {
+    match STATE.get() {
+        Some(State::Active(runtime)) => runtime.notify(title, body, level),
+        Some(State::Failed(error)) => Err(failed_error(error)),
+        Some(State::Unavailable) | None => Err(unavailable_error()),
+    }
+}
+
 #[cfg(target_os = "linux")]
 // The shared runtime API returns `Result` for every backend; the Linux
 // queue has no error path for `take_action`.
@@ -553,6 +572,15 @@ mod imp {
 
         pub(crate) fn take_action(&self) -> Result<Option<StatusAction>, String> {
             Ok(self.runtime.take_action())
+        }
+
+        pub(crate) fn notify(
+            &self,
+            title: &str,
+            body: &str,
+            level: crate::notify::NotifyLevel,
+        ) -> Result<(), String> {
+            self.runtime.notify(title, body, level)
         }
     }
 }

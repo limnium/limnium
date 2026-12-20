@@ -328,7 +328,7 @@ pub struct LocalPresetOptions<'a> {
     pub sources: &'a [PathBuf],
     /// RPO override in seconds (default [`LOCAL_PRESET_RPO_SECS`]).
     pub rpo_secs: Option<u64>,
-    /// Optional plain-`http://` alert webhook for health notifications.
+    /// Optional `http://` or `https://` alert webhook for health notifications.
     pub webhook: Option<&'a str>,
 }
 

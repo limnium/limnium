@@ -79,7 +79,7 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
 | Platform | Artifact | Install |
 |---|---|---|
 | macOS 14+ | `Limnium-X.Y.Z.dmg` — signed + notarized `Limnium.app` (GPUI app + embedded `limnium`/`limniumd` helpers, Sparkle auto-update, native alert notifications, macOS menu-bar extra via the embedded `NSStatusItem` shim, Quick Look preview via the embedded `QLPreviewView` shim, native Finder-restorable Trash via the embedded `NSFileManager` shim) | Open the DMG, drag `Limnium` to `/Applications`; verify with `shasum -a 256 -c SHA256SUMS`. Homebrew cask/formula templates live in `packaging/homebrew-*`. |
-| Linux (`x86_64`, `aarch64`) | `limnium-X.Y.Z-<arch>-linux.tar.gz` (CLI, `limniumd`, GPUI app when built — with the StatusNotifierItem tray when a desktop host is present — README, sample systemd user unit, inner `SHA256SUMS`), optional `limnium_X.Y.Z_<deb-arch>.deb`, optional `limnium-X.Y.Z-1.<arch>.rpm` | `tar -xzf ...` then install `bin/limnium`, `bin/limniumd` (and `bin/limnium-app` when present) into `~/.local/bin` or `/usr/local/bin`; `limnium daemon install` installs the systemd **user** service (`~/.config/systemd/user/limniumd.service`). Verify with `sha256sum -c SHA256SUMS-linux` and the inner `SHA256SUMS`. |
+| Linux (`x86_64`, `aarch64`) | `limnium-X.Y.Z-<arch>-linux.tar.gz` (CLI, `limniumd`, GPUI app when built — with the StatusNotifierItem tray and native freedesktop notifications when a desktop host is present — README, sample systemd user unit, inner `SHA256SUMS`), optional `limnium_X.Y.Z_<deb-arch>.deb`, optional `limnium-X.Y.Z-1.<arch>.rpm`, optional `limnium-X.Y.Z-<arch>.AppImage` (when `appimagetool` is available on the release runner) | `tar -xzf ...` then install `bin/limnium`, `bin/limniumd` (and `bin/limnium-app` when present) into `~/.local/bin` or `/usr/local/bin`, or `chmod +x limnium-X.Y.Z-<arch>.AppImage && ./limnium-X.Y.Z-<arch>.AppImage`; `limnium daemon install` installs the systemd **user** service (`~/.config/systemd/user/limniumd.service`). Verify with `sha256sum -c SHA256SUMS-linux` and the inner `SHA256SUMS`. |
 | Windows (`x86_64`) | `limnium-X.Y.Z-x86_64-windows.zip` (`limnium.exe`, `limniumd.exe`, `limnium-app.exe`, README, inner `SHA256SUMS`), optional `limnium-X.Y.Z-x86_64.msi` (WiX, when available on the release runner) | Unpack to a directory on `PATH`; from an elevated prompt `limnium.exe daemon install` registers `limniumd` with the Windows Service Control Manager (`sc.exe`). Verify with `Get-FileHash`/`certutil` against `SHA256SUMS-windows`. |
 
 - **Signing status**: macOS is Developer ID signed, notarized, and
@@ -113,15 +113,22 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
   runtime as unavailable. Pause/Resume is `limnium schedule --pause` /
   `--resume`: scheduled cycles and continuous triggers skip while
   paused, manual backups still run, and status/telemetry report
-  `schedule_paused` / `paused.reason = "user"`. The macOS app also
-  posts native OS notifications for new daemon alerts through its
-  embedded notification shim (Settings → Alerts toggle; Linux/Windows
-  keep alerts in-app and in opt-in webhooks), and offers **Quick Look**
-  preview on live-disk rows and live duplicate members through the
-  embedded `LimniumQuickLook.dylib` shim (dev builds and non-macOS builds
-  toast `Quick Look unavailable`; Finder/Quick Look time-travel browsing
-  for snapshots is still the read-only WebDAV bridge, not an app
-  extension). Safe-cleanup moves use the OS-native Trash when available:
+  `schedule_paused` / `paused.reason = "user"`. Native OS notifications
+  for new daemon alerts ship on all three desktop platforms through the
+  shared `limnium-app/src/notify.rs` flow: macOS posts through its
+  embedded notification shim, Linux calls
+  `org.freedesktop.Notifications.Notify` over the session D-Bus (needs
+  a desktop notification daemon), and Windows shows a
+  `Shell_NotifyIconW` `NIF_INFO` notification-area balloon (needs the
+  Explorer shell and the tray enabled); all share the Settings → Alerts
+  toggle and test button, and degrade gracefully with the in-app alert
+  history and opt-in webhooks otherwise. The macOS app also offers
+  **Quick Look** preview on live-disk rows and live duplicate members
+  through the embedded `LimniumQuickLook.dylib` shim (dev builds and
+  non-macOS builds toast `Quick Look unavailable`; Finder/Quick Look
+  time-travel browsing for snapshots is still the read-only WebDAV
+  bridge, not an app extension). Safe-cleanup moves use the OS-native
+  Trash when available:
   the macOS `NSFileManager` shim (`LimniumTrash.dylib`, Finder Put Back),
   the pure-Rust Linux freedesktop.org Trash implementation
   (`.trashinfo` + `files/`), or the Windows Recycle Bin via
@@ -132,12 +139,18 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
   `--trash-dir` still selects the rename path. `space scan` / `space junk`
   report a deterministic `privilege_hint` for permission-denied paths
   (re-run with `sudo`/Administrator; no escalation is attempted).
-  Native notifications remain macOS-only; the Windows tray needs an
-  Explorer shell taskbar and the Linux tray needs a StatusNotifierItem
-  host. `scripts/package-windows.ps1` builds the optional MSI only when
-  WiX `candle.exe`/`light.exe` are on `PATH` (otherwise it warns and
-  ships the zip), and `scripts/package-linux.sh` builds the optional
-  `.rpm` only when `rpmbuild` is available.
+  Native notifications need a desktop notification daemon on Linux and
+  the Explorer shell plus enabled tray on Windows; the Windows tray
+  needs an Explorer shell taskbar and the Linux tray needs a
+  StatusNotifierItem host. Webhook alerting accepts both `http://` and
+  `https://` URLs (HTTPS via the in-process pure-Rust TLS client with
+  OS trust roots). `scripts/package-windows.ps1` builds the optional MSI
+  only when WiX `candle.exe`/`light.exe` are on `PATH` (otherwise it
+  warns and ships the zip); `scripts/package-linux.sh` builds the
+  optional `.rpm` only when `rpmbuild` is available; and
+  `scripts/package-linux-appimage.sh` builds the optional `.AppImage`
+  only when `appimagetool` is available (graceful skip with guidance
+  otherwise; the release workflow downloads it).
 - **Services**: `limnium daemon install|status|uninstall` is the single
   service command across platforms — launchd agent on macOS, systemd
   user unit on Linux, `sc.exe` service on Windows (the SCM shows a
@@ -382,7 +395,8 @@ the vault snapshot created with `--backup` is
 the undo point. Symlinks are never followed; hardlinks are accounted
 once; snapshots are immutable and never cleanup candidates. Full
 reference, clustering/evidence details, honest limits (Quick Look is
-macOS packaged-app only; native notifications are macOS-only; the
+macOS packaged-app only; native notifications need a notification daemon
+on Linux and the Explorer shell + enabled tray on Windows; the
 Windows tray needs an Explorer shell taskbar; the Linux tray needs a
 StatusNotifierItem host) and tests:
 [`docs/space-duplicates.md`](docs/space-duplicates.md).

@@ -806,12 +806,13 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
     state, and `duplicates_found` alerts through the alert center and
     webhooks. Never deletes.
 - **Still out of scope (honest remaining gaps for #133/#137):**
-  Native OS notifications on Linux/Windows (macOS ships through
-  `LimniumNotify.dylib`; Linux/Windows keep alerts in-app and webhooks),
   the Windows tray needs an Explorer shell taskbar (Win32
   `Shell_NotifyIconW` + `TrackPopupMenu` in `limnium-app/src/win_tray.rs`,
-  graceful no-op otherwise), the Linux tray needs a session bus + SNI
-  host (pure-Rust `StatusNotifierItem` + `DBusMenu`), ADPCM in AIFF/AIFC,
+  graceful no-op otherwise; native Windows notifications ship as
+  notification-area balloons on that tray, and Linux notifications ship
+  via `org.freedesktop.Notifications` when a notification daemon is
+  present), the Linux tray needs a session bus + SNI host (pure-Rust
+  `StatusNotifierItem` + `DBusMenu`), ADPCM in AIFF/AIFC,
   TIFF palette tiles/non-8-bit images, H.264 VUI colour metadata
   (assumes limited-range BT.601), and dedicated VP9-in-ISOBMFF fixture
   coverage (HEIC/HEIF and AVIF still images and image sequences,

@@ -69,6 +69,16 @@ fn reveal_label() -> &'static str {
     }
 }
 
+/// Platform-appropriate toast wording (macOS mentions System Settings and
+/// the notification permission prompt; other platforms do not).
+fn platform_toast(macos: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        macos
+    } else {
+        other
+    }
+}
+
 /// Mutable state of the first-run onboarding wizard (#91).
 struct OnboardingUi {
     step: OnboardingStep,
@@ -132,7 +142,7 @@ pub struct LimniumApp {
     /// Alert webhook URL input (Settings → Alerts).
     webhook_input: String,
     webhook_focus: FocusHandle,
-    /// Deduplication ledger for native macOS alert notifications (#91).
+    /// Deduplication ledger for native OS alert notifications (#91).
     native_alerts: crate::notify::AlertTracker,
     /// Last display pushed to the menu-bar extra / Linux tray; avoids redundant
     /// shim updates when neither status nor progress changed.
@@ -384,10 +394,11 @@ impl LimniumApp {
         let observed = !fresh.is_empty();
         if self.prefs.native_notifications {
             for notification in fresh {
-                let _ = crate::notify::post(
+                let _ = crate::notify::post_with_level(
                     &notification.title,
                     &notification.body,
                     &notification.identifier,
+                    notification.level,
                 );
             }
         }
@@ -10324,9 +10335,11 @@ impl LimniumApp {
                                 this.native_alerts.baseline(&alerts);
                             }
                             let message = match saved {
-                                Ok(()) if next => {
-                                    "Native notifications enabled — allow Limnium in macOS notifications if prompted".to_string()
-                                }
+                                Ok(()) if next => platform_toast(
+                                    "Native notifications enabled — allow Limnium in macOS notifications if prompted",
+                                    "Native notifications enabled",
+                                )
+                                .to_string(),
                                 Ok(()) => "Native notifications disabled".to_string(),
                                 Err(error) => {
                                     format!("Native notifications preference not saved: {error}")
@@ -10349,8 +10362,14 @@ impl LimniumApp {
                                 "Native notifications are working. New alerts will appear here.",
                                 "limnium.test",
                             ) {
-                                Ok(()) => "Test notification posted — allow Limnium in macOS notifications if prompted",
-                                Err(_) => "Test notification failed — check notification permission in System Settings",
+                                Ok(()) => platform_toast(
+                                    "Test notification posted — allow Limnium in macOS notifications if prompted",
+                                    "Test notification posted",
+                                ),
+                                Err(_) => platform_toast(
+                                    "Test notification failed — check notification permission in System Settings",
+                                    "Test notification failed — the notification service did not accept it",
+                                ),
                             };
                             this.toast = Some(message.into());
                             cx.notify();
@@ -10369,20 +10388,22 @@ impl LimniumApp {
                 row = row
                     .child(Self::chip("native notifications unavailable", FG_MUTED))
                     .child(Self::hint(format!(
-                        "The notification shim is present but not usable ({error}). Alerts stay in the in-app history below and are delivered by webhooks."
+                        "The notification runtime is present but not usable ({error}). Alerts stay in the in-app history below and are delivered by webhooks."
                     )));
             }
             RuntimeStatus::Unavailable => {
+                let hint = if cfg!(target_os = "macos") {
+                    "Native notifications need the packaged Limnium.app with its embedded notification shim; this build has none. Alerts stay in the in-app history below and are delivered by webhooks."
+                } else if cfg!(target_os = "linux") {
+                    "Native notifications need a freedesktop.org notification server (org.freedesktop.Notifications) on the D-Bus session bus; this session has none. Alerts stay in the in-app history below and are delivered by webhooks."
+                } else if cfg!(target_os = "windows") {
+                    "Native notifications use the notification-area balloon and need the Windows notification area (Explorer shell) with the tray enabled; this session has none. Alerts stay in the in-app history below and are delivered by webhooks."
+                } else {
+                    "Native OS notifications are not available on this platform; alerts stay in the in-app history below and are delivered by webhooks."
+                };
                 row = row
                     .child(Self::chip("native notifications unavailable", FG_MUTED))
-                    .child(Self::hint(
-                        if cfg!(target_os = "macos") {
-                            "Native notifications need the packaged Limnium.app with its embedded notification shim; this build has none. Alerts stay in the in-app history below and are delivered by webhooks."
-                        } else {
-                            "Native OS notifications are macOS-only in this build; alerts stay in the in-app history below and are delivered by webhooks."
-                        }
-                        .to_string(),
-                    ));
+                    .child(Self::hint(hint.to_string()));
             }
         }
         row
@@ -10500,7 +10521,7 @@ impl LimniumApp {
                 .to_string(),
         ));
         card = card.child(Self::hint(
-            "Native notifications post one macOS notification per new daemon alert (snapshot success/failure, at-risk RPO, low disk space, audit anomalies, and duplicates found when the duplicates monitor is configured). They stay on this machine; macOS asks for permission the first time."
+            "Native notifications post one OS notification per new daemon alert (snapshot success/failure, at-risk RPO, low disk space, audit anomalies, and duplicates found when the duplicates monitor is configured). They stay on this machine; macOS asks for permission the first time, Linux needs a desktop notification daemon, and Windows uses the notification-area balloon."
                 .to_string(),
         ));
         card = card.child(self.native_notifications_row(cx));
@@ -10674,7 +10695,7 @@ impl LimniumApp {
                 )),
         );
         card = card.child(Self::hint(
-            "A new webhook receives every alert event; narrow it with `limnium notify --webhook <url> --events …`. `http://` only — terminate TLS at a local relay or reverse proxy."
+            "A new webhook receives every alert event; narrow it with `limnium notify --webhook <url> --events …`. `http://` and `https://` are both accepted; HTTPS verifies the server certificate against the OS trust store."
                 .to_string(),
         ));
         let alerts = view.alerts;

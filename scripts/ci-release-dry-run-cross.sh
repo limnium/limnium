@@ -37,7 +37,10 @@ CHECKSUMS_NAME="${CI_CHECKSUMS_NAME:-SHA256SUMS-linux}"
 if [[ "$(uname -s)" != "Linux" ]]; then
     echo "=== Cross-platform release dry-run (plan only on $(uname -s)) ==="
     bash -n "${SCRIPT_DIR}/package-linux.sh"
+    bash -n "${SCRIPT_DIR}/package-linux-appimage.sh"
     "${SCRIPT_DIR}/package-linux.sh" --dry-run --output "${DIST}" \
+        --checksums-name "${CHECKSUMS_NAME}"
+    "${SCRIPT_DIR}/package-linux-appimage.sh" --dry-run --output "${DIST}" \
         --checksums-name "${CHECKSUMS_NAME}"
     if command -v pwsh >/dev/null 2>&1 && [[ -f "${SCRIPT_DIR}/package-windows.ps1" ]]; then
         pwsh -NoProfile -File "${SCRIPT_DIR}/package-windows.ps1" -DryRun
@@ -63,6 +66,12 @@ else
     PKG_ARGS+=(--no-app)
 fi
 "${SCRIPT_DIR}/package-linux.sh" "${PKG_ARGS[@]}"
+
+if [[ "${CI_DRY_RUN_WITH_APP:-0}" == "1" ]]; then
+    echo "=== Optional AppImage (appimagetool only; skipped gracefully otherwise) ==="
+    "${SCRIPT_DIR}/package-linux-appimage.sh" --skip-build --output "${DIST}" \
+        --checksums-name "${CHECKSUMS_NAME}"
+fi
 
 TARBALL="$(cd "${DIST}" && ls limnium-*-linux.tar.gz 2>/dev/null | head -n 1)"
 if [[ -z "${TARBALL}" || ! -f "${DIST}/${TARBALL}" ]]; then
@@ -108,6 +117,23 @@ if ls "${DIST}"/*.rpm >/dev/null 2>&1 && command -v rpm >/dev/null 2>&1; then
         rpm -qip "${rpm_file}"
         rpm -qlp "${rpm_file}"
     done
+fi
+
+if ls "${DIST}"/*.AppImage >/dev/null 2>&1; then
+    echo "=== Optional AppImage ==="
+    APPIMAGE_ABS="$(find "${DIST}" -maxdepth 1 -type f -name '*.AppImage' | LC_ALL=C sort | head -n 1)"
+    APPIMAGE_PATH="$(cd "$(dirname "${APPIMAGE_ABS}")" && pwd)/$(basename "${APPIMAGE_ABS}")"
+    chmod +x "${APPIMAGE_PATH}"
+    APPSMOKE="${OUT_ROOT}/verify-appimage"
+    rm -rf "${APPSMOKE}"
+    mkdir -p "${APPSMOKE}"
+    ( cd "${APPSMOKE}" && "${APPIMAGE_PATH}" --appimage-extract >/dev/null )
+    test -x "${APPSMOKE}/squashfs-root/AppRun"
+    test -f "${APPSMOKE}/squashfs-root/limnium.desktop"
+    test -s "${APPSMOKE}/squashfs-root/limnium.png"
+    test -x "${APPSMOKE}/squashfs-root/bin/limnium-app"
+    "${APPSMOKE}/squashfs-root/AppRun" --version
+    "${APPSMOKE}/squashfs-root/AppRun" --self-test
 fi
 
 echo "=== CI cross-platform release dry-run complete: ${OUT_ROOT} ==="
