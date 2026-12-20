@@ -333,11 +333,12 @@ struct SftpAddArgs {
     /// aliases resolve through `--sftp-config`; `none` disables).
     #[arg(long = "sftp-proxy-jump")]
     sftp_proxy_jump: Option<String>,
-    /// Authenticate with keys from a local ssh-agent (`SSH_AUTH_SOCK`,
-    /// Unix only).
+    /// Authenticate with keys from a local ssh-agent (`SSH_AUTH_SOCK`
+    /// on Unix; `\\.\pipe\openssh-ssh-agent` or `SSH_AUTH_SOCK` on
+    /// Windows).
     #[arg(long = "sftp-agent")]
     sftp_agent: bool,
-    /// Explicit ssh-agent socket path (Unix; implies `--sftp-agent`).
+    /// Explicit ssh-agent socket/pipe path (implies `--sftp-agent`).
     #[arg(long = "sftp-agent-socket")]
     sftp_agent_socket: Option<String>,
 }

@@ -790,7 +790,8 @@ pub struct ProviderForm {
     pub sftp_host_alias: String,
     /// SFTP `ProxyJump` hop chain (`[user@]host[:port]`, comma-separated).
     pub sftp_proxy_jump: String,
-    /// Authenticate with keys from a local ssh-agent (`SSH_AUTH_SOCK`).
+    /// Authenticate with keys from a local ssh-agent (`SSH_AUTH_SOCK`
+    /// on Unix; `\\.\pipe\openssh-ssh-agent` on Windows).
     pub sftp_agent: bool,
     pub latency_ms: String,
     /// `default` (empty), `hot`, `warm`, or `cold`.
