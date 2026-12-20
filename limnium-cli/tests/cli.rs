@@ -1553,6 +1553,25 @@ fn snapshot_count(vault: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// Wait until the daemon socket exists and answers an IPC request. The
+/// socket file can appear between `bind(2)` and `listen(2)` inside
+/// `UnixListener::bind`, so an immediate connect may be refused under load.
+#[cfg(unix)]
+fn wait_for_daemon_ipc(vault: &Path, deadline: Instant) {
+    let socket = limnium_cli::ipc::socket_path(vault);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "daemon never opened its socket");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    loop {
+        if limnium_cli::ipc::call(vault, &limnium_cli::ipc::Request::Snapshots).is_ok() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "daemon never answered IPC");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Poll `Status` until a snapshot reports non-zero total files;
 /// returns the observed `progress` object.
 #[cfg(unix)]
@@ -1623,12 +1642,8 @@ fn daemon_reports_progress_and_cancels_snapshot() {
         .stdout(std::process::Stdio::null())
         .spawn()
         .expect("spawn limniumd");
-    let socket = limnium_cli::ipc::socket_path(&vault);
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline, "daemon never opened its socket");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_daemon_ipc(&vault, deadline);
     // Wait for the daemon's startup snapshot.
     while snapshot_count(&vault) < 1 {
         assert!(Instant::now() < deadline, "daemon never snapshotted");
@@ -1718,10 +1733,7 @@ fn spawn_daemon_with_source(vault: &Path, src: &Path, rpo: &str) -> (std::proces
         .expect("spawn limniumd");
     let socket = limnium_cli::ipc::socket_path(vault);
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline, "daemon never opened its socket");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_daemon_ipc(vault, deadline);
     while snapshot_count(vault) < 1 {
         assert!(Instant::now() < deadline, "daemon never snapshotted");
         std::thread::sleep(Duration::from_millis(100));
