@@ -12,12 +12,86 @@
 //! service is `cfg(windows)` and lives behind the audited `unsafe` boundary
 //! mirroring `limnium-cli/src/pipe.rs` and `limnium-core/src/trash.rs`.
 
+use crate::notify::NotifyLevel;
 use crate::statusbar::{StatusDisplay, FLAG_AT_RISK, FLAG_OFFLINE};
 use crate::tray::{menu_entries, MenuEntry, MenuEntryKind};
 
 /// Maximum characters kept in the tray tooltip (`NOTIFYICONDATAW::szTip`
 /// holds 128 UTF-16 units including the NUL terminator).
 pub const TOOLTIP_MAX_CHARS: usize = 127;
+/// Maximum characters kept in a balloon title (`NOTIFYICONDATAW::szInfoTitle`
+/// holds 64 UTF-16 units including the NUL terminator).
+pub const BALLOON_TITLE_MAX_CHARS: usize = 63;
+/// Maximum characters kept in a balloon body (`NOTIFYICONDATAW::szInfo`
+/// holds 256 UTF-16 units including the NUL terminator).
+pub const BALLOON_BODY_MAX_CHARS: usize = 255;
+
+/// Presentation of one notification-area balloon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BalloonKind {
+    /// Informational (`NIIF_INFO`).
+    Info,
+    /// Warning (`NIIF_WARNING`).
+    Warning,
+    /// Error (`NIIF_ERROR`).
+    Error,
+}
+
+/// Map a notification severity to the balloon icon kind.
+#[must_use]
+pub const fn balloon_kind(level: NotifyLevel) -> BalloonKind {
+    match level {
+        NotifyLevel::Info => BalloonKind::Info,
+        NotifyLevel::Warning => BalloonKind::Warning,
+        NotifyLevel::Error => BalloonKind::Error,
+    }
+}
+
+/// Truncate `text` to at most `max_chars` characters, appending `…` when
+/// shortened.
+#[must_use]
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Copy `text` into a fixed UTF-16 buffer, NUL-terminated, never
+/// splitting a surrogate pair and never exceeding `out.len() - 1` units.
+/// Returns the number of UTF-16 units written (excluding the NUL).
+#[must_use]
+pub fn copy_wide(text: &str, out: &mut [u16]) -> usize {
+    let max = out.len().saturating_sub(1);
+    let mut len = 0;
+    for ch in text.chars() {
+        let mut units = [0u16; 2];
+        let enc = ch.encode_utf16(&mut units);
+        if len + enc.len() > max {
+            break;
+        }
+        out[len..len + enc.len()].copy_from_slice(enc);
+        len += enc.len();
+    }
+    if !out.is_empty() {
+        out[len] = 0;
+    }
+    len
+}
+
+/// Truncated `(title, body)` for the fixed-size balloon buffers.
+#[must_use]
+pub fn balloon_text(title: &str, body: &str) -> (String, String) {
+    (
+        truncate_chars(title, BALLOON_TITLE_MAX_CHARS),
+        truncate_chars(body, BALLOON_BODY_MAX_CHARS),
+    )
+}
 
 /// Icon variant drawn for the tray item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,15 +114,6 @@ pub fn icon_kind(flags: i32) -> TrayIconKind {
     } else {
         TrayIconKind::Default
     }
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
 }
 
 /// One-line tray tooltip: the derived tooltip, falling back to the title
@@ -108,8 +173,8 @@ mod service {
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
+        NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -121,21 +186,35 @@ mod service {
         WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
     };
 
+    use crate::notify::NotifyLevel;
     use crate::statusbar::{StatusAction, StatusDisplay};
     use crate::tray::{action_for_menu_id, MenuEntryKind};
 
-    use super::{icon_kind, tooltip_text, visible_menu_entries, TrayIconKind};
+    use super::{
+        balloon_kind, balloon_text, copy_wide, icon_kind, tooltip_text, visible_menu_entries,
+        BalloonKind, TrayIconKind,
+    };
 
     const TRAY_WINDOW_CLASS: &str = "LimniumTrayWindow";
     const TRAY_UID: u32 = 1;
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
     const WM_TRAY_REFRESH: u32 = WM_APP + 2;
+    const WM_TRAY_NOTIFY: u32 = WM_APP + 3;
     const READY_TIMEOUT: Duration = Duration::from_secs(2);
     const MAX_QUEUED_ACTIONS: usize = 32;
+    const MAX_QUEUED_BALLOONS: usize = 16;
+    const BALLOON_TIMEOUT_MS: u32 = 10_000;
+
+    struct Balloon {
+        title: String,
+        body: String,
+        kind: BalloonKind,
+    }
 
     struct Shared {
         display: Mutex<StatusDisplay>,
         actions: Mutex<VecDeque<StatusAction>>,
+        balloons: Mutex<VecDeque<Balloon>>,
         enabled: AtomicBool,
         icon_added: AtomicBool,
         taskbar_created: AtomicU32,
@@ -146,6 +225,7 @@ mod service {
             Self {
                 display: Mutex::new(default_display()),
                 actions: Mutex::new(VecDeque::new()),
+                balloons: Mutex::new(VecDeque::new()),
                 enabled: AtomicBool::new(false),
                 icon_added: AtomicBool::new(false),
                 taskbar_created: AtomicU32::new(0),
@@ -183,6 +263,28 @@ mod service {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
         }
+
+        fn push_balloon(&self, balloon: Balloon) {
+            let mut balloons = self.balloons.lock().unwrap_or_else(PoisonError::into_inner);
+            if balloons.len() >= MAX_QUEUED_BALLOONS {
+                balloons.pop_front();
+            }
+            balloons.push_back(balloon);
+        }
+
+        fn take_balloon(&self) -> Option<Balloon> {
+            self.balloons
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+        }
+
+        fn clear_balloons(&self) {
+            self.balloons
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
     }
 
     fn default_display() -> StatusDisplay {
@@ -216,6 +318,7 @@ mod service {
         pub(crate) fn enable(&self, enabled: bool) -> Result<(), String> {
             if !enabled {
                 self.shared.clear_actions();
+                self.shared.clear_balloons();
             }
             self.shared.enabled.store(enabled, Ordering::Relaxed);
             post_refresh(self.hwnd)
@@ -225,6 +328,32 @@ mod service {
         pub(crate) fn update(&self, display: &StatusDisplay) -> Result<(), String> {
             self.shared.set_display(display.clone());
             post_refresh(self.hwnd)
+        }
+
+        /// Queue one notification-area balloon (`NIF_INFO`) and wake the
+        /// tray thread to show it on the existing icon. Fails gracefully
+        /// when the tray icon is disabled or the tray window is gone.
+        pub(crate) fn notify(
+            &self,
+            title: &str,
+            body: &str,
+            level: NotifyLevel,
+        ) -> Result<(), String> {
+            if !self.shared.enabled.load(Ordering::Relaxed)
+                || !self.shared.icon_added.load(Ordering::Relaxed)
+            {
+                return Err(
+                    "the Windows tray icon is not enabled; enable the tray to show notification balloons"
+                        .to_string(),
+                );
+            }
+            let (title, body) = balloon_text(title, body);
+            self.shared.push_balloon(Balloon {
+                title,
+                body,
+                kind: balloon_kind(level),
+            });
+            post_notify(self.hwnd)
         }
 
         /// Pop the next queued tray action, if any.
@@ -241,6 +370,20 @@ mod service {
             PostMessageW(
                 HWND(hwnd as *mut core::ffi::c_void),
                 WM_TRAY_REFRESH,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        }
+        .map_err(|error| format!("tray window is unavailable: {error}"))
+    }
+
+    fn post_notify(hwnd: isize) -> Result<(), String> {
+        // SAFETY: same as `post_refresh`: `hwnd` is our hidden tray window
+        // and `PostMessageW` only queues a message.
+        unsafe {
+            PostMessageW(
+                HWND(hwnd as *mut core::ffi::c_void),
+                WM_TRAY_NOTIFY,
                 WPARAM(0),
                 LPARAM(0),
             )
@@ -366,6 +509,10 @@ mod service {
                 sync_icon(hwnd, shared);
                 LRESULT(0)
             }
+            WM_TRAY_NOTIFY => {
+                show_balloons(hwnd, shared);
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 // SAFETY: PostQuitMessage has no pointer preconditions.
                 unsafe { PostQuitMessage(0) };
@@ -487,6 +634,44 @@ mod service {
         data
     }
 
+    /// Show every queued balloon on the existing tray icon. The shell
+    /// displays them as notification-area balloons (toasts on modern
+    /// Windows); each `NIM_MODIFY` with `NIF_INFO` replaces the previous
+    /// balloon if one is still visible.
+    fn show_balloons(hwnd: HWND, shared: &Shared) {
+        while let Some(balloon) = shared.take_balloon() {
+            if !shared.icon_added.load(Ordering::Relaxed) {
+                continue;
+            }
+            let data = balloon_data(hwnd, &balloon);
+            // SAFETY: `data` is a fully initialized NOTIFYICONDATAW with a
+            // live hWnd and inline fixed-size NUL-terminated buffers;
+            // Shell_NotifyIconW only reads it.
+            let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const data) };
+        }
+    }
+
+    fn balloon_data(hwnd: HWND, balloon: &Balloon) -> NOTIFYICONDATAW {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_UID,
+            ..Default::default()
+        };
+        data.uFlags = NIF_INFO;
+        let _ = copy_wide(&balloon.title, &mut data.szInfoTitle);
+        let _ = copy_wide(&balloon.body, &mut data.szInfo);
+        data.dwInfoFlags = match balloon.kind {
+            BalloonKind::Info => NIIF_INFO,
+            BalloonKind::Warning => NIIF_WARNING,
+            BalloonKind::Error => NIIF_ERROR,
+        };
+        data.Anonymous = NOTIFYICONDATAW_0 {
+            uTimeout: BALLOON_TIMEOUT_MS,
+        };
+        data
+    }
+
     fn load_icon(kind: TrayIconKind) -> HICON {
         let resource = match kind {
             TrayIconKind::Default => IDI_APPLICATION,
@@ -576,6 +761,46 @@ mod tests {
         );
         fallback.status_line.clear();
         assert_eq!(tooltip_text(&fallback), "Limnium");
+    }
+
+    #[test]
+    fn balloon_kind_maps_notify_levels() {
+        assert_eq!(balloon_kind(NotifyLevel::Info), BalloonKind::Info);
+        assert_eq!(balloon_kind(NotifyLevel::Warning), BalloonKind::Warning);
+        assert_eq!(balloon_kind(NotifyLevel::Error), BalloonKind::Error);
+    }
+
+    #[test]
+    fn balloon_text_is_bounded_for_fixed_buffers() {
+        let (title, body) = balloon_text(&"t".repeat(500), &"b".repeat(900));
+        assert_eq!(title.chars().count(), BALLOON_TITLE_MAX_CHARS);
+        assert_eq!(body.chars().count(), BALLOON_BODY_MAX_CHARS);
+        assert!(title.ends_with('…'), "truncated title is marked: {title}");
+        assert!(body.ends_with('…'), "truncated body is marked");
+        let (short_title, short_body) = balloon_text("Limnium", "body");
+        assert_eq!(short_title, "Limnium");
+        assert_eq!(short_body, "body");
+    }
+
+    #[test]
+    fn copy_wide_nul_terminates_and_respects_capacity() {
+        let mut buf = [0xffffu16; 8];
+        let len = copy_wide("abc", &mut buf);
+        assert_eq!(len, 3);
+        assert_eq!(&buf[..4], &[b'a' as u16, b'b' as u16, b'c' as u16, 0]);
+        assert_eq!(buf[4], 0xffff, "buffer beyond terminator untouched");
+
+        let mut tiny = [0xffffu16; 4];
+        let len = copy_wide("abcdef", &mut tiny);
+        assert_eq!(len, 3);
+        assert_eq!(tiny[3], 0, "terminated at capacity");
+
+        // A non-BMP char (two UTF-16 units) is dropped whole when it would
+        // not fit in the remaining capacity.
+        let mut tight = [0u16; 3];
+        let len = copy_wide("a\u{1F30A}", &mut tight);
+        assert_eq!(len, 1, "surrogate pair dropped when only one unit fits");
+        assert_eq!(tight[1], 0);
     }
 
     #[test]

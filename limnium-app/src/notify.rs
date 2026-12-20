@@ -1,25 +1,37 @@
 //! Native alert notifications for the GPUI app.
 //!
-//! On macOS `scripts/package-macos-app.sh` compiles
-//! `packaging/macos/notify/LimniumNotify.m` into
-//! `Contents/Frameworks/LimniumNotify.dylib`. The shim wraps
-//! `UNUserNotificationCenter` (with a legacy `NSUserNotificationCenter`
-//! fallback) behind a small C ABI; [`start_runtime`] probes for it, loads it
-//! with `dlopen()` and requests notification authorization once. Every entry
-//! point degrades to an `Err` when the shim is absent or broken, so dev
-//! builds and `cargo test` never need it.
+//! Three platform backends sit behind one runtime state:
+//!
+//! * **macOS** — `scripts/package-macos-app.sh` compiles
+//!   `packaging/macos/notify/LimniumNotify.m` into
+//!   `Contents/Frameworks/LimniumNotify.dylib`. The shim wraps
+//!   `UNUserNotificationCenter` (with a legacy `NSUserNotificationCenter`
+//!   fallback) behind a small C ABI; [`start_runtime`] probes for it, loads it
+//!   with `dlopen()` and requests notification authorization once.
+//! * **Linux** — [`crate::linux_notify`] calls
+//!   `org.freedesktop.Notifications.Notify` on the session bus over pure-Rust
+//!   `zbus`; it is active only when a session bus and a notification server
+//!   are present.
+//! * **Windows** — the notification-area balloon (`Shell_NotifyIconW`
+//!   `NIF_INFO` in [`crate::win_tray`]) shown by the running tray runtime;
+//!   it is active only when the tray runtime is.
+//!
+//! Every entry point degrades to an `Err` when its backend is absent or
+//! broken, so dev builds and `cargo test` never need one.
 //!
 //! The daemon already records alerts in the alert center
 //! (`<vault>/alerts.json`); the app polls `VaultClient::notifications()` and
 //! posts a native notification once for each alert that appears after the
 //! startup baseline. [`AlertTracker`] is the pure selection/dedup helper
 //! (identity = timestamp + kind + message hash, callers never post duplicates
-//! or flood on a burst). Non-macOS builds keep alerts in-app and in webhooks.
+//! or flood on a burst).
 //!
 //! All raw FFI lives in the `ffi` module below (the app's audited-allow
-//! `unsafe` boundary, mirroring `updater/sparkle.rs`).
+//! `unsafe` boundary, mirroring `updater/sparkle.rs`). The Linux backend
+//! needs no `unsafe` at all.
 
 use std::collections::{BTreeSet, VecDeque};
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -38,6 +50,31 @@ const MAX_NOTIFICATION_TITLE_CHARS: usize = 120;
 /// Maximum characters kept in a notification body.
 const MAX_NOTIFICATION_BODY_CHARS: usize = 400;
 
+/// Severity of one native notification. Mapped to platform presentation:
+/// the freedesktop urgency hint on Linux (`0` low, `1` normal, `2`
+/// critical) and the balloon icon on Windows (`NIIF_INFO` /
+/// `NIIF_WARNING` / `NIIF_ERROR`); macOS ignores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyLevel {
+    /// Informational (snapshot success, duplicates, test).
+    Info,
+    /// Needs attention (at-risk RPO, low space).
+    Warning,
+    /// Failure or integrity anomaly.
+    Error,
+}
+
+/// Severity derived from an alert kind wire name. Unknown future kinds
+/// default to [`NotifyLevel::Info`].
+#[must_use]
+pub fn level_for_kind(kind: &str) -> NotifyLevel {
+    match kind {
+        "snapshot_failure" | "audit_anomaly" => NotifyLevel::Error,
+        "at_risk" | "low_space" => NotifyLevel::Warning,
+        _ => NotifyLevel::Info,
+    }
+}
+
 /// One native notification derived from an alert-center record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlertNotification {
@@ -47,6 +84,8 @@ pub struct AlertNotification {
     pub title: String,
     /// Notification body (redacted `AlertRecord::message`, truncated).
     pub body: String,
+    /// Presentation severity derived from the alert kind.
+    pub level: NotifyLevel,
 }
 
 /// Stable identity of an alert record: timestamp, kind, and an FNV-1a hash
@@ -118,6 +157,7 @@ pub fn notification_for(alert: &AlertRecord) -> AlertNotification {
         identifier: format!("limnium.alert.{}", alert_identity(alert)),
         title,
         body,
+        level: level_for_kind(kind),
     }
 }
 
@@ -239,17 +279,81 @@ impl RuntimeStatus {
     #[must_use]
     pub fn summary(&self) -> String {
         match self {
-            Self::Unavailable => {
-                "Native notifications are not embedded in this build — alerts stay in the app and are delivered by webhooks"
-                    .to_string()
-            }
+            Self::Unavailable => unavailable_summary(),
             Self::Failed(error) => format!("Native notifications unavailable — {error}"),
-            Self::Active => {
-                "Native notifications active — new daemon alerts post one macOS notification"
-                    .to_string()
-            }
+            Self::Active => active_summary(),
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn unavailable_summary() -> String {
+    "Native notifications are not embedded in this build — alerts stay in the app and are delivered by webhooks"
+        .to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn unavailable_summary() -> String {
+    "Native notifications are unavailable — no org.freedesktop.Notifications server on the D-Bus session bus; alerts stay in the app and are delivered by webhooks"
+        .to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn unavailable_summary() -> String {
+    "Native notifications are unavailable — they need the Windows notification area (Explorer shell) and the tray runtime; alerts stay in the app and are delivered by webhooks"
+        .to_string()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn unavailable_summary() -> String {
+    "Native notifications are unavailable on this platform — alerts stay in the app and are delivered by webhooks"
+        .to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn active_summary() -> String {
+    "Native notifications active — new daemon alerts post one macOS notification".to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn active_summary() -> String {
+    "Native notifications active — new daemon alerts post one freedesktop notification".to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn active_summary() -> String {
+    "Native notifications active — new daemon alerts show a notification-area balloon".to_string()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn active_summary() -> String {
+    "Native notifications active".to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn unavailable_error() -> String {
+    "native notification runtime is not embedded in this build".to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn unavailable_error() -> String {
+    "native notifications need a freedesktop.org notification server (org.freedesktop.Notifications) on the D-Bus session bus"
+        .to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn unavailable_error() -> String {
+    "native notifications need the Windows notification area (Explorer shell) and the tray runtime"
+        .to_string()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn unavailable_error() -> String {
+    "native notifications are not supported on this platform".to_string()
+}
+
+fn failed_error(error: &str) -> String {
+    format!("native notification runtime failed: {error}")
 }
 
 enum State {
@@ -260,11 +364,20 @@ enum State {
 
 static STATE: OnceLock<State> = OnceLock::new();
 
-/// Probe for the bundled shim, load it, verify availability, and request
-/// notification authorization once. Safe to call more than once; the first
-/// result wins. Never panics: a missing shim leaves the app fully usable.
+/// Probe for the platform backend, start its runtime, and (on macOS)
+/// request notification authorization once. Safe to call more than once;
+/// the first result wins. Never panics: a missing backend leaves the app
+/// fully usable.
+///
+/// On Windows the notification backend is the notification-area tray
+/// started by [`crate::statusbar::start_runtime`]; call that first.
 pub fn start_runtime() {
-    let state = match shim_path() {
+    let _ = STATE.set(probe_state());
+}
+
+#[cfg(target_os = "macos")]
+fn probe_state() -> State {
+    match shim_path() {
         Some(path) => match NotifyRuntime::load(&path) {
             Ok(runtime) => match runtime.available() {
                 Ok(true) => match runtime.request_authorization() {
@@ -286,10 +399,35 @@ pub fn start_runtime() {
             Err(error) => State::Failed(format!("cannot load {NOTIFY_SHIM_FILE}: {error}")),
         },
         None => State::Unavailable,
-    };
-    let _ = STATE.set(state);
+    }
 }
 
+#[cfg(target_os = "linux")]
+fn probe_state() -> State {
+    match crate::linux_notify::start() {
+        crate::linux_notify::StartResult::Active(runtime) => {
+            State::Active(NotifyRuntime::new(runtime))
+        }
+        crate::linux_notify::StartResult::Unavailable => State::Unavailable,
+        crate::linux_notify::StartResult::Failed(error) => State::Failed(error),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_state() -> State {
+    match crate::statusbar::runtime_status() {
+        crate::statusbar::RuntimeStatus::Active => State::Active(NotifyRuntime),
+        crate::statusbar::RuntimeStatus::Failed(error) => State::Failed(error),
+        crate::statusbar::RuntimeStatus::Unavailable => State::Unavailable,
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn probe_state() -> State {
+    State::Unavailable
+}
+
+#[cfg(target_os = "macos")]
 fn shim_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let candidate = exe
@@ -310,61 +448,127 @@ pub fn runtime_status() -> RuntimeStatus {
     }
 }
 
-/// Ask macOS for notification permission again (for example when the user
-/// enables native notifications in Settings). Permission state is also
-/// refreshed on each [`post`].
+/// Ask the platform for notification permission again (for example when
+/// the user enables native notifications in Settings). Permission state
+/// is also refreshed on each [`post`]. Linux/Windows have no
+/// authorization step and return `Ok(())` while active.
 ///
 /// # Errors
 ///
 /// Returns a human-readable error when the runtime is not active or the
-/// shim reports a failure.
+/// backend reports a failure.
 pub fn request_authorization() -> Result<(), String> {
     match STATE.get() {
         Some(State::Active(runtime)) => runtime.request_authorization(),
-        Some(State::Failed(error)) => Err(format!("native notification runtime failed: {error}")),
-        Some(State::Unavailable) | None => {
-            Err("native notification runtime is not embedded in this build".to_string())
-        }
+        Some(State::Failed(error)) => Err(failed_error(error)),
+        Some(State::Unavailable) | None => Err(unavailable_error()),
     }
 }
 
-/// Post one native notification. Returns `Ok(())` when the shim accepted the
-/// request (permission may still be pending on first use).
+/// Post one native notification at [`NotifyLevel::Info`].
 ///
 /// # Errors
 ///
-/// Returns a human-readable error when the runtime is unavailable, permission
-/// was denied, or the shim reports a failure.
+/// Returns a human-readable error when the runtime is unavailable,
+/// permission was denied, or the backend reports a failure.
 pub fn post(title: &str, body: &str, identifier: &str) -> Result<(), String> {
+    post_with_level(title, body, identifier, NotifyLevel::Info)
+}
+
+/// Post one native notification with an explicit severity level. Returns
+/// `Ok(())` when the backend accepted the request (macOS permission may
+/// still be pending on first use).
+///
+/// # Errors
+///
+/// Returns a human-readable error when the runtime is unavailable,
+/// permission was denied, or the backend reports a failure.
+pub fn post_with_level(
+    title: &str,
+    body: &str,
+    identifier: &str,
+    level: NotifyLevel,
+) -> Result<(), String> {
     match STATE.get() {
-        Some(State::Active(runtime)) => runtime.post(title, body, identifier),
-        Some(State::Failed(error)) => Err(format!("native notification runtime failed: {error}")),
-        Some(State::Unavailable) | None => {
-            Err("native notification runtime is not embedded in this build".to_string())
+        Some(State::Active(runtime)) => runtime.post(title, body, identifier, level),
+        Some(State::Failed(error)) => Err(failed_error(error)),
+        Some(State::Unavailable) | None => Err(unavailable_error()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+mod imp {
+    use super::NotifyLevel;
+
+    /// Handle to the background freedesktop notification service thread.
+    pub(crate) struct NotifyRuntime {
+        runtime: crate::linux_notify::LinuxNotifyRuntime,
+    }
+
+    impl NotifyRuntime {
+        pub(crate) fn new(runtime: crate::linux_notify::LinuxNotifyRuntime) -> Self {
+            Self { runtime }
+        }
+
+        pub(crate) fn request_authorization(&self) -> Result<(), String> {
+            // The freedesktop notification server has no authorization step.
+            Ok(())
+        }
+
+        pub(crate) fn post(
+            &self,
+            title: &str,
+            body: &str,
+            identifier: &str,
+            level: NotifyLevel,
+        ) -> Result<(), String> {
+            self.runtime.post(title, body, identifier, level)
         }
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
 #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
 mod imp {
-    use std::path::Path;
+    use super::NotifyLevel;
 
-    /// Stub for non-macOS builds: native notifications are macOS-only here;
-    /// Linux/Windows keep in-app history and webhooks.
+    /// Handle to the Windows notification-area balloon backend. The tray
+    /// runtime itself lives in `statusbar`; this unit handle delegates.
     pub(crate) struct NotifyRuntime;
 
     impl NotifyRuntime {
-        pub(crate) fn load(_shim_path: &Path) -> Result<Self, String> {
-            Err("native notifications are only supported on macOS".to_string())
-        }
-
-        pub(crate) fn available(&self) -> Result<bool, String> {
-            Ok(false)
-        }
-
         pub(crate) fn request_authorization(&self) -> Result<(), String> {
-            Err("native notifications are only supported on macOS".to_string())
+            // The notification-area balloon has no authorization step.
+            Ok(())
+        }
+
+        pub(crate) fn post(
+            &self,
+            title: &str,
+            body: &str,
+            identifier: &str,
+            level: NotifyLevel,
+        ) -> Result<(), String> {
+            // Windows balloons have no stable string identity; each post
+            // replaces any balloon already shown by the tray icon.
+            let _ = identifier;
+            crate::statusbar::notify(title, body, level)
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+mod imp {
+    use super::NotifyLevel;
+
+    /// Stub for platforms without a notification backend.
+    pub(crate) struct NotifyRuntime;
+
+    impl NotifyRuntime {
+        pub(crate) fn request_authorization(&self) -> Result<(), String> {
+            Err(super::unavailable_error())
         }
 
         pub(crate) fn post(
@@ -372,12 +576,9 @@ mod imp {
             _title: &str,
             _body: &str,
             _identifier: &str,
+            _level: NotifyLevel,
         ) -> Result<(), String> {
-            Err("native notifications are only supported on macOS".to_string())
-        }
-
-        pub(crate) fn last_error(&self) -> String {
-            String::new()
+            Err(super::unavailable_error())
         }
     }
 }
@@ -387,7 +588,7 @@ mod imp {
     use std::ffi::CString;
     use std::path::Path;
 
-    use super::ffi;
+    use super::{ffi, NotifyLevel};
 
     /// Handle to the loaded notification shim. Cheap to hold for the process
     /// lifetime; the underlying `dlopen` handle is intentionally never closed.
@@ -429,7 +630,13 @@ mod imp {
             }
         }
 
-        pub(crate) fn post(&self, title: &str, body: &str, identifier: &str) -> Result<(), String> {
+        pub(crate) fn post(
+            &self,
+            title: &str,
+            body: &str,
+            identifier: &str,
+            _level: NotifyLevel,
+        ) -> Result<(), String> {
             let title = CString::new(title)
                 .map_err(|_| "notification title contains a NUL byte".to_string())?;
             let body = CString::new(body)
@@ -762,6 +969,29 @@ mod tests {
     }
 
     #[test]
+    fn level_for_kind_maps_alert_severities() {
+        assert_eq!(level_for_kind("snapshot_success"), NotifyLevel::Info);
+        assert_eq!(level_for_kind("duplicates_found"), NotifyLevel::Info);
+        assert_eq!(level_for_kind("test"), NotifyLevel::Info);
+        assert_eq!(level_for_kind("snapshot_failure"), NotifyLevel::Error);
+        assert_eq!(level_for_kind("audit_anomaly"), NotifyLevel::Error);
+        assert_eq!(level_for_kind("at_risk"), NotifyLevel::Warning);
+        assert_eq!(level_for_kind("low_space"), NotifyLevel::Warning);
+        assert_eq!(level_for_kind("unknown_future_kind"), NotifyLevel::Info);
+    }
+
+    #[test]
+    fn notification_carries_level_from_alert_kind() {
+        let failure = alert(10, AlertKind::SnapshotFailure, "failed");
+        assert_eq!(notification_for(&failure).level, NotifyLevel::Error);
+        let success = alert(11, AlertKind::SnapshotSuccess, "ok");
+        assert_eq!(notification_for(&success).level, NotifyLevel::Info);
+        let risk = alert(12, AlertKind::AtRisk, "late");
+        assert_eq!(notification_for(&risk).level, NotifyLevel::Warning);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[test]
     fn runtime_is_a_graceful_noop_without_bundled_shim() {
         start_runtime();
         assert_eq!(runtime_status(), RuntimeStatus::Unavailable);
@@ -776,6 +1006,70 @@ mod tests {
             error.contains("not embedded"),
             "unexpected authorization error: {error}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_runtime_is_a_graceful_noop_without_notification_server() {
+        start_runtime();
+        // Headless CI has no session bus (or no notification server); either
+        // outcome must be graceful and never panic. On a real desktop host
+        // the test does not post any OS notification.
+        match runtime_status() {
+            RuntimeStatus::Unavailable => {
+                let error = post("Limnium", "test", "limnium.test")
+                    .expect_err("notification server is absent");
+                assert!(
+                    error.contains("org.freedesktop.Notifications"),
+                    "unexpected post error: {error}"
+                );
+                let error = request_authorization().expect_err("notification server is absent");
+                assert!(
+                    error.contains("org.freedesktop.Notifications"),
+                    "unexpected authorization error: {error}"
+                );
+            }
+            RuntimeStatus::Failed(error) => {
+                assert!(!error.is_empty(), "failed status carries an error");
+                let post_error = post("Limnium", "test", "limnium.test")
+                    .expect_err("notification runtime failed");
+                assert!(
+                    post_error.contains("native notification runtime failed"),
+                    "unexpected post error: {post_error}"
+                );
+            }
+            RuntimeStatus::Active => {
+                assert_eq!(request_authorization(), Ok(()));
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_runtime_is_a_graceful_noop_without_tray_shell() {
+        start_runtime();
+        match runtime_status() {
+            RuntimeStatus::Unavailable => {
+                let error =
+                    post("Limnium", "test", "limnium.test").expect_err("tray shell is absent");
+                assert!(
+                    error.contains("Explorer shell") || error.contains("notification area"),
+                    "unexpected post error: {error}"
+                );
+            }
+            RuntimeStatus::Failed(error) => {
+                assert!(!error.is_empty(), "failed status carries an error");
+                let post_error = post("Limnium", "test", "limnium.test")
+                    .expect_err("notification runtime failed");
+                assert!(
+                    post_error.contains("native notification runtime failed"),
+                    "unexpected post error: {post_error}"
+                );
+            }
+            RuntimeStatus::Active => {
+                assert_eq!(request_authorization(), Ok(()));
+            }
+        }
     }
 
     #[test]

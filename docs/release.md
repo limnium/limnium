@@ -97,8 +97,9 @@ Limnium.app/
 | `scripts/release-macos.sh` | Package -> preflight -> notarize+staple app -> DMG (create-dmg or hdiutil with Applications link) -> notarize+staple DMG -> `spctl` -> `SHA256SUMS`. `--dry-run` prints the plan without writing anything. Sparkle embedding is required unless `SPARKLE_ALLOW_MISSING=1`. |
 | `scripts/ci-release-dry-run.sh` | No-secret dry-run used by PR CI: plan + ad-hoc package + DMG + preflight + checksum verification. |
 | `scripts/package-linux.sh` | Build/collect the Linux release binaries (CLI, daemon, app) and write the deterministic `limnium-<version>-<arch>-linux.tar.gz`, optional `.deb` (dpkg-deb), optional `.rpm` (rpmbuild), and `SHA256SUMS` (see below). |
+| `scripts/package-linux-appimage.sh` | Stage a deterministic Linux AppDir (`AppRun`, `limnium.desktop`, 256px icon extracted from `AppIcon.icns`, `bin/{limnium-app,limnium,limniumd}`) and build `limnium-<version>-<arch>.AppImage` with `appimagetool` (or `$APPIMAGETOOL`), updating the outer checksum file; gracefully skips with guidance when appimagetool is absent (see below). |
 | `scripts/package-windows.ps1` | Build/collect `limnium.exe` + `limniumd.exe` + optional `limnium-app.exe` and write the deterministic `limnium-<version>-x86_64-windows.zip` + `SHA256SUMS`; optional WiX MSI when `candle.exe`/`light.exe` are available. |
-| `scripts/ci-release-dry-run-cross.sh` | No-secret cross-platform dry-run used by PR CI: Linux tarball/.deb/.rpm, checksum verification, unpack + `--version`/`--help`/`--self-test` smoke; plan-only on non-Linux hosts. |
+| `scripts/ci-release-dry-run-cross.sh` | No-secret cross-platform dry-run used by PR CI: Linux tarball/.deb/.rpm (+ optional AppImage when the app is built and appimagetool is available), checksum verification, unpack + `--version`/`--help`/`--self-test` smoke; plan-only on non-Linux hosts. |
 | `scripts/reproduce-release.sh <tag>` | Rebuild a release from its tag and compare unsigned Mach-O slices against the published DMG. |
 | `scripts/macho-unsigned-hash.py` | Normalized SHA-256 of a stripped Mach-O (ignores `__LINKEDIT` vmsize page-rounding left by signing). |
 | `scripts/update-appcast.py` | Insert/update a signed `<item>` in the Sparkle appcast template. |
@@ -278,7 +279,8 @@ through the same `ipc::call` path as macOS/Linux (no Unix-only gating).
 | Linux `<arch>` | `limnium-X.Y.Z-<arch>-linux.tar.gz` | `bin/limnium`, `bin/limniumd`, `bin/limnium-app` (when built), `share/doc/limnium/README.md`, `share/systemd/user/limniumd.service`, inner `SHA256SUMS` | unsigned; SHA-256 + build provenance |
 | Linux `<deb-arch>` | `limnium_X.Y.Z_<deb-arch>.deb` (optional; only when `dpkg-deb` is available) | same binaries + sample systemd user unit in `/usr/lib/systemd/user` | unsigned |
 | Linux `<arch>` | `limnium-X.Y.Z-1.<arch>.rpm` (optional; only when `rpmbuild` is available) | same binaries + sample systemd user unit + README | unsigned |
-| Linux | `SHA256SUMS-linux` | hashes of the tarball and optional `.deb`/`.rpm` | checksum |
+| Linux `<arch>` | `limnium-X.Y.Z-<arch>.AppImage` (optional; when `appimagetool` is available on the runner) | self-contained GPUI app: `AppRun`, `limnium.desktop`, 256px `limnium.png`/`.DirIcon`, `bin/limnium-app`, `bin/limnium`, `bin/limniumd` | unsigned; SHA-256 + build provenance |
+| Linux | `SHA256SUMS-linux` | hashes of the tarball and optional `.deb`/`.rpm`/`.AppImage` | checksum |
 | Windows x86_64 | `limnium-X.Y.Z-x86_64-windows.zip` | `limnium.exe`, `limniumd.exe`, `limnium-app.exe`, `README.md`, inner `SHA256SUMS` | unsigned; SHA-256 + build provenance |
 | Windows x86_64 | `limnium-X.Y.Z-x86_64.msi` (optional; only when WiX is available) | Program Files install of the same binaries | unsigned |
 | Windows | `SHA256SUMS-windows` | hashes of the zip and optional MSI | checksum |
@@ -323,6 +325,11 @@ removed for it are:
   `statusbar::StatusDisplay` and `tray::menu_entries` model and the pure
   helpers are tested on every platform. On Windows only an Explorer
   shell taskbar is required; without it the tray is a graceful no-op.
+- `notify.rs` dispatches native notifications per platform: the macOS
+  `LimniumNotify.dylib` shim, Linux `linux_notify.rs`
+  (`org.freedesktop.Notifications` over `zbus`), and Windows
+  notification-area balloons through the tray runtime; a missing
+  host/server degrades to the explanatory unavailable state.
 
 Linux build dependencies for GPUI 0.2.2 (Ubuntu 22.04):
 `build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev
@@ -431,6 +438,63 @@ removes it; vaults and keys under `~/.limnium` are never touched.
 (There is no separate `limnium service install` command — the service
 actions live under `limnium daemon install|status|uninstall`.)
 
+### Linux AppImage (`scripts/package-linux-appimage.sh`)
+
+```sh
+# Stage/build the AppImage from release binaries (Linux host):
+scripts/package-linux-appimage.sh --skip-build --output dist --checksums-name SHA256SUMS-linux
+
+# Build binaries first, keep the staged AppDir for inspection:
+scripts/package-linux-appimage.sh --output dist --appdir-dir /tmp/limnium-AppDir
+
+# Plan only:
+scripts/package-linux-appimage.sh --dry-run
+```
+
+The script stages a deterministic AppDir: `AppRun` (`#!/bin/sh`,
+`exec "$HERE/bin/limnium-app" "$@"` with `bin/` on `PATH` so the helper
+binaries next to the app are found), `limnium.desktop` from
+`packaging/linux/limnium.desktop` (also under
+`usr/share/applications/`), and a 256px PNG icon extracted from the
+committed `packaging/macos/AppIcon.icns` (`ic08` entry, stdlib Python
+only; `--icon FILE` overrides) copied to `limnium.png`, `.DirIcon`, and
+`usr/share/icons/hicolor/256x256/apps/limnium.png`, alongside
+`bin/limnium-app`, `bin/limnium`, and `bin/limniumd`. Modes and mtimes
+are fixed and `SOURCE_DATE_EPOCH` is exported (AppImage/squashfs
+reproducibility is best-effort; the staged AppDir is fully
+deterministic). Flags: `--output`, `--version`, `--arch`, `--bin-dir`,
+`--skip-build`, `--icon`, `--appdir-dir`, `--checksums-name`,
+`--no-checksum`, `--dry-run`.
+
+`appimagetool` is discovered via `$APPIMAGETOOL` or `PATH`. The
+release workflow downloads the upstream continuous
+`appimagetool-x86_64.AppImage` (not checksum-pinned; a failed download
+only warns, and the script then skips gracefully). When it is
+not available the script still stages the AppDir, prints the download
+guidance (for example
+`https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage`,
+with `APPIMAGE_EXTRACT_AND_RUN=1` to run without FUSE), and exits 0
+without writing an artifact — AppImage is never required for local
+tests or other packages. When present, the script runs
+`appimagetool --no-appstream "$APPDIR" <out>` with `ARCH` and
+`SOURCE_DATE_EPOCH` set, writes
+`limnium-<version>-<arch>.AppImage`, and updates (or creates) the outer
+checksum file with its SHA-256 line while preserving the other entries.
+A non-zero `appimagetool` run is a warning and a graceful skip like the
+optional `.deb`/`.rpm` paths.
+
+Run it:
+
+```sh
+chmod +x limnium-X.Y.Z-x86_64.AppImage
+./limnium-X.Y.Z-x86_64.AppImage
+```
+
+The image carries the app, CLI, and daemon; `limniumd` is still
+installed/started separately (systemd user unit or `limnium daemon
+install`). The AppImage needs the same runtime libraries as the tarball
+app (Vulkan, X11/Wayland, xkbcommon, fontconfig/FreeType).
+
 ### Windows packaging (`scripts/package-windows.ps1`)
 
 ```powershell
@@ -489,10 +553,12 @@ The Windows README (`packaging/windows/README.md.in`) documents:
   in-app status bar and a Windows notification-area tray (status
   tooltip/icon, Open Limnium — restores and foregrounds the window —
   Back Up Now, Pause/Resume, live progress) when the Explorer shell is
-  present, graceful no-op otherwise. Native OS notifications are
-  macOS-only in this build; alerts stay in the in-app history and
-  webhooks. The app binary is a console-subsystem executable, so the
-  headless `--self-test` / `--help` smoke flags print to stdout.
+  present, graceful no-op otherwise. Native alert notifications use the
+  same tray runtime: a `Shell_NotifyIconW` `NIF_INFO` balloon on the
+  existing icon (needs the Explorer shell and the tray enabled;
+  graceful error otherwise). The app binary is a console-subsystem
+  executable, so the headless `--self-test` / `--help` smoke flags print
+  to stdout.
 
 ### Release workflow integration
 
@@ -502,12 +568,18 @@ The Windows README (`packaging/windows/README.md.in`) documents:
   - `linux-package` (`ubuntu-22.04`, `needs: build-and-release`):
     checks out the release tag, installs the GPUI apt dependencies plus
     `rpm`, runs `scripts/package-linux.sh --with-app --checksums-name
-    SHA256SUMS-linux`, verifies `SHA256SUMS-linux` + inner `SHA256SUMS`,
-    unpacks the tarball, smoke-tests `bin/limnium --version`, `--help`,
+    SHA256SUMS-linux`, downloads `appimagetool` (continuous x86_64
+    AppImage; download failure only warns), runs
+    `scripts/package-linux-appimage.sh --skip-build ... --checksums-name
+    SHA256SUMS-linux` (gracefully skipped when appimagetool is absent),
+    verifies `SHA256SUMS-linux` + inner `SHA256SUMS`, unpacks the
+    tarball, smoke-tests `bin/limnium --version`, `--help`,
     `bin/limniumd --version`, `bin/limnium-app --version`, `--help`,
-    `--self-test`, inspects the `.deb` and `.rpm` when built, and
-    attaches `limnium-X.Y.Z-<arch>-linux.tar.gz`, optional
-    `limnium_X.Y.Z_<deb-arch>.deb`, optional
+    `--self-test`, inspects the `.deb` and `.rpm` when built, extracts
+    the `.AppImage` with `--appimage-extract` and smoke-tests
+    `squashfs-root/AppRun --version`/`--help`/`--self-test` when built,
+    and attaches `limnium-X.Y.Z-<arch>-linux.tar.gz`, the optional
+    `.AppImage`, optional `limnium_X.Y.Z_<deb-arch>.deb`, optional
     `limnium-X.Y.Z-1.<arch>.rpm`, and `SHA256SUMS-linux` to the
     existing GitHub Release via `gh release upload --clobber`.
   - `windows-package` (`windows-latest`, `needs: build-and-release`):
@@ -530,7 +602,10 @@ The Windows README (`packaging/windows/README.md.in`) documents:
     unsigned tarball + optional `.deb`/`.rpm`, verify checksums, unpack
     and smoke-test `limnium --version`, `--help`, `limniumd --version`)
     and uploads the artifacts. Set `CI_DRY_RUN_WITH_APP=1` (and install
-    the GPUI apt deps) to include the app.
+    the GPUI apt deps) to include the app; with the app built the script
+    also runs `package-linux-appimage.sh` (graceful skip when
+    appimagetool is absent) and smoke-tests an extracted AppImage when
+    one is produced.
   - `windows-dry-run` (`windows-latest`) runs
     `scripts/package-windows.ps1 -WithApp`, verifies checksums, and
     smoke-tests the unpacked zip including `limnium-app.exe --version`,
@@ -538,9 +613,10 @@ The Windows README (`packaging/windows/README.md.in`) documents:
   Both are `continue-on-error: true` and are triggered by the same
   packaging/script paths as the macOS dry-run.
 - `scripts/ci-release-dry-run-cross.sh` on non-Linux hosts validates
-  `package-linux.sh` syntax and prints its `--dry-run` plan (and the
-  Windows `-DryRun` plan when `pwsh` is available); on Linux it is the
-  full unsigned package + verify + smoke path.
+  `package-linux.sh` and `package-linux-appimage.sh` syntax and prints
+  their `--dry-run` plans (and the Windows `-DryRun` plan when `pwsh` is
+  available); on Linux it is the full unsigned package + verify + smoke
+  path.
 
 ### Signing status and provenance
 
@@ -572,15 +648,20 @@ The Windows README (`packaging/windows/README.md.in`) documents:
   `com.canonical.dbusmenu` session-D-Bus tray (`tray.rs`, `zbus` on a
   background thread) when a session bus and tray host are present, with
   a graceful no-op otherwise. Pause/resume scheduled snapshots via
-  `limnium schedule --pause` / `--resume` stays available.
+  `limnium schedule --pause` / `--resume` stays available. Native alert
+  notifications call `org.freedesktop.Notifications.Notify` over the
+  same session bus (`linux_notify.rs`, `zbus` background thread) when a
+  notification daemon is present, with a graceful no-op otherwise.
 - **Windows**: the GPUI Win32/DirectX backend runs the app; the tray is
   a Win32 notification-area icon (`win_tray.rs`: `Shell_NotifyIconW`,
   hidden message window, `TrackPopupMenu`, tooltip/icon updates via
   `NIM_MODIFY`, re-added after Explorer restarts via `TaskbarCreated`)
   when the Explorer shell is present, graceful no-op otherwise. `Open`
   restores/foregrounds the app window; menu actions share the same
-  `StatusAction` queue as macOS/Linux. Native OS notifications are not
-  implemented on Windows (alerts stay in-app and in webhooks).
+  `StatusAction` queue as macOS/Linux. Native alert notifications are
+  `Shell_NotifyIconW` `NIF_INFO` balloons on the existing tray icon
+  (`NIIF_INFO`/`NIIF_WARNING`/`NIIF_ERROR` by level); they need the
+  Explorer shell and the tray enabled and fail gracefully otherwise.
 - **macOS**: app menu (Check for Updates…, Quit), menu bar, and the
   menu-bar extra (`LimniumStatus.dylib`: status title/menu, Open
   Limnium, Back Up Now, Pause/Resume scheduled snapshots, live progress;
@@ -588,9 +669,9 @@ The Windows README (`packaging/windows/README.md.in`) documents:
   macOS alert notifications are delivered through the
   `LimniumNotify.dylib` shim, Quick Look preview through
   `LimniumQuickLook.dylib`, and native move-to-Trash through
-  `LimniumTrash.dylib`; Linux/Windows builds have no native
-  notification or Quick Look shim and keep alerts in-app and in
-  webhooks (the Windows/Linux trays are described above).
+  `LimniumTrash.dylib`; Linux/Windows deliver native alert notifications
+  through their own backends above (no Quick Look shim; Quick Look stays
+  macOS-only).
 - **Move-to-Trash per platform** (#137): packaged macOS helpers load
   `LimniumTrash.dylib` (`NSFileManager trashItemAtURL:`) for
   Finder-restorable Trash moves; Linux uses the pure-Rust freedesktop.org
@@ -840,8 +921,10 @@ Sparkle (see `docs/onboarding-alerts-diagnostics.md` §2):
   probes availability, requests authorization once at launch, and posts
   new daemon alerts once each (15 s poll, startup baseline, max 3 per
   poll, 200 remembered identities). Dev builds without the dylib show
-  "native notifications unavailable"; non-macOS builds use the
-  unavailable stub. `Settings → Alerts` has the persisted
+  "native notifications unavailable"; Linux and Windows dispatch the
+  same `notify` API to `linux_notify.rs` (`org.freedesktop.Notifications`
+  over the session D-Bus) and `win_tray.rs` (`Shell_NotifyIconW`
+  `NIF_INFO` balloons). `Settings → Alerts` has the persisted
   `native_notifications` toggle (default on) and a test button.
 - **Preflight / self-test**: `release-preflight.sh` fails when
   `LimniumNotify.dylib` is missing (and when non-universal under
@@ -1066,14 +1149,18 @@ Use these instructions when updating it:
   `LimniumStatus.dylib` shim, the Linux pure-Rust `StatusNotifierItem`
   service (`tray.rs`, needs a session bus + tray host), and the Windows
   `win_tray.rs` notification-area tray (needs the Explorer shell
-  taskbar). Native alert notifications and Quick Look remain macOS-only;
-  Windows has no native notifications yet. The Windows Recycle Bin
-  move-to-Trash (`SHFileOperationW`) has no programmatic undo; explicit
-  `--trash-dir` stays available.
+  taskbar). Native alert notifications are delivered on all three
+  platforms (macOS shim, Linux `org.freedesktop.Notifications` needing a
+  desktop notification daemon, Windows `NIF_INFO` balloon needing the
+  Explorer shell and enabled tray); Quick Look remains macOS-only. The
+  Windows Recycle Bin move-to-Trash (`SHFileOperationW`) has no
+  programmatic undo; explicit `--trash-dir` stays available.
 - The Windows service uses `sc.exe`; `limniumd` has no SCM dispatcher
   handshake, so `sc query` can show a start timeout (1053) while the
   daemon runs (documented tradeoff in `limnium-cli/src/service.rs`).
 - Linux `.deb` output depends on `dpkg-deb` and `.rpm` output depends on
   `rpmbuild` (each skipped gracefully with a note when absent); the
   Windows MSI depends on WiX `candle.exe`/`light.exe` (skipped gracefully
-  with a warning when absent); there is no AppImage yet.
+  with a warning when absent); the Linux `.AppImage` depends on
+  `appimagetool` (downloaded in the release workflow; skipped gracefully
+  with guidance when absent, best-effort reproducible).

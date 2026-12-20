@@ -1794,8 +1794,8 @@ enum Cmd {
         /// List the configured webhooks and recent alerts.
         #[arg(long)]
         list: bool,
-        /// Add/replace a webhook URL (`http://` only; terminate TLS at a
-        /// local relay or reverse proxy).
+        /// Add/replace a webhook URL (`http://` or `https://`; HTTPS is
+        /// delivered in-process with certificate verification).
         #[arg(long)]
         webhook: Option<String>,
         /// Comma-separated alert events for --webhook:
@@ -1961,7 +1961,7 @@ enum Cmd {
         /// Time between snapshots: `90`, `5m`, `1h`, `1d` (default `1h`).
         #[arg(long)]
         rpo: Option<String>,
-        /// Optional alert webhook for health notifications (plain `http://`).
+        /// Optional alert webhook for health notifications (`http://` or `https://`).
         #[arg(long)]
         webhook: Option<String>,
     },

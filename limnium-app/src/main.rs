@@ -41,8 +41,10 @@ fn main() {
     let cli_locale = limnium_cli::i18n::locale_flag_value(&args);
 
     Application::new().run(move |cx: &mut App| {
-        notify::start_runtime();
+        // Windows notification balloons ride the tray runtime, so the tray
+        // runtime must be probed before the notification runtime.
         statusbar::start_runtime();
+        notify::start_runtime();
         quicklook::start_runtime();
         updater::install(cx);
         let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);

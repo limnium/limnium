@@ -54,10 +54,15 @@ The Linux app ships a system-tray extra (`org.kde.StatusNotifierItem` +
 `com.canonical.dbusmenu` over the session D-Bus, pure Rust): status
 tooltip, Open Limnium, Back Up Now, and Pause/Resume, active only when a
 session bus and a tray host (KDE Plasma, XFCE panel, GNOME AppIndicator
-extension, waybar) are present and a graceful no-op otherwise. Release
-pages also carry an optional `.deb` and `.rpm` built from the same
-binaries when `dpkg-deb` / `rpmbuild` were available on the release
-runner.
+extension, waybar) are present and a graceful no-op otherwise. Native
+alert notifications call `org.freedesktop.Notifications.Notify` over the
+same session D-Bus when a desktop notification daemon is running (the
+Settings -> Alerts toggle and test button are shared with macOS/Windows),
+and degrade to the in-app history and webhooks otherwise. Release pages
+also carry an optional `.deb`, `.rpm`, and `.AppImage` built from the
+same binaries when `dpkg-deb` / `rpmbuild` / `appimagetool` were
+available on the release runner (an AppImage needs the same runtime
+libraries as the desktop app listed below).
 
 ## Verify
 

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Limnium
+GenericName=Backup
+Comment=Backup and multi-tier access system
+Exec=limnium-app
+Icon=limnium
+Terminal=false
+Categories=Utility;Archiving;
+Keywords=backup;snapshot;deduplication;restore;
+StartupNotify=true
+StartupWMClass=Limnium

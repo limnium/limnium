@@ -132,12 +132,13 @@ redacted `alert` telemetry line in `limniumd.log`.
 * Each webhook receives a deterministic JSON POST:
   `{schema: 1, event, title, message, timestamp_ms, source: "limnium",
   app_version, details}`.
-* Transport is the existing HTTP/1.1 client
-  (`limnium_core::http`) — webhook URLs are accepted as **plain
-  `http://` only** in this pass: terminate TLS at a local
-  relay/reverse proxy and point the webhook at the `http://` endpoint.
-  `https://` URLs are rejected at configuration time with a clear
-  message.
+* Transport is the existing HTTP/1.1 client (`limnium_core::http`) —
+  both `http://` and `https://` webhook URLs are accepted. HTTPS uses
+  the in-process pure-Rust TLS client (rustls 0.23 + the RustCrypto
+  provider, OS native trust roots, SNI from the host, no
+  insecure-skip-verify switch). Other schemes and invalid TLS server
+  names are rejected at configuration time with a message that never
+  echoes the URL. Both transports share the redaction rules below.
 * Secrets: webhook URLs commonly embed tokens. Raw URLs are stored only
   in `daemon.json`; every label/display/error/telemetry/diagnostics
   path uses `redact_webhook_url` (scheme + host/port + `/…`), transport
@@ -183,8 +184,9 @@ notifications use the same audited native-shim pattern as Sparkle:
   `Contents/MacOS/../Frameworks/LimniumNotify.dylib` (raw FFI isolated
   in one audited `unsafe` module), probes availability, requests
   authorization once at launch, and exposes `post(title, body,
-  identifier)`. A missing/broken shim leaves the app usable; non-macOS
-  builds compile a stub that reports unavailable.
+  identifier)` plus `post_with_level(...)`. A missing/broken shim
+  leaves the app usable; Linux and Windows builds dispatch the same
+  entry points to their native backends below.
 * **App behavior**: while running, the app polls
   `VaultClient::notifications()` every 15 s (`screens.rs`). Alerts
   present at startup form a baseline and are never replayed; each new
@@ -198,10 +200,11 @@ notifications use the same audited native-shim pattern as Sparkle:
   an unavailable explanation in dev builds) plus a **Native
   notifications** on/off toggle persisted as `native_notifications` in
   `app-settings.json` (default on; older settings files default on).
-  Enabling asks macOS for permission again and re-baselines the current
-  history so old alerts are not replayed. A **Send Test Notification**
-  button posts a local test notification when enabled. Toggling off
-  leaves the in-app alert history and opt-in webhooks unchanged.
+  Enabling asks macOS for permission again (Linux and Windows have no
+  permission prompt) and re-baselines the current history so old alerts
+  are not replayed. A **Send Test Notification** button posts a local
+  test notification when enabled. Toggling off leaves the in-app alert
+  history and opt-in webhooks unchanged.
 * **No tests post OS notifications**: unit tests cover the pure
   payload/dedup/baseline helpers and prefs only.
 
@@ -248,8 +251,8 @@ notifications:
   flags from `VaultStatus` (priority offline > backing up > paused > at
   risk > delayed > protected; every string is length-bounded) and map
   action codes to `StatusAction::{Open, BackupNow, TogglePause}`. A
-  missing or broken shim degrades to `Unavailable`; non-macOS builds
-  compile the unavailable stub.
+  missing or broken shim degrades to `Unavailable`; Linux and Windows
+  use their own tray backends instead (see below).
 * **App behavior**: the app polls the action queue every 1 s (bounded to
   8 actions per poll) and dispatches **Open** → `App::activate(true)`
   (the shim already calls `NSApp activateIgnoringOtherApps`), **Back Up
@@ -314,14 +317,44 @@ The macOS menu-bar extra above is delivered through the audited
 `NSStatusItem` shim and requires the packaged `Limnium.app` (dev builds
 show `menu-bar extra unavailable`).
 
-### Linux and Windows native notifications
+### Linux and Windows native notifications (delivered)
 
-Native OS notifications remain macOS-only in this build. Linux and
-Windows builds compile the non-macOS stub (`RuntimeStatus::Unavailable`)
-and keep alerts in the in-app alert center plus opt-in daemon webhooks.
-Closing that gap needs a platform shim per OS (Linux D-Bus
-`org.freedesktop.Notifications`, Windows toast API) on the same audited
-FFI pattern.
+All three platforms share `limnium-app/src/notify.rs`: the same
+`AlertTracker` baseline/dedup flow, the same `native_notifications`
+preference and Settings → Alerts status row / toggle / test button, and
+the same `post_with_level(title, body, identifier, level)` entry point.
+Alert kinds map to `NotifyLevel` (`snapshot_failure` / `audit_anomaly`
+→ Error, `at_risk` / `low_space` → Warning, everything else → Info),
+which drives the Linux urgency hint and the Windows balloon icon.
+
+* **Linux** (`limnium-app/src/linux_notify.rs`, `cfg(target_os =
+  "linux")`): a pure-Rust background thread (`limnium-notify`, `zbus`
+  5, no `unsafe`) probes the session bus for
+  `org.freedesktop.Notifications` (`NameHasOwner`) and calls `Notify`
+  with `app_name = "Limnium"`, `app_icon = "limnium"`, empty `actions`,
+  `desktop-entry` + `urgency` hints, a 10 s `expire_timeout`, and a
+  deterministic non-zero `replaces_id` derived from the alert
+  identifier (FNV-1a 32-bit) so a repeated alert replaces its bubble.
+  Replies are bounded by a 2 s timeout. Without a D-Bus session bus or
+  a notification daemon the runtime reports `Unavailable`, every post
+  is an `Err`, and the app stays usable (in-app alert history +
+  webhooks). Pure helpers (`replaces_id_for`, `urgency_for`,
+  `notify_call`) are unit-tested on every platform; tests never post a
+  real notification.
+* **Windows** (`limnium-app/src/win_tray.rs`, `cfg(windows)`): the
+  notification-area tray thread owns a hidden message window;
+  notifications are `Shell_NotifyIconW` `NIM_MODIFY` calls with
+  `NIF_INFO` (`szInfoTitle` ≤ 63 chars, `szInfo` ≤ 255 chars,
+  `NIIF_INFO` / `NIIF_WARNING` / `NIIF_ERROR` mapped from
+  `NotifyLevel`, 10 s `uTimeout`), queued and shown on the existing
+  tray icon. `notify::runtime_status()` maps the tray runtime state
+  (the tray is probed first at launch), so the Settings → Alerts row
+  reflects it. It needs the Explorer shell and the tray enabled
+  (`menu_bar_status`); without them the post fails gracefully and the
+  app stays usable. Whether the shell renders a balloon or a toast is
+  chosen by Windows. Pure helpers (`balloon_kind`, `balloon_text`,
+  `copy_wide`) are unit-tested on every platform; no test creates a
+  real tray item or balloon.
 
 ## 3. Diagnostics and log viewer (#107)
 
@@ -406,7 +439,10 @@ FFI pattern.
    `--test`; the Settings test button does the same over IPC; a
    daemon snapshot success adds a `Snapshot succeeded` row to Recent
    alerts; an unknown/removed URL errors without the token; with no
-   webhook, `--test` reports `matched: 0` and sends nothing.
+   webhook, `--test` reports `matched: 0` and sends nothing. An
+   `https://` webhook URL is accepted the same way and delivered over
+   the in-process TLS client (redacted label keeps the `https://`
+   scheme + host only).
 8. Native notifications (packaged `Limnium.app` only): launch the
    ad-hoc/Developer ID bundle → macOS asks for notification permission
    once; Settings → Alerts shows `native notifications: on` and a
@@ -442,6 +478,13 @@ FFI pattern.
    Settings → Alerts toggle → the item disappears. In a headless
    session (no D-Bus host / no Explorer shell) the Settings row shows
    `tray unavailable` with the requirement and the app stays usable.
+   Native notifications on these platforms follow the same Settings
+   toggle and Send Test Notification button: on Linux a desktop
+   notification appears when a notification daemon
+   (`org.freedesktop.Notifications`) is running; on Windows a
+   notification-area balloon appears when the tray is enabled and the
+   Explorer shell is present; in a headless session the row shows
+   `native notifications unavailable` with the requirement.
 11. Windows app IPC: with `limniumd` running on Windows the app connects
    over the named pipe (`\\.\pipe\limnium-<vault-hash>`) and shows live
    status/snapshots; with no daemon it shows the labelled offline sample
@@ -488,16 +531,23 @@ FFI pattern.
   IPC. No tests create real status/tray items (pure helpers/prefs only;
   live clicks are a manual checklist item, and the bundled dylib is
   required on macOS).
-* **OS-native notifications** — delivered on macOS through the audited
+* **OS-native notifications** — delivered on all three desktop platforms
+  through the shared `notify.rs` abstraction. macOS uses the audited
   `LimniumNotify.dylib` Objective-C shim (`UNUserNotificationCenter`
-  with `NSUserNotificationCenter` fallback), with a persisted
-  `native_notifications` toggle and test button. Linux / Windows native
-  notifications are not implemented; those platforms stay in-app alert
-  history + opt-in webhook alerts. A dev build without the dylib or
-  bundle identity reports unavailable; tests cover selection/prefs/Pure
-  helpers only (live banners are a manual checklist item).
-* **Webhook TLS** — webhook URLs stay plain `http://` only in this
-  pass; use a local relay/reverse proxy for HTTPS endpoints.
+  with `NSUserNotificationCenter` fallback); Linux uses a pure-Rust
+  `zbus` `org.freedesktop.Notifications.Notify` call and needs a
+  desktop notification daemon on the session bus; Windows uses a
+  notification-area balloon (`Shell_NotifyIconW` `NIF_INFO`) shown by
+  the tray runtime and needs the Explorer shell with the tray enabled.
+  All share the persisted `native_notifications` toggle and test
+  button. Tests cover selection/prefs/pure helpers only (live banners /
+  balloons are a manual checklist item; no test posts a real OS
+  notification or creates a tray item).
+* **Webhook TLS** — delivered: `https://` webhook URLs use the
+  in-process pure-Rust TLS client (`limnium_core::http`, OS native
+  trust roots, certificate verification always on; no
+  insecure-skip-verify switch). `http://` stays accepted for local
+  relays.
 * **Providers step** — placeholder only in the wizard; full provider
   setup lives in Settings → Provider setup (daemon IPC) and the CLI
   (`limnium provider add/test/bootstrap/sync/remove`, `--daemon` parity).

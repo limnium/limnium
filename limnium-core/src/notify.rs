@@ -8,12 +8,13 @@
 //! event filter matches. Webhooks are opt-in: an air-gapped vault with
 //! no configured webhooks sends nothing over the network.
 //!
-//! Transport is the existing std-only HTTP/1.1 client in
-//! [`crate::http`]: plain `http://` only (TLS is terminated by a local
-//! relay or reverse proxy, same rule as `limnium serve`). Webhook URLs
-//! routinely embed bearer tokens in their path, so every label, error,
-//! and payload path is redacted through [`crate::diagnostics`] before
-//! it can reach a log, a UI surface, or an alert record.
+//! Transport is the existing HTTP/1.1 client in
+//! [`crate::http`]: `http://` and `https://` webhook URLs are accepted;
+//! HTTPS uses the in-process pure-Rust rustls client (OS native roots,
+//! no insecure-skip-verify switch). Webhook URLs routinely embed bearer
+//! tokens in their path, so every label, error, and payload path is
+//! redacted through [`crate::diagnostics`] before it can reach a log, a
+//! UI surface, or an alert record.
 
 use std::fs;
 use std::path::Path;
@@ -195,7 +196,7 @@ pub struct NotificationConfig {
 
 impl NotificationConfig {
     /// Add `webhook`, replacing any entry with the same URL. The URL
-    /// must be a plain `http://` endpoint ([`validate_webhook_url`]).
+    /// must be an `http://` or `https://` endpoint ([`validate_webhook_url`]).
     ///
     /// # Errors
     ///
@@ -257,10 +258,10 @@ pub fn redact_webhook_url(url: &str) -> String {
     format!("{scheme}://{host}/…")
 }
 
-/// Validate a webhook URL: plain `http://host[:port][/path[?query]]`
-/// only. `https://` webhooks stay refused in this pass: put a local
-/// relay / reverse proxy in front of the HTTPS endpoint and point the
-/// webhook at its `http://` address.
+/// Validate a webhook URL: `http://host[:port][/path[?query]]` or
+/// `https://host[:port][/path[?query]]`. HTTPS is delivered in-process
+/// by the pure-Rust TLS client in [`crate::http`] (certificate
+/// verification against the OS trust store stays on).
 ///
 /// # Errors
 ///
@@ -271,16 +272,16 @@ pub fn validate_webhook_url(url: &str) -> Result<()> {
     if trimmed.is_empty() {
         return Err(VaultError::Corrupt("webhook URL is empty".to_string()));
     }
-    if trimmed.to_ascii_lowercase().starts_with("https://") {
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
         return Err(VaultError::Corrupt(
-            "https webhooks are not supported in-process: terminate TLS with a local relay \
-             or reverse proxy and use an http:// webhook URL"
+            "webhook URL must be an http:// or https://host[:port]/path URL (query strings allowed)"
                 .to_string(),
         ));
     }
     Endpoint::parse(trimmed).map_err(|_| {
         VaultError::Corrupt(
-            "webhook URL must be a plain http://host[:port]/path URL (query strings allowed)"
+            "webhook URL must be an http:// or https://host[:port]/path URL (query strings allowed)"
                 .to_string(),
         )
     })?;
@@ -422,8 +423,8 @@ pub trait WebhookTransport {
     fn post_json(&self, url: &str, body: &[u8]) -> std::result::Result<u16, String>;
 }
 
-/// Production transport over [`crate::http::HttpClient`] — webhook URLs
-/// are validated as plain `http://` only (see [`validate_webhook_url`]).
+/// Production transport over [`crate::http::HttpClient`] — `http://` and
+/// `https://` webhook URLs are both supported (see [`validate_webhook_url`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HttpWebhookTransport;
 
@@ -699,15 +700,18 @@ mod tests {
     }
 
     #[test]
-    fn webhook_url_validation_never_echoes_the_secret() {
-        let secret_url = "https://hooks.example.com/secret-token-123";
-        let err = validate_webhook_url(secret_url).expect_err("https refused");
-        assert!(err.to_string().contains("https"), "{err}");
-        assert!(!err.to_string().contains("secret-token-123"), "{err}");
+    fn webhook_url_validation_accepts_http_and_https_and_never_echoes_the_secret() {
+        assert!(validate_webhook_url("https://hooks.example.com/secret-token-123").is_ok());
+        assert!(validate_webhook_url("https://hooks.example.com:8443/services/T/B/X").is_ok());
         let err = validate_webhook_url("ftp://host/secret-token-123").expect_err("scheme");
+        assert!(!err.to_string().contains("secret-token-123"), "{err}");
+        assert!(err.to_string().contains("http:// or https://"), "{err}");
+        let err = validate_webhook_url("https://-bad.example/secret-token-123")
+            .expect_err("invalid TLS server name");
         assert!(!err.to_string().contains("secret-token-123"), "{err}");
         assert!(validate_webhook_url("").is_err());
         assert!(validate_webhook_url("http://127.0.0.1:8080/hook?token=abc").is_ok());
+        assert!(validate_webhook_url("https://hooks.example.com/hook?token=abc").is_ok());
         assert!(validate_webhook_url("http://hooks.internal/notify").is_ok());
     }
 

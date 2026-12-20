@@ -3905,6 +3905,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn alerts_are_recorded_redacted_and_at_risk_fires_once() {
         let dir = temp_dir("alerts");
         let shared = test_shared(&dir.join("vault"));
@@ -3916,7 +3917,7 @@ mod tests {
         assert_eq!(value["matched"], 0, "{value}");
         assert_eq!(value["delivered"], 0, "{value}");
 
-        // Invalid https webhooks are refused without echoing the URL.
+        // HTTPS webhooks are accepted and never leak their token in the reply.
         let secret_url = "https://hooks.example.com/secret-token-xyz";
         let reply = handle_request(
             &Request::NotificationsSet {
@@ -3926,9 +3927,34 @@ mod tests {
             },
             &shared,
         );
+        assert!(reply.ok, "{reply:?}");
+        let value = reply.result.expect("result");
+        let summary = serde_json::to_string(&value["webhooks"]).expect("summary");
+        assert!(!summary.contains("secret-token-xyz"), "{summary}");
+        assert!(summary.contains("https://hooks.example.com/…"), "{summary}");
+        let reply = handle_request(
+            &Request::NotificationsSet {
+                add_webhook: None,
+                remove_webhook: Some(secret_url.to_string()),
+                clear_webhooks: None,
+            },
+            &shared,
+        );
+        assert!(reply.ok, "{reply:?}");
+
+        // Invalid schemes are refused without echoing the URL.
+        let bad_url = "ftp://hooks.example.com/secret-token-xyz";
+        let reply = handle_request(
+            &Request::NotificationsSet {
+                add_webhook: Some(WebhookConfig::new(bad_url, Vec::new())),
+                remove_webhook: None,
+                clear_webhooks: None,
+            },
+            &shared,
+        );
         assert!(!reply.ok, "{reply:?}");
         let error = reply.error.expect("error");
-        assert!(error.contains("https"), "{error}");
+        assert!(error.contains("http:// or https://"), "{error}");
         assert!(!error.contains("secret-token-xyz"), "{error}");
 
         // Add a valid webhook; the reply summary never exposes the token.

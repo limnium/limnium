@@ -21,6 +21,7 @@ on:
       - "scripts/reproduce-release.sh"
       - "scripts/ci-release-dry-run.sh"
       - "scripts/package-linux.sh"
+      - "scripts/package-linux-appimage.sh"
       - "scripts/package-windows.ps1"
       - "scripts/ci-release-dry-run-cross.sh"
       - "scripts/generate-app-icon.py"
@@ -109,6 +110,7 @@ jobs:
           name: limnium-release-dry-run-linux
           path: |
             ${{ runner.temp }}/limnium-release-dry-run-linux/dist/*.tar.gz
+            ${{ runner.temp }}/limnium-release-dry-run-linux/dist/*.AppImage
             ${{ runner.temp }}/limnium-release-dry-run-linux/dist/*.deb
             ${{ runner.temp }}/limnium-release-dry-run-linux/dist/*.rpm
             ${{ runner.temp }}/limnium-release-dry-run-linux/dist/SHA256SUMS-linux
