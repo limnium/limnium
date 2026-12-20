@@ -298,6 +298,7 @@ fn provider_credential_ref(transport: &ProviderTransport) -> Option<String> {
                 sftp.password_ref.as_deref(),
                 sftp.key_ref.as_deref(),
                 sftp.key_passphrase_ref.as_deref(),
+                sftp.key_cert_ref.as_deref(),
                 sftp.known_hosts_ref.as_deref(),
             ]
             .into_iter()

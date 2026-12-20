@@ -121,6 +121,13 @@ pub struct SftpTransport {
     /// `file:PATH`, or `keychain:SERVICE/ACCOUNT`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_passphrase_ref: Option<String>,
+    /// OpenSSH user-certificate public file reference (`env:VAR`,
+    /// `file:PATH`, or `keychain:SERVICE/ACCOUNT`) paired with
+    /// `key_ref`; the certificate blob is presented for `publickey`
+    /// authentication (validated locally: user type, CA signature,
+    /// validity window, principal matching the username, and key match).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_cert_ref: Option<String>,
     /// Remote POSIX directory root (absolute or relative; empty means
     /// the SSH user's home directory).
     #[serde(default)]
@@ -203,6 +210,7 @@ impl SftpTransport {
             password_ref: None,
             key_ref: None,
             key_passphrase_ref: None,
+            key_cert_ref: None,
             prefix: String::new(),
             host_key_fingerprint: None,
             known_hosts_ref: None,
@@ -229,6 +237,7 @@ impl SftpTransport {
             password_ref: self.password_ref.clone(),
             key_ref: self.key_ref.clone(),
             key_passphrase_ref: self.key_passphrase_ref.clone(),
+            key_cert_ref: self.key_cert_ref.clone(),
             host_key_fingerprint: self.host_key_fingerprint.clone(),
             known_hosts_ref: self.known_hosts_ref.clone(),
             timeout_ms: self.timeout_ms,
@@ -272,6 +281,7 @@ impl SftpTransport {
             let mut port = hop.port.unwrap_or(DEFAULT_PORT);
             let mut username = hop.user.clone().unwrap_or_else(|| self.username.clone());
             let mut key_ref = self.key_ref.clone();
+            let mut key_cert_ref = self.key_cert_ref.clone();
             if let Some(config) = &config {
                 let context = SshResolveContext {
                     user: hop.user.clone(),
@@ -306,6 +316,11 @@ impl SftpTransport {
                 if key_ref.is_none() {
                     if let Some(path) = resolved.identity_files.first() {
                         key_ref = Some(format!("file:{path}"));
+                        if key_cert_ref.is_none() {
+                            if let Some(cert) = &resolved.certificate_file {
+                                key_cert_ref = Some(format!("file:{cert}"));
+                            }
+                        }
                     }
                 }
             }
@@ -316,6 +331,7 @@ impl SftpTransport {
                 password_ref: self.password_ref.clone(),
                 key_ref,
                 key_passphrase_ref: self.key_passphrase_ref.clone(),
+                key_cert_ref,
                 host_key_fingerprint: self.host_key_fingerprint.clone(),
                 known_hosts_ref: self.known_hosts_ref.clone(),
                 timeout_ms: self.timeout_ms,
@@ -338,18 +354,44 @@ impl SftpTransport {
         Ok(targets)
     }
 
-    fn target(&self) -> Result<SshTarget, SftpError> {
+    /// Apply `IdentityFile`/`CertificateFile` from a resolved
+    /// `config_ref` + `host_alias` block when the transport does not
+    /// already configure `key_ref`/`key_cert_ref` explicitly.
+    fn config_resolved_base(&self) -> Result<SshTarget, SftpError> {
         let mut target = self.base_target();
+        if let (Some(reference), Some(alias)) = (&self.config_ref, &self.host_alias) {
+            let config = load_config_ref(reference).map_err(|error| config_error(&error))?;
+            let context = SshResolveContext {
+                user: Some(self.username.clone()),
+            };
+            let resolved = config
+                .resolve_effective_with_context(alias, &context)
+                .map_err(|error| config_error(&error))?;
+            if target.key_ref.is_none() {
+                if let Some(path) = resolved.identity_files.first() {
+                    target.key_ref = Some(format!("file:{path}"));
+                    if target.key_cert_ref.is_none() {
+                        if let Some(cert) = &resolved.certificate_file {
+                            target.key_cert_ref = Some(format!("file:{cert}"));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(target)
+    }
+
+    fn target(&self) -> Result<SshTarget, SftpError> {
+        let mut target = self.config_resolved_base()?;
         target.jumps = self.jump_targets()?;
         Ok(target)
     }
 
-    /// Validate configuration syntax without resolving credentials or
-    /// touching the network. SSH config files are only read when a
-    /// connection is opened.
+    /// Validate configuration syntax without touching the network. When
+    /// `config_ref` + `host_alias` are configured, the referenced SSH
+    /// config is read to resolve `IdentityFile`/`CertificateFile`
+    /// credentials for validation.
     pub fn validate(&self) -> Result<(), SftpError> {
-        let target = self.base_target();
-        target.validate().map_err(SftpError::from)?;
         if let Some(reference) = &self.config_ref {
             crate::ssh::validate_credential_ref(reference, "config_ref")
                 .map_err(SftpError::from)?;
@@ -368,6 +410,8 @@ impl SftpTransport {
                 return Err(SftpError::Config("invalid SSH host alias".to_string()));
             }
         }
+        let target = self.config_resolved_base()?;
+        target.validate().map_err(SftpError::from)?;
         if let Some(value) = &self.proxy_jump {
             parse_proxy_jump_for(value, &self.host, self.port, Some(&self.username))
                 .map_err(|error| config_error(&error))?;

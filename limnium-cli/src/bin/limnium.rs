@@ -300,6 +300,11 @@ struct SftpAddArgs {
     /// `file:PATH`, or `keychain:SERVICE/ACCOUNT`).
     #[arg(long = "sftp-key-passphrase-ref")]
     sftp_key_passphrase_ref: Option<String>,
+    /// OpenSSH user-certificate public file reference (`env:VAR`,
+    /// `file:PATH`, or `keychain:SERVICE/ACCOUNT`) paired with
+    /// `--sftp-key-ref`; sent as the publickey certificate.
+    #[arg(long = "sftp-key-cert-ref")]
+    sftp_key_cert_ref: Option<String>,
     /// Remote directory prefix (e.g. `/srv/limnium/slabs`).
     #[arg(long = "sftp-prefix")]
     sftp_prefix: Option<String>,
@@ -6329,7 +6334,8 @@ fn build_sftp_transport(
         || sftp.sftp_config.is_some()
         || sftp.sftp_proxy_jump.is_some()
         || sftp.sftp_agent
-        || sftp.sftp_agent_socket.is_some();
+        || sftp.sftp_agent_socket.is_some()
+        || sftp.sftp_key_cert_ref.is_some();
     if !wants_sftp {
         return Ok(None);
     }
@@ -6405,6 +6411,15 @@ fn build_sftp_transport(
     transport
         .key_passphrase_ref
         .clone_from(&sftp.sftp_key_passphrase_ref);
+    transport.key_cert_ref.clone_from(&sftp.sftp_key_cert_ref);
+    if transport.key_cert_ref.is_none() {
+        if let Some(cert) = resolved
+            .as_ref()
+            .and_then(|host| host.certificate_file.as_ref())
+        {
+            transport.key_cert_ref = Some(format!("file:{cert}"));
+        }
+    }
     if let Some(prefix) = &sftp.sftp_prefix {
         transport.prefix.clone_from(prefix);
     }
