@@ -2,7 +2,7 @@
 //! local loopback mock SSH/SFTP server — CRUD/ranges/listing, cipher and
 //! host-key negotiation (AES-CTR/GCM; Ed25519/ECDSA/RSA), password,
 //! publickey (Ed25519/ECDSA/RSA, encrypted and unencrypted), and
-//! keyboard-interactive auth, hashed known_hosts, atomic overwrite
+//! keyboard-interactive auth, hashed `known_hosts`, atomic overwrite
 //! extensions, host-key verification failure, credential redaction,
 //! bootstrap/test probes, cloud sync with resume + restore, router
 //! placement/routing, and WORM refusal.
