@@ -23,13 +23,16 @@ use aes::{Aes128, Aes256};
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit};
 use base64::Engine as _;
-use cipher::{KeyIvInit, StreamCipher};
+use chacha20::{ChaCha20Legacy, LegacyNonce};
+use cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use ctr::Ctr128BE;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey};
 use p384::ecdsa::{SigningKey as P384SigningKey, VerifyingKey as P384VerifyingKey};
+use poly1305::universal_hash::KeyInit as _;
+use poly1305::Poly1305;
 use rsa::pkcs1::DecodeRsaPrivateKey as _;
 use rsa::sha2::{Sha256 as RsaSha256, Sha512 as RsaSha512};
 use rsa::traits::PublicKeyParts as _;
@@ -379,6 +382,7 @@ struct MockSftpState {
     connections: u64,
     auth_methods: BTreeMap<String, u64>,
     auth_algorithms: BTreeMap<String, u64>,
+    negotiated_ciphers: BTreeMap<String, u64>,
     operations: BTreeMap<String, u64>,
     fail_next_writes: u32,
 }
@@ -426,6 +430,7 @@ impl MockSftp {
             connections: 0,
             auth_methods: BTreeMap::new(),
             auth_algorithms: BTreeMap::new(),
+            negotiated_ciphers: BTreeMap::new(),
             operations: BTreeMap::new(),
             fail_next_writes: 0,
         }));
@@ -529,6 +534,7 @@ impl MockSftp {
         state.connections = 0;
         state.auth_methods.clear();
         state.auth_algorithms.clear();
+        state.negotiated_ciphers.clear();
         state.operations.clear();
     }
 
@@ -548,6 +554,14 @@ impl MockSftp {
         self.state_lock()
             .auth_algorithms
             .get(algorithm)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn negotiated_cipher_count(&self, cipher: &str) -> u64 {
+        self.state_lock()
+            .negotiated_ciphers
+            .get(cipher)
             .copied()
             .unwrap_or(0)
     }
@@ -656,11 +670,90 @@ impl MockGcm {
     }
 }
 
+struct MockChacha {
+    key: [u8; 64],
+}
+
+impl MockChacha {
+    fn new(key: &[u8]) -> MockResult<Self> {
+        let key: [u8; 64] = key
+            .try_into()
+            .map_err(|_| "bad chacha key length".to_string())?;
+        Ok(Self { key })
+    }
+
+    fn stream(&self, key: &[u8], seq: u32, block: u32) -> MockResult<ChaCha20Legacy> {
+        let mut nonce = LegacyNonce::default();
+        nonce.copy_from_slice(&u64::from(seq).to_be_bytes());
+        let mut cipher = ChaCha20Legacy::new_from_slices(key, &nonce)
+            .map_err(|_| "bad chacha key".to_string())?;
+        if block != 0 {
+            cipher.seek(block * 64);
+        }
+        Ok(cipher)
+    }
+
+    fn poly_key(&self, seq: u32) -> MockResult<[u8; 32]> {
+        let mut poly_key = [0u8; 32];
+        let mut cipher = self.stream(&self.key[..32], seq, 0)?;
+        cipher.apply_keystream(&mut poly_key);
+        Ok(poly_key)
+    }
+
+    fn seal(&self, seq: u32, plain_length: &[u8; 4], body: &[u8]) -> MockResult<Vec<u8>> {
+        let mut encrypted_length = *plain_length;
+        let mut length_cipher = self.stream(&self.key[32..], seq, 0)?;
+        length_cipher.apply_keystream(&mut encrypted_length);
+        let mut encrypted_body = body.to_vec();
+        let mut body_cipher = self.stream(&self.key[..32], seq, 1)?;
+        body_cipher.apply_keystream(&mut encrypted_body);
+        let poly_key = self.poly_key(seq)?;
+        let mut message = Vec::with_capacity(4 + encrypted_body.len());
+        message.extend_from_slice(&encrypted_length);
+        message.extend_from_slice(&encrypted_body);
+        let tag = Poly1305::new(&poly_key.into()).compute_unpadded(&message);
+        let mut frame = Vec::with_capacity(4 + encrypted_body.len() + 16);
+        frame.extend_from_slice(&encrypted_length);
+        frame.extend_from_slice(&encrypted_body);
+        frame.extend_from_slice(tag.as_slice());
+        Ok(frame)
+    }
+
+    fn decrypt_length(&self, seq: u32, encrypted_length: &[u8; 4]) -> MockResult<[u8; 4]> {
+        let mut plain = *encrypted_length;
+        let mut cipher = self.stream(&self.key[32..], seq, 0)?;
+        cipher.apply_keystream(&mut plain);
+        Ok(plain)
+    }
+
+    fn open(
+        &self,
+        seq: u32,
+        encrypted_length: &[u8; 4],
+        encrypted_body: &[u8],
+        tag: &[u8],
+    ) -> MockResult<Vec<u8>> {
+        let poly_key = self.poly_key(seq)?;
+        let mut message = Vec::with_capacity(4 + encrypted_body.len());
+        message.extend_from_slice(encrypted_length);
+        message.extend_from_slice(encrypted_body);
+        let expected = Poly1305::new(&poly_key.into()).compute_unpadded(&message);
+        if expected.as_slice() != tag {
+            return Err("mock chacha tag mismatch".to_string());
+        }
+        let mut body = encrypted_body.to_vec();
+        let mut cipher = self.stream(&self.key[..32], seq, 1)?;
+        cipher.apply_keystream(&mut body);
+        Ok(body)
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 enum MockCipher {
     Aes128Ctr(Aes128Ctr),
     Aes256Ctr(Aes256Ctr),
     Gcm(MockGcm),
+    ChaCha(MockChacha),
 }
 
 impl MockCipher {
@@ -670,6 +763,7 @@ impl MockCipher {
             "aes256-ctr" => Ok((32, 16)),
             "aes128-gcm@openssh.com" => Ok((16, 12)),
             "aes256-gcm@openssh.com" => Ok((32, 12)),
+            "chacha20-poly1305@openssh.com" => Ok((64, 0)),
             other => Err(format!("unsupported mock cipher {other}")),
         }
     }
@@ -685,12 +779,9 @@ impl MockCipher {
             "aes128-gcm@openssh.com" | "aes256-gcm@openssh.com" => {
                 Ok(Self::Gcm(MockGcm::new(name, key, iv)?))
             }
+            "chacha20-poly1305@openssh.com" => Ok(Self::ChaCha(MockChacha::new(key)?)),
             other => Err(format!("unsupported mock cipher {other}")),
         }
-    }
-
-    fn is_aead(&self) -> bool {
-        matches!(self, Self::Gcm(_))
     }
 
     fn apply_stream(&mut self, buf: &mut [u8]) -> MockResult<()> {
@@ -703,7 +794,7 @@ impl MockCipher {
                 cipher.apply_keystream(buf);
                 Ok(())
             }
-            Self::Gcm(_) => Err("stream op on AEAD cipher".to_string()),
+            Self::Gcm(_) | Self::ChaCha(_) => Err("stream op on AEAD cipher".to_string()),
         }
     }
 }
@@ -741,20 +832,28 @@ impl ServerCodec {
     }
 
     fn write_packet(&mut self, stream: &mut TcpStream, payload: &[u8]) -> MockResult<()> {
-        let aead = matches!(&self.out_cipher, Some(cipher) if cipher.is_aead());
-        let padding = if aead {
-            let mut padding = 16 - ((1 + payload.len()) % 16);
-            if padding < 4 {
-                padding += 16;
+        let padding = match &self.out_cipher {
+            Some(MockCipher::Gcm(_)) => {
+                let mut padding = 16 - ((1 + payload.len()) % 16);
+                if padding < 4 {
+                    padding += 16;
+                }
+                padding
             }
-            padding
-        } else {
-            let block = if self.out_cipher.is_some() { 16 } else { 8 };
-            let mut padding = block - ((4 + 1 + payload.len()) % block);
-            if padding < 4 {
-                padding += block;
+            Some(MockCipher::ChaCha(_)) | None => {
+                let mut padding = 8 - ((4 + 1 + payload.len()) % 8);
+                if padding < 4 {
+                    padding += 8;
+                }
+                padding
             }
-            padding
+            Some(_) => {
+                let mut padding = 16 - ((4 + 1 + payload.len()) % 16);
+                if padding < 4 {
+                    padding += 16;
+                }
+                padding
+            }
         };
         let packet_len = 1 + payload.len() + padding;
         let length_bytes = u32::try_from(packet_len).map_err(|_| "len")?.to_be_bytes();
@@ -780,6 +879,7 @@ impl ServerCodec {
                 frame.extend_from_slice(&ciphertext);
                 frame
             }
+            Some(MockCipher::ChaCha(chacha)) => chacha.seal(seq, &length_bytes, &body)?,
             Some(cipher) => {
                 let key = mac_key.as_ref().ok_or("missing out mac")?;
                 let mut plain = Vec::with_capacity(4 + packet_len);
@@ -802,11 +902,15 @@ impl ServerCodec {
         stream
             .read_exact(&mut len_bytes)
             .map_err(|error| error.to_string())?;
+        let mut length_plain = len_bytes;
         match self.in_cipher.as_mut() {
             Some(MockCipher::Gcm(_)) | None => {}
-            Some(cipher) => cipher.apply_stream(&mut len_bytes)?,
+            Some(MockCipher::ChaCha(chacha)) => {
+                length_plain = chacha.decrypt_length(seq, &len_bytes)?;
+            }
+            Some(cipher) => cipher.apply_stream(&mut length_plain)?,
         }
-        let packet_len = u32::from_be_bytes(len_bytes) as usize;
+        let packet_len = u32::from_be_bytes(length_plain) as usize;
         if !(5..=MAX_PACKET).contains(&packet_len) {
             return Err(format!("bad packet length {packet_len}"));
         }
@@ -826,6 +930,14 @@ impl ServerCodec {
                     .map_err(|error| error.to_string())?;
                 gcm.open(&len_bytes, &ciphertext)?
             }
+            Some(MockCipher::ChaCha(chacha)) => {
+                let mut packet = vec![0u8; packet_len + 16];
+                stream
+                    .read_exact(&mut packet)
+                    .map_err(|error| error.to_string())?;
+                let tag = packet.split_off(packet_len);
+                chacha.open(seq, &len_bytes, &packet, &tag)?
+            }
             Some(cipher) => {
                 let mut body = vec![0u8; packet_len];
                 stream
@@ -838,7 +950,7 @@ impl ServerCodec {
                     .map_err(|error| error.to_string())?;
                 let key = mac_key.as_ref().ok_or("missing in mac")?;
                 let mut plain = Vec::with_capacity(4 + packet_len);
-                plain.extend_from_slice(&len_bytes);
+                plain.extend_from_slice(&length_plain);
                 plain.extend_from_slice(&body);
                 let expected = Self::derive_mac(key, seq, &plain)?;
                 if expected != mac_bytes {
@@ -2008,6 +2120,10 @@ fn run_connection(
         .ok_or("client does not offer the mock's cipher set")?;
     let cipher_s2c = choose(&client_cipher_s2c, &server_ciphers)
         .ok_or("client does not offer the mock's cipher set")?;
+    {
+        let mut st = conn.state_lock();
+        *st.negotiated_ciphers.entry(cipher_c2s.clone()).or_insert(0) += 1;
+    }
     let c2s_len = MockCipher::key_iv_len(&cipher_c2s)?;
     let s2c_len = MockCipher::key_iv_len(&cipher_s2c)?;
     if c2s_len.1 == 16
