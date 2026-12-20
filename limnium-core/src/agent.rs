@@ -28,7 +28,7 @@ use crate::vault::{parse_manifest, SnapshotEntry, SnapshotOptions, Vault};
 /// One agent run's inputs.
 #[derive(Clone, Debug)]
 pub struct AgentOptions {
-    /// Serve endpoint (`http://host:port`).
+    /// Serve endpoint (`http://` or `https://` host:port).
     pub remote: String,
     /// Source tree to snapshot and push.
     pub source: PathBuf,
@@ -328,6 +328,8 @@ mod tests {
                 hosts,
                 webdav: false,
                 limits: crate::ratelimit::RateLimitConfig::default(),
+                tls_cert: None,
+                tls_key: None,
             },
         )
         .expect("serve");

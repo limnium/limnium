@@ -18,8 +18,10 @@ and would not build on Windows. The supported filesystem bridge is
 - Finder (macOS), Windows Explorer and Linux `davfs2` all mount WebDAV
   natively or with a standard OS client.
 - The server is the same std-only HTTP/1.1 listener as `limnium serve`:
-  no TLS in-process (terminate TLS at a reverse proxy or stay on
-  loopback/private networks).
+  plain HTTP by default, with optional in-process TLS
+  (`--tls-cert`/`--tls-key` or `serve.json` `tls_cert`/`tls_key`) or a
+  TLS reverse proxy in front; stay on loopback/private networks when
+  running plain HTTP.
 - Every file byte is read through the vault's slab source with
   BLAKE3-verified decodes; only the drops intersecting a ranged read
   are decoded.
@@ -130,9 +132,14 @@ appear on the next request without restarting the server.
   refused at startup. Anonymous mode opens only the read-only `/dav`
   tree — the rest of the serve API still requires a token, and
   `/health` stays unauthenticated as before.
-- **Transport.** No in-process TLS. Terminate TLS at a reverse proxy
-  (ACME/Let's Encrypt, nginx, Tailscale) and/or bind to loopback or a
-  private interface; the same rule as the rest of `limnium serve`.
+- **Transport.** Plain HTTP by default; pass `--tls-cert <chain.pem>
+  --tls-key <key.pem>` (or set `tls_cert`/`tls_key` in `serve.json`) for
+  in-process HTTPS covering every serve route including `/dav/` (rustls
+  0.23 + pure-Rust RustCrypto provider, ALPN `http/1.1`, key/cert
+  validated at startup, keep the key `0600`). Alternatively terminate
+  TLS at a reverse proxy (ACME/Let's Encrypt, nginx, Tailscale) and/or
+  bind to loopback or a private interface; see
+  [`providers.md`](providers.md#serve-tls-in-process-https-30).
 - **Encryption.** `limnium serve` carries no vault identity, so sealed
   (encrypted) drops fail closed with an explicit error; do not expose
   an encrypted vault via WebDAV without a key-carrying reader.
@@ -188,10 +195,11 @@ Flags override the corresponding config-file value; `--pause-window`
 ### Config files
 
 - `serve.json` (`limnium serve`):
-  `{"webdav": true, "limits": {"upload_bps": 131072, "download_bps": 524288, "burst_bytes": 65536, "pause_windows": [{"start_minute": 1320, "end_minute": 360}]}}`
-  (pause windows are stored as UTC `start_minute`/`end_minute`,
-  minutes since midnight; the CLI `--pause-window HH:MM-HH:MM` flag
-  parses the clock form and converts).
+  `{"webdav": true, "tls_cert": "/etc/limnium/server.pem", "tls_key": "/etc/limnium/server.key", "limits": {"upload_bps": 131072, "download_bps": 524288, "burst_bytes": 65536, "pause_windows": [{"start_minute": 1320, "end_minute": 360}]}}`
+  (`tls_cert`/`tls_key` are optional and must be set together; the CLI
+  `--tls-cert`/`--tls-key` flags override them. Pause windows are stored
+  as UTC `start_minute`/`end_minute`, minutes since midnight; the CLI
+  `--pause-window HH:MM-HH:MM` flag parses the clock form and converts).
 - `daemon.json` (`limniumd`): top-level `limits` object with the same
   fields. Applied to the vault's provider router at daemon startup and
   live when updated via IPC.
@@ -226,7 +234,7 @@ Evaluated setups and their status:
 |---|---|---|
 | WebDAV **read bridge** (`serve --webdav`) | **Supported + tested** | Read-only snapshot/version browsing, ranges, Finder/curl; refused writes. |
 | WebDAV **provider target** (`provider add --webdav-url`, #105) | **Supported + tested** | Opt-in client push target: Basic auth from env/file refs (redacted), `PUT`/ranged `GET`/`HEAD`/`DELETE`, `PROPFIND` listing with `HEAD` probe fallback, `MKCOL` bootstrap, retries; see [`providers.md`](providers.md#webdav-provider-105). |
-| Remote agent → `limnium serve` over HTTP | **Supported + tested** | The existing append-only serve protocol (`/slabs`, `/manifests`, `/catalog`, `/locate`) is the writable target; agents push idempotently. A TLS-terminating reverse proxy in front of it is the "bring your own WebDAV-ish endpoint" story. |
+| Remote agent → `limnium serve` over HTTP/HTTPS | **Supported + tested** | The existing append-only serve protocol (`/slabs`, `/manifests`, `/catalog`, `/locate`) is the writable target; agents push idempotently. In-process TLS (`--tls-cert`/`--tls-key`) or a TLS-terminating reverse proxy / Tailscale covers transport; clients verify `https://` certificates against the OS trust store. |
 | NAS/local share mounted as a filesystem | **Supported via OS mount** | Put the vault directory on the mounted share; slab/snapshot files are ordinary immutable files and `file:` locators read them. Advisory single-writer locking (`limnium.lock` / `vault.lock`) depends on the share honoring POSIX/Windows advisory locks; SMB/NFS lock semantics vary, so run one writer (daemon) per share and avoid concurrent writers across hosts. Not covered by an automated SMB/NFS test harness in this repo. |
 | SMB provider transport | **Not implemented** | No SMB client in-tree; use an OS-mounted SMB share as a vault/provider `LocalDir` root. |
 | SFTP/SSH target | **Not implemented** | Out of scope for #97; no subprocesses in product paths means no `ssh`/`sftp` CLI shim, and no pure-Rust SSH/SFTP client dependency is in-tree (#105). |

@@ -638,10 +638,23 @@ curl -u dav:tok-laptop \
 ```
 
 With no tokens configured, `--webdav` is allowed on a loopback bind only
-(anonymous read-only); a non-loopback anonymous bind is refused. TLS is
-still terminated by a reverse proxy or kept on loopback/private
-networks. Mapping: `/dav/snapshots/<seq>/<path>`,
-`/dav/latest/<path>`, `/dav/versions/<path>/<seq>`.
+(anonymous read-only); a non-loopback anonymous bind is refused. Mapping:
+`/dav/snapshots/<seq>/<path>`, `/dav/latest/<path>`,
+`/dav/versions/<path>/<seq>`.
+
+`limnium serve` can also terminate TLS in-process: pass `--tls-cert
+<chain.pem> --tls-key <key.pem>` (or set `tls_cert`/`tls_key` in
+`serve.json`) and the same endpoint — catalog, locate, ranged slabs,
+manifests, health, and `/dav/` — serves HTTPS with rustls 0.23 + the
+pure-Rust RustCrypto provider (`rustls-rustcrypto`), `ALPN` `http/1.1`,
+and startup validation of the PEM certificate chain and
+`PKCS#8`/`PKCS#1`/`SEC1` private key (including key/cert match; keep the
+key `0600`). Plain HTTP remains the default. `limnium agent`, remote
+restore (`--from https://…`), and target pairing verify `https://`
+certificates against the OS native trust store with no skip-verify
+switch; `https://` also works through a reverse proxy. Details and a
+dev-cert recipe:
+[`docs/providers.md`](docs/providers.md#serve-tls-in-process-https-30).
 
 Bandwidth limits and UTC pause windows apply to `serve` (request bodies
 and response bodies, including WebDAV GETs), `agent` pushes, routed

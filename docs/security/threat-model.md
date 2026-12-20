@@ -28,7 +28,9 @@ remain before 1.0.
 - **`limnium` CLI**: offline vault operations and a daemon client.
 - **`limnium serve`**: append-only HTTP/1.1 endpoint over a vault
   directory for remote `limnium agent` pushes and ranged restores.
-  No TLS in-process; bearer tokens per client host.
+  Plain HTTP by default; optional in-process TLS (`--tls-cert`/
+  `--tls-key`, rustls + pure-Rust RustCrypto provider); bearer tokens
+  per client host.
 - **`limnium agent`**: snapshots a source into a local staging vault
   and pushes new slabs + manifests to a `serve` endpoint.
 - **Providers**: local-directory or HTTP(S) range endpoints declared in
@@ -56,7 +58,7 @@ remain before 1.0.
 |---|---|---|
 | A1 | Unprivileged local user on the same host | Can read world-readable files, connect to world-accessible sockets, run processes as a different UID |
 | A2 | Process running as the vault owner (same UID) | Full filesystem/process access (trusted boundary by definition: equivalent to the user) |
-| A3 | Network attacker between agent/restore client and `serve` | Can read/modify/replay HTTP traffic on the network path |
+| A3 | Network attacker between agent/restore client and `serve` | Can read/modify/replay plain-HTTP traffic on the network path (mitigated by in-process HTTPS or a trusted TLS proxy) |
 | A4 | Malicious or compromised storage provider / synced copy | Can read, alter, delete, or roll back vault objects it stores |
 | A5 | Ransomware / malicious local process with vault write access | Can delete or overwrite vault files, manifests, configuration |
 | A6 | Malicious snapshot content | Crafted manifests/slabs/metadata that target the restore or verify path |
@@ -263,14 +265,31 @@ Secrets in process memory are not locked or zeroized by the product.
 ### Protocol and authentication
 
 - `limnium serve` is a std-only HTTP/1.1 server (default bind
-  `127.0.0.1:7878`). The server itself has **no TLS in-process**; put a
-  TLS reverse proxy (ACME/Let's Encrypt, Tailscale, or the platform web
-  server) in front of it. Clients (`limnium agent` / remote restore)
-  accept both `http://` and `https://` endpoints and verify a proxy's
-  certificate in-process (rustls + pure-Rust RustCrypto provider +
-  OS native trust store). Tokens and vault bytes travel in cleartext on
-  the wire when plain `http://` is used; use `https://` to the proxy or
-  a private network.
+  `127.0.0.1:7878`). Plain HTTP is the default; setting both
+  `--tls-cert` and `--tls-key` (or `serve.json` `tls_cert`/`tls_key`)
+  enables in-process TLS (rustls 0.23 with the pure-Rust RustCrypto
+  provider) on every route, validating the PEM chain and
+  `PKCS#8`/`PKCS#1`/`SEC1` private key (including key/cert match) at
+  startup and advertising `ALPN` `http/1.1`. A TLS reverse proxy
+  (ACME/Let's Encrypt, Tailscale, or the platform web server) may still
+  be used instead or in front. Clients (`limnium agent` / remote
+  restore / target probe) accept both `http://` and `https://`
+  endpoints and verify the certificate in-process against the OS native
+  trust store (`rustls-native-certs`, hostname/IP checked, no
+  skip-verify switch). Tokens and vault bytes travel in cleartext on
+  the wire when plain `http://` is used; use `https://` (in-process or
+  proxy), Tailscale, or a private network.
+- **TLS configuration and limits.** Certificate/key paths are
+  operator-supplied files and are required together; missing,
+  malformed, encrypted, or mismatched files fail startup before the
+  socket binds with errors naming files only (never key material). Keep
+  the private key file owner-only (`0600`); certificate files are
+  loaded once at startup (restart to rotate). mTLS/client certificates
+  are not supported — client authentication remains the bearer token
+  layer. TLS connections share the same 120 s read/write timeouts,
+  header/body caps, and `Connection: close` behavior as plain HTTP; a
+  plain HTTP request sent to a TLS port fails the handshake and gets no
+  HTTP response.
 - **Bearer tokens** are configured per client host in
   `<vault>/serve.json` (`hosts` map: name → `{token, quota_bytes}`) or
   via `limnium serve --token name=token[:quota]` (repeatable). Every
@@ -313,15 +332,18 @@ Secrets in process memory are not locked or zeroized by the product.
 - Token compromise grants full vault read/write-within-quota access
   via the served endpoint, including reading all stored snapshots.
   Use high-entropy per-host tokens, rotate them, and scope network
-  exposure (loopback/private network or TLS proxy with access
-  controls).
-- The serve listener has no TLS in-process, so a network attacker (A3)
-  can steal tokens and read/modify traffic on plain `http://`; front it
-  with a trusted TLS reverse proxy (`https://` is verified by clients)
-  or use Tailscale/loopback.
+  exposure (loopback/private network, in-process TLS, or a TLS proxy
+  with access controls).
+- Plain `http://` has no transport confidentiality, so a network
+  attacker (A3) can steal tokens and read/modify traffic. Use
+  in-process HTTPS (`--tls-cert`/`--tls-key`), a trusted TLS reverse
+  proxy (`https://` is verified by clients), Tailscale, or loopback.
+  In TLS mode the certificate/key pair is static and loaded at startup:
+  no client certificates (mTLS), OCSP stapling, or automatic rotation.
 - The HTTP server is a small custom std implementation; fuzzing and
   external review are planned before 1.0. Do not expose it directly to
-  the public internet without a TLS reverse proxy in front.
+  the public internet without TLS (in-process or reverse proxy) and
+  access controls in front.
 - `serve-stats.json` and upload names leak host activity metadata.
 
 ## 6. Provider credentials and remote endpoints
@@ -485,14 +507,15 @@ CI runners.
   endpoints) are opt-in and explicit.
 - **Loopback by default.** `serve` binds `127.0.0.1:7878` unless
   overridden; `limniumd` uses a local socket/pipe only. Bind `serve` to
-  loopback or a private interface, never a public one without a TLS
-  reverse proxy.
+  loopback or a private interface, never a public one without TLS
+  (in-process `--tls-cert`/`--tls-key`) and access controls.
 - **Filesystem permissions.**
   - vault directory: `0700` owned by the running user (e.g.
     `~/.limnium`);
   - `vault.key`, `keys/state.json`, `keys/signers.json`, identity and
-    signing key files, `serve.json`: `0600` (enforced by the product
-    on Unix for new writes); `keys/` directory: `0700`;
+    signing key files, `serve.json`, and the `serve` TLS private key
+    file: `0600` (enforced by the product on Unix for new writes; the
+    TLS key is operator-managed); `keys/` directory: `0700`;
   - daemon socket: `0600` (enforced after bind regardless of umask);
   - never share a vault directory across OS users; run `limniumd` as
     the logged-in user, never as root.
@@ -520,8 +543,8 @@ CI runners.
 | Key recovery | No escrow; lost identities lose sealed data | By design; offline identity backups |
 | Key freshness | `vault.key`/`state.json` rollback/replay not authenticated | Offline/immutable key-state backups; future signed state |
 | Daemon IPC | No app-level auth or peer-credential check; same-UID trust | Socket `0600` + `0700` vault dir; never share vault dir across users |
-| `serve` transport | No TLS in-process; token/bytes plaintext on wire | TLS reverse proxy / Tailscale / loopback; constant-time token compare |
-| Provider transport | `serve` itself and the engine `http:` locator are plain HTTP; S3/WebDAV/HTTP-provider clients support in-process HTTPS (rustls + pure-Rust RustCrypto provider + OS native trust store) | Use `https://` for S3/WebDAV/HTTP providers; TLS proxy for `serve` and the engine `http:` locator; no secrets in `providers.json` |
+| `serve` transport | Plain HTTP by default (token/bytes cleartext on wire); optional in-process TLS with static cert/key loaded at startup; no mTLS/OCSP/rotation | Use `--tls-cert`/`--tls-key` (`https://` verified by clients) or TLS proxy/Tailscale/loopback; `0600` key; constant-time token compare |
+| Provider transport | `serve` supports in-process HTTPS on server and clients; the engine's `http:` locator still speaks plain HTTP; S3/WebDAV/HTTP-provider clients support in-process HTTPS (rustls + pure-Rust RustCrypto provider + OS native trust store) | Use `https://` for `serve` and S3/WebDAV/HTTP providers; TLS proxy for the engine `http:` locator; no secrets in `providers.json` |
 | `serve` authz | Token grants whole served vault within quota; no per-host ACL | Trusted-device model; per-host tokens + quotas; rotate |
 | Provider credentials | References only: S3/WebDAV store env var names / credentials-file path (never values), redacted `Debug`/errors; HTTP range has no auth | Out-of-band env/file with least privilege; never put secrets in `providers.json` |
 | Ransomware / local tampering | Local vault mutable; no local WORM | Offsite append-only `serve`, multi-provider redundancy, Object Lock (operator/provider-enforced) |
@@ -548,8 +571,8 @@ release pipeline must produce signed releases and an SBOM.
      assumptions, request parsing, path validation in restore/sync.
   3. `serve` / agent: bearer token handling, constant-time compare,
      HTTP parser and request-smuggling surface, quota enforcement,
-     append-only/CAS invariants, name/traversal checks, TLS-proxy
-     assumptions.
+     append-only/CAS invariants, name/traversal checks, TLS server
+     certificate/key loading and TLS-proxy assumptions.
   4. Restore/metadata path: crafted manifests/slabs, symlink/hardlink
      handling, path traversal, xattr/ACL application, strict fidelity
      semantics.

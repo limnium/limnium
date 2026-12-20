@@ -25,6 +25,12 @@ pub struct ServeCli<'a> {
     pub burst_bytes: Option<u64>,
     /// `HH:MM-HH:MM` UTC pause windows (replaces config windows).
     pub pause_windows: &'a [String],
+    /// PEM certificate chain file for in-process TLS; `None` keeps the
+    /// config value.
+    pub tls_cert: Option<&'a Path>,
+    /// PEM private key file for in-process TLS; `None` keeps the config
+    /// value.
+    pub tls_key: Option<&'a Path>,
 }
 
 /// Build a [`RateLimitConfig`] from CLI bandwidth flags, layered over
@@ -96,6 +102,12 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
     if args.webdav {
         config.webdav = true;
     }
+    if let Some(cert) = args.tls_cert {
+        config.tls_cert = Some(cert.to_path_buf());
+    }
+    if let Some(key) = args.tls_key {
+        config.tls_key = Some(key.to_path_buf());
+    }
     config.limits = merge_limit_flags(
         &config.limits,
         args.upload_bps,
@@ -134,12 +146,16 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
                 "url": server.url(),
                 "addr": server.local_addr().to_string(),
                 "webdav": config.webdav,
+                "tls": server.is_tls(),
                 "dav_url": if config.webdav { Some(format!("{}/dav/", server.url())) } else { None },
                 "limits": config.limits,
             })
         );
     } else {
         println!("serving {} on {}", args.vault_dir.display(), server.url());
+        if server.is_tls() {
+            println!("tls: enabled");
+        }
         if config.webdav {
             println!("webdav (read-only): {}/dav/", server.url());
         }
@@ -201,7 +217,7 @@ pub fn remote_url(vault_arg: &Path) -> Result<String, VaultError> {
         Ok(text)
     } else {
         Err(VaultError::Corrupt(
-            "agent requires --vault http://host:port (the remote serve endpoint); \
+            "agent requires --vault http:// or https:// host:port (the remote serve endpoint); \
              use --staging DIR for the local queue vault"
                 .to_string(),
         ))

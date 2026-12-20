@@ -2,7 +2,7 @@
 //! vault into an append-only HTTP/1.1 endpoint for remote agents and
 //! ranged remote restores.
 //!
-//! ## Wire protocol (HTTP/1.1, std-only, no TLS in-process)
+//! ## Wire protocol (HTTP/1.1, std-only; optional in-process TLS)
 //!
 //! | Method | Path | Semantics |
 //! |---|---|---|
@@ -34,10 +34,17 @@
 //! directory can be read by `limnium restore` locally or mirrored to
 //! cloud storage (#21).
 //!
-//! TLS: no TLS is implemented in-process. Put the server behind a TLS
-//! terminator — an ACME/Let's Encrypt reverse proxy (Caddy, nginx),
-//! Tailscale, or the platform's web server — and restrict `--bind` to
-//! the loopback or private interface.
+//! TLS: plain HTTP is the default. Setting both `tls_cert` and `tls_key`
+//! in `serve.json` (or passing `--tls-cert <pem> --tls-key <pem>` on the
+//! CLI) wraps every accepted connection in `rustls` 0.23 with the
+//! pure-Rust `RustCrypto` provider (`rustls-rustcrypto`), loading a PEM
+//! certificate chain and a `PKCS#8`/`PKCS#1`/`SEC1` private key from those
+//! files and advertising `ALPN` `http/1.1`. The HTTP/1.1 request/response
+//! handling is unchanged, and each connection keeps the same read/write
+//! timeouts and body/header limits. A reverse proxy may still be used
+//! instead (or in front): the server accepts only plain HTTP unless TLS
+//! is configured. Client certificates (mTLS) are not supported; client
+//! authentication remains the bearer token layer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -93,6 +100,16 @@ pub struct ServeConfig {
     /// Bandwidth limits and pause windows for served transfers (#97).
     #[serde(default)]
     pub limits: RateLimitConfig,
+    /// PEM certificate chain file for in-process TLS (HTTPS). Must be
+    /// set together with `tls_key`; absent means plain HTTP.
+    #[serde(default)]
+    pub tls_cert: Option<PathBuf>,
+    /// PEM private key file (`PKCS#8`, `PKCS#1`, or `SEC1`) matching
+    /// `tls_cert`. Keep the file owner-only (`0600`); paths are used as
+    /// given (relative paths resolve against the process working
+    /// directory).
+    #[serde(default)]
+    pub tls_key: Option<PathBuf>,
 }
 
 /// One client host: bearer token plus optional byte quota.
@@ -176,6 +193,12 @@ impl ServeConfig {
     pub fn quota_for(&self, host: &str) -> Option<u64> {
         self.hosts.get(host).and_then(|h| h.quota_bytes)
     }
+
+    /// Whether in-process TLS is configured (`tls_cert`/`tls_key`).
+    #[must_use]
+    pub fn tls_enabled(&self) -> bool {
+        self.tls_cert.is_some() || self.tls_key.is_some()
+    }
 }
 
 /// Per-host server statistics (persisted in `serve-stats.json`).
@@ -250,6 +273,7 @@ pub struct LocateReply {
 /// A running server handle. Drop (or [`Server::stop`]) shuts it down.
 pub struct Server {
     addr: SocketAddr,
+    tls: bool,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -257,11 +281,19 @@ pub struct Server {
 impl Server {
     /// Bind and start serving `vault_dir` on `bind` with `config`.
     ///
+    /// When `config.tls_cert` and `config.tls_key` are both set, the
+    /// listener speaks HTTPS (in-process TLS) and [`Server::url`]
+    /// reports an `https://` URL; otherwise it is plain HTTP.
+    ///
     /// # Errors
     ///
-    /// Propagates bind, vault setup, and persistence errors.
+    /// Propagates TLS certificate/key load and validation errors,
+    /// bind, vault setup, and persistence errors. TLS errors are
+    /// returned before the socket is bound or the vault is touched.
     pub fn start(vault_dir: &Path, bind: &str, config: ServeConfig) -> Result<Self> {
-        let ctx = Arc::new(ServerCtx::load(vault_dir, config)?);
+        let tls_config = load_tls_config(&config)?;
+        let tls = tls_config.is_some();
+        let ctx = Arc::new(ServerCtx::load(vault_dir, config, tls_config)?);
         let listener = TcpListener::bind(bind)
             .map_err(|e| VaultError::Corrupt(format!("cannot bind {bind}: {e}")))?;
         let addr = listener
@@ -275,6 +307,7 @@ impl Server {
         };
         Ok(Self {
             addr,
+            tls,
             stop,
             thread: Some(thread),
         })
@@ -286,10 +319,17 @@ impl Server {
         self.addr
     }
 
-    /// The endpoint URL for clients.
+    /// Whether the listener uses in-process TLS (HTTPS).
+    #[must_use]
+    pub fn is_tls(&self) -> bool {
+        self.tls
+    }
+
+    /// The endpoint URL for clients (`https://` when TLS is enabled).
     #[must_use]
     pub fn url(&self) -> String {
-        format!("http://{}", self.addr)
+        let scheme = if self.tls { "https" } else { "http" };
+        format!("{scheme}://{}", self.addr)
     }
 
     /// Stop accepting and join the accept loop.
@@ -318,6 +358,21 @@ impl Drop for Server {
     }
 }
 
+fn load_tls_config(config: &ServeConfig) -> Result<Option<Arc<rustls::ServerConfig>>> {
+    match (&config.tls_cert, &config.tls_key) {
+        (None, None) => Ok(None),
+        (Some(cert), Some(key)) => Ok(Some(crate::tls::load_server_config(cert, key)?)),
+        (Some(cert), None) => Err(VaultError::Corrupt(format!(
+            "TLS certificate {} is configured without a private key: set tls_key in {SERVE_CONFIG_FILE} or pass --tls-key <pem>",
+            cert.display()
+        ))),
+        (None, Some(key)) => Err(VaultError::Corrupt(format!(
+            "TLS private key {} is configured without a certificate: set tls_cert in {SERVE_CONFIG_FILE} or pass --tls-cert <pem>",
+            key.display()
+        ))),
+    }
+}
+
 fn wake_addr(addr: SocketAddr) -> SocketAddr {
     if addr.ip().is_unspecified() {
         let ip = if addr.is_ipv6() {
@@ -339,9 +394,18 @@ fn accept_loop(listener: &TcpListener, ctx: &Arc<ServerCtx>, stop: &AtomicBool) 
         match stream {
             Ok(stream) => {
                 let ctx = Arc::clone(ctx);
-                thread::spawn(move || {
-                    let _ = handle_connection(stream, &ctx);
-                });
+                match ctx.tls.clone() {
+                    Some(tls_config) => {
+                        thread::spawn(move || {
+                            let _ = handle_tls_connection(stream, tls_config, &ctx);
+                        });
+                    }
+                    None => {
+                        thread::spawn(move || {
+                            let _ = handle_plain_connection(stream, &ctx);
+                        });
+                    }
+                }
             }
             Err(_) => break,
         }
@@ -355,6 +419,8 @@ struct ServerCtx {
     state: Mutex<State>,
     limiter: Arc<RateLimiter>,
     webdav: Option<WebDavBridge>,
+    /// Server TLS configuration when in-process HTTPS is enabled.
+    tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 struct State {
@@ -395,7 +461,11 @@ struct LocalCatalog {
 }
 
 impl ServerCtx {
-    fn load(vault_dir: &Path, config: ServeConfig) -> Result<Self> {
+    fn load(
+        vault_dir: &Path,
+        config: ServeConfig,
+        tls: Option<Arc<rustls::ServerConfig>>,
+    ) -> Result<Self> {
         fs::create_dir_all(vault_dir)?;
         let manifests_dir = vault_dir.join("snapshots");
         fs::create_dir_all(&manifests_dir)?;
@@ -425,6 +495,7 @@ impl ServerCtx {
             }),
             limiter,
             webdav,
+            tls,
         };
         {
             let guard = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -746,26 +817,60 @@ impl Response {
     }
 }
 
-fn handle_connection(stream: TcpStream, ctx: &Arc<ServerCtx>) -> std::io::Result<()> {
+fn handle_plain_connection(stream: TcpStream, ctx: &Arc<ServerCtx>) -> std::io::Result<()> {
     stream.set_read_timeout(Some(CONNECTION_TIMEOUT))?;
     stream.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
-    let mut writer = stream.try_clone()?;
+    handle_http_stream(stream, ctx)
+}
+
+/// TLS connection handler: set the same socket timeouts as plain mode,
+/// perform the TLS handshake, run the unchanged HTTP/1.1 handling over
+/// the decrypted stream, then send `close_notify` so the peer sees a
+/// clean TLS shutdown.
+fn handle_tls_connection(
+    stream: TcpStream,
+    config: Arc<rustls::ServerConfig>,
+    ctx: &Arc<ServerCtx>,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(CONNECTION_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
+    let conn = rustls::ServerConnection::new(config)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    // Complete the handshake explicitly so plain HTTP sent to the TLS
+    // port (or an unsupported ALPN offer) fails here; the socket
+    // timeouts bound the handshake exactly like a request.
+    tls.conn.complete_io(&mut tls.sock)?;
+    let outcome = handle_http_stream(&mut tls, ctx);
+    tls.conn.send_close_notify();
+    while tls.conn.wants_write() {
+        if tls.conn.write_tls(&mut tls.sock).is_err() {
+            break;
+        }
+    }
+    let _ = tls.sock.flush();
+    outcome
+}
+
+/// HTTP/1.1 connection handling shared by plain and TLS listeners.
+fn handle_http_stream<S: Read + Write>(stream: S, ctx: &Arc<ServerCtx>) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
-    let req = match read_request(&mut reader, &mut writer, &ctx.limiter) {
+    let req = match read_request(&mut reader, &ctx.limiter) {
         Ok(req) => req,
         Err(e) => {
             let resp = Response::text(400, "Bad Request", format!("malformed request: {e}"));
+            let mut writer = reader.into_inner();
             let _ = write_response(&mut writer, &resp, &ctx.limiter);
             return Ok(());
         }
     };
     let resp = process(&req, ctx);
+    let mut writer = reader.into_inner();
     write_response(&mut writer, &resp, &ctx.limiter)
 }
 
-fn read_request(
-    reader: &mut BufReader<TcpStream>,
-    writer: &mut TcpStream,
+fn read_request<S: Read + Write>(
+    reader: &mut BufReader<S>,
     limiter: &RateLimiter,
 ) -> std::io::Result<ParsedRequest> {
     let mut request_line = String::new();
@@ -817,6 +922,7 @@ fn read_request(
         .get("expect")
         .is_some_and(|v| v.to_ascii_lowercase().contains("100-continue"))
     {
+        let writer = reader.get_mut();
         writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         writer.flush()?;
     }
@@ -903,8 +1009,8 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn write_response(
-    stream: &mut TcpStream,
+fn write_response<W: Write>(
+    stream: &mut W,
     resp: &Response,
     limiter: &RateLimiter,
 ) -> std::io::Result<()> {
@@ -1761,6 +1867,38 @@ mod tests {
             loaded.host_for_token("tok-laptop").as_deref(),
             Some("laptop")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_config_tls_fields_are_optional_and_roundtrip() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("limnium-serve-tls-cfg-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        assert!(!ServeConfig::default().tls_enabled(), "plain HTTP default");
+
+        let config = ServeConfig {
+            tls_cert: Some(PathBuf::from("/etc/limnium/server.pem")),
+            tls_key: Some(PathBuf::from("/etc/limnium/server-key.pem")),
+            ..ServeConfig::default()
+        };
+        assert!(config.tls_enabled(), "TLS configured");
+        config.save(&dir).expect("save config");
+        let loaded = ServeConfig::load(&dir).expect("load config");
+        assert_eq!(loaded.tls_cert, config.tls_cert);
+        assert_eq!(loaded.tls_key, config.tls_key);
+        assert!(loaded.tls_enabled());
+
+        // Existing serve.json files without TLS fields still load as
+        // plain HTTP.
+        fs::write(dir.join(SERVE_CONFIG_FILE), r#"{"hosts":{}}"#).expect("legacy config");
+        let legacy = ServeConfig::load(&dir).expect("load legacy config");
+        assert!(legacy.tls_cert.is_none(), "tls_cert defaults to None");
+        assert!(legacy.tls_key.is_none(), "tls_key defaults to None");
+        assert!(!legacy.tls_enabled(), "legacy config is plain HTTP");
         let _ = fs::remove_dir_all(&dir);
     }
 }

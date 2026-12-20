@@ -188,7 +188,7 @@
     "cli.cmd.cat.about": "スナップショットから 1 ファイルのバイト列を stdout に書き出します",
     "cli.cmd.diff.about": "2 つのスナップショットのツリー差分: 追加、削除、変更",
     "cli.cmd.sync.about": "デルタ復元: `--from` → `--to` の変更を既存の復元済みツリーに適用します",
-    "cli.cmd.serve.about": "ボールトディレクトリを追記専用リポジトリエンドポイントとして提供します (#30): 範囲 GET、chunked/content-length PUT、マニフェスト CAS、ホスト別 bearer 認証のトークン/クォータ/統計。DELETE エンドポイントなし — 保守 (prune/delete) はオーナーのファイルシステム資格情報によるサーバー側操作であり、クライアント資格情報ではありません。インプロセス TLS なし: TLS はリバースプロキシ (ACME/Let's Encrypt)、Tailscale、またはプラットフォームの Web サーバーで終端し、ループバック/プライベートインターフェースにバインドしてください",
+    "cli.cmd.serve.about": "ボールトディレクトリを追記専用リポジトリエンドポイントとして提供します (#30): 範囲 GET、chunked/content-length PUT、マニフェスト CAS、ホスト別 bearer 認証のトークン/クォータ/統計。DELETE エンドポイントなし — 保守 (prune/delete) はオーナーのファイルシステム資格情報によるサーバー側操作であり、クライアント資格情報ではありません。既定は平文 HTTP です。--tls-cert と --tls-key でインプロセス HTTPS (rustls、純粋 Rust、ALPN http/1.1) を有効にするか、リバースプロキシ (ACME/Let's Encrypt)、Tailscale、またはプラットフォームの Web サーバーで TLS を終端し、ループバック/プライベートインターフェースにバインドしてください",
     "cli.cmd.agent.about": "ソースをローカルでスナップショットし (ステージングボールト = オフラインキュー)、新しいスラブとマニフェストを `limnium serve` エンドポイントにプッシュします (冪等、オフライン耐性あり)。エンドポイント URL はグローバル `--vault` として渡します",
     "cli.cmd.prune.about": "GFS 保持ポリシー (または `--keep-latest`) に従って古いスナップショットを削除します",
     "cli.cmd.gc.about": "期限到来したトゥームストーン付きスラブを削除します (`--execute` がない場合はドライラン)",

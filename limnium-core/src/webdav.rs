@@ -31,9 +31,10 @@
 //! - Authentication is the serve endpoint's bearer/basic token layer;
 //!   with no tokens configured the server only starts on a loopback
 //!   bind (enforced by the CLI) for anonymous read-only access.
-//! - TLS is not in-process: terminate TLS at a reverse proxy or keep
-//!   the bind on loopback / a private network, as with the rest of
-//!   `limnium serve`.
+//! - Transport is whatever the serve listener uses: plain HTTP by
+//!   default, or in-process TLS (HTTPS) when `tls_cert`/`tls_key` are
+//!   configured (`limnium serve --tls-cert … --tls-key …`). Keep the
+//!   bind on loopback / a private network when running without TLS.
 //! - Encrypted vaults are not decrypted by the bridge (no identity is
 //!   configured for `serve`); sealed drops fail closed with an explicit
 //!   error.
