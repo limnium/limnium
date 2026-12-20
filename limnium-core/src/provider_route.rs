@@ -80,8 +80,9 @@ pub enum ProviderTransport {
     /// reference) (#105).
     #[serde(rename = "onedrive")]
     OneDrive(OneDriveTransport),
-    /// SFTP v3 over the pure-Rust SSH-2 client (password or Ed25519
-    /// publickey auth, fingerprint/`known_hosts` host-key checks) (#105).
+    /// SFTP v3 over the pure-Rust SSH-2 client (password, publickey
+    /// Ed25519/ECDSA/RSA, or keyboard-interactive auth; fingerprint/
+    /// `known_hosts` host-key checks) (#105).
     #[serde(rename = "sftp")]
     Sftp(SftpTransport),
 }

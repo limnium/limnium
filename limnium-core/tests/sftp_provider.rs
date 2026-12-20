@@ -1,8 +1,11 @@
 //! SFTP provider backend tests (#105): SSH/SFTP transport against the
-//! local loopback mock SSH/SFTP server — CRUD/ranges/listing, password
-//! and Ed25519 publickey auth, host-key verification failure, credential
-//! redaction, bootstrap/test probes, cloud sync with resume + restore,
-//! router placement/routing, and WORM refusal.
+//! local loopback mock SSH/SFTP server — CRUD/ranges/listing, cipher and
+//! host-key negotiation (AES-CTR/GCM; Ed25519/ECDSA/RSA), password,
+//! publickey (Ed25519/ECDSA/RSA, encrypted and unencrypted), and
+//! keyboard-interactive auth, hashed known_hosts, atomic overwrite
+//! extensions, host-key verification failure, credential redaction,
+//! bootstrap/test probes, cloud sync with resume + restore, router
+//! placement/routing, and WORM refusal.
 
 mod common;
 
@@ -10,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
-use common::MockSftp;
+use common::{MockHostKey, MockSftp, MockSftpConfig};
 use limnium_core::cloud::{
     bootstrap_provider, cloud_sync, test_provider_endpoint, CloudSyncOptions,
 };
@@ -24,6 +27,22 @@ use limnium_core::{SnapshotOptions, Vault, VaultError};
 
 const TEST_KEY_PEM: &str = include_str!("fixtures/ssh/id_ed25519_test");
 const TEST_KEY_PUB: &str = include_str!("fixtures/ssh/id_ed25519_test.pub");
+const ECDSA_P256_KEY_PEM: &str = include_str!("fixtures/ssh/id_ecdsa_p256_test");
+const ECDSA_P256_PUB: &str = include_str!("fixtures/ssh/id_ecdsa_p256_test.pub");
+const ECDSA_P256_ENC_PEM: &str = include_str!("fixtures/ssh/id_ecdsa_p256_encrypted_test");
+const ECDSA_P384_KEY_PEM: &str = include_str!("fixtures/ssh/id_ecdsa_p384_test");
+const ECDSA_P384_PUB: &str = include_str!("fixtures/ssh/id_ecdsa_p384_test.pub");
+const RSA_KEY_PEM: &str = include_str!("fixtures/ssh/id_rsa_test");
+const RSA_PUB: &str = include_str!("fixtures/ssh/id_rsa_test.pub");
+const RSA_ENC_PEM: &str = include_str!("fixtures/ssh/id_rsa_encrypted_test");
+const KEY_PASSPHRASE: &str = "limnium-test-passphrase";
+
+fn fixture_pub_blob(text: &str) -> Vec<u8> {
+    let encoded = text.split_whitespace().nth(1).expect("pub blob");
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("pub blob base64")
+}
 
 struct WorkDir(PathBuf);
 
@@ -837,4 +856,432 @@ fn sftp_place_replicas_writes_slab_objects() {
             "missing replica locator for {name}: {locators:?}"
         );
     }
+}
+
+#[test]
+fn sftp_cipher_negotiation_aes256_ctr_and_aes_gcm() {
+    let work = WorkDir::new("ciphers");
+    for (index, cipher) in [
+        "aes256-ctr",
+        "aes128-gcm@openssh.com",
+        "aes256-gcm@openssh.com",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let root = work.path().join(format!("remote-{index}"));
+        std::fs::create_dir_all(&root).expect("remote root");
+        let password = format!("cipher-password-{index}");
+        let pass_env = format!("LIMNIUM_TEST_SFTP_CIPHER_PASS_{index}");
+        std::env::set_var(&pass_env, &password);
+        let config = MockSftpConfig {
+            password: Some(password),
+            ciphers: vec![(*cipher).to_string()],
+            ..MockSftpConfig::default()
+        };
+        let mock = MockSftp::start_with_config(root.clone(), config);
+        let transport = base_password_transport(&mock, "slabs/", &pass_env);
+        let client = SftpClient::from_transport(&transport).expect("client");
+        client.ensure_root().expect("ensure root");
+        let payload = noise(70_000, index as u64 + 5);
+        client.put_object("c.bin", &payload).expect("put");
+        assert_eq!(
+            client.get_object("c.bin").expect("get"),
+            payload,
+            "cipher {cipher}"
+        );
+        client.put_object("c.bin", b"overwrite").expect("overwrite");
+        assert_eq!(
+            client.get_object("c.bin").expect("get overwrite"),
+            b"overwrite",
+            "cipher {cipher}"
+        );
+    }
+
+    // Client preference (GCM before CTR) governs the negotiated cipher on
+    // both directions; the mock selects by the same client-first rule so a
+    // mismatch would fail the handshake.
+    let root = work.path().join("preference");
+    std::fs::create_dir_all(&root).expect("remote root");
+    let pass_env = "LIMNIUM_TEST_SFTP_CIPHER_PREF_PASS";
+    std::env::set_var(pass_env, "pref-password");
+    let config = MockSftpConfig {
+        password: Some("pref-password".to_string()),
+        ciphers: vec![
+            "aes128-ctr".to_string(),
+            "aes256-gcm@openssh.com".to_string(),
+        ],
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root.clone(), config);
+    let transport = base_password_transport(&mock, "slabs/", pass_env);
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    client.put_object("pref.bin", b"preference").expect("put");
+    assert_eq!(client.get_object("pref.bin").expect("get"), b"preference");
+}
+
+#[test]
+fn sftp_host_keys_ecdsa_rsa_fingerprint_and_hashed_known_hosts() {
+    let work = WorkDir::new("hostkeys");
+    for (index, kind) in [
+        MockHostKey::EcdsaP256,
+        MockHostKey::EcdsaP384,
+        MockHostKey::Rsa,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let root = work.path().join(format!("remote-{index}"));
+        std::fs::create_dir_all(&root).expect("remote root");
+        let password = format!("hostkey-password-{index}");
+        let pass_env = format!("LIMNIUM_TEST_SFTP_HOSTKEY_PASS_{index}");
+        std::env::set_var(&pass_env, &password);
+        let config = MockSftpConfig {
+            password: Some(password),
+            host_key: kind,
+            ..MockSftpConfig::default()
+        };
+        let mock = MockSftp::start_with_config(root.clone(), config);
+        let transport = base_password_transport(&mock, "slabs/", &pass_env);
+        let client = SftpClient::from_transport(&transport).expect("client");
+        client.ensure_root().expect("ensure root");
+        client.put_object("hk.bin", b"hostkey").expect("put");
+        assert_eq!(
+            client.get_object("hk.bin").expect("get"),
+            b"hostkey",
+            "{kind:?}"
+        );
+
+        // Plain known_hosts line for the negotiated key type.
+        let known_hosts = work.path().join(format!("known_hosts_{index}"));
+        std::fs::write(&known_hosts, format!("{}\n", mock.known_hosts_line()))
+            .expect("known_hosts");
+        let mut via_hosts = transport.clone();
+        via_hosts.host_key_fingerprint = None;
+        via_hosts.known_hosts_ref = Some(format!("file:{}", known_hosts.display()));
+        let hosts_client = SftpClient::from_transport(&via_hosts).expect("client");
+        assert_eq!(
+            hosts_client
+                .get_object("hk.bin")
+                .expect("get via known_hosts"),
+            b"hostkey",
+            "{kind:?}"
+        );
+
+        // Hashed known_hosts (`|1|salt|hash`) entry.
+        let hashed = work.path().join(format!("hashed_known_hosts_{index}"));
+        std::fs::write(
+            &hashed,
+            format!("{}\n", mock.hashed_known_hosts_line(&[0x5au8; 20])),
+        )
+        .expect("hashed known_hosts");
+        let mut via_hashed = transport.clone();
+        via_hashed.host_key_fingerprint = None;
+        via_hashed.known_hosts_ref = Some(format!("file:{}", hashed.display()));
+        let hashed_client = SftpClient::from_transport(&via_hashed).expect("client");
+        assert_eq!(
+            hashed_client.get_object("hk.bin").expect("get via hashed"),
+            b"hostkey",
+            "{kind:?}"
+        );
+    }
+
+    // RSA host keys negotiate rsa-sha2-256 explicitly when offered alone.
+    let root = work.path().join("rsa256");
+    std::fs::create_dir_all(&root).expect("remote root");
+    let pass_env = "LIMNIUM_TEST_SFTP_HOSTKEY_RSA256_PASS";
+    std::env::set_var(pass_env, "rsa256-password");
+    let config = MockSftpConfig {
+        password: Some("rsa256-password".to_string()),
+        host_key: MockHostKey::Rsa,
+        host_key_algorithms: vec!["rsa-sha2-256".to_string()],
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root.clone(), config);
+    let transport = base_password_transport(&mock, "slabs/", pass_env);
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    assert_eq!(
+        client.list_objects("").expect("list").len(),
+        0,
+        "rsa-sha2-256 host key accepted"
+    );
+}
+
+fn run_publickey_case(
+    work: &Path,
+    name: &str,
+    key_pem: &str,
+    pub_text: &str,
+    passphrase: Option<&str>,
+    server_sig_algs: Option<Vec<&str>>,
+    expected_algorithm: &str,
+) {
+    let root = work.join(format!("remote-{name}"));
+    std::fs::create_dir_all(&root).expect("remote root");
+    let config = MockSftpConfig {
+        authorized_blobs: vec![fixture_pub_blob(pub_text)],
+        server_sig_algs: server_sig_algs.map(|algs| algs.into_iter().map(str::to_string).collect()),
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root.clone(), config);
+    let key_path = work.join(format!("key-{name}"));
+    std::fs::write(&key_path, key_pem).expect("write key");
+    let mut transport = SftpTransport::new(mock.host(), "backup");
+    transport.port = mock.port();
+    transport.prefix = "slabs/".to_string();
+    transport.key_ref = Some(format!("file:{}", key_path.display()));
+    if let Some(passphrase) = passphrase {
+        let env = format!(
+            "LIMNIUM_TEST_SFTP_KEY_PASS_{}",
+            name.to_ascii_uppercase().replace('-', "_")
+        );
+        std::env::set_var(&env, passphrase);
+        transport.key_passphrase_ref = Some(format!("env:{env}"));
+    }
+    transport.host_key_fingerprint = Some(mock.host_key_fingerprint().to_string());
+    transport.timeout_ms = 5_000;
+    transport.retry_delay_ms = 1;
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    client.put_object("pk.bin", b"publickey").expect("put");
+    assert_eq!(
+        client.get_object("pk.bin").expect("get"),
+        b"publickey",
+        "{name}"
+    );
+    assert!(
+        mock.auth_method_count("publickey") >= 1,
+        "{name}: publickey auth used"
+    );
+    assert!(
+        mock.auth_algorithm_count(expected_algorithm) >= 1,
+        "{name}: expected {expected_algorithm} signature, got {:?}",
+        mock.auth_algorithm_count(expected_algorithm)
+    );
+}
+
+#[test]
+fn sftp_publickey_auth_ecdsa_rsa_encrypted_and_server_sig_algs() {
+    let work = WorkDir::new("pubkey");
+    run_publickey_case(
+        work.path(),
+        "ecdsa-p256",
+        ECDSA_P256_KEY_PEM,
+        ECDSA_P256_PUB,
+        None,
+        None,
+        "ecdsa-sha2-nistp256",
+    );
+    run_publickey_case(
+        work.path(),
+        "ecdsa-p384",
+        ECDSA_P384_KEY_PEM,
+        ECDSA_P384_PUB,
+        None,
+        None,
+        "ecdsa-sha2-nistp384",
+    );
+    run_publickey_case(
+        work.path(),
+        "ecdsa-p256-enc",
+        ECDSA_P256_ENC_PEM,
+        ECDSA_P256_PUB,
+        Some(KEY_PASSPHRASE),
+        None,
+        "ecdsa-sha2-nistp256",
+    );
+    run_publickey_case(
+        work.path(),
+        "rsa-sha2-512",
+        RSA_KEY_PEM,
+        RSA_PUB,
+        None,
+        Some(vec!["rsa-sha2-512", "rsa-sha2-256"]),
+        "rsa-sha2-512",
+    );
+    run_publickey_case(
+        work.path(),
+        "rsa-sha2-256",
+        RSA_KEY_PEM,
+        RSA_PUB,
+        None,
+        Some(vec!["rsa-sha2-256"]),
+        "rsa-sha2-256",
+    );
+    run_publickey_case(
+        work.path(),
+        "rsa-default",
+        RSA_KEY_PEM,
+        RSA_PUB,
+        None,
+        None,
+        "rsa-sha2-256",
+    );
+    run_publickey_case(
+        work.path(),
+        "rsa-encrypted",
+        RSA_ENC_PEM,
+        RSA_PUB,
+        Some(KEY_PASSPHRASE),
+        None,
+        "rsa-sha2-256",
+    );
+
+    // A server that advertises only legacy ssh-rsa (no rsa-sha2-*) is
+    // refused before an RSA publickey request is sent.
+    let root = work.path().join("remote-refuse");
+    std::fs::create_dir_all(&root).expect("remote root");
+    let config = MockSftpConfig {
+        authorized_blobs: vec![fixture_pub_blob(RSA_PUB)],
+        server_sig_algs: Some(vec!["ssh-ed25519".to_string(), "ssh-rsa".to_string()]),
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root, config);
+    let key_path = work.path().join("key-refuse");
+    std::fs::write(&key_path, RSA_KEY_PEM).expect("write key");
+    let mut transport = SftpTransport::new(mock.host(), "backup");
+    transport.port = mock.port();
+    transport.key_ref = Some(format!("file:{}", key_path.display()));
+    transport.host_key_fingerprint = Some(mock.host_key_fingerprint().to_string());
+    transport.timeout_ms = 5_000;
+    transport.retry_delay_ms = 1;
+    let client = SftpClient::from_transport(&transport).expect("client");
+    let error = client
+        .list_objects("")
+        .expect_err("legacy RSA refused")
+        .to_string();
+    assert!(error.contains("rsa-sha2"), "{error}");
+    assert!(
+        mock.auth_algorithm_count("ssh-rsa") == 0,
+        "no legacy ssh-rsa auth was sent"
+    );
+}
+
+#[test]
+fn sftp_keyboard_interactive_auth_answers_every_prompt() {
+    let work = WorkDir::new("kbdint");
+    let root = work.path().join("remote");
+    std::fs::create_dir_all(&root).expect("remote root");
+    let pass_env = "LIMNIUM_TEST_SFTP_KBD_PASS";
+    std::env::set_var(pass_env, "kbd-password");
+    let config = MockSftpConfig {
+        password: Some("kbd-password".to_string()),
+        password_auth_enabled: false,
+        keyboard_interactive: true,
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root.clone(), config);
+    let transport = base_password_transport(&mock, "slabs/", pass_env);
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    client.put_object("kbd.bin", b"interactive").expect("put");
+    assert_eq!(client.get_object("kbd.bin").expect("get"), b"interactive");
+    assert!(
+        mock.auth_method_count("password") >= 1,
+        "password auth was attempted before falling back"
+    );
+    assert!(
+        mock.auth_method_count("keyboard-interactive") >= 1,
+        "keyboard-interactive auth was used"
+    );
+
+    // Wrong answers fail without leaking the configured secret.
+    let wrong_env = "LIMNIUM_TEST_SFTP_KBD_WRONG_PASS";
+    let wrong_value = "kbd-WRONG-secret-value";
+    std::env::set_var(wrong_env, wrong_value);
+    let mut wrong = transport.clone();
+    wrong.password_ref = Some(format!("env:{wrong_env}"));
+    let wrong_client = SftpClient::from_transport(&wrong).expect("client");
+    let error = wrong_client
+        .list_objects("")
+        .expect_err("wrong password")
+        .to_string();
+    assert!(error.contains("authentication"), "{error}");
+    assert!(!error.contains(wrong_value), "{error}");
+    assert!(!error.contains("kbd-password"), "{error}");
+}
+
+#[test]
+fn sftp_atomic_overwrite_posix_rename_fsync_and_fallback() {
+    let work = WorkDir::new("atomic");
+    let root = work.path().join("remote");
+    std::fs::create_dir_all(&root).expect("remote root");
+    let pass_env = "LIMNIUM_TEST_SFTP_ATOMIC_PASS";
+    std::env::set_var(pass_env, "atomic-password");
+    let mock = MockSftp::start_with_password(root.clone(), "atomic-password");
+    let transport = base_password_transport(&mock, "slabs/", pass_env);
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    client
+        .put_object("atomic.bin", b"first")
+        .expect("put first");
+    client
+        .put_object("atomic.bin", b"second version")
+        .expect("put second");
+    assert_eq!(
+        client.get_object("atomic.bin").expect("get"),
+        b"second version"
+    );
+    assert!(
+        mock.operation_count("EXTENDED") >= 4,
+        "fsync + posix-rename extended requests: {}",
+        mock.operation_count("EXTENDED")
+    );
+    let temp_entries: Vec<String> = std::fs::read_dir(root.join("slabs"))
+        .expect("read root")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".limnium-tmp-"))
+        .collect();
+    assert!(
+        temp_entries.is_empty(),
+        "no temp uploads left: {temp_entries:?}"
+    );
+
+    // Stale temp files are not returned by deterministic listings.
+    std::fs::write(root.join("slabs/.limnium-tmp-ghost"), b"ghost").expect("ghost temp");
+    let listed = client.list_objects("").expect("list");
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].name, "atomic.bin");
+
+    // Servers without posix-rename@openssh.com fall back to RENAME (with a
+    // remove of an existing destination), still leaving no temp behind.
+    let root2 = work.path().join("remote-fallback");
+    std::fs::create_dir_all(&root2).expect("remote root");
+    let pass_env2 = "LIMNIUM_TEST_SFTP_ATOMIC_FALLBACK_PASS";
+    std::env::set_var(pass_env2, "fallback-password");
+    let config = MockSftpConfig {
+        password: Some("fallback-password".to_string()),
+        sftp_extensions: false,
+        ..MockSftpConfig::default()
+    };
+    let mock2 = MockSftp::start_with_config(root2.clone(), config);
+    let transport2 = base_password_transport(&mock2, "slabs/", pass_env2);
+    let client2 = SftpClient::from_transport(&transport2).expect("client");
+    client2.ensure_root().expect("ensure root");
+    client2.put_object("fb.bin", b"v1").expect("put v1");
+    client2.put_object("fb.bin", b"v2").expect("put v2");
+    assert_eq!(client2.get_object("fb.bin").expect("get"), b"v2");
+    assert!(
+        mock2.operation_count("RENAME") >= 2,
+        "legacy RENAME used: {}",
+        mock2.operation_count("RENAME")
+    );
+    assert_eq!(
+        mock2.operation_count("EXTENDED"),
+        0,
+        "no EXTENDED packets when the server advertises none"
+    );
+    let temp_entries: Vec<String> = std::fs::read_dir(root2.join("slabs"))
+        .expect("read root")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".limnium-tmp-"))
+        .collect();
+    assert!(
+        temp_entries.is_empty(),
+        "no temp uploads left: {temp_entries:?}"
+    );
 }

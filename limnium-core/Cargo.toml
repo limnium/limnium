@@ -117,6 +117,21 @@ ctr = "0.9"
 ed25519-dalek = "3.0"
 base64 = "0.22"
 bcrypt-pbkdf = "0.10"
+# Wave-16 SSH-2 expansion (#105). Pure Rust, no C/assembly, licenses
+# MIT OR Apache-2.0; every crate is already present in Cargo.lock via
+# the rustls-rustcrypto TLS stack or the SSH tree above:
+# - aes-gcm 0.11: aes128-gcm@openssh.com / aes256-gcm@openssh.com AEAD
+#   ciphers (RFC 5647); features unify with rustls-rustcrypto.
+# - p256/p384 0.14 + ecdsa 0.17: ECDSA P-256/P-384 host and user keys
+#   (RFC 5656); features unify with rustls-rustcrypto.
+# - rsa 0.10: RSA host and user keys with SHA-256/SHA-512 PKCS#1 v1.5
+#   signatures (RFC 8332); `getrandom` enables signing blinding.
+# - sha1 0.10: HMAC-SHA1 for hashed known_hosts lookups (`|1|...`).
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15", "getrandom"] }
+sha1 = "0.10"
 
 # Restore-side xattr materialization (#19, #23). `xattr` is
 # MIT/Apache-2.0, pure Rust, Unix-only; non-Unix targets report host

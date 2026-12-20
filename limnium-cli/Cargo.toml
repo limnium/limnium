@@ -50,6 +50,13 @@ ed25519-dalek = "3.0"
 hmac = "0.12"
 sha2 = "0.10"
 x25519-dalek.workspace = true
+# Test-only: the shared mock server exercises the wave-16 SSH
+# algorithms (AES-GCM, ECDSA, RSA, hashed known_hosts).
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15", "getrandom"] }
+sha1 = "0.10"
 
 [lints]
 workspace = true

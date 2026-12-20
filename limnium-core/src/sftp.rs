@@ -3,15 +3,20 @@
 //!
 //! Credentials are `env:VAR` / `file:PATH` references stored in
 //! `providers.json` (never raw secrets) and resolve only when a
-//! connection is opened. Host keys are verified against a configured
-//! SHA-256 fingerprint and/or `known_hosts` reference; verification fails
-//! closed (there is no trust-on-first-use mode).
+//! connection is opened. Host keys (`ssh-ed25519`, ECDSA P-256/P-384, or
+//! RSA SHA-2) are verified against a configured SHA-256 fingerprint
+//! and/or `known_hosts` reference (plain, hashed, wildcard, negated, or
+//! `@revoked`); verification fails closed (there is no
+//! trust-on-first-use mode).
 //!
-//! Supported SFTP v3 operations: `INIT`/`VERSION`, `REALPATH`, `OPEN`,
-//! `READ`, `WRITE`, `CLOSE`, `STAT`/`LSTAT`, `OPENDIR`/`READDIR`/
-//! `CLOSE`, `REMOVE`, `MKDIR`, and `RENAME`. Paths are POSIX paths
-//! rooted at the configured remote `prefix`; object names stay flat and
-//! traversal (`..`) is rejected.
+//! Supported SFTP v3 operations: `INIT`/`VERSION` (with extension
+//! parsing), `REALPATH`, `OPEN`, `READ`, `WRITE`, `CLOSE`, `STAT`/
+//! `LSTAT`, `OPENDIR`/`READDIR`/`CLOSE`, `REMOVE`, `MKDIR`, `RMDIR`,
+//! and `RENAME`. PUTs are written to a hidden `.limnium-tmp-*` sibling
+//! and committed with `posix-rename@openssh.com` (atomic overwrite) when
+//! advertised, falling back to v3 `RENAME`; `fsync@openssh.com` is used
+//! when advertised. Paths are POSIX paths rooted at the configured remote
+//! `prefix`; object names stay flat and traversal (`..`) is rejected.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -57,6 +62,13 @@ const FXP_HANDLE: u8 = 102;
 const FXP_DATA: u8 = 103;
 const FXP_NAME: u8 = 104;
 const FXP_ATTRS: u8 = 105;
+const FXP_EXTENDED: u8 = 200;
+const FXP_EXTENDED_REPLY: u8 = 201;
+
+/// Prefix for temporary upload objects (hidden from listings).
+pub const TEMP_OBJECT_PREFIX: &str = ".limnium-tmp-";
+const POSIX_RENAME_EXTENSION: &str = "posix-rename@openssh.com";
+const FSYNC_EXTENSION: &str = "fsync@openssh.com";
 
 const FXF_READ: u32 = 0x0000_0001;
 const FXF_WRITE: u32 = 0x0000_0002;
@@ -88,7 +100,9 @@ pub struct SftpTransport {
     /// secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_ref: Option<String>,
-    /// Ed25519 OpenSSH private key reference (`env:VAR` or `file:PATH`).
+    /// OpenSSH private key reference (`env:VAR` or `file:PATH`):
+    /// `ssh-ed25519`, `ecdsa-sha2-nistp256`/`nistp384`, or `ssh-rsa`
+    /// (SHA-2 signatures), optionally bcrypt-passphrase encrypted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_ref: Option<String>,
     /// Passphrase reference for an encrypted private key (`env:VAR` or
@@ -100,10 +114,13 @@ pub struct SftpTransport {
     #[serde(default)]
     pub prefix: String,
     /// Expected host key fingerprint (`SHA256:<base64>` of the host key
-    /// blob). Required unless `known_hosts_ref` is configured.
+    /// blob, for any supported key type). Required unless
+    /// `known_hosts_ref` is configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_key_fingerprint: Option<String>,
-    /// `known_hosts` entry reference (`env:VAR` or `file:PATH`).
+    /// `known_hosts` entry reference (`env:VAR` or `file:PATH`; plain,
+    /// hashed `|1|...`, wildcard, negated, and `@revoked` entries are
+    /// supported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known_hosts_ref: Option<String>,
     /// Connect/read/write timeout in milliseconds.
@@ -236,6 +253,17 @@ fn valid_remote_path(path: &str) -> bool {
 
 fn valid_object_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
+}
+
+fn temp_object_name(name: &str) -> String {
+    format!("{TEMP_OBJECT_PREFIX}{name}")
+}
+
+fn extension_fallback(error: &SftpError) -> bool {
+    matches!(
+        error,
+        SftpError::Status { code: 8, .. } | SftpError::Protocol(_)
+    )
 }
 
 /// SFTP client errors (never carry credentials or raw secrets).
@@ -535,6 +563,7 @@ fn parse_name_entries(body: &[u8]) -> Result<Vec<(String, SftpAttrs)>, SftpError
 struct SftpSession {
     connection: SshConnection,
     next_request_id: u32,
+    extensions: BTreeMap<String, String>,
 }
 
 impl SftpSession {
@@ -543,6 +572,7 @@ impl SftpSession {
         let mut session = Self {
             connection,
             next_request_id: 1,
+            extensions: BTreeMap::new(),
         };
         let mut body = WireWriter::new();
         body.u32(SFTP_VERSION);
@@ -561,7 +591,19 @@ impl SftpSession {
                 "server speaks SFTP version {version}; version {SFTP_VERSION} is required"
             )));
         }
+        while !reader.is_empty() {
+            let name = reader.name().map_err(wire)?.to_string();
+            let data = reader.string().map_err(wire)?;
+            let data = String::from_utf8_lossy(data).into_owned();
+            if session.extensions.len() < 64 {
+                session.extensions.insert(name, data);
+            }
+        }
         Ok(session)
+    }
+
+    fn has_extension(&self, name: &str) -> bool {
+        self.extensions.contains_key(name)
     }
 
     fn read_packet(&mut self) -> Result<(u8, Vec<u8>), SftpError> {
@@ -608,7 +650,7 @@ impl SftpSession {
         let (kind, payload) = self.read_packet()?;
         if !matches!(
             kind,
-            FXP_STATUS | FXP_HANDLE | FXP_DATA | FXP_NAME | FXP_ATTRS
+            FXP_STATUS | FXP_HANDLE | FXP_DATA | FXP_NAME | FXP_ATTRS | FXP_EXTENDED_REPLY
         ) {
             return Err(SftpError::Protocol(format!(
                 "unexpected SFTP response packet type {kind}"
@@ -853,14 +895,43 @@ impl SftpSession {
         self.expect_status(id)
     }
 
-    fn put_object(
+    fn extended_request(
         &mut self,
-        transport: &SftpTransport,
-        name: &str,
-        bytes: &[u8],
+        request: &str,
+        build: impl FnOnce(&mut WireWriter),
     ) -> Result<(), SftpError> {
-        let path = transport.full_path(name);
-        let handle = self.open_file(&path, FXF_WRITE | FXF_CREAT | FXF_TRUNC)?;
+        let id = self.request(FXP_EXTENDED, |writer| {
+            writer.name(request);
+            build(writer);
+        })?;
+        let (kind, payload) = self.wait_response(id)?;
+        match kind {
+            FXP_STATUS => require_ok(&payload),
+            FXP_EXTENDED_REPLY => Ok(()),
+            other => Err(SftpError::Protocol(format!(
+                "unexpected EXTENDED response type {other} for {request}"
+            ))),
+        }
+    }
+
+    fn extended_posix_rename(&mut self, old: &str, new: &str) -> Result<(), SftpError> {
+        if !valid_remote_path(old) || !valid_remote_path(new) {
+            return Err(SftpError::Config(format!(
+                "invalid SFTP rename paths `{old}` -> `{new}`"
+            )));
+        }
+        self.extended_request(POSIX_RENAME_EXTENSION, |writer| {
+            writer.string(old.as_bytes());
+            writer.string(new.as_bytes());
+        })
+    }
+
+    fn extended_fsync(&mut self, handle: &[u8]) -> Result<(), SftpError> {
+        self.extended_request(FSYNC_EXTENSION, |writer| writer.string(handle))
+    }
+
+    fn write_temp_object(&mut self, path: &str, bytes: &[u8]) -> Result<(), SftpError> {
+        let handle = self.open_file(path, FXF_WRITE | FXF_CREAT | FXF_TRUNC)?;
         let mut outcome = Ok(());
         for (index, chunk) in bytes.chunks(IO_CHUNK).enumerate() {
             let offset = u64::try_from(index)
@@ -871,16 +942,63 @@ impl SftpSession {
                 break;
             }
         }
+        if outcome.is_ok() && self.has_extension(FSYNC_EXTENSION) {
+            if let Err(error) = self.extended_fsync(&handle) {
+                outcome = Err(error);
+            }
+        }
         let close_result = self.close_handle(&handle);
         if outcome.is_ok() {
             outcome = close_result;
         }
-        if outcome.is_err() {
-            // Do not leave a truncated/partial target behind for resume to
-            // mistake for a completed upload.
-            let _ = self.remove(&path);
-        }
         outcome
+    }
+
+    fn commit_temp_object(&mut self, temp_path: &str, path: &str) -> Result<(), SftpError> {
+        if self.has_extension(POSIX_RENAME_EXTENSION) {
+            match self.extended_posix_rename(temp_path, path) {
+                Ok(()) => return Ok(()),
+                Err(error) if extension_fallback(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        match self.rename(temp_path, path) {
+            Ok(()) => Ok(()),
+            Err(first_error) => {
+                // SFTP v3 RENAME refuses to overwrite an existing
+                // destination; only remove it when it is actually present.
+                match self.stat_path(path, false) {
+                    Ok(_) => {
+                        match self.remove(path) {
+                            Ok(()) | Err(SftpError::NotFound) => {}
+                            Err(_) => return Err(first_error),
+                        }
+                        self.rename(temp_path, path)
+                    }
+                    Err(_) => Err(first_error),
+                }
+            }
+        }
+    }
+
+    fn put_object(
+        &mut self,
+        transport: &SftpTransport,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(), SftpError> {
+        let path = transport.full_path(name);
+        let temp_path = transport.full_path(&temp_object_name(name));
+        if let Err(error) = self.write_temp_object(&temp_path, bytes) {
+            let _ = self.remove(&temp_path);
+            return Err(error);
+        }
+        let result = self.commit_temp_object(&temp_path, &path);
+        if result.is_err() {
+            // Never leave a temporary upload behind.
+            let _ = self.remove(&temp_path);
+        }
+        result
     }
 
     fn get_object(&mut self, transport: &SftpTransport, name: &str) -> Result<Vec<u8>, SftpError> {
@@ -969,7 +1087,7 @@ impl SftpSession {
             match self.read_dir(&handle) {
                 Ok(Some(batch)) => {
                     for (name, attrs) in batch {
-                        if !valid_object_name(&name) {
+                        if !valid_object_name(&name) || name.starts_with(TEMP_OBJECT_PREFIX) {
                             continue;
                         }
                         if !extra_prefix.is_empty() && !name.starts_with(extra_prefix) {
@@ -1158,7 +1276,9 @@ impl SftpClient {
         self.with_session(|session| session.ensure_directory_path(&self.transport.root_path()))
     }
 
-    /// Put a whole object (overwrites an existing file).
+    /// Put a whole object (atomically overwrites an existing file when
+    /// the server advertises `posix-rename@openssh.com`; otherwise writes
+    /// a temp file and replaces via v3 `RENAME`).
     pub fn put_object(&self, name: &str, bytes: &[u8]) -> Result<(), SftpError> {
         let _ = self.object_path(name)?;
         self.with_session(|session| session.put_object(&self.transport, name, bytes))
