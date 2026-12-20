@@ -135,6 +135,9 @@ pub struct MockSftpConfig {
     pub keyboard_interactive: bool,
     pub authorized_blobs: Vec<Vec<u8>>,
     pub host_key: MockHostKey,
+    /// Present the host key as an OpenSSH host certificate signed by
+    /// the mock CA (`mock_host_certificate_ca_blob`).
+    pub host_certificate: bool,
     pub host_key_algorithms: Vec<String>,
     pub ciphers: Vec<String>,
     pub macs: Vec<String>,
@@ -151,6 +154,7 @@ impl Default for MockSftpConfig {
             keyboard_interactive: false,
             authorized_blobs: Vec::new(),
             host_key: MockHostKey::Ed25519,
+            host_certificate: false,
             host_key_algorithms: Vec::new(),
             ciphers: vec!["aes128-ctr".to_string()],
             macs: vec!["hmac-sha2-256".to_string()],
@@ -166,6 +170,21 @@ impl MockSftpConfig {
         if !self.host_key_algorithms.is_empty() {
             return self.host_key_algorithms.clone();
         }
+        if self.host_certificate {
+            return match self.host_key {
+                MockHostKey::Ed25519 => vec!["ssh-ed25519-cert-v01@openssh.com".to_string()],
+                MockHostKey::EcdsaP256 => {
+                    vec!["ecdsa-sha2-nistp256-cert-v01@openssh.com".to_string()]
+                }
+                MockHostKey::EcdsaP384 => {
+                    vec!["ecdsa-sha2-nistp384-cert-v01@openssh.com".to_string()]
+                }
+                MockHostKey::Rsa => vec![
+                    "rsa-sha2-512-cert-v01@openssh.com".to_string(),
+                    "rsa-sha2-256-cert-v01@openssh.com".to_string(),
+                ],
+            };
+        }
         match self.host_key {
             MockHostKey::Ed25519 => vec!["ssh-ed25519".to_string()],
             MockHostKey::EcdsaP256 => vec!["ecdsa-sha2-nistp256".to_string()],
@@ -173,6 +192,62 @@ impl MockSftpConfig {
             MockHostKey::Rsa => vec!["rsa-sha2-512".to_string(), "rsa-sha2-256".to_string()],
         }
     }
+}
+
+/// CA public-key blob used by the mock server's host certificates; use
+/// it in `@cert-authority` known_hosts lines.
+#[must_use]
+pub fn mock_host_certificate_ca_blob() -> Vec<u8> {
+    let ca = SigningKey::from_bytes(&[MOCK_HOST_CERT_CA_SEED; 32]);
+    ed25519_public_blob(&ca.verifying_key().to_bytes())
+}
+
+const MOCK_HOST_CERT_CA_SEED: u8 = 0x77;
+
+/// Wrap a plain host-key blob in an `always:forever` host certificate
+/// signed by the mock CA, with `127.0.0.1` / `localhost` principals.
+fn certificate_blob_for_mock(plain_blob: &[u8]) -> MockResult<Vec<u8>> {
+    let mut reader = Reader::new(plain_blob);
+    let key_type = reader.name()?.to_string();
+    let key_fields = plain_blob
+        .get(4 + key_type.len()..)
+        .ok_or_else(|| "plain host key blob too short".to_string())?;
+    let cert_type = match key_type.as_str() {
+        "ssh-ed25519" => "ssh-ed25519-cert-v01@openssh.com",
+        "ecdsa-sha2-nistp256" => "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        "ecdsa-sha2-nistp384" => "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+        "ssh-rsa" => "ssh-rsa-cert-v01@openssh.com",
+        other => {
+            return Err(format!(
+                "unsupported mock certificate host key type {other}"
+            ))
+        }
+    };
+    let ca = SigningKey::from_bytes(&[MOCK_HOST_CERT_CA_SEED; 32]);
+    let ca_blob = ed25519_public_blob(&ca.verifying_key().to_bytes());
+    let mut cert = Writer::new();
+    cert.name(cert_type);
+    cert.string(&[0x42u8; 32]);
+    cert.bytes(key_fields);
+    cert.u64(7);
+    cert.u32(2);
+    cert.name("limnium-mock-host-cert");
+    let mut principals = Writer::new();
+    principals.name("127.0.0.1");
+    principals.name("localhost");
+    cert.string(&principals.0);
+    cert.u64(0);
+    cert.u64(u64::MAX);
+    cert.string(&[]);
+    cert.string(&[]);
+    cert.string(&[]);
+    cert.string(&ca_blob);
+    let signature: Signature = ca.sign(&cert.0);
+    let mut sig_blob = Writer::new();
+    sig_blob.name("ssh-ed25519");
+    sig_blob.string(&signature.to_bytes());
+    cert.string(&sig_blob.0);
+    Ok(cert.0)
 }
 
 enum MockHostKeyMaterial {
@@ -425,7 +500,17 @@ impl MockSftp {
 
     /// Start a mock server with an explicit algorithm/auth configuration.
     pub fn start_with_config(root: PathBuf, config: MockSftpConfig) -> Self {
-        let info = Arc::new(MockHostKeyInfo::for_kind(config.host_key).expect("mock host key"));
+        let mut info = MockHostKeyInfo::for_kind(config.host_key).expect("mock host key");
+        if config.host_certificate {
+            info.blob = certificate_blob_for_mock(&info.blob).expect("mock host certificate");
+            info.key_type = match config.host_key {
+                MockHostKey::Ed25519 => "ssh-ed25519-cert-v01@openssh.com",
+                MockHostKey::EcdsaP256 => "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+                MockHostKey::EcdsaP384 => "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+                MockHostKey::Rsa => "ssh-rsa-cert-v01@openssh.com",
+            };
+        }
+        let info = Arc::new(info);
         let blob = info.blob.clone();
         let key_type = info.key_type.to_string();
         let fingerprint = limnium_core::ssh::key_fingerprint(&blob);
@@ -1311,6 +1396,11 @@ fn sign_host_key(
     algorithm: &str,
     hash: &[u8; 32],
 ) -> MockResult<Vec<u8>> {
+    // Certificate host key algorithms sign with the certified key's
+    // plain signature algorithm.
+    let algorithm = algorithm
+        .strip_suffix("-cert-v01@openssh.com")
+        .unwrap_or(algorithm);
     let mut writer = Writer::new();
     match material {
         MockHostKeyMaterial::Ed25519(signing) => {

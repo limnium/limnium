@@ -7,11 +7,13 @@
 //!   `curve25519-sha256@libssh.org` alias) with RFC 8308 `EXT_INFO` /
 //!   `server-sig-algs` tolerance.
 //! - Host keys: `ssh-ed25519`, `ecdsa-sha2-nistp256`,
-//!   `ecdsa-sha2-nistp384`, `rsa-sha2-512`, `rsa-sha2-256`, verified
-//!   against a configured SHA-256 fingerprint and/or `known_hosts`
-//!   reference (plain, negated, `@revoked`, wildcard, and hashed
-//!   `|1|salt|hash` entries) — fail closed, no TOFU. Legacy `ssh-rsa`
-//!   (SHA-1) signatures are refused.
+//!   `ecdsa-sha2-nistp384`, `rsa-sha2-512`, `rsa-sha2-256`, and OpenSSH
+//!   host certificates (`*-cert-v01@openssh.com`: CA signature, host
+//!   type, validity window, and wildcard principals are checked),
+//!   verified against a configured SHA-256 fingerprint and/or
+//!   `known_hosts` reference (plain, negated, `@revoked`, wildcard,
+//!   hashed `|1|salt|hash`, and `@cert-authority` entries) — fail
+//!   closed, no TOFU. Legacy `ssh-rsa` (SHA-1) signatures are refused.
 //! - Ciphers/MAC: `chacha20-poly1305@openssh.com` (OpenSSH's
 //!   two-key `ChaCha20` + `Poly1305` construction, no separate MAC),
 //!   `aes256-gcm@openssh.com` and `aes128-gcm@openssh.com` (RFC 5647
@@ -81,13 +83,23 @@ pub const KEX_ALGORITHM: &str = "curve25519-sha256";
 pub const KEX_ALGORITHM_LEGACY: &str = "curve25519-sha256@libssh.org";
 /// Host-key algorithm name (Ed25519).
 pub const HOST_KEY_ALGORITHM: &str = "ssh-ed25519";
-/// Host-key algorithms offered, in preference order.
+/// Host-key algorithms offered (plain keys), in preference order.
 pub const HOST_KEY_ALGORITHMS: &[&str] = &[
     "ssh-ed25519",
     "ecdsa-sha2-nistp256",
     "ecdsa-sha2-nistp384",
     "rsa-sha2-512",
     "rsa-sha2-256",
+];
+/// OpenSSH host-certificate key algorithms offered (in preference
+/// order); verified against a trusted `@cert-authority` key in
+/// `known_hosts` (or a pinned certificate fingerprint).
+pub const HOST_KEY_CERT_ALGORITHMS: &[&str] = &[
+    "ssh-ed25519-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+    "rsa-sha2-512-cert-v01@openssh.com",
+    "rsa-sha2-256-cert-v01@openssh.com",
 ];
 /// Cipher algorithm name (retained for API compatibility).
 pub const CIPHER_ALGORITHM: &str = "aes128-ctr";
@@ -829,6 +841,8 @@ fn fingerprint_bytes(blob: &[u8]) -> [u8; 32] {
 struct KnownHosts {
     keys: Vec<Vec<u8>>,
     revoked: Vec<Vec<u8>>,
+    /// `@cert-authority` CA public-key blobs trusted for this host.
+    cert_authorities: Vec<Vec<u8>>,
 }
 
 struct HostKeyPolicy {
@@ -893,6 +907,71 @@ impl HostKeyPolicy {
             }
         }
         Ok(())
+    }
+
+    /// Verify a host certificate: optional pinned fingerprint, CA
+    /// signature, host type, validity window, principal (wildcard)
+    /// match, and a trusted `@cert-authority` in `known_hosts`.
+    fn verify_certificate(
+        &self,
+        certificate: &HostCertificate,
+        blob: &[u8],
+        now: u64,
+    ) -> Result<(), SshError> {
+        if let Some(expected) = &self.fingerprint {
+            let actual = fingerprint_bytes(blob);
+            if actual != *expected {
+                return Err(SshError::HostKey(format!(
+                    "host certificate fingerprint mismatch for {}:{} (expected {}, got {})",
+                    self.host,
+                    self.port,
+                    key_fingerprint_of(expected),
+                    key_fingerprint(blob)
+                )));
+            }
+        }
+        certificate.verify(blob, &self.host, now)?;
+        if let Some(known_hosts) = &self.known_hosts {
+            if known_hosts.revoked.iter().any(|entry| entry == blob) {
+                return Err(SshError::HostKey(format!(
+                    "host key for {}:{} is marked @revoked in known_hosts",
+                    self.host, self.port
+                )));
+            }
+            if !known_hosts
+                .cert_authorities
+                .iter()
+                .any(|authority| authority == &certificate.signature_key_blob)
+            {
+                return Err(SshError::HostKey(format!(
+                    "host certificate for {}:{} is not signed by a @cert-authority in known_hosts",
+                    self.host, self.port
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Host-key algorithms offered in KEXINIT: certificate algorithms
+    /// first when a `@cert-authority` entry is configured for this host
+    /// (so a server offering both uses its certificate), otherwise
+    /// plain host keys first with certificate algorithms appended so
+    /// certificate-only servers are still reachable.
+    fn host_key_algorithms(&self) -> Vec<&'static str> {
+        let has_cert_authority = self
+            .known_hosts
+            .as_ref()
+            .is_some_and(|known| !known.cert_authorities.is_empty());
+        let mut algorithms =
+            Vec::with_capacity(HOST_KEY_ALGORITHMS.len() + HOST_KEY_CERT_ALGORITHMS.len());
+        if has_cert_authority {
+            algorithms.extend_from_slice(HOST_KEY_CERT_ALGORITHMS);
+            algorithms.extend_from_slice(HOST_KEY_ALGORITHMS);
+        } else {
+            algorithms.extend_from_slice(HOST_KEY_ALGORITHMS);
+            algorithms.extend_from_slice(HOST_KEY_CERT_ALGORITHMS);
+        }
+        algorithms
     }
 }
 
@@ -1088,6 +1167,7 @@ fn parse_known_hosts(text: &str, host: &str, port: u16) -> Result<KnownHosts, Ss
     let candidates = known_host_candidates(host, port);
     let mut keys = Vec::new();
     let mut revoked = Vec::new();
+    let mut cert_authorities = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -1097,15 +1177,14 @@ fn parse_known_hosts(text: &str, host: &str, port: u16) -> Result<KnownHosts, Ss
         if fields.len() < 3 {
             continue;
         }
-        let (offset, is_revoked) = if fields[0].starts_with('@') {
+        let (offset, marker) = if fields[0].starts_with('@') {
             match fields[0] {
-                "@revoked" => (1usize, true),
-                // OpenSSH certificates are not supported; ignore CA and
-                // unknown marker lines.
+                "@revoked" => (1usize, KnownHostsMarker::Revoked),
+                "@cert-authority" => (1usize, KnownHostsMarker::CertAuthority),
                 _ => continue,
             }
         } else {
-            (0usize, false)
+            (0usize, KnownHostsMarker::Plain)
         };
         if fields.len() < offset + 3 {
             continue;
@@ -1124,18 +1203,29 @@ fn parse_known_hosts(text: &str, host: &str, port: u16) -> Result<KnownHosts, Ss
         }
         let blob = decode_known_hosts_base64(key_data, host, port)?;
         validate_known_hosts_blob(key_type, &blob, host, port)?;
-        if is_revoked {
-            revoked.push(blob);
-        } else {
-            keys.push(blob);
+        match marker {
+            KnownHostsMarker::Revoked => revoked.push(blob),
+            KnownHostsMarker::CertAuthority => cert_authorities.push(blob),
+            KnownHostsMarker::Plain => keys.push(blob),
         }
     }
-    if keys.is_empty() && revoked.is_empty() {
+    if keys.is_empty() && revoked.is_empty() && cert_authorities.is_empty() {
         return Err(SshError::HostKey(format!(
-            "known_hosts has no supported host key entry for {host}:{port}"
+            "known_hosts has no supported host key or @cert-authority entry for {host}:{port}"
         )));
     }
-    Ok(KnownHosts { keys, revoked })
+    Ok(KnownHosts {
+        keys,
+        revoked,
+        cert_authorities,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KnownHostsMarker {
+    Plain,
+    Revoked,
+    CertAuthority,
 }
 
 fn compute_mac(kind: MacKind, key: &[u8], seq: u32, packet: &[u8]) -> Result<Vec<u8>, SshError> {
@@ -1866,12 +1956,12 @@ fn split_name_list(value: &str) -> Vec<String> {
     value.split(',').map(str::to_string).collect()
 }
 
-fn build_client_kexinit() -> Result<Vec<u8>, SshError> {
+fn build_client_kexinit(host_key_algorithms: &[&str]) -> Result<Vec<u8>, SshError> {
     let mut cookie = [0u8; 16];
     getrandom::getrandom(&mut cookie)
         .map_err(|error| SshError::Transport(io::Error::other(error.to_string())))?;
     let kex = format!("{KEX_ALGORITHM},{KEX_ALGORITHM_LEGACY},ext-info-c");
-    let host_keys = HOST_KEY_ALGORITHMS.join(",");
+    let host_keys = host_key_algorithms.join(",");
     let ciphers = CIPHER_ALGORITHMS.join(",");
     let macs = MAC_ALGORITHMS.join(",");
     let mut writer = WireWriter::with_capacity(256);
@@ -2045,6 +2135,250 @@ enum HostKey {
     EcdsaP256(P256VerifyingKey),
     EcdsaP384(P384VerifyingKey),
     Rsa(rsa::PublicKey),
+    Certificate(Box<HostCertificate>),
+}
+
+const OPENSSH_CERT_TYPE_HOST: u32 = 2;
+const MAX_CERT_PRINCIPALS: usize = 1024;
+const MAX_CERT_OPTIONS: usize = 256;
+
+/// Parsed OpenSSH host certificate (`*-cert-v01@openssh.com`). The CA
+/// signature and validity are checked by [`HostKeyPolicy::verify_certificate`].
+struct HostCertificate {
+    /// The certified public key (plain key extracted from the blob).
+    key: HostKey,
+    cert_type: u32,
+    principals: Vec<String>,
+    valid_after: u64,
+    valid_before: u64,
+    signature_key_blob: Vec<u8>,
+    /// Length of the certificate blob prefix covered by the CA signature
+    /// (everything through the `signature_key` field).
+    signed_end: usize,
+    signature_blob: Vec<u8>,
+}
+
+impl HostCertificate {
+    /// Verify the CA signature over the certificate prefix, that this
+    /// is a host certificate, that `now` is inside its validity window,
+    /// and that a certificate principal matches `host` (wildcards
+    /// allowed).
+    fn verify(&self, blob: &[u8], host: &str, now: u64) -> Result<(), SshError> {
+        let signed = blob
+            .get(..self.signed_end)
+            .ok_or_else(|| host_key_error("malformed host certificate"))?;
+        let authority = parse_certificate_authority_key(&self.signature_key_blob)?;
+        let mut reader = WireReader::new(&self.signature_blob);
+        let sig_type = reader.name().map_err(wire)?.to_string();
+        let sig_bytes = reader.string().map_err(wire)?;
+        reader.finish().map_err(wire)?;
+        verify_signature_with_key(
+            &authority,
+            &sig_type,
+            &sig_type,
+            signed,
+            sig_bytes,
+            "certificate CA",
+        )?;
+        if self.cert_type != OPENSSH_CERT_TYPE_HOST {
+            return Err(host_key_error(format!(
+                "host certificate type {} is not a host certificate",
+                self.cert_type
+            )));
+        }
+        if now < self.valid_after {
+            return Err(host_key_error(format!(
+                "host certificate for {host} is not yet valid"
+            )));
+        }
+        if now > self.valid_before {
+            return Err(host_key_error(format!(
+                "host certificate for {host} has expired"
+            )));
+        }
+        if !self
+            .principals
+            .iter()
+            .any(|principal| glob_match(principal, host))
+        {
+            return Err(host_key_error(format!(
+                "host certificate is not valid for `{host}`"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn unix_timestamp_now() -> Result<u64, SshError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| host_key_error("system clock is before the Unix epoch"))
+}
+
+fn certificate_signature_algorithm(algorithm: &str) -> Result<&'static str, SshError> {
+    match algorithm {
+        "ssh-ed25519-cert-v01@openssh.com" => Ok("ssh-ed25519"),
+        "ecdsa-sha2-nistp256-cert-v01@openssh.com" => Ok("ecdsa-sha2-nistp256"),
+        "ecdsa-sha2-nistp384-cert-v01@openssh.com" => Ok("ecdsa-sha2-nistp384"),
+        "rsa-sha2-512-cert-v01@openssh.com" => Ok("rsa-sha2-512"),
+        "rsa-sha2-256-cert-v01@openssh.com" => Ok("rsa-sha2-256"),
+        other => Err(host_key_error(format!(
+            "unsupported host certificate algorithm `{other}`"
+        ))),
+    }
+}
+
+fn parse_cert_options(raw: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut reader = WireReader::new(raw);
+    let mut options = Vec::new();
+    while !reader.is_empty() {
+        if options.len() >= MAX_CERT_OPTIONS {
+            return Err("certificate option list exceeds the bound".to_string());
+        }
+        let name = reader.name()?.to_string();
+        if name.is_empty() {
+            return Err("certificate option name is empty".to_string());
+        }
+        let data = reader.string()?.to_vec();
+        options.push((name, data));
+    }
+    Ok(options)
+}
+
+fn parse_certificate_authority_key(blob: &[u8]) -> Result<HostKey, SshError> {
+    let mut reader = WireReader::new(blob);
+    let key_type = reader.name().map_err(wire)?.to_string();
+    let algorithm = match key_type.as_str() {
+        "ssh-ed25519" => "ssh-ed25519",
+        "ecdsa-sha2-nistp256" => "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384" => "ecdsa-sha2-nistp384",
+        "ssh-rsa" => "rsa-sha2-512",
+        other => {
+            return Err(host_key_error(format!(
+                "unsupported certificate authority key type `{other}`"
+            )))
+        }
+    };
+    parse_host_key(algorithm, blob)
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_host_certificate(algorithm: &str, blob: &[u8]) -> Result<HostCertificate, SshError> {
+    let expected_type = match algorithm {
+        "rsa-sha2-512-cert-v01@openssh.com" | "rsa-sha2-256-cert-v01@openssh.com" => {
+            "ssh-rsa-cert-v01@openssh.com"
+        }
+        other => other,
+    };
+    let mut reader = WireReader::new(blob);
+    let key_type = reader.name().map_err(wire)?.to_string();
+    if key_type != expected_type {
+        return Err(host_key_error(format!(
+            "host certificate blob type `{key_type}` does not match negotiated `{algorithm}`"
+        )));
+    }
+    let _nonce = reader.string().map_err(wire)?;
+    let key = match key_type.as_str() {
+        "ssh-ed25519-cert-v01@openssh.com" => {
+            let public = reader.string().map_err(wire)?;
+            let public: [u8; 32] = public
+                .try_into()
+                .map_err(|_| host_key_error("ssh-ed25519 certificate host key must be 32 bytes"))?;
+            let verifying = VerifyingKey::from_bytes(&public)
+                .map_err(|_| host_key_error("invalid ssh-ed25519 certificate host key"))?;
+            HostKey::Ed25519(verifying)
+        }
+        "ecdsa-sha2-nistp256-cert-v01@openssh.com" | "ecdsa-sha2-nistp384-cert-v01@openssh.com" => {
+            let curve = reader.name().map_err(wire)?.to_string();
+            let point = reader.string().map_err(wire)?;
+            let expected_curve = if key_type.contains("nistp256") {
+                "nistp256"
+            } else {
+                "nistp384"
+            };
+            if curve != expected_curve {
+                return Err(host_key_error(format!(
+                    "certificate ECDSA host key curve `{curve}` does not match `{expected_curve}`"
+                )));
+            }
+            if key_type.contains("nistp256") {
+                let verifying = P256VerifyingKey::from_sec1_bytes(point)
+                    .map_err(|_| host_key_error("invalid ECDSA P-256 certificate host key"))?;
+                HostKey::EcdsaP256(verifying)
+            } else {
+                let verifying = P384VerifyingKey::from_sec1_bytes(point)
+                    .map_err(|_| host_key_error("invalid ECDSA P-384 certificate host key"))?;
+                HostKey::EcdsaP384(verifying)
+            }
+        }
+        "ssh-rsa-cert-v01@openssh.com" => {
+            let e_raw = reader.string().map_err(wire)?.to_vec();
+            let n_raw = reader.string().map_err(wire)?.to_vec();
+            let e = uint_from_mpint(&e_raw, "certificate host RSA e")
+                .map_err(|error| host_key_error(error.to_string()))?;
+            let n = uint_from_mpint(&n_raw, "certificate host RSA n")
+                .map_err(|error| host_key_error(error.to_string()))?;
+            let public = rsa::PublicKey::new(n, e)
+                .map_err(|_| host_key_error("invalid RSA certificate host key"))?;
+            HostKey::Rsa(public)
+        }
+        other => {
+            return Err(host_key_error(format!(
+                "unsupported host certificate key type `{other}`"
+            )))
+        }
+    };
+    let _serial = reader.u64().map_err(wire)?;
+    let cert_type = reader.u32().map_err(wire)?;
+    let _key_id = reader.string().map_err(wire)?;
+    let principals_raw = reader.string().map_err(wire)?;
+    let mut principals_reader = WireReader::new(principals_raw);
+    let mut principals = Vec::new();
+    while !principals_reader.is_empty() {
+        if principals.len() >= MAX_CERT_PRINCIPALS {
+            return Err(host_key_error("host certificate has too many principals"));
+        }
+        let principal = principals_reader.string().map_err(wire)?;
+        let principal = std::str::from_utf8(principal)
+            .map_err(|_| host_key_error("host certificate principal is not valid UTF-8"))?;
+        if principal.is_empty() {
+            return Err(host_key_error("host certificate principal is empty"));
+        }
+        principals.push(principal.to_string());
+    }
+    let valid_after = reader.u64().map_err(wire)?;
+    let valid_before = reader.u64().map_err(wire)?;
+    let critical_raw = reader.string().map_err(wire)?;
+    let critical = parse_cert_options(critical_raw).map_err(host_key_error)?;
+    if let Some((name, _)) = critical.first() {
+        return Err(host_key_error(format!(
+            "host certificate has unsupported critical option `{name}`"
+        )));
+    }
+    let extensions_raw = reader.string().map_err(wire)?;
+    let _extensions = parse_cert_options(extensions_raw).map_err(host_key_error)?;
+    let reserved = reader.string().map_err(wire)?;
+    if !reserved.is_empty() {
+        return Err(host_key_error(
+            "host certificate has a non-empty reserved field",
+        ));
+    }
+    let signature_key_blob = reader.string().map_err(wire)?.to_vec();
+    let _authority = parse_certificate_authority_key(&signature_key_blob)?;
+    let signed_end = blob.len() - reader.rest().len();
+    let signature_blob = reader.string().map_err(wire)?.to_vec();
+    reader.finish().map_err(wire)?;
+    Ok(HostCertificate {
+        key,
+        cert_type,
+        principals,
+        valid_after,
+        valid_before,
+        signature_key_blob,
+        signed_end,
+        signature_blob,
+    })
 }
 
 fn host_key_error(message: impl Into<String>) -> SshError {
@@ -2052,6 +2386,10 @@ fn host_key_error(message: impl Into<String>) -> SshError {
 }
 
 fn parse_host_key(algorithm: &str, blob: &[u8]) -> Result<HostKey, SshError> {
+    if algorithm.ends_with("-cert-v01@openssh.com") {
+        let certificate = parse_host_certificate(algorithm, blob)?;
+        return Ok(HostKey::Certificate(Box::new(certificate)));
+    }
     let mut reader = WireReader::new(blob);
     let key_type = reader.name().map_err(wire)?.to_string();
     match algorithm {
@@ -2148,6 +2486,88 @@ fn parse_ecdsa_signature_components(signature: &[u8], width: usize) -> Result<Ve
     Ok(combined)
 }
 
+/// Verify an SSH signature blob (`string algorithm || string signature`)
+/// over `data` with a plain public key. `expected_algorithm` is the
+/// signature algorithm negotiation selected; `label` names the signer
+/// in error messages.
+fn verify_signature_with_key(
+    key: &HostKey,
+    expected_algorithm: &str,
+    sig_type: &str,
+    data: &[u8],
+    sig_bytes: &[u8],
+    label: &str,
+) -> Result<(), SshError> {
+    match key {
+        HostKey::Ed25519(verifying) => {
+            if sig_type != "ssh-ed25519" || expected_algorithm != "ssh-ed25519" {
+                return Err(host_key_error(format!(
+                    "unexpected {label} signature algorithm `{sig_type}`"
+                )));
+            }
+            let sig_bytes: [u8; 64] = sig_bytes
+                .try_into()
+                .map_err(|_| host_key_error("ssh-ed25519 signature must be 64 bytes"))?;
+            let signature = Signature::from_bytes(&sig_bytes);
+            verifying
+                .verify_strict(data, &signature)
+                .map_err(|_| host_key_error(format!("{label} signature is invalid")))
+        }
+        HostKey::EcdsaP256(verifying) => {
+            if sig_type != "ecdsa-sha2-nistp256" || expected_algorithm != sig_type {
+                return Err(host_key_error(format!(
+                    "unexpected {label} signature algorithm `{sig_type}`"
+                )));
+            }
+            let combined = parse_ecdsa_signature_components(sig_bytes, 32)?;
+            let signature = p256::ecdsa::Signature::from_slice(&combined)
+                .map_err(|_| host_key_error("invalid ECDSA P-256 signature"))?;
+            verifying
+                .verify(data, &signature)
+                .map_err(|_| host_key_error(format!("{label} signature is invalid")))
+        }
+        HostKey::EcdsaP384(verifying) => {
+            if sig_type != "ecdsa-sha2-nistp384" || expected_algorithm != sig_type {
+                return Err(host_key_error(format!(
+                    "unexpected {label} signature algorithm `{sig_type}`"
+                )));
+            }
+            let combined = parse_ecdsa_signature_components(sig_bytes, 48)?;
+            let signature = p384::ecdsa::Signature::from_slice(&combined)
+                .map_err(|_| host_key_error("invalid ECDSA P-384 signature"))?;
+            verifying
+                .verify(data, &signature)
+                .map_err(|_| host_key_error(format!("{label} signature is invalid")))
+        }
+        HostKey::Rsa(public) => {
+            if sig_type == "ssh-rsa" {
+                return Err(host_key_error(format!(
+                    "legacy ssh-rsa (SHA-1) {label} signatures are refused; \
+                     rsa-sha2-256 or rsa-sha2-512 is required"
+                )));
+            }
+            if sig_type != expected_algorithm {
+                return Err(host_key_error(format!(
+                    "unexpected {label} signature algorithm `{sig_type}`"
+                )));
+            }
+            let result = match sig_type {
+                "rsa-sha2-256" => public.pkcs1v15_verify::<RsaSha256>(data, sig_bytes),
+                "rsa-sha2-512" => public.pkcs1v15_verify::<RsaSha512>(data, sig_bytes),
+                other => {
+                    return Err(host_key_error(format!(
+                        "unsupported RSA {label} signature algorithm `{other}`"
+                    )))
+                }
+            };
+            result.map_err(|_| host_key_error(format!("{label} signature is invalid")))
+        }
+        HostKey::Certificate(_) => Err(host_key_error(format!(
+            "host certificate cannot be used as a {label} signing key"
+        ))),
+    }
+}
+
 fn verify_host_signature(
     host_key: &HostKey,
     negotiated_algorithm: &str,
@@ -2159,69 +2579,25 @@ fn verify_host_signature(
     let sig_bytes = reader.string().map_err(wire)?;
     reader.finish().map_err(wire)?;
     match host_key {
-        HostKey::Ed25519(verifying) => {
-            if sig_type != "ssh-ed25519" || negotiated_algorithm != "ssh-ed25519" {
-                return Err(host_key_error(format!(
-                    "unexpected host key signature algorithm `{sig_type}`"
-                )));
-            }
-            let sig_bytes: [u8; 64] = sig_bytes
-                .try_into()
-                .map_err(|_| host_key_error("ssh-ed25519 signature must be 64 bytes"))?;
-            let signature = Signature::from_bytes(&sig_bytes);
-            verifying
-                .verify_strict(exchange_hash, &signature)
-                .map_err(|_| host_key_error("server host key signature is invalid"))
+        HostKey::Certificate(certificate) => {
+            let expected = certificate_signature_algorithm(negotiated_algorithm)?;
+            verify_signature_with_key(
+                &certificate.key,
+                expected,
+                &sig_type,
+                exchange_hash,
+                sig_bytes,
+                "host key",
+            )
         }
-        HostKey::EcdsaP256(verifying) => {
-            if sig_type != "ecdsa-sha2-nistp256" || negotiated_algorithm != sig_type {
-                return Err(host_key_error(format!(
-                    "unexpected host key signature algorithm `{sig_type}`"
-                )));
-            }
-            let combined = parse_ecdsa_signature_components(sig_bytes, 32)?;
-            let signature = p256::ecdsa::Signature::from_slice(&combined)
-                .map_err(|_| host_key_error("invalid ECDSA P-256 host signature"))?;
-            verifying
-                .verify(exchange_hash, &signature)
-                .map_err(|_| host_key_error("server host key signature is invalid"))
-        }
-        HostKey::EcdsaP384(verifying) => {
-            if sig_type != "ecdsa-sha2-nistp384" || negotiated_algorithm != sig_type {
-                return Err(host_key_error(format!(
-                    "unexpected host key signature algorithm `{sig_type}`"
-                )));
-            }
-            let combined = parse_ecdsa_signature_components(sig_bytes, 48)?;
-            let signature = p384::ecdsa::Signature::from_slice(&combined)
-                .map_err(|_| host_key_error("invalid ECDSA P-384 host signature"))?;
-            verifying
-                .verify(exchange_hash, &signature)
-                .map_err(|_| host_key_error("server host key signature is invalid"))
-        }
-        HostKey::Rsa(public) => {
-            if sig_type == "ssh-rsa" {
-                return Err(host_key_error(
-                    "legacy ssh-rsa (SHA-1) host key signatures are refused; \
-                     rsa-sha2-256 or rsa-sha2-512 is required",
-                ));
-            }
-            if sig_type != negotiated_algorithm {
-                return Err(host_key_error(format!(
-                    "unexpected host key signature algorithm `{sig_type}`"
-                )));
-            }
-            let result = match sig_type.as_str() {
-                "rsa-sha2-256" => public.pkcs1v15_verify::<RsaSha256>(exchange_hash, sig_bytes),
-                "rsa-sha2-512" => public.pkcs1v15_verify::<RsaSha512>(exchange_hash, sig_bytes),
-                other => {
-                    return Err(host_key_error(format!(
-                        "unsupported RSA host signature algorithm `{other}`"
-                    )))
-                }
-            };
-            result.map_err(|_| host_key_error("server host key signature is invalid"))
-        }
+        _ => verify_signature_with_key(
+            host_key,
+            negotiated_algorithm,
+            &sig_type,
+            exchange_hash,
+            sig_bytes,
+            "host key",
+        ),
     }
 }
 
@@ -2323,7 +2699,8 @@ impl SshConnection {
         let (version_client, version_server) = exchange_versions(&mut stream)?;
         let mut codec = PacketCodec::new();
 
-        let client_kexinit = build_client_kexinit()?;
+        let host_key_algorithms = host_key_policy.host_key_algorithms();
+        let client_kexinit = build_client_kexinit(&host_key_algorithms)?;
         let packet = codec.encode_packet(&client_kexinit)?;
         stream.write_all(&packet).map_err(SshError::Transport)?;
         stream.flush().map_err(SshError::Transport)?;
@@ -2351,11 +2728,11 @@ impl SshConnection {
                 )
             })?
             .to_string();
-        let host_key_algorithm = negotiate(HOST_KEY_ALGORITHMS, &server.host_key)
+        let host_key_algorithm = negotiate(&host_key_algorithms, &server.host_key)
             .ok_or_else(|| {
                 SshError::Protocol(format!(
                     "no common host key algorithm (supported: {})",
-                    HOST_KEY_ALGORITHMS.join(", ")
+                    host_key_algorithms.join(", ")
                 ))
             })?
             .to_string();
@@ -2420,7 +2797,13 @@ impl SshConnection {
             SshError::Protocol("server curve25519 public key must be 32 bytes".to_string())
         })?;
         let host_key = parse_host_key(&host_key_algorithm, host_key_blob)?;
-        host_key_policy.verify(host_key_blob)?;
+        match &host_key {
+            HostKey::Certificate(certificate) => {
+                let now = unix_timestamp_now()?;
+                host_key_policy.verify_certificate(certificate, host_key_blob, now)?;
+            }
+            _ => host_key_policy.verify(host_key_blob)?,
+        }
         let shared = secret.diffie_hellman(&PublicKey::from(q_server));
         let shared_bytes = shared.as_bytes();
         if shared_bytes.iter().all(|byte| *byte == 0) {
@@ -3747,6 +4130,7 @@ mod tests {
             known_hosts: Some(KnownHosts {
                 keys: vec![blob],
                 revoked: Vec::new(),
+                cert_authorities: Vec::new(),
             }),
         };
         policy
@@ -3845,6 +4229,81 @@ mod tests {
             "|1|{}|{}",
             base64::engine::general_purpose::STANDARD.encode(salt),
             base64::engine::general_purpose::STANDARD.encode(digest)
+        )
+    }
+
+    const TEST_CA_PUB: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMOnPHA5Yq5BLX8jY4VQeq8ebj3EevPHjJ5F6/rJnPyq";
+    const TEST_HOST_CERT_PUB: &str = "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIMQdsd9KElsd98pXKv6lV2euuIFpAfeaLPOilixLF2g8AAAAIAGwIsbp0b0FkW3RkLbfwVXxHOUPFbRgWPAa9By3fcx/AAAAAAAAAAAAAAACAAAAD2xpbW5pdW0tZml4dHVyZQAAAC0AAAARKi5maXh0dXJlLmV4YW1wbGUAAAAUaG9zdC5maXh0dXJlLmV4YW1wbGUAAAAAAAAAAP//////////AAAAAAAAAAAAAAAAAAAAMwAAAAtzc2gtZWQyNTUxOQAAACDDpzxwOWKuQS1/I2OFUHqvHm49xHrzx4yeRev6yZz8qgAAAFMAAAALc3NoLWVkMjU1MTkAAABAcPgydw6U6h72KQTOq+2xn2hUeVnPoVz7NvZO8I6cLEANf2dRL3uCFG1Sk9nbFjsOG4i1b3TdTHkEFBc9/97yBA==";
+
+    fn test_ca_blob_ed25519(ca: &SigningKey) -> Vec<u8> {
+        let mut writer = WireWriter::new();
+        writer.name("ssh-ed25519");
+        writer.string(&ca.verifying_key().to_bytes());
+        writer.into_vec()
+    }
+
+    fn ed25519_signature_blob(signing: &SigningKey, data: &[u8]) -> Vec<u8> {
+        let signature: Signature = signing.sign(data);
+        let mut writer = WireWriter::new();
+        writer.name("ssh-ed25519");
+        writer.string(&signature.to_bytes());
+        writer.into_vec()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_cert_blob(
+        cert_key_type: &str,
+        write_key_fields: impl FnOnce(&mut WireWriter),
+        principals: &[&str],
+        cert_type: u32,
+        valid_after: u64,
+        valid_before: u64,
+        ca_blob: &[u8],
+        sign: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) -> Vec<u8> {
+        let mut cert = WireWriter::new();
+        cert.name(cert_key_type);
+        cert.string(&[0x42u8; 32]);
+        write_key_fields(&mut cert);
+        cert.u64(7);
+        cert.u32(cert_type);
+        cert.name("limnium-test-cert");
+        let mut principals_bytes = WireWriter::new();
+        for principal in principals {
+            principals_bytes.name(principal);
+        }
+        cert.string(principals_bytes.as_slice());
+        cert.u64(valid_after);
+        cert.u64(valid_before);
+        cert.string(&[]);
+        cert.string(&[]);
+        cert.string(&[]);
+        cert.string(ca_blob);
+        let signature = sign(cert.as_slice());
+        cert.string(&signature);
+        cert.into_vec()
+    }
+
+    fn ed25519_host_cert(
+        host: &SigningKey,
+        ca: &SigningKey,
+        cert_type: u32,
+        principals: &[&str],
+        valid_after: u64,
+        valid_before: u64,
+    ) -> Vec<u8> {
+        let host_public = host.verifying_key().to_bytes();
+        let ca_blob = test_ca_blob_ed25519(ca);
+        build_cert_blob(
+            "ssh-ed25519-cert-v01@openssh.com",
+            |cert| cert.string(&host_public),
+            principals,
+            cert_type,
+            valid_after,
+            valid_before,
+            &ca_blob,
+            |data| ed25519_signature_blob(ca, data),
         )
     }
 
@@ -4257,6 +4716,420 @@ mod tests {
     }
 
     #[test]
+    fn host_certificate_validation_checks_signature_type_window_and_principals() {
+        let ca = SigningKey::from_bytes(&[0xa1; 32]);
+        let host = SigningKey::from_bytes(&[0xb2; 32]);
+        let cert_blob =
+            ed25519_host_cert(&host, &ca, 2, &["*.example.com", "exact.host"], 100, 200);
+        let host_key = parse_host_key("ssh-ed25519-cert-v01@openssh.com", &cert_blob)
+            .expect("parse host certificate");
+        let HostKey::Certificate(certificate) = &host_key else {
+            panic!("expected a parsed host certificate");
+        };
+        certificate
+            .verify(&cert_blob, "app.example.com", 150)
+            .expect("wildcard principal inside the validity window");
+        certificate
+            .verify(&cert_blob, "exact.host", 100)
+            .expect("valid_after boundary is inclusive");
+        certificate
+            .verify(&cert_blob, "exact.host", 200)
+            .expect("valid_before boundary is inclusive");
+        let wrong_principal = certificate
+            .verify(&cert_blob, "other.org", 150)
+            .expect_err("principal mismatch rejected");
+        assert!(
+            wrong_principal.to_string().contains("not valid for"),
+            "{wrong_principal}"
+        );
+        let early = certificate
+            .verify(&cert_blob, "exact.host", 99)
+            .expect_err("not yet valid rejected");
+        assert!(early.to_string().contains("not yet valid"), "{early}");
+        let late = certificate
+            .verify(&cert_blob, "exact.host", 201)
+            .expect_err("expired certificate rejected");
+        assert!(late.to_string().contains("expired"), "{late}");
+
+        let user_cert = ed25519_host_cert(&host, &ca, 1, &["exact.host"], 0, u64::MAX);
+        let HostKey::Certificate(user) =
+            parse_host_key("ssh-ed25519-cert-v01@openssh.com", &user_cert)
+                .expect("parse user cert")
+        else {
+            panic!("expected a parsed certificate");
+        };
+        let wrong_type = user
+            .verify(&user_cert, "exact.host", 150)
+            .expect_err("user certificate rejected as a host certificate");
+        assert!(
+            wrong_type.to_string().contains("not a host certificate"),
+            "{wrong_type}"
+        );
+
+        let mut tampered = cert_blob.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let HostKey::Certificate(tampered_cert) =
+            parse_host_key("ssh-ed25519-cert-v01@openssh.com", &tampered)
+                .expect("tampered signature still parses")
+        else {
+            panic!("expected a parsed certificate");
+        };
+        let bad_signature = tampered_cert
+            .verify(&tampered, "exact.host", 150)
+            .expect_err("tampered CA signature rejected");
+        assert!(
+            bad_signature
+                .to_string()
+                .contains("certificate CA signature"),
+            "{bad_signature}"
+        );
+
+        // The server signs the exchange hash with the certified key.
+        let exchange_hash: [u8; 32] = Sha256::digest(b"cert-host-exchange").into();
+        let signature = ed25519_signature_blob(&host, &exchange_hash);
+        verify_host_signature(
+            &host_key,
+            "ssh-ed25519-cert-v01@openssh.com",
+            &exchange_hash,
+            &signature,
+        )
+        .expect("certified host key signature verifies");
+        let other_hash: [u8; 32] = Sha256::digest(b"other").into();
+        assert!(
+            verify_host_signature(
+                &host_key,
+                "ssh-ed25519-cert-v01@openssh.com",
+                &other_hash,
+                &signature,
+            )
+            .is_err(),
+            "host certificate signature binds the exchange hash"
+        );
+        assert!(
+            verify_host_signature(&host_key, "ssh-ed25519", &exchange_hash, &signature).is_err(),
+            "plain algorithm negotiation cannot satisfy a certificate key"
+        );
+    }
+
+    #[test]
+    fn host_certificate_algorithms_cover_ecdsa_rsa_and_ca_key_types() {
+        let ca = SigningKey::from_bytes(&[0xc3; 32]);
+        let ca_blob = test_ca_blob_ed25519(&ca);
+
+        // ECDSA P-256 host certificate signed by an Ed25519 CA.
+        let p256_signing = P256SigningKey::from_slice(&[0x11; 32]).expect("P-256 key");
+        let p256_point = p256_signing
+            .verifying_key()
+            .to_sec1_point(false)
+            .as_bytes()
+            .to_vec();
+        let cert_blob = build_cert_blob(
+            "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+            |cert| {
+                cert.name("nistp256");
+                cert.string(&p256_point);
+            },
+            &["p256.example"],
+            2,
+            0,
+            u64::MAX,
+            &ca_blob,
+            |data| ed25519_signature_blob(&ca, data),
+        );
+        let host_key = parse_host_key("ecdsa-sha2-nistp256-cert-v01@openssh.com", &cert_blob)
+            .expect("parse P-256 host certificate");
+        let HostKey::Certificate(certificate) = &host_key else {
+            panic!("expected a parsed certificate");
+        };
+        certificate
+            .verify(&cert_blob, "p256.example", 1_000)
+            .expect("P-256 certificate verifies");
+        let exchange_hash: [u8; 32] = Sha256::digest(b"p256-cert").into();
+        let signature: p256::ecdsa::Signature = p256_signing.sign(&exchange_hash);
+        let sig_blob = ecdsa_signature_blob("ecdsa-sha2-nistp256", &signature.to_bytes(), 32);
+        verify_host_signature(
+            &host_key,
+            "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+            &exchange_hash,
+            &sig_blob,
+        )
+        .expect("P-256 certificate host signature verifies");
+
+        // RSA host certificate signed by an Ed25519 CA.
+        let SshAuth::RsaKey(rsa_key) = parse_openssh_key(TEST_RSA_PEM, None).expect("RSA key")
+        else {
+            panic!("expected an RSA key");
+        };
+        let rsa_public = rsa_key.as_public_key();
+        let exponent = rsa_public.e().to_be_bytes_trimmed_vartime();
+        let modulus = rsa_public.n().to_be_bytes_trimmed_vartime();
+        let cert_blob = build_cert_blob(
+            "ssh-rsa-cert-v01@openssh.com",
+            |cert| {
+                cert.mpint(&exponent);
+                cert.mpint(&modulus);
+            },
+            &["rsa.example"],
+            2,
+            0,
+            u64::MAX,
+            &ca_blob,
+            |data| ed25519_signature_blob(&ca, data),
+        );
+        let host_key = parse_host_key("rsa-sha2-512-cert-v01@openssh.com", &cert_blob)
+            .expect("parse RSA host certificate");
+        let HostKey::Certificate(certificate) = &host_key else {
+            panic!("expected a parsed certificate");
+        };
+        certificate
+            .verify(&cert_blob, "rsa.example", 1_000)
+            .expect("RSA certificate verifies");
+        assert!(
+            parse_host_key("rsa-sha2-256-cert-v01@openssh.com", &cert_blob).is_ok(),
+            "RSA certificates accept both SHA-2 host algorithm names"
+        );
+        let exchange_hash: [u8; 32] = Sha256::digest(b"rsa-cert").into();
+        let rsa_signature = rsa_key
+            .pkcs1v15_sign::<RsaSha512>(&exchange_hash)
+            .expect("sign rsa-sha2-512");
+        let sig_blob = rsa_signature_blob("rsa-sha2-512", &rsa_signature);
+        verify_host_signature(
+            &host_key,
+            "rsa-sha2-512-cert-v01@openssh.com",
+            &exchange_hash,
+            &sig_blob,
+        )
+        .expect("RSA certificate host signature verifies");
+
+        // ECDSA P-256 CA signing an Ed25519 host certificate.
+        let ecdsa_ca = P256SigningKey::from_slice(&[0x33; 32]).expect("P-256 CA");
+        let ecdsa_ca_point = ecdsa_ca.verifying_key().to_sec1_point(false);
+        let ecdsa_ca_blob =
+            ecdsa_public_blob("ecdsa-sha2-nistp256", "nistp256", ecdsa_ca_point.as_bytes());
+        let host = SigningKey::from_bytes(&[0xd4; 32]);
+        let host_public = host.verifying_key().to_bytes();
+        let cert_blob = build_cert_blob(
+            "ssh-ed25519-cert-v01@openssh.com",
+            |cert| cert.string(&host_public),
+            &["ecdsa-ca.example"],
+            2,
+            0,
+            u64::MAX,
+            &ecdsa_ca_blob,
+            |data| {
+                let signature: p256::ecdsa::Signature = ecdsa_ca.sign(data);
+                ecdsa_signature_blob("ecdsa-sha2-nistp256", &signature.to_bytes(), 32)
+            },
+        );
+        let HostKey::Certificate(certificate) =
+            parse_host_key("ssh-ed25519-cert-v01@openssh.com", &cert_blob).expect("parse cert")
+        else {
+            panic!("expected a parsed certificate");
+        };
+        certificate
+            .verify(&cert_blob, "ecdsa-ca.example", 1_000)
+            .expect("ECDSA CA signature verifies");
+
+        // RSA CA signing an Ed25519 host certificate with rsa-sha2-256.
+        let rsa_ca_public = rsa_key.as_public_key();
+        let rsa_ca_blob = rsa_public_blob(
+            &rsa_ca_public.n().to_be_bytes_trimmed_vartime(),
+            &rsa_ca_public.e().to_be_bytes_trimmed_vartime(),
+        );
+        let cert_blob = build_cert_blob(
+            "ssh-ed25519-cert-v01@openssh.com",
+            |cert| cert.string(&host_public),
+            &["rsa-ca.example"],
+            2,
+            0,
+            u64::MAX,
+            &rsa_ca_blob,
+            |data| {
+                let signature = rsa_key
+                    .pkcs1v15_sign::<RsaSha256>(data)
+                    .expect("RSA CA sign");
+                rsa_signature_blob("rsa-sha2-256", &signature)
+            },
+        );
+        let HostKey::Certificate(certificate) =
+            parse_host_key("ssh-ed25519-cert-v01@openssh.com", &cert_blob).expect("parse cert")
+        else {
+            panic!("expected a parsed certificate");
+        };
+        certificate
+            .verify(&cert_blob, "rsa-ca.example", 1_000)
+            .expect("RSA CA signature verifies");
+
+        // Legacy ssh-rsa (SHA-1) CA signatures are refused.
+        let cert_blob = build_cert_blob(
+            "ssh-ed25519-cert-v01@openssh.com",
+            |cert| cert.string(&host_public),
+            &["rsa-ca.example"],
+            2,
+            0,
+            u64::MAX,
+            &rsa_ca_blob,
+            |data| {
+                let signature = rsa_key
+                    .pkcs1v15_sign::<RsaSha256>(data)
+                    .expect("RSA CA sign");
+                rsa_signature_blob("ssh-rsa", &signature)
+            },
+        );
+        let HostKey::Certificate(certificate) =
+            parse_host_key("ssh-ed25519-cert-v01@openssh.com", &cert_blob).expect("parse cert")
+        else {
+            panic!("expected a parsed certificate");
+        };
+        let legacy = certificate
+            .verify(&cert_blob, "rsa-ca.example", 1_000)
+            .expect_err("legacy ssh-rsa CA signature refused");
+        assert!(legacy.to_string().contains("legacy ssh-rsa"), "{legacy}");
+    }
+
+    #[test]
+    fn known_hosts_cert_authority_policy_and_algorithm_preference() {
+        let ca = SigningKey::from_bytes(&[0xa5; 32]);
+        let other_ca = SigningKey::from_bytes(&[0xa6; 32]);
+        let host = SigningKey::from_bytes(&[0xb6; 32]);
+        let ca_blob = test_ca_blob_ed25519(&ca);
+        let ca_encoded = base64::engine::general_purpose::STANDARD.encode(&ca_blob);
+        let host_public = test_ca_blob_ed25519(&host);
+        let host_encoded = base64::engine::general_purpose::STANDARD.encode(&host_public);
+        let known = format!(
+            "# CA\n@cert-authority *.example.com ssh-ed25519 {ca_encoded}\n\
+             plain.example.org ssh-ed25519 {host_encoded}\n"
+        );
+        let entries = parse_known_hosts(&known, "app.example.com", 22).expect("CA entry for host");
+        assert!(entries.keys.is_empty(), "CA line is not a plain host key");
+        assert_eq!(entries.cert_authorities, vec![ca_blob.clone()]);
+        let policy = HostKeyPolicy {
+            host: "app.example.com".to_string(),
+            port: 22,
+            fingerprint: None,
+            known_hosts: Some(entries),
+        };
+        let algorithms = policy.host_key_algorithms();
+        assert_eq!(
+            algorithms[0], "ssh-ed25519-cert-v01@openssh.com",
+            "CA entries prefer certificate algorithms"
+        );
+        assert!(
+            algorithms.contains(&"ssh-ed25519"),
+            "plain host key algorithms remain offered"
+        );
+
+        let cert_blob = ed25519_host_cert(&host, &ca, 2, &["app.example.com"], 0, u64::MAX);
+        let HostKey::Certificate(certificate) =
+            parse_host_key("ssh-ed25519-cert-v01@openssh.com", &cert_blob).expect("parse cert")
+        else {
+            panic!("expected a parsed certificate");
+        };
+        policy
+            .verify_certificate(certificate.as_ref(), &cert_blob, 1_000)
+            .expect("trusted CA accepts certificate");
+
+        let wrong_ca_cert =
+            ed25519_host_cert(&host, &other_ca, 2, &["app.example.com"], 0, u64::MAX);
+        let HostKey::Certificate(other_certificate) =
+            parse_host_key("ssh-ed25519-cert-v01@openssh.com", &wrong_ca_cert).expect("parse cert")
+        else {
+            panic!("expected a parsed certificate");
+        };
+        let untrusted = policy
+            .verify_certificate(other_certificate.as_ref(), &wrong_ca_cert, 1_000)
+            .expect_err("certificate signed by an untrusted CA is refused");
+        assert!(
+            untrusted.to_string().contains("@cert-authority"),
+            "{untrusted}"
+        );
+
+        let plain_error = policy
+            .verify(&host_public)
+            .expect_err("CA-only known_hosts does not trust a plain host key");
+        assert!(
+            plain_error.to_string().contains("known_hosts"),
+            "{plain_error}"
+        );
+
+        let fingerprint = parse_fingerprint(&key_fingerprint(&cert_blob)).expect("fingerprint");
+        let pinned = HostKeyPolicy {
+            host: "app.example.com".to_string(),
+            port: 22,
+            fingerprint: Some(fingerprint),
+            known_hosts: None,
+        };
+        pinned
+            .verify_certificate(certificate.as_ref(), &cert_blob, 1_000)
+            .expect("pinned certificate fingerprint verifies");
+        let wrong_pin = HostKeyPolicy {
+            host: "app.example.com".to_string(),
+            port: 22,
+            fingerprint: Some([0u8; 32]),
+            known_hosts: None,
+        };
+        let pin_error = wrong_pin
+            .verify_certificate(certificate.as_ref(), &cert_blob, 1_000)
+            .expect_err("wrong pinned fingerprint refused");
+        assert!(
+            pin_error.to_string().contains("fingerprint mismatch"),
+            "{pin_error}"
+        );
+
+        let plain_entries =
+            parse_known_hosts(&known, "plain.example.org", 22).expect("plain entry for host");
+        assert_eq!(plain_entries.keys, vec![host_public]);
+        let plain_policy = HostKeyPolicy {
+            host: "plain.example.org".to_string(),
+            port: 22,
+            fingerprint: None,
+            known_hosts: Some(plain_entries),
+        };
+        assert_eq!(
+            plain_policy.host_key_algorithms()[0],
+            "ssh-ed25519",
+            "without a CA entry plain host keys are preferred"
+        );
+    }
+
+    #[test]
+    fn openssh_generated_host_certificate_fixture_verifies() {
+        let cert_blob = pub_blob_fixture(TEST_HOST_CERT_PUB);
+        let ca_blob = pub_blob_fixture(TEST_CA_PUB);
+        let host_key = parse_host_key("ssh-ed25519-cert-v01@openssh.com", &cert_blob)
+            .expect("parse OpenSSH fixture certificate");
+        let HostKey::Certificate(certificate) = &host_key else {
+            panic!("expected a parsed certificate");
+        };
+        certificate
+            .verify(&cert_blob, "app.fixture.example", 1_700_000_000)
+            .expect("wildcard principal matches the OpenSSH fixture");
+        certificate
+            .verify(&cert_blob, "host.fixture.example", 1_700_000_000)
+            .expect("exact principal matches the OpenSSH fixture");
+        assert!(
+            certificate
+                .verify(&cert_blob, "elsewhere.example", 1_700_000_000)
+                .is_err(),
+            "unlisted principal is refused"
+        );
+        let known_hosts = format!("@cert-authority *.fixture.example {TEST_CA_PUB}\n");
+        let entries = parse_known_hosts(&known_hosts, "app.fixture.example", 22)
+            .expect("authority entry parses");
+        assert_eq!(entries.cert_authorities, vec![ca_blob]);
+        let policy = HostKeyPolicy {
+            host: "app.fixture.example".to_string(),
+            port: 22,
+            fingerprint: None,
+            known_hosts: Some(entries),
+        };
+        policy
+            .verify_certificate(certificate.as_ref(), &cert_blob, 1_700_000_000)
+            .expect("trusted @cert-authority verifies the OpenSSH fixture");
+    }
+
+    #[test]
     fn known_hosts_supports_ecdsa_rsa_hashed_negation_and_markers() {
         let ed_blob = pub_blob_fixture(TEST_KEY_PUB);
         let ed_encoded = base64::engine::general_purpose::STANDARD.encode(&ed_blob);
@@ -4329,9 +5202,20 @@ mod tests {
         let error = policy.verify(&ed_blob).expect_err("revoked key refused");
         assert!(error.to_string().contains("revoked"), "{error}");
 
-        // @cert-authority lines are ignored (certificates unsupported).
+        // @cert-authority lines become CA keys trusted for matching hosts.
         let authority = format!("@cert-authority *.example ssh-ed25519 {ed_encoded}\n");
-        assert!(parse_known_hosts(&authority, "good.example", 22).is_err());
+        let entries = parse_known_hosts(&authority, "good.example", 22).expect("authority parse");
+        assert!(entries.keys.is_empty(), "CA lines are not plain host keys");
+        assert_eq!(entries.cert_authorities, vec![ed_blob.clone()]);
+        assert!(
+            parse_known_hosts(&authority, "other.org", 22).is_err(),
+            "authority pattern is host-scoped"
+        );
+        let malformed_authority = "@cert-authority *.example ssh-ed25519 !!!notbase64\n";
+        assert!(
+            parse_known_hosts(malformed_authority, "good.example", 22).is_err(),
+            "malformed @cert-authority key fails closed"
+        );
 
         // Unknown key types are ignored rather than trusted.
         let unknown = format!("example.com ssh-dss {ed_encoded}\n");

@@ -1586,6 +1586,85 @@ fn sftp_proxy_jump_refusal_is_clear() {
 }
 
 #[test]
+fn sftp_host_certificate_with_cert_authority_verifies() {
+    let work = WorkDir::new("hostcert");
+    let root = work.path().join("remote");
+    std::fs::create_dir_all(&root).expect("remote root");
+    let password = "cert-auth-password";
+    let pass_env = "LIMNIUM_TEST_SFTP_CERT_PASS";
+    std::env::set_var(pass_env, password);
+    let config = MockSftpConfig {
+        password: Some(password.to_string()),
+        host_certificate: true,
+        ..MockSftpConfig::default()
+    };
+    let mock = MockSftp::start_with_config(root, config);
+    assert!(
+        mock.known_hosts_line().contains("cert-v01@openssh.com"),
+        "mock presents a host certificate: {}",
+        mock.known_hosts_line()
+    );
+
+    let ca_blob = common::mock_host_certificate_ca_blob();
+    let ca_encoded = base64::engine::general_purpose::STANDARD.encode(&ca_blob);
+    let known_hosts = work.path().join("known_hosts");
+    std::fs::write(
+        &known_hosts,
+        format!(
+            "@cert-authority [127.0.0.1]:{} ssh-ed25519 {ca_encoded}\n",
+            mock.port()
+        ),
+    )
+    .expect("known_hosts");
+
+    let mut transport = SftpTransport::new(mock.host(), "backup");
+    transport.port = mock.port();
+    transport.prefix = "slabs/".to_string();
+    transport.password_ref = Some(format!("env:{pass_env}"));
+    transport.known_hosts_ref = Some(format!("file:{}", known_hosts.display()));
+    transport.timeout_ms = 5_000;
+    transport.retry_delay_ms = 1;
+    transport.validate().expect("valid certificate transport");
+    let client = SftpClient::from_transport(&transport).expect("client");
+    client.ensure_root().expect("ensure root");
+    client
+        .put_object("cert.bin", b"certificate-host-key")
+        .expect("put over certified host key");
+    assert_eq!(
+        client
+            .get_object("cert.bin")
+            .expect("get over certified host key"),
+        b"certificate-host-key"
+    );
+
+    // Without the @cert-authority entry the certificate is refused.
+    let untrusted_hosts = work.path().join("known_hosts_untrusted");
+    let wrong_ca = base64::engine::general_purpose::STANDARD.encode([0u8; 51]);
+    std::fs::write(
+        &untrusted_hosts,
+        format!(
+            "@cert-authority [127.0.0.1]:{} ssh-ed25519 {wrong_ca}\n",
+            mock.port()
+        ),
+    )
+    .expect("untrusted known_hosts");
+    let mut untrusted = transport;
+    untrusted.known_hosts_ref = Some(format!("file:{}", untrusted_hosts.display()));
+    untrusted.max_attempts = 1;
+    let error = SftpClient::from_transport(&untrusted)
+        .expect("client")
+        .list_objects("")
+        .expect_err("untrusted CA is refused")
+        .to_string();
+    assert!(
+        error.contains("certificate")
+            || error.contains("@cert-authority")
+            || error.contains("known_hosts"),
+        "{error}"
+    );
+}
+
+#[test]
 #[cfg(unix)]
 fn sftp_agent_authentication_uses_mock_agent_identity() {
     use common::ssh_agent::ed25519_blob;
