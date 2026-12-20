@@ -2323,7 +2323,6 @@ fn run_cli() -> ExitCode {
                 | Cmd::Gc { .. }
                 | Cmd::Placement { .. }
                 | Cmd::Diagnostics { .. }
-                | Cmd::Ai { .. }
                 | Cmd::Anomalies(_)
                 | Cmd::Worm { .. }
                 | Cmd::Device { .. }
@@ -3972,11 +3971,232 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
         .map_err(|message| error_line(&message)),
         Cmd::Provider { action } => provider_daemon_request(action),
         Cmd::Policy { action } => policy_daemon_request(action),
+        Cmd::Ai { action } => ai_daemon_request(action),
         Cmd::Hold { action } => {
             hold_daemon_request(action.as_ref()).map_err(|message| error_line(&message))
         }
         Cmd::Worm { .. } => Err(error_text(i18n_keys::CLI_ERROR_WORM_DAEMON)),
         _ => Err(error_text(i18n_keys::CLI_ERROR_NO_DAEMON_ENDPOINT)),
+    }
+}
+
+/// Map `limnium --daemon ai ...` onto the daemon IPC AI requests.
+/// File-path flags (`--plan`, `--plan-out`, `--review-out`) stay on the
+/// CLI side: plans travel as stateless JSON in the request/reply just
+/// like the cleanup IPC flow.
+#[allow(clippy::too_many_lines)]
+fn ai_daemon_request(action: &AiAction) -> Result<Request, String> {
+    match action {
+        AiAction::Config {
+            endpoint,
+            model,
+            key_env,
+            key_file,
+            clear_key,
+            max_output_tokens,
+            timeout_secs,
+            input_cost_per_million,
+            output_cost_per_million,
+            allow_insecure_http,
+            no_allow_insecure_http,
+            json_mode,
+            no_json_mode,
+            max_requests_per_call,
+        } => {
+            let key_actions = usize::from(key_env.is_some())
+                + usize::from(key_file.is_some())
+                + usize::from(*clear_key);
+            if key_actions > 1 {
+                return Err(error_line(
+                    "pass only one of --key-env, --key-file, or --clear-key",
+                ));
+            }
+            if *json_mode && *no_json_mode {
+                return Err(error_line(
+                    "--json-mode and --no-json-mode are mutually exclusive",
+                ));
+            }
+            if *allow_insecure_http && *no_allow_insecure_http {
+                return Err(error_line(
+                    "--allow-insecure-http and --no-allow-insecure-http are mutually exclusive",
+                ));
+            }
+            let has_setter = endpoint.is_some()
+                || model.is_some()
+                || key_actions > 0
+                || max_output_tokens.is_some()
+                || timeout_secs.is_some()
+                || input_cost_per_million.is_some()
+                || output_cost_per_million.is_some()
+                || *allow_insecure_http
+                || *no_allow_insecure_http
+                || *json_mode
+                || *no_json_mode
+                || max_requests_per_call.is_some();
+            if !has_setter {
+                return Ok(Request::AiConfigGet);
+            }
+            let api_key_ref = if let Some(variable) = key_env {
+                Some(
+                    limnium_core::target::env_token_ref(variable)
+                        .map_err(|error| error_line(&error.to_string()))?,
+                )
+            } else if let Some(file) = key_file {
+                Some(
+                    limnium_core::target::file_token_ref(file)
+                        .map_err(|error| error_line(&error.to_string()))?,
+                )
+            } else {
+                None
+            };
+            let allow_insecure = if *allow_insecure_http {
+                Some(true)
+            } else if *no_allow_insecure_http {
+                Some(false)
+            } else {
+                None
+            };
+            let json_mode = if *json_mode {
+                Some(true)
+            } else if *no_json_mode {
+                Some(false)
+            } else {
+                None
+            };
+            Ok(Request::AiConfigSet {
+                endpoint: endpoint.as_ref().map(|value| value.trim().to_string()),
+                model: model.as_ref().map(|value| value.trim().to_string()),
+                api_key_ref,
+                clear_api_key_ref: *clear_key,
+                max_output_tokens: *max_output_tokens,
+                timeout_secs: *timeout_secs,
+                input_cost_per_million_usd: *input_cost_per_million,
+                output_cost_per_million_usd: *output_cost_per_million,
+                allow_insecure_http: allow_insecure,
+                json_mode,
+                max_requests_per_call: *max_requests_per_call,
+                temperature: None,
+            })
+        }
+        AiAction::Test { dry_run } => Ok(Request::AiTest { dry_run: *dry_run }),
+        AiAction::Ask {
+            question,
+            dry_run,
+            context,
+            path,
+        } => Ok(Request::AiAsk {
+            question: question.join(" "),
+            include_vault: *context,
+            path: path.as_ref().map(|dir| dir.to_string_lossy().to_string()),
+            dry_run: *dry_run,
+        }),
+        AiAction::Duplicates {
+            paths,
+            min_size,
+            no_perceptual,
+            max_clusters,
+            dry_run,
+            review_out: _,
+        } => {
+            if paths.is_empty() {
+                return Err(error_line(
+                    "ai duplicates requires at least one --path <dir>",
+                ));
+            }
+            let min_file_size = min_size
+                .as_deref()
+                .map(|text| parse_size_option(text, "--min-size"))
+                .transpose()
+                .map_err(|error| error_line(&error.to_string()))?
+                .unwrap_or(0);
+            Ok(Request::AiDuplicates {
+                paths: paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .collect(),
+                min_jaccard: limnium_core::duplicates::DEFAULT_MIN_JACCARD,
+                chunk_kb: None,
+                min_file_size,
+                max_file_size: None,
+                extensions: Vec::new(),
+                perceptual: !*no_perceptual,
+                perceptual_max_distance: limnium_core::duplicates::DEFAULT_PERCEPTUAL_DISTANCE,
+                max_files: None,
+                max_clusters: max_clusters
+                    .unwrap_or(limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_CLUSTERS),
+                max_members_per_cluster: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_MEMBERS,
+                max_prompt_bytes: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_PROMPT_BYTES,
+                dry_run: *dry_run,
+            })
+        }
+        AiAction::Organize { action } => match action {
+            OrganizeAction::Plan {
+                dir,
+                max_files,
+                dry_run,
+                plan_out: _,
+            } => Ok(Request::AiOrganizePlan {
+                root: dir.to_string_lossy().to_string(),
+                max_files: *max_files,
+                dry_run: *dry_run,
+            }),
+            OrganizeAction::Apply {
+                plan: plan_path,
+                confirm,
+                no_backup,
+                tag,
+            } => {
+                let plan = load_organize_plan(plan_path)
+                    .map_err(|error| error_line(&error.to_string()))?;
+                Ok(Request::AiOrganizeApply {
+                    plan,
+                    confirm: Some(confirm.clone()),
+                    no_backup: *no_backup,
+                    tag: Some(tag.clone()),
+                    plan_file: Some(plan_path.display().to_string()),
+                })
+            }
+            OrganizeAction::Undo { plan: plan_path } => {
+                let plan = load_organize_plan(plan_path)
+                    .map_err(|error| error_line(&error.to_string()))?;
+                Ok(Request::AiOrganizeUndo { plan })
+            }
+        },
+    }
+}
+
+/// CLI-side output files for `--daemon ai ...` replies: `--review-out`
+/// receives the whole review report; `--plan-out` receives the nested
+/// `plan` object (live runs only).
+enum AiOutFile {
+    Review(PathBuf),
+    Plan { path: PathBuf, dry_run: bool },
+}
+
+fn daemon_ai_out_file(cmd: &Cmd) -> Option<AiOutFile> {
+    match cmd {
+        Cmd::Ai {
+            action:
+                AiAction::Duplicates {
+                    review_out: Some(out),
+                    ..
+                },
+        } => Some(AiOutFile::Review(out.clone())),
+        Cmd::Ai {
+            action:
+                AiAction::Organize {
+                    action:
+                        OrganizeAction::Plan {
+                            plan_out: Some(out),
+                            dry_run,
+                            ..
+                        },
+                },
+        } => Some(AiOutFile::Plan {
+            path: out.clone(),
+            dry_run: *dry_run,
+        }),
+        _ => None,
     }
 }
 
@@ -4184,7 +4404,7 @@ fn run_via_daemon(
             let value = reply
                 .result
                 .unwrap_or_else(|| serde_json::json!({"ok": true}));
-            let value = if cmd_kind == "notify" {
+            let mut value = if cmd_kind == "notify" {
                 sanitize_notify_reply(value)
             } else {
                 value
@@ -4202,6 +4422,35 @@ fn run_via_daemon(
                 if let Err(error) = write_plan_file(&out, plan_value) {
                     eprintln!("{}", error_line(&error.to_string()));
                     return std::process::ExitCode::FAILURE;
+                }
+            }
+            if let Some(out) = daemon_ai_out_file(cmd) {
+                match out {
+                    AiOutFile::Review(path) => {
+                        if let Err(error) = write_plan_file(&path, &value) {
+                            eprintln!("{}", error_line(&error.to_string()));
+                            return std::process::ExitCode::FAILURE;
+                        }
+                    }
+                    AiOutFile::Plan { path, dry_run } => {
+                        if dry_run {
+                            if let Some(notes) = value
+                                .get_mut("notes")
+                                .and_then(serde_json::Value::as_array_mut)
+                            {
+                                notes.push(serde_json::json!(
+                                    "dry run: --plan-out was not written (no plan was built)"
+                                ));
+                            }
+                        } else if let Some(plan) =
+                            value.get("plan").filter(|plan| !plan.is_null()).cloned()
+                        {
+                            if let Err(error) = write_plan_file(&path, &plan) {
+                                eprintln!("{}", error_line(&error.to_string()));
+                                return std::process::ExitCode::FAILURE;
+                            }
+                        }
+                    }
                 }
             }
             if json {

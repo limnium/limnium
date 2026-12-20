@@ -430,6 +430,14 @@ default, journal every move, and undo without clobbering user data.
 Full reference, privacy model, local-model examples, cost/token honesty
 and residual gaps: [`docs/ai.md`](docs/ai.md).
 
+Every AI command also runs through the resident daemon with `--daemon`,
+and the desktop app exposes the same daemon IPC flows: **Settings → AI
+assistant** (config, status, dry-run and live test), the duplicates
+panel's **Ask AI for review (advisory)** (Trust-law badges, never
+mutates), and **Explorer → Live disk → AI folder organizer** (advisory
+plan summary, typed exact plan-id confirmation, Apply with a
+pre-organize snapshot by default, journaled Undo).
+
 ### The daemon
 
 ```sh

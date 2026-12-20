@@ -276,6 +276,54 @@ when `status: "failed"`; `ai organize undo` fails when
 `status: "conflict"`; validation/HTTP errors exit non-zero with
 `{"ok": false, "error": "..."}` under `--json`.
 
+## Daemon IPC and GUI
+
+Every `ai` command is also drivable through `limniumd` with `--daemon`
+(`limnium --daemon ai config|test|ask|duplicates|organize plan|apply|undo`).
+The CLI maps each command onto a serde-defaulted IPC request; replies
+are the same deterministic JSON the direct commands return (redacted
+endpoint, credential references only, no secret values in errors).
+
+| IPC `cmd` | Purpose |
+|---|---|
+| `ai-config-get` | Current `<vault>/ai.json` config with the endpoint redacted and `api_key_ref` shown as the reference only; `configured` / `valid` / `validation_error` fields mirror `limnium ai config` |
+| `ai-config-set` | Partial config patch (endpoint, model, `api_key_ref`, `clear_api_key_ref`, max output tokens, timeout, prices, insecure-http flag, JSON mode, request budget, temperature). Only `env:NAME` / `file:PATH` references are accepted; raw secrets are refused before saving; validation uses the core `AiConfig` rules |
+| `ai-test` | `AiTest { dry_run }` — connectivity check or redacted preview; dry run sends nothing and resolves no credential |
+| `ai-ask` | `AiAsk { question, include_vault, path, dry_run }` — read-only Q&A over deterministic vault/space metadata (never file contents) |
+| `ai-duplicates` | `AiDuplicates { paths, filters/options, max_clusters, max_members_per_cluster, max_prompt_bytes, dry_run }` — live scan + advisory model review; returns the validated review report, never deletes or moves files |
+| `ai-organize-plan` | `AiOrganizePlan { root, max_files, dry_run }` — bounded metadata inventory + model call; returns the validated plan report (`plan` is nested and stateless JSON) and touches no files |
+| `ai-organize-apply` | `AiOrganizeApply { plan, confirm, no_backup, tag, plan_file }` — core revalidates the plan digest and filesystem, requires `confirm == plan.plan_id`, takes a pre-organize vault snapshot by default, journals every move, and returns the apply report |
+| `ai-organize-undo` | `AiOrganizeUndo { plan }` — reverses the journaled moves and removes only empty directories the plan created |
+
+Plan JSON travels statelessly in the request/reply (like the cleanup
+IPC flow). `--plan-out` and `--review-out` remain CLI-side file outputs
+written from the daemon reply; `--plan-out` is not written for dry runs.
+
+### Desktop app (GUI)
+
+The GPUI app is a client of the same daemon IPC:
+
+* **Settings → AI assistant** — endpoint, model, credential reference
+  (`env:` / `file:` only; a raw secret is rejected locally and never
+  shown), max output tokens, JSON mode toggle, Save, a dry-run test
+  (sends nothing) and a live Test connection. Status shows
+  configured/configured-but-invalid/not configured/offline/unavailable;
+  the redacted endpoint, reference, token usage, and estimated cost are
+  displayed.
+* **Review → duplicates** — after a scan, **Ask AI for review
+  (advisory)** (or dry run) sends `ai-duplicates` over the same scan
+  form's live-path filters and renders each suggestion with a Trust-law
+  badge (`EXACT · advisory` vs `REVIEW REQUIRED · advisory`), bounded
+  keep/delete lists, confidence, usage/cost, and notes. Nothing is
+  deleted or moved.
+* **Explorer → Live disk → AI folder organizer** — uses the live scan
+  folder as the root, offers a dry run and **Organize with AI** plan
+  generation, shows the bounded plan summary (move count, `from → to`
+  rows, journal/undo notes), and gates **Apply** on typing the exact
+  plan id. A toggle keeps the pre-organize vault snapshot on by default;
+  **Undo journaled moves** runs `ai-organize-undo`. Offline/sample data
+  is labelled unavailable and no sample plan is fabricated.
+
 ## Cost and token honesty
 
 * Every command that can call a model has `--dry-run`, which prints the
@@ -298,8 +346,10 @@ when `status: "failed"`; `ai organize undo` fails when
 
 * No streaming, conversation history, or multi-request tool loops;
   one prompt in, one structured answer out.
-* No GUI surface yet; commands are CLI/IPC-drivable only (not wired into
-  `limniumd` IPC — run them directly without `--daemon`).
+* No GUI Q&A panel yet: `ai ask` is available from the CLI (direct or
+  `--daemon`) and over IPC (`ai-ask`).
+* The GUI duplicate review rescans live paths from the scan form; a
+  snapshot-only scan cannot be sent to the AI review.
 * Duplicate review is single-shot over at most `--max-clusters` and
   `max_members_per_cluster`; clusters dropped by budget/limits are
   flagged (`clusters_truncated`, `members_truncated`), and suggestions
@@ -330,7 +380,16 @@ plan tamper/drift refusal, apply→undo roundtrip, conflict handling,
 mid-flight failure via an injected rename in `organize.rs` unit tests,
 backup snapshot). CLI: `limnium-cli/tests/ai_cli.rs` (config, test
 dry-run/live, ask context determinism, duplicate review + `--review-out`,
-organize plan/apply/undo + conflict + `--no-backup`, localized help).
+organize plan/apply/undo + conflict + `--no-backup`, localized help,
+`--daemon` parity). Daemon IPC: unit tests in
+`limnium-cli/src/daemon.rs` cover config get/set (redaction, raw-secret
+refusal), test/ask against a local mock HTTP server, duplicate review,
+and organize plan→apply→undo over the IPC handlers including wrong/missing
+confirmation, tampered-plan refusal, and journal re-apply refusal. GUI:
+`limnium-app/src/ai_ui.rs` pure helper tests (config form/secret
+validation, status, trust badges, bounded plan summary, exact plan-id
+confirmation gating, apply/undo/usage formatting) plus offline
+`MockClient` unavailable tests.
 All model traffic goes to an in-process local mock HTTP server
-(`MockAi` in `limnium-core/tests/common/mod.rs` and an inline mock in
-the CLI test); no test touches the real network.
+(`MockAi` in `limnium-core/tests/common/mod.rs`, inline mocks in the CLI
+tests and daemon IPC tests); no test touches the real network.

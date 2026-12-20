@@ -1278,6 +1278,404 @@ fn handle_duplicates_cleanup_plan_request(shared: &Arc<Mutex<Shared>>, request: 
     }))
 }
 
+fn shared_vault_dir(shared: &Arc<Mutex<Shared>>) -> Result<PathBuf, Reply> {
+    shared
+        .lock()
+        .map(|state| state.vault_dir.clone())
+        .map_err(|_| Reply::err("daemon state poisoned"))
+}
+
+fn ai_config_value(
+    vault_dir: &Path,
+    config: &limnium_core::ai::AiConfig,
+    changed: bool,
+) -> Result<serde_json::Value, String> {
+    let config_path = vault_dir.join(limnium_core::ai::AI_CONFIG_FILE);
+    let validation = config.validate();
+    let mut value = serde_json::to_value(config).map_err(|error| error.to_string())?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "endpoint".to_string(),
+            serde_json::json!(limnium_core::ai::redact_endpoint(&config.endpoint)),
+        );
+        object.insert(
+            "config_path".to_string(),
+            serde_json::json!(config_path.display().to_string()),
+        );
+        object.insert("changed".to_string(), serde_json::json!(changed));
+        object.insert(
+            "configured".to_string(),
+            serde_json::json!(config.is_configured()),
+        );
+        object.insert("valid".to_string(), serde_json::json!(validation.is_ok()));
+        if let Err(error) = &validation {
+            object.insert(
+                "validation_error".to_string(),
+                serde_json::json!(error.to_string()),
+            );
+        }
+    }
+    Ok(value)
+}
+
+fn ai_config_reply(shared: &Arc<Mutex<Shared>>) -> Reply {
+    let vault_dir = match shared_vault_dir(shared) {
+        Ok(dir) => dir,
+        Err(reply) => return reply,
+    };
+    let config = match limnium_core::ai::AiConfig::load(&vault_dir) {
+        Ok(config) => config,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    match ai_config_value(&vault_dir, &config, false) {
+        Ok(value) => Reply::ok(value),
+        Err(error) => Reply::err(error),
+    }
+}
+
+/// Apply a partial AI config patch over IPC (`limnium ai config --daemon`,
+/// GUI Settings → AI assistant). Credential references only: a raw
+/// secret passed as `api_key_ref` is refused before anything is saved;
+/// the reply shows the reference, never a resolved value.
+#[allow(clippy::too_many_lines)]
+fn handle_ai_config_set_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
+    let Request::AiConfigSet {
+        endpoint,
+        model,
+        api_key_ref,
+        clear_api_key_ref,
+        max_output_tokens,
+        timeout_secs,
+        input_cost_per_million_usd,
+        output_cost_per_million_usd,
+        allow_insecure_http,
+        json_mode,
+        max_requests_per_call,
+        temperature,
+    } = request
+    else {
+        return Reply::err("internal: not an ai config set request");
+    };
+    if api_key_ref.is_some() && *clear_api_key_ref {
+        return Reply::err("api_key_ref and clear_api_key_ref are mutually exclusive");
+    }
+    let vault_dir = match shared_vault_dir(shared) {
+        Ok(dir) => dir,
+        Err(reply) => return reply,
+    };
+    let mut config = match limnium_core::ai::AiConfig::load(&vault_dir) {
+        Ok(config) => config,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    let mut changed = false;
+    if let Some(value) = endpoint {
+        config.endpoint = value.trim().to_string();
+        changed = true;
+    }
+    if let Some(value) = model {
+        config.model = value.trim().to_string();
+        changed = true;
+    }
+    if let Some(reference) = api_key_ref {
+        let reference = reference.trim();
+        if let Err(error) = limnium_core::target::validate_token_ref(reference) {
+            return Reply::err(format!("AI api_key_ref: {error}"));
+        }
+        config.api_key_ref = Some(reference.to_string());
+        changed = true;
+    }
+    if *clear_api_key_ref {
+        config.api_key_ref = None;
+        changed = true;
+    }
+    if let Some(value) = max_output_tokens {
+        config.max_output_tokens = *value;
+        changed = true;
+    }
+    if let Some(value) = timeout_secs {
+        config.timeout_secs = *value;
+        changed = true;
+    }
+    if let Some(value) = input_cost_per_million_usd {
+        config.input_cost_per_million_usd = Some(*value);
+        changed = true;
+    }
+    if let Some(value) = output_cost_per_million_usd {
+        config.output_cost_per_million_usd = Some(*value);
+        changed = true;
+    }
+    if let Some(value) = allow_insecure_http {
+        config.allow_insecure_http = *value;
+        changed = true;
+    }
+    if let Some(value) = json_mode {
+        config.json_mode = *value;
+        changed = true;
+    }
+    if let Some(value) = max_requests_per_call {
+        config.max_requests_per_call = *value;
+        changed = true;
+    }
+    if let Some(value) = temperature {
+        config.temperature = *value;
+        changed = true;
+    }
+    if changed {
+        if let Err(error) = config.validate() {
+            return Reply::err(error.to_string());
+        }
+        if let Err(error) = config.save(&vault_dir) {
+            return Reply::err(error.to_string());
+        }
+    }
+    match ai_config_value(&vault_dir, &config, changed) {
+        Ok(value) => Reply::ok(value),
+        Err(error) => Reply::err(error),
+    }
+}
+
+fn handle_ai_test_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
+    let Request::AiTest { dry_run } = request else {
+        return Reply::err("internal: not an ai test request");
+    };
+    let vault_dir = match shared_vault_dir(shared) {
+        Ok(dir) => dir,
+        Err(reply) => return reply,
+    };
+    let config = match limnium_core::ai::AiConfig::load(&vault_dir) {
+        Ok(config) => config,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    match limnium_core::ai::test_connection(&config, *dry_run) {
+        Ok(report) => match serde_json::to_value(&report) {
+            Ok(value) => Reply::ok(value),
+            Err(error) => Reply::err(error.to_string()),
+        },
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
+fn handle_ai_ask_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
+    let Request::AiAsk {
+        question,
+        include_vault,
+        path,
+        dry_run,
+    } = request
+    else {
+        return Reply::err("internal: not an ai ask request");
+    };
+    let vault_dir = match shared_vault_dir(shared) {
+        Ok(dir) => dir,
+        Err(reply) => return reply,
+    };
+    let config = match limnium_core::ai::AiConfig::load(&vault_dir) {
+        Ok(config) => config,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    let mut context = limnium_core::ai::AskContext::default();
+    if *include_vault {
+        match with_vault(shared, |vault| {
+            let status = vault.status().map_err(|error| error.to_string())?;
+            let snapshots = vault.snapshots().to_vec();
+            Ok(limnium_core::ai::ask_vault_context(&status, &snapshots))
+        }) {
+            Ok(vault_context) => context.vault = Some(vault_context),
+            Err(reply) => return reply,
+        }
+    }
+    if let Some(dir) = path {
+        let scan_opts = limnium_core::space::ScanOptions {
+            max_entries: Some(5_000),
+            summary_depth: 1,
+            top: 5,
+            ..limnium_core::space::ScanOptions::default()
+        };
+        let scan = match limnium_core::space::scan_directory(Path::new(dir), &scan_opts) {
+            Ok(scan) => scan,
+            Err(error) => return Reply::err(error.to_string()),
+        };
+        context.space = Some(limnium_core::ai::ask_space_context(&scan));
+    }
+    match limnium_core::ai::answer_question(&config, question, &context, *dry_run) {
+        Ok(report) => match serde_json::to_value(&report) {
+            Ok(value) => Reply::ok(value),
+            Err(error) => Reply::err(error.to_string()),
+        },
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
+/// Advisory duplicate review over a live scan (`limnium ai duplicates`).
+/// Read-only: scans live paths, sends cluster metadata only, and never
+/// deletes or moves files (Trust law).
+#[allow(clippy::too_many_lines)]
+fn handle_ai_duplicates_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
+    let Request::AiDuplicates {
+        paths,
+        min_jaccard,
+        chunk_kb,
+        min_file_size,
+        max_file_size,
+        extensions,
+        perceptual,
+        perceptual_max_distance,
+        max_files,
+        max_clusters,
+        max_members_per_cluster,
+        max_prompt_bytes,
+        dry_run,
+    } = request
+    else {
+        return Reply::err("internal: not an ai duplicates request");
+    };
+    if paths.is_empty() {
+        return Reply::err("ai duplicates requires at least one --path <dir>");
+    }
+    let opts = match duplicate_options_from_fields(
+        *min_jaccard,
+        *chunk_kb,
+        *min_file_size,
+        *max_file_size,
+        extensions,
+        *perceptual,
+        *perceptual_max_distance,
+        *max_files,
+    ) {
+        Ok(opts) => opts,
+        Err(error) => return Reply::err(error),
+    };
+    let roots: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let report = match limnium_core::duplicates::scan_live_duplicates(&roots, &opts) {
+        Ok(report) => report,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    let vault_dir = match shared_vault_dir(shared) {
+        Ok(dir) => dir,
+        Err(reply) => return reply,
+    };
+    let config = match limnium_core::ai::AiConfig::load(&vault_dir) {
+        Ok(config) => config,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    let review_opts = limnium_core::ai::AiDuplicateReviewOptions {
+        max_clusters: *max_clusters,
+        max_members_per_cluster: *max_members_per_cluster,
+        max_prompt_bytes: *max_prompt_bytes,
+    };
+    match limnium_core::ai::review_duplicates(&config, &report, &review_opts, *dry_run) {
+        Ok(review) => match serde_json::to_value(&review) {
+            Ok(value) => Reply::ok(value),
+            Err(error) => Reply::err(error.to_string()),
+        },
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
+fn handle_ai_organize_plan_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
+    let Request::AiOrganizePlan {
+        root,
+        max_files,
+        dry_run,
+    } = request
+    else {
+        return Reply::err("internal: not an ai organize plan request");
+    };
+    if root.trim().is_empty() {
+        return Reply::err("ai organize plan needs a root directory");
+    }
+    let vault_dir = match shared_vault_dir(shared) {
+        Ok(dir) => dir,
+        Err(reply) => return reply,
+    };
+    let config = match limnium_core::ai::AiConfig::load(&vault_dir) {
+        Ok(config) => config,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    let max_files = max_files.unwrap_or(limnium_core::organize::DEFAULT_ORGANIZE_MAX_FILES);
+    match limnium_core::organize::plan_organize(&config, Path::new(root), max_files, *dry_run) {
+        Ok(report) => match serde_json::to_value(&report) {
+            Ok(value) => Reply::ok(value),
+            Err(error) => Reply::err(error.to_string()),
+        },
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
+/// Apply a confirmed organize plan over IPC. Confirmation, digest
+/// verification, filesystem revalidation, the pre-organize vault
+/// snapshot (unless `no_backup`), journaling, and moves are all
+/// enforced by the core organizer.
+fn handle_ai_organize_apply_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
+    let Request::AiOrganizeApply {
+        plan,
+        confirm,
+        no_backup,
+        tag,
+        plan_file,
+    } = request
+    else {
+        return Reply::err("internal: not an ai organize apply request");
+    };
+    let vault_dir = match shared_vault_dir(shared) {
+        Ok(dir) => dir,
+        Err(reply) => return reply,
+    };
+    let tag = tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(limnium_core::organize::ORGANIZE_BACKUP_TAG);
+    let plan_file_path = plan_file.as_deref().map(Path::new);
+    let opts = limnium_core::organize::OrganizeApplyOptions {
+        confirm: confirm.as_deref(),
+        journal_dir: &vault_dir,
+        backup_tag: tag,
+        no_backup: *no_backup,
+        plan_file: plan_file_path,
+    };
+    if *no_backup {
+        match limnium_core::organize::apply_organize_plan(plan, None, &opts) {
+            Ok(report) => match serde_json::to_value(&report) {
+                Ok(value) => Reply::ok(value),
+                Err(error) => Reply::err(error.to_string()),
+            },
+            Err(error) => Reply::err(error.to_string()),
+        }
+    } else {
+        let result = with_vault(shared, |vault| {
+            let report = limnium_core::organize::apply_organize_plan(plan, Some(vault), &opts)
+                .map_err(|error| error.to_string())?;
+            vault.checkpoint().map_err(|error| error.to_string())?;
+            Ok(report)
+        });
+        match result {
+            Ok(report) => match serde_json::to_value(&report) {
+                Ok(value) => Reply::ok(value),
+                Err(error) => Reply::err(error.to_string()),
+            },
+            Err(reply) => reply,
+        }
+    }
+}
+
+fn handle_ai_organize_undo_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
+    let Request::AiOrganizeUndo { plan } = request else {
+        return Reply::err("internal: not an ai organize undo request");
+    };
+    let vault_dir = match shared_vault_dir(shared) {
+        Ok(dir) => dir,
+        Err(reply) => return reply,
+    };
+    match limnium_core::organize::undo_organize_plan(plan, &vault_dir) {
+        Ok(report) => match serde_json::to_value(&report) {
+            Ok(value) => Reply::ok(value),
+            Err(error) => Reply::err(error.to_string()),
+        },
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
 #[allow(clippy::too_many_lines)] // single IPC dispatcher over every Request
 fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
     match request {
@@ -1582,6 +1980,14 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             remove,
             dry_run,
         } => handle_holds_set(shared, add, remove, *dry_run),
+        Request::AiConfigGet => ai_config_reply(shared),
+        Request::AiConfigSet { .. } => handle_ai_config_set_request(shared, request),
+        Request::AiTest { .. } => handle_ai_test_request(shared, request),
+        Request::AiAsk { .. } => handle_ai_ask_request(shared, request),
+        Request::AiDuplicates { .. } => handle_ai_duplicates_request(shared, request),
+        Request::AiOrganizePlan { .. } => handle_ai_organize_plan_request(shared, request),
+        Request::AiOrganizeApply { .. } => handle_ai_organize_apply_request(shared, request),
+        Request::AiOrganizeUndo { .. } => handle_ai_organize_undo_request(shared, request),
         Request::Shutdown => handle_shutdown_request(shared),
     }
 }
@@ -4469,6 +4875,635 @@ mod tests {
         let off = handle_request(&Request::SetApfsSnapshot { enabled: false }, &shared);
         assert!(off.ok, "{off:?}");
         assert!(!shared.lock().expect("lock").config.apfs_snapshot);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----- AI IPC tests -------------------------------------------------
+
+    struct MockAiState {
+        requests: usize,
+        status: u16,
+        content: String,
+    }
+
+    struct MockAi {
+        endpoint: String,
+        state: Arc<Mutex<MockAiState>>,
+    }
+
+    impl MockAi {
+        fn start() -> Self {
+            use std::net::TcpListener;
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ai");
+            let addr = listener.local_addr().expect("mock ai addr");
+            let state = Arc::new(Mutex::new(MockAiState {
+                requests: 0,
+                status: 200,
+                content: "{\"ok\":true}".to_string(),
+            }));
+            let thread_state = Arc::clone(&state);
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let state = Arc::clone(&thread_state);
+                    std::thread::spawn(move || {
+                        let _ = handle_mock_ai(stream, &state);
+                    });
+                }
+            });
+            Self {
+                endpoint: format!("http://{addr}/v1/chat/completions"),
+                state,
+            }
+        }
+
+        fn endpoint(&self) -> &str {
+            &self.endpoint
+        }
+
+        fn set_content(&self, content: &str) {
+            let mut state = self.state.lock().expect("mock ai state");
+            state.status = 200;
+            state.content = content.to_string();
+        }
+
+        fn request_count(&self) -> usize {
+            self.state.lock().expect("mock ai state").requests
+        }
+    }
+
+    fn handle_mock_ai(
+        stream: std::net::TcpStream,
+        state: &Arc<Mutex<MockAiState>>,
+    ) -> std::io::Result<()> {
+        use std::io::{BufRead, BufReader, Read};
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line)? == 0 {
+            return Ok(());
+        }
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = trimmed.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body)?;
+        }
+        let (status, response_body) = {
+            let mut guard = state.lock().expect("mock ai state");
+            guard.requests += 1;
+            let completion = serde_json::json!({
+                "id": "chatcmpl-daemon-mock",
+                "object": "chat.completion",
+                "model": "mock-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": guard.content},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+            });
+            (guard.status, completion.to_string())
+        };
+        let head = format!(
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            response_body.len()
+        );
+        let stream = reader.get_mut();
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(response_body.as_bytes())?;
+        stream.flush()
+    }
+
+    fn ai_config_set(
+        endpoint: Option<&str>,
+        model: Option<&str>,
+        api_key_ref: Option<&str>,
+        clear_api_key_ref: bool,
+    ) -> Request {
+        Request::AiConfigSet {
+            endpoint: endpoint.map(str::to_string),
+            model: model.map(str::to_string),
+            api_key_ref: api_key_ref.map(str::to_string),
+            clear_api_key_ref,
+            max_output_tokens: None,
+            timeout_secs: None,
+            input_cost_per_million_usd: None,
+            output_cost_per_million_usd: None,
+            allow_insecure_http: None,
+            json_mode: None,
+            max_requests_per_call: None,
+            temperature: None,
+        }
+    }
+
+    fn configure_mock_ai(vault_dir: &Path, shared: &Arc<Mutex<Shared>>, endpoint: &str) {
+        let _ = vault_dir;
+        let reply = handle_request(
+            &ai_config_set(Some(endpoint), Some("mock-model"), None, false),
+            shared,
+        );
+        assert!(reply.ok, "configure mock ai: {reply:?}");
+    }
+
+    #[test]
+    fn ai_config_get_set_over_ipc_redacts_and_rejects_raw_secrets() {
+        let dir = temp_dir("ai-config-ipc");
+        let vault_dir = dir.join("vault");
+        let shared = test_shared(&vault_dir);
+
+        let get = handle_request(&Request::AiConfigGet, &shared);
+        assert!(get.ok, "{get:?}");
+        let value = get.result.expect("config result");
+        assert_eq!(value["configured"], false);
+        assert_eq!(value["changed"], false);
+        assert_eq!(value["valid"], false);
+        assert!(value["validation_error"].is_string(), "{value}");
+        assert!(
+            value["config_path"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("ai.json"),
+            "{value}"
+        );
+
+        let mut set_request = ai_config_set(
+            Some("http://127.0.0.1:11434/v1/chat/completions"),
+            Some("llama3"),
+            Some("env:LIMNIUM_TEST_DAEMON_AI_KEY"),
+            false,
+        );
+        if let Request::AiConfigSet {
+            max_output_tokens,
+            timeout_secs,
+            input_cost_per_million_usd,
+            output_cost_per_million_usd,
+            json_mode,
+            ..
+        } = &mut set_request
+        {
+            *max_output_tokens = Some(512);
+            *timeout_secs = Some(30);
+            *input_cost_per_million_usd = Some(0.5);
+            *output_cost_per_million_usd = Some(1.5);
+            *json_mode = Some(false);
+        }
+        let set = handle_request(&set_request, &shared);
+        assert!(set.ok, "{set:?}");
+        let value = set.result.expect("set result");
+        assert_eq!(value["configured"], true);
+        assert_eq!(value["changed"], true);
+        assert_eq!(value["valid"], true);
+        assert_eq!(value["model"], "llama3");
+        assert_eq!(value["api_key_ref"], "env:LIMNIUM_TEST_DAEMON_AI_KEY");
+        assert_eq!(value["max_output_tokens"], 512);
+        assert_eq!(value["timeout_secs"], 30);
+        assert_eq!(value["json_mode"], false);
+        assert_eq!(value["input_cost_per_million_usd"], 0.5);
+        assert_eq!(value["output_cost_per_million_usd"], 1.5);
+        let stored = std::fs::read_to_string(vault_dir.join("ai.json")).expect("ai.json");
+        assert!(stored.contains("\"model\": \"llama3\""), "{stored}");
+        assert!(
+            stored.contains("\"api_key_ref\": \"env:LIMNIUM_TEST_DAEMON_AI_KEY\""),
+            "{stored}"
+        );
+
+        // Raw secrets are refused and never echoed back.
+        let raw = handle_request(
+            &ai_config_set(None, None, Some("sk-raw-secret-value"), false),
+            &shared,
+        );
+        assert!(!raw.ok, "raw secret must be refused: {raw:?}");
+        let error = raw.error.unwrap_or_default();
+        assert!(
+            error.contains("env:NAME") && error.contains("file:PATH"),
+            "error should explain the reference-only rule: {error}"
+        );
+        assert!(
+            !error.contains("sk-raw-secret-value"),
+            "raw secret must not be echoed: {error}"
+        );
+
+        let cleared = handle_request(&ai_config_set(None, None, None, true), &shared);
+        assert!(cleared.ok, "{cleared:?}");
+        let value = cleared.result.expect("clear result");
+        assert!(value["api_key_ref"].is_null(), "{value}");
+        assert_eq!(value["changed"], true);
+
+        // Invalid patches fail validation without touching ai.json.
+        let invalid = handle_request(
+            &Request::AiConfigSet {
+                endpoint: None,
+                model: Some("x".to_string()),
+                api_key_ref: None,
+                clear_api_key_ref: false,
+                max_output_tokens: Some(0),
+                timeout_secs: None,
+                input_cost_per_million_usd: None,
+                output_cost_per_million_usd: None,
+                allow_insecure_http: None,
+                json_mode: None,
+                max_requests_per_call: None,
+                temperature: None,
+            },
+            &shared,
+        );
+        assert!(!invalid.ok, "max_output_tokens=0 must fail: {invalid:?}");
+        let error = invalid.error.unwrap_or_default();
+        assert!(error.contains("max_output_tokens"), "{error}");
+        let stored = std::fs::read_to_string(vault_dir.join("ai.json")).expect("ai.json");
+        assert!(!stored.contains("\"model\": \"x\""), "{stored}");
+
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_test_and_ask_over_ipc_use_mock_endpoint() {
+        let dir = temp_dir("ai-test-ask-ipc");
+        let vault_dir = dir.join("vault");
+        let shared = test_shared(&vault_dir);
+        let mock = MockAi::start();
+        configure_mock_ai(&vault_dir, &shared, mock.endpoint());
+
+        let dry = handle_request(&Request::AiTest { dry_run: true }, &shared);
+        assert!(dry.ok, "{dry:?}");
+        let value = dry.result.expect("dry test result");
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["sent"], false);
+        assert!(value["preview"].is_object(), "{value}");
+        assert_eq!(mock.request_count(), 0, "dry run sends nothing");
+
+        mock.set_content("{\"ok\":true}");
+        let live = handle_request(&Request::AiTest { dry_run: false }, &shared);
+        assert!(live.ok, "{live:?}");
+        let value = live.result.expect("live test result");
+        assert_eq!(value["ok"], true, "{value}");
+        assert_eq!(value["sent"], true);
+        assert_eq!(value["usage"]["total_tokens"], 18);
+        assert_eq!(mock.request_count(), 1);
+
+        let space = dir.join("space");
+        std::fs::create_dir_all(&space).expect("space dir");
+        std::fs::write(space.join("a.txt"), b"hello").expect("write space file");
+        mock.set_content("The vault has no snapshots yet.");
+        let ask = handle_request(
+            &Request::AiAsk {
+                question: "summarize my vault".to_string(),
+                include_vault: true,
+                path: Some(space.display().to_string()),
+                dry_run: false,
+            },
+            &shared,
+        );
+        assert!(ask.ok, "{ask:?}");
+        let value = ask.result.expect("ask result");
+        assert_eq!(value["answer"], "The vault has no snapshots yet.");
+        assert_eq!(value["context_included"], true, "{value}");
+        assert_eq!(value["sent"], true);
+        let sources: Vec<&str> = value["context_sources"]
+            .as_array()
+            .expect("context sources")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(sources.contains(&"vault"), "sources: {sources:?}");
+        assert!(
+            sources.iter().any(|source| source.starts_with("space:")),
+            "sources: {sources:?}"
+        );
+        assert_eq!(mock.request_count(), 2);
+
+        let dry = handle_request(
+            &Request::AiAsk {
+                question: "summarize my vault".to_string(),
+                include_vault: false,
+                path: None,
+                dry_run: true,
+            },
+            &shared,
+        );
+        assert!(dry.ok, "{dry:?}");
+        let value = dry.result.expect("dry ask result");
+        assert_eq!(value["sent"], false);
+        assert!(value["preview"].is_object(), "{value}");
+        assert_eq!(mock.request_count(), 2, "dry ask sends nothing");
+
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_duplicates_review_over_ipc_returns_advisory_suggestions() {
+        let dir = temp_dir("ai-duplicates-ipc");
+        let vault_dir = dir.join("vault");
+        let shared = test_shared(&vault_dir);
+        let mock = MockAi::start();
+        configure_mock_ai(&vault_dir, &shared, mock.endpoint());
+
+        let root = dir.join("live");
+        std::fs::create_dir_all(root.join("copy")).expect("live dirs");
+        let bytes: Vec<u8> = (0..120_000u32)
+            .map(|i| (i.wrapping_mul(31) % 251) as u8)
+            .collect();
+        std::fs::write(root.join("a.bin"), &bytes).expect("write a");
+        std::fs::write(root.join("copy/b.bin"), &bytes).expect("write b");
+
+        // Compute the exact scan the handler will perform so the mock
+        // reply uses the real cluster id and member paths.
+        let opts = duplicate_options_from_fields(
+            limnium_core::duplicates::DEFAULT_MIN_JACCARD,
+            Some(16),
+            0,
+            None,
+            &[],
+            false,
+            limnium_core::duplicates::DEFAULT_PERCEPTUAL_DISTANCE,
+            None,
+        )
+        .expect("duplicate options");
+        let scan =
+            limnium_core::duplicates::scan_live_duplicates(std::slice::from_ref(&root), &opts)
+                .expect("scan live duplicates");
+        let cluster = scan.exact_clusters.first().expect("one exact cluster");
+        assert_eq!(cluster.members.len(), 2, "expected a two-member cluster");
+        let keep = cluster.members[0].path.clone();
+        let delete = cluster.members[1].path.clone();
+        let response = serde_json::json!({
+            "clusters": [{
+                "id": cluster.id,
+                "keep": [keep],
+                "delete": [delete],
+                "confidence": 0.95,
+                "reason": "byte-identical copy"
+            }]
+        });
+        mock.set_content(&response.to_string());
+
+        let dry = handle_request(
+            &Request::AiDuplicates {
+                paths: vec![root.display().to_string()],
+                min_jaccard: limnium_core::duplicates::DEFAULT_MIN_JACCARD,
+                chunk_kb: Some(16),
+                min_file_size: 0,
+                max_file_size: None,
+                extensions: Vec::new(),
+                perceptual: false,
+                perceptual_max_distance: limnium_core::duplicates::DEFAULT_PERCEPTUAL_DISTANCE,
+                max_files: None,
+                max_clusters: 10,
+                max_members_per_cluster: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_MEMBERS,
+                max_prompt_bytes: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_PROMPT_BYTES,
+                dry_run: true,
+            },
+            &shared,
+        );
+        assert!(dry.ok, "{dry:?}");
+        let value = dry.result.expect("dry review result");
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["sent"], false);
+        assert_eq!(value["clusters_sent"], 1, "{value}");
+        assert!(value["preview"].is_object(), "{value}");
+        assert_eq!(mock.request_count(), 0, "dry run sends nothing");
+
+        let live = handle_request(
+            &Request::AiDuplicates {
+                paths: vec![root.display().to_string()],
+                min_jaccard: limnium_core::duplicates::DEFAULT_MIN_JACCARD,
+                chunk_kb: Some(16),
+                min_file_size: 0,
+                max_file_size: None,
+                extensions: Vec::new(),
+                perceptual: false,
+                perceptual_max_distance: limnium_core::duplicates::DEFAULT_PERCEPTUAL_DISTANCE,
+                max_files: None,
+                max_clusters: 10,
+                max_members_per_cluster: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_MEMBERS,
+                max_prompt_bytes: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_PROMPT_BYTES,
+                dry_run: false,
+            },
+            &shared,
+        );
+        assert!(live.ok, "{live:?}");
+        let value = live.result.expect("live review result");
+        assert_eq!(value["sent"], true);
+        assert_eq!(value["dry_run"], false);
+        let suggestions = value["suggestions"].as_array().expect("suggestions");
+        assert_eq!(suggestions.len(), 1, "{value}");
+        let suggestion = &suggestions[0];
+        assert_eq!(suggestion["cluster_id"], cluster.id);
+        assert_eq!(suggestion["kind"], "exact");
+        assert_eq!(suggestion["trust"], "exact");
+        assert_eq!(suggestion["advisory"], true);
+        assert_eq!(suggestion["delete_bytes"], 120_000);
+        assert_eq!(mock.request_count(), 1);
+        // Nothing was deleted or moved.
+        assert!(root.join("a.bin").exists() && root.join("copy/b.bin").exists());
+
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ai_organize_plan_apply_undo_over_ipc_enforces_confirm_and_tamper_checks() {
+        let dir = temp_dir("ai-organize-ipc");
+        let vault_dir = dir.join("vault");
+        let shared = test_shared(&vault_dir);
+        let mock = MockAi::start();
+        configure_mock_ai(&vault_dir, &shared, mock.endpoint());
+
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).expect("root dir");
+        std::fs::write(root.join("note.txt"), b"notes").expect("write note");
+
+        mock.set_content(
+            &serde_json::json!({
+                "moves": [{
+                    "from": "note.txt",
+                    "to": "docs/note.txt",
+                    "reason": "text document"
+                }]
+            })
+            .to_string(),
+        );
+
+        let dry = handle_request(
+            &Request::AiOrganizePlan {
+                root: root.display().to_string(),
+                max_files: None,
+                dry_run: true,
+            },
+            &shared,
+        );
+        assert!(dry.ok, "{dry:?}");
+        let value = dry.result.expect("dry plan result");
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["sent"], false);
+        assert!(value["plan"].is_null(), "{value}");
+        assert!(value["preview"].is_object(), "{value}");
+        assert_eq!(mock.request_count(), 0, "dry plan sends nothing");
+
+        let plan_reply = handle_request(
+            &Request::AiOrganizePlan {
+                root: root.display().to_string(),
+                max_files: None,
+                dry_run: false,
+            },
+            &shared,
+        );
+        assert!(plan_reply.ok, "{plan_reply:?}");
+        let value = plan_reply.result.expect("plan result");
+        assert_eq!(value["sent"], true);
+        assert_eq!(value["moves_proposed"], 1, "{value}");
+        let plan: limnium_core::organize::OrganizePlan =
+            serde_json::from_value(value["plan"].clone()).expect("plan json");
+        assert_eq!(plan.moves.len(), 1);
+        assert_eq!(plan.moves[0].from, "note.txt");
+        assert_eq!(plan.moves[0].to, "docs/note.txt");
+        assert_eq!(mock.request_count(), 1);
+        assert!(
+            root.join("note.txt").exists() && !root.join("docs/note.txt").exists(),
+            "planning must never move files"
+        );
+
+        // Missing and wrong confirmations are refused without touching files.
+        let missing = handle_request(
+            &Request::AiOrganizeApply {
+                plan: plan.clone(),
+                confirm: None,
+                no_backup: false,
+                tag: None,
+                plan_file: None,
+            },
+            &shared,
+        );
+        assert!(!missing.ok, "missing confirm must fail: {missing:?}");
+        let error = missing.error.unwrap_or_default();
+        assert!(
+            error.contains("refusing to apply organize plan without confirmation"),
+            "{error}"
+        );
+        let wrong = handle_request(
+            &Request::AiOrganizeApply {
+                plan: plan.clone(),
+                confirm: Some("0000000000000000".to_string()),
+                no_backup: false,
+                tag: None,
+                plan_file: None,
+            },
+            &shared,
+        );
+        assert!(!wrong.ok, "wrong confirm must fail: {wrong:?}");
+        let error = wrong.error.unwrap_or_default();
+        assert!(error.contains("confirmation does not match"), "{error}");
+        assert!(
+            root.join("note.txt").exists(),
+            "refusals leave files untouched"
+        );
+
+        // A tampered plan (moves edited under the old plan id) is refused.
+        let mut tampered = plan.clone();
+        tampered.moves[0].to = "docs/tampered.txt".to_string();
+        let tamper = handle_request(
+            &Request::AiOrganizeApply {
+                plan: tampered,
+                confirm: Some(plan.plan_id.clone()),
+                no_backup: false,
+                tag: None,
+                plan_file: None,
+            },
+            &shared,
+        );
+        assert!(!tamper.ok, "tampered plan must fail: {tamper:?}");
+        let error = tamper.error.unwrap_or_default();
+        assert!(error.contains("integrity check failed"), "{error}");
+        assert!(
+            root.join("note.txt").exists(),
+            "tampered plan leaves files untouched"
+        );
+
+        // Apply with the exact plan id takes a pre-organize snapshot and journals.
+        let applied = handle_request(
+            &Request::AiOrganizeApply {
+                plan: plan.clone(),
+                confirm: Some(plan.plan_id.clone()),
+                no_backup: false,
+                tag: Some("pre-organize".to_string()),
+                plan_file: Some("/tmp/organize-plan.json".to_string()),
+            },
+            &shared,
+        );
+        assert!(applied.ok, "{applied:?}");
+        let value = applied.result.expect("apply result");
+        assert_eq!(value["status"], "applied", "{value}");
+        assert_eq!(value["applied"].as_array().map(Vec::len), Some(1));
+        assert!(value["backup_seq"].as_u64().is_some(), "{value}");
+        assert!(
+            value["undo_command"]
+                .as_str()
+                .unwrap_or("")
+                .contains("/tmp/organize-plan.json"),
+            "{value}"
+        );
+        let journal_path = value["journal_path"]
+            .as_str()
+            .expect("journal path")
+            .to_string();
+        assert!(
+            std::path::Path::new(&journal_path).exists(),
+            "journal must exist at {journal_path}"
+        );
+        assert!(journal_path.starts_with(&vault_dir.display().to_string()));
+        assert!(
+            root.join("docs/note.txt").exists() && !root.join("note.txt").exists(),
+            "apply performs the move"
+        );
+
+        // Re-applying while the journal exists is refused.
+        let reapply = handle_request(
+            &Request::AiOrganizeApply {
+                plan: plan.clone(),
+                confirm: Some(plan.plan_id.clone()),
+                no_backup: false,
+                tag: None,
+                plan_file: None,
+            },
+            &shared,
+        );
+        assert!(!reapply.ok, "re-apply must fail: {reapply:?}");
+        let error = reapply.error.unwrap_or_default();
+        assert!(error.contains("journal already exists"), "{error}");
+
+        // Undo reverses the journaled move and removes the created directory.
+        let undo = handle_request(&Request::AiOrganizeUndo { plan: plan.clone() }, &shared);
+        assert!(undo.ok, "{undo:?}");
+        let value = undo.result.expect("undo result");
+        assert_eq!(value["status"], "undone", "{value}");
+        assert_eq!(value["reversed"].as_array().map(Vec::len), Some(1));
+        assert_eq!(value["remaining"].as_array().map(Vec::len), Some(0));
+        assert!(
+            root.join("note.txt").exists() && !root.join("docs/note.txt").exists(),
+            "undo restores the original path"
+        );
+        assert!(
+            !root.join("docs").exists(),
+            "empty created directory is removed on undo"
+        );
+
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);
     }

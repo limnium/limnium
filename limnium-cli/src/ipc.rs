@@ -559,7 +559,135 @@ pub enum Request {
         #[serde(default)]
         dry_run: bool,
     },
+    /// Current AI provider config (`<vault>/ai.json`) with the endpoint
+    /// redacted and credential references shown as refs only (never
+    /// secret values).
+    AiConfigGet,
+    /// Partial AI provider config update. Omitted fields stay unchanged;
+    /// `api_key_ref` accepts only `env:NAME` or `file:PATH` references
+    /// (raw secrets are refused) and `clear_api_key_ref` drops the
+    /// reference. Validation uses the core `AiConfig` rules.
+    AiConfigSet {
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        api_key_ref: Option<String>,
+        #[serde(default)]
+        clear_api_key_ref: bool,
+        #[serde(default)]
+        max_output_tokens: Option<u32>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        input_cost_per_million_usd: Option<f64>,
+        #[serde(default)]
+        output_cost_per_million_usd: Option<f64>,
+        #[serde(default)]
+        allow_insecure_http: Option<bool>,
+        #[serde(default)]
+        json_mode: Option<bool>,
+        #[serde(default)]
+        max_requests_per_call: Option<u32>,
+        #[serde(default)]
+        temperature: Option<f64>,
+    },
+    /// Tiny deterministic connectivity check against the configured model
+    /// endpoint (`limnium ai test`). `dry_run` previews the request
+    /// without sending anything or resolving the credential.
+    AiTest {
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// Read-only Q&A over deterministic vault/space metadata context
+    /// (`limnium ai ask`). Never sends file contents.
+    AiAsk {
+        #[serde(default)]
+        question: String,
+        #[serde(default)]
+        include_vault: bool,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// Advisory duplicate-cluster review over a live scan
+    /// (`limnium ai duplicates`). Read-only: never deletes or moves files.
+    AiDuplicates {
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default = "default_min_jaccard")]
+        min_jaccard: f64,
+        #[serde(default)]
+        chunk_kb: Option<u32>,
+        #[serde(default)]
+        min_file_size: u64,
+        #[serde(default)]
+        max_file_size: Option<u64>,
+        #[serde(default)]
+        extensions: Vec<String>,
+        #[serde(default = "default_perceptual_enabled")]
+        perceptual: bool,
+        #[serde(default = "default_perceptual_distance")]
+        perceptual_max_distance: u32,
+        #[serde(default)]
+        max_files: Option<usize>,
+        #[serde(default = "default_ai_review_clusters")]
+        max_clusters: usize,
+        #[serde(default = "default_ai_review_members")]
+        max_members_per_cluster: usize,
+        #[serde(default = "default_ai_review_prompt_bytes")]
+        max_prompt_bytes: usize,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// Inventory a folder (metadata only) and ask the configured model
+    /// for a validated organize plan (`limnium ai organize plan`). Never
+    /// touches files.
+    AiOrganizePlan {
+        #[serde(default)]
+        root: String,
+        #[serde(default)]
+        max_files: Option<usize>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// Apply a reviewed organize plan over IPC. `confirm` must equal
+    /// `plan.plan_id` exactly; the core revalidates the digest and every
+    /// file, takes a pre-organize vault snapshot by default, and records
+    /// a journal for undo.
+    AiOrganizeApply {
+        plan: limnium_core::organize::OrganizePlan,
+        #[serde(default)]
+        confirm: Option<String>,
+        #[serde(default)]
+        no_backup: bool,
+        #[serde(default)]
+        tag: Option<String>,
+        /// Display path of the originating plan file (used only in the
+        /// undo instruction).
+        #[serde(default)]
+        plan_file: Option<String>,
+    },
+    /// Reverse the journaled moves for an organize plan
+    /// (`limnium ai organize undo`).
+    AiOrganizeUndo {
+        plan: limnium_core::organize::OrganizePlan,
+    },
     Shutdown,
+}
+
+fn default_ai_review_clusters() -> usize {
+    limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_CLUSTERS
+}
+
+fn default_ai_review_members() -> usize {
+    limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_MEMBERS
+}
+
+fn default_ai_review_prompt_bytes() -> usize {
+    limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_PROMPT_BYTES
 }
 
 fn default_policy_years() -> u32 {
@@ -1670,6 +1798,147 @@ mod tests {
             "{encoded}"
         );
         assert!(encoded.contains(r#""now_ms":42"#), "{encoded}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ai_requests_default_fields_and_roundtrip() {
+        let get: Request =
+            serde_json::from_str(r#"{"cmd":"ai-config-get"}"#).expect("ai config get");
+        assert!(matches!(get, Request::AiConfigGet));
+        let set: Request = serde_json::from_str(
+            r#"{"cmd":"ai-config-set","endpoint":"http://127.0.0.1:1/v1","model":"m","api_key_ref":"env:KEY"}"#,
+        )
+        .expect("ai config set defaults");
+        match set {
+            Request::AiConfigSet {
+                endpoint,
+                model,
+                api_key_ref,
+                clear_api_key_ref,
+                max_output_tokens,
+                json_mode,
+                ..
+            } => {
+                assert_eq!(endpoint.as_deref(), Some("http://127.0.0.1:1/v1"));
+                assert_eq!(model.as_deref(), Some("m"));
+                assert_eq!(api_key_ref.as_deref(), Some("env:KEY"));
+                assert!(!clear_api_key_ref);
+                assert!(max_output_tokens.is_none());
+                assert!(json_mode.is_none());
+            }
+            other => panic!("expected AiConfigSet, got {other:?}"),
+        }
+        let test: Request = serde_json::from_str(r#"{"cmd":"ai-test"}"#).expect("ai test defaults");
+        match test {
+            Request::AiTest { dry_run } => assert!(!dry_run, "dry_run defaults to false"),
+            other => panic!("expected AiTest, got {other:?}"),
+        }
+        let ask: Request =
+            serde_json::from_str(r#"{"cmd":"ai-ask","question":"hi"}"#).expect("ai ask defaults");
+        match ask {
+            Request::AiAsk {
+                question,
+                include_vault,
+                path,
+                dry_run,
+            } => {
+                assert_eq!(question, "hi");
+                assert!(!include_vault);
+                assert!(path.is_none());
+                assert!(!dry_run);
+            }
+            other => panic!("expected AiAsk, got {other:?}"),
+        }
+        let duplicates: Request = serde_json::from_str(
+            r#"{"cmd":"ai-duplicates","paths":["/tmp/live"],"max_clusters":3}"#,
+        )
+        .expect("ai duplicates defaults");
+        match duplicates {
+            Request::AiDuplicates {
+                paths,
+                min_jaccard,
+                chunk_kb,
+                perceptual,
+                max_clusters,
+                max_members_per_cluster,
+                max_prompt_bytes,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(paths, vec!["/tmp/live".to_string()]);
+                assert!(
+                    (min_jaccard - limnium_core::duplicates::DEFAULT_MIN_JACCARD).abs()
+                        < f64::EPSILON,
+                    "min_jaccard defaults to the core threshold"
+                );
+                assert!(chunk_kb.is_none());
+                assert!(perceptual);
+                assert_eq!(max_clusters, 3);
+                assert_eq!(
+                    max_members_per_cluster,
+                    limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_MEMBERS
+                );
+                assert_eq!(
+                    max_prompt_bytes,
+                    limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_PROMPT_BYTES
+                );
+                assert!(!dry_run);
+            }
+            other => panic!("expected AiDuplicates, got {other:?}"),
+        }
+        let plan: Request =
+            serde_json::from_str(r#"{"cmd":"ai-organize-plan","root":"/tmp/root"}"#)
+                .expect("ai organize plan defaults");
+        match plan {
+            Request::AiOrganizePlan {
+                root,
+                max_files,
+                dry_run,
+            } => {
+                assert_eq!(root, "/tmp/root");
+                assert!(max_files.is_none());
+                assert!(!dry_run);
+            }
+            other => panic!("expected AiOrganizePlan, got {other:?}"),
+        }
+        let organize_plan = limnium_core::organize::OrganizePlan {
+            schema: limnium_core::organize::ORGANIZE_PLAN_SCHEMA,
+            plan_id: "0123456789abcdef".to_string(),
+            root: "/tmp/root".to_string(),
+            moves: Vec::new(),
+            total_files: 0,
+            notes: Vec::new(),
+        };
+        let apply = serde_json::to_string(&Request::AiOrganizeApply {
+            plan: organize_plan.clone(),
+            confirm: Some(organize_plan.plan_id.clone()),
+            no_backup: false,
+            tag: None,
+            plan_file: Some("/tmp/plan.json".to_string()),
+        })
+        .expect("serialize ai-organize-apply");
+        assert!(apply.contains(r#""cmd":"ai-organize-apply""#), "{apply}");
+        assert!(apply.contains(r#""confirm":"0123456789abcdef""#), "{apply}");
+        let decoded: Request = serde_json::from_str(&apply).expect("decode ai-organize-apply");
+        match decoded {
+            Request::AiOrganizeApply {
+                confirm, no_backup, ..
+            } => {
+                assert_eq!(confirm.as_deref(), Some("0123456789abcdef"));
+                assert!(!no_backup);
+            }
+            other => panic!("expected AiOrganizeApply, got {other:?}"),
+        }
+        let undo: Request = serde_json::from_str(&format!(
+            r#"{{"cmd":"ai-organize-undo","plan":{}}}"#,
+            serde_json::to_string(&organize_plan).expect("plan json")
+        ))
+        .expect("ai organize undo");
+        match undo {
+            Request::AiOrganizeUndo { plan } => assert_eq!(plan.plan_id, organize_plan.plan_id),
+            other => panic!("expected AiOrganizeUndo, got {other:?}"),
+        }
     }
 
     #[cfg(windows)]
