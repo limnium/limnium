@@ -693,6 +693,7 @@ impl Drop for MockSftp {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum MockGcmAead {
     Aes128(Aes128Gcm),
     Aes256(Aes256Gcm),

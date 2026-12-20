@@ -20,8 +20,11 @@ use std::thread;
 use std::time::Duration;
 
 pub mod sftp;
+pub mod smb;
 #[allow(unused_imports)]
 pub use sftp::{mock_host_certificate_ca_blob, MockHostKey, MockSftp, MockSftpConfig};
+#[allow(unused_imports)]
+pub use smb::{MockSmb, MockSmbConfig, MockSmbFailure};
 #[cfg(unix)]
 pub mod ssh_agent;
 #[cfg(unix)]

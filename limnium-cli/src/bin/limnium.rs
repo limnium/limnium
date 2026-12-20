@@ -344,6 +344,57 @@ struct SftpAddArgs {
     sftp_agent_socket: Option<String>,
 }
 
+/// SMB2/3 provider transport options shared by `provider add`,
+/// `provider setup` (wave 19).
+#[derive(Clone, Debug, Default, clap::Args)]
+#[allow(clippy::struct_field_names)]
+struct SmbAddArgs {
+    /// SMB host name or IP address (enables the SMB transport).
+    #[arg(long = "smb-host")]
+    smb_host: Option<String>,
+    /// SMB port (default 445).
+    #[arg(long = "smb-port")]
+    smb_port: Option<u16>,
+    /// SMB share name (e.g. `backups`).
+    #[arg(long = "smb-share")]
+    smb_share: Option<String>,
+    /// SMB account user name (a named account signs the session).
+    #[arg(long = "smb-username")]
+    smb_username: Option<String>,
+    /// Password reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`; never a raw password).
+    #[arg(long = "smb-password-ref")]
+    smb_password_ref: Option<String>,
+    /// Optional NetBIOS/NT domain for NTLM authentication.
+    #[arg(long = "smb-domain")]
+    smb_domain: Option<String>,
+    /// Share-relative directory prefix (e.g. `limnium/slabs`; empty means
+    /// the share root).
+    #[arg(long = "smb-prefix")]
+    smb_prefix: Option<String>,
+    /// Refuse a guest/anonymous (unsigned) session (default true; pass
+    /// `--smb-require-signing false` to allow an unsigned session).
+    #[arg(
+        long = "smb-require-signing",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    smb_require_signing: bool,
+    /// Require SMB 3 encryption on the negotiated share/session (default
+    /// false: encryption follows what the server offers).
+    #[arg(long = "smb-require-encryption")]
+    smb_require_encryption: bool,
+    /// Connect/response timeout in milliseconds (default 30000).
+    #[arg(long = "smb-timeout-ms")]
+    smb_timeout_ms: Option<u64>,
+    /// Attempts per operation for retryable failures (default 3).
+    #[arg(long = "smb-max-attempts")]
+    smb_max_attempts: Option<u32>,
+    /// Base retry delay in milliseconds (default 200).
+    #[arg(long = "smb-retry-delay-ms")]
+    smb_retry_delay_ms: Option<u64>,
+}
+
 /// Consumer OAuth provider transport options shared by `provider add`,
 /// `provider setup` (#105).
 #[derive(Clone, Debug, Default, clap::Args)]
@@ -422,6 +473,8 @@ enum ProviderAction {
         oauth: OAuthAddArgs,
         #[command(flatten)]
         sftp: SftpAddArgs,
+        #[command(flatten)]
+        smb: SmbAddArgs,
     },
     /// Run an OAuth 2.0 authorization flow and write a token file (0600,
     /// atomic) for a consumer provider (#105).
@@ -544,6 +597,8 @@ enum ProviderAction {
         oauth: OAuthAddArgs,
         #[command(flatten)]
         sftp: SftpAddArgs,
+        #[command(flatten)]
+        smb: SmbAddArgs,
         /// Create the bucket if it does not exist.
         #[arg(long)]
         create_bucket: bool,
@@ -4496,6 +4551,7 @@ fn provider_daemon_request(action: &ProviderAction) -> Result<Request, String> {
             webdav,
             oauth,
             sftp,
+            smb,
         } => {
             let class = storage_class
                 .as_deref()
@@ -4515,6 +4571,7 @@ fn provider_daemon_request(action: &ProviderAction) -> Result<Request, String> {
                 webdav,
                 oauth,
                 sftp,
+                smb,
             )
             .map_err(|error| format!("error: {error}"))?;
             Ok(Request::ProviderSet {
@@ -5685,6 +5742,7 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             webdav,
             oauth,
             sftp,
+            smb,
         } => provider_add_cmd(
             vault_dir,
             &id,
@@ -5694,6 +5752,7 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             &webdav,
             &oauth,
             &sftp,
+            &smb,
             latency_ms.unwrap_or(0),
             storage_class.as_deref(),
             allow_archive,
@@ -5835,6 +5894,7 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             webdav,
             oauth,
             sftp,
+            smb,
             create_bucket,
             no_test,
             no_sync,
@@ -5854,6 +5914,7 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
                 &webdav,
                 &oauth,
                 &sftp,
+                &smb,
             )?;
             let latency = latency_ms.unwrap_or(0);
             with_vault(vault_dir, |vault| -> CmdResult {
@@ -6324,6 +6385,65 @@ fn build_sftp_transport(
     )))
 }
 
+fn build_smb_transport(
+    smb: &SmbAddArgs,
+) -> Result<Option<limnium_core::provider_route::ProviderTransport>, limnium_core::VaultError> {
+    use limnium_core::smb::{SmbTransport, DEFAULT_MAX_ATTEMPTS, DEFAULT_RETRY_DELAY_MS};
+    let Some(host) = &smb.smb_host else {
+        let stray = smb.smb_port.is_some()
+            || smb.smb_share.is_some()
+            || smb.smb_username.is_some()
+            || smb.smb_password_ref.is_some()
+            || smb.smb_domain.is_some()
+            || smb.smb_prefix.is_some();
+        if stray {
+            return Err(limnium_core::VaultError::Corrupt(
+                "--smb-host is required for the SMB transport".to_string(),
+            ));
+        }
+        return Ok(None);
+    };
+    let share = smb.smb_share.clone().ok_or_else(|| {
+        limnium_core::VaultError::Corrupt("--smb-share is required with --smb-host".to_string())
+    })?;
+    let username = smb.smb_username.clone().ok_or_else(|| {
+        limnium_core::VaultError::Corrupt("--smb-username is required with --smb-host".to_string())
+    })?;
+    let password_ref = smb.smb_password_ref.clone().ok_or_else(|| {
+        limnium_core::VaultError::Corrupt(
+            "--smb-password-ref is required (env:VAR, file:PATH, or keychain:SERVICE/ACCOUNT)"
+                .to_string(),
+        )
+    })?;
+    let mut transport = SmbTransport::new(host.clone(), share, username, password_ref);
+    if let Some(port) = smb.smb_port {
+        transport.port = port;
+    }
+    transport.domain = smb
+        .smb_domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|domain| !domain.is_empty())
+        .map(str::to_string);
+    if let Some(prefix) = &smb.smb_prefix {
+        transport.prefix.clone_from(prefix);
+    }
+    transport.require_signing = smb.smb_require_signing;
+    transport.require_encryption = smb.smb_require_encryption;
+    if let Some(timeout) = smb.smb_timeout_ms {
+        transport.timeout_ms = timeout;
+    }
+    transport.max_attempts = smb.smb_max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
+    transport.retry_delay_ms = smb.smb_retry_delay_ms.unwrap_or(DEFAULT_RETRY_DELAY_MS);
+    transport.validate().map_err(|error| {
+        limnium_core::VaultError::Corrupt(format!("invalid SMB transport: {error}"))
+    })?;
+    Ok(Some(limnium_core::provider_route::ProviderTransport::Smb(
+        transport,
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_provider_transport(
     _id: &str,
     dir: Option<&Path>,
@@ -6332,11 +6452,13 @@ fn build_provider_transport(
     webdav: &WebDavAddArgs,
     oauth: &OAuthAddArgs,
     sftp: &SftpAddArgs,
+    smb: &SmbAddArgs,
 ) -> Result<limnium_core::provider_route::ProviderTransport, limnium_core::VaultError> {
     let s3_transport = build_s3_transport(s3)?;
     let webdav_transport = build_webdav_transport(webdav)?;
     let oauth_transport = build_oauth_transport(oauth)?;
     let sftp_transport = build_sftp_transport(sftp)?;
+    let smb_transport = build_smb_transport(smb)?;
     match (
         dir,
         url,
@@ -6344,13 +6466,14 @@ fn build_provider_transport(
         webdav_transport,
         oauth_transport,
         sftp_transport,
+        smb_transport,
     ) {
-        (Some(root), None, None, None, None, None) => {
+        (Some(root), None, None, None, None, None, None) => {
             Ok(limnium_core::provider_route::ProviderTransport::LocalDir {
                 root: root.to_path_buf(),
             })
         }
-        (None, Some(base_url), None, None, None, None) => {
+        (None, Some(base_url), None, None, None, None, None) => {
             if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
                 return Err(limnium_core::VaultError::Corrupt(format!(
                     "provider URL must start with http:// or https://: {base_url}"
@@ -6360,14 +6483,15 @@ fn build_provider_transport(
                 base_url: base_url.to_string(),
             })
         }
-        (None, None, Some(transport), None, None, None)
-        | (None, None, None, Some(transport), None, None)
-        | (None, None, None, None, Some(transport), None)
-        | (None, None, None, None, None, Some(transport)) => Ok(transport),
+        (None, None, Some(transport), None, None, None, None)
+        | (None, None, None, Some(transport), None, None, None)
+        | (None, None, None, None, Some(transport), None, None)
+        | (None, None, None, None, None, Some(transport), None)
+        | (None, None, None, None, None, None, Some(transport)) => Ok(transport),
         _ => Err(limnium_core::VaultError::Corrupt(
             "provider needs exactly one of --dir, --url, --s3-endpoint/--bucket, \
              --webdav-url, --dropbox-token-ref, --google-drive-token-ref, \
-             --onedrive-token-ref, or --sftp-host"
+             --onedrive-token-ref, --sftp-host, or --smb-host"
                 .to_string(),
         )),
     }
@@ -6409,11 +6533,12 @@ fn provider_add_cmd(
     webdav: &WebDavAddArgs,
     oauth: &OAuthAddArgs,
     sftp: &SftpAddArgs,
+    smb: &SmbAddArgs,
     latency_ms: u32,
     storage_class: Option<&str>,
     allow_archive: bool,
 ) -> CmdResult {
-    let transport = build_provider_transport(id, dir, url, s3, webdav, oauth, sftp)?;
+    let transport = build_provider_transport(id, dir, url, s3, webdav, oauth, sftp, smb)?;
     with_vault(vault_dir, |vault| -> CmdResult {
         let config = apply_provider_endpoint(
             vault,
@@ -10319,6 +10444,15 @@ fn print_provider(value: &serde_json::Value) {
                             sftp["host"].as_str().unwrap_or("?"),
                             sftp["port"].as_u64().unwrap_or(22),
                             sftp["prefix"].as_str().unwrap_or(""),
+                        )
+                    } else if let Some(smb) = transport.get("smb") {
+                        format!(
+                            "smb {}@{}:{} (share {}, prefix {})",
+                            smb["username"].as_str().unwrap_or("?"),
+                            smb["host"].as_str().unwrap_or("?"),
+                            smb["port"].as_u64().unwrap_or(445),
+                            smb["share"].as_str().unwrap_or("?"),
+                            smb["prefix"].as_str().unwrap_or(""),
                         )
                     } else {
                         "?".to_string()

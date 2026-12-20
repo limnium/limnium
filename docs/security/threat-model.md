@@ -48,7 +48,7 @@ remain before 1.0.
    bytes and metadata, and to detect tampering/corruption.
 3. **Key material** — vault master key, recipient (X25519) secret keys,
    manifest signing (Ed25519) secret keys.
-4. **Credentials** — `serve` bearer tokens, provider/OAuth/SFTP/AI/
+4. **Credentials** — `serve` bearer tokens, provider/OAuth/SFTP/SMB/AI/
    webhook credential references, signing keys.
 5. **Host integrity** — the daemon process and the user's filesystem.
 6. **Release integrity** — source, binaries, and SBOM.
@@ -371,10 +371,12 @@ Secrets in process memory are not locked or zeroized by the product.
 - **Current state**: `providers.json` endpoints are local-directory
   roots (`LocalDir`), read-only HTTP(S) range base URLs (`Http`),
   S3-compatible buckets (`S3`, SigV4 — #89), `WebDAV` collections
-  (`WebDav`, Basic auth — #105), SFTP (`#105`), or OAuth consumer
-  storages. Credentials — S3/WebDAV keys, OAuth client secrets, SFTP
-  passwords/keys/passphrases, AI API keys, serve bearer tokens, and
-  alert webhook URLs — are stored **only as credential references**:
+  (`WebDav`, Basic auth — #105), SFTP (`#105`), SMB2/3 shares (`Smb`,
+  named-account NTLM — wave 19), or OAuth consumer storages.
+  Credentials — S3/WebDAV keys, OAuth client secrets, SFTP
+  passwords/keys/passphrases, SMB passwords, AI API keys, serve bearer
+  tokens, and alert webhook URLs — are stored **only as credential
+  references**:
   `env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT` (and/or a
   credentials-file path) — never as secret values; resolved credentials
   have redacted `Debug` output and error messages name references,
@@ -397,8 +399,9 @@ Secrets in process memory are not locked or zeroized by the product.
   terminate TLS and any additional provider auth in front of the
   endpoint (private network/VPN/Tailscale, reverse proxy, or
   object-store gateway), or rely on the reference-based env/file/
-  keychain credentials for S3/WebDAV/SFTP/OAuth. Never embed credentials
-  in URLs or `providers.json` — the file is plaintext vault metadata.
+  keychain credentials for S3/WebDAV/SFTP/SMB/OAuth. Never embed
+  credentials in URLs or `providers.json` — the file is plaintext vault
+  metadata.
   Limit env files and the credentials file to the API user (vault
   metadata never contains the values). Keychain entries are stored with
   the OS user's keychain protection (macOS `AfterFirstUnlockThisDeviceOnly`,
@@ -411,7 +414,11 @@ Secrets in process memory are not locked or zeroized by the product.
   the `serve` bearer token (§5); it is not persisted in the vault and
   not logged. The product HTTP client (`serve` clients / agent / remote
   restore) and the S3/WebDAV/HTTP-range provider transports implement
-  TLS in-process for `https://` endpoints. The engine's tiered `http:`
+  TLS in-process for `https://` endpoints. SMB does not use TLS: it
+  rides SMB2/3 over TCP with request signing verified by the `smb2`
+  client on named-account sessions (unsigned guest sessions are refused
+  by default via `require_signing`), and `require_encryption` refuses a
+  session without SMB3 encryption. The engine's tiered `http:`
   locator (`limnifs_core::http_locator`) still speaks plain HTTP;
   terminate TLS in a proxy, Tailscale, or a private network for that
   locator.
@@ -435,7 +442,7 @@ Secrets in process memory are not locked or zeroized by the product.
 - **Future requirement**: any future credential storage must use the OS
   keychain or environment/file references (never vault metadata,
   manifests, or logs), with least privilege and rotation; document it
-  here before shipping. (Provider/OAuth/SFTP/AI/webhook credential
+  here before shipping. (Provider/OAuth/SFTP/SMB/AI/webhook credential
   references follow this rule: env/file/keychain references only,
   redacted `Debug`/errors.)
 
@@ -592,7 +599,7 @@ CI runners.
 | Key freshness | `vault.key`/`state.json` rollback/replay not authenticated | Offline/immutable key-state backups; future signed state |
 | Daemon IPC | No app-level auth or peer-credential check; same-UID trust | Socket `0600` + `0700` vault dir; never share vault dir across users |
 | `serve` transport | Plain HTTP by default (token/bytes cleartext on wire); optional in-process TLS with mTLS (`--tls-client-ca`) and size/mtime-triggered cert/key/CA reload | Use `--tls-cert`/`--tls-key`/`--tls-client-ca` (`https://` verified by clients; mTLS adds a handshake gate) or TLS proxy/Tailscale/loopback; `0600` key; constant-time token compare |
-| Provider transport | `serve` supports in-process HTTPS on server and clients; the engine's `http:` locator still speaks plain HTTP; S3/WebDAV/HTTP-provider clients support in-process HTTPS (rustls + pure-Rust RustCrypto provider + OS native trust store) | Use `https://` for `serve` and S3/WebDAV/HTTP providers; TLS proxy for the engine `http:` locator; no secrets in `providers.json` |
+| Provider transport | `serve` supports in-process HTTPS on server and clients; the engine's `http:` locator still speaks plain HTTP; S3/WebDAV/HTTP-provider clients support in-process HTTPS (rustls + pure-Rust RustCrypto provider + OS native trust store); SMB2/3 uses request signing (required by default) and optional SMB3 encryption | Use `https://` for `serve` and S3/WebDAV/HTTP providers; keep SMB `require_signing` on and enable `require_encryption`; TLS proxy for the engine `http:` locator; no secrets in `providers.json` |
 | `serve` authz | Token grants whole served vault within quota; no per-host ACL | Trusted-device model; per-host tokens + quotas; rotate |
 | Provider credentials | References only: `env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT` (and/or a credentials-file path; never values), redacted `Debug`/errors; OS keychain backends on macOS/Linux/Windows with no plaintext fallback; HTTP range has no auth | Out-of-band env/file/keychain with least privilege; never put secrets in `providers.json`; fallback error if the OS keychain is unavailable |
 | Ransomware / local tampering | Local vault mutable; no local WORM | Offsite append-only `serve`, multi-provider redundancy, Object Lock (operator/provider-enforced) |
