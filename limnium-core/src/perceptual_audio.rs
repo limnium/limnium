@@ -1,9 +1,12 @@
 //! Pure-Rust audio perceptual fingerprints for duplicate detection (#111).
 //!
 //! Decoding goes through `symphonia` (WAV/PCM, MP3, FLAC, Ogg Vorbis,
-//! Ogg Opus, Matroska/WebM, MP4/M4A AAC/ALAC, AIFF/AIFC, CAF, and ADPCM;
-//! MPL-2.0, pure Rust) with `symphonia-opus` for Opus and
+//! Ogg Opus, Matroska/WebM, MP4/M4A AAC/ALAC, AIFF/AIFC PCM, CAF, and
+//! ADPCM; MPL-2.0, pure Rust) with `symphonia-opus` for Opus and
 //! `rustfft` (MIT/Apache-2.0, pure Rust) for the spectral analysis.
+//! AIFF-C `ima4` (`QuickTime` IMA ADPCM) is preprocessed here in pure Rust
+//! (34-byte packets per channel, 64 samples per packet, big-endian) into
+//! mono PCM before the shared resample/FFT pipeline.
 //! Decoded mono PCM is capped in bytes, sample rate, and duration
 //! before a fixed-size fingerprint is derived:
 //!
@@ -82,6 +85,242 @@ pub(crate) fn is_audio_extension(ext_lower: &str) -> bool {
             | "mkv"
             | "webm"
     )
+}
+
+/// Bytes in one `QuickTime` IMA ADPCM (`ima4`) packet for one channel.
+const AIFF_IMA4_PACKET_BYTES: usize = 34;
+/// Samples decoded from one `QuickTime` IMA ADPCM packet.
+const AIFF_IMA4_PACKET_FRAMES: usize = 64;
+
+/// IMA ADPCM step-index adjustment per nibble (`QuickTime` / WAV IMA).
+const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+/// IMA ADPCM step sizes indexed by step index (0..=88).
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+struct AiffCommon {
+    channels: usize,
+    num_sample_frames: u32,
+    sample_rate: u32,
+    compression: [u8; 4],
+}
+
+/// Decode an 80-bit IEEE 754 extended-precision sample rate (AIFF `COMM`).
+fn parse_extended80(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() < 10 {
+        return None;
+    }
+    let sign = if bytes[0] & 0x80 != 0 { -1.0 } else { 1.0 };
+    let exponent = (u32::from(bytes[0] & 0x7f) << 8) | u32::from(bytes[1]);
+    let mut mantissa = 0u64;
+    for &byte in &bytes[2..10] {
+        mantissa = (mantissa << 8) | u64::from(byte);
+    }
+    if exponent == 0 && mantissa == 0 {
+        return Some(0.0);
+    }
+    if exponent == 0x7fff {
+        return None;
+    }
+    let value = (mantissa as f64) * 2f64.powi(exponent as i32 - 16_383 - 63);
+    Some(sign * value)
+}
+
+fn parse_aiff_common(payload: &[u8]) -> Result<AiffCommon, String> {
+    if payload.len() < 22 {
+        return Err("invalid AIFF/AIFC audio: truncated COMM chunk".to_string());
+    }
+    let channels = usize::from(u16::from_be_bytes([payload[0], payload[1]]));
+    if channels == 0 || channels > AUDIO_MAX_CHANNELS {
+        return Err(format!(
+            "invalid AIFF/AIFC audio: unsupported channel count {channels}"
+        ));
+    }
+    let num_sample_frames = u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    let rate = parse_extended80(&payload[8..18])
+        .ok_or_else(|| "invalid AIFF/AIFC audio: invalid sample rate".to_string())?;
+    if !rate.is_finite() || rate <= 0.0 {
+        return Err("invalid AIFF/AIFC audio: invalid sample rate".to_string());
+    }
+    let rounded = rate.round();
+    if rounded > f64::from(AUDIO_MAX_SAMPLE_RATE) {
+        return Err(format!(
+            "AIFF/AIFC audio sample rate {rounded} exceeds cap {AUDIO_MAX_SAMPLE_RATE}"
+        ));
+    }
+    let sample_rate = rounded as u32;
+    Ok(AiffCommon {
+        channels,
+        num_sample_frames,
+        sample_rate,
+        compression: [payload[18], payload[19], payload[20], payload[21]],
+    })
+}
+
+fn decode_aiff_ima4_packet(packet: &[u8], out: &mut [f32; AIFF_IMA4_PACKET_FRAMES]) -> bool {
+    if packet.len() < AIFF_IMA4_PACKET_BYTES {
+        return false;
+    }
+    let header = u16::from_be_bytes([packet[0], packet[1]]);
+    let mut predictor = i32::from((header & 0xFF80) as i16);
+    let mut step_index = usize::from(header & 0x7F).min(88);
+    let mut position = 0usize;
+    for &byte in &packet[2..AIFF_IMA4_PACKET_BYTES] {
+        for nibble in [byte & 0x0f, byte >> 4] {
+            let step = IMA_STEP_TABLE[step_index];
+            let sign = (nibble & 0x08) != 0;
+            let delta = i32::from(nibble & 0x07);
+            let diff = ((2 * delta + 1) * step) >> 3;
+            let next = if sign {
+                predictor - diff
+            } else {
+                predictor + diff
+            };
+            predictor = next.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+            let index = step_index as i32 + IMA_INDEX_TABLE[usize::from(nibble)];
+            step_index = index.clamp(0, 88) as usize;
+            out[position] = predictor as f32 / 32768.0;
+            position += 1;
+        }
+    }
+    true
+}
+
+/// Preprocess AIFF-C `ima4` (`QuickTime` IMA ADPCM) audio into mono PCM.
+///
+/// `symphonia-format-riff`'s AIFF demuxer has no ADPCM packet info and
+/// rejects `ima4` compression types, so AIFF-C form files with the `ima4`
+/// compression type are decoded here. Other AIFF/AIFC payloads (PCM,
+/// `sowt`, `twos`, `fl32`, `fl64`, `ulaw`, `alaw`, ...) return `Ok(None)`
+/// and continue through the symphonia path; unsupported compression types
+/// (for example MACE) likewise fall through to symphonia's clean error.
+#[allow(clippy::too_many_lines)]
+fn decode_aiff_ima4(data: &[u8]) -> Result<Option<DecodedAudio>, String> {
+    if data.len() < 12 || &data[..4] != b"FORM" || &data[8..12] != b"AIFC" {
+        return Ok(None);
+    }
+    let form_len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let end = 8usize
+        .checked_add(form_len)
+        .ok_or_else(|| "invalid AIFF/AIFC audio: FORM size overflow".to_string())?;
+    if end > data.len() {
+        return Err("invalid AIFF/AIFC audio: truncated FORM chunk".to_string());
+    }
+    let mut pos = 12usize;
+    let mut common: Option<AiffCommon> = None;
+    let mut sound: Option<&[u8]> = None;
+    while pos + 8 <= end {
+        let kind = &data[pos..pos + 4];
+        let size = u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+            as usize;
+        pos += 8;
+        if size > end - pos {
+            return Err("invalid AIFF/AIFC audio: truncated chunk".to_string());
+        }
+        let payload = &data[pos..pos + size];
+        if kind == b"COMM" {
+            if common.is_some() {
+                return Err("invalid AIFF/AIFC audio: multiple COMM chunks".to_string());
+            }
+            common = Some(parse_aiff_common(payload)?);
+        } else if kind == b"SSND" && sound.is_none() {
+            sound = Some(payload);
+        }
+        pos += size;
+        if size % 2 == 1 && pos < end {
+            pos += 1;
+        }
+    }
+    let Some(common) = common else {
+        return Err("invalid AIFF/AIFC audio: missing COMM chunk".to_string());
+    };
+    if &common.compression != b"ima4" && &common.compression != b"IMA4" {
+        return Ok(None);
+    }
+    let sound = sound.ok_or_else(|| "invalid AIFF/AIFC audio: missing SSND chunk".to_string())?;
+    if sound.len() < 8 {
+        return Err("invalid AIFF/AIFC audio: truncated SSND chunk".to_string());
+    }
+    let offset = u32::from_be_bytes([sound[0], sound[1], sound[2], sound[3]]) as usize;
+    // SSND blockSize is alignment metadata only; QuickTime IMA packets are
+    // contiguous after the SSND offset, so decoding order is unaffected.
+    let _block_size = u32::from_be_bytes([sound[4], sound[5], sound[6], sound[7]]);
+    let data_start = 8usize
+        .checked_add(offset)
+        .ok_or_else(|| "invalid AIFF/AIFC audio: SSND offset overflow".to_string())?;
+    let audio = sound
+        .get(data_start..)
+        .ok_or_else(|| "invalid AIFF/AIFC audio: SSND offset outside chunk".to_string())?;
+    let packet_bytes = AIFF_IMA4_PACKET_BYTES
+        .checked_mul(common.channels)
+        .ok_or_else(|| "invalid AIFF/AIFC audio: IMA4 packet size overflow".to_string())?;
+    let available_packets = audio.len() / packet_bytes;
+    let declared_packets = common.num_sample_frames as usize;
+    // FFmpeg and CoreAudio write the 64-sample packet count into
+    // `numSampleFrames` for AIFF-C `ima4`; also accept an encoder that writes
+    // the decoded sample-frame count (which resolves to the same packet count
+    // only when it matches the available data exactly).
+    let packets = if declared_packets == 0 {
+        available_packets
+    } else if declared_packets <= available_packets {
+        declared_packets
+    } else {
+        let by_sample_frames = declared_packets.div_ceil(AIFF_IMA4_PACKET_FRAMES);
+        if by_sample_frames == available_packets {
+            by_sample_frames
+        } else {
+            return Err(format!(
+                "invalid AIFF/AIFC audio: IMA4 data truncated: {available_packets} packets available, {declared_packets} declared"
+            ));
+        }
+    };
+    if packets == 0 {
+        return Err("invalid AIFF/AIFC audio: IMA4 stream has no packets".to_string());
+    }
+    let cap = max_source_samples(common.sample_rate);
+    let mut mono: Vec<f32> =
+        Vec::with_capacity(packets.saturating_mul(AIFF_IMA4_PACKET_FRAMES).min(cap));
+    let mut channel_buf = [0f32; AIFF_IMA4_PACKET_FRAMES];
+    let mut frame_sum = [0f32; AIFF_IMA4_PACKET_FRAMES];
+    let inv_channels = 1.0 / common.channels as f32;
+    let mut cursor = 0usize;
+    'packets: for _ in 0..packets {
+        if mono.len() >= cap {
+            break;
+        }
+        frame_sum.fill(0.0);
+        for channel in 0..common.channels {
+            let start = cursor + channel * AIFF_IMA4_PACKET_BYTES;
+            let packet = audio
+                .get(start..start + AIFF_IMA4_PACKET_BYTES)
+                .ok_or_else(|| "invalid AIFF/AIFC audio: truncated IMA4 packet".to_string())?;
+            if !decode_aiff_ima4_packet(packet, &mut channel_buf) {
+                return Err("invalid AIFF/AIFC audio: truncated IMA4 packet".to_string());
+            }
+            for (sum, &sample) in frame_sum.iter_mut().zip(&channel_buf) {
+                *sum += sample;
+            }
+        }
+        cursor += packet_bytes;
+        for &sample in &frame_sum {
+            if mono.len() >= cap {
+                break 'packets;
+            }
+            mono.push(sample * inv_channels);
+        }
+    }
+    if mono.is_empty() {
+        return Err("invalid AIFF/AIFC audio: IMA4 stream has no samples".to_string());
+    }
+    Ok(Some(DecodedAudio {
+        samples: mono,
+        sample_rate: common.sample_rate,
+    }))
 }
 
 fn is_adts_aac(data: &[u8]) -> bool {
@@ -530,7 +769,10 @@ pub(crate) fn audio_fingerprint(data: &[u8], extension: &str) -> Result<Perceptu
         ));
     }
     let hint = normalize_hint(extension);
-    let decoded = decode_audio(data, hint)?;
+    let decoded = match decode_aiff_ima4(data)? {
+        Some(decoded) => decoded,
+        None => decode_audio(data, hint)?,
+    };
     let max_out = (AUDIO_TARGET_RATE as usize).saturating_mul(AUDIO_MAX_ANALYSIS_SECONDS as usize);
     let mono = resample_linear(
         &decoded.samples,

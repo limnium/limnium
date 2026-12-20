@@ -441,12 +441,16 @@ below). Configuration, privacy scope, cost reporting and gaps live in
   TIFF magic bytes (`II*\0`, `MM\0*`, BigTIFF `II+\0`/`MM\0+`) and the
   extension `.tif`/`.tiff` dispatch into the same grayscale-grid hasher;
   planar planes are re-ordered into chunky RGB before hashing.
-  TIFF `RGBPalette` (8-bit palette, classic or BigTIFF, strips only)
-  is decoded by reading the IFD through the same `tiff` decoder (which
-  rejects palette images in `Decoder::colortype`) and decompressing the
-  strips with `flate2`/miniz_oxide Deflate, `weezl` LZW, PackBits, or
-  uncompressed data (`Predictor` 1 or 2; 16-bit entries of the 3 × 256
-  `ColorMap` are scaled by taking their high byte to 8-bit RGB).
+  TIFF `RGBPalette` (classic or BigTIFF; 1/2/4/8-bit palette samples;
+  strips or tiles — `TileWidth`/`TileLength`/`TileOffsets`/
+  `TileByteCounts` with edge tiles padded to the tile grid) is decoded
+  by reading the IFD through the same `tiff` decoder (which rejects
+  palette images in `Decoder::colortype`) and decompressing chunks
+  with `flate2`/miniz_oxide Deflate, `weezl` LZW, PackBits, or
+  uncompressed data (`Predictor` 1 or 2, horizontal differencing
+  accepted for 8-bit palette samples and rejected for sub-byte depths;
+  the 3 × 2^bits 16-bit `ColorMap` entries are scaled by taking their
+  high byte to 8-bit RGB; packed sub-byte rows are MSB-first).
   HEIC/HEIF (HEVC `hvc1`) and AVIF (AV1 `av01`) still images decode
   through `heifer` 0.10.1 (MIT OR Apache-2.0, MSRV 1.85,
   `#![forbid(unsafe_code)]`, pure Rust; HEVC in `heifer-hevc-dec` 0.10.1,
@@ -477,7 +481,12 @@ below). Configuration, privacy scope, cost reporting and gaps live in
   H.264 decodes through `rusty_h264-decoder` 0.17.4 (BSD-2-Clause,
   MSRV 1.85, `forbid(unsafe_code)`, asm and global-alloc features off):
   the `avcC` SPS coded dimensions are checked against the pixel cap
-  before decode and color is treated as limited-range BT.601. All
+  before decode, and the SPS VUI is parsed for `video_full_range_flag`
+  and the `colour_description` primaries/transfer/matrix coefficients
+  (plus chroma-location/timing fields); YUV→RGB conversion uses the
+  advertised matrix (BT.601/BT.709/BT.2020) and limited/full range via
+  `heifer`'s H.273 converter, falling back to limited-range BT.601 when
+  the VUI or colour description is absent or matrix is unspecified. All
   formats feed the same rotation-canonical raster hasher and produce
   `kind: video`. Non-supported video tracks are skipped silently (no
   hash, no per-file error); malformed containers or bitstreams are
@@ -508,8 +517,11 @@ below). Configuration, privacy scope, cost reporting and gaps live in
   MSRV 1.85, pure Rust; Matroska/WebM routed by track table: supported
   video (AV1/HEVC/VP9/H.264) first, then audio; video-only unsupported
   skipped), M4A/AAC and ALAC
-  (`isomp4`), AIFF/AIFC (PCM), and CAF (PCM and IMA4 ADPCM), sniffed
-  from `RIFF....WAVE`, `FORM....AIFF`/`FORM....AIFC`, `caff`, `fLaC`,
+  (`isomp4`), AIFF/AIFC (PCM; AIFF-C `ima4` QuickTime IMA ADPCM is
+  preprocessed in pure Rust — 34-byte big-endian packets per channel of
+  64 samples, multi-channel interleaving, 80-bit extended sample rate —
+  into mono PCM for the shared pipeline), and CAF (PCM and IMA4 ADPCM),
+  sniffed from `RIFF....WAVE`, `FORM....AIFF`/`FORM....AIFC`, `caff`, `fLaC`,
   `OggS`, EBML magic `1A 45 DF A3`, `ID3`/MPEG sync, audio `ftyp` brands
   (non-audio ISOBMFF `ftyp` brands are excluded so video/image
   containers are not misrouted), and ADTS magic with extension fallback
@@ -537,12 +549,13 @@ below). Configuration, privacy scope, cost reporting and gaps live in
   1,000,000 elements, audio analysis capped at 30 s / 2M decoded samples /
   384 kHz / 32 channels (shared by all audio formats), plus decoder
   allocation limits. Disable with
-  `--no-perceptual`. **Still out of scope (honest gaps):** ADPCM in
-  AIFF/AIFC (the `symphonia-format-riff` AIFF demuxer has no ADPCM
-  packet info and AIFC ADPCM compression types are unsupported); TIFF
-  palette images with tiles or bit depths other than 8; H.264 video
-  color metadata (VUI) is not parsed and is treated as limited-range
-  BT.601. Codec evaluation for #133: `rav1d` 1.1.0 is BSD-2-Clause
+  `--no-perceptual`. **Still out of scope (honest gaps):** AIFF-C
+  `MACE3`/`MACE6` compression (the `symphonia-format-riff` AIFF demuxer
+  rejects compression type not supported); JPEG-in-TIFF palette
+  compression (`Compression` 7) and `Predictor` 2 for sub-byte palette
+  depths (TIFF horizontal differencing is defined for 8-bit+ samples);
+  H.264 transfer/primaries are parsed from the VUI but conversion uses
+  the matrix coefficients and range only (no HDR tone mapping). Codec evaluation for #133: `rav1d` 1.1.0 is BSD-2-Clause
   and MSRV 1.79 but exposes only an `unsafe` C ABI (no safe Rust API,
   and its default `asm` feature needs NASM/cc); `oxideav-avif` 0.0.16
   delegates AV1 pixels to `oxideav-av1`, whose decoder pipeline is still
@@ -812,14 +825,15 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
   notification-area balloons on that tray, and Linux notifications ship
   via `org.freedesktop.Notifications` when a notification daemon is
   present), the Linux tray needs a session bus + SNI host (pure-Rust
-  `StatusNotifierItem` + `DBusMenu`), ADPCM in AIFF/AIFC,
-  TIFF palette tiles/non-8-bit images, H.264 VUI colour metadata
-  (assumes limited-range BT.601), and dedicated VP9-in-ISOBMFF fixture
-  coverage (HEIC/HEIF and AVIF still images and image sequences,
+  `StatusNotifierItem` + `DBusMenu`), AIFF-C `MACE3`/`MACE6` compression,
+  JPEG-in-TIFF palette compression and sub-byte palette `Predictor` 2,
+  HDR tone mapping for video colour metadata (matrix/range conversion
+  only) (HEIC/HEIF and AVIF still images and image sequences,
   AV1/HEVC/VP9/H.264 video keyframes in ISOBMFF and Matroska/WebM,
-  Matroska/WebM audio, TIFF including planar layouts and palette images,
-  WAV/MP3/FLAC/Ogg Vorbis/Ogg Opus/M4A/AAC/ALAC/AIFF/AIFC/CAF/ADPCM
-  audio, WebP, and GIF are supported), Finder File Provider / Spotlight
+  Matroska/WebM audio, TIFF including planar layouts and palette images
+  at 1/2/4/8 bps with strips or tiles, WAV/MP3/FLAC/Ogg Vorbis/Ogg
+  Opus/M4A/AAC/ALAC/AIFF/AIFC (incl. IMA4 ADPCM)/CAF/ADPCM audio, WebP,
+  and GIF are supported), Finder File Provider / Spotlight
   importer extensions, and full 100k release benchmark runs in CI (the
   harness exists and a full run is recorded; see below).
   Daemon IPC endpoints available for GUI clients: `space-scan`,
@@ -899,19 +913,30 @@ only its own directory):
   HEIC/HEIF/AVIF (including HEIC and AVIF image sequences) and
   AV1/HEVC/VP9/H.264 video keyframe clustering in ISOBMFF and
   Matroska/WebM (`tests/fixtures/perceptual/`,
-  including LZW/Deflate/PackBits/big-endian/BigTIFF fixtures and
-  palette TIFFs, rotated-image clustering, HEIC/HEIF/AVIF resize
-  clustering, unsupported video tracks skipped and image/video/audio
-  kind isolation, and malformed WebP/GIF/TIFF/HEIF/AVIF/MP4/Matroska
-  per-file errors), synthetic-WAV
+  including LZW/Deflate/PackBits/big-endian/BigTIFF fixtures,
+  palette TIFFs, and VP9-in-ISOBMFF fixtures
+  `gradient-64-vp9.mp4`/`gradient-32-vp9.mp4` wrapping the WebM VP9
+  keyframes in minimal `vp09`/`vpcC` ISOBMFF boxes, rotated-image
+  clustering, HEIC/HEIF/AVIF resize clustering, unsupported video tracks
+  skipped and image/video/audio kind isolation, and malformed
+  WebP/GIF/TIFF/HEIF/AVIF/MP4/Matroska per-file errors), synthetic-WAV
   audio clustering (transposed, volume-scaled, reversed melody; compressed
   fixtures under `tests/fixtures/perceptual/audio/` for MP3/FLAC/Ogg
   Vorbis/M4A/AAC, plus #133 fixtures for ALAC/M4A, Ogg Opus, WAV IMA/MS
   ADPCM, CAF IMA4 ADPCM, FLAC-in-MKA, and Vorbis-in-WebM; audio never
   clusters with images), filters, bounds, progress/cancellation.
-  AIFF/AIFC PCM buffers, planar RGB TIFFs, and palette TIFFs (all
-  compressions) are synthesized at test time (in-test writers); planar
-  TIFF hashes identically to the chunky raster.
+  AIFF/AIFC PCM buffers (including `sowt`), synthetic AIFF-C `ima4`
+  (mono and stereo, encoded from the sine melody in a test helper),
+  planar RGB TIFFs, and palette TIFFs (1/2/4/8-bit samples, strips and
+  tiled layouts, all compressions, `Predictor` 2 for 8-bit) are
+  synthesized at test time (in-test writers); planar TIFF hashes
+  identically to the chunky raster, and VP9-in-ISOBMFF hashes identically
+  to the WebM VP9 keyframe (a unit test also rebuilds the minimal
+  `vp09`/`vpcC` container from the WebM keyframe and matches the
+  committed fixtures). H.264 SPS VUI parsing and BT.709 full-range
+  conversion math are unit-tested with synthetic SPS NALs (the committed
+  H.264 fixtures carry no VUI and retain the limited-range BT.601
+  fallback).
   The #133 fixtures were generated once and committed: HEIC and HEIC
   sequences via `heifer`'s lossless encoder (`EncodeFormat::Lossless`,
   quality 100), AVIF via `ravif` 0.13.0 (quality 90, single-threaded),
@@ -923,7 +948,9 @@ only its own directory):
   video fixtures wrap the same lossless HEVC sequence track in
   hand-built ISOBMFF (`vide`/`hvc1`) and EBML (`V_MPEGH/ISO/HEVC`)
   containers, the VP9 fixtures encode the gradient with `rusty_vp9`
-  0.4.0 (qindex 10) in a minimal EBML `V_VP9` container, the H.264
+  0.4.0 (qindex 10) in a minimal EBML `V_VP9` container (plus the
+  minimal `vp09`/`vpcC` ISOBMFF counterparts wrapping the same keyframe
+  payloads), the H.264
   fixtures encode it with `rusty_h264` 0.17.4 (`EncoderConfig::baseline`,
   QP 10) in minimal ISOBMFF (`vide`/`avc1`) and EBML
   (`V_MPEG4/ISO/AVC`) containers, the Matroska audio fixtures

@@ -991,6 +991,8 @@ fn perceptual_clusters_hevc_vp9_and_h264_video() {
     write(&root.join("hevc2.mkv"), &physical("gradient-32-hevc.mkv"));
     write(&root.join("vp91.webm"), &physical("gradient-64-vp9.webm"));
     write(&root.join("vp92.webm"), &physical("gradient-32-vp9.webm"));
+    write(&root.join("vp91.mp4"), &physical("gradient-64-vp9.mp4"));
+    write(&root.join("vp92.mp4"), &physical("gradient-32-vp9.mp4"));
     write(&root.join("h2641.mp4"), &physical("gradient-64-h264.mp4"));
     write(&root.join("h2642.mkv"), &physical("gradient-32-h264.mkv"));
     let root_canon = fs::canonicalize(&root).expect("canonical video codec root");
@@ -1007,7 +1009,9 @@ fn perceptual_clusters_hevc_vp9_and_h264_video() {
             "h2642.mkv".to_string(),
             "hevc1.mp4".to_string(),
             "hevc2.mkv".to_string(),
+            "vp91.mp4".to_string(),
             "vp91.webm".to_string(),
+            "vp92.mp4".to_string(),
             "vp92.webm".to_string(),
         ]
     );
