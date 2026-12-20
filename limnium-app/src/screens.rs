@@ -10526,6 +10526,40 @@ impl LimniumApp {
                     "known_hosts reference (plain or hashed; env:VAR, file:PATH, or keychain:SERVICE/ACCOUNT)",
                     "file:/home/me/.ssh/known_hosts",
                 );
+                let config_ref = self.provider_text_field(
+                    cx,
+                    ProviderField::SftpConfigRef,
+                    "OpenSSH config reference (file:PATH; ProxyJump hop aliases)",
+                    "file:/home/me/.ssh/config",
+                );
+                let host_alias = self.provider_text_field(
+                    cx,
+                    ProviderField::SftpHostAlias,
+                    "SSH config host alias (optional; resolves host/port/user/key)",
+                    "nas",
+                );
+                let proxy_jump = self.provider_text_field(
+                    cx,
+                    ProviderField::SftpProxyJump,
+                    "ProxyJump hops ([user@]host[:port], comma-separated)",
+                    "bastion",
+                );
+                let agent_label = if self.provider_form.sftp_agent {
+                    "ssh-agent auth: on"
+                } else {
+                    "ssh-agent auth: off"
+                };
+                let agent_row = div().flex().items_center().gap_2().child(Self::button(
+                    cx,
+                    "provider-sftp-agent",
+                    agent_label,
+                    MUTED,
+                    FG,
+                    |this, _, _, cx| {
+                        this.provider_form.sftp_agent = !this.provider_form.sftp_agent;
+                        cx.notify();
+                    },
+                ));
                 form_rows.push(
                     div()
                         .flex()
@@ -10554,6 +10588,16 @@ impl LimniumApp {
                         .child(fingerprint)
                         .child(known_hosts),
                 );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(config_ref)
+                        .child(host_alias)
+                        .child(proxy_jump),
+                );
+                form_rows.push(agent_row);
             }
             ProviderKind::Dropbox | ProviderKind::GoogleDrive | ProviderKind::OneDrive => {
                 let token_ref = self.provider_text_field(
@@ -10700,7 +10744,8 @@ impl LimniumApp {
         card = card.child(action_row);
         card.child(Self::hint(
             "CLI: limnium provider add --sftp-host --sftp-username --sftp-key-ref \
-             --sftp-host-key-fingerprint … · limnium provider test/bootstrap/sync · \
+             --sftp-host-key-fingerprint [--sftp-config --sftp-host-alias] \
+             [--sftp-proxy-jump] [--sftp-agent] … · limnium provider test/bootstrap/sync · \
              limnium schedule --cloud-sync-providers …"
                 .to_string(),
         ))
@@ -12078,6 +12123,9 @@ fn provider_field_key(field: ProviderField) -> &'static str {
         ProviderField::SftpKeyPassphraseRef => "sftp-key-passphrase-ref",
         ProviderField::SftpHostKeyFingerprint => "sftp-host-key-fingerprint",
         ProviderField::SftpKnownHostsRef => "sftp-known-hosts-ref",
+        ProviderField::SftpConfigRef => "sftp-config-ref",
+        ProviderField::SftpHostAlias => "sftp-host-alias",
+        ProviderField::SftpProxyJump => "sftp-proxy-jump",
         ProviderField::LatencyMs => "latency-ms",
     }
 }

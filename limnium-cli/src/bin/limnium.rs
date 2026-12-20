@@ -320,6 +320,26 @@ struct SftpAddArgs {
     /// Base retry delay in milliseconds (default 200).
     #[arg(long = "sftp-retry-delay-ms")]
     sftp_retry_delay_ms: Option<u64>,
+    /// OpenSSH client config file (`ssh_config` subset: `Host` patterns,
+    /// `HostName`, `Port`, `User`, `IdentityFile`, `ProxyJump`, `Include`;
+    /// `ProxyCommand` is unsupported).
+    #[arg(long = "sftp-config")]
+    sftp_config: Option<PathBuf>,
+    /// Host alias in `--sftp-config` (resolves `HostName`/`Port`/`User`/
+    /// `IdentityFile`/`ProxyJump`; enables SFTP without `--sftp-host`).
+    #[arg(long = "sftp-host-alias")]
+    sftp_host_alias: Option<String>,
+    /// Comma-separated `ProxyJump` hops (`[user@]host[:port]`; config
+    /// aliases resolve through `--sftp-config`; `none` disables).
+    #[arg(long = "sftp-proxy-jump")]
+    sftp_proxy_jump: Option<String>,
+    /// Authenticate with keys from a local ssh-agent (`SSH_AUTH_SOCK`,
+    /// Unix only).
+    #[arg(long = "sftp-agent")]
+    sftp_agent: bool,
+    /// Explicit ssh-agent socket path (Unix; implies `--sftp-agent`).
+    #[arg(long = "sftp-agent-socket")]
+    sftp_agent_socket: Option<String>,
 }
 
 /// Consumer OAuth provider transport options shared by `provider add`,
@@ -6050,24 +6070,80 @@ fn build_oauth_transport(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_sftp_transport(
     sftp: &SftpAddArgs,
 ) -> Result<Option<limnium_core::provider_route::ProviderTransport>, limnium_core::VaultError> {
-    use limnium_core::sftp::SftpTransport;
-    let Some(host) = &sftp.sftp_host else {
+    use limnium_core::sftp::{SftpTransport, DEFAULT_PORT};
+    use limnium_core::ssh_config::{expand_config_path, load_config_ref, parse_proxy_jump_for};
+    let wants_sftp = sftp.sftp_host.is_some()
+        || sftp.sftp_host_alias.is_some()
+        || sftp.sftp_config.is_some()
+        || sftp.sftp_proxy_jump.is_some()
+        || sftp.sftp_agent
+        || sftp.sftp_agent_socket.is_some();
+    if !wants_sftp {
         return Ok(None);
-    };
-    let username = sftp.sftp_username.clone().ok_or_else(|| {
-        limnium_core::VaultError::Corrupt(
-            "--sftp-username is required with --sftp-host".to_string(),
-        )
-    })?;
-    let mut transport = SftpTransport::new(host.clone(), username);
-    if let Some(port) = sftp.sftp_port {
-        transport.port = port;
     }
+    if sftp.sftp_host.is_none() && sftp.sftp_host_alias.is_none() {
+        return Err(limnium_core::VaultError::Corrupt(
+            "--sftp-host or --sftp-host-alias with --sftp-config is required for the SFTP transport"
+                .to_string(),
+        ));
+    }
+    let config_path = sftp
+        .sftp_config
+        .as_ref()
+        .map(|path| expand_config_path(&path.to_string_lossy()));
+    if sftp.sftp_host_alias.is_some() && config_path.is_none() {
+        return Err(limnium_core::VaultError::Corrupt(
+            "--sftp-host-alias requires --sftp-config".to_string(),
+        ));
+    }
+    let config = match &config_path {
+        Some(path) => Some(load_config_ref(&format!("file:{path}")).map_err(|error| {
+            limnium_core::VaultError::Corrupt(format!("invalid SSH config: {error}"))
+        })?),
+        None => None,
+    };
+    let resolved = match (&config, &sftp.sftp_host_alias) {
+        (Some(config), Some(alias)) => Some(config.resolve_effective(alias).map_err(|error| {
+            limnium_core::VaultError::Corrupt(format!("invalid SSH config: {error}"))
+        })?),
+        _ => None,
+    };
+    let host = sftp
+        .sftp_host
+        .clone()
+        .or_else(|| resolved.as_ref().map(|host| host.hostname.clone()))
+        .ok_or_else(|| {
+            limnium_core::VaultError::Corrupt(
+                "--sftp-host or --sftp-config with --sftp-host-alias is required".to_string(),
+            )
+        })?;
+    let username = sftp
+        .sftp_username
+        .clone()
+        .or_else(|| resolved.as_ref().and_then(|host| host.user.clone()))
+        .ok_or_else(|| {
+            limnium_core::VaultError::Corrupt(
+                "--sftp-username is required (or set User in the SSH config)".to_string(),
+            )
+        })?;
+    let mut transport = SftpTransport::new(host, username);
+    transport.port = sftp
+        .sftp_port
+        .unwrap_or_else(|| resolved.as_ref().map_or(DEFAULT_PORT, |host| host.port));
     transport.password_ref.clone_from(&sftp.sftp_password_ref);
     transport.key_ref.clone_from(&sftp.sftp_key_ref);
+    if transport.key_ref.is_none() {
+        if let Some(identity) = resolved
+            .as_ref()
+            .and_then(|host| host.identity_files.first())
+        {
+            transport.key_ref = Some(format!("file:{identity}"));
+        }
+    }
     transport
         .key_passphrase_ref
         .clone_from(&sftp.sftp_key_passphrase_ref);
@@ -6089,6 +6165,37 @@ fn build_sftp_transport(
     transport.retry_delay_ms = sftp
         .sftp_retry_delay_ms
         .unwrap_or(limnium_core::sftp::DEFAULT_RETRY_DELAY_MS);
+    transport.config_ref = config_path.as_ref().map(|path| format!("file:{path}"));
+    transport.host_alias.clone_from(&sftp.sftp_host_alias);
+    if let Some(jump) = &sftp.sftp_proxy_jump {
+        let trimmed = jump.trim();
+        parse_proxy_jump_for(
+            trimmed,
+            &transport.host,
+            transport.port,
+            Some(&transport.username),
+        )
+        .map_err(|error| {
+            limnium_core::VaultError::Corrupt(format!("invalid --sftp-proxy-jump: {error}"))
+        })?;
+        transport.proxy_jump = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    } else if let Some(host) = &resolved {
+        let _ = host.effective_proxy_jump().map_err(|error| {
+            limnium_core::VaultError::Corrupt(format!("invalid SSH config: {error}"))
+        })?;
+        transport.proxy_jump = host
+            .proxy_jump
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"))
+            .map(str::to_string);
+    }
+    transport.agent = sftp.sftp_agent;
+    transport.agent_socket.clone_from(&sftp.sftp_agent_socket);
     transport.validate().map_err(|error| {
         limnium_core::VaultError::Corrupt(format!("invalid SFTP transport: {error}"))
     })?;

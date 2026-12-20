@@ -57,6 +57,9 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
 rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15", "getrandom"] }
 sha1 = "0.10"
+# Test-only: chacha20-poly1305@openssh.com in the shared mock server.
+chacha20 = "0.9"
+poly1305 = "0.8"
 
 [lints]
 workspace = true
