@@ -19,15 +19,16 @@
 //!   (MP4/MOV) and Matroska/WebM (MKV/WebM/MKA), plus a 128-bit
 //!   pitch-contour + energy-envelope fingerprint over WAV/PCM, MP3, FLAC,
 //!   Ogg Vorbis, Ogg Opus, Matroska/WebM audio, M4A/AAC, ALAC, AIFF/AIFC
-//!   (PCM and AIFF-C `ima4` IMA ADPCM), CAF, and ADPCM audio. Decoding
+//!   (PCM, AIFF-C `ima4` IMA ADPCM, and MACE 3:1/6:1 ADPCM), CAF, and
+//!   ADPCM audio. Decoding
 //!   uses pure-Rust crates (`png`, `zune-jpeg`, `image-webp`, `gif`,
 //!   `tiff`, `flate2`, `weezl`, `heifer`, `heifer-av1-dec`, `vp9dec`,
 //!   `rusty_h264`, `symphonia`, `symphonia-opus`, `rustfft`); formats are
 //!   sniffed from magic bytes, with the extension as a fallback for
 //!   malformed payloads. Audio, image, and video fingerprints never
-//!   cluster with each other. H.264 SPS VUI colour metadata drives the
-//!   YUV→RGB conversion; AIFF-C MACE compression remains out of scope
-//!   (see the module docs in `docs/space-duplicates.md`).
+//!   cluster with each other. H.264/HEVC/AV1 VUI colour metadata drives
+//!   the YUV→RGB conversion (with deterministic HDR tone mapping for
+//!   PQ/HLG transfers).
 //! * The scanner accepts live directories, vault snapshots (reusing
 //!   manifest drop lists; multi-host catalogs work through the shared
 //!   `Vault`), or both together for cross live↔snapshot clusters.
@@ -1294,11 +1295,14 @@ fn decode_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
 /// Decode the first page of an `RGBPalette` TIFF. The `tiff` crate
 /// parses the IFD (classic and `BigTIFF`) but rejects palette images
 /// before pixel decode (`Decoder::colortype`), so strips or tiles are
-/// decompressed here (uncompressed, Deflate, `PackBits`, LZW) and mapped
-/// through the `ColorMap` (3 × 2^bits 16-bit entries, high byte taken as
-/// 8-bit RGB). Bit depths 1, 2, 4, and 8 are supported for both strip and
-/// tiled layouts; `Predictor` 2 (horizontal differencing) is supported
-/// for 8-bit palette samples.
+/// decompressed here (uncompressed, Deflate, `PackBits`, LZW, and
+/// 8-bit grayscale JPEG-in-TIFF through `zune-jpeg`) and mapped through
+/// the `ColorMap` (3 × 2^bits 16-bit entries, high byte taken as 8-bit
+/// RGB). Bit depths 1, 2, 4, and 8 are supported for both strip and
+/// tiled layouts; `Predictor` 2 (horizontal differencing) is applied at
+/// the sample level per TIFF 6.0 section 14 for every packed depth
+/// (packed components are unpacked, differenced modulo 2^bits, and
+/// accumulated back the same way).
 #[allow(clippy::too_many_lines)]
 fn decode_palette_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
     use tiff::decoder::ChunkType;
@@ -1345,15 +1349,24 @@ fn decode_palette_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
     if !matches!(predictor, 1 | 2) {
         return Err(format!("unsupported TIFF palette predictor {predictor}"));
     }
-    if predictor == 2 && bits_per_sample != 8 {
-        return Err(format!(
-            "unsupported TIFF palette predictor 2 for {bits_per_sample}-bit samples"
-        ));
-    }
     let compression = decoder
         .find_tag_unsigned::<u16>(Tag::Compression)
         .map_err(|error| format!("invalid TIFF compression: {error}"))?
         .unwrap_or(1);
+    if compression == 7 {
+        // TIFF JPEG compresses 8-bit samples into self-contained JPEG
+        // streams; palette samples are single-channel indices.
+        if bits_per_sample != 8 {
+            return Err(format!(
+                "unsupported TIFF palette JPEG bit depth {bits_per_sample}"
+            ));
+        }
+        if predictor != 1 {
+            return Err(format!(
+                "unsupported TIFF palette predictor {predictor} with JPEG compression"
+            ));
+        }
+    }
     let color_map = decoder
         .find_tag_unsigned_vec::<u16>(Tag::ColorMap)
         .map_err(|error| format!("invalid TIFF color map: {error}"))?
@@ -1412,16 +1425,22 @@ fn decode_palette_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
                 let compressed = data
                     .get(offset..end)
                     .ok_or_else(|| "TIFF palette strip lies outside the input".to_string())?;
-                let mut strip = decode_palette_strip(compressed, compression, expected)?;
-                if predictor == 2 {
-                    apply_tiff_predictor2(&mut strip, row_bytes);
-                }
+                let strip = decode_palette_chunk(
+                    compressed,
+                    compression,
+                    width,
+                    rows,
+                    rows_per_strip,
+                    expected,
+                    "strip",
+                )?;
                 for (row_index, row) in strip.chunks_exact(row_bytes).enumerate() {
                     let dest_start = (row_start + row_index) * width;
-                    unpack_palette_row(
+                    decode_palette_row(
                         row,
                         width,
                         bits_per_sample,
+                        predictor,
                         &mut indices[dest_start..dest_start + width],
                     )?;
                 }
@@ -1481,27 +1500,36 @@ fn decode_palette_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
                 let compressed = data
                     .get(offset..end)
                     .ok_or_else(|| "TIFF palette tile lies outside the input".to_string())?;
-                let mut tile = decode_palette_strip(compressed, compression, expected)?;
-                if predictor == 2 {
-                    apply_tiff_predictor2(&mut tile, row_bytes);
-                }
+                let tile = decode_palette_chunk(
+                    compressed,
+                    compression,
+                    tile_width,
+                    tile_length,
+                    tile_length,
+                    expected,
+                    "tile",
+                )?;
                 let tile_x = tile_index % tiles_across;
                 let tile_y = tile_index / tiles_across;
                 let x0 = tile_x * tile_width;
                 let y0 = tile_y * tile_length;
                 let visible_width = (width - x0).min(tile_width);
+                let mut row_samples = vec![0u8; tile_width];
                 for (row_index, row) in tile.chunks_exact(row_bytes).enumerate() {
                     let y = y0 + row_index;
                     if y >= height {
                         break;
                     }
-                    let dest_start = y * width + x0;
-                    unpack_palette_row(
+                    decode_palette_row(
                         row,
-                        visible_width,
+                        tile_width,
                         bits_per_sample,
-                        &mut indices[dest_start..dest_start + visible_width],
+                        predictor,
+                        &mut row_samples,
                     )?;
+                    let dest_start = y * width + x0;
+                    indices[dest_start..dest_start + visible_width]
+                        .copy_from_slice(&row_samples[..visible_width]);
                 }
             }
         }
@@ -1519,15 +1547,120 @@ fn decode_palette_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
     Ok(RgbImage { width, height, rgb })
 }
 
-/// Undo TIFF `Predictor` 2 (horizontal differencing) for 8-bit rows.
-fn apply_tiff_predictor2(data: &mut [u8], row_bytes: usize) {
-    for row in data.chunks_exact_mut(row_bytes) {
-        let mut previous = 0u8;
-        for value in row {
-            *value = value.wrapping_add(previous);
-            previous = *value;
+/// Decode one decompressed palette chunk (strip or tile). `compression` 7
+/// wraps an 8-bit single-component JPEG stream (`zune-jpeg`) whose decoded
+/// luma samples are the palette indices; other compressions decompress
+/// `expected` raw row bytes directly.
+#[allow(clippy::too_many_arguments)]
+fn decode_palette_chunk(
+    compressed: &[u8],
+    compression: u16,
+    width: usize,
+    rows: usize,
+    rows_per_strip: usize,
+    expected: usize,
+    label: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    if compression != 7 {
+        return decode_palette_strip(compressed, compression, expected);
+    }
+    match decode_palette_jpeg(compressed, width, rows, label) {
+        Ok(samples) => Ok(samples),
+        Err(first_error) => {
+            // Some writers encode the final strip at the full RowsPerStrip
+            // height (padded) rather than its visible row count.
+            if rows < rows_per_strip {
+                let padded = decode_palette_jpeg(compressed, width, rows_per_strip, label)
+                    .map_err(|_| first_error)?;
+                let visible = rows
+                    .checked_mul(width)
+                    .ok_or_else(|| "TIFF palette strip size overflow".to_string())?;
+                padded
+                    .get(..visible)
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(|| "TIFF palette strip size overflow".to_string())
+            } else {
+                Err(first_error)
+            }
         }
     }
+}
+
+/// Decode an 8-bit single-component JPEG strip/tile of an `RGBPalette`
+/// TIFF into one palette index per pixel (luma samples in row order).
+/// The JPEG must be 8-bit and have exactly one component; the decoded
+/// dimensions must match the strip/tile geometry. Errors name the TIFF
+/// palette JPEG so they surface as per-file errors.
+fn decode_palette_jpeg(
+    compressed: &[u8],
+    width: usize,
+    height: usize,
+    label: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    let options = zune_jpeg::zune_core::options::DecoderOptions::default()
+        .jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::Luma);
+    let mut decoder =
+        zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(compressed), options);
+    decoder
+        .decode_headers()
+        .map_err(|error| format!("invalid TIFF palette {label} JPEG header: {error}"))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| format!("invalid TIFF palette {label} JPEG: missing header information"))?;
+    if info.components != 1 {
+        return Err(format!(
+            "unsupported TIFF palette {label} JPEG component count {}",
+            info.components
+        ));
+    }
+    if info.pixel_density != 8 {
+        return Err(format!(
+            "unsupported TIFF palette {label} JPEG sample precision {}",
+            info.pixel_density
+        ));
+    }
+    let (jpeg_width, jpeg_height) = decoder
+        .dimensions()
+        .ok_or_else(|| format!("invalid TIFF palette {label} JPEG: missing dimensions"))?;
+    if jpeg_width != width || jpeg_height != height {
+        return Err(format!(
+            "TIFF palette {label} JPEG dimensions {jpeg_width}x{jpeg_height}, expected {width}x{height}"
+        ));
+    }
+    let pixels = checked_pixel_count(width, height, "TIFF palette JPEG")?;
+    let samples = decoder
+        .decode()
+        .map_err(|error| format!("TIFF palette {label} JPEG decode failed: {error}"))?;
+    if samples.len() != pixels {
+        return Err(format!(
+            "TIFF palette {label} JPEG decoded {} bytes, expected {pixels}",
+            samples.len()
+        ));
+    }
+    Ok(samples)
+}
+
+/// Unpack one palette row and undo TIFF `Predictor` 2 (horizontal
+/// differencing) at sample resolution: packed components are unpacked,
+/// then each sample is accumulated modulo `2^bits` from the previous
+/// sample in the row (TIFF 6.0 section 14).
+fn decode_palette_row(
+    row: &[u8],
+    count: usize,
+    bits: usize,
+    predictor: u16,
+    out: &mut [u8],
+) -> std::result::Result<(), String> {
+    unpack_palette_row(row, count, bits, out)?;
+    if predictor == 2 {
+        let mask = u8::try_from((1u16 << bits) - 1).unwrap_or(0xff);
+        let mut previous = 0u8;
+        for sample in out.iter_mut().take(count) {
+            *sample = sample.wrapping_add(previous) & mask;
+            previous = *sample;
+        }
+    }
+    Ok(())
 }
 
 /// Unpack `count` palette indices from one packed row (MSB first, sample
@@ -1996,6 +2129,10 @@ struct AvcColorInfo {
     matrix_coeffs: u8,
     /// `video_full_range_flag` (default limited range).
     full_range: bool,
+    /// H.273 `colour_primaries` (default 2 = unspecified).
+    colour_primaries: u8,
+    /// H.273 `transfer_characteristics` (default 2 = unspecified).
+    transfer_characteristics: u8,
 }
 
 impl Default for AvcColorInfo {
@@ -2003,7 +2140,200 @@ impl Default for AvcColorInfo {
         Self {
             matrix_coeffs: 5,
             full_range: false,
+            colour_primaries: 2,
+            transfer_characteristics: 2,
         }
+    }
+}
+
+/// H.273 `transfer_characteristics` values that carry HDR (wide-luminance)
+/// signal levels and therefore need a deterministic tone map before the
+/// 8-bit SDR fingerprint raster is formed.
+const H273_TRANSFER_PQ: u8 = 16;
+const H273_TRANSFER_HLG: u8 = 18;
+/// H.273 `colour_primaries` values converted to BT.709/sRGB linear primaries.
+const H273_PRIMARIES_BT2020: u8 = 9;
+const H273_PRIMARIES_P3_D65: u8 = 12;
+
+/// HDR transfer functions understood by the video tone mapper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HdrTransfer {
+    /// SMPTE ST 2084 perceptual quantizer (PQ).
+    Pq,
+    /// ARIB STD-B67 / BT.2100 hybrid log-gamma (HLG).
+    Hlg,
+}
+
+impl HdrTransfer {
+    fn from_code(transfer_characteristics: u8) -> Option<Self> {
+        match transfer_characteristics {
+            H273_TRANSFER_PQ => Some(Self::Pq),
+            H273_TRANSFER_HLG => Some(Self::Hlg),
+            _ => None,
+        }
+    }
+
+    /// Peak signal luminance relative to the BT.2408 reference white
+    /// (203 cd/m², which is linear value 1.0 in the tone mapper).
+    fn peak_ratio(self) -> f64 {
+        match self {
+            Self::Pq => HDR_PQ_PEAK_NITS / HDR_REFERENCE_WHITE_NITS,
+            Self::Hlg => HDR_HLG_PEAK_NITS / HDR_REFERENCE_WHITE_NITS,
+        }
+    }
+}
+
+/// BT.2408 HDR reference white in cd/m².
+const HDR_REFERENCE_WHITE_NITS: f64 = 203.0;
+/// Peak luminance of SMPTE ST 2084 PQ.
+const HDR_PQ_PEAK_NITS: f64 = 10_000.0;
+/// Nominal peak luminance of the BT.2100 HLG reference OOTF.
+const HDR_HLG_PEAK_NITS: f64 = 1_000.0;
+
+/// SMPTE ST 2084 (PQ) EOTF: coded signal in `0.0..=1.0` to linear light on
+/// the SDR-white scale (1.0 = 203 cd/m², peak ≈ 49.26).
+fn pq_signal_to_linear_sdr_white(signal: f64) -> f64 {
+    const M1: f64 = 2610.0 / 16384.0;
+    const M2: f64 = 2523.0 / 4096.0 * 128.0;
+    const C1: f64 = 3424.0 / 4096.0;
+    const C2: f64 = 2413.0 / 4096.0 * 32.0;
+    const C3: f64 = 2392.0 / 4096.0 * 32.0;
+    let value = signal.clamp(0.0, 1.0).powf(1.0 / M2);
+    let numerator = (value - C1).max(0.0);
+    let denominator = C2 - C3 * value;
+    if denominator <= 0.0 {
+        return 0.0;
+    }
+    (numerator / denominator).powf(1.0 / M1) * (HDR_PQ_PEAK_NITS / HDR_REFERENCE_WHITE_NITS)
+}
+
+/// BT.2100 HLG inverse OETF followed by the 1 000 cd/m² reference OOTF
+/// with BT.2020 luma, returning linear light on the SDR-white scale.
+fn hlg_signal_to_linear_sdr_white(rgb: [f64; 3]) -> [f64; 3] {
+    const A: f64 = 0.178_832_77;
+    const B: f64 = 0.284_668_92;
+    const C: f64 = 0.559_910_7;
+    let scene = rgb.map(|value| {
+        let value = value.clamp(0.0, 1.0);
+        if value <= 0.5 {
+            value * value / 3.0
+        } else {
+            (((value - C) / A).exp() + B) / 12.0
+        }
+    });
+    let luma = 0.2627 * scene[0] + 0.6780 * scene[1] + 0.0593 * scene[2];
+    let scale = luma.powf(0.2) * (HDR_HLG_PEAK_NITS / HDR_REFERENCE_WHITE_NITS);
+    scene.map(|value| value * scale)
+}
+
+fn multiply_3x3(matrix: [[f64; 3]; 3], rgb: [f64; 3]) -> [f64; 3] {
+    [
+        matrix[0][0] * rgb[0] + matrix[0][1] * rgb[1] + matrix[0][2] * rgb[2],
+        matrix[1][0] * rgb[0] + matrix[1][1] * rgb[1] + matrix[1][2] * rgb[2],
+        matrix[2][0] * rgb[0] + matrix[2][1] * rgb[1] + matrix[2][2] * rgb[2],
+    ]
+}
+
+/// Convert linear RGB from H.273 `colour_primaries` to BT.709/sRGB linear
+/// primaries (BT.2020 and Display P3 D65 are converted; other codes leave
+/// the values unchanged).
+fn linear_primaries_to_bt709(rgb: [f64; 3], colour_primaries: u8) -> [f64; 3] {
+    const BT2020_TO_BT709: [[f64; 3]; 3] = [
+        [1.660_491, -0.587_641_1, -0.072_849_9],
+        [-0.124_550_5, 1.132_899_9, -0.008_349_4],
+        [-0.018_150_8, -0.100_578_9, 1.118_729_7],
+    ];
+    const P3_D65_TO_BT709: [[f64; 3]; 3] = [
+        [1.224_940_1, -0.224_940_4, 0.0],
+        [-0.042_056_9, 1.042_057_1, 0.0],
+        [-0.019_637_6, -0.078_636_1, 1.098_273_5],
+    ];
+    match colour_primaries {
+        H273_PRIMARIES_BT2020 => multiply_3x3(BT2020_TO_BT709, rgb),
+        H273_PRIMARIES_P3_D65 => multiply_3x3(P3_D65_TO_BT709, rgb),
+        _ => rgb,
+    }
+}
+
+/// Deterministic extended-Reinhard tone map on linear BT.709 RGB with
+/// `white_point` (the transfer's peak in SDR-white units) mapped to 1.0.
+/// Luminance-preserving: all three channels scale with the mapped luma.
+fn tone_map_linear_rgb(rgb: [f64; 3], white_point: f64) -> [f64; 3] {
+    let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    if !luma.is_finite() || luma <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let mapped_luma = luma * (1.0 + luma / (white_point * white_point)) / (1.0 + luma);
+    let scale = mapped_luma / luma;
+    [
+        (rgb[0] * scale).clamp(0.0, 1.0),
+        (rgb[1] * scale).clamp(0.0, 1.0),
+        (rgb[2] * scale).clamp(0.0, 1.0),
+    ]
+}
+
+/// Linear sRGB (0..=1) to the sRGB transfer function.
+fn linear_to_srgb(value: f64) -> f64 {
+    let value = value.clamp(0.0, 1.0);
+    if value <= 0.003_130_8 {
+        12.92 * value
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn linear_to_srgb_u8(value: f64) -> u8 {
+    (linear_to_srgb(value).clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Tone-map an 8-bit video raster whose colour metadata declares PQ or HLG
+/// transfer into an SDR sRGB raster: linearize with the transfer EOTF,
+/// convert the declared primaries to BT.709, apply a deterministic
+/// extended-Reinhard tone map, and encode with the sRGB transfer. SDR
+/// transfer codes are left untouched by [`rgb_from_video_rgba`].
+fn tone_map_hdr_image(image: &RgbImage, transfer: HdrTransfer, colour_primaries: u8) -> RgbImage {
+    let white_point = transfer.peak_ratio();
+    let mut rgb = Vec::with_capacity(image.rgb.len());
+    for &[red, green, blue] in &image.rgb {
+        let encoded = [
+            f64::from(red) / 255.0,
+            f64::from(green) / 255.0,
+            f64::from(blue) / 255.0,
+        ];
+        let linear = match transfer {
+            HdrTransfer::Pq => encoded.map(pq_signal_to_linear_sdr_white),
+            HdrTransfer::Hlg => hlg_signal_to_linear_sdr_white(encoded),
+        };
+        let linear =
+            linear_primaries_to_bt709(linear, colour_primaries).map(|value| value.max(0.0));
+        let mapped = tone_map_linear_rgb(linear, white_point);
+        rgb.push([
+            linear_to_srgb_u8(mapped[0]),
+            linear_to_srgb_u8(mapped[1]),
+            linear_to_srgb_u8(mapped[2]),
+        ]);
+    }
+    RgbImage {
+        width: image.width,
+        height: image.height,
+        rgb,
+    }
+}
+
+/// Decode an RGBA video raster to RGB and apply the HDR tone map when the
+/// stream's H.273 `transfer_characteristics` is PQ (16) or HLG (18).
+fn rgb_from_video_rgba(
+    width: u32,
+    height: u32,
+    data: &[u8],
+    label: &str,
+    transfer_characteristics: u8,
+    colour_primaries: u8,
+) -> std::result::Result<RgbImage, String> {
+    let image = rgb_from_rgba8(width, height, data, label)?;
+    match HdrTransfer::from_code(transfer_characteristics) {
+        Some(transfer) => Ok(tone_map_hdr_image(&image, transfer, colour_primaries)),
+        None => Ok(image),
     }
 }
 
@@ -2149,12 +2479,14 @@ fn parse_avc_sps_vui(nal: &[u8], label: &str) -> std::result::Result<AvcColorInf
     }
     let mut matrix_coeffs = 5u8;
     let mut full_range = false;
+    let mut colour_primaries = 2u8;
+    let mut transfer_characteristics = 2u8;
     if avc_read_bit(&mut reader, label)? {
         let _video_format = avc_read_bits(&mut reader, label, 3)?;
         full_range = avc_read_bit(&mut reader, label)?;
         if avc_read_bit(&mut reader, label)? {
-            let _colour_primaries = avc_read_bits(&mut reader, label, 8)?;
-            let _transfer_characteristics = avc_read_bits(&mut reader, label, 8)?;
+            colour_primaries = avc_read_bits(&mut reader, label, 8)? as u8;
+            transfer_characteristics = avc_read_bits(&mut reader, label, 8)? as u8;
             let matrix = avc_read_bits(&mut reader, label, 8)? as u8;
             if matrix != 2 {
                 matrix_coeffs = matrix;
@@ -2173,6 +2505,8 @@ fn parse_avc_sps_vui(nal: &[u8], label: &str) -> std::result::Result<AvcColorInf
     Ok(AvcColorInfo {
         matrix_coeffs,
         full_range,
+        colour_primaries,
+        transfer_characteristics,
     })
 }
 
@@ -2196,8 +2530,9 @@ fn validate_avc_sps(nal: &[u8], label: &str) -> std::result::Result<AvcColorInfo
 /// pixel cap. The coded size is checked from the SPS before decoding.
 /// SPS VUI colour metadata (`video_full_range_flag` and
 /// `colour_description` matrix coefficients/transfer/primaries) selects
-/// the YUV→RGB conversion (BT.601/BT.709/BT.2020 limited or full range);
-/// when the VUI or colour description is absent or unspecified the
+/// the YUV→RGB conversion (BT.601/BT.709/BT.2020 limited or full range)
+/// and, for PQ/HLG transfer characteristics, the deterministic HDR tone
+/// map; when the VUI or colour description is absent or unspecified the
 /// H.264 default of limited-range BT.601 applies.
 #[allow(clippy::too_many_lines)]
 fn h264_keyframe_fingerprint(
@@ -2283,7 +2618,14 @@ fn h264_keyframe_fingerprint(
         full_range: color.full_range,
     };
     let rgba = heifer::color::frame_to_rgba_as::<u8>(&heifer_frame, params);
-    let image = rgb_from_rgba8(rgba.width, rgba.height, &rgba.data, label)?;
+    let image = rgb_from_video_rgba(
+        rgba.width,
+        rgba.height,
+        &rgba.data,
+        label,
+        color.transfer_characteristics,
+        color.colour_primaries,
+    )?;
     Ok(perceptual_hash_raster(&image, PerceptualKind::Video))
 }
 
@@ -2359,7 +2701,14 @@ fn decode_av1_keyframe_raster(
         full_range: color.full_range,
     };
     let rgba = heifer::color::frame_to_rgba_as::<u8>(&frame, params);
-    rgb_from_rgba8(rgba.width, rgba.height, &rgba.data, label)
+    rgb_from_video_rgba(
+        rgba.width,
+        rgba.height,
+        &rgba.data,
+        label,
+        color.transfer_characteristics,
+        color.color_primaries,
+    )
 }
 
 fn av1_keyframe_fingerprint(
@@ -2368,6 +2717,27 @@ fn av1_keyframe_fingerprint(
 ) -> std::result::Result<PerceptualHash, String> {
     let image = decode_av1_keyframe_raster(sample_bytes, config_obus, "AV1 video")?;
     Ok(perceptual_hash_raster(&image, PerceptualKind::Video))
+}
+
+/// Resolve H.273 `transfer_characteristics` and `colour_primaries` from
+/// the first SPS VUI in an Annex B HEVC bitstream (2 = unspecified when
+/// no VUI/colour description is present or the SPS cannot be re-parsed).
+fn hevc_color_metadata(annex_b: &[u8]) -> (u8, u8) {
+    for nal in heifer::heifer_hevc_dec::split_annex_b(annex_b) {
+        let Ok(unit) = heifer::heifer_hevc_dec::nal::NalUnit::parse(nal) else {
+            continue;
+        };
+        if unit.header.unit_type != heifer::heifer_hevc_dec::nal::NalUnitType::Sps {
+            continue;
+        }
+        let Ok(sps) = heifer::heifer_hevc_dec::params::Sps::parse(unit.rbsp.as_ref()) else {
+            continue;
+        };
+        if let Some(vui) = sps.vui {
+            return (vui.transfer_characteristics, vui.colour_primaries);
+        }
+    }
+    (2, 2)
 }
 
 /// Decode the first picture of an HEVC keyframe (parameter sets from
@@ -2381,6 +2751,7 @@ fn hevc_keyframe_fingerprint(
 ) -> std::result::Result<PerceptualHash, String> {
     let annex_b = heifer::heifer_isobmff::hevc_annex_b(config, sample_bytes)
         .map_err(|error| format!("invalid {label} keyframe: {error}"))?;
+    let (transfer_characteristics, colour_primaries) = hevc_color_metadata(&annex_b);
     let options =
         heifer::heifer_hevc_dec::DecodeOptions::new().with_max_pixels(PERCEPTUAL_MAX_PIXELS as u64);
     let frame = heifer::heifer_hevc_dec::decode_picture(&annex_b, options)
@@ -2391,7 +2762,14 @@ fn hevc_keyframe_fingerprint(
         full_range: frame.full_range,
     };
     let rgba = heifer::color::frame_to_rgba_as::<u8>(&frame, params);
-    let image = rgb_from_rgba8(rgba.width, rgba.height, &rgba.data, label)?;
+    let image = rgb_from_video_rgba(
+        rgba.width,
+        rgba.height,
+        &rgba.data,
+        label,
+        transfer_characteristics,
+        colour_primaries,
+    )?;
     Ok(perceptual_hash_raster(&image, PerceptualKind::Video))
 }
 
@@ -5155,16 +5533,44 @@ mod tests {
         }
     }
 
-    fn predictor2_encode(data: &mut [u8], row_bytes: usize) {
-        for row in data.chunks_exact_mut(row_bytes) {
-            if row.is_empty() {
-                continue;
+    fn read_packed_palette_sample(row: &[u8], x: usize, bits: usize) -> u8 {
+        match bits {
+            8 => row[x],
+            4 => {
+                let shift = if x % 2 == 0 { 4 } else { 0 };
+                (row[x / 2] >> shift) & 0x0f
             }
-            let mut previous = row[0];
-            for value in &mut row[1..] {
-                let original = *value;
-                *value = original.wrapping_sub(previous);
+            2 => {
+                let shift = 6 - 2 * (x % 4);
+                (row[x / 4] >> shift) & 0x03
+            }
+            1 => {
+                let shift = 7 - (x % 8);
+                (row[x / 8] >> shift) & 0x01
+            }
+            other => panic!("unsupported packed palette depth {other}"),
+        }
+    }
+
+    /// Encode TIFF `Predictor` 2 (horizontal differencing) per TIFF 6.0
+    /// section 14: unpack each row into `count` sample values, replace each
+    /// with the difference from the previous sample modulo `2^bits`, and
+    /// repack MSB-first (row padding bits are zero).
+    fn predictor2_encode_packed(data: &mut [u8], row_bytes: usize, count: usize, bits: usize) {
+        let mask = ((1u16 << bits) - 1) as u8;
+        for row in data.chunks_exact_mut(row_bytes) {
+            let mut samples: Vec<u8> = (0..count)
+                .map(|x| read_packed_palette_sample(row, x, bits))
+                .collect();
+            let mut previous = 0u8;
+            for sample in &mut samples {
+                let original = *sample;
+                *sample = original.wrapping_sub(previous) & mask;
                 previous = original;
+            }
+            row.fill(0);
+            for (x, &sample) in samples.iter().enumerate() {
+                write_packed_palette_sample(row, x, sample, bits);
             }
         }
     }
@@ -5205,9 +5611,6 @@ mod tests {
         assert_eq!(indices.len(), width * height, "palette indices size");
         assert_eq!(palette.len(), 1 << bits, "palette entry count");
         assert!(matches!(bits, 1 | 2 | 4 | 8), "supported test bit depth");
-        if predictor == 2 {
-            assert_eq!(bits, 8, "predictor 2 test helper is 8-bit only");
-        }
         let mut chunks: Vec<Vec<u8>> = Vec::new();
         if let Some((tile_width, tile_length)) = tiles {
             let tiles_across = width.div_ceil(tile_width);
@@ -5230,7 +5633,7 @@ mod tests {
                         }
                     }
                     if predictor == 2 {
-                        predictor2_encode(&mut raw, row_bytes);
+                        predictor2_encode_packed(&mut raw, row_bytes, tile_width, bits);
                     }
                     chunks.push(encode_tiff_chunk(&raw, compression));
                 }
@@ -5245,7 +5648,7 @@ mod tests {
                 }
             }
             if predictor == 2 {
-                predictor2_encode(&mut raw, row_bytes);
+                predictor2_encode_packed(&mut raw, row_bytes, width, bits);
             }
             chunks.push(encode_tiff_chunk(&raw, compression));
         }
@@ -5330,12 +5733,231 @@ mod tests {
         out
     }
 
+    /// Build an `RGBPalette` TIFF with JPEG compression (`Compression` 7)
+    /// from pre-encoded JPEG strip/tile chunks.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn palette_tiff_jpeg(
+        width: usize,
+        height: usize,
+        palette: &[[u8; 3]],
+        bits: usize,
+        chunks: &[Vec<u8>],
+        tiles: Option<(usize, usize)>,
+        rows_per_strip: usize,
+        predictor: u16,
+    ) -> Vec<u8> {
+        assert!(!chunks.is_empty(), "at least one JPEG chunk");
+        assert_eq!(palette.len(), 1 << bits, "palette entry count");
+        let chunk_count = chunks.len();
+        let entry_count = if tiles.is_some() { 13u16 } else { 12u16 };
+        let ifd_start = 8usize;
+        let aux_start = ifd_start + 2 + usize::from(entry_count) * 12 + 4;
+        let colormap_len = 3 * (1 << bits);
+        let colormap_off = align4(aux_start);
+        let offsets_off = align4(colormap_off + colormap_len * 2);
+        let counts_off = align4(offsets_off + chunk_count * 4);
+        let data_off = align4(counts_off + chunk_count * 4);
+        let offsets_value = if chunk_count == 1 {
+            data_off as u32
+        } else {
+            offsets_off as u32
+        };
+        let counts_value = if chunk_count == 1 {
+            chunks[0].len() as u32
+        } else {
+            counts_off as u32
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&(ifd_start as u32).to_le_bytes());
+        out.extend_from_slice(&entry_count.to_le_bytes());
+        write_ifd_entry(&mut out, 256, 4, 1, width as u32);
+        write_ifd_entry(&mut out, 257, 4, 1, height as u32);
+        write_ifd_entry(&mut out, 258, 3, 1, bits as u32);
+        write_ifd_entry(&mut out, 259, 3, 1, 7);
+        write_ifd_entry(&mut out, 262, 3, 1, 3);
+        if let Some((tile_width, tile_length)) = tiles {
+            write_ifd_entry(&mut out, 277, 3, 1, 1);
+            write_ifd_entry(&mut out, 284, 3, 1, 1);
+            write_ifd_entry(&mut out, 317, 3, 1, u32::from(predictor));
+            write_ifd_entry(&mut out, 320, 3, colormap_len as u32, colormap_off as u32);
+            write_ifd_entry(&mut out, 322, 4, 1, tile_width as u32);
+            write_ifd_entry(&mut out, 323, 4, 1, tile_length as u32);
+            write_ifd_entry(&mut out, 324, 4, chunk_count as u32, offsets_value);
+            write_ifd_entry(&mut out, 325, 4, chunk_count as u32, counts_value);
+        } else {
+            write_ifd_entry(&mut out, 273, 4, chunk_count as u32, offsets_value);
+            write_ifd_entry(&mut out, 277, 3, 1, 1);
+            write_ifd_entry(&mut out, 278, 4, 1, rows_per_strip as u32);
+            write_ifd_entry(&mut out, 279, 4, chunk_count as u32, counts_value);
+            write_ifd_entry(&mut out, 284, 3, 1, 1);
+            write_ifd_entry(&mut out, 317, 3, 1, u32::from(predictor));
+            write_ifd_entry(&mut out, 320, 3, colormap_len as u32, colormap_off as u32);
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.resize(colormap_off, 0);
+        for channel in 0..3 {
+            for entry in palette {
+                let value = u16::from(entry[channel]) * 257;
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        out.resize(offsets_off, 0);
+        let mut cursor = data_off;
+        let mut offsets = Vec::with_capacity(chunk_count);
+        for chunk in chunks {
+            offsets.push(cursor as u32);
+            cursor += chunk.len();
+        }
+        if chunk_count > 1 {
+            for offset in &offsets {
+                out.extend_from_slice(&offset.to_le_bytes());
+            }
+        }
+        out.resize(counts_off, 0);
+        if chunk_count > 1 {
+            for chunk in chunks {
+                out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            }
+        }
+        out.resize(data_off, 0);
+        for chunk in chunks {
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn perceptual_hash_tiff_palette_jpeg_compression() {
+        let jpeg16 =
+            include_bytes!("../tests/fixtures/perceptual/palette-indices-16x16.jpg").as_slice();
+        let jpeg8 =
+            include_bytes!("../tests/fixtures/perceptual/palette-indices-8x8.jpg").as_slice();
+        let (_, palette, _) = palette_gradient(1, 1);
+        let expected_ppm =
+            |width: usize, height: usize, samples: &[u8], palette: &[[u8; 3]]| -> Vec<u8> {
+                assert_eq!(samples.len(), width * height);
+                let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+                for &sample in samples {
+                    ppm.extend_from_slice(&palette[usize::from(sample)]);
+                }
+                ppm
+            };
+
+        // Single-strip 8-bit grayscale JPEG palette image matches the RGB PPM
+        // of the decoded index raster.
+        let luma16 = decode_palette_jpeg(jpeg16, 16, 16, "test").expect("grayscale JPEG");
+        assert_eq!(luma16.len(), 16 * 16);
+        assert!(
+            luma16.iter().any(|&value| value != luma16[0]),
+            "fixture must contain varied palette indices"
+        );
+        let ppm = expected_ppm(16, 16, &luma16, &palette);
+        let ppm_hash = perceptual_hash_bytes(&ppm, "ppm").expect("JPEG palette PPM");
+        let tiff = palette_tiff_jpeg(16, 16, &palette, 8, &[jpeg16.to_vec()], None, 16, 1);
+        let hash = perceptual_hash_bytes(&tiff, "tif").expect("JPEG palette TIFF");
+        assert_eq!((hash.width, hash.height), (16, 16));
+        assert_eq!(hash.kind, PerceptualKind::Image);
+        assert_eq!(
+            hash.distance(&ppm_hash),
+            0,
+            "JPEG palette strip must decode to the same raster as its RGB PPM"
+        );
+        let extensionless = perceptual_hash_bytes(&tiff, "").expect("extensionless JPEG palette");
+        assert_eq!(extensionless.distance(&hash), 0);
+
+        // Multiple strips (same 16x16 JPEG repeated) decode in strip order.
+        let mut two_strip_luma = Vec::with_capacity(32 * 16);
+        two_strip_luma.extend_from_slice(&luma16);
+        two_strip_luma.extend_from_slice(&luma16);
+        let ppm = expected_ppm(16, 32, &two_strip_luma, &palette);
+        let ppm_hash = perceptual_hash_bytes(&ppm, "ppm").expect("two-strip PPM");
+        let tiff = palette_tiff_jpeg(
+            16,
+            32,
+            &palette,
+            8,
+            &[jpeg16.to_vec(), jpeg16.to_vec()],
+            None,
+            16,
+            1,
+        );
+        let hash = perceptual_hash_bytes(&tiff, "tif").expect("two-strip JPEG palette");
+        assert_eq!(hash.distance(&ppm_hash), 0, "two-strip layout mismatch");
+
+        // Tiled 8x8 JPEGs over a 12x10 image with partial edge tiles.
+        let luma8 = decode_palette_jpeg(jpeg8, 8, 8, "test").expect("8x8 grayscale JPEG");
+        let mut tiled_luma = Vec::with_capacity(12 * 10);
+        for y in 0..10 {
+            for x in 0..12 {
+                tiled_luma.push(luma8[(y % 8) * 8 + (x % 8)]);
+            }
+        }
+        let ppm = expected_ppm(12, 10, &tiled_luma, &palette);
+        let ppm_hash = perceptual_hash_bytes(&ppm, "ppm").expect("tiled JPEG palette PPM");
+        let chunks = vec![jpeg8.to_vec(); 4];
+        let tiff = palette_tiff_jpeg(12, 10, &palette, 8, &chunks, Some((8, 8)), 8, 1);
+        let hash = perceptual_hash_bytes(&tiff, "tif").expect("tiled JPEG palette");
+        assert_eq!((hash.width, hash.height), (12, 10));
+        assert_eq!(hash.distance(&ppm_hash), 0, "tiled JPEG palette mismatch");
+
+        // Multi-component JPEGs are not valid palette index streams.
+        let color_jpeg = include_bytes!("../tests/fixtures/perceptual/gradient-32.jpg");
+        let bad_color = palette_tiff_jpeg(32, 32, &palette, 8, &[color_jpeg.to_vec()], None, 32, 1);
+        let error = perceptual_hash_bytes(&bad_color, "tif").expect_err("color JPEG palette");
+        assert!(
+            error.contains("TIFF") && error.contains("component"),
+            "{error}"
+        );
+
+        // JPEG requires 8-bit samples and Predictor 1.
+        let small_palette: Vec<[u8; 3]> = palette.iter().take(16).copied().collect();
+        let bad_depth =
+            palette_tiff_jpeg(16, 16, &small_palette, 4, &[jpeg16.to_vec()], None, 16, 1);
+        let error = perceptual_hash_bytes(&bad_depth, "tif").expect_err("4-bit JPEG palette");
+        assert!(
+            error.contains("TIFF") && error.contains("bit depth"),
+            "{error}"
+        );
+        let bad_predictor = palette_tiff_jpeg(16, 16, &palette, 8, &[jpeg16.to_vec()], None, 16, 2);
+        let error =
+            perceptual_hash_bytes(&bad_predictor, "tif").expect_err("JPEG palette predictor 2");
+        assert!(
+            error.contains("TIFF") && error.contains("predictor") && error.contains("JPEG"),
+            "{error}"
+        );
+
+        // JPEG dimensions must match the strip/tile geometry.
+        let bad_dims = palette_tiff_jpeg(16, 16, &palette, 8, &[jpeg8.to_vec()], None, 16, 1);
+        let error = perceptual_hash_bytes(&bad_dims, "tif").expect_err("mismatched JPEG dims");
+        assert!(
+            error.contains("TIFF") && error.contains("dimensions"),
+            "{error}"
+        );
+
+        // Truncated/corrupt JPEG data is a clean per-file error.
+        let truncated = jpeg16[..jpeg16.len() / 2].to_vec();
+        let bad_jpeg = palette_tiff_jpeg(16, 16, &palette, 8, &[truncated], None, 16, 1);
+        let error = perceptual_hash_bytes(&bad_jpeg, "tif").expect_err("truncated JPEG palette");
+        assert!(error.contains("TIFF") && error.contains("JPEG"), "{error}");
+    }
+
     #[test]
     #[allow(clippy::too_many_lines, clippy::type_complexity)]
     fn perceptual_hash_tiff_palette_low_bit_depths_and_tiles() {
         // 1/2/4-bit palette images (odd width keeps packed-row padding) match
-        // the RGB PPM of the expanded palette across compressions.
-        for (bits, compression) in [(1usize, 1u16), (2, 32773), (4, 8), (4, 5)] {
+        // the RGB PPM of the expanded palette across compressions, including
+        // sample-level Predictor 2 (TIFF 6.0 section 14).
+        for (bits, compression, predictor) in [
+            (1usize, 1u16, 1u16),
+            (1, 32773, 2),
+            (2, 32773, 1),
+            (2, 8, 2),
+            (4, 8, 1),
+            (4, 5, 2),
+        ] {
             let (width, height) = (45usize, 33usize);
             let entries = 1usize << bits;
             let mut palette = Vec::with_capacity(entries);
@@ -5365,7 +5987,7 @@ mod tests {
                 bits,
                 None,
                 compression,
-                1,
+                predictor,
             );
             let hash = perceptual_hash_bytes(&tiff, "tif")
                 .unwrap_or_else(|error| panic!("{bits}-bit palette decode failed: {error}"));
@@ -5377,12 +5999,12 @@ mod tests {
             assert_eq!(
                 hash.distance(&ppm_hash),
                 0,
-                "{bits}-bit palette ({compression}) must match its RGB PPM"
+                "{bits}-bit palette ({compression}, predictor {predictor}) must match its RGB PPM"
             );
         }
 
-        // Tiled palette images with partial edge tiles: 4-bit and 8-bit with
-        // Predictor 2 over full padded tile rows.
+        // Tiled palette images with partial edge tiles: 4-bit (plain and
+        // Predictor 2 over full padded tile rows) and 8-bit with Predictor 2.
         let (width, height) = (37usize, 29usize);
         let (four_indices, four_palette, four_ppm) = {
             let entries = 16usize;
@@ -5409,7 +6031,7 @@ mod tests {
         let four_ppm_hash = perceptual_hash_bytes(&four_ppm, "ppm").expect("4-bit tiled ppm");
         let (eight_indices, eight_palette, eight_ppm) = palette_gradient(width, height);
         let eight_ppm_hash = perceptual_hash_bytes(&eight_ppm, "ppm").expect("8-bit tiled ppm");
-        let cases: [(&str, &[u8], &[[u8; 3]], PerceptualHash, usize, u16, u16); 2] = [
+        let cases: [(&str, &[u8], &[[u8; 3]], PerceptualHash, usize, u16, u16); 3] = [
             (
                 "4-bit",
                 four_indices.as_slice(),
@@ -5418,6 +6040,15 @@ mod tests {
                 4,
                 1,
                 1,
+            ),
+            (
+                "4-bit-predictor2",
+                four_indices.as_slice(),
+                four_palette.as_slice(),
+                four_ppm_hash,
+                4,
+                8,
+                2,
             ),
             (
                 "8-bit",
@@ -5457,7 +6088,21 @@ mod tests {
             assert!(error.contains("TIFF"), "{error}");
         }
 
-        // Predictor 2 is only valid for 8-bit palette samples.
+        // Packed Predictor 2 reconstructs sample-level differences (TIFF 6.0
+        // section 14: unpack components, accumulate modulo 2^bits, repack):
+        // 4-bit diffs 0x51, 0x1D -> samples 5, 6, 7, 4; 2-bit diffs 0x5B ->
+        // 1, 2, 0, 3; 1-bit XOR differences 0xBD -> 1, 1, 0, 1, 0, 1, 1, 0.
+        let mut four_out = [0u8; 4];
+        decode_palette_row(&[0x51, 0x1d], 4, 4, 2, &mut four_out).expect("4-bit predictor");
+        assert_eq!(four_out, [5, 6, 7, 4]);
+        let mut two_out = [0u8; 4];
+        decode_palette_row(&[0x5b], 4, 2, 2, &mut two_out).expect("2-bit predictor");
+        assert_eq!(two_out, [1, 2, 0, 3]);
+        let mut one_out = [0u8; 8];
+        decode_palette_row(&[0xbd], 8, 1, 2, &mut one_out).expect("1-bit predictor");
+        assert_eq!(one_out, [1, 1, 0, 1, 0, 1, 1, 0]);
+
+        // Unknown predictor values are rejected cleanly.
         let four_bits =
             palette_tiff_packed(width, height, &four_indices, &four_palette, 4, None, 1, 1);
         let mut bad_predictor = four_bits.clone();
@@ -5467,11 +6112,11 @@ mod tests {
         for index in 0..entry_count {
             let at = 10 + index * 12;
             if u16::from_le_bytes(bad_predictor[at..at + 2].try_into().expect("tag")) == 317 {
-                bad_predictor[at + 8..at + 12].copy_from_slice(&2u32.to_le_bytes());
+                bad_predictor[at + 8..at + 12].copy_from_slice(&3u32.to_le_bytes());
             }
         }
         let error =
-            perceptual_hash_bytes(&bad_predictor, "tif").expect_err("4-bit palette predictor 2");
+            perceptual_hash_bytes(&bad_predictor, "tif").expect_err("4-bit palette predictor 3");
         assert!(
             error.contains("TIFF") && error.contains("predictor"),
             "{error}"
@@ -6484,8 +7129,11 @@ mod tests {
             AvcColorInfo {
                 matrix_coeffs: 1,
                 full_range: true,
+                colour_primaries: 1,
+                transfer_characteristics: 1,
             }
         );
+        assert_eq!(HdrTransfer::from_code(info.transfer_characteristics), None);
         // Unspecified matrix (2) falls back to BT.601; full range still applies.
         let unspecified = avc_sps_with_vui(Some((5, true, Some((2, 2, 2)), None)));
         assert_eq!(
@@ -6493,16 +7141,34 @@ mod tests {
             AvcColorInfo {
                 matrix_coeffs: 5,
                 full_range: true,
+                colour_primaries: 2,
+                transfer_characteristics: 2,
             }
         );
-        // BT.2020 non-constant-luminance matrix code 9 is passed through.
+        // BT.2020 non-constant-luminance matrix code 9 and PQ transfer (16)
+        // are passed through and select the HDR transfer.
         let bt2020 = avc_sps_with_vui(Some((5, false, Some((9, 16, 9)), None)));
+        let pq_info = parse_avc_sps_vui(&bt2020, "H.264 video").expect("BT.2020 PQ VUI");
         assert_eq!(
-            parse_avc_sps_vui(&bt2020, "H.264 video").expect("BT.2020 VUI"),
+            pq_info,
             AvcColorInfo {
                 matrix_coeffs: 9,
                 full_range: false,
+                colour_primaries: 9,
+                transfer_characteristics: 16,
             }
+        );
+        assert_eq!(
+            HdrTransfer::from_code(pq_info.transfer_characteristics),
+            Some(HdrTransfer::Pq)
+        );
+        // BT.2020 HLG transfer (18) is also recognised.
+        let hlg = avc_sps_with_vui(Some((5, false, Some((9, 18, 9)), None)));
+        let hlg_info = parse_avc_sps_vui(&hlg, "H.264 video").expect("BT.2020 HLG VUI");
+        assert_eq!(hlg_info.transfer_characteristics, 18);
+        assert_eq!(
+            HdrTransfer::from_code(hlg_info.transfer_characteristics),
+            Some(HdrTransfer::Hlg)
         );
         // No VUI at all: default limited-range BT.601.
         let plain = avc_sps_with_vui(None);
@@ -6567,6 +7233,122 @@ mod tests {
                 "BT.709 full-range RGB {actual} differs from expected {expected}"
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hdr_transfer_tone_map_math() {
+        // PQ EOTF: 0.58 is the BT.2408 reference white; 1.0 is 10 000 cd/m².
+        assert!(pq_signal_to_linear_sdr_white(0.0).abs() < 1e-12);
+        assert!((pq_signal_to_linear_sdr_white(0.58) - 1.0).abs() < 0.01);
+        assert!((pq_signal_to_linear_sdr_white(1.0) - 49.261).abs() < 0.05);
+        let pq_monotonic = (0..=20)
+            .map(|step| pq_signal_to_linear_sdr_white(f64::from(step) / 20.0))
+            .collect::<Vec<_>>();
+        assert!(
+            pq_monotonic.windows(2).all(|pair| pair[1] >= pair[0]),
+            "PQ EOTF must be monotonic"
+        );
+
+        // HLG inverse OETF + reference OOTF: 0.75 is reference white.
+        for value in hlg_signal_to_linear_sdr_white([0.0; 3]) {
+            assert!(value.abs() < 1e-12);
+        }
+        for value in hlg_signal_to_linear_sdr_white([0.75; 3]) {
+            assert!((value - 1.0).abs() < 0.01, "HLG 0.75 -> {value}");
+        }
+        for value in hlg_signal_to_linear_sdr_white([1.0; 3]) {
+            assert!((value - 4.926).abs() < 0.02, "HLG 1.0 -> {value}");
+        }
+
+        // Primaries conversion leaves white at white and maps BT.2020/P3 red.
+        let white = linear_primaries_to_bt709([1.0, 1.0, 1.0], H273_PRIMARIES_BT2020);
+        for value in white {
+            assert!((value - 1.0).abs() < 1e-4, "BT.2020 white -> {value}");
+        }
+        let display_p3_white = linear_primaries_to_bt709([1.0, 1.0, 1.0], H273_PRIMARIES_P3_D65);
+        for value in display_p3_white {
+            assert!((value - 1.0).abs() < 1e-4, "P3 white -> {value}");
+        }
+        let red = linear_primaries_to_bt709([1.0, 0.0, 0.0], H273_PRIMARIES_BT2020);
+        assert!((red[0] - 1.660_491).abs() < 1e-5);
+        assert!((red[1] + 0.124_550_5).abs() < 1e-5);
+        let unchanged = linear_primaries_to_bt709([0.2, 0.3, 0.1], 2);
+        for (value, expected) in unchanged.iter().zip([0.2, 0.3, 0.1]) {
+            assert!((value - expected).abs() < 1e-12, "{value} vs {expected}");
+        }
+
+        // Extended Reinhard: zero stays zero, the transfer peak maps to 1.0,
+        // and the curve is monotonic without clipping mid-highlights.
+        for value in tone_map_linear_rgb([0.0; 3], 49.0) {
+            assert!(value.abs() < 1e-12);
+        }
+        let peak = tone_map_linear_rgb([49.0; 3], 49.0);
+        for value in peak {
+            assert!((value - 1.0).abs() < 1e-9, "peak -> {value}");
+        }
+        let reference_white = tone_map_linear_rgb([1.0; 3], 49.261)[0];
+        assert!(
+            (reference_white - 0.500_2).abs() < 0.005,
+            "{reference_white}"
+        );
+        let mid = tone_map_linear_rgb([8.0; 3], 49.261)[0];
+        assert!(mid > reference_white && mid < 1.0, "mid highlight {mid}");
+        let hlg_reference_white = tone_map_linear_rgb([1.0; 3], 4.926)[0];
+        assert!(
+            (hlg_reference_white - reference_white).abs() < 0.05,
+            "HLG reference white {hlg_reference_white} vs PQ {reference_white}"
+        );
+
+        // sRGB encode endpoints and mid-gray.
+        assert_eq!(linear_to_srgb_u8(0.0), 0);
+        assert_eq!(linear_to_srgb_u8(1.0), 255);
+        assert_eq!(linear_to_srgb_u8(0.5), 188);
+
+        // SDR transfer codes leave the raster unchanged; PQ/HLG tone map.
+        let rgba = [10u8, 20, 30, 255];
+        let sdr = rgb_from_video_rgba(1, 1, &rgba, "test", 1, 1).expect("SDR raster");
+        assert_eq!(sdr.rgb, vec![[10, 20, 30]]);
+        let pq_image = RgbImage {
+            width: 1,
+            height: 1,
+            rgb: vec![[148, 148, 148]],
+        };
+        let mapped = tone_map_hdr_image(&pq_image, HdrTransfer::Pq, 2);
+        assert_eq!(mapped.rgb.len(), 1);
+        let pq_white = mapped.rgb[0][0];
+        assert!(
+            (180..=195).contains(&pq_white),
+            "PQ reference white maps to SDR ~188, got {pq_white}"
+        );
+        let hlg_image = RgbImage {
+            width: 1,
+            height: 1,
+            rgb: vec![[191, 191, 191]],
+        };
+        let mapped_hlg = tone_map_hdr_image(&hlg_image, HdrTransfer::Hlg, 2);
+        let hlg_white = mapped_hlg.rgb[0][0];
+        assert!(
+            pq_white.abs_diff(hlg_white) <= 5,
+            "HLG 0.75 white {hlg_white} should match PQ 0.58 white {pq_white}"
+        );
+        let bright = RgbImage {
+            width: 1,
+            height: 1,
+            rgb: vec![[220, 220, 220]],
+        };
+        let mapped_bright = tone_map_hdr_image(&bright, HdrTransfer::Pq, 2);
+        assert!(
+            mapped_bright.rgb[0][0] > pq_white && mapped_bright.rgb[0][0] < 255,
+            "HDR highlights must stay distinct and unclipped: {}",
+            mapped_bright.rgb[0][0]
+        );
+
+        // Existing HEVC/AV1 fixtures expose default (unspecified) colour
+        // metadata without breaking the video fingerprint paths.
+        let hevc = include_bytes!("../tests/fixtures/perceptual/gradient-64-hevc.mp4");
+        let hevc_hash = perceptual_hash_bytes(hevc, "mp4").expect("hevc fixture");
+        assert_eq!(hevc_hash.kind, PerceptualKind::Video);
     }
 
     #[test]
@@ -6878,13 +7660,50 @@ mod tests {
         assert!(error.contains("AIFF"), "{error}");
 
         // Unsupported AIFF-C compression types still fail cleanly naming AIFF.
-        let mut mace = ima.clone();
+        let mut unsupported = ima.clone();
         let compression = ima
             .windows(4)
             .position(|window| window == b"ima4")
             .expect("ima4 compression type");
-        mace[compression..compression + 4].copy_from_slice(b"MAC3");
-        let error = perceptual_hash_bytes(&mace, "aifc").expect_err("unsupported MACE");
+        unsupported[compression..compression + 4].copy_from_slice(b"QDMC");
+        let error = perceptual_hash_bytes(&unsupported, "aifc").expect_err("unsupported AIFF-C");
+        assert!(error.contains("AIFF"), "{error}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn perceptual_hash_audio_aiffc_mace_fixtures() {
+        let melody = [261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25];
+        let wav = wav_pcm16(8000, &sine_notes(&melody, 0.22, 8000));
+        let base = perceptual_hash_bytes(&wav, "wav").expect("wav melody");
+        let mace3 = include_bytes!("../tests/fixtures/perceptual/audio/melody-mace3.aifc");
+        let mace6 = include_bytes!("../tests/fixtures/perceptual/audio/melody-mace6.aifc");
+        let mut hashes = Vec::new();
+        for (name, bytes) in [("MACE3", mace3.as_slice()), ("MACE6", mace6.as_slice())] {
+            assert_eq!(sniff_audio_extension(bytes), Some("aiff"));
+            let hash = perceptual_hash_bytes(bytes, "aifc")
+                .unwrap_or_else(|error| panic!("{name} decode failed: {error}"));
+            assert!(hash.is_audio(), "{name} must hash as audio");
+            assert!(
+                hash.distance(&base) <= DEFAULT_PERCEPTUAL_DISTANCE,
+                "{name} distance {} exceeds threshold {}",
+                hash.distance(&base),
+                DEFAULT_PERCEPTUAL_DISTANCE
+            );
+            let sniffed = perceptual_hash_bytes(bytes, "")
+                .unwrap_or_else(|error| panic!("{name} magic dispatch failed: {error}"));
+            assert_eq!(sniffed.distance(&hash), 0, "{name} magic dispatch");
+            hashes.push(hash);
+        }
+        assert!(
+            hashes[0].distance(&hashes[1]) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "MACE3/MACE6 distance {} exceeds threshold",
+            hashes[0].distance(&hashes[1])
+        );
+
+        // Truncated MACE payload data is a clean error naming AIFF.
+        let truncated = &mace3[..mace3.len() - 40];
+        let error = perceptual_hash_bytes(truncated, "aifc").expect_err("truncated MACE3");
         assert!(error.contains("AIFF"), "{error}");
     }
 

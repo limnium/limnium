@@ -4,9 +4,11 @@
 //! Ogg Opus, Matroska/WebM, MP4/M4A AAC/ALAC, AIFF/AIFC PCM, CAF, and
 //! ADPCM; MPL-2.0, pure Rust) with `symphonia-opus` for Opus and
 //! `rustfft` (MIT/Apache-2.0, pure Rust) for the spectral analysis.
-//! AIFF-C `ima4` (`QuickTime` IMA ADPCM) is preprocessed here in pure Rust
-//! (34-byte packets per channel, 64 samples per packet, big-endian) into
-//! mono PCM before the shared resample/FFT pipeline.
+//! AIFF-C `ima4` (`QuickTime` IMA ADPCM) and `MAC3`/`MAC6` (MACE 3:1 /
+//! 6:1 ADPCM) are preprocessed here in pure Rust into mono PCM before the
+//! shared resample/FFT pipeline (`ima4`: 34-byte packets per channel of
+//! 64 samples, big-endian; MACE: 2-byte `MAC3` / 1-byte `MAC6` blocks per
+//! channel of 6 samples, big-endian).
 //! Decoded mono PCM is capped in bytes, sample rate, and duration
 //! before a fixed-size fingerprint is derived:
 //!
@@ -191,16 +193,13 @@ fn decode_aiff_ima4_packet(packet: &[u8], out: &mut [f32; AIFF_IMA4_PACKET_FRAME
     true
 }
 
-/// Preprocess AIFF-C `ima4` (`QuickTime` IMA ADPCM) audio into mono PCM.
-///
-/// `symphonia-format-riff`'s AIFF demuxer has no ADPCM packet info and
-/// rejects `ima4` compression types, so AIFF-C form files with the `ima4`
-/// compression type are decoded here. Other AIFF/AIFC payloads (PCM,
-/// `sowt`, `twos`, `fl32`, `fl64`, `ulaw`, `alaw`, ...) return `Ok(None)`
-/// and continue through the symphonia path; unsupported compression types
-/// (for example MACE) likewise fall through to symphonia's clean error.
-#[allow(clippy::too_many_lines)]
-fn decode_aiff_ima4(data: &[u8]) -> Result<Option<DecodedAudio>, String> {
+/// Parsed AIFF-C chunks shared by the compressed-format preprocessors.
+struct AiffcChunks<'a> {
+    common: AiffCommon,
+    sound: Option<&'a [u8]>,
+}
+
+fn parse_aiffc_chunks(data: &[u8]) -> Result<Option<AiffcChunks<'_>>, String> {
     if data.len() < 12 || &data[..4] != b"FORM" || &data[8..12] != b"AIFC" {
         return Ok(None);
     }
@@ -239,23 +238,61 @@ fn decode_aiff_ima4(data: &[u8]) -> Result<Option<DecodedAudio>, String> {
     let Some(common) = common else {
         return Err("invalid AIFF/AIFC audio: missing COMM chunk".to_string());
     };
-    if &common.compression != b"ima4" && &common.compression != b"IMA4" {
-        return Ok(None);
-    }
-    let sound = sound.ok_or_else(|| "invalid AIFF/AIFC audio: missing SSND chunk".to_string())?;
+    Ok(Some(AiffcChunks { common, sound }))
+}
+
+/// Return the audio bytes after the SSND offset field. `blockSize` is
+/// alignment metadata only (MACE/IMA packets are contiguous), so decoding
+/// order is unaffected.
+fn aiffc_sound_data(sound: &[u8]) -> Result<&[u8], String> {
     if sound.len() < 8 {
         return Err("invalid AIFF/AIFC audio: truncated SSND chunk".to_string());
     }
     let offset = u32::from_be_bytes([sound[0], sound[1], sound[2], sound[3]]) as usize;
-    // SSND blockSize is alignment metadata only; QuickTime IMA packets are
-    // contiguous after the SSND offset, so decoding order is unaffected.
     let _block_size = u32::from_be_bytes([sound[4], sound[5], sound[6], sound[7]]);
     let data_start = 8usize
         .checked_add(offset)
         .ok_or_else(|| "invalid AIFF/AIFC audio: SSND offset overflow".to_string())?;
-    let audio = sound
+    sound
         .get(data_start..)
-        .ok_or_else(|| "invalid AIFF/AIFC audio: SSND offset outside chunk".to_string())?;
+        .ok_or_else(|| "invalid AIFF/AIFC audio: SSND offset outside chunk".to_string())
+}
+
+/// Preprocess AIFF-C `ima4` (`QuickTime` IMA ADPCM) and MACE 3:1/6:1
+/// (`MAC3`/`MAC6`) audio into mono PCM.
+///
+/// `symphonia-format-riff`'s AIFF demuxer has no compressed packet info
+/// and rejects these compression types, so AIFF-C form files with the
+/// `ima4`, `MAC3`, or `MAC6` compression type are decoded here. Other
+/// AIFF/AIFC payloads (PCM, `sowt`, `twos`, `fl32`, `fl64`, `ulaw`,
+/// `alaw`, ...) return `Ok(None)` and continue through the symphonia path;
+/// other unsupported compression types likewise fall through to
+/// symphonia's clean error.
+fn decode_aiff_compressed(data: &[u8]) -> Result<Option<DecodedAudio>, String> {
+    let Some(chunks) = parse_aiffc_chunks(data)? else {
+        return Ok(None);
+    };
+    let compression = &chunks.common.compression[..];
+    let is_ima4 = compression.eq_ignore_ascii_case(b"ima4");
+    let is_mace3 = compression.eq_ignore_ascii_case(b"mac3");
+    let is_mace6 = compression.eq_ignore_ascii_case(b"mac6");
+    if !is_ima4 && !is_mace3 && !is_mace6 {
+        return Ok(None);
+    }
+    let sound = chunks
+        .sound
+        .ok_or_else(|| "invalid AIFF/AIFC audio: missing SSND chunk".to_string())?;
+    let audio = aiffc_sound_data(sound)?;
+    if is_ima4 {
+        decode_aiff_ima4_payload(&chunks.common, audio).map(Some)
+    } else {
+        decode_aiff_mace_payload(&chunks.common, audio, is_mace3).map(Some)
+    }
+}
+
+/// Decode AIFF-C `ima4` (`QuickTime` IMA ADPCM) packet audio into mono PCM.
+#[allow(clippy::too_many_lines)]
+fn decode_aiff_ima4_payload(common: &AiffCommon, audio: &[u8]) -> Result<DecodedAudio, String> {
     let packet_bytes = AIFF_IMA4_PACKET_BYTES
         .checked_mul(common.channels)
         .ok_or_else(|| "invalid AIFF/AIFC audio: IMA4 packet size overflow".to_string())?;
@@ -317,10 +354,241 @@ fn decode_aiff_ima4(data: &[u8]) -> Result<Option<DecodedAudio>, String> {
     if mono.is_empty() {
         return Err("invalid AIFF/AIFC audio: IMA4 stream has no samples".to_string());
     }
-    Ok(Some(DecodedAudio {
+    Ok(DecodedAudio {
         samples: mono,
         sample_rate: common.sample_rate,
-    }))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// AIFF-C MACE 3:1 / 6:1 ADPCM (MAC3 / MAC6)
+// ---------------------------------------------------------------------------
+
+const MACE_BLOCK_FRAMES: usize = 6;
+
+// MACE decode codebooks: signed quantization-level tables indexed by the
+// adaptive `index` state, plus the index adjustment table (`MACE_TAB1` /
+// `MACE_TAB3`). These are the standard Apple MACE 3:1 and 6:1 codebooks.
+
+const MACE_TAB1: [i16; 8] = [-13, 8, 76, 222, 222, 76, 8, -13];
+const MACE_TAB3: [i16; 4] = [-18, 140, 140, -18];
+const MACE_TAB2: [i16; 512] = [
+    37, 116, 206, 330, 39, 121, 216, 346, 41, 127, 225, 361, 42, 132, 235, 377, 44, 137, 245, 392,
+    46, 144, 256, 410, 48, 150, 267, 428, 51, 157, 280, 449, 53, 165, 293, 470, 55, 172, 306, 490,
+    58, 179, 319, 511, 60, 187, 333, 534, 63, 195, 348, 557, 66, 205, 364, 583, 69, 214, 380, 609,
+    72, 223, 396, 635, 75, 233, 414, 663, 79, 244, 433, 694, 82, 254, 453, 725, 86, 265, 472, 756,
+    90, 278, 495, 792, 94, 290, 516, 826, 98, 303, 538, 862, 102, 316, 562, 901, 107, 331, 588,
+    942, 112, 345, 614, 983, 117, 361, 641, 1027, 122, 377, 670, 1074, 127, 394, 701, 1123, 133,
+    411, 732, 1172, 139, 430, 764, 1224, 145, 449, 799, 1280, 152, 469, 835, 1337, 159, 490, 872,
+    1397, 166, 512, 911, 1459, 173, 535, 951, 1523, 181, 558, 993, 1590, 189, 584, 1038, 1663, 197,
+    610, 1085, 1738, 206, 637, 1133, 1815, 215, 665, 1183, 1895, 225, 695, 1237, 1980, 235, 726,
+    1291, 2068, 246, 759, 1349, 2161, 257, 792, 1409, 2257, 268, 828, 1472, 2357, 280, 865, 1538,
+    2463, 293, 903, 1606, 2572, 306, 944, 1678, 2688, 319, 986, 1753, 2807, 334, 1030, 1832, 2933,
+    349, 1076, 1914, 3065, 364, 1124, 1999, 3202, 380, 1174, 2088, 3344, 398, 1227, 2182, 3494,
+    415, 1281, 2278, 3649, 434, 1339, 2380, 3811, 453, 1398, 2486, 3982, 473, 1461, 2598, 4160,
+    495, 1526, 2714, 4346, 517, 1594, 2835, 4540, 540, 1665, 2961, 4741, 564, 1740, 3093, 4953,
+    589, 1818, 3232, 5175, 615, 1898, 3375, 5405, 643, 1984, 3527, 5647, 671, 2072, 3683, 5898,
+    701, 2164, 3848, 6161, 733, 2261, 4020, 6438, 766, 2362, 4199, 6724, 800, 2467, 4386, 7024,
+    836, 2578, 4583, 7339, 873, 2692, 4786, 7664, 912, 2813, 5001, 8008, 952, 2938, 5223, 8364,
+    995, 3070, 5457, 8739, 1039, 3207, 5701, 9129, 1086, 3350, 5956, 9537, 1134, 3499, 6220, 9960,
+    1185, 3655, 6497, 10404, 1238, 3818, 6788, 10869, 1293, 3989, 7091, 11355, 1351, 4166, 7407,
+    11861, 1411, 4352, 7738, 12390, 1474, 4547, 8084, 12946, 1540, 4750, 8444, 13522, 1609, 4962,
+    8821, 14126, 1680, 5183, 9215, 14756, 1756, 5415, 9626, 15415, 1834, 5657, 10057, 16104, 1916,
+    5909, 10505, 16822, 2001, 6173, 10975, 17574, 2091, 6448, 11463, 18356, 2184, 6736, 11974,
+    19175, 2282, 7037, 12510, 20032, 2383, 7351, 13068, 20926, 2490, 7679, 13652, 21861, 2601,
+    8021, 14260, 22834, 2717, 8380, 14897, 23854, 2838, 8753, 15561, 24918, 2965, 9144, 16256,
+    26031, 3097, 9553, 16982, 27193, 3236, 9979, 17740, 28407, 3380, 10424, 18532, 29675, 3531,
+    10890, 19359, 31000, 3688, 11375, 20222, 32382, 3853, 11883, 21125, 32767, 4025, 12414, 22069,
+    32767, 4205, 12967, 23053, 32767, 4392, 13546, 24082, 32767, 4589, 14151, 25157, 32767, 4793,
+    14783, 26280, 32767, 5007, 15442, 27452, 32767, 5231, 16132, 28678, 32767, 5464, 16851, 29957,
+    32767, 5708, 17603, 31294, 32767, 5963, 18389, 32691, 32767, 6229, 19210, 32767, 32767, 6507,
+    20067, 32767, 32767, 6797, 20963, 32767, 32767, 7101, 21899, 32767, 32767, 7418, 22876, 32767,
+    32767, 7749, 23897, 32767, 32767, 8095, 24964, 32767, 32767, 8456, 26078, 32767, 32767, 8833,
+    27242, 32767, 32767, 9228, 28457, 32767, 32767, 9639, 29727, 32767, 32767,
+];
+const MACE_TAB4: [i16; 256] = [
+    64, 216, 67, 226, 70, 236, 74, 246, 77, 257, 80, 268, 84, 280, 88, 294, 92, 307, 96, 321, 100,
+    334, 104, 350, 109, 365, 114, 382, 119, 399, 124, 416, 130, 434, 136, 454, 142, 475, 148, 495,
+    155, 519, 162, 541, 169, 564, 176, 590, 185, 617, 193, 644, 201, 673, 210, 703, 220, 735, 230,
+    767, 240, 801, 251, 838, 262, 876, 274, 914, 286, 955, 299, 997, 312, 1041, 326, 1089, 341,
+    1138, 356, 1188, 372, 1241, 388, 1297, 406, 1354, 424, 1415, 443, 1478, 462, 1544, 483, 1613,
+    505, 1684, 527, 1760, 551, 1838, 576, 1921, 601, 2007, 628, 2097, 656, 2190, 686, 2288, 716,
+    2389, 748, 2496, 781, 2607, 816, 2724, 853, 2846, 891, 2973, 930, 3104, 972, 3243, 1016, 3389,
+    1061, 3539, 1108, 3698, 1158, 3862, 1209, 4035, 1264, 4216, 1320, 4403, 1379, 4599, 1441, 4806,
+    1505, 5019, 1572, 5244, 1642, 5477, 1715, 5722, 1792, 5978, 1872, 6245, 1955, 6522, 2043, 6813,
+    2134, 7118, 2229, 7436, 2329, 7767, 2432, 8114, 2541, 8477, 2655, 8854, 2773, 9250, 2897, 9663,
+    3026, 10094, 3162, 10546, 3303, 11016, 3450, 11508, 3604, 12020, 3765, 12556, 3933, 13118,
+    4108, 13703, 4292, 14315, 4483, 14953, 4683, 15621, 4892, 16318, 5111, 17046, 5339, 17807,
+    5577, 18602, 5826, 19433, 6086, 20300, 6358, 21205, 6642, 22152, 6938, 23141, 7248, 24173,
+    7571, 25252, 7909, 26380, 8262, 27557, 8631, 28786, 9016, 30072, 9419, 31413, 9839, 32767,
+    10278, 32767, 10737, 32767, 11216, 32767, 11717, 32767, 12240, 32767, 12786, 32767, 13356,
+    32767, 13953, 32767, 14576, 32767, 15226, 32767, 15906, 32767, 16615, 32767,
+];
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MaceState {
+    index: i16,
+    factor: i16,
+    prev2: i16,
+    previous: i16,
+    level: i16,
+}
+
+/// MACE's decoder clips below `-32768` to `-32767` (not `-32768`), matching
+/// the Apple decoder's output range.
+fn mace_broken_clip_int16(value: i32) -> i16 {
+    if value > 32767 {
+        32767
+    } else if value < -32768 {
+        -32767
+    } else {
+        value as i16
+    }
+}
+
+/// Replicate the high byte of the low 16 bits into both bytes of an
+/// `i16` (MACE emits 8-bit samples expanded with least-significant-bit
+/// replication).
+fn mace_qt_8s_2_16s(value: i32) -> i16 {
+    let high = ((value >> 8) & 0xff) as u8;
+    i16::from_le_bytes([high, high])
+}
+
+/// One MACE codebook lookup plus adaptive index update.
+fn mace_read_table(state: &mut MaceState, val: u8, tab_idx: usize) -> i16 {
+    let (tab1, tab2, stride): (&[i16], &[i16], usize) = match tab_idx {
+        1 => (&MACE_TAB3[..], &MACE_TAB4[..], 2),
+        _ => (&MACE_TAB1[..], &MACE_TAB2[..], 4),
+    };
+    let row = usize::from((state.index as u16 & 0x7f0) >> 4);
+    let value = usize::from(val);
+    let current = if value < stride {
+        tab2[row * stride + value]
+    } else {
+        (-1i32 - i32::from(tab2[row * stride + 2 * stride - value - 1])) as i16
+    };
+    let updated = i32::from(state.index) + i32::from(tab1[value]) - (i32::from(state.index) >> 5);
+    let wrapped = updated as i16;
+    state.index = if wrapped < 0 { 0 } else { wrapped };
+    current
+}
+
+fn mace_chomp3(state: &mut MaceState, val: u8, tab_idx: usize) -> i16 {
+    let current = mace_read_table(state, val, tab_idx);
+    let current = mace_broken_clip_int16(i32::from(current) + i32::from(state.level));
+    state.level = (i32::from(current) - (i32::from(current) >> 3)) as i16;
+    mace_qt_8s_2_16s(i32::from(current))
+}
+
+fn mace_chomp6(state: &mut MaceState, val: u8, tab_idx: usize) -> [i16; 2] {
+    let current = mace_read_table(state, val, tab_idx);
+    if (i32::from(state.previous) ^ i32::from(current)) >= 0 {
+        state.factor = (i32::from(state.factor) + 506).min(32767) as i16;
+    } else if i32::from(state.factor) - 314 < -32768 {
+        state.factor = -32767;
+    } else {
+        state.factor = (i32::from(state.factor) - 314) as i16;
+    }
+    let current = mace_broken_clip_int16(i32::from(current) + i32::from(state.level));
+    state.level = ((i32::from(current) * i32::from(state.factor)) >> 15) as i16;
+    let older = (i32::from(state.previous) >> 1)
+        + ((3 * i32::from(state.prev2)) >> 3)
+        + (i32::from(current) >> 3);
+    let newer = (i32::from(state.previous) >> 1)
+        + (i32::from(state.prev2) >> 3)
+        + ((3 * i32::from(current)) >> 3);
+    let output = [mace_qt_8s_2_16s(older), mace_qt_8s_2_16s(newer)];
+    state.prev2 = state.previous;
+    state.previous = current;
+    output
+}
+
+/// Decode AIFF-C MACE 3:1 (`MAC3`, 2-byte blocks per channel) or 6:1
+/// (`MAC6`, 1-byte blocks per channel) packet audio into mono PCM.
+/// Each block decodes to six 16-bit samples per channel; channels are
+/// interleaved per block and averaged to mono.
+#[allow(clippy::too_many_lines)]
+fn decode_aiff_mace_payload(
+    common: &AiffCommon,
+    audio: &[u8],
+    mace3: bool,
+) -> Result<DecodedAudio, String> {
+    let packet_bytes = if mace3 { 2usize } else { 1usize };
+    let frame_bytes = packet_bytes
+        .checked_mul(common.channels)
+        .ok_or_else(|| "invalid AIFF/AIFC audio: MACE packet size overflow".to_string())?;
+    let available_packets = audio.len() / frame_bytes;
+    let declared = common.num_sample_frames as usize;
+    // Apple/QuickTime write the MACE packet (block) count into
+    // `numSampleFrames`; also accept an encoder that writes the decoded
+    // sample-frame count when that resolves to the available packet count.
+    let packets = if declared == 0 {
+        available_packets
+    } else if declared <= available_packets {
+        declared
+    } else {
+        let by_sample_frames = declared.div_ceil(MACE_BLOCK_FRAMES);
+        if by_sample_frames == available_packets {
+            available_packets
+        } else {
+            return Err(format!(
+                "invalid AIFF/AIFC audio: MACE data truncated: {available_packets} packets available, {declared} declared"
+            ));
+        }
+    };
+    if packets == 0 {
+        return Err("invalid AIFF/AIFC audio: MACE stream has no packets".to_string());
+    }
+    let cap = max_source_samples(common.sample_rate);
+    let mut mono: Vec<f32> = Vec::with_capacity(packets.saturating_mul(MACE_BLOCK_FRAMES).min(cap));
+    let mut states = vec![MaceState::default(); common.channels];
+    let mut frame_sum = [0i32; MACE_BLOCK_FRAMES];
+    let inv_channels = 1.0 / common.channels as f32;
+    let mut cursor = 0usize;
+    'packets: for _ in 0..packets {
+        if mono.len() >= cap {
+            break;
+        }
+        frame_sum.fill(0);
+        for (channel, state) in states.iter_mut().enumerate() {
+            let start = cursor + channel * packet_bytes;
+            let packet = audio
+                .get(start..start + packet_bytes)
+                .ok_or_else(|| "invalid AIFF/AIFC audio: truncated MACE packet".to_string())?;
+            if mace3 {
+                for byte_index in 0..2 {
+                    let byte = packet[byte_index];
+                    let values = [byte & 7, (byte >> 3) & 3, byte >> 5];
+                    for (value_index, &value) in values.iter().enumerate() {
+                        let sample = mace_chomp3(state, value, value_index);
+                        frame_sum[byte_index * 3 + value_index] += i32::from(sample);
+                    }
+                }
+            } else {
+                let byte = packet[0];
+                let values = [byte >> 5, (byte >> 3) & 3, byte & 7];
+                for (value_index, &value) in values.iter().enumerate() {
+                    let [first, second] = mace_chomp6(state, value, value_index);
+                    frame_sum[value_index * 2] += i32::from(first);
+                    frame_sum[value_index * 2 + 1] += i32::from(second);
+                }
+            }
+        }
+        cursor += frame_bytes;
+        for &sum in &frame_sum {
+            if mono.len() >= cap {
+                break 'packets;
+            }
+            mono.push(sum as f32 * inv_channels / 32768.0);
+        }
+    }
+    if mono.is_empty() {
+        return Err("invalid AIFF/AIFC audio: MACE stream has no samples".to_string());
+    }
+    Ok(DecodedAudio {
+        samples: mono,
+        sample_rate: common.sample_rate,
+    })
 }
 
 fn is_adts_aac(data: &[u8]) -> bool {
@@ -412,6 +680,7 @@ fn codec_registry() -> &'static CodecRegistry {
     })
 }
 
+#[derive(Debug)]
 struct DecodedAudio {
     samples: Vec<f32>,
     sample_rate: u32,
@@ -769,7 +1038,7 @@ pub(crate) fn audio_fingerprint(data: &[u8], extension: &str) -> Result<Perceptu
         ));
     }
     let hint = normalize_hint(extension);
-    let decoded = match decode_aiff_ima4(data)? {
+    let decoded = match decode_aiff_compressed(data)? {
         Some(decoded) => decoded,
         None => decode_audio(data, hint)?,
     };
@@ -789,4 +1058,210 @@ pub(crate) fn audio_fingerprint(data: &[u8], extension: &str) -> Result<Perceptu
         kind: PerceptualKind::Audio,
         mean_luma: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extended80(value: u32) -> [u8; 10] {
+        let value = f64::from(value);
+        let mut bytes = [0u8; 10];
+        if value == 0.0 {
+            return bytes;
+        }
+        let exponent = value.log2().floor() as i32;
+        let mantissa = value / 2f64.powi(exponent);
+        let significand = (mantissa * 2f64.powi(63)) as u64;
+        let biased = (exponent + 16_383) as u16;
+        bytes[0] = (biased >> 8) as u8;
+        bytes[1] = (biased & 0xff) as u8;
+        bytes[2..].copy_from_slice(&significand.to_be_bytes());
+        bytes
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn aiff_chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len() + 1);
+        out.extend_from_slice(kind);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn build_aifc(
+        rate: u32,
+        channels: u16,
+        num_frames: u32,
+        compression: &[u8; 4],
+        audio: &[u8],
+    ) -> Vec<u8> {
+        let mut comm = Vec::with_capacity(24);
+        comm.extend_from_slice(&channels.to_be_bytes());
+        comm.extend_from_slice(&num_frames.to_be_bytes());
+        comm.extend_from_slice(&16u16.to_be_bytes());
+        comm.extend_from_slice(&extended80(rate));
+        comm.extend_from_slice(compression);
+        comm.extend_from_slice(&[0, 0]);
+        let mut ssnd_payload = Vec::with_capacity(8 + audio.len());
+        ssnd_payload.extend_from_slice(&0u32.to_be_bytes());
+        ssnd_payload.extend_from_slice(&0u32.to_be_bytes());
+        ssnd_payload.extend_from_slice(audio);
+        let body = [
+            b"AIFC".as_slice(),
+            aiff_chunk(b"FVER", &0xa280_5140u32.to_be_bytes()).as_slice(),
+            aiff_chunk(b"COMM", &comm).as_slice(),
+            aiff_chunk(b"SSND", &ssnd_payload).as_slice(),
+        ]
+        .concat();
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(b"FORM");
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn assert_samples(actual: &[f32], start: usize, expected: &[i16]) {
+        for (offset, &sample) in expected.iter().enumerate() {
+            let expected = f32::from(sample) / 32768.0;
+            let got = actual[start + offset];
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "sample {} = {got}, expected {expected}",
+                start + offset
+            );
+        }
+    }
+
+    #[test]
+    fn decode_aiff_mace3_fixture_matches_reference_samples() {
+        let fixture = include_bytes!("../tests/fixtures/perceptual/audio/melody-mace3.aifc");
+        let decoded = decode_aiff_compressed(fixture)
+            .expect("MACE3 decode")
+            .expect("compressed AIFF-C");
+        assert_eq!(decoded.sample_rate, 8000);
+        assert_eq!(decoded.samples.len(), 14_082);
+        assert_samples(
+            &decoded.samples,
+            0,
+            &[
+                0, 0, 257, 514, 771, 1028, 1285, 1799, 2056, 2056, 2056, 2056, 1799, 1285, 1028, 0,
+            ],
+        );
+        assert_samples(
+            &decoded.samples,
+            100,
+            &[20046, 18504, 16962, 13621, 11308, 7967, 4112, -1],
+        );
+        assert_samples(
+            &decoded.samples,
+            1000,
+            &[
+                -18762, -19790, -20304, -19276, -16192, -14907, -11823, -7454,
+            ],
+        );
+        assert_samples(
+            &decoded.samples,
+            14_074,
+            &[-1543, -1029, -772, -258, -1, 0, -1, 0],
+        );
+        let hash = audio_fingerprint(fixture, "aifc").expect("MACE3 fingerprint");
+        assert_eq!(hash.kind, PerceptualKind::Audio);
+    }
+
+    #[test]
+    fn decode_aiff_mace6_fixture_matches_reference_samples() {
+        let fixture = include_bytes!("../tests/fixtures/perceptual/audio/melody-mace6.aifc");
+        let decoded = decode_aiff_compressed(fixture)
+            .expect("MACE6 decode")
+            .expect("compressed AIFF-C");
+        assert_eq!(decoded.sample_rate, 8000);
+        assert_eq!(decoded.samples.len(), 14_082);
+        assert_samples(
+            &decoded.samples,
+            0,
+            &[
+                0, 0, 0, 257, 257, 514, 771, 1028, 1285, 1542, 1799, 2313, 2313, 1285, 514, -1,
+            ],
+        );
+        assert_samples(
+            &decoded.samples,
+            100,
+            &[18247, 17990, 16705, 14649, 12079, 8738, 4369, -772],
+        );
+        assert_samples(
+            &decoded.samples,
+            1000,
+            &[
+                -18248, -20304, -20818, -20047, -18248, -15164, -11309, -6426,
+            ],
+        );
+        assert_samples(
+            &decoded.samples,
+            14_074,
+            &[-1286, -1543, -1286, -772, -1, 257, 257, -1],
+        );
+        let hash = audio_fingerprint(fixture, "aifc").expect("MACE6 fingerprint");
+        assert_eq!(hash.kind, PerceptualKind::Audio);
+    }
+
+    fn fixture_audio(fixture: &[u8]) -> Vec<u8> {
+        let chunks = parse_aiffc_chunks(fixture).expect("parse").expect("AIFC");
+        aiffc_sound_data(chunks.sound.expect("SSND"))
+            .expect("sound data")
+            .to_vec()
+    }
+
+    #[test]
+    fn decode_aiff_mace_stereo_and_frame_conventions() {
+        let fixture = include_bytes!("../tests/fixtures/perceptual/audio/melody-mace3.aifc");
+        let audio = fixture_audio(fixture);
+        let mono = decode_aiff_compressed(fixture)
+            .expect("mono decode")
+            .expect("compressed");
+        let packets = audio.len() / 2;
+        let mut stereo_audio = Vec::with_capacity(audio.len() * 2);
+        for packet in audio.chunks_exact(2) {
+            stereo_audio.extend_from_slice(packet);
+            stereo_audio.extend_from_slice(packet);
+        }
+        let stereo = build_aifc(8000, 2, packets as u32, b"MAC3", &stereo_audio);
+        let stereo_decoded = decode_aiff_compressed(&stereo)
+            .expect("stereo decode")
+            .expect("compressed");
+        assert_eq!(stereo_decoded.samples.len(), mono.samples.len());
+        for (index, (left, right)) in mono.samples.iter().zip(&stereo_decoded.samples).enumerate() {
+            assert!(
+                (left - right).abs() < 1e-6,
+                "stereo sample {index}: {left} vs {right}"
+            );
+        }
+
+        // Some encoders write the decoded sample-frame count instead of the
+        // packet count into COMM `numSampleFrames`.
+        let by_frames = build_aifc(
+            8000,
+            1,
+            (packets * MACE_BLOCK_FRAMES) as u32,
+            b"mac3",
+            &audio,
+        );
+        let frame_decoded = decode_aiff_compressed(&by_frames)
+            .expect("frame-count decode")
+            .expect("compressed");
+        assert_eq!(frame_decoded.samples.len(), mono.samples.len());
+        assert_samples(&frame_decoded.samples, 0, &[0, 0, 257, 514, 771, 1028]);
+
+        // A declared frame count beyond the available data is a clean error.
+        let truncated = build_aifc(8000, 1, 99_999, b"MAC3", &audio);
+        let error = decode_aiff_compressed(&truncated).expect_err("truncated MACE");
+        assert!(
+            error.contains("AIFF") && error.contains("MACE") && error.contains("truncated"),
+            "{error}"
+        );
+    }
 }
