@@ -13,20 +13,21 @@
 //!   `aHash` + `dHash` (128 bits, rotation-canonicalized) over PNG,
 //!   JPEG, BMP, PNM (`P2`/`P3`/`P5`/`P6`), WebP (first frame), GIF
 //!   (first frame), TIFF (first page, classic or `BigTIFF`, chunky,
-//!   planar, or 8-bit `RGBPalette`), HEIC/HEIF and AVIF still images and
-//!   image sequences (first frame), a first-keyframe fingerprint over
-//!   AV1, HEVC, VP9, and H.264 video tracks in ISOBMFF (MP4/MOV) and
-//!   Matroska/WebM (MKV/WebM/MKA), plus a 128-bit pitch-contour +
-//!   energy-envelope fingerprint over WAV/PCM, MP3, FLAC, Ogg Vorbis,
-//!   Ogg Opus, Matroska/WebM audio, M4A/AAC, ALAC, AIFF/AIFC, CAF, and
-//!   ADPCM audio. Decoding uses pure-Rust crates (`png`, `zune-jpeg`,
-//!   `image-webp`, `gif`, `tiff`, `flate2`, `weezl`, `heifer`,
-//!   `heifer-av1-dec`, `vp9dec`, `rusty_h264`, `symphonia`,
-//!   `symphonia-opus`, `rustfft`); formats are sniffed from magic bytes,
-//!   with the extension as a fallback for malformed payloads. Audio,
-//!   image, and video fingerprints never cluster with each other.
-//!   AIFF ADPCM remains out of scope (see the module docs in
-//!   `docs/space-duplicates.md`).
+//!   planar, or 1/2/4/8-bit `RGBPalette` strips/tiles), HEIC/HEIF and AVIF
+//!   still images and image sequences (first frame), a first-keyframe
+//!   fingerprint over AV1, HEVC, VP9, and H.264 video tracks in ISOBMFF
+//!   (MP4/MOV) and Matroska/WebM (MKV/WebM/MKA), plus a 128-bit
+//!   pitch-contour + energy-envelope fingerprint over WAV/PCM, MP3, FLAC,
+//!   Ogg Vorbis, Ogg Opus, Matroska/WebM audio, M4A/AAC, ALAC, AIFF/AIFC
+//!   (PCM and AIFF-C `ima4` IMA ADPCM), CAF, and ADPCM audio. Decoding
+//!   uses pure-Rust crates (`png`, `zune-jpeg`, `image-webp`, `gif`,
+//!   `tiff`, `flate2`, `weezl`, `heifer`, `heifer-av1-dec`, `vp9dec`,
+//!   `rusty_h264`, `symphonia`, `symphonia-opus`, `rustfft`); formats are
+//!   sniffed from magic bytes, with the extension as a fallback for
+//!   malformed payloads. Audio, image, and video fingerprints never
+//!   cluster with each other. H.264 SPS VUI colour metadata drives the
+//!   YUV→RGB conversion; AIFF-C MACE compression remains out of scope
+//!   (see the module docs in `docs/space-duplicates.md`).
 //! * The scanner accepts live directories, vault snapshots (reusing
 //!   manifest drop lists; multi-host catalogs work through the shared
 //!   `Vault`), or both together for cross live↔snapshot clusters.
@@ -1142,7 +1143,8 @@ fn decode_gif(data: &[u8]) -> std::result::Result<RgbImage, String> {
 /// float gray, gray+alpha, RGB, and RGBA samples are supported in
 /// chunky or planar layouts; LZW, Deflate, `PackBits`, and
 /// JPEG-in-TIFF compression decode through the pure-Rust `tiff` crate.
-/// 8-bit `RGBPalette` images route to [`decode_palette_tiff`].
+/// `RGBPalette` images (1/2/4/8-bit, strips or tiles) route to
+/// [`decode_palette_tiff`].
 #[allow(clippy::too_many_lines)]
 fn decode_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
     let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(data))
@@ -1289,20 +1291,20 @@ fn decode_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
     Ok(RgbImage { width, height, rgb })
 }
 
-/// Decode the first page of an 8-bit `RGBPalette` TIFF. The `tiff`
-/// crate parses the IFD (classic and `BigTIFF`) but rejects palette
-/// images before pixel decode (`Decoder::colortype`), so strips are
+/// Decode the first page of an `RGBPalette` TIFF. The `tiff` crate
+/// parses the IFD (classic and `BigTIFF`) but rejects palette images
+/// before pixel decode (`Decoder::colortype`), so strips or tiles are
 /// decompressed here (uncompressed, Deflate, `PackBits`, LZW) and mapped
-/// through the `ColorMap` (3 × 2^8 16-bit entries, high byte taken as
-/// 8-bit RGB).
+/// through the `ColorMap` (3 × 2^bits 16-bit entries, high byte taken as
+/// 8-bit RGB). Bit depths 1, 2, 4, and 8 are supported for both strip and
+/// tiled layouts; `Predictor` 2 (horizontal differencing) is supported
+/// for 8-bit palette samples.
 #[allow(clippy::too_many_lines)]
 fn decode_palette_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
+    use tiff::decoder::ChunkType;
     use tiff::tags::Tag;
     let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(data))
         .map_err(|error| format!("invalid TIFF header: {error}"))?;
-    if !matches!(decoder.get_chunk_type(), tiff::decoder::ChunkType::Strip) {
-        return Err("unsupported tiled TIFF palette image".to_string());
-    }
     let (raw_width, raw_height) = decoder
         .dimensions()
         .map_err(|error| format!("invalid TIFF dimensions: {error}"))?;
@@ -1323,9 +1325,10 @@ fn decode_palette_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
         .find_tag_unsigned_vec::<u16>(Tag::BitsPerSample)
         .map_err(|error| format!("invalid TIFF bits per sample: {error}"))?
         .unwrap_or_else(|| vec![1]);
-    if bits != [8] {
-        return Err(format!("unsupported TIFF palette bit depth {bits:?}"));
-    }
+    let bits_per_sample = match bits.as_slice() {
+        [value] if matches!(*value, 1 | 2 | 4 | 8) => usize::from(*value),
+        _ => return Err(format!("unsupported TIFF palette bit depth {bits:?}")),
+    };
     let planar = decoder
         .find_tag_unsigned::<u16>(Tag::PlanarConfiguration)
         .map_err(|error| format!("invalid TIFF planar configuration: {error}"))?
@@ -1342,90 +1345,232 @@ fn decode_palette_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
     if !matches!(predictor, 1 | 2) {
         return Err(format!("unsupported TIFF palette predictor {predictor}"));
     }
+    if predictor == 2 && bits_per_sample != 8 {
+        return Err(format!(
+            "unsupported TIFF palette predictor 2 for {bits_per_sample}-bit samples"
+        ));
+    }
     let compression = decoder
         .find_tag_unsigned::<u16>(Tag::Compression)
         .map_err(|error| format!("invalid TIFF compression: {error}"))?
         .unwrap_or(1);
-    let rows_per_strip = decoder
-        .find_tag_unsigned::<u32>(Tag::RowsPerStrip)
-        .map_err(|error| format!("invalid TIFF rows per strip: {error}"))?
-        .unwrap_or(raw_height);
-    if rows_per_strip == 0 {
-        return Err("invalid TIFF palette rows per strip: 0".to_string());
-    }
-    let offsets = decoder
-        .find_tag_unsigned_vec::<u64>(Tag::StripOffsets)
-        .map_err(|error| format!("invalid TIFF strip offsets: {error}"))?
-        .ok_or_else(|| "TIFF palette image is missing StripOffsets".to_string())?;
-    let counts = decoder
-        .find_tag_unsigned_vec::<u64>(Tag::StripByteCounts)
-        .map_err(|error| format!("invalid TIFF strip byte counts: {error}"))?
-        .ok_or_else(|| "TIFF palette image is missing StripByteCounts".to_string())?;
     let color_map = decoder
         .find_tag_unsigned_vec::<u16>(Tag::ColorMap)
         .map_err(|error| format!("invalid TIFF color map: {error}"))?
         .ok_or_else(|| "TIFF palette image is missing ColorMap".to_string())?;
-    if color_map.len() != 3 * 256 {
+    let expected_map = 3usize << bits_per_sample;
+    if color_map.len() != expected_map {
         return Err(format!(
-            "invalid TIFF palette ColorMap length {} (expected 768)",
+            "invalid TIFF palette ColorMap length {} (expected {expected_map})",
             color_map.len()
         ));
     }
-    let rows_per_strip = rows_per_strip as usize;
-    let strips = height.div_ceil(rows_per_strip);
-    if offsets.len() != strips || counts.len() != strips {
-        return Err(format!(
-            "TIFF palette strip table has {} offsets and {} byte counts, expected {strips}",
-            offsets.len(),
-            counts.len()
-        ));
-    }
-    let mut indices = Vec::with_capacity(pixels);
-    let mut row_start = 0usize;
-    for (&offset, &count) in offsets.iter().zip(&counts) {
-        let rows = (height - row_start).min(rows_per_strip);
-        let expected = rows
-            .checked_mul(width)
-            .ok_or_else(|| "TIFF palette strip size overflow".to_string())?;
-        let offset = usize::try_from(offset)
-            .map_err(|_| "TIFF palette strip offset overflow".to_string())?;
-        let count =
-            usize::try_from(count).map_err(|_| "TIFF palette strip size overflow".to_string())?;
-        let end = offset
-            .checked_add(count)
-            .ok_or_else(|| "TIFF palette strip range overflow".to_string())?;
-        let compressed = data
-            .get(offset..end)
-            .ok_or_else(|| "TIFF palette strip lies outside the input".to_string())?;
-        let mut strip = decode_palette_strip(compressed, compression, expected)?;
-        if predictor == 2 {
-            for row in strip.chunks_exact_mut(width) {
-                let mut prev = 0u8;
-                for value in row {
-                    *value = value.wrapping_add(prev);
-                    prev = *value;
+    let mut indices = vec![0u8; pixels];
+    match decoder.get_chunk_type() {
+        ChunkType::Strip => {
+            let rows_per_strip = decoder
+                .find_tag_unsigned::<u32>(Tag::RowsPerStrip)
+                .map_err(|error| format!("invalid TIFF rows per strip: {error}"))?
+                .unwrap_or(raw_height);
+            if rows_per_strip == 0 {
+                return Err("invalid TIFF palette rows per strip: 0".to_string());
+            }
+            let offsets = decoder
+                .find_tag_unsigned_vec::<u64>(Tag::StripOffsets)
+                .map_err(|error| format!("invalid TIFF strip offsets: {error}"))?
+                .ok_or_else(|| "TIFF palette image is missing StripOffsets".to_string())?;
+            let counts = decoder
+                .find_tag_unsigned_vec::<u64>(Tag::StripByteCounts)
+                .map_err(|error| format!("invalid TIFF strip byte counts: {error}"))?
+                .ok_or_else(|| "TIFF palette image is missing StripByteCounts".to_string())?;
+            let rows_per_strip = rows_per_strip as usize;
+            let strips = height.div_ceil(rows_per_strip);
+            if offsets.len() != strips || counts.len() != strips {
+                return Err(format!(
+                    "TIFF palette strip table has {} offsets and {} byte counts, expected {strips}",
+                    offsets.len(),
+                    counts.len()
+                ));
+            }
+            let row_bytes = width
+                .checked_mul(bits_per_sample)
+                .ok_or_else(|| "TIFF palette row size overflow".to_string())?
+                .div_ceil(8);
+            let mut row_start = 0usize;
+            for (&offset, &count) in offsets.iter().zip(&counts) {
+                let rows = (height - row_start).min(rows_per_strip);
+                let expected = rows
+                    .checked_mul(row_bytes)
+                    .ok_or_else(|| "TIFF palette strip size overflow".to_string())?;
+                let offset = usize::try_from(offset)
+                    .map_err(|_| "TIFF palette strip offset overflow".to_string())?;
+                let count = usize::try_from(count)
+                    .map_err(|_| "TIFF palette strip size overflow".to_string())?;
+                let end = offset
+                    .checked_add(count)
+                    .ok_or_else(|| "TIFF palette strip range overflow".to_string())?;
+                let compressed = data
+                    .get(offset..end)
+                    .ok_or_else(|| "TIFF palette strip lies outside the input".to_string())?;
+                let mut strip = decode_palette_strip(compressed, compression, expected)?;
+                if predictor == 2 {
+                    apply_tiff_predictor2(&mut strip, row_bytes);
+                }
+                for (row_index, row) in strip.chunks_exact(row_bytes).enumerate() {
+                    let dest_start = (row_start + row_index) * width;
+                    unpack_palette_row(
+                        row,
+                        width,
+                        bits_per_sample,
+                        &mut indices[dest_start..dest_start + width],
+                    )?;
+                }
+                row_start += rows;
+            }
+        }
+        ChunkType::Tile => {
+            let tile_width = decoder
+                .find_tag_unsigned::<u32>(Tag::TileWidth)
+                .map_err(|error| format!("invalid TIFF tile width: {error}"))?
+                .ok_or_else(|| "TIFF palette image is missing TileWidth".to_string())?
+                as usize;
+            let tile_length = decoder
+                .find_tag_unsigned::<u32>(Tag::TileLength)
+                .map_err(|error| format!("invalid TIFF tile length: {error}"))?
+                .ok_or_else(|| "TIFF palette image is missing TileLength".to_string())?
+                as usize;
+            if tile_width == 0 || tile_length == 0 {
+                return Err("invalid TIFF palette tile dimension: 0".to_string());
+            }
+            let _tile_pixels = checked_pixel_count(tile_width, tile_length, "TIFF palette tile")?;
+            let offsets = decoder
+                .find_tag_unsigned_vec::<u64>(Tag::TileOffsets)
+                .map_err(|error| format!("invalid TIFF tile offsets: {error}"))?
+                .ok_or_else(|| "TIFF palette image is missing TileOffsets".to_string())?;
+            let counts = decoder
+                .find_tag_unsigned_vec::<u64>(Tag::TileByteCounts)
+                .map_err(|error| format!("invalid TIFF tile byte counts: {error}"))?
+                .ok_or_else(|| "TIFF palette image is missing TileByteCounts".to_string())?;
+            let tiles_across = width.div_ceil(tile_width);
+            let tiles_down = height.div_ceil(tile_length);
+            let tiles = tiles_across
+                .checked_mul(tiles_down)
+                .ok_or_else(|| "TIFF palette tile count overflow".to_string())?;
+            if offsets.len() != tiles || counts.len() != tiles {
+                return Err(format!(
+                    "TIFF palette tile table has {} offsets and {} byte counts, expected {tiles}",
+                    offsets.len(),
+                    counts.len()
+                ));
+            }
+            let row_bytes = tile_width
+                .checked_mul(bits_per_sample)
+                .ok_or_else(|| "TIFF palette tile row size overflow".to_string())?
+                .div_ceil(8);
+            let expected = tile_length
+                .checked_mul(row_bytes)
+                .ok_or_else(|| "TIFF palette tile size overflow".to_string())?;
+            for (tile_index, (&offset, &count)) in offsets.iter().zip(&counts).enumerate() {
+                let offset = usize::try_from(offset)
+                    .map_err(|_| "TIFF palette tile offset overflow".to_string())?;
+                let count = usize::try_from(count)
+                    .map_err(|_| "TIFF palette tile size overflow".to_string())?;
+                let end = offset
+                    .checked_add(count)
+                    .ok_or_else(|| "TIFF palette tile range overflow".to_string())?;
+                let compressed = data
+                    .get(offset..end)
+                    .ok_or_else(|| "TIFF palette tile lies outside the input".to_string())?;
+                let mut tile = decode_palette_strip(compressed, compression, expected)?;
+                if predictor == 2 {
+                    apply_tiff_predictor2(&mut tile, row_bytes);
+                }
+                let tile_x = tile_index % tiles_across;
+                let tile_y = tile_index / tiles_across;
+                let x0 = tile_x * tile_width;
+                let y0 = tile_y * tile_length;
+                let visible_width = (width - x0).min(tile_width);
+                for (row_index, row) in tile.chunks_exact(row_bytes).enumerate() {
+                    let y = y0 + row_index;
+                    if y >= height {
+                        break;
+                    }
+                    let dest_start = y * width + x0;
+                    unpack_palette_row(
+                        row,
+                        visible_width,
+                        bits_per_sample,
+                        &mut indices[dest_start..dest_start + visible_width],
+                    )?;
                 }
             }
         }
-        indices.extend_from_slice(&strip);
-        row_start += rows;
     }
-    if indices.len() != pixels {
-        return Err(format!(
-            "TIFF palette pixel data has {} samples, expected {pixels}",
-            indices.len()
-        ));
-    }
+    let palette_entries = 1usize << bits_per_sample;
     let mut rgb = Vec::with_capacity(pixels);
     for &index in &indices {
         let at = usize::from(index);
         rgb.push([
             (color_map[at] >> 8) as u8,
-            (color_map[256 + at] >> 8) as u8,
-            (color_map[512 + at] >> 8) as u8,
+            (color_map[palette_entries + at] >> 8) as u8,
+            (color_map[2 * palette_entries + at] >> 8) as u8,
         ]);
     }
     Ok(RgbImage { width, height, rgb })
+}
+
+/// Undo TIFF `Predictor` 2 (horizontal differencing) for 8-bit rows.
+fn apply_tiff_predictor2(data: &mut [u8], row_bytes: usize) {
+    for row in data.chunks_exact_mut(row_bytes) {
+        let mut previous = 0u8;
+        for value in row {
+            *value = value.wrapping_add(previous);
+            previous = *value;
+        }
+    }
+}
+
+/// Unpack `count` palette indices from one packed row (MSB first, sample
+/// bits packed without byte-straddling padding beyond the row end).
+fn unpack_palette_row(
+    row: &[u8],
+    count: usize,
+    bits: usize,
+    out: &mut [u8],
+) -> std::result::Result<(), String> {
+    let truncated = || "TIFF palette row is truncated".to_string();
+    match bits {
+        8 => {
+            let source = row.get(..count).ok_or_else(truncated)?;
+            out[..count].copy_from_slice(source);
+        }
+        4 => {
+            for (index, slot) in out[..count].iter_mut().enumerate() {
+                let byte = *row.get(index / 2).ok_or_else(truncated)?;
+                *slot = if index % 2 == 0 {
+                    byte >> 4
+                } else {
+                    byte & 0x0f
+                };
+            }
+        }
+        2 => {
+            for (index, slot) in out[..count].iter_mut().enumerate() {
+                let byte = *row.get(index / 4).ok_or_else(truncated)?;
+                let shift = 6 - 2 * (index % 4);
+                *slot = (byte >> shift) & 0x03;
+            }
+        }
+        1 => {
+            for (index, slot) in out[..count].iter_mut().enumerate() {
+                let byte = *row.get(index / 8).ok_or_else(truncated)?;
+                let shift = 7 - (index % 8);
+                *slot = (byte >> shift) & 0x01;
+            }
+        }
+        other => return Err(format!("unsupported TIFF palette bit depth {other}")),
+    }
+    Ok(())
 }
 
 fn decode_palette_strip(
@@ -1839,7 +1984,199 @@ impl AvcConfig {
     }
 }
 
-fn validate_avc_sps(nal: &[u8], label: &str) -> std::result::Result<(), String> {
+/// H.264 profile ids whose SPS carries the High-profile prefix
+/// (`chroma_format_idc`, bit depths, and sequence scaling matrices).
+const AVC_HIGH_PROFILE_IDCS: &[u8] =
+    &[44, 83, 86, 100, 110, 118, 122, 128, 134, 135, 138, 139, 244];
+
+/// H.273 colour metadata resolved from an H.264 SPS VUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AvcColorInfo {
+    /// H.273 `matrix_coefficients` (default 5 = BT.601).
+    matrix_coeffs: u8,
+    /// `video_full_range_flag` (default limited range).
+    full_range: bool,
+}
+
+impl Default for AvcColorInfo {
+    fn default() -> Self {
+        Self {
+            matrix_coeffs: 5,
+            full_range: false,
+        }
+    }
+}
+
+fn avc_read_bit(
+    reader: &mut rusty_h264_common::BitReader<'_>,
+    label: &str,
+) -> std::result::Result<bool, String> {
+    reader
+        .read_bit()
+        .map_err(|error| format!("invalid {label} SPS: {error}"))
+}
+
+fn avc_read_bits(
+    reader: &mut rusty_h264_common::BitReader<'_>,
+    label: &str,
+    count: u32,
+) -> std::result::Result<u32, String> {
+    reader
+        .read_bits(count)
+        .map_err(|error| format!("invalid {label} SPS: {error}"))
+}
+
+fn avc_read_ue(
+    reader: &mut rusty_h264_common::BitReader<'_>,
+    label: &str,
+) -> std::result::Result<u32, String> {
+    reader
+        .read_ue()
+        .map_err(|error| format!("invalid {label} SPS: {error}"))
+}
+
+fn avc_read_se(
+    reader: &mut rusty_h264_common::BitReader<'_>,
+    label: &str,
+) -> std::result::Result<i32, String> {
+    reader
+        .read_se()
+        .map_err(|error| format!("invalid {label} SPS: {error}"))
+}
+
+/// Consume one SPS `scaling_list` (spec 7.3.2.1.1.1) without storing it.
+fn skip_avc_scaling_list(
+    reader: &mut rusty_h264_common::BitReader<'_>,
+    size: usize,
+    label: &str,
+) -> std::result::Result<(), String> {
+    let mut last_scale = 8i32;
+    let mut next_scale = 8i32;
+    for _ in 0..size {
+        if next_scale != 0 {
+            let delta = avc_read_se(reader, label)?;
+            next_scale = (last_scale + delta + 256).rem_euclid(256);
+        }
+        if next_scale != 0 {
+            last_scale = next_scale;
+        }
+    }
+    Ok(())
+}
+
+/// Parse the VUI header of an H.264 SPS to resolve colour metadata:
+/// `video_full_range_flag` and the `colour_description` primaries /
+/// transfer / matrix coefficients (plus the shadowed timing fields so a
+/// truncated VUI is rejected). Falls back to limited-range BT.601 when the
+/// VUI or colour description is absent, or when `matrix_coefficients` is
+/// unspecified (2).
+#[allow(clippy::too_many_lines)]
+fn parse_avc_sps_vui(nal: &[u8], label: &str) -> std::result::Result<AvcColorInfo, String> {
+    if nal.len() < 2 {
+        return Err(format!("invalid {label} SPS: truncated NAL unit"));
+    }
+    let rbsp = rusty_h264_common::nal::emulation_unprevent(&nal[1..]);
+    let mut reader = rusty_h264_common::BitReader::new(&rbsp);
+    let profile_idc = avc_read_bits(&mut reader, label, 8)? as u8;
+    let _constraint_flags = avc_read_bits(&mut reader, label, 8)?;
+    let _level_idc = avc_read_bits(&mut reader, label, 8)?;
+    let _seq_parameter_set_id = avc_read_ue(&mut reader, label)?;
+    if AVC_HIGH_PROFILE_IDCS.contains(&profile_idc) {
+        let chroma_format_idc = avc_read_ue(&mut reader, label)?;
+        if chroma_format_idc == 3 {
+            let _separate_colour_plane = avc_read_bit(&mut reader, label)?;
+        }
+        let _bit_depth_luma_minus8 = avc_read_ue(&mut reader, label)?;
+        let _bit_depth_chroma_minus8 = avc_read_ue(&mut reader, label)?;
+        let _qpprime_y_zero_transform_bypass = avc_read_bit(&mut reader, label)?;
+        if avc_read_bit(&mut reader, label)? {
+            let lists = if chroma_format_idc == 3 { 12 } else { 8 };
+            for index in 0..lists {
+                if avc_read_bit(&mut reader, label)? {
+                    skip_avc_scaling_list(&mut reader, if index < 6 { 16 } else { 64 }, label)?;
+                }
+            }
+        }
+    }
+    let _log2_max_frame_num_minus4 = avc_read_ue(&mut reader, label)?;
+    let pic_order_cnt_type = avc_read_ue(&mut reader, label)?;
+    match pic_order_cnt_type {
+        0 => {
+            let _log2_max_pic_order_cnt_lsb_minus4 = avc_read_ue(&mut reader, label)?;
+        }
+        1 => {
+            let _delta_pic_order_always_zero = avc_read_bit(&mut reader, label)?;
+            let _offset_for_non_ref_pic = avc_read_se(&mut reader, label)?;
+            let _offset_for_top_to_bottom_field = avc_read_se(&mut reader, label)?;
+            let cycle = avc_read_ue(&mut reader, label)?;
+            if cycle > 255 {
+                return Err(format!("invalid {label} SPS: oversized POC cycle"));
+            }
+            for _ in 0..cycle {
+                let _offset_for_ref_frame = avc_read_se(&mut reader, label)?;
+            }
+        }
+        2 => {}
+        _ => return Err(format!("invalid {label} SPS: invalid pic_order_cnt_type")),
+    }
+    let _max_num_ref_frames = avc_read_ue(&mut reader, label)?;
+    let _gaps_in_frame_num_value_allowed = avc_read_bit(&mut reader, label)?;
+    let _pic_width_in_mbs_minus1 = avc_read_ue(&mut reader, label)?;
+    let _pic_height_in_map_units_minus1 = avc_read_ue(&mut reader, label)?;
+    let frame_mbs_only_flag = avc_read_bit(&mut reader, label)?;
+    if !frame_mbs_only_flag {
+        let _mb_adaptive_frame_field_flag = avc_read_bit(&mut reader, label)?;
+    }
+    let _direct_8x8_inference = avc_read_bit(&mut reader, label)?;
+    if avc_read_bit(&mut reader, label)? {
+        for _ in 0..4 {
+            let _frame_crop = avc_read_ue(&mut reader, label)?;
+        }
+    }
+    let vui_parameters_present_flag = avc_read_bit(&mut reader, label)?;
+    if !vui_parameters_present_flag {
+        return Ok(AvcColorInfo::default());
+    }
+    if avc_read_bit(&mut reader, label)? {
+        let aspect_ratio_idc = avc_read_bits(&mut reader, label, 8)?;
+        if aspect_ratio_idc == 255 {
+            let _sar_width = avc_read_bits(&mut reader, label, 16)?;
+            let _sar_height = avc_read_bits(&mut reader, label, 16)?;
+        }
+    }
+    if avc_read_bit(&mut reader, label)? {
+        let _overscan_appropriate = avc_read_bit(&mut reader, label)?;
+    }
+    let mut matrix_coeffs = 5u8;
+    let mut full_range = false;
+    if avc_read_bit(&mut reader, label)? {
+        let _video_format = avc_read_bits(&mut reader, label, 3)?;
+        full_range = avc_read_bit(&mut reader, label)?;
+        if avc_read_bit(&mut reader, label)? {
+            let _colour_primaries = avc_read_bits(&mut reader, label, 8)?;
+            let _transfer_characteristics = avc_read_bits(&mut reader, label, 8)?;
+            let matrix = avc_read_bits(&mut reader, label, 8)? as u8;
+            if matrix != 2 {
+                matrix_coeffs = matrix;
+            }
+        }
+    }
+    if avc_read_bit(&mut reader, label)? {
+        let _chroma_sample_loc_type_top_field = avc_read_ue(&mut reader, label)?;
+        let _chroma_sample_loc_type_bottom_field = avc_read_ue(&mut reader, label)?;
+    }
+    if avc_read_bit(&mut reader, label)? {
+        let _num_units_in_tick = avc_read_bits(&mut reader, label, 32)?;
+        let _time_scale = avc_read_bits(&mut reader, label, 32)?;
+        let _fixed_frame_rate_flag = avc_read_bit(&mut reader, label)?;
+    }
+    Ok(AvcColorInfo {
+        matrix_coeffs,
+        full_range,
+    })
+}
+
+fn validate_avc_sps(nal: &[u8], label: &str) -> std::result::Result<AvcColorInfo, String> {
     if nal.len() < 2 {
         return Err(format!("invalid {label} SPS: truncated NAL unit"));
     }
@@ -1850,15 +2187,18 @@ fn validate_avc_sps(nal: &[u8], label: &str) -> std::result::Result<(), String> 
     if sps.display_width() == 0 || sps.display_height() == 0 {
         return Err(format!("invalid {label} SPS: zero display size"));
     }
-    Ok(())
+    parse_avc_sps_vui(nal, label)
 }
 
 /// Decode the first picture of an H.264 keyframe (`avcC` parameter sets
 /// plus the sample's length-prefixed NAL units) through `rusty_h264`
 /// into the rotation-canonical video raster hasher with the shared
-/// pixel cap. The coded size is checked from the SPS before decoding;
-/// color is treated as limited-range BT.601 (the H.264 default when the
-/// VUI is unspecified).
+/// pixel cap. The coded size is checked from the SPS before decoding.
+/// SPS VUI colour metadata (`video_full_range_flag` and
+/// `colour_description` matrix coefficients/transfer/primaries) selects
+/// the YUV→RGB conversion (BT.601/BT.709/BT.2020 limited or full range);
+/// when the VUI or colour description is absent or unspecified the
+/// H.264 default of limited-range BT.601 applies.
 #[allow(clippy::too_many_lines)]
 fn h264_keyframe_fingerprint(
     config: &AvcConfig,
@@ -1866,9 +2206,13 @@ fn h264_keyframe_fingerprint(
     label: &str,
 ) -> std::result::Result<PerceptualHash, String> {
     let mut annex_b = Vec::new();
+    let mut color: Option<AvcColorInfo> = None;
     for nal in &config.parameter_sets {
         if nal.first().map(|byte| byte & 0x1f) == Some(7) {
-            validate_avc_sps(nal, label)?;
+            let parsed = validate_avc_sps(nal, label)?;
+            if color.is_none() {
+                color = Some(parsed);
+            }
         }
         annex_b.extend_from_slice(&[0, 0, 0, 1]);
         annex_b.extend_from_slice(nal);
@@ -1889,11 +2233,15 @@ fn h264_keyframe_fingerprint(
             continue;
         }
         if nal.first().map(|byte| byte & 0x1f) == Some(7) {
-            validate_avc_sps(nal, label)?;
+            let parsed = validate_avc_sps(nal, label)?;
+            if color.is_none() {
+                color = Some(parsed);
+            }
         }
         annex_b.extend_from_slice(&[0, 0, 0, 1]);
         annex_b.extend_from_slice(nal);
     }
+    let color = color.unwrap_or_default();
     let mut decoder = rusty_h264_decoder::Decoder::new();
     let frame = decoder
         .decode(&annex_b)
@@ -1927,12 +2275,12 @@ fn h264_keyframe_fingerprint(
         planes: [plane(&frame.y), plane(&frame.u), plane(&frame.v)],
         bit_depth: [8, 8],
         chroma_format: 1,
-        full_range: false,
-        matrix_coeffs: 5,
+        full_range: color.full_range,
+        matrix_coeffs: color.matrix_coeffs,
     };
     let params = heifer::color::ColorParams {
-        matrix: 5,
-        full_range: false,
+        matrix: u16::from(color.matrix_coeffs),
+        full_range: color.full_range,
     };
     let rgba = heifer::color::frame_to_rgba_as::<u8>(&heifer_frame, params);
     let image = rgb_from_rgba8(rgba.width, rgba.height, &rgba.data, label)?;
@@ -4442,6 +4790,141 @@ mod tests {
         out
     }
 
+    const TEST_IMA_INDEX_TABLE: [i32; 16] =
+        [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+    const TEST_IMA_STEP_TABLE: [i32; 89] = [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60,
+        66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371,
+        408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878,
+        2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845,
+        8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086,
+        29794, 32767,
+    ];
+
+    struct TestImaState {
+        predictor: i32,
+        step_index: i32,
+    }
+
+    impl TestImaState {
+        fn encode_nibble(&mut self, target: i32) -> u8 {
+            let step = TEST_IMA_STEP_TABLE[self.step_index as usize];
+            let sign = if target < self.predictor { 8u8 } else { 0u8 };
+            let mut best_delta = 0u8;
+            let mut best_error = i64::MAX;
+            for delta in 0..8u8 {
+                let diff = ((2 * i32::from(delta) + 1) * step) >> 3;
+                let candidate = if sign != 0 {
+                    self.predictor - diff
+                } else {
+                    self.predictor + diff
+                };
+                let candidate = candidate.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+                let error = i64::from(candidate - target).abs();
+                if error < best_error {
+                    best_error = error;
+                    best_delta = delta;
+                }
+            }
+            let nibble = sign | best_delta;
+            let diff = ((2 * i32::from(best_delta) + 1) * step) >> 3;
+            let next = if sign != 0 {
+                self.predictor - diff
+            } else {
+                self.predictor + diff
+            };
+            self.predictor = next.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+            let index = self.step_index + TEST_IMA_INDEX_TABLE[usize::from(nibble)];
+            self.step_index = index.clamp(0, 88);
+            nibble
+        }
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn aiff_chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len() + (payload.len() % 2));
+        out.extend_from_slice(kind);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    /// Encode mono/stereo PCM (f32, -1..1) as an AIFF-C `ima4` file:
+    /// interleaved 34-byte `QuickTime` IMA packets per 64-sample block per
+    /// channel, big-endian 80-bit sample rate, `numSampleFrames` = packet count.
+    #[allow(clippy::too_many_lines)]
+    fn aifc_ima4(sample_rate: u32, channels: &[Vec<f32>]) -> Vec<u8> {
+        assert!(!channels.is_empty(), "at least one channel");
+        let frames = channels[0].len();
+        assert!(
+            channels.iter().all(|channel| channel.len() == frames),
+            "channel lengths must match"
+        );
+        let packets = frames.div_ceil(64);
+        let packet_bytes = 34 * channels.len();
+        let mut audio = Vec::with_capacity(packets * packet_bytes);
+        let mut states: Vec<TestImaState> = (0..channels.len())
+            .map(|_| TestImaState {
+                predictor: 0,
+                step_index: 0,
+            })
+            .collect();
+        for packet in 0..packets {
+            for (channel_index, samples) in channels.iter().enumerate() {
+                let state = &mut states[channel_index];
+                let aligned = (state.predictor as i16) & !0x007f;
+                state.predictor = i32::from(aligned);
+                let header = (aligned as u16) | (state.step_index as u16 & 0x7f);
+                audio.extend_from_slice(&header.to_be_bytes());
+                let mut nibbles = [0u8; 32];
+                for index in 0..64 {
+                    let frame = packet * 64 + index;
+                    let target = if frame < frames {
+                        (f64::from(samples[frame].clamp(-1.0, 1.0)) * 32767.0).round() as i32
+                    } else {
+                        0
+                    };
+                    let nibble = state.encode_nibble(target);
+                    if index % 2 == 0 {
+                        nibbles[index / 2] |= nibble;
+                    } else {
+                        nibbles[index / 2] |= nibble << 4;
+                    }
+                }
+                audio.extend_from_slice(&nibbles);
+            }
+        }
+        let mut comm = Vec::with_capacity(24);
+        comm.extend_from_slice(&(channels.len() as u16).to_be_bytes());
+        comm.extend_from_slice(&(packets as u32).to_be_bytes());
+        comm.extend_from_slice(&4u16.to_be_bytes());
+        comm.extend_from_slice(&extended80(f64::from(sample_rate)));
+        comm.extend_from_slice(b"ima4");
+        comm.extend_from_slice(&[0, 0]);
+        let fver = aiff_chunk(b"FVER", &0xa280_5140u32.to_be_bytes());
+        let comm = aiff_chunk(b"COMM", &comm);
+        let mut ssnd_payload = Vec::with_capacity(8 + audio.len());
+        ssnd_payload.extend_from_slice(&0u32.to_be_bytes());
+        ssnd_payload.extend_from_slice(&0u32.to_be_bytes());
+        ssnd_payload.extend_from_slice(&audio);
+        let ssnd = aiff_chunk(b"SSND", &ssnd_payload);
+        let body = [
+            b"AIFC".as_slice(),
+            fver.as_slice(),
+            comm.as_slice(),
+            ssnd.as_slice(),
+        ]
+        .concat();
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(b"FORM");
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
     fn align4(value: usize) -> usize {
         (value + 3) & !3
     }
@@ -4653,6 +5136,348 @@ mod tests {
         (indices, palette, ppm)
     }
 
+    fn write_packed_palette_sample(row: &mut [u8], x: usize, value: u8, bits: usize) {
+        match bits {
+            8 => row[x] = value,
+            4 => {
+                let shift = if x % 2 == 0 { 4 } else { 0 };
+                row[x / 2] |= (value & 0x0f) << shift;
+            }
+            2 => {
+                let shift = 6 - 2 * (x % 4);
+                row[x / 4] |= (value & 0x03) << shift;
+            }
+            1 => {
+                let shift = 7 - (x % 8);
+                row[x / 8] |= (value & 0x01) << shift;
+            }
+            other => panic!("unsupported packed palette depth {other}"),
+        }
+    }
+
+    fn predictor2_encode(data: &mut [u8], row_bytes: usize) {
+        for row in data.chunks_exact_mut(row_bytes) {
+            if row.is_empty() {
+                continue;
+            }
+            let mut previous = row[0];
+            for value in &mut row[1..] {
+                let original = *value;
+                *value = original.wrapping_sub(previous);
+                previous = original;
+            }
+        }
+    }
+
+    fn encode_tiff_chunk(raw: &[u8], compression: u16) -> Vec<u8> {
+        match compression {
+            1 => raw.to_vec(),
+            8 => {
+                use std::io::Write as _;
+                let mut encoder =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(raw).expect("zlib write");
+                encoder.finish().expect("zlib finish")
+            }
+            32773 => packbits_encode_literal(raw),
+            5 => {
+                let mut encoder =
+                    weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
+                encoder.encode(raw).expect("lzw encode")
+            }
+            other => panic!("unsupported test palette compression {other}"),
+        }
+    }
+
+    /// Build a palette TIFF with 1/2/4/8-bit samples in either one-strip
+    /// (`tiles: None`) or tiled layout (padding edge tiles like libtiff).
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn palette_tiff_packed(
+        width: usize,
+        height: usize,
+        indices: &[u8],
+        palette: &[[u8; 3]],
+        bits: usize,
+        tiles: Option<(usize, usize)>,
+        compression: u16,
+        predictor: u16,
+    ) -> Vec<u8> {
+        assert_eq!(indices.len(), width * height, "palette indices size");
+        assert_eq!(palette.len(), 1 << bits, "palette entry count");
+        assert!(matches!(bits, 1 | 2 | 4 | 8), "supported test bit depth");
+        if predictor == 2 {
+            assert_eq!(bits, 8, "predictor 2 test helper is 8-bit only");
+        }
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        if let Some((tile_width, tile_length)) = tiles {
+            let tiles_across = width.div_ceil(tile_width);
+            let tiles_down = height.div_ceil(tile_length);
+            let row_bytes = (tile_width * bits).div_ceil(8);
+            for tile_y in 0..tiles_down {
+                for tile_x in 0..tiles_across {
+                    let mut raw = vec![0u8; tile_length * row_bytes];
+                    for ty in 0..tile_length {
+                        let y = tile_y * tile_length + ty;
+                        let row = &mut raw[ty * row_bytes..(ty + 1) * row_bytes];
+                        for tx in 0..tile_width {
+                            let x = tile_x * tile_width + tx;
+                            let value = if y < height && x < width {
+                                indices[y * width + x]
+                            } else {
+                                0
+                            };
+                            write_packed_palette_sample(row, tx, value, bits);
+                        }
+                    }
+                    if predictor == 2 {
+                        predictor2_encode(&mut raw, row_bytes);
+                    }
+                    chunks.push(encode_tiff_chunk(&raw, compression));
+                }
+            }
+        } else {
+            let row_bytes = (width * bits).div_ceil(8);
+            let mut raw = vec![0u8; height * row_bytes];
+            for y in 0..height {
+                let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
+                for x in 0..width {
+                    write_packed_palette_sample(row, x, indices[y * width + x], bits);
+                }
+            }
+            if predictor == 2 {
+                predictor2_encode(&mut raw, row_bytes);
+            }
+            chunks.push(encode_tiff_chunk(&raw, compression));
+        }
+        let chunk_count = chunks.len();
+        let entry_count = if tiles.is_some() { 13u16 } else { 12u16 };
+        let ifd_start = 8usize;
+        let aux_start = ifd_start + 2 + usize::from(entry_count) * 12 + 4;
+        let colormap_len = 3 * (1 << bits);
+        let colormap_off = align4(aux_start);
+        let offsets_off = align4(colormap_off + colormap_len * 2);
+        let counts_off = align4(offsets_off + chunk_count * 4);
+        let data_off = align4(counts_off + chunk_count * 4);
+        let offsets_value = if chunk_count == 1 {
+            data_off as u32
+        } else {
+            offsets_off as u32
+        };
+        let counts_value = if chunk_count == 1 {
+            chunks[0].len() as u32
+        } else {
+            counts_off as u32
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&(ifd_start as u32).to_le_bytes());
+        assert_eq!(out.len(), ifd_start);
+        out.extend_from_slice(&entry_count.to_le_bytes());
+        write_ifd_entry(&mut out, 256, 4, 1, width as u32);
+        write_ifd_entry(&mut out, 257, 4, 1, height as u32);
+        write_ifd_entry(&mut out, 258, 3, 1, bits as u32);
+        write_ifd_entry(&mut out, 259, 3, 1, u32::from(compression));
+        write_ifd_entry(&mut out, 262, 3, 1, 3);
+        if let Some((tile_width, tile_length)) = tiles {
+            write_ifd_entry(&mut out, 277, 3, 1, 1);
+            write_ifd_entry(&mut out, 284, 3, 1, 1);
+            write_ifd_entry(&mut out, 317, 3, 1, u32::from(predictor));
+            write_ifd_entry(&mut out, 320, 3, colormap_len as u32, colormap_off as u32);
+            write_ifd_entry(&mut out, 322, 4, 1, tile_width as u32);
+            write_ifd_entry(&mut out, 323, 4, 1, tile_length as u32);
+            write_ifd_entry(&mut out, 324, 4, chunk_count as u32, offsets_value);
+            write_ifd_entry(&mut out, 325, 4, chunk_count as u32, counts_value);
+        } else {
+            write_ifd_entry(&mut out, 273, 4, chunk_count as u32, offsets_value);
+            write_ifd_entry(&mut out, 277, 3, 1, 1);
+            write_ifd_entry(&mut out, 278, 4, 1, height as u32);
+            write_ifd_entry(&mut out, 279, 4, chunk_count as u32, counts_value);
+            write_ifd_entry(&mut out, 284, 3, 1, 1);
+            write_ifd_entry(&mut out, 317, 3, 1, u32::from(predictor));
+            write_ifd_entry(&mut out, 320, 3, colormap_len as u32, colormap_off as u32);
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.resize(colormap_off, 0);
+        for channel in 0..3 {
+            for entry in palette {
+                let value = u16::from(entry[channel]) * 257;
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        out.resize(offsets_off, 0);
+        let mut cursor = data_off;
+        let mut offsets = Vec::with_capacity(chunk_count);
+        for chunk in &chunks {
+            offsets.push(cursor as u32);
+            cursor += chunk.len();
+        }
+        if chunk_count > 1 {
+            for offset in &offsets {
+                out.extend_from_slice(&offset.to_le_bytes());
+            }
+        }
+        out.resize(counts_off, 0);
+        if chunk_count > 1 {
+            for chunk in &chunks {
+                out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            }
+        }
+        out.resize(data_off, 0);
+        for chunk in &chunks {
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn perceptual_hash_tiff_palette_low_bit_depths_and_tiles() {
+        // 1/2/4-bit palette images (odd width keeps packed-row padding) match
+        // the RGB PPM of the expanded palette across compressions.
+        for (bits, compression) in [(1usize, 1u16), (2, 32773), (4, 8), (4, 5)] {
+            let (width, height) = (45usize, 33usize);
+            let entries = 1usize << bits;
+            let mut palette = Vec::with_capacity(entries);
+            for index in 0..entries {
+                palette.push([
+                    (index.wrapping_mul(37).wrapping_add(11)) as u8,
+                    255u8.wrapping_sub((index * 17) as u8),
+                    (index.wrapping_mul(13).wrapping_add(40)) as u8,
+                ]);
+            }
+            let mut indices = Vec::with_capacity(width * height);
+            for y in 0..height {
+                for x in 0..width {
+                    indices.push(((x * 3 + y * 5 + x * y) % entries) as u8);
+                }
+            }
+            let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+            for &index in &indices {
+                ppm.extend_from_slice(&palette[usize::from(index)]);
+            }
+            let ppm_hash = perceptual_hash_bytes(&ppm, "ppm").expect("low-bit ppm");
+            let tiff = palette_tiff_packed(
+                width,
+                height,
+                &indices,
+                &palette,
+                bits,
+                None,
+                compression,
+                1,
+            );
+            let hash = perceptual_hash_bytes(&tiff, "tif")
+                .unwrap_or_else(|error| panic!("{bits}-bit palette decode failed: {error}"));
+            assert_eq!(
+                (hash.width, hash.height),
+                (width as u32, height as u32),
+                "{bits}-bit"
+            );
+            assert_eq!(
+                hash.distance(&ppm_hash),
+                0,
+                "{bits}-bit palette ({compression}) must match its RGB PPM"
+            );
+        }
+
+        // Tiled palette images with partial edge tiles: 4-bit and 8-bit with
+        // Predictor 2 over full padded tile rows.
+        let (width, height) = (37usize, 29usize);
+        let (four_indices, four_palette, four_ppm) = {
+            let entries = 16usize;
+            let mut palette = Vec::with_capacity(entries);
+            for index in 0..entries {
+                palette.push([
+                    (index.wrapping_mul(11).wrapping_add(30)) as u8,
+                    (255u8).wrapping_sub((index * 9) as u8),
+                    (index.wrapping_mul(7).wrapping_add(80)) as u8,
+                ]);
+            }
+            let mut indices = Vec::with_capacity(width * height);
+            for y in 0..height {
+                for x in 0..width {
+                    indices.push(((x * 5 + y * 3 + x * y) % entries) as u8);
+                }
+            }
+            let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+            for &index in &indices {
+                ppm.extend_from_slice(&palette[usize::from(index)]);
+            }
+            (indices, palette, ppm)
+        };
+        let four_ppm_hash = perceptual_hash_bytes(&four_ppm, "ppm").expect("4-bit tiled ppm");
+        let (eight_indices, eight_palette, eight_ppm) = palette_gradient(width, height);
+        let eight_ppm_hash = perceptual_hash_bytes(&eight_ppm, "ppm").expect("8-bit tiled ppm");
+        let cases: [(&str, &[u8], &[[u8; 3]], PerceptualHash, usize, u16, u16); 2] = [
+            (
+                "4-bit",
+                four_indices.as_slice(),
+                four_palette.as_slice(),
+                four_ppm_hash,
+                4,
+                1,
+                1,
+            ),
+            (
+                "8-bit",
+                eight_indices.as_slice(),
+                eight_palette.as_slice(),
+                eight_ppm_hash,
+                8,
+                32773,
+                2,
+            ),
+        ];
+        for (name, indices, palette, ppm_hash, bits, compression, predictor) in cases {
+            let tiff = palette_tiff_packed(
+                width,
+                height,
+                indices,
+                palette,
+                bits,
+                Some((16, 16)),
+                compression,
+                predictor,
+            );
+            let hash = perceptual_hash_bytes(&tiff, "tif")
+                .unwrap_or_else(|error| panic!("tiled {name} palette failed: {error}"));
+            assert_eq!(
+                (hash.width, hash.height),
+                (width as u32, height as u32),
+                "{name}"
+            );
+            assert_eq!(
+                hash.distance(&ppm_hash),
+                0,
+                "tiled {name} palette must match its RGB PPM"
+            );
+            let error = perceptual_hash_bytes(&tiff[..tiff.len() - 5], "tif")
+                .expect_err("truncated tiled palette");
+            assert!(error.contains("TIFF"), "{error}");
+        }
+
+        // Predictor 2 is only valid for 8-bit palette samples.
+        let four_bits =
+            palette_tiff_packed(width, height, &four_indices, &four_palette, 4, None, 1, 1);
+        let mut bad_predictor = four_bits.clone();
+        let entry_count = usize::from(u16::from_le_bytes(
+            bad_predictor[8..10].try_into().expect("ifd count"),
+        ));
+        for index in 0..entry_count {
+            let at = 10 + index * 12;
+            if u16::from_le_bytes(bad_predictor[at..at + 2].try_into().expect("tag")) == 317 {
+                bad_predictor[at + 8..at + 12].copy_from_slice(&2u32.to_le_bytes());
+            }
+        }
+        let error =
+            perceptual_hash_bytes(&bad_predictor, "tif").expect_err("4-bit palette predictor 2");
+        assert!(
+            error.contains("TIFF") && error.contains("predictor"),
+            "{error}"
+        );
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn perceptual_hash_tiff_palette_matches_rgb() {
@@ -4734,8 +5559,8 @@ mod tests {
 
         let mut bad_depth = tiff.clone();
         let depth_value = entries_start + 2 * 12 + 8;
-        bad_depth[depth_value..depth_value + 4].copy_from_slice(&4u32.to_le_bytes());
-        let error = perceptual_hash_bytes(&bad_depth, "tif").expect_err("4-bit palette");
+        bad_depth[depth_value..depth_value + 4].copy_from_slice(&16u32.to_le_bytes());
+        let error = perceptual_hash_bytes(&bad_depth, "tif").expect_err("16-bit palette");
         assert!(
             error.contains("TIFF") && error.contains("bit depth"),
             "{error}"
@@ -5183,6 +6008,260 @@ mod tests {
         assert!(error.contains("VP9"), "{error}");
     }
 
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn isobmff_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(8 + payload.len()).expect("box size");
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn isobmff_full_box(kind: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+        let mut content = Vec::with_capacity(4 + payload.len());
+        content.push(version);
+        content.extend_from_slice(&flags.to_be_bytes()[1..]);
+        content.extend_from_slice(payload);
+        isobmff_box(kind, &content)
+    }
+
+    fn isobmff_identity_matrix(out: &mut Vec<u8>) {
+        for value in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+
+    fn vp9_webm_sample(webm: &[u8]) -> Vec<u8> {
+        let tracks = crate::matroska::parse_tracks(webm).expect("webm tracks");
+        let track = tracks
+            .iter()
+            .find(|track| track.codec_id == "V_VP9")
+            .expect("VP9 track");
+        crate::matroska::first_video_keyframe(webm, track.number)
+            .expect("VP9 keyframe lookup")
+            .expect("VP9 keyframe")
+            .to_vec()
+    }
+
+    /// Wrap a raw VP9 keyframe sample in a minimal ISOBMFF container with a
+    /// `vp09` visual sample entry and `vpcC` configuration box (similar to
+    /// the committed AV1/HEVC/H.264 fixtures).
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn isobmff_vp9_document(sample: &[u8], width: u16, height: u16) -> Vec<u8> {
+        let ftyp_payload = [
+            b"isom".as_slice(),
+            &0x0000_0200u32.to_be_bytes(),
+            b"isom",
+            b"iso2",
+            b"vp09",
+            b"mp41",
+        ]
+        .concat();
+        let ftyp = isobmff_box(b"ftyp", &ftyp_payload);
+        let mdat = isobmff_box(b"mdat", sample);
+        let sample_offset = u32::try_from(ftyp.len() + 8).expect("sample offset");
+
+        let mut mvhd = Vec::with_capacity(100);
+        mvhd.extend_from_slice(&[0u8; 8]); // creation + modification
+        mvhd.extend_from_slice(&1000u32.to_be_bytes()); // timescale
+        mvhd.extend_from_slice(&1u32.to_be_bytes()); // duration
+        mvhd.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate
+        mvhd.extend_from_slice(&0x0100u16.to_be_bytes()); // volume
+        mvhd.extend_from_slice(&[0u8; 2]); // reserved
+        mvhd.extend_from_slice(&[0u8; 8]); // reserved
+        isobmff_identity_matrix(&mut mvhd);
+        mvhd.extend_from_slice(&[0u8; 24]); // pre_defined
+        mvhd.extend_from_slice(&2u32.to_be_bytes()); // next_track_ID
+        assert_eq!(mvhd.len(), 96, "mvhd payload");
+        let mvhd = isobmff_full_box(b"mvhd", 0, 0, &mvhd);
+
+        let mut tkhd = Vec::with_capacity(84);
+        tkhd.extend_from_slice(&[0u8; 8]); // creation + modification
+        tkhd.extend_from_slice(&1u32.to_be_bytes()); // track_ID
+        tkhd.extend_from_slice(&0u32.to_be_bytes()); // reserved
+        tkhd.extend_from_slice(&1u32.to_be_bytes()); // duration
+        tkhd.extend_from_slice(&[0u8; 8]); // reserved
+        tkhd.extend_from_slice(&[0u8; 8]); // layer/group/volume/reserved
+        isobmff_identity_matrix(&mut tkhd);
+        tkhd.extend_from_slice(&(u32::from(width) << 16).to_be_bytes());
+        tkhd.extend_from_slice(&(u32::from(height) << 16).to_be_bytes());
+        assert_eq!(tkhd.len(), 80, "tkhd payload");
+        let tkhd = isobmff_full_box(b"tkhd", 0, 3, &tkhd);
+
+        let mut mdhd = Vec::with_capacity(24);
+        mdhd.extend_from_slice(&[0u8; 8]); // creation + modification
+        mdhd.extend_from_slice(&1000u32.to_be_bytes()); // timescale
+        mdhd.extend_from_slice(&1u32.to_be_bytes()); // duration
+        mdhd.extend_from_slice(&0x55c4u16.to_be_bytes()); // language "und"
+        mdhd.extend_from_slice(&[0u8; 2]); // pre_defined
+        assert_eq!(mdhd.len(), 20, "mdhd payload");
+        let mdhd = isobmff_full_box(b"mdhd", 0, 0, &mdhd);
+
+        let mut hdlr = Vec::with_capacity(37);
+        hdlr.extend_from_slice(&[0u8; 4]); // pre_defined
+        hdlr.extend_from_slice(b"vide");
+        hdlr.extend_from_slice(&[0u8; 12]); // reserved
+        hdlr.extend_from_slice(b"VideoHandler\0");
+        assert_eq!(hdlr.len(), 33, "hdlr payload");
+        let hdlr = isobmff_full_box(b"hdlr", 0, 0, &hdlr);
+
+        let vmhd = isobmff_full_box(b"vmhd", 0, 1, &[0u8; 8]);
+        let url = isobmff_full_box(b"url ", 0, 1, &[]);
+        let dref_payload = [1u32.to_be_bytes().as_slice(), url.as_slice()].concat();
+        let dref = isobmff_full_box(b"dref", 0, 0, &dref_payload);
+        let dinf = isobmff_box(b"dinf", &dref);
+
+        let vpc_c = isobmff_full_box(b"vpcC", 1, 0, &[0, 10, 0x82, 2, 2, 2, 0, 0]);
+        let mut visual = Vec::with_capacity(78);
+        visual.extend_from_slice(&[0u8; 6]); // reserved
+        visual.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+        visual.extend_from_slice(&[0u8; 16]); // pre_defined + reserved
+        visual.extend_from_slice(&width.to_be_bytes());
+        visual.extend_from_slice(&height.to_be_bytes());
+        visual.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // horizresolution
+        visual.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // vertresolution
+        visual.extend_from_slice(&0u32.to_be_bytes()); // reserved
+        visual.extend_from_slice(&1u16.to_be_bytes()); // frame_count
+        visual.extend_from_slice(&[0u8; 32]); // compressorname
+        visual.extend_from_slice(&0x0018u16.to_be_bytes()); // depth
+        visual.extend_from_slice(&0xffffu16.to_be_bytes()); // pre_defined
+        assert_eq!(visual.len(), 78, "visual sample entry");
+        visual.extend_from_slice(&vpc_c);
+        let entry = isobmff_box(b"vp09", &visual);
+        let stsd_payload = [1u32.to_be_bytes().as_slice(), entry.as_slice()].concat();
+        let stsd = isobmff_full_box(b"stsd", 0, 0, &stsd_payload);
+
+        let stts_payload = [
+            1u32.to_be_bytes(),
+            1u32.to_be_bytes(),
+            1000u32.to_be_bytes(),
+        ]
+        .concat();
+        let stts = isobmff_full_box(b"stts", 0, 0, &stts_payload);
+        let stsc_payload = [
+            1u32.to_be_bytes(),
+            1u32.to_be_bytes(),
+            1u32.to_be_bytes(),
+            1u32.to_be_bytes(),
+        ]
+        .concat();
+        let stsc = isobmff_full_box(b"stsc", 0, 0, &stsc_payload);
+        let sample_len = u32::try_from(sample.len()).expect("sample length");
+        let stsz_payload = [
+            0u32.to_be_bytes(),
+            1u32.to_be_bytes(),
+            sample_len.to_be_bytes(),
+        ]
+        .concat();
+        let stsz = isobmff_full_box(b"stsz", 0, 0, &stsz_payload);
+        let stco_payload = [1u32.to_be_bytes(), sample_offset.to_be_bytes()].concat();
+        let stco = isobmff_full_box(b"stco", 0, 0, &stco_payload);
+
+        let stbl = [stsd, stts, stsc, stsz, stco].concat();
+        let minf = [vmhd, dinf, isobmff_box(b"stbl", &stbl)].concat();
+        let mdia = [mdhd, hdlr, isobmff_box(b"minf", &minf)].concat();
+        let trak = [tkhd, isobmff_box(b"mdia", &mdia)].concat();
+        let moov = isobmff_box(b"moov", &[mvhd, isobmff_box(b"trak", &trak)].concat());
+        [ftyp, mdat, moov].concat()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn perceptual_hash_vp9_isobmff_matches_webm_keyframes() {
+        let webm_64 =
+            include_bytes!("../tests/fixtures/perceptual/gradient-64-vp9.webm").as_slice();
+        let webm_32 =
+            include_bytes!("../tests/fixtures/perceptual/gradient-32-vp9.webm").as_slice();
+        let webm_64_hash = perceptual_hash_bytes(webm_64, "webm").expect("VP9 WebM 64");
+        let webm_32_hash = perceptual_hash_bytes(webm_32, "webm").expect("VP9 WebM 32");
+        let mp4_64 = isobmff_vp9_document(&vp9_webm_sample(webm_64), 64, 64);
+        let mp4_32 = isobmff_vp9_document(&vp9_webm_sample(webm_32), 32, 32);
+        assert!(
+            mp4_64.windows(4).any(|window| window == b"vpcC"),
+            "minimal VP9 ISOBMFF must carry a vpcC configuration box"
+        );
+        let committed_64 =
+            include_bytes!("../tests/fixtures/perceptual/gradient-64-vp9.mp4").as_slice();
+        let committed_32 =
+            include_bytes!("../tests/fixtures/perceptual/gradient-32-vp9.mp4").as_slice();
+        assert_eq!(
+            committed_64,
+            mp4_64.as_slice(),
+            "committed VP9 ISOBMFF fixture must match the test helper"
+        );
+        assert_eq!(
+            committed_32,
+            mp4_32.as_slice(),
+            "committed 32px VP9 ISOBMFF fixture must match the test helper"
+        );
+        let mp4_64_hash = perceptual_hash_bytes(&mp4_64, "mp4").expect("VP9 ISOBMFF 64");
+        assert_eq!(mp4_64_hash.kind, PerceptualKind::Video);
+        assert_eq!((mp4_64_hash.width, mp4_64_hash.height), (64, 64));
+        assert_eq!(
+            mp4_64_hash.distance(&webm_64_hash),
+            0,
+            "VP9-in-ISOBMFF must hash identically to the same keyframe in WebM"
+        );
+        assert_eq!(
+            perceptual_hash_bytes(&mp4_64, "")
+                .expect("extensionless VP9 MP4")
+                .distance(&webm_64_hash),
+            0
+        );
+        assert_eq!(
+            perceptual_hash_bytes(&mp4_64, "m4v")
+                .expect("VP9 MP4 as m4v")
+                .distance(&webm_64_hash),
+            0
+        );
+        let mp4_32_hash = perceptual_hash_bytes(&mp4_32, "mp4").expect("VP9 ISOBMFF 32");
+        assert_eq!((mp4_32_hash.width, mp4_32_hash.height), (32, 32));
+        assert_eq!(mp4_32_hash.distance(&webm_32_hash), 0);
+        assert_eq!(
+            perceptual_hash_bytes(committed_64, "mp4")
+                .expect("committed VP9 MP4")
+                .distance(&webm_64_hash),
+            0
+        );
+        assert_eq!(
+            perceptual_hash_bytes(committed_32, "mp4")
+                .expect("committed 32px VP9 MP4")
+                .distance(&webm_32_hash),
+            0
+        );
+        assert!(
+            mp4_64_hash.distance(&mp4_32_hash) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "resized VP9 ISOBMFF distance {} exceeds threshold",
+            mp4_64_hash.distance(&mp4_32_hash)
+        );
+
+        // Retagging the sample entry to an unsupported codec skips the track.
+        let mut unsupported = mp4_64.clone();
+        let positions: Vec<usize> = unsupported
+            .windows(4)
+            .enumerate()
+            .filter(|(_, window)| *window == b"vp09")
+            .map(|(index, _)| index)
+            .collect();
+        assert!(!positions.is_empty(), "fixture must contain vp09 markers");
+        for position in positions {
+            unsupported[position..position + 4].copy_from_slice(b"vp08");
+        }
+        assert!(
+            video_fingerprint(&unsupported)
+                .expect("unsupported VP9 container parses")
+                .is_none(),
+            "an unsupported sample entry must be skipped"
+        );
+        let error = perceptual_hash_bytes(&mp4_64[..24], "mp4").expect_err("truncated VP9 MP4");
+        assert!(
+            error.contains("ISOBMFF") || error.contains("VP9"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn perceptual_hash_av1_video_fixtures_and_kind_isolation() {
         let video = include_bytes!("../tests/fixtures/perceptual/gradient-64-av1.mp4");
@@ -5324,6 +6403,170 @@ mod tests {
 
         let error = perceptual_hash_bytes(b"not an mp4", "mp4").expect_err("bad mp4");
         assert!(error.contains("ISOBMFF"), "{error}");
+    }
+
+    /// Build a minimal 64x64 Baseline SPS NAL with an optional VUI:
+    /// `(video_format, full_range, colour_description, timing)`.
+    #[allow(clippy::type_complexity)]
+    fn avc_sps_with_vui(
+        vui: Option<(u8, bool, Option<(u8, u8, u8)>, Option<(u32, u32)>)>,
+    ) -> Vec<u8> {
+        let mut writer = rusty_h264_common::BitWriter::new();
+        writer.write_bits(66, 8); // Baseline profile
+        writer.write_bits(0, 8); // constraint flags
+        writer.write_bits(30, 8); // level 3.0
+        writer.write_ue(0); // seq_parameter_set_id
+        writer.write_ue(0); // log2_max_frame_num_minus4
+        writer.write_ue(0); // pic_order_cnt_type
+        writer.write_ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        writer.write_ue(1); // max_num_ref_frames
+        writer.write_bit(false); // gaps_in_frame_num_value_allowed_flag
+        writer.write_ue(3); // pic_width_in_mbs_minus1 = 4 MB = 64 px
+        writer.write_ue(3); // pic_height_in_map_units_minus1 = 64 px
+        writer.write_bit(true); // frame_mbs_only_flag
+        writer.write_bit(true); // direct_8x8_inference_flag
+        writer.write_bit(false); // frame_cropping_flag
+        if let Some((video_format, full_range, colour, timing)) = vui {
+            writer.write_bit(true); // vui_parameters_present_flag
+            writer.write_bit(false); // aspect_ratio_info_present_flag
+            writer.write_bit(false); // overscan_info_present_flag
+            writer.write_bit(true); // video_signal_type_present_flag
+            writer.write_bits(u32::from(video_format), 3);
+            writer.write_bit(full_range);
+            if let Some((primaries, transfer, matrix)) = colour {
+                writer.write_bit(true);
+                writer.write_bits(u32::from(primaries), 8);
+                writer.write_bits(u32::from(transfer), 8);
+                writer.write_bits(u32::from(matrix), 8);
+            } else {
+                writer.write_bit(false);
+            }
+            writer.write_bit(false); // chroma_loc_info_present_flag
+            if let Some((num_units_in_tick, time_scale)) = timing {
+                writer.write_bit(true);
+                writer.write_bits(num_units_in_tick, 32);
+                writer.write_bits(time_scale, 32);
+                writer.write_bit(true);
+            } else {
+                writer.write_bit(false);
+            }
+        } else {
+            writer.write_bit(false); // vui_parameters_present_flag
+        }
+        writer.rbsp_trailing_bits();
+        let mut nal = vec![0x67];
+        rusty_h264_common::nal::emulation_prevent_into(&writer.into_bytes(), &mut nal);
+        nal
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn h264_sps_vui_colour_metadata_is_parsed_and_applied() {
+        // The committed H.264 fixtures carry no VUI: fall back to limited BT.601.
+        let mp4 = include_bytes!("../tests/fixtures/perceptual/gradient-64-h264.mp4");
+        let avcc = track_config_child(mp4, 0, *b"avcC", "H.264").expect("avcC");
+        let config = AvcConfig::parse(&avcc).expect("avc config");
+        let fixture_sps = config
+            .parameter_sets
+            .iter()
+            .find(|nal| nal.first().map(|byte| byte & 0x1f) == Some(7))
+            .expect("fixture SPS");
+        assert_eq!(
+            validate_avc_sps(fixture_sps, "H.264 video").expect("fixture SPS"),
+            AvcColorInfo::default()
+        );
+
+        // BT.709 full-range with primaries/transfer/matrix and timing VUI fields.
+        let bt709 = avc_sps_with_vui(Some((5, true, Some((1, 1, 1)), Some((1001, 60_000)))));
+        let info = validate_avc_sps(&bt709, "H.264 video").expect("BT.709 VUI SPS");
+        assert_eq!(
+            info,
+            AvcColorInfo {
+                matrix_coeffs: 1,
+                full_range: true,
+            }
+        );
+        // Unspecified matrix (2) falls back to BT.601; full range still applies.
+        let unspecified = avc_sps_with_vui(Some((5, true, Some((2, 2, 2)), None)));
+        assert_eq!(
+            parse_avc_sps_vui(&unspecified, "H.264 video").expect("unspecified VUI"),
+            AvcColorInfo {
+                matrix_coeffs: 5,
+                full_range: true,
+            }
+        );
+        // BT.2020 non-constant-luminance matrix code 9 is passed through.
+        let bt2020 = avc_sps_with_vui(Some((5, false, Some((9, 16, 9)), None)));
+        assert_eq!(
+            parse_avc_sps_vui(&bt2020, "H.264 video").expect("BT.2020 VUI"),
+            AvcColorInfo {
+                matrix_coeffs: 9,
+                full_range: false,
+            }
+        );
+        // No VUI at all: default limited-range BT.601.
+        let plain = avc_sps_with_vui(None);
+        assert_eq!(
+            validate_avc_sps(&plain, "H.264 video").expect("plain SPS"),
+            AvcColorInfo::default()
+        );
+        // A VUI truncated inside timing info is a clean error.
+        let mut truncated = bt709.clone();
+        truncated.pop();
+        let error = parse_avc_sps_vui(&truncated, "H.264 video").expect_err("truncated VUI");
+        assert!(error.contains("H.264") && error.contains("SPS"), "{error}");
+
+        // BT.709 full-range conversion math on a 2x2 4:2:0 frame.
+        let frame = heifer::heifer_hevc_dec::recon::Frame {
+            widths: [2, 1, 1],
+            heights: [2, 1, 1],
+            planes: [vec![200u16; 4], vec![110], vec![190]],
+            bit_depth: [8, 8],
+            chroma_format: 1,
+            full_range: true,
+            matrix_coeffs: 1,
+        };
+        let bt709_image = heifer::color::frame_to_rgba_as::<u8>(
+            &frame,
+            heifer::color::ColorParams {
+                matrix: 1,
+                full_range: true,
+            },
+        );
+        let mut limited_frame = frame.clone();
+        limited_frame.full_range = false;
+        limited_frame.matrix_coeffs = 5;
+        let limited_image = heifer::color::frame_to_rgba_as::<u8>(
+            &limited_frame,
+            heifer::color::ColorParams {
+                matrix: 5,
+                full_range: false,
+            },
+        );
+        assert_ne!(
+            &bt709_image.data[..3],
+            &limited_image.data[..3],
+            "full-range BT.709 must convert differently from limited BT.601"
+        );
+        let y = 200.0f64;
+        let cb = 110.0f64 - 128.0;
+        let cr = 190.0f64 - 128.0;
+        let kr = 0.2126f64;
+        let kb = 0.0722f64;
+        let kg = 1.0 - kr - kb;
+        let expected = [
+            (y + 2.0 * (1.0 - kr) * cr).round().clamp(0.0, 255.0) as u8,
+            (y - 2.0 * kr * (1.0 - kr) / kg * cr - 2.0 * kb * (1.0 - kb) / kg * cb)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+            (y + 2.0 * (1.0 - kb) * cb).round().clamp(0.0, 255.0) as u8,
+        ];
+        for (actual, expected) in bt709_image.data[..3].iter().zip(expected) {
+            assert!(
+                actual.abs_diff(expected) <= 1,
+                "BT.709 full-range RGB {actual} differs from expected {expected}"
+            );
+        }
     }
 
     #[test]
@@ -5539,6 +6782,110 @@ mod tests {
         assert!(error.contains("AIFF"), "{error}");
         let error = perceptual_hash_bytes(b"caff\x00\x01\x00\x00", "").expect_err("bad caf magic");
         assert!(error.contains("CAF"), "{error}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn perceptual_hash_audio_aiffc_ima4_matches_wav_melody() {
+        let melody = [261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25];
+        let samples = sine_notes(&melody, 0.18, 16_000);
+        let base = perceptual_hash_bytes(&wav_pcm16(16_000, &samples), "wav").expect("wav melody");
+        let ima = aifc_ima4(16_000, std::slice::from_ref(&samples));
+        assert_eq!(sniff_audio_extension(&ima), Some("aiff"));
+        for (name, extension) in [("aifc", "aifc"), ("aiff", "aiff"), ("aif", "aif")] {
+            let hash = perceptual_hash_bytes(&ima, extension)
+                .unwrap_or_else(|error| panic!("{name} IMA4 decode failed: {error}"));
+            assert!(hash.is_audio(), "{name} IMA4 must hash as audio");
+            assert!(
+                hash.distance(&base) <= DEFAULT_PERCEPTUAL_DISTANCE,
+                "{name} IMA4 distance {} exceeds threshold {}",
+                hash.distance(&base),
+                DEFAULT_PERCEPTUAL_DISTANCE
+            );
+            let sniffed = perceptual_hash_bytes(&ima, "")
+                .unwrap_or_else(|error| panic!("{name} IMA4 magic dispatch failed: {error}"));
+            assert_eq!(
+                sniffed.distance(&hash),
+                0,
+                "{name} IMA4 magic dispatch must match extension dispatch"
+            );
+        }
+
+        // Stereo packets are interleaved per channel; downmix still matches.
+        let quieter: Vec<f32> = samples.iter().map(|sample| sample * 0.5).collect();
+        let stereo = aifc_ima4(16_000, &[samples.clone(), quieter]);
+        let stereo_hash =
+            perceptual_hash_bytes(&stereo, "aifc").expect("stereo AIFF-C IMA4 decode");
+        assert!(stereo_hash.is_audio(), "stereo IMA4 must hash as audio");
+        assert!(
+            stereo_hash.distance(&base) <= DEFAULT_PERCEPTUAL_DISTANCE,
+            "stereo IMA4 distance {} exceeds threshold {}",
+            stereo_hash.distance(&base),
+            DEFAULT_PERCEPTUAL_DISTANCE
+        );
+
+        // A DIFFERENT melody encoded alike must stay outside the threshold.
+        let reversed: Vec<f64> = melody.iter().rev().copied().collect();
+        let other = aifc_ima4(16_000, &[sine_notes(&reversed, 0.18, 16_000)]);
+        let other_hash = perceptual_hash_bytes(&other, "aifc").expect("reversed IMA4");
+        assert!(
+            other_hash.distance(&base) > DEFAULT_PERCEPTUAL_DISTANCE,
+            "reversed IMA4 melody distance {} should exceed threshold",
+            other_hash.distance(&base)
+        );
+
+        // Declared packet count beyond the SSND data is a clean error.
+        let comm = ima
+            .windows(4)
+            .position(|window| window == b"COMM")
+            .expect("COMM chunk");
+        let frames_offset = comm + 10;
+        let declared = u32::from_be_bytes(
+            ima[frames_offset..frames_offset + 4]
+                .try_into()
+                .expect("frame count"),
+        );
+        // Encoders that write the decoded sample-frame count instead of the
+        // packet count still decode when it resolves to the same packet count.
+        let mut sample_frames_variant = ima.clone();
+        sample_frames_variant[frames_offset..frames_offset + 4]
+            .copy_from_slice(&(samples.len() as u32).to_be_bytes());
+        let variant_hash =
+            perceptual_hash_bytes(&sample_frames_variant, "aifc").expect("sample-frame COMM count");
+        assert_eq!(
+            variant_hash.distance(&base),
+            0,
+            "sample-frame COMM count must decode the same IMA4 packets"
+        );
+        let mut truncated_packets = ima.clone();
+        truncated_packets[frames_offset..frames_offset + 4]
+            .copy_from_slice(&(declared + 1).to_be_bytes());
+        let error =
+            perceptual_hash_bytes(&truncated_packets, "aifc").expect_err("truncated IMA4 packets");
+        assert!(error.contains("AIFF"), "{error}");
+
+        // A truncated FORM chunk and a missing COMM chunk are clean errors.
+        let error =
+            perceptual_hash_bytes(&ima[..ima.len() - 1], "aifc").expect_err("truncated AIFF-C");
+        assert!(error.contains("AIFF"), "{error}");
+        let mut missing_comm = ima.clone();
+        let comm_tag = ima
+            .windows(4)
+            .position(|window| window == b"COMM")
+            .expect("COMM chunk");
+        missing_comm[comm_tag..comm_tag + 4].copy_from_slice(b"XXXX");
+        let error = perceptual_hash_bytes(&missing_comm, "aifc").expect_err("missing COMM chunk");
+        assert!(error.contains("AIFF"), "{error}");
+
+        // Unsupported AIFF-C compression types still fail cleanly naming AIFF.
+        let mut mace = ima.clone();
+        let compression = ima
+            .windows(4)
+            .position(|window| window == b"ima4")
+            .expect("ima4 compression type");
+        mace[compression..compression + 4].copy_from_slice(b"MAC3");
+        let error = perceptual_hash_bytes(&mace, "aifc").expect_err("unsupported MACE");
+        assert!(error.contains("AIFF"), "{error}");
     }
 
     #[test]
