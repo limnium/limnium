@@ -1370,3 +1370,354 @@ fn ai_organize_plan_apply_undo_roundtrip_cli() {
         "{missing}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Daemon IPC parity (`--daemon ai ...` against a running limniumd)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+struct DaemonGuard(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+fn start_ai_daemon(vault: &Path, src: &Path) -> DaemonGuard {
+    use std::time::{Duration, Instant};
+    let child = DaemonGuard(
+        Command::new(env!("CARGO_BIN_EXE_limniumd"))
+            .args([
+                "--vault",
+                path_str(vault),
+                "--source",
+                path_str(src),
+                "--rpo",
+                "3600",
+            ])
+            .env("LIMNIUM_DAEMON_PARITY_KEY", "daemon-parity-secret")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn limniumd"),
+    );
+    let socket = limnium_cli::ipc::socket_path(vault);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "daemon never opened its socket");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    child
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ai_daemon_cli_parity_config_test_ask_duplicates_and_organize() {
+    // Keep the vault path short: the Unix socket path must fit SUN_LEN.
+    let short = std::path::PathBuf::from("/tmp").join(format!("limai-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&short);
+    fs::create_dir_all(&short).expect("short workdir");
+    let work = Work { path: short };
+    let vault = work.join("vault");
+    let src = work.join("src");
+    write(&src.join("keep.txt"), b"keep me");
+    assert_ok(&run_in(&vault, &["--json", "init"]), "init");
+    let _daemon = start_ai_daemon(&vault, &src);
+    let mock = Mock::start();
+
+    // Config set + get over daemon IPC (redacted reply, refs only).
+    let configured = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "config",
+            "--endpoint",
+            mock.endpoint(),
+            "--model",
+            "mock-model",
+            "--key-env",
+            "LIMNIUM_DAEMON_PARITY_KEY",
+            "--max-output-tokens",
+            "256",
+        ],
+        "daemon ai config set",
+    );
+    assert_eq!(configured["changed"], true);
+    assert_eq!(configured["configured"], true);
+    assert_eq!(configured["valid"], true);
+    assert_eq!(configured["model"], "mock-model");
+    assert_eq!(configured["api_key_ref"], "env:LIMNIUM_DAEMON_PARITY_KEY");
+    assert!(
+        !configured.to_string().contains("daemon-parity-secret"),
+        "resolved secret must never appear in replies: {configured}"
+    );
+    assert_eq!(configured["max_output_tokens"], 256);
+
+    let got = ok_json(
+        &vault,
+        &["--daemon", "--json", "ai", "config"],
+        "daemon ai config get",
+    );
+    assert_eq!(got["changed"], false);
+    assert_eq!(got["configured"], true);
+    assert_eq!(got["endpoint"], configured["endpoint"]);
+
+    // Test dry run sends nothing; live test hits the local mock once.
+    let dry = ok_json(
+        &vault,
+        &["--daemon", "--json", "ai", "test", "--dry-run"],
+        "daemon ai test dry run",
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["sent"], false);
+    assert!(dry["preview"].is_object(), "{dry}");
+    assert_eq!(mock.count(), 0, "dry run sends nothing");
+
+    mock.set_content("{\"ok\":true}");
+    let live = ok_json(
+        &vault,
+        &["--daemon", "--json", "ai", "test"],
+        "daemon ai test live",
+    );
+    assert_eq!(live["ok"], true, "{live}");
+    assert_eq!(live["sent"], true);
+    assert_eq!(mock.count(), 1);
+
+    // Ask dry run with vault context over IPC.
+    let ask = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "ask",
+            "how",
+            "many",
+            "snapshots?",
+            "--context",
+            "--dry-run",
+        ],
+        "daemon ai ask dry run",
+    );
+    assert_eq!(ask["dry_run"], true);
+    assert_eq!(ask["sent"], false);
+    assert_eq!(ask["context_sources"], serde_json::json!(["vault"]));
+    assert_eq!(mock.count(), 1, "dry ask sends nothing");
+
+    // Duplicate review over IPC: scan metadata only, advisory report,
+    // review-out written CLI-side.
+    let live_dir = work.join("live");
+    let content = b"DAEMON-AI-DUPLICATE-CONTENT-MARKER".repeat(4_000);
+    write(&live_dir.join("one.bin"), &content);
+    write(&live_dir.join("nested/two.bin"), &content);
+    let scan = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "duplicates",
+            "scan",
+            "--path",
+            path_str(&live_dir),
+            "--no-perceptual",
+        ],
+        "daemon duplicates scan",
+    );
+    let cluster = &scan["exact_clusters"][0];
+    let cluster_id = cluster["id"].as_str().expect("cluster id").to_string();
+    let members: Vec<String> = cluster["members"]
+        .as_array()
+        .expect("members")
+        .iter()
+        .map(|member| member["path"].as_str().expect("path").to_string())
+        .collect();
+    assert_eq!(members.len(), 2, "two exact copies");
+    let response = serde_json::json!({
+        "clusters": [{
+            "id": cluster_id,
+            "keep": [members[0]],
+            "delete": [members[1]],
+            "confidence": 0.92,
+            "reason": "byte-identical copies"
+        }]
+    });
+    mock.set_content(&response.to_string());
+    let review_out = work.join("daemon-review.json");
+    let review = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "duplicates",
+            "--path",
+            path_str(&live_dir),
+            "--no-perceptual",
+            "--review-out",
+            path_str(&review_out),
+        ],
+        "daemon ai duplicates",
+    );
+    assert_eq!(review["sent"], true, "{review}");
+    let suggestions = review["suggestions"].as_array().expect("suggestions");
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0]["trust"], "exact");
+    assert_eq!(suggestions[0]["advisory"], true);
+    assert!(
+        review_out.is_file(),
+        "--review-out written from daemon reply"
+    );
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&review_out).expect("review file")).expect("json");
+    assert_eq!(written["suggestions"], review["suggestions"]);
+    assert!(
+        live_dir.join("one.bin").exists() && live_dir.join("nested/two.bin").exists(),
+        "advisory review never deletes or moves files"
+    );
+
+    // Organize plan dry run with --plan-out: note parity, no file written.
+    let root = work.join("root");
+    write(&root.join("note.txt"), b"notes");
+    let dry_plan_path = work.join("dry-plan.json");
+    let dry_plan = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "organize",
+            "plan",
+            path_str(&root),
+            "--dry-run",
+            "--plan-out",
+            path_str(&dry_plan_path),
+        ],
+        "daemon ai organize plan dry run",
+    );
+    assert_eq!(dry_plan["dry_run"], true);
+    assert_eq!(dry_plan["sent"], false);
+    assert!(
+        dry_plan["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|note| note
+                .as_str()
+                .unwrap_or("")
+                .contains("--plan-out was not written")),
+        "{dry_plan}"
+    );
+    assert!(!dry_plan_path.exists(), "dry run writes no plan file");
+    let count_before = mock.count();
+
+    // Live plan → wrong confirm refusal → confirmed apply → undo over IPC.
+    mock.set_content(
+        &serde_json::json!({
+            "moves": [{
+                "from": "note.txt",
+                "to": "docs/note.txt",
+                "reason": "text document"
+            }]
+        })
+        .to_string(),
+    );
+    let plan_path = work.join("plan.json");
+    let planned = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "organize",
+            "plan",
+            path_str(&root),
+            "--plan-out",
+            path_str(&plan_path),
+        ],
+        "daemon ai organize plan",
+    );
+    assert_eq!(planned["sent"], true, "{planned}");
+    assert_eq!(planned["moves_proposed"], 1);
+    assert_eq!(mock.count(), count_before + 1);
+    assert!(plan_path.is_file(), "plan file written from daemon reply");
+    let plan_id = planned["plan"]["plan_id"]
+        .as_str()
+        .expect("plan id")
+        .to_string();
+    assert!(
+        root.join("note.txt").is_file() && !root.join("docs/note.txt").exists(),
+        "planning never moves files"
+    );
+
+    let wrong = run_in(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "organize",
+            "apply",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            "0000000000000000",
+        ],
+    );
+    assert!(!wrong.status.success(), "wrong confirm must fail");
+    assert!(
+        stderr(&wrong).contains("confirmation does not match"),
+        "stderr: {}",
+        stderr(&wrong)
+    );
+    assert!(
+        root.join("note.txt").is_file(),
+        "refusal leaves files untouched"
+    );
+
+    let applied = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "organize",
+            "apply",
+            "--plan",
+            path_str(&plan_path),
+            "--confirm",
+            &plan_id,
+        ],
+        "daemon ai organize apply",
+    );
+    assert_eq!(applied["status"], "applied", "{applied}");
+    assert!(applied["backup_seq"].as_u64().is_some(), "{applied}");
+    assert!(
+        root.join("docs/note.txt").is_file() && !root.join("note.txt").exists(),
+        "apply performs the same-root move"
+    );
+
+    let undone = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "organize",
+            "undo",
+            "--plan",
+            path_str(&plan_path),
+        ],
+        "daemon ai organize undo",
+    );
+    assert_eq!(undone["status"], "undone", "{undone}");
+    assert!(
+        root.join("note.txt").is_file() && !root.join("docs/note.txt").exists(),
+        "undo reverses the journaled move"
+    );
+}

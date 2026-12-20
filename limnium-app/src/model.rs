@@ -10,11 +10,15 @@ use std::fmt::Write as _;
 
 use limnium_cli::config::{CloudSyncSchedule, DaemonConfig};
 use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
+use limnium_core::ai::{AiDuplicateReviewReport, AiTestReport};
 use limnium_core::cost::StorageClass;
 use limnium_core::dropbox::DropboxTransport;
 use limnium_core::duplicates::{DuplicatePolicy, DuplicateReport, SelectedCleanup};
 use limnium_core::gdrive::GoogleDriveTransport;
 use limnium_core::onedrive::OneDriveTransport;
+use limnium_core::organize::{
+    OrganizeApplyReport, OrganizePlan, OrganizePlanReport, OrganizeUndoReport,
+};
 use limnium_core::provider_route::{ProviderEndpoint, ProviderTransport, ProviderUsage};
 use limnium_core::s3::{
     S3CredentialRef, S3Transport, DEFAULT_MAX_ATTEMPTS as S3_DEFAULT_MAX_ATTEMPTS,
@@ -1915,6 +1919,113 @@ impl CleanupFlow {
     }
 }
 
+// ---------------------------------------------------------------------------
+// AI assistant (opt-in, advisory) — daemon IPC request/reply types
+// ---------------------------------------------------------------------------
+
+/// Redacted AI provider configuration reply (`Request::AiConfigGet` /
+/// `Request::AiConfigSet`). `endpoint` is redacted and `api_key_ref` is
+/// the stored credential reference (`env:` / `file:`), never a secret.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)] // mirrors the daemon reply fields
+pub struct AiConfigView {
+    pub endpoint: String,
+    pub model: String,
+    pub api_key_ref: Option<String>,
+    pub max_output_tokens: u32,
+    pub temperature: f64,
+    pub timeout_secs: u64,
+    pub json_mode: bool,
+    pub input_cost_per_million_usd: Option<f64>,
+    pub output_cost_per_million_usd: Option<f64>,
+    pub max_requests_per_call: u32,
+    pub allow_insecure_http: bool,
+    pub configured: bool,
+    pub valid: bool,
+    pub validation_error: Option<String>,
+    pub changed: bool,
+    pub config_path: String,
+}
+
+/// Partial AI config patch (`Request::AiConfigSet`). Omitted fields stay
+/// unchanged; `api_key_ref` accepts only `env:NAME` / `file:PATH`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AiConfigSetRequest {
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+    pub api_key_ref: Option<String>,
+    pub clear_api_key_ref: bool,
+    pub max_output_tokens: Option<u32>,
+    pub timeout_secs: Option<u64>,
+    pub input_cost_per_million_usd: Option<f64>,
+    pub output_cost_per_million_usd: Option<f64>,
+    pub allow_insecure_http: Option<bool>,
+    pub json_mode: Option<bool>,
+    pub max_requests_per_call: Option<u32>,
+    pub temperature: Option<f64>,
+}
+
+/// Advisory duplicate review over a live scan (`Request::AiDuplicates`).
+/// Defaults mirror the CLI/core review defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiDuplicatesRequest {
+    pub paths: Vec<String>,
+    pub min_jaccard: f64,
+    pub chunk_kb: Option<u32>,
+    pub min_file_size: u64,
+    pub max_file_size: Option<u64>,
+    pub extensions: Vec<String>,
+    pub perceptual: bool,
+    pub perceptual_max_distance: u32,
+    pub max_files: Option<usize>,
+    pub max_clusters: usize,
+    pub max_members_per_cluster: usize,
+    pub max_prompt_bytes: usize,
+    pub dry_run: bool,
+}
+
+impl Default for AiDuplicatesRequest {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            min_jaccard: limnium_core::duplicates::DEFAULT_MIN_JACCARD,
+            chunk_kb: None,
+            min_file_size: 0,
+            max_file_size: None,
+            extensions: Vec::new(),
+            perceptual: true,
+            perceptual_max_distance: limnium_core::duplicates::DEFAULT_PERCEPTUAL_DISTANCE,
+            max_files: None,
+            max_clusters: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_CLUSTERS,
+            max_members_per_cluster: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_MEMBERS,
+            max_prompt_bytes: limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_PROMPT_BYTES,
+            dry_run: false,
+        }
+    }
+}
+
+/// Organize plan request (`Request::AiOrganizePlan`). Read-only: never
+/// touches files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AiOrganizePlanRequest {
+    pub root: String,
+    pub max_files: Option<usize>,
+    pub dry_run: bool,
+}
+
+/// Confirmed organize apply request (`Request::AiOrganizeApply`). The
+/// exact plan id must be confirmed; the core revalidates the digest and
+/// every file before moving anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiOrganizeApplyRequest {
+    pub plan: OrganizePlan,
+    pub confirm: Option<String>,
+    pub no_backup: bool,
+    pub tag: Option<String>,
+    pub plan_file: Option<String>,
+}
+
 /// The client seam: live daemon IPC or the labelled offline sample.
 pub trait VaultClient {
     fn status(&self) -> VaultStatus;
@@ -2181,6 +2292,55 @@ pub trait VaultClient {
     /// Persist the scheduled cloud-sync policy (`Request::CloudSyncSchedule`).
     fn set_cloud_sync_schedule(&self, update: &CloudSyncScheduleUpdate) -> Option<Outcome> {
         let _ = update;
+        None
+    }
+    /// Redacted AI provider configuration (`Request::AiConfigGet`).
+    /// `None` when this client cannot reach the daemon.
+    fn ai_config(&self) -> Option<Result<AiConfigView, String>> {
+        None
+    }
+    /// Save a partial AI config patch (`Request::AiConfigSet`).
+    fn save_ai_config(&self, request: &AiConfigSetRequest) -> Option<Result<AiConfigView, String>> {
+        let _ = request;
+        None
+    }
+    /// Connectivity check against the configured model endpoint
+    /// (`Request::AiTest`). `dry_run` previews without sending.
+    fn test_ai(&self, dry_run: bool) -> Option<Result<AiTestReport, String>> {
+        let _ = dry_run;
+        None
+    }
+    /// Advisory duplicate-cluster review over a live scan
+    /// (`Request::AiDuplicates`). Never deletes or moves files.
+    fn ai_review_duplicates(
+        &self,
+        request: &AiDuplicatesRequest,
+    ) -> Option<Result<AiDuplicateReviewReport, String>> {
+        let _ = request;
+        None
+    }
+    /// Inventory + model-proposed organize plan (`Request::AiOrganizePlan`).
+    /// Never touches files.
+    fn ai_organize_plan(
+        &self,
+        request: &AiOrganizePlanRequest,
+    ) -> Option<Result<OrganizePlanReport, String>> {
+        let _ = request;
+        None
+    }
+    /// Apply a confirmed organize plan (`Request::AiOrganizeApply`).
+    /// Requires the exact plan id; backup + journaled moves.
+    fn ai_organize_apply(
+        &self,
+        request: &AiOrganizeApplyRequest,
+    ) -> Option<Result<OrganizeApplyReport, String>> {
+        let _ = request;
+        None
+    }
+    /// Reverse an organize plan's journaled moves
+    /// (`Request::AiOrganizeUndo`).
+    fn ai_organize_undo(&self, plan: &OrganizePlan) -> Option<Result<OrganizeUndoReport, String>> {
+        let _ = plan;
         None
     }
     /// True when this client serves sample data (daemon unreachable).
@@ -2572,6 +2732,49 @@ impl VaultClient for MockClient {
         request: &SpaceCleanupUndoRequest,
     ) -> Option<Result<CleanupUndoReport, String>> {
         let _ = request;
+        None
+    }
+
+    fn ai_config(&self) -> Option<Result<AiConfigView, String>> {
+        None
+    }
+
+    fn save_ai_config(&self, request: &AiConfigSetRequest) -> Option<Result<AiConfigView, String>> {
+        let _ = request;
+        None
+    }
+
+    fn test_ai(&self, dry_run: bool) -> Option<Result<AiTestReport, String>> {
+        let _ = dry_run;
+        None
+    }
+
+    fn ai_review_duplicates(
+        &self,
+        request: &AiDuplicatesRequest,
+    ) -> Option<Result<AiDuplicateReviewReport, String>> {
+        let _ = request;
+        None
+    }
+
+    fn ai_organize_plan(
+        &self,
+        request: &AiOrganizePlanRequest,
+    ) -> Option<Result<OrganizePlanReport, String>> {
+        let _ = request;
+        None
+    }
+
+    fn ai_organize_apply(
+        &self,
+        request: &AiOrganizeApplyRequest,
+    ) -> Option<Result<OrganizeApplyReport, String>> {
+        let _ = request;
+        None
+    }
+
+    fn ai_organize_undo(&self, plan: &OrganizePlan) -> Option<Result<OrganizeUndoReport, String>> {
+        let _ = plan;
         None
     }
 

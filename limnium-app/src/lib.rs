@@ -1,6 +1,7 @@
 //! limnium-app library pieces: the GPUI shell compiles once here and
 //! the binary is a thin shell over it.
 
+pub mod ai_ui;
 pub mod client;
 pub mod diagnostics_ui;
 pub mod drill_ui;

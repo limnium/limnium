@@ -12,14 +12,17 @@ use gpui::{
     SharedString, Timer, Window,
 };
 
+use crate::ai_ui::{
+    self, AiConfigField, AiConfigForm, AiConfigStatus, AiOrganizeField, AiOrganizeFlow,
+};
 use crate::drill_ui::ReportFormat;
 use crate::duplicates_ui::{self, DuplicatesField, DuplicatesForm};
 use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout, truncate_to_width};
 use crate::model::{
-    expand_home, rpo_literal, CleanupFlow, CloudSyncScheduleUpdate, Decisions, DrillRequest,
-    Health, NodeKind, Outcome, Policy, PolicyInfo, Provenance, ProviderField, ProviderForm,
-    ProviderKind, RestoreListing, ReviewCluster, ReviewSummary, Screen, Settings, SnapshotInfo,
-    TreeNode, Variant, VaultClient, VaultStatus, RPO_CHOICES,
+    expand_home, rpo_literal, AiConfigView, CleanupFlow, CloudSyncScheduleUpdate, Decisions,
+    DrillRequest, Health, NodeKind, Outcome, Policy, PolicyInfo, Provenance, ProviderField,
+    ProviderForm, ProviderKind, RestoreListing, ReviewCluster, ReviewSummary, Screen, Settings,
+    SnapshotInfo, TreeNode, Variant, VaultClient, VaultStatus, RPO_CHOICES,
 };
 use crate::onboarding::{
     finish_onboarding, probe_vault, reopen_onboarding, should_show_onboarding, skip_onboarding,
@@ -201,6 +204,20 @@ pub struct LimniumApp {
     duplicates_preview_policy: limnium_core::duplicates::DuplicatePolicy,
     /// Duplicates exact-only safe-cleanup flow.
     duplicates_cleanup: CleanupFlow,
+    /// Advisory AI duplicate review state (read-only; never mutates).
+    ai_dup_report: Option<limnium_core::ai::AiDuplicateReviewReport>,
+    ai_dup_error: Option<String>,
+    /// Settings → AI assistant config card state.
+    ai_config_view: Option<AiConfigView>,
+    ai_config_loaded: bool,
+    ai_config_form: AiConfigForm,
+    ai_config_focus: [FocusHandle; 4],
+    ai_config_error: Option<String>,
+    ai_test_report: Option<limnium_core::ai::AiTestReport>,
+    ai_test_error: Option<String>,
+    /// AI folder organizer flow (plan → exact-id confirm → apply → undo).
+    ai_organize: AiOrganizeFlow,
+    ai_organize_focus: [FocusHandle; 2],
     /// Last restore-drill report (app-local store) + export format (#112).
     drill_report: Option<limnium_core::DrillReport>,
     drill_error: Option<String>,
@@ -272,6 +289,10 @@ impl LimniumApp {
         let space_focus: [FocusHandle; 19] =
             std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let duplicates_focus: [FocusHandle; 8] =
+            std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let ai_config_focus: [FocusHandle; 4] =
+            std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let ai_organize_focus: [FocusHandle; 2] =
             std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let drill_report = crate::drill_ui::load_last_drill(&vault_dir);
         let onboarding = show_onboarding.then(|| OnboardingUi::new(&vault_dir));
@@ -347,6 +368,17 @@ impl LimniumApp {
             duplicates_keeps: BTreeMap::new(),
             duplicates_preview_policy: limnium_core::duplicates::DuplicatePolicy::NewestWins,
             duplicates_cleanup: CleanupFlow::default(),
+            ai_dup_report: None,
+            ai_dup_error: None,
+            ai_config_view: None,
+            ai_config_loaded: false,
+            ai_config_form: AiConfigForm::default(),
+            ai_config_focus,
+            ai_config_error: None,
+            ai_test_report: None,
+            ai_test_error: None,
+            ai_organize: AiOrganizeFlow::default(),
+            ai_organize_focus,
             drill_report,
             drill_error: None,
             drill_format: ReportFormat::Json,
@@ -2478,13 +2510,305 @@ impl LimniumApp {
         if self.space_cleanup.has_state() {
             reclaim_panel = reclaim_panel.child(self.cleanup_flow_panel(CleanupWhich::Space, cx));
         }
-        root.child(reclaim_panel)
+        root = root.child(reclaim_panel);
+        root.child(self.ai_organize_panel(cx))
+    }
+
+    // ----- AI duplicate review + AI organizer panels -------------------
+
+    #[allow(clippy::too_many_lines)]
+    fn ai_duplicate_review_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let offline = self.client.offline();
+        let has_scan = self.duplicates_report.is_some();
+        let mut block = div().flex().flex_col().gap_2();
+        block = block.child(Self::section_label("AI DUPLICATE REVIEW — ADVISORY ONLY"));
+        block = block.child(Self::hint(
+            "Sends cluster metadata (paths, sizes, evidence) to the configured model endpoint — never file contents. Exact clusters stay advisory and feed the confirmed cleanup flow; near/perceptual clusters always require manual review. Nothing is deleted or moved.".to_string(),
+        ));
+        if offline {
+            block = block.child(Self::hint(
+                "Sample data — connect limniumd to ask AI for a duplicate review.".to_string(),
+            ));
+        }
+        let mut actions = div().flex().flex_wrap().items_center().gap_2();
+        if has_scan {
+            actions = actions.child(Self::button(
+                cx,
+                "ai-dups-dry",
+                "Ask AI · dry run",
+                MUTED,
+                FG,
+                |this, _, _, cx| {
+                    this.submit_ai_duplicate_review(true);
+                    cx.notify();
+                },
+            ));
+            actions = actions.child(Self::button(
+                cx,
+                "ai-dups-live",
+                "Ask AI for review (advisory)",
+                ACCENT,
+                BG,
+                |this, _, _, cx| {
+                    this.submit_ai_duplicate_review(false);
+                    cx.notify();
+                },
+            ));
+        } else {
+            actions = actions.child(Self::hint(
+                "Run a duplicates scan first to enable the AI review.".to_string(),
+            ));
+        }
+        block = block.child(actions);
+        if let Some(error) = self.ai_dup_error.clone() {
+            block = block.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("AI duplicate review failed: {error}")),
+            );
+        }
+        if let Some(report) = self.ai_dup_report.clone() {
+            block = block.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(FG_SOFT)
+                    .child(ai_ui::review_headline(&report)),
+            );
+            block = block.child(Self::hint(ai_ui::review_state_line(&report)));
+            if let Some(line) = ai_ui::review_preview_line(&report) {
+                block = block.child(Self::hint(line));
+            }
+            if report.sent {
+                block = block.child(Self::hint(ai_ui::usage_line(
+                    &report.usage,
+                    report.estimated_cost_usd,
+                )));
+            }
+            for suggestion in &report.suggestions {
+                let tone = if ai_ui::trust_requires_review(&suggestion.trust) {
+                    WARN
+                } else {
+                    EXACT
+                };
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .rounded_lg()
+                    .px_4()
+                    .py_3()
+                    .bg(dim(BG, 0.4))
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(Self::chip(
+                                ai_ui::trust_badge_label(&suggestion.trust),
+                                tone,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(FG_SOFT)
+                                    .child(ai_ui::review_suggestion_headline(suggestion)),
+                            ),
+                    );
+                for line in ai_ui::review_suggestion_lines(suggestion, ai_ui::MAX_PATH_LINES) {
+                    card = card.child(div().text_size(px(11.5)).text_color(FG_MUTED).child(line));
+                }
+                block = block.child(card);
+            }
+            for note in &report.notes {
+                block = block.child(Self::hint(note.clone()));
+            }
+        }
+        block.child(Self::hint(
+            "CLI twin: limnium ai duplicates --path <dir> [--dry-run] --json (also over --daemon). Advisory only — review before acting.".to_string(),
+        ))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn ai_organize_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let offline = self.client.offline();
+        let mut panel = Self::panel("AI folder organizer — advisory plan, confirmed apply");
+        panel = panel.child(Self::hint(
+            "Uses the folder in the Live disk scan field above as the root. The model receives only the bounded file inventory (paths, sizes, extensions — never contents). A plan is advisory and moves nothing; apply requires typing the exact plan id, takes a pre-organize vault snapshot by default, moves regular files by same-root rename without overwriting, and journals every move for undo.".to_string(),
+        ));
+        if offline {
+            panel = panel.child(Self::hint(
+                "Sample data — connect limniumd to generate and apply AI organize plans."
+                    .to_string(),
+            ));
+        }
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .gap_2()
+                .child(self.ai_organize_input_field(
+                    cx,
+                    "ai-organize-max-files",
+                    AiOrganizeField::MaxFiles,
+                    130.0,
+                ))
+                .child(Self::button(
+                    cx,
+                    "ai-organize-dry",
+                    "Organize with AI · dry run",
+                    MUTED,
+                    FG,
+                    |this, _, _, cx| {
+                        this.submit_ai_organize_plan(true);
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "ai-organize-plan",
+                    "Organize with AI",
+                    ACCENT,
+                    BG,
+                    |this, _, _, cx| {
+                        this.submit_ai_organize_plan(false);
+                        cx.notify();
+                    },
+                )),
+        );
+        if let Some(error) = self.ai_organize.plan_error.clone() {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("Organize plan failed: {error}")),
+            );
+        }
+        if let Some(report) = self.ai_organize.plan_report.clone() {
+            panel = panel.child(Self::render_text_lines(
+                "AI ORGANIZE PLAN",
+                &ai_ui::organize_plan_report_lines(&report),
+            ));
+        }
+        if let Some(plan) = self.ai_organize.plan().cloned() {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::chip("same-root rename only · never overwrites", OK))
+                    .child(Self::toggle_pill(
+                        cx,
+                        "ai-organize-backup",
+                        "Snapshot folder into vault first (restorable undo)",
+                        self.ai_organize.backup,
+                        |this, _, _, cx| {
+                            this.ai_organize.backup = !this.ai_organize.backup;
+                            cx.notify();
+                        },
+                    )),
+            );
+            panel = panel.child(self.ai_organize_input_field(
+                cx,
+                "ai-organize-confirm",
+                AiOrganizeField::Confirm,
+                320.0,
+            ));
+            let confirmed = self.ai_organize.confirm_matches();
+            let mut actions = div().flex().flex_wrap().items_center().gap_2();
+            if confirmed {
+                actions = actions.child(Self::button(
+                    cx,
+                    "ai-organize-apply",
+                    format!("Apply {} move(s) (confirmed)", plan.moves.len()),
+                    DANGER,
+                    DANGER,
+                    |this, _, _, cx| {
+                        this.submit_ai_organize_apply();
+                        cx.notify();
+                    },
+                ));
+            } else {
+                actions = actions.child(Self::hint(
+                    "Type the exact plan id above to enable Apply.".to_string(),
+                ));
+            }
+            actions = actions.child(Self::button(
+                cx,
+                "ai-organize-undo",
+                "Undo journaled moves",
+                MUTED,
+                FG,
+                |this, _, _, cx| {
+                    this.submit_ai_organize_undo();
+                    cx.notify();
+                },
+            ));
+            actions = actions.child(Self::button(
+                cx,
+                "ai-organize-clear",
+                "Clear plan",
+                MUTED,
+                FG,
+                |this, _, _, cx| {
+                    this.ai_organize.reset_plan_state();
+                    cx.notify();
+                },
+            ));
+            panel = panel.child(actions);
+            if confirmed {
+                let hint = if self.ai_organize.backup {
+                    "Confirmed: apply revalidates the plan digest and every file, takes a pre-organize vault snapshot, then performs same-root renames (no overwrites) and journals each move."
+                } else {
+                    "Confirmed without a vault snapshot: apply revalidates the plan and files and journals each move; undo relies on the journal alone."
+                };
+                panel = panel.child(Self::hint(hint.to_string()));
+            }
+        }
+        if let Some(error) = self.ai_organize.apply_error.clone() {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("Organize apply failed: {error}")),
+            );
+        }
+        if let Some(report) = self.ai_organize.apply_report.clone() {
+            panel = panel.child(Self::render_text_lines(
+                "ORGANIZE APPLY",
+                &ai_ui::organize_apply_report_lines(&report),
+            ));
+        }
+        if let Some(error) = self.ai_organize.undo_error.clone() {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("Organize undo failed: {error}")),
+            );
+        }
+        if let Some(report) = self.ai_organize.undo_report.clone() {
+            panel = panel.child(Self::render_text_lines(
+                "ORGANIZE UNDO",
+                &ai_ui::organize_undo_report_lines(&report),
+            ));
+        }
+        panel.child(Self::hint(
+            "CLI twin: limnium ai organize plan <dir> --plan-out plan.json, limnium ai organize apply --plan plan.json --confirm <plan_id>, limnium ai organize undo --plan plan.json (also over --daemon). AI output is advisory: review before confirming.".to_string(),
+        ))
     }
 
     // ----- live duplicates scan (#96, #111) ----------------------------
 
     fn submit_duplicates_scan(&mut self) {
         self.duplicates_cleanup.reset_plan();
+        self.ai_dup_report = None;
+        self.ai_dup_error = None;
         let home = crate::model::home_dir();
         let request = match self.duplicates_form.build_request(home.as_deref()) {
             Ok(request) => request,
@@ -2511,6 +2835,359 @@ impl LimniumApp {
                     "scan for duplicates",
                 ));
             }
+        }
+    }
+
+    // ----- AI assistant (Settings card, duplicate review, organizer) ---
+
+    fn ensure_ai_config_loaded(&mut self) {
+        if self.ai_config_loaded {
+            return;
+        }
+        self.ai_config_loaded = true;
+        if self.client.offline() {
+            return;
+        }
+        match self.client.ai_config() {
+            Some(Ok(view)) => {
+                self.ai_config_form = AiConfigForm::from_view(&view);
+                self.ai_config_view = Some(view);
+                self.ai_config_error = None;
+            }
+            Some(Err(error)) => {
+                self.ai_config_error = Some(error);
+            }
+            None => {
+                self.ai_config_view = None;
+            }
+        }
+    }
+
+    fn on_ai_config_field_key(
+        &mut self,
+        field: AiConfigField,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        let current = field.get(&self.ai_config_form).to_string();
+        match edit_path_input(
+            &current,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                *field.get_mut(&mut self.ai_config_form) = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                self.submit_ai_config();
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
+        }
+    }
+
+    fn ai_config_input_field(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        field: AiConfigField,
+        width: f32,
+    ) -> Div {
+        let focus = self.ai_config_focus[field.index()].clone();
+        let focus_click = focus.clone();
+        let raw = field.get(&self.ai_config_form);
+        let empty = raw.trim().is_empty();
+        let text = if empty {
+            field.placeholder().to_string()
+        } else {
+            raw.to_string()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(FG_MUTED)
+                    .child(field.label().to_string()),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .track_focus(&focus)
+                    .cursor(CursorStyle::IBeam)
+                    .w(px(width))
+                    .min_h(px(MIN_HIT))
+                    .rounded_lg()
+                    .px_3()
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .bg(BG)
+                    .border_1()
+                    .border_color(BORDER_HI)
+                    .text_color(if empty { FG_FAINT } else { FG })
+                    .focus(|s| s.border_color(ACCENT))
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.focus(&focus_click);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.on_ai_config_field_key(field, event, window, cx);
+                    }))
+                    .child(text),
+            )
+    }
+
+    fn submit_ai_config(&mut self) {
+        let request = match self.ai_config_form.build_request() {
+            Ok(request) => request,
+            Err(error) => {
+                self.ai_config_error = Some(error);
+                return;
+            }
+        };
+        let offline = self.client.offline();
+        match self.client.save_ai_config(&request) {
+            Some(Ok(view)) => {
+                self.ai_config_form = AiConfigForm::from_view(&view);
+                self.ai_config_view = Some(view);
+                self.ai_config_error = None;
+                self.ai_test_report = None;
+                self.ai_test_error = None;
+                self.toast = Some("AI assistant configuration saved".into());
+            }
+            Some(Err(error)) => {
+                self.ai_config_error = Some(error);
+            }
+            None => {
+                self.ai_config_error = Some(ai_ui::unavailable_message(
+                    offline,
+                    "save the AI assistant configuration",
+                ));
+            }
+        }
+    }
+
+    fn run_ai_test(&mut self, dry_run: bool) {
+        let offline = self.client.offline();
+        match self.client.test_ai(dry_run) {
+            Some(Ok(report)) => {
+                self.ai_test_report = Some(report);
+                self.ai_test_error = None;
+            }
+            Some(Err(error)) => {
+                self.ai_test_report = None;
+                self.ai_test_error = Some(error);
+            }
+            None => {
+                self.ai_test_report = None;
+                self.ai_test_error = Some(ai_ui::unavailable_message(
+                    offline,
+                    "test the AI connection",
+                ));
+            }
+        }
+    }
+
+    fn submit_ai_duplicate_review(&mut self, dry_run: bool) {
+        if self.duplicates_report.is_none() {
+            self.ai_dup_report = None;
+            self.ai_dup_error =
+                Some("run a duplicates scan first — the AI review needs a scan result".to_string());
+            return;
+        }
+        let home = crate::model::home_dir();
+        let scan_request = match self.duplicates_form.build_request(home.as_deref()) {
+            Ok(request) => request,
+            Err(error) => {
+                self.ai_dup_report = None;
+                self.ai_dup_error = Some(error);
+                return;
+            }
+        };
+        let request = match ai_ui::build_ai_review_request(&scan_request, dry_run) {
+            Ok(request) => request,
+            Err(error) => {
+                self.ai_dup_report = None;
+                self.ai_dup_error = Some(error);
+                return;
+            }
+        };
+        let offline = self.client.offline();
+        match self.client.ai_review_duplicates(&request) {
+            Some(Ok(report)) => {
+                self.ai_dup_report = Some(report);
+                self.ai_dup_error = None;
+            }
+            Some(Err(error)) => {
+                self.ai_dup_report = None;
+                self.ai_dup_error = Some(error);
+            }
+            None => {
+                self.ai_dup_report = None;
+                self.ai_dup_error = Some(ai_ui::unavailable_message(
+                    offline,
+                    "review duplicates with AI",
+                ));
+            }
+        }
+    }
+
+    fn on_ai_organize_field_key(
+        &mut self,
+        field: AiOrganizeField,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        let current = field.get(&self.ai_organize).to_string();
+        match edit_path_input(
+            &current,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                *field.get_mut(&mut self.ai_organize) = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                if field == AiOrganizeField::MaxFiles {
+                    self.submit_ai_organize_plan(false);
+                    cx.notify();
+                }
+            }
+            PathInputEdit::Ignore => {}
+        }
+    }
+
+    fn ai_organize_input_field(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        field: AiOrganizeField,
+        width: f32,
+    ) -> Div {
+        let focus = self.ai_organize_focus[field.index()].clone();
+        let focus_click = focus.clone();
+        let raw = field.get(&self.ai_organize);
+        let empty = raw.trim().is_empty();
+        let text = if empty {
+            field.placeholder().to_string()
+        } else {
+            raw.to_string()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(FG_MUTED)
+                    .child(field.label().to_string()),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .track_focus(&focus)
+                    .cursor(CursorStyle::IBeam)
+                    .w(px(width))
+                    .min_h(px(MIN_HIT))
+                    .rounded_lg()
+                    .px_3()
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .bg(BG)
+                    .border_1()
+                    .border_color(BORDER_HI)
+                    .text_color(if empty { FG_FAINT } else { FG })
+                    .focus(|s| s.border_color(ACCENT))
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.focus(&focus_click);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.on_ai_organize_field_key(field, event, window, cx);
+                    }))
+                    .child(text),
+            )
+    }
+
+    fn submit_ai_organize_plan(&mut self, dry_run: bool) {
+        let request = match ai_ui::organize_plan_request(
+            &self.space_form.path,
+            &self.ai_organize.max_files,
+            dry_run,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                self.ai_organize.set_plan_error(error);
+                return;
+            }
+        };
+        let offline = self.client.offline();
+        match self.client.ai_organize_plan(&request) {
+            Some(Ok(report)) => self.ai_organize.set_plan_report(report),
+            Some(Err(error)) => self.ai_organize.set_plan_error(error),
+            None => self.ai_organize.set_plan_error(ai_ui::unavailable_message(
+                offline,
+                "generate an organize plan with AI",
+            )),
+        }
+    }
+
+    fn submit_ai_organize_apply(&mut self) {
+        let Some(plan) = self.ai_organize.plan().cloned() else {
+            return;
+        };
+        let no_backup = !self.ai_organize.backup;
+        let request = match ai_ui::organize_apply_request(
+            &plan,
+            &self.ai_organize.confirm_input,
+            no_backup,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                self.ai_organize.set_apply_error(error);
+                return;
+            }
+        };
+        let offline = self.client.offline();
+        match self.client.ai_organize_apply(&request) {
+            Some(Ok(report)) => self.ai_organize.set_apply_report(report),
+            Some(Err(error)) => self.ai_organize.set_apply_error(error),
+            None => self.ai_organize.set_apply_error(ai_ui::unavailable_message(
+                offline,
+                "apply the organize plan",
+            )),
+        }
+    }
+
+    fn submit_ai_organize_undo(&mut self) {
+        let Some(plan) = self.ai_organize.plan().cloned() else {
+            return;
+        };
+        let offline = self.client.offline();
+        match self.client.ai_organize_undo(&plan) {
+            Some(Ok(report)) => self.ai_organize.set_undo_report(report),
+            Some(Err(error)) => self.ai_organize.set_undo_error(error),
+            None => self.ai_organize.set_undo_error(ai_ui::unavailable_message(
+                offline,
+                "undo the organize plan",
+            )),
         }
     }
 
@@ -3083,6 +3760,7 @@ impl LimniumApp {
                 &perceptual,
                 cx,
             ));
+            panel = panel.child(self.ai_duplicate_review_panel(cx));
             panel = panel.child(self.duplicate_cleanup_preview(&report, cx));
             if self.duplicates_cleanup.has_state() {
                 panel = panel.child(self.cleanup_flow_panel(CleanupWhich::Duplicates, cx));
@@ -8628,6 +9306,7 @@ impl LimniumApp {
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> Div {
         self.ensure_diagnostics_loaded();
+        self.ensure_ai_config_loaded();
         let settings = self.client.settings();
         let offline = self.client.offline();
         let mut root = div().flex().flex_col().gap_4();
@@ -8673,6 +9352,7 @@ impl LimniumApp {
         .child(self.settings_language_card(cx))
         .child(self.settings_provider_setup_card(cx))
         .child(self.settings_alerts_card(cx))
+        .child(self.settings_ai_card(cx))
         .child(Self::settings_updates_card(cx))
         .child(self.settings_keys_card())
         .child(self.settings_diagnostics_card(cx))
@@ -10508,6 +11188,154 @@ impl LimniumApp {
             }
         }
         row
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn settings_ai_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let offline = self.client.offline();
+        let status = AiConfigStatus::from_view(self.ai_config_view.as_ref(), offline);
+        let tone = match status {
+            AiConfigStatus::Configured => OK,
+            AiConfigStatus::NotConfigured => FG_MUTED,
+            AiConfigStatus::Invalid | AiConfigStatus::Offline | AiConfigStatus::Unavailable => WARN,
+        };
+        let mut card = Self::panel("AI assistant");
+        card = card.child(Self::hint(
+            "Opt-in, advisory, air-gapped by default: nothing leaves this machine until an endpoint is configured and a request is sent. Credentials are stored as references only (env:VAR or file:PATH) — raw secrets are refused and never displayed. There is no raw secret field.".to_string(),
+        ));
+        card = card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Self::chip(status.label(), tone)),
+        );
+        if let Some(view) = self.ai_config_view.clone() {
+            for line in ai_ui::config_detail_lines(&view) {
+                card = card.child(Self::hint(line));
+            }
+            if let Some(error) = ai_ui::config_validation_line(&view) {
+                card = card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(WARN)
+                        .child(format!("not valid yet: {error}")),
+                );
+            }
+        }
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_end()
+                        .gap_2()
+                        .child(self.ai_config_input_field(
+                            cx,
+                            "ai-config-endpoint",
+                            AiConfigField::Endpoint,
+                            320.0,
+                        ))
+                        .child(self.ai_config_input_field(
+                            cx,
+                            "ai-config-model",
+                            AiConfigField::Model,
+                            150.0,
+                        ))
+                        .child(self.ai_config_input_field(
+                            cx,
+                            "ai-config-key-ref",
+                            AiConfigField::KeyRef,
+                            270.0,
+                        ))
+                        .child(self.ai_config_input_field(
+                            cx,
+                            "ai-config-max-tokens",
+                            AiConfigField::MaxOutputTokens,
+                            110.0,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(Self::toggle_pill(
+                            cx,
+                            "ai-config-json-mode",
+                            "JSON mode (structured calls)",
+                            self.ai_config_form.json_mode,
+                            |this, _, _, cx| {
+                                this.ai_config_form.json_mode = !this.ai_config_form.json_mode;
+                                cx.notify();
+                            },
+                        ))
+                        .child(Self::button(
+                            cx,
+                            "ai-config-save",
+                            "Save AI settings",
+                            ACCENT,
+                            BG,
+                            |this, _, _, cx| {
+                                this.submit_ai_config();
+                                cx.notify();
+                            },
+                        ))
+                        .child(Self::button(
+                            cx,
+                            "ai-config-test-dry",
+                            "Test · dry run",
+                            MUTED,
+                            FG,
+                            |this, _, _, cx| {
+                                this.run_ai_test(true);
+                                cx.notify();
+                            },
+                        ))
+                        .child(Self::button(
+                            cx,
+                            "ai-config-test-live",
+                            "Test connection",
+                            MUTED,
+                            FG,
+                            |this, _, _, cx| {
+                                this.run_ai_test(false);
+                                cx.notify();
+                            },
+                        )),
+                ),
+        );
+        if let Some(error) = self.ai_config_error.clone() {
+            card = card.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("AI config failed: {error}")),
+            );
+        }
+        if let Some(error) = self.ai_test_error.clone() {
+            card = card.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("AI connection test failed: {error}")),
+            );
+        }
+        if let Some(report) = self.ai_test_report.clone() {
+            card = card.child(Self::render_text_lines(
+                "AI CONNECTION TEST",
+                &ai_ui::test_report_lines(&report),
+            ));
+        }
+        card.child(Self::hint(
+            "Dry run sends nothing and resolves no credential. Test connection sends one tiny JSON request and may cost tokens; usage and estimated cost are reported when the endpoint and price table provide them. CLI twin: limnium ai config / limnium ai test (also over --daemon).".to_string(),
+        ))
     }
 
     #[allow(clippy::too_many_lines)]

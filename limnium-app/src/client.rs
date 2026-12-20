@@ -11,8 +11,9 @@ use limnium_cli::ipc::{self, Request};
 use limnium_core::{AnalyzeReport, FileNode, FileVersion, SnapshotEntry};
 
 use crate::model::{
-    policy_info_from_value, providers_view_from_value, schedule_info, CleanupUndoReport,
-    CloudSyncScheduleUpdate, Costs, DrillRequest, DuplicatesCleanupOutcome,
+    policy_info_from_value, providers_view_from_value, schedule_info, AiConfigSetRequest,
+    AiConfigView, AiDuplicatesRequest, AiOrganizeApplyRequest, AiOrganizePlanRequest,
+    CleanupUndoReport, CloudSyncScheduleUpdate, Costs, DrillRequest, DuplicatesCleanupOutcome,
     DuplicatesCleanupPlanRequest, DuplicatesScanRequest, Evidence, MockClient, NotificationView,
     Outcome, Policy, PolicyInfo, Provenance, ProvidersView, ReclaimRequest, RestoreListing,
     ReviewCluster, ReviewSummary, ScheduleInfo, Settings, SpaceCleanupExecuteRequest,
@@ -1266,6 +1267,111 @@ impl VaultClient for DaemonClient {
             }
         }
     }
+
+    fn ai_config(&self) -> Option<Result<AiConfigView, String>> {
+        let value = self.request_value(&Request::AiConfigGet)?;
+        Some(value.and_then(|value| {
+            serde_json::from_value::<AiConfigView>(value)
+                .map_err(|error| format!("malformed AI config reply: {error}"))
+        }))
+    }
+
+    fn save_ai_config(&self, request: &AiConfigSetRequest) -> Option<Result<AiConfigView, String>> {
+        let value = self.request_value(&Request::AiConfigSet {
+            endpoint: request.endpoint.clone(),
+            model: request.model.clone(),
+            api_key_ref: request.api_key_ref.clone(),
+            clear_api_key_ref: request.clear_api_key_ref,
+            max_output_tokens: request.max_output_tokens,
+            timeout_secs: request.timeout_secs,
+            input_cost_per_million_usd: request.input_cost_per_million_usd,
+            output_cost_per_million_usd: request.output_cost_per_million_usd,
+            allow_insecure_http: request.allow_insecure_http,
+            json_mode: request.json_mode,
+            max_requests_per_call: request.max_requests_per_call,
+            temperature: request.temperature,
+        })?;
+        Some(value.and_then(|value| {
+            serde_json::from_value::<AiConfigView>(value)
+                .map_err(|error| format!("malformed AI config reply: {error}"))
+        }))
+    }
+
+    fn test_ai(&self, dry_run: bool) -> Option<Result<limnium_core::ai::AiTestReport, String>> {
+        let value = self.request_value(&Request::AiTest { dry_run })?;
+        Some(value.and_then(|value| {
+            serde_json::from_value::<limnium_core::ai::AiTestReport>(value)
+                .map_err(|error| format!("malformed AI test reply: {error}"))
+        }))
+    }
+
+    fn ai_review_duplicates(
+        &self,
+        request: &AiDuplicatesRequest,
+    ) -> Option<Result<limnium_core::ai::AiDuplicateReviewReport, String>> {
+        let value = self.request_value(&Request::AiDuplicates {
+            paths: request.paths.clone(),
+            min_jaccard: request.min_jaccard,
+            chunk_kb: request.chunk_kb,
+            min_file_size: request.min_file_size,
+            max_file_size: request.max_file_size,
+            extensions: request.extensions.clone(),
+            perceptual: request.perceptual,
+            perceptual_max_distance: request.perceptual_max_distance,
+            max_files: request.max_files,
+            max_clusters: request.max_clusters,
+            max_members_per_cluster: request.max_members_per_cluster,
+            max_prompt_bytes: request.max_prompt_bytes,
+            dry_run: request.dry_run,
+        })?;
+        Some(value.and_then(|value| {
+            serde_json::from_value::<limnium_core::ai::AiDuplicateReviewReport>(value)
+                .map_err(|error| format!("malformed AI duplicate review reply: {error}"))
+        }))
+    }
+
+    fn ai_organize_plan(
+        &self,
+        request: &AiOrganizePlanRequest,
+    ) -> Option<Result<limnium_core::organize::OrganizePlanReport, String>> {
+        let value = self.request_value(&Request::AiOrganizePlan {
+            root: request.root.clone(),
+            max_files: request.max_files,
+            dry_run: request.dry_run,
+        })?;
+        Some(value.and_then(|value| {
+            serde_json::from_value::<limnium_core::organize::OrganizePlanReport>(value)
+                .map_err(|error| format!("malformed AI organize plan reply: {error}"))
+        }))
+    }
+
+    fn ai_organize_apply(
+        &self,
+        request: &AiOrganizeApplyRequest,
+    ) -> Option<Result<limnium_core::organize::OrganizeApplyReport, String>> {
+        let value = self.request_value(&Request::AiOrganizeApply {
+            plan: request.plan.clone(),
+            confirm: request.confirm.clone(),
+            no_backup: request.no_backup,
+            tag: request.tag.clone(),
+            plan_file: request.plan_file.clone(),
+        })?;
+        Some(value.and_then(|value| {
+            serde_json::from_value::<limnium_core::organize::OrganizeApplyReport>(value)
+                .map_err(|error| format!("malformed AI organize apply reply: {error}"))
+        }))
+    }
+
+    fn ai_organize_undo(
+        &self,
+        plan: &limnium_core::organize::OrganizePlan,
+    ) -> Option<Result<limnium_core::organize::OrganizeUndoReport, String>> {
+        let value = self.request_value(&Request::AiOrganizeUndo { plan: plan.clone() })?;
+        Some(value.and_then(|value| {
+            serde_json::from_value::<limnium_core::organize::OrganizeUndoReport>(value)
+                .map_err(|error| format!("malformed AI organize undo reply: {error}"))
+        }))
+    }
 }
 
 /// The default vault directory: `$LIMNIUM_VAULT` or `~/.limnium/vault`.
@@ -1379,5 +1485,54 @@ mod tests {
             "offline sample client is labelled offline"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_sample_client_reports_ai_unavailable() {
+        let client = MockClient;
+        assert!(client.ai_config().is_none(), "sample data has no AI config");
+        assert!(
+            client
+                .save_ai_config(&AiConfigSetRequest::default())
+                .is_none(),
+            "sample data cannot save AI config"
+        );
+        assert!(client.test_ai(true).is_none(), "sample data cannot test AI");
+        assert!(
+            client
+                .ai_review_duplicates(&AiDuplicatesRequest::default())
+                .is_none(),
+            "sample data cannot run AI review"
+        );
+        assert!(
+            client
+                .ai_organize_plan(&AiOrganizePlanRequest::default())
+                .is_none(),
+            "sample data cannot plan organize"
+        );
+        let plan = limnium_core::organize::OrganizePlan {
+            schema: limnium_core::organize::ORGANIZE_PLAN_SCHEMA,
+            plan_id: "0123456789abcdef".to_string(),
+            root: "/tmp/root".to_string(),
+            moves: Vec::new(),
+            total_files: 0,
+            notes: Vec::new(),
+        };
+        assert!(
+            client
+                .ai_organize_apply(&AiOrganizeApplyRequest {
+                    plan: plan.clone(),
+                    confirm: Some(plan.plan_id.clone()),
+                    no_backup: false,
+                    tag: None,
+                    plan_file: None,
+                })
+                .is_none(),
+            "sample data cannot apply organize"
+        );
+        assert!(
+            client.ai_organize_undo(&plan).is_none(),
+            "sample data cannot undo organize"
+        );
     }
 }
