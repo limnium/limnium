@@ -1298,8 +1298,18 @@ enum AiAction {
     /// Advisory duplicate-cluster review with the configured model (never deletes or moves files).
     Duplicates {
         /// Live directory to scan (repeatable; symlinks are never followed).
-        #[arg(long = "path", value_name = "DIR", required = true)]
+        #[arg(long = "path", value_name = "DIR")]
         paths: Vec<PathBuf>,
+        /// Analyze vault snapshots (all, or the --seq set) instead of live paths.
+        #[arg(long)]
+        from_snapshots: bool,
+        /// Also include vault snapshot files (cross live + snapshot clusters).
+        #[arg(long)]
+        include_snapshots: bool,
+        /// Snapshot sequence numbers (default: all snapshots when snapshots
+        /// are scanned).
+        #[arg(long = "seq")]
+        seqs: Vec<u64>,
         /// Ignore files below this size (e.g. `4KB`).
         #[arg(long = "min-size")]
         min_size: Option<String>,
@@ -4269,15 +4279,24 @@ fn ai_daemon_request(action: &AiAction) -> Result<Request, String> {
         }),
         AiAction::Duplicates {
             paths,
+            from_snapshots,
+            include_snapshots,
+            seqs,
             min_size,
             no_perceptual,
             max_clusters,
             dry_run,
             review_out: _,
         } => {
-            if paths.is_empty() {
+            let scan_vault = *from_snapshots || *include_snapshots || !seqs.is_empty();
+            if *from_snapshots && !*include_snapshots && !paths.is_empty() {
                 return Err(error_line(
-                    "ai duplicates requires at least one --path <dir>",
+                    "--from-snapshots scans snapshots instead of live paths; drop --path or add --include-snapshots",
+                ));
+            }
+            if paths.is_empty() && !scan_vault {
+                return Err(error_line(
+                    "ai duplicates requires at least one --path <dir> or --from-snapshots",
                 ));
             }
             let min_file_size = min_size
@@ -4291,6 +4310,9 @@ fn ai_daemon_request(action: &AiAction) -> Result<Request, String> {
                     .iter()
                     .map(|path| path.to_string_lossy().to_string())
                     .collect(),
+                from_snapshots: *from_snapshots,
+                include_snapshots: *include_snapshots,
+                seqs: seqs.clone(),
                 min_jaccard: limnium_core::duplicates::DEFAULT_MIN_JACCARD,
                 chunk_kb: None,
                 min_file_size,
@@ -7860,6 +7882,9 @@ fn ai_cmd(vault_dir: &Path, identity: Option<&Path>, action: AiAction) -> CmdRes
         ),
         AiAction::Duplicates {
             paths,
+            from_snapshots,
+            include_snapshots,
+            seqs,
             min_size,
             no_perceptual,
             max_clusters,
@@ -7867,7 +7892,11 @@ fn ai_cmd(vault_dir: &Path, identity: Option<&Path>, action: AiAction) -> CmdRes
             review_out,
         } => ai_duplicates_cmd(
             vault_dir,
+            identity,
             &paths,
+            from_snapshots,
+            include_snapshots,
+            &seqs,
             min_size.as_deref(),
             no_perceptual,
             max_clusters,
@@ -7911,19 +7940,35 @@ fn ai_ask_cmd(
     to_json(report)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn ai_duplicates_cmd(
     vault_dir: &Path,
+    identity: Option<&Path>,
     paths: &[PathBuf],
+    from_snapshots: bool,
+    include_snapshots: bool,
+    seqs: &[u64],
     min_size: Option<&str>,
     no_perceptual: bool,
     max_clusters: Option<usize>,
     dry_run: bool,
     review_out: Option<&Path>,
 ) -> CmdResult {
-    if paths.is_empty() {
+    let live_paths: Vec<PathBuf> = if from_snapshots && !include_snapshots {
+        Vec::new()
+    } else {
+        paths.to_vec()
+    };
+    let scan_vault = from_snapshots || include_snapshots || !seqs.is_empty();
+    if from_snapshots && !include_snapshots && !paths.is_empty() {
         return Err(limnium_core::VaultError::InvalidInput(
-            "ai duplicates requires at least one --path <dir>".to_string(),
+            "--from-snapshots scans snapshots instead of live paths; drop --path or add --include-snapshots"
+                .to_string(),
+        ));
+    }
+    if live_paths.is_empty() && !scan_vault {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "ai duplicates requires at least one --path <dir> or --from-snapshots".to_string(),
         ));
     }
     let min_file_size = min_size
@@ -7935,7 +7980,13 @@ fn ai_duplicates_cmd(
         perceptual: !no_perceptual,
         ..limnium_core::duplicates::DuplicateOptions::default()
     };
-    let report = limnium_core::duplicates::scan_live_duplicates(paths, &opts)?;
+    let report = if scan_vault {
+        with_existing_vault(vault_dir, false, identity, |vault| {
+            limnium_core::duplicates::scan_duplicates(Some(&*vault), &live_paths, seqs, &opts)
+        })?
+    } else {
+        limnium_core::duplicates::scan_duplicates(None, &live_paths, &[], &opts)?
+    };
     let config = limnium_core::ai::AiConfig::load(vault_dir)?;
     let review_opts = limnium_core::ai::AiDuplicateReviewOptions {
         max_clusters: max_clusters.unwrap_or(limnium_core::ai::DEFAULT_DUPLICATE_REVIEW_CLUSTERS),

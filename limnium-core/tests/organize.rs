@@ -219,6 +219,17 @@ fn plan_build_is_strict_sorted_and_canonical() {
         "hex plan id"
     );
     assert_eq!(plan.plan_id, organize_plan_digest(&plan).expect("digest"));
+    for item in &plan.moves {
+        let expected = limnium_core::organize::file_sha256(&root.join(&item.from))
+            .expect("source fingerprint");
+        assert_eq!(
+            item.source_sha256.as_deref(),
+            Some(expected.as_str()),
+            "source content fingerprint recorded at plan time for {}",
+            item.from
+        );
+        assert_eq!(expected.len(), 64, "SHA-256 hex digest length");
+    }
 
     // Deterministic plan id: identical response -> identical id.
     let again = build_organize_plan(&root, &inventory, &response).expect("again");
@@ -257,6 +268,12 @@ fn plan_build_is_strict_sorted_and_canonical() {
         verify_organize_plan(&tampered_id).is_err(),
         "wrong plan id rejected"
     );
+
+    // The recorded content fingerprint is part of the digest.
+    let mut tampered_hash = plan.clone();
+    tampered_hash.moves[0].source_sha256 = Some("0".repeat(64));
+    let err = verify_organize_plan(&tampered_hash).expect_err("tampered fingerprint");
+    assert!(err.to_string().contains("integrity check failed"), "{err}");
 
     let mut tampered_root = plan.clone();
     tampered_root.root = format!("{}x", plan.root);
@@ -355,6 +372,7 @@ fn plan_build_rejects_unsafe_invalid_and_ambiguous_moves() {
         from: "a.txt".to_string(),
         to: "a.txt".to_string(),
         reason: "r".to_string(),
+        source_sha256: None,
     }];
     assert!(
         validate_move_set(&statically_bad).is_err(),
@@ -748,6 +766,90 @@ fn apply_refuses_drift_tampering_and_unsafe_states() {
     )
     .expect_err("root gone");
     assert!(err.to_string().contains("organize root"), "{err}");
+}
+
+#[test]
+fn apply_refuses_changed_source_content_and_accepts_legacy_plans_without_fingerprint() {
+    let work = Work::new("content-hash");
+    let journal_dir = work.join("vault");
+
+    // Unchanged content passes; modified content is refused before any move.
+    let root = work.join("root");
+    write(&root.join("a.txt"), b"alpha");
+    write(&root.join("b.txt"), b"beta");
+    let plan = plan_for(&root, &[("a.txt", "archive/a.txt")]);
+    assert!(
+        plan.moves[0].source_sha256.is_some(),
+        "plan records the source fingerprint"
+    );
+    write(&root.join("a.txt"), b"alpha modified after the plan");
+    let err = apply_organize_plan(
+        &plan,
+        None,
+        &apply_options(&journal_dir, Some(&plan.plan_id), true),
+    )
+    .expect_err("modified source must be refused");
+    let message = err.to_string();
+    assert!(
+        message.contains("content changed") && message.contains("fingerprint"),
+        "{message}"
+    );
+    assert!(root.join("a.txt").is_file(), "refusal moved nothing");
+    assert!(
+        !root.join("archive/a.txt").exists(),
+        "no destination created on refusal"
+    );
+    assert!(
+        !organize_journal_path(&journal_dir, &plan.plan_id).exists(),
+        "no journal written on refusal"
+    );
+    // Restoring the original content lets the same plan apply.
+    write(&root.join("a.txt"), b"alpha");
+    let applied = apply_organize_plan(
+        &plan,
+        None,
+        &apply_options(&journal_dir, Some(&plan.plan_id), true),
+    )
+    .expect("unchanged content applies");
+    assert_eq!(applied.status, OrganizeApplyStatus::Applied);
+    assert_eq!(
+        fs::read(root.join("archive/a.txt")).expect("moved"),
+        b"alpha"
+    );
+
+    // Older plans without fingerprints deserialize (serde default) and keep
+    // the existence/type/absence checks only.
+    let legacy_root = work.join("legacy");
+    write(&legacy_root.join("b.txt"), b"beta");
+    let mut legacy = plan_for(&legacy_root, &[("b.txt", "archive/b.txt")]);
+    for item in &mut legacy.moves {
+        item.source_sha256 = None;
+    }
+    legacy.plan_id = organize_plan_digest(&legacy).expect("legacy digest");
+    let legacy_json = serde_json::to_string_pretty(&legacy).expect("serialize legacy plan");
+    assert!(
+        !legacy_json.contains("source_sha256"),
+        "None fingerprints serialize omitted: {legacy_json}"
+    );
+    let parsed: OrganizePlan = serde_json::from_str(&legacy_json).expect("legacy plan loads");
+    assert_eq!(parsed, legacy);
+    assert!(
+        verify_organize_plan(&parsed).is_ok(),
+        "legacy digest verifies"
+    );
+    write(&legacy_root.join("b.txt"), b"changed after a legacy plan");
+    let legacy_journal = work.join("legacy-vault");
+    let legacy_applied = apply_organize_plan(
+        &parsed,
+        None,
+        &apply_options(&legacy_journal, Some(&parsed.plan_id), true),
+    )
+    .expect("legacy plan applies with metadata checks");
+    assert_eq!(legacy_applied.status, OrganizeApplyStatus::Applied);
+    assert_eq!(
+        fs::read(legacy_root.join("archive/b.txt")).expect("legacy moved"),
+        b"changed after a legacy plan"
+    );
 }
 
 #[test]

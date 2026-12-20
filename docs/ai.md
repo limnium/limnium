@@ -164,11 +164,17 @@ limnium ai ask "what is unusually large?" --path ~/Downloads --dry-run
 limnium ai ask "how many snapshots do I have?" --context --json
 ```
 
-### `limnium ai duplicates --path DIR [--min-size S] [--no-perceptual] [--max-clusters N] [--dry-run] [--json] [--review-out FILE]`
+### `limnium ai duplicates [--path DIR]... [--from-snapshots] [--include-snapshots] [--seq N]... [--min-size S] [--no-perceptual] [--max-clusters N] [--dry-run] [--json] [--review-out FILE]`
 
-Runs the existing read-only `scan_live_duplicates` scanner (same
-chunker/perceptual code as `limnium duplicates scan`), then sends a
-compact per-cluster digest to the model. **What is sent:** cluster `id`,
+Runs the existing read-only `scan_duplicates` scanner (same chunker/perceptual
+code and snapshot flags as `limnium duplicates scan`): live `--path` folders,
+vault snapshots (`--from-snapshots`, all snapshots or the `--seq` set), or
+live folders plus snapshots (`--include-snapshots`; a non-empty `--seq` also
+enables snapshot scanning). Pass at least one `--path` or `--from-snapshots`;
+`--from-snapshots` without `--include-snapshots` refuses live paths. Snapshot
+members are immutable — they are never cleanup candidates — and suggestions
+over snapshot clusters are advisory only. The review then sends a compact
+per-cluster digest to the model. **What is sent:** cluster `id`,
 `kind` (`exact`/`near`/`perceptual`), `evidence`, `suggested_policy`,
 `policy_reason`, `suggested_keep`, `member_count`, `members_truncated`,
 and per-member `path`, `size`, `modified_ms`, `origin` — up to 8 members
@@ -202,6 +208,8 @@ run), and `suggestions`.
 limnium ai duplicates --path ~/Pictures --dry-run --json
 limnium ai duplicates --path ~/Pictures --max-clusters 10 \
   --review-out ~/ai-duplicates-review.json --json
+limnium ai duplicates --from-snapshots --seq 3 --dry-run --json
+limnium ai duplicates --path ~/Pictures --include-snapshots --json
 ```
 
 ### Folder organizer
@@ -224,8 +232,9 @@ limnium ai organize undo --plan ~/organize-plan.json --json
 (metadata only: `path`, `size`, `extension`), capped at `--max-files`
 (default 500, max 5000) with `truncated: true`. Symlinks are never
 followed (counted and skipped), special files are skipped, unreadable
-dirs are reported in `errors`, and non-UTF-8 names are skipped. No file
-contents are read or sent. The prompt (`ORGANIZE_SYSTEM_PROMPT`) asks
+dirs are reported in `errors`, and non-UTF-8 names are skipped. The
+inventory walk reads metadata only and no file contents are sent to the
+model. The prompt (`ORGANIZE_SYSTEM_PROMPT`) asks
 for strict JSON:
 
 ```json
@@ -240,16 +249,26 @@ differ from `from`, must not equal any other source path, must not
 already exist (inventory **and** on disk), must not duplicate another
 `to`, and must not nest under another destination. Every existing
 ancestor of a destination must be a real directory (a symlink ancestor
-is refused). Moves are sorted by `from`. `plan_id` is the first 16 hex
+is refused). Moves are sorted by `from`. At plan time each proposed
+move records the source file's SHA-256 content fingerprint as
+`source_sha256` (streamed; the bytes are read locally and the
+fingerprint is **never sent to the model**). Older plans without
+`source_sha256` still load (serde default; the field is omitted when
+absent). `plan_id` is the first 16 hex
 characters of SHA-256 over the canonical serialized plan (schema +
-canonical root path + sorted moves with reasons); changing anything in
-the plan changes the id. Invalid model responses are rejected with
+canonical root path + sorted moves with reasons and recorded source
+fingerprints); changing anything in the plan — including a fingerprint —
+changes the id. Invalid model responses are rejected with
 clear errors and never partially applied.
 
 **Apply.** `--confirm <plan_id>` must match exactly; the core recomputes
 the digest and rejects tampered plans. Filesystem state is revalidated
 (root exists and is canonical, every source still a regular non-symlink
-file, every destination absent, no symlink ancestors). By default a
+file, every recorded `source_sha256` still matches a fresh SHA-256 of
+the source — a modified source is refused with a fingerprint mismatch —
+and every destination absent, no symlink ancestors). Older plans without
+a recorded fingerprint keep the existence/type/absence checks only. By
+default a
 **pre-organize vault snapshot** of the root is created first (recorded
 as `backup_seq`); if no vault is available the apply refuses before
 moving anything. `--no-backup` skips the snapshot with a warning note
@@ -297,7 +316,7 @@ endpoint, credential references only, no secret values in errors).
 | `ai-config-set` | Partial config patch (endpoint, model, `api_key_ref`, `clear_api_key_ref`, max output tokens, timeout, prices, insecure-http flag, JSON mode, request budget, temperature). Only `env:NAME` / `file:PATH` references are accepted; raw secrets are refused before saving; validation uses the core `AiConfig` rules |
 | `ai-test` | `AiTest { dry_run }` — connectivity check or redacted preview; dry run sends nothing and resolves no credential |
 | `ai-ask` | `AiAsk { question, include_vault, path, dry_run }` — read-only Q&A over deterministic vault/space metadata (never file contents) |
-| `ai-duplicates` | `AiDuplicates { paths, filters/options, max_clusters, max_members_per_cluster, max_prompt_bytes, dry_run }` — live scan + advisory model review; returns the validated review report, never deletes or moves files |
+| `ai-duplicates` | `AiDuplicates { paths, from_snapshots, include_snapshots, seqs, filters/options, max_clusters, max_members_per_cluster, max_prompt_bytes, dry_run }` — live and/or vault snapshot scan (same flags as `duplicates scan`) + advisory model review; returns the validated review report, never deletes or moves files; snapshot members stay immutable |
 | `ai-organize-plan` | `AiOrganizePlan { root, max_files, dry_run }` — bounded metadata inventory + model call; returns the validated plan report (`plan` is nested and stateless JSON) and touches no files |
 | `ai-organize-apply` | `AiOrganizeApply { plan, confirm, no_backup, tag, plan_file }` — core revalidates the plan digest and filesystem, requires `confirm == plan.plan_id`, takes a pre-organize vault snapshot by default, journals every move, and returns the apply report |
 | `ai-organize-undo` | `AiOrganizeUndo { plan }` — reverses the journaled moves and removes only empty directories the plan created |
@@ -316,19 +335,30 @@ The GPUI app is a client of the same daemon IPC:
   (sends nothing) and a live Test connection. Status shows
   configured/configured-but-invalid/not configured/offline/unavailable;
   the redacted endpoint, reference, token usage, and estimated cost are
-  displayed.
+  displayed. Below the config card is a **read-only Q&A panel**:
+  question input, optional include-vault-context toggle (metadata
+  only — never file contents), optional live path for a bounded
+  space-scan summary, **Ask AI · dry run** (redacted preview, sends
+  nothing) and **Ask AI** buttons, a bounded answer rendering, usage
+  and estimated cost, preview/context digest lines, and an
+  offline/unavailable message. It never mutates anything and uses the
+  same `Request::AiAsk` IPC as `limnium ai ask`.
 * **Review → duplicates** — after a scan, **Ask AI for review
   (advisory)** (or dry run) sends `ai-duplicates` over the same scan
-  form's live-path filters and renders each suggestion with a Trust-law
+  form's filters — live folders and/or vault snapshot settings
+  (`from snapshots`, `include snapshots`, snapshot ids), including
+  snapshot-only scans — and renders each suggestion with a Trust-law
   badge (`EXACT · advisory` vs `REVIEW REQUIRED · advisory`), bounded
-  keep/delete lists, confidence, usage/cost, and notes. Nothing is
-  deleted or moved.
+  keep/delete lists, confidence, usage/cost, and notes. Snapshot
+  members are immutable and nothing is deleted or moved.
 * **Explorer → Live disk → AI folder organizer** — uses the live scan
   folder as the root, offers a dry run and **Organize with AI** plan
   generation, shows the bounded plan summary (move count, `from → to`
   rows, journal/undo notes), and gates **Apply** on typing the exact
   plan id. A toggle keeps the pre-organize vault snapshot on by default;
-  **Undo journaled moves** runs `ai-organize-undo`. Offline/sample data
+  plans record per-move source SHA-256 fingerprints (re-checked at
+  apply, with legacy fingerprint-less plans still accepted); **Undo
+  journaled moves** runs `ai-organize-undo`. Offline/sample data
   is labelled unavailable and no sample plan is fabricated.
 
 ## Cost and token honesty
@@ -352,30 +382,32 @@ The GPUI app is a client of the same daemon IPC:
 ## Residual gaps (honest)
 
 * No streaming, conversation history, or multi-request tool loops;
-  one prompt in, one structured answer out.
-* No GUI Q&A panel yet: `ai ask` is available from the CLI (direct or
-  `--daemon`) and over IPC (`ai-ask`).
-* The GUI duplicate review rescans live paths from the scan form; a
-  snapshot-only scan cannot be sent to the AI review.
+  one prompt in, one structured answer out. The GUI Q&A panel shows one
+  bounded answer (4000 characters on screen) and keeps no history.
 * Duplicate review is single-shot over at most `--max-clusters` and
   `max_members_per_cluster`; clusters dropped by budget/limits are
   flagged (`clusters_truncated`, `members_truncated`), and suggestions
-  cover only the sent member universe.
-* Organize apply revalidates existence/type/absence, not content hashes
-  (the plan intentionally carries no content fingerprint; rebuild the
-  plan if files changed). The check-then-rename window is not atomic
-  against an external racing writer (`fs::rename` itself is atomic, and
-  the destination-absent check runs immediately before each rename).
+  cover only the sent member universe. Snapshot reviews share these
+  limits, and snapshot members are immutable (never cleanup candidates).
+* Organize apply rehashes each source against the recorded `source_sha256`
+  before the first move and again immediately before each rename, but the
+  re-hash and `fs::rename` are separate syscalls: an external racing
+  writer between them is not fully excluded (the destination-absent check
+  also runs immediately before each rename). Legacy plans without a
+  recorded fingerprint keep only the existence/type/absence checks —
+  rebuild old plans to gain content integrity.
 * Organize moves work within one root on one filesystem (`fs::rename`);
   cross-device moves, directory moves, and deletions are out of scope.
 * The root path must be valid UTF-8 (plans record the canonical root as
   a string); paths in proposals use `/` separators only.
 * Only the top-level `ai` command description is localized in the 11
-  locale catalogs; subcommand text and output messages are English.
+  locale catalogs; subcommand text, output messages, and the new AI GUI
+  panels are English.
 * Model output is untrusted input: duplicate suggestions and organize
   moves are validated against the exact sent digest and filesystem, and
   rejected on any mismatch — but the model's judgment itself (which file
-  to keep, where to move it) can be wrong. Review before confirming.
+  to keep, where to move it, or the answer to a Q&A question) can be
+  wrong. Review before confirming; Q&A answers are advisory only.
 
 ## Tests
 
@@ -383,20 +415,25 @@ Core: `limnium-core/tests/ai.rs` and
 `limnium-core/tests/organize.rs` (config validation, redaction,
 fenced-JSON parsing, usage/cost math, request budget,
 duplicate-response rejection matrix, context bounds, inventory bounds,
-plan tamper/drift refusal, apply→undo roundtrip, conflict handling,
-mid-flight failure via an injected rename in `organize.rs` unit tests,
-backup snapshot). CLI: `limnium-cli/tests/ai_cli.rs` (config, test
-dry-run/live, ask context determinism, duplicate review + `--review-out`,
-organize plan/apply/undo + conflict + `--no-backup`, localized help,
-`--daemon` parity). Daemon IPC: unit tests in
-`limnium-cli/src/daemon.rs` cover config get/set (redaction, raw-secret
-refusal), test/ask against a local mock HTTP server, duplicate review,
-and organize plan→apply→undo over the IPC handlers including wrong/missing
+plan tamper/drift refusal, source content fingerprints at plan time and
+modified-source refusal at apply, legacy fingerprint-less plans, apply→undo
+roundtrip, conflict handling, mid-flight failure via an injected rename in
+`organize.rs` unit tests, backup snapshot). CLI: `limnium-cli/tests/ai_cli.rs`
+(config, test dry-run/live, ask context determinism, duplicate review
+over live and snapshot scans + `--review-out` + flag validation, organize
+plan/apply/undo + modified-source refusal + conflict + `--no-backup`,
+localized help, `--daemon` parity including snapshot review). Daemon IPC:
+unit tests in `limnium-cli/src/daemon.rs` cover config get/set
+(redaction, raw-secret refusal), test/ask against a local mock HTTP
+server, duplicate review (live and snapshot-only, advisory only), and
+organize plan→apply→undo over the IPC handlers including wrong/missing
 confirmation, tampered-plan refusal, and journal re-apply refusal. GUI:
 `limnium-app/src/ai_ui.rs` pure helper tests (config form/secret
-validation, status, trust badges, bounded plan summary, exact plan-id
-confirmation gating, apply/undo/usage formatting) plus offline
-`MockClient` unavailable tests.
+validation, status, Q&A form/report formatting and bounded answers, trust
+badges, live/snapshot review request pass-through, bounded plan summary,
+exact plan-id confirmation gating, apply/undo/usage formatting) plus
+offline `MockClient` unavailable tests for config, ask, review, and
+organize.
 All model traffic goes to an in-process local mock HTTP server
 (`MockAi` in `limnium-core/tests/common/mod.rs`, inline mocks in the CLI
 tests and daemon IPC tests); no test touches the real network.

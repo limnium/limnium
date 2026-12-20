@@ -163,12 +163,12 @@ pub use oauth::{
 };
 pub use onedrive::{OneDriveClient, OneDriveError, OneDriveObjectInfo, OneDriveTransport};
 pub use organize::{
-    apply_organize_plan, build_organize_plan, build_organize_prompt, inventory_directory,
-    organize_journal_path, organize_plan_digest, plan_organize, undo_organize_plan,
-    validate_move_set, validate_organize_filesystem, validate_relative_path, verify_organize_plan,
-    DirectoryInventory, InventoryFile, OrganizeAppliedMove, OrganizeApplyOptions,
-    OrganizeApplyReport, OrganizeApplyStatus, OrganizeJournal, OrganizeMove, OrganizePlan,
-    OrganizePlanReport, OrganizePrompt, OrganizeUndoReport, OrganizeUndoStatus,
+    apply_organize_plan, build_organize_plan, build_organize_prompt, file_sha256,
+    inventory_directory, organize_journal_path, organize_plan_digest, plan_organize,
+    undo_organize_plan, validate_move_set, validate_organize_filesystem, validate_relative_path,
+    verify_organize_plan, DirectoryInventory, InventoryFile, OrganizeAppliedMove,
+    OrganizeApplyOptions, OrganizeApplyReport, OrganizeApplyStatus, OrganizeJournal, OrganizeMove,
+    OrganizePlan, OrganizePlanReport, OrganizePrompt, OrganizeUndoReport, OrganizeUndoStatus,
 };
 pub use parity::{ParityCreateReport, RepairReport};
 pub use photos::{

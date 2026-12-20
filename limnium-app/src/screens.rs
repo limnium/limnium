@@ -13,7 +13,8 @@ use gpui::{
 };
 
 use crate::ai_ui::{
-    self, AiConfigField, AiConfigForm, AiConfigStatus, AiOrganizeField, AiOrganizeFlow,
+    self, AiAskField, AiAskForm, AiConfigField, AiConfigForm, AiConfigStatus, AiOrganizeField,
+    AiOrganizeFlow,
 };
 use crate::drill_ui::ReportFormat;
 use crate::duplicates_ui::{self, DuplicatesField, DuplicatesForm};
@@ -215,6 +216,11 @@ pub struct LimniumApp {
     ai_config_error: Option<String>,
     ai_test_report: Option<limnium_core::ai::AiTestReport>,
     ai_test_error: Option<String>,
+    /// Settings → AI assistant read-only Q&A panel state.
+    ai_ask_form: AiAskForm,
+    ai_ask_focus: [FocusHandle; 2],
+    ai_ask_report: Option<limnium_core::ai::AiAskReport>,
+    ai_ask_error: Option<String>,
     /// AI folder organizer flow (plan → exact-id confirm → apply → undo).
     ai_organize: AiOrganizeFlow,
     ai_organize_focus: [FocusHandle; 2],
@@ -291,6 +297,8 @@ impl LimniumApp {
         let duplicates_focus: [FocusHandle; 8] =
             std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let ai_config_focus: [FocusHandle; 4] =
+            std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let ai_ask_focus: [FocusHandle; 2] =
             std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let ai_organize_focus: [FocusHandle; 2] =
             std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
@@ -377,6 +385,10 @@ impl LimniumApp {
             ai_config_error: None,
             ai_test_report: None,
             ai_test_error: None,
+            ai_ask_form: AiAskForm::default(),
+            ai_ask_focus,
+            ai_ask_report: None,
+            ai_ask_error: None,
             ai_organize: AiOrganizeFlow::default(),
             ai_organize_focus,
             drill_report,
@@ -2523,7 +2535,7 @@ impl LimniumApp {
         let mut block = div().flex().flex_col().gap_2();
         block = block.child(Self::section_label("AI DUPLICATE REVIEW — ADVISORY ONLY"));
         block = block.child(Self::hint(
-            "Sends cluster metadata (paths, sizes, evidence) to the configured model endpoint — never file contents. Exact clusters stay advisory and feed the confirmed cleanup flow; near/perceptual clusters always require manual review. Nothing is deleted or moved.".to_string(),
+            "Sends cluster metadata (paths, sizes, evidence) to the configured model endpoint — never file contents. Uses the scan form's live folders and/or vault snapshot filters (snapshot-only scans included). Exact clusters stay advisory and feed the confirmed cleanup flow; near/perceptual clusters always require manual review; snapshot members are immutable and suggestions are advisory only. Nothing is deleted or moved.".to_string(),
         ));
         if offline {
             block = block.child(Self::hint(
@@ -2628,7 +2640,7 @@ impl LimniumApp {
             }
         }
         block.child(Self::hint(
-            "CLI twin: limnium ai duplicates --path <dir> [--dry-run] --json (also over --daemon). Advisory only — review before acting.".to_string(),
+            "CLI twin: limnium ai duplicates --path <dir> [--from-snapshots] [--include-snapshots] [--seq N] [--dry-run] --json (also over --daemon). Advisory only — review before acting.".to_string(),
         ))
     }
 
@@ -2993,6 +3005,119 @@ impl LimniumApp {
                     offline,
                     "test the AI connection",
                 ));
+            }
+        }
+    }
+
+    fn on_ai_ask_field_key(
+        &mut self,
+        field: AiAskField,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        let current = field.get(&self.ai_ask_form).to_string();
+        match edit_path_input(
+            &current,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                *field.get_mut(&mut self.ai_ask_form) = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                self.submit_ai_ask(false);
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
+        }
+    }
+
+    fn ai_ask_input_field(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        field: AiAskField,
+        width: f32,
+    ) -> Div {
+        let focus = self.ai_ask_focus[field.index()].clone();
+        let focus_click = focus.clone();
+        let raw = field.get(&self.ai_ask_form);
+        let empty = raw.trim().is_empty();
+        let text = if empty {
+            field.placeholder().to_string()
+        } else {
+            raw.to_string()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(FG_MUTED)
+                    .child(field.label().to_string()),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .track_focus(&focus)
+                    .cursor(CursorStyle::IBeam)
+                    .w(px(width))
+                    .min_h(px(MIN_HIT))
+                    .rounded_lg()
+                    .px_3()
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .bg(BG)
+                    .border_1()
+                    .border_color(BORDER_HI)
+                    .text_color(if empty { FG_FAINT } else { FG })
+                    .focus(|s| s.border_color(ACCENT))
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.focus(&focus_click);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.on_ai_ask_field_key(field, event, window, cx);
+                    }))
+                    .child(text),
+            )
+    }
+
+    fn submit_ai_ask(&mut self, dry_run: bool) {
+        let mut form = self.ai_ask_form.clone();
+        let home = crate::model::home_dir();
+        form.path = crate::model::expand_home(&form.path, home.as_deref());
+        let request = match form.build_request(dry_run) {
+            Ok(request) => request,
+            Err(error) => {
+                self.ai_ask_report = None;
+                self.ai_ask_error = Some(error);
+                return;
+            }
+        };
+        let offline = self.client.offline();
+        match self.client.ai_ask(&request) {
+            Some(Ok(report)) => {
+                self.ai_ask_report = Some(report);
+                self.ai_ask_error = None;
+            }
+            Some(Err(error)) => {
+                self.ai_ask_report = None;
+                self.ai_ask_error = Some(error);
+            }
+            None => {
+                self.ai_ask_report = None;
+                self.ai_ask_error =
+                    Some(ai_ui::unavailable_message(offline, "ask the AI assistant"));
             }
         }
     }
@@ -11378,8 +11503,97 @@ impl LimniumApp {
                 &ai_ui::test_report_lines(&report),
             ));
         }
-        card.child(Self::hint(
+        card = card.child(Self::hint(
             "Dry run sends nothing and resolves no credential. Test connection sends one tiny JSON request and may cost tokens; usage and estimated cost are reported when the endpoint and price table provide them. CLI twin: limnium ai config / limnium ai test (also over --daemon).".to_string(),
+        ));
+        card.child(self.ai_ask_section(cx))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn ai_ask_section(&mut self, cx: &mut Context<Self>) -> Div {
+        let offline = self.client.offline();
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_2()
+            .mt_2()
+            .border_t_1()
+            .border_color(BORDER);
+        section = section.child(Self::section_label("ASK AI — READ-ONLY Q&A"));
+        section = section.child(Self::hint(
+            "Ask a question about your vault or a folder. Only deterministic metadata summaries (vault status, latest snapshot rows, bounded space-scan summary) are sent — never file contents. The answer is advisory and read-only: nothing is deleted, moved, or changed. Answers are bounded on screen; remember the model can be wrong."
+                .to_string(),
+        ));
+        if offline {
+            section = section.child(Self::hint(
+                "Sample data — connect limniumd to ask the AI assistant.".to_string(),
+            ));
+        }
+        section = section.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .gap_2()
+                .child(self.ai_ask_input_field(cx, "ai-ask-question", AiAskField::Question, 420.0))
+                .child(self.ai_ask_input_field(cx, "ai-ask-path", AiAskField::Path, 240.0)),
+        );
+        section = section.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Self::toggle_pill(
+                    cx,
+                    "ai-ask-context",
+                    "Include vault context (metadata only)",
+                    self.ai_ask_form.include_vault,
+                    |this, _, _, cx| {
+                        this.ai_ask_form.include_vault = !this.ai_ask_form.include_vault;
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "ai-ask-dry",
+                    "Ask AI · dry run",
+                    MUTED,
+                    FG,
+                    |this, _, _, cx| {
+                        this.submit_ai_ask(true);
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "ai-ask-live",
+                    "Ask AI",
+                    ACCENT,
+                    BG,
+                    |this, _, _, cx| {
+                        this.submit_ai_ask(false);
+                        cx.notify();
+                    },
+                )),
+        );
+        if let Some(error) = self.ai_ask_error.clone() {
+            section = section.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("AI ask failed: {error}")),
+            );
+        }
+        if let Some(report) = self.ai_ask_report.clone() {
+            section = section.child(Self::render_text_lines(
+                "AI ASK",
+                &ai_ui::ask_report_lines(&report),
+            ));
+        }
+        section.child(Self::hint(
+            "Dry run sends nothing (redacted preview only). Enter in the question field runs a live ask. CLI twin: limnium ai ask <question> [--context] [--path DIR] [--dry-run] --json (also over --daemon).".to_string(),
         ))
     }
 

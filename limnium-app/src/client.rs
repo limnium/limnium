@@ -11,14 +11,14 @@ use limnium_cli::ipc::{self, Request};
 use limnium_core::{AnalyzeReport, FileNode, FileVersion, SnapshotEntry};
 
 use crate::model::{
-    policy_info_from_value, providers_view_from_value, schedule_info, AiConfigSetRequest,
-    AiConfigView, AiDuplicatesRequest, AiOrganizeApplyRequest, AiOrganizePlanRequest,
-    CleanupUndoReport, CloudSyncScheduleUpdate, Costs, DrillRequest, DuplicatesCleanupOutcome,
-    DuplicatesCleanupPlanRequest, DuplicatesScanRequest, Evidence, MockClient, NotificationView,
-    Outcome, Policy, PolicyInfo, Provenance, ProvidersView, ReclaimRequest, RestoreListing,
-    ReviewCluster, ReviewSummary, ScheduleInfo, Settings, SpaceCleanupExecuteRequest,
-    SpaceCleanupPlanRequest, SpaceCleanupUndoRequest, SpaceScanRequest, SpendRow, Variant,
-    VaultClient, VaultStatus,
+    policy_info_from_value, providers_view_from_value, schedule_info, AiAskRequest,
+    AiConfigSetRequest, AiConfigView, AiDuplicatesRequest, AiOrganizeApplyRequest,
+    AiOrganizePlanRequest, CleanupUndoReport, CloudSyncScheduleUpdate, Costs, DrillRequest,
+    DuplicatesCleanupOutcome, DuplicatesCleanupPlanRequest, DuplicatesScanRequest, Evidence,
+    MockClient, NotificationView, Outcome, Policy, PolicyInfo, Provenance, ProvidersView,
+    ReclaimRequest, RestoreListing, ReviewCluster, ReviewSummary, ScheduleInfo, Settings,
+    SpaceCleanupExecuteRequest, SpaceCleanupPlanRequest, SpaceCleanupUndoRequest, SpaceScanRequest,
+    SpendRow, Variant, VaultClient, VaultStatus,
 };
 
 /// Client backed by a running `limniumd`. Every screen is served over
@@ -1305,12 +1305,31 @@ impl VaultClient for DaemonClient {
         }))
     }
 
+    fn ai_ask(
+        &self,
+        request: &AiAskRequest,
+    ) -> Option<Result<limnium_core::ai::AiAskReport, String>> {
+        let value = self.request_value(&Request::AiAsk {
+            question: request.question.clone(),
+            include_vault: request.include_vault,
+            path: request.path.clone(),
+            dry_run: request.dry_run,
+        })?;
+        Some(value.and_then(|value| {
+            serde_json::from_value::<limnium_core::ai::AiAskReport>(value)
+                .map_err(|error| format!("malformed AI ask reply: {error}"))
+        }))
+    }
+
     fn ai_review_duplicates(
         &self,
         request: &AiDuplicatesRequest,
     ) -> Option<Result<limnium_core::ai::AiDuplicateReviewReport, String>> {
         let value = self.request_value(&Request::AiDuplicates {
             paths: request.paths.clone(),
+            from_snapshots: request.from_snapshots,
+            include_snapshots: request.include_snapshots,
+            seqs: request.seqs.clone(),
             min_jaccard: request.min_jaccard,
             chunk_kb: request.chunk_kb,
             min_file_size: request.min_file_size,
@@ -1498,6 +1517,10 @@ mod tests {
             "sample data cannot save AI config"
         );
         assert!(client.test_ai(true).is_none(), "sample data cannot test AI");
+        assert!(
+            client.ai_ask(&AiAskRequest::default()).is_none(),
+            "sample data cannot ask AI"
+        );
         assert!(
             client
                 .ai_review_duplicates(&AiDuplicatesRequest::default())

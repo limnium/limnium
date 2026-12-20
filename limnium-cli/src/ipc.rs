@@ -612,11 +612,21 @@ pub enum Request {
         #[serde(default)]
         dry_run: bool,
     },
-    /// Advisory duplicate-cluster review over a live scan
-    /// (`limnium ai duplicates`). Read-only: never deletes or moves files.
+    /// Advisory duplicate-cluster review over a live and/or vault
+    /// snapshot scan (`limnium ai duplicates`). Read-only: never deletes
+    /// or moves files. Snapshot flags mirror `duplicates scan`:
+    /// `from_snapshots` scans snapshots instead of live paths,
+    /// `include_snapshots` adds snapshot files to live paths, and
+    /// `seqs` narrows the snapshot set (empty = all).
     AiDuplicates {
         #[serde(default)]
         paths: Vec<String>,
+        #[serde(default)]
+        from_snapshots: bool,
+        #[serde(default)]
+        include_snapshots: bool,
+        #[serde(default)]
+        seqs: Vec<u64>,
         #[serde(default = "default_min_jaccard")]
         min_jaccard: f64,
         #[serde(default)]
@@ -1857,6 +1867,9 @@ mod tests {
         match duplicates {
             Request::AiDuplicates {
                 paths,
+                from_snapshots,
+                include_snapshots,
+                seqs,
                 min_jaccard,
                 chunk_kb,
                 perceptual,
@@ -1867,6 +1880,9 @@ mod tests {
                 ..
             } => {
                 assert_eq!(paths, vec!["/tmp/live".to_string()]);
+                assert!(!from_snapshots, "from_snapshots defaults to false");
+                assert!(!include_snapshots, "include_snapshots defaults to false");
+                assert!(seqs.is_empty(), "seqs defaults to empty");
                 assert!(
                     (min_jaccard - limnium_core::duplicates::DEFAULT_MIN_JACCARD).abs()
                         < f64::EPSILON,
