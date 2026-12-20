@@ -151,11 +151,21 @@ libc = "0.2"
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 libc = "0.2"
 
-# Windows FILE_ATTRIBUTE_* restoration (`SetFileAttributesW`, #23) and
-# native Recycle Bin moves (`SHFileOperationW` + `CoInitializeEx`, #137).
+# Linux OS-keychain backend (`org.freedesktop.secrets` Secret Service over
+# the session D-Bus, `src/credentials.rs`). zbus 5 is MIT and already in
+# Cargo.lock through limnium-app's gpui Linux tree / tray; pure Rust, no C,
+# and compiles on the 1.85 MSRV toolchain. Only compiled on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+
+# Windows FILE_ATTRIBUTE_* restoration (`SetFileAttributesW`, #23),
+# native Recycle Bin moves (`SHFileOperationW` + `CoInitializeEx`, #137),
+# and Credential Manager OS-keychain access (`CredReadW` / `CredWriteW` /
+# `CredDeleteW`, `src/credentials.rs`).
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",
+    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_UI_Shell",

@@ -20,8 +20,8 @@
 //!   RSA with `rsa-sha2-256`/`rsa-sha2-512`; unencrypted or bcrypt
 //!   passphrase-protected OpenSSH private keys), and
 //!   `keyboard-interactive` (answering each prompt with the configured
-//!   password). Credentials resolve from `env:VAR` / `file:PATH`
-//!   references and are never logged.
+//!   password). Credentials resolve from `env:VAR`, `file:PATH`, or
+//!   `keychain:SERVICE/ACCOUNT` references and are never logged.
 //! - One `session` channel with the `sftp` subsystem.
 //!
 //! Everything else is refused during algorithm negotiation, and packet
@@ -273,11 +273,13 @@ fn validate_username(username: &str) -> Result<(), SshError> {
     Ok(())
 }
 
-/// Validate an `env:VAR` / `file:PATH` credential reference.
+/// Validate an `env:VAR` / `file:PATH` / `keychain:SERVICE/ACCOUNT`
+/// credential reference.
 pub(crate) fn validate_credential_ref(reference: &str, field: &str) -> Result<(), SshError> {
     crate::target::validate_token_ref(reference).map_err(|error| {
         SshError::Config(format!(
-            "{field}: {error} (use env:VAR or file:PATH references, never raw secrets)"
+            "{field}: {error} (use env:VAR, file:PATH, or keychain:SERVICE/ACCOUNT references, \
+             never raw secrets)"
         ))
     })
 }

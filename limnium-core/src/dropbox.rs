@@ -5,8 +5,9 @@
 //! metadata (`get_metadata`), delete (`delete_v2`), and upload
 //! (`files/upload`, or an upload session above the configured
 //! threshold). Credentials are a `file:PATH` token reference plus an
-//! OAuth client id / optional client-secret reference; raw tokens never
-//! enter `providers.json`.
+//! OAuth client id / optional client-secret reference (`env:VAR`,
+//! `file:PATH`, or `keychain:SERVICE/ACCOUNT`); raw tokens never enter
+//! `providers.json`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -50,7 +51,8 @@ pub struct DropboxTransport {
     /// OAuth client id used for refresh-token exchange.
     #[serde(default)]
     pub client_id: String,
-    /// Client-secret reference (`env:VAR` or `file:PATH`), optional.
+    /// Client-secret reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`), optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret_ref: Option<String>,
     /// Folder prefix inside Dropbox (e.g. `limnium/slabs/`).

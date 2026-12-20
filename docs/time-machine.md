@@ -11,7 +11,7 @@ it. The actionable parity checklist is at the end.
 | Incremental backups | hourly, file-level copy + hard-link farm | RPO-scheduled daemon snapshots; content-defined chunk dedup, unchanged files carried forward by reference |
 | Snapshot consistency on APFS | automatic local APFS snapshot integration | opt-in macOS hook (`--apfs-snapshot` / `schedule --apfs-snapshot`) runs `tmutil localsnapshot` before a backup; identical vault semantics on every platform |
 | Local / network target setup | Time Capsule disks, network shares, external disks | `limnium target add --path <mounted-volume>` (writability probe, `local-dir` provider endpoint, optional scheduled sync); S3/WebDAV via `limnium provider setup`; `limnium serve` endpoints via `limnium target add --serve-url` |
-| Credentials | stored in the system keychain by the OS | credential *references* only (`env:VAR`, `file:PATH`, provider credential refs); secret values are never written to vault config or reports |
+| Credentials | stored in the system keychain by the OS | credential *references* only (`env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT`, provider credential refs); secret values are never written to vault config or reports |
 | Browse old versions | Finder "Enter Time Machine", Quick Look preview | GUI Timeline/Search/Explorer over `limniumd` IPC; CLI `search`, `versions --history`, `ls`, `cat`, `diff`, `sync`; read-only WebDAV bridge (`limnium serve --webdav`) for mounting snapshots as Finder volumes |
 | Restore one file or whole snapshot | Finder restore, Full Disk restore | `limnium restore <seq> --path ... --to ...`; ranged remote restore `limnium restore --from http://...`; delta sync `limnium sync --from A --to B <tree>` |
 | Compare versions / preview | Time Machine per-file preview | `limnium diff`, `limnium versions --history`, `limnium space diff`, content search with `--content` |
@@ -68,7 +68,7 @@ limnium target remove timecapsule
   (`daemon.json` `cloud_sync.providers`).
 - `target add --serve-url` probes `GET /health` and an authenticated
   `GET /catalog`; the stored credential is always a reference
-  (`env:VAR` or `file:PATH`). `--schedule` enables daemon push after
+  (`env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT`). `--schedule` enables daemon push after
   each snapshot (`push_vault_to_serve`, idempotent slabs + manifest CAS).
 - Objects stored via `target add --path` work with existing provider
   routing, replica placement, and remote restore. Pairing writes the

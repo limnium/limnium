@@ -6,7 +6,8 @@
 //! uploads — multipart `uploadType=multipart` below the resumable
 //! threshold, resumable upload sessions (`uploadType=resumable` +
 //! session `PUT`) at/above it. Credentials are a `file:PATH` token
-//! reference plus an OAuth client id / optional client-secret reference.
+//! reference plus an OAuth client id / optional client-secret reference
+//! (`env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT`).
 
 use std::fmt;
 use std::io;
@@ -43,7 +44,8 @@ pub struct GoogleDriveTransport {
     /// OAuth client id used for refresh-token exchange.
     #[serde(default)]
     pub client_id: String,
-    /// Client-secret reference (`env:VAR` or `file:PATH`), optional.
+    /// Client-secret reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`), optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret_ref: Option<String>,
     /// Object-name prefix (e.g. `limnium/slabs/`).

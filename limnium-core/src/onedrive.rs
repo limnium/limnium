@@ -7,7 +7,7 @@
 //! folder bootstrap (`ensure_folder`), and simple content uploads (up to
 //! Graph's 250 MiB simple upload limit). Credentials are a `file:PATH`
 //! token reference plus an OAuth client id / optional client-secret
-//! reference.
+//! reference (`env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -41,7 +41,8 @@ pub struct OneDriveTransport {
     /// OAuth client id used for refresh-token exchange.
     #[serde(default)]
     pub client_id: String,
-    /// Client-secret reference (`env:VAR` or `file:PATH`), optional.
+    /// Client-secret reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`), optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret_ref: Option<String>,
     /// Folder path prefix inside the drive (e.g. `limnium/slabs/`).

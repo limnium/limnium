@@ -886,6 +886,7 @@ pub mod keys {
         "photos",
         "recovery",
         "target",
+        "secret",
         "setup",
     ];
 

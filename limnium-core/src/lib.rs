@@ -14,6 +14,7 @@ pub mod coldbudget;
 pub mod consolidate;
 pub mod continuous;
 pub mod cost;
+pub mod credentials;
 pub mod diagnostics;
 pub mod drill;
 pub mod dropbox;
@@ -101,6 +102,9 @@ pub use cost::{
     build_costs_report, estimate_providers, parse_size, rank_replicas, read_cost_usd, route_read,
     ClassPrice, ClassProviderShares, CostConfig, CostsReport, EstimateRequest, PriceBook,
     PriceTable, ProviderEstimate, ProviderPricing, ProviderReport, ProviderShareRow, TierSpend,
+};
+pub use credentials::{
+    CredentialError, CredentialRef, KeychainBackend, MemoryKeychain, SecretString, SystemKeychain,
 };
 pub use diagnostics::{
     build_diagnostics, bundle_json, redact_path, redact_text, write_bundle, ConfigInfo, CostInfo,

@@ -222,6 +222,7 @@
     "cli.cmd.photos.about": "Fotos-Mediathek (`.photoslibrary`) prüfen, als Snapshot sichern und exportieren (#94)",
     "cli.cmd.recovery.about": "Bootable recovery orchestration (#93): recovery plan, self-contained recovery kit (binaries, runbook, checksums, restore scripts), kit verification, and the explicit macOS APFS local-snapshot hook",
     "cli.cmd.target.about": "Guided network / Time-Capsule-class target pairing (#93): local mounted volumes (registered as `local-dir` provider endpoints) and `limnium serve` endpoints (credential references only)",
+    "cli.cmd.secret.about": "OS-Schlüsselbund-Einträge verwalten (`keychain:SERVICE/ACCOUNT`): speichern, auflösen oder löschen",
     "cli.cmd.setup.about": "Local-only \"set and forget\" onboarding preset (#93): initialize a vault, add common sources, set RPO/retention defaults, and configure health notification hooks",
     "cli.cmd.ai.about": "Opt-in-KI-Assistent: OpenAI-kompatibler Modell-Endpunkt für schreibgeschützte Fragen/Antworten, Duplikatprüfung und Ordnerorganisationspläne (nur beratend)"
   }

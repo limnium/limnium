@@ -47,7 +47,7 @@ temp+fsync+rename):
 |---|---|---|
 | `endpoint` | `""` | Full `OpenAI`-compatible chat-completions URL |
 | `model` | `""` | Model name sent in the request body |
-| `api_key_ref` | `null` | Credential reference only: `env:VAR` or `file:PATH` |
+| `api_key_ref` | `null` | Credential reference only: `env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT` |
 | `max_output_tokens` | `1024` | `max_tokens` sent per request (1..=32768) |
 | `temperature` | `0.0` | Sampling temperature (0.0..=2.0) |
 | `timeout_secs` | `60` | Connect/read/write timeout (1..=600) |
@@ -76,14 +76,21 @@ memory at call time and never persisted or printed.
 ```sh
 limnium ai config --key-env OPENAI_API_KEY          # stored as env:OPENAI_API_KEY
 limnium ai config --key-file ~/.config/limnium/key  # stored as file:/home/.../key
+printf '%s' "$KEY" | limnium secret set keychain:limnium/ai-api-key --stdin
+limnium ai config --key-ref keychain:limnium/ai-api-key  # stored as keychain:limnium/ai-api-key
 ```
 
-Raw keys passed to `--key-env`/`--key-file` are rejected as invalid
-names/paths. Config JSON shows the reference (e.g. `env:OPENAI_API_KEY`),
-never the value; `Debug` output, request previews, and every error
-message redact the resolved secret. When `api_key_ref` is unset no
-`Authorization` header is sent (local model servers usually need none).
-When set, requests carry `Authorization: Bearer <secret>`.
+Raw keys passed to `--key-env`/`--key-file`/`--key-ref` are rejected as
+invalid names/paths/references. The OS keychain backends (macOS login
+Keychain via `LimniumKeychain.dylib`, Linux Secret Service over the
+session D-Bus, Windows Credential Manager; no plaintext fallback) are
+described in [`docs/providers.md`](providers.md#credential-references-and-the-os-keychain).
+Config JSON shows the reference (e.g. `env:OPENAI_API_KEY` or
+`keychain:limnium/ai-api-key`), never the value; `Debug` output, request
+previews, and every error message redact the resolved secret. When
+`api_key_ref` is unset no `Authorization` header is sent (local model
+servers usually need none). When set, requests carry
+`Authorization: Bearer <secret>`.
 
 ### Local model examples
 

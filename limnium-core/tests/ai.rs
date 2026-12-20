@@ -194,12 +194,23 @@ fn config_validation_endpoint_rules_and_credential_refs() {
         );
     }
 
-    // Credential references: only env:VAR and file:PATH survive validation.
+    // Credential references: env:VAR, file:PATH, and
+    // keychain:SERVICE/ACCOUNT survive validation.
     config.api_key_ref = Some("env:OPENAI_API_KEY".to_string());
     config.validate().expect("env ref validated");
     config.api_key_ref = Some("file:/tmp/key.txt".to_string());
     config.validate().expect("file ref validated");
-    for raw in ["sk-raw-secret", "env:", "file:", "env:1BAD", "bearer xyz"] {
+    config.api_key_ref = Some("keychain:limnium/ai-api-key".to_string());
+    config.validate().expect("keychain ref validated");
+    for raw in [
+        "sk-raw-secret",
+        "env:",
+        "file:",
+        "keychain:",
+        "keychain:limnium",
+        "env:1BAD",
+        "bearer xyz",
+    ] {
         config.api_key_ref = Some(raw.to_string());
         let err = config.validate().expect_err("raw/refused key ref");
         assert!(
