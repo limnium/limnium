@@ -2,6 +2,8 @@
 //! FUSE session: mount-point and selector validation, the feature-off
 //! fallback, and the `--json` error shape.
 
+#![allow(dead_code)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

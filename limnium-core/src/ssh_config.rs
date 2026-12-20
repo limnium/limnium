@@ -895,12 +895,12 @@ fn tokenize(line: &str) -> Result<Vec<String>, String> {
     let mut current = String::new();
     let mut in_token = false;
     let mut quote: Option<char> = None;
-    let mut chars = line.chars();
+    let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         if let Some(active) = quote {
             if c == active {
                 quote = None;
-            } else if c == '\\' && active == '"' {
+            } else if c == '\\' && active == '"' && matches!(chars.peek(), Some('"' | '\\')) {
                 if let Some(next) = chars.next() {
                     current.push(next);
                 }
@@ -914,12 +914,6 @@ fn tokenize(line: &str) -> Result<Vec<String>, String> {
             '"' | '\'' => {
                 quote = Some(c);
                 in_token = true;
-            }
-            '\\' => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                    in_token = true;
-                }
             }
             c if c.is_whitespace() => {
                 if in_token {
@@ -1365,6 +1359,23 @@ mod tests {
             .resolve("bad host")
             .expect_err("invalid alias rejected");
         assert!(error.to_string().contains("alias"), "{error}");
+    }
+
+    #[test]
+    fn windows_paths_keep_unquoted_backslashes() {
+        let config = SshConfig::parse(
+            "Host win\n  HostName win.lan\n  IdentityFile C:\\Users\\me\\.ssh\\id_ed25519\n  CertificateFile \"C:\\Users\\me\\.ssh\\id_ed25519-cert.pub\"\n",
+        )
+        .expect("parse");
+        let host = config.resolve("win").expect("resolve");
+        assert_eq!(
+            host.identity_files.first().map(String::as_str),
+            Some("C:\\Users\\me\\.ssh\\id_ed25519")
+        );
+        assert_eq!(
+            host.certificate_file.as_deref(),
+            Some("C:\\Users\\me\\.ssh\\id_ed25519-cert.pub")
+        );
     }
 
     #[test]
