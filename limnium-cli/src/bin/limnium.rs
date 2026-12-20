@@ -4165,6 +4165,7 @@ fn ai_daemon_request(action: &AiAction) -> Result<Request, String> {
             model,
             key_env,
             key_file,
+            key_ref,
             clear_key,
             max_output_tokens,
             timeout_secs,
@@ -4178,10 +4179,11 @@ fn ai_daemon_request(action: &AiAction) -> Result<Request, String> {
         } => {
             let key_actions = usize::from(key_env.is_some())
                 + usize::from(key_file.is_some())
+                + usize::from(key_ref.is_some())
                 + usize::from(*clear_key);
             if key_actions > 1 {
                 return Err(error_line(
-                    "pass only one of --key-env, --key-file, or --clear-key",
+                    "pass only one of --key-env, --key-file, --key-ref, or --clear-key",
                 ));
             }
             if *json_mode && *no_json_mode {
@@ -4219,6 +4221,8 @@ fn ai_daemon_request(action: &AiAction) -> Result<Request, String> {
                     limnium_core::target::file_token_ref(file)
                         .map_err(|error| error_line(&error.to_string()))?,
                 )
+            } else if let Some(reference) = key_ref {
+                Some(reference.trim().to_string())
             } else {
                 None
             };
