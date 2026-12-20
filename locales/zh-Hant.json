@@ -188,7 +188,7 @@
     "cli.cmd.cat.about": "將快照中某檔案的位元組寫入 stdout",
     "cli.cmd.diff.about": "兩個快照之間的目錄樹差異：新增、刪除、變更",
     "cli.cmd.sync.about": "增量還原：將 `--from` → `--to` 的變更套用至現有已還原的目錄樹",
-    "cli.cmd.serve.about": "將保險庫目錄作為僅附加儲存庫端點提供服務（#30）：範圍 GET、分塊/內容長度 PUT、清單 CAS、各主機 bearer 驗證權杖/配額/統計。沒有 DELETE 端點 — 維護（prune/delete）是使用擁有者檔案系統憑證的伺服器端動作，絕非用戶端憑證。無程序內 TLS：請透過反向代理（ACME/Let's Encrypt）、Tailscale 或平台網頁伺服器終止 TLS，並繫結至迴路/私有介面",
+    "cli.cmd.serve.about": "將保險庫目錄作為僅附加儲存庫端點提供服務（#30）：範圍 GET、分塊/內容長度 PUT、清單 CAS、各主機 bearer 驗證權杖/配額/統計。沒有 DELETE 端點 — 維護（prune/delete）是使用擁有者檔案系統憑證的伺服器端動作，絕非用戶端憑證。預設使用明文 HTTP；傳入 --tls-cert 與 --tls-key 可啟用程序內 HTTPS（rustls、純 Rust、ALPN http/1.1），或透過反向代理（ACME/Let's Encrypt）、Tailscale 或平台網頁伺服器終止 TLS，並繫結至迴路/私有介面",
     "cli.cmd.agent.about": "在本機對來源建立快照（暫存保險庫 = 離線佇列），並將新 slab 與清單推送至 `limnium serve` 端點（冪等、可容忍離線）。將端點 URL 作為全域 `--vault` 傳入",
     "cli.cmd.prune.about": "依 GFS 保留原則（或 `--keep-latest`）修剪舊快照",
     "cli.cmd.gc.about": "刪除到期的 tombstone slab（除非 `--execute`，否則為試執行）",

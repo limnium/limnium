@@ -1476,7 +1476,7 @@ enum Cmd {
         /// Replace existing files.
         #[arg(long)]
         overwrite: bool,
-        /// Restore from a remote `limnium serve` endpoint (`http://host:port`).
+        /// Restore from a remote `limnium serve` endpoint (`http://` or `https://` host:port).
         #[arg(long = "from")]
         from: Option<String>,
         /// Bearer token for the remote endpoint.
@@ -1536,9 +1536,11 @@ enum Cmd {
     /// ranged GET, chunked/content-length PUT, manifest CAS, bearer-auth
     /// per-host tokens/quotas/stats. No DELETE endpoint — maintenance
     /// (prune/delete) is a server-side action with the owner's filesystem
-    /// credential, never a client credential. No in-process TLS: terminate
-    /// TLS via a reverse proxy (ACME/Let's Encrypt), Tailscale, or the
-    /// platform web server and bind to loopback/private interfaces.
+    /// credential, never a client credential. Plain HTTP is the default;
+    /// pass --tls-cert and --tls-key for in-process HTTPS (rustls, pure
+    /// Rust, ALPN http/1.1), or terminate TLS via a reverse proxy
+    /// (ACME/Let's Encrypt), Tailscale, or the platform web server and
+    /// bind to loopback/private interfaces
     Serve {
         /// Bind address (default: `serve.json` bind, or 127.0.0.1:7878).
         #[arg(long)]
@@ -1549,6 +1551,15 @@ enum Cmd {
         /// Serve config path (default: `<vault>/serve.json`).
         #[arg(long)]
         config: Option<PathBuf>,
+        /// PEM certificate chain file for in-process TLS (HTTPS); must be
+        /// paired with `--tls-key`. Overrides `serve.json` `tls_cert`.
+        #[arg(long = "tls-cert", value_name = "PEM")]
+        tls_cert: Option<PathBuf>,
+        /// PEM private key file (`PKCS#8`/`PKCS#1`/`SEC1`) matching
+        /// `--tls-cert`; keep it owner-only (`0600`). Overrides `serve.json`
+        /// `tls_key`.
+        #[arg(long = "tls-key", value_name = "PEM")]
+        tls_key: Option<PathBuf>,
         /// Enable the read-only `WebDAV` snapshot bridge at `/dav/` (#97):
         /// browse snapshots/versions, HEAD/GET ranged reads; writes
         /// refused. With no `--token`, binds loopback only.
@@ -2025,7 +2036,7 @@ enum TargetAction {
         /// Local directory or mounted volume path.
         #[arg(long)]
         path: Option<PathBuf>,
-        /// `limnium serve` endpoint URL (`http://host:port`).
+        /// `limnium serve` endpoint URL (`http://` or `https://` host:port).
         #[arg(long = "serve-url")]
         serve_url: Option<String>,
         /// Environment variable holding the serve bearer token (stored as
@@ -2264,6 +2275,8 @@ fn run_cli() -> ExitCode {
             bind,
             tokens,
             config,
+            tls_cert,
+            tls_key,
             webdav,
             upload_bps,
             download_bps,
@@ -2284,6 +2297,8 @@ fn run_cli() -> ExitCode {
             download_bps,
             burst_bytes,
             pause_windows: &pause_windows,
+            tls_cert: tls_cert.as_deref(),
+            tls_key: tls_key.as_deref(),
         };
         return match limnium_cli::serve::serve_blocking(&args) {
             Ok(()) => ExitCode::SUCCESS,

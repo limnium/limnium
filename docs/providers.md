@@ -328,6 +328,103 @@ loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) or with an explicit
 the same in-process TLS client, and credentials are stored only as
 `env:VAR` / `file:PATH` references resolved in memory at call time.
 
+## Serve TLS (in-process HTTPS) (#30)
+
+`limnium serve` speaks plain HTTP by default. Pass `--tls-cert <chain.pem>
+--tls-key <key.pem>` (or set `tls_cert`/`tls_key` in `<vault>/serve.json`)
+to serve the same append-only endpoint over in-process HTTPS — no reverse
+proxy needed:
+
+```sh
+limnium --vault /srv/vault serve --bind 0.0.0.0:7878 \
+  --token laptop=tok-laptop --tls-cert /etc/limnium/server.pem \
+  --tls-key /etc/limnium/server.key
+```
+
+- **Transport**: rustls 0.23 with the pure-Rust RustCrypto provider
+  (`rustls-rustcrypto`) — no C/asm crypto, no `rustls-pemfile`
+  dependency (PEM/base64 decoding is pure Rust on top of `base64`).
+  Every route is identical over HTTPS: `/catalog`, `/index`, `/locate`,
+  `/manifests/<name>`, full/ranged `/slabs/<name>`, `/health`, and the
+  read-only WebDAV bridge at `/dav/`. `ALPN` advertises only `http/1.1`.
+- **Certificate files**: `--tls-cert` / `tls_cert` is a PEM certificate
+  chain (end-entity certificate first, intermediates after);
+  `--tls-key` / `tls_key` is exactly one PEM private key block in
+  `PKCS#8` (`PRIVATE KEY`), `PKCS#1` (`RSA PRIVATE KEY`), or `SEC1`
+  (`EC PRIVATE KEY`) form. Paths are used as given (relative paths
+  resolve against the process working directory). CLI flags override the
+  corresponding `serve.json` fields.
+- **Startup validation**: both files are required together; unreadable
+  files, missing PEM blocks, malformed base64, encrypted keys
+  (`ENCRYPTED PRIVATE KEY` or legacy `Proc-Type` headers), unsupported
+  OpenSSH keys, and a key that does not match the end-entity certificate
+  are rejected with a clear error before the socket is bound and before
+  the vault is touched. Private-key material is never formatted or
+  logged; errors name files and reasons only. Keep `serve.json` and the
+  private key owner-only (`chmod 600`, e.g. `install -m 0600 server.key
+  /etc/limnium/server.key`); the certificate chain is public (`0644` is
+  fine).
+- **Server URL**: `Server::url()` and `limnium --json serve` report
+  `https://<addr>` with JSON `"tls": true` when TLS is configured, so
+  `limnium agent`, `limnium restore --from`, `limnium target
+  add --serve-url`, and their library counterparts use HTTPS
+  automatically. Clients verify the certificate against the OS native
+  trust store (`rustls-native-certs`) with SNI and hostname/IP checks;
+  there is no skip-verify switch. For a private/self-signed CA, install
+  the CA in the OS trust store on every client.
+- **Plain HTTP stays the default** when neither TLS file is set. A plain
+  HTTP client connecting to a TLS port fails the TLS handshake and
+  receives no HTTP response; a TLS client that does not trust the
+  server's CA fails verification. Each connection keeps the same
+  read/write timeouts (120 s), header/body caps, and `Connection: close`
+  behavior in both modes. Client authentication remains the per-host
+  bearer token layer; client certificates (mTLS) are not implemented.
+  Certificate files are loaded at startup (restart to rotate); there is
+  no automatic ACME client.
+
+### Dev/self-signed certificate example
+
+Use a local CA and a localhost SAN certificate for development — never
+commit these keys, and install `dev-ca.pem` in the client's OS trust
+store (or use a publicly trusted ACME certificate in production):
+
+```sh
+# 1. Local dev CA (keep dev-ca.key 0600 and offline)
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout dev-ca.key -out dev-ca.pem -days 3650 -subj "/CN=Limnium Dev CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign"
+
+# 2. Server key (PKCS#8) + CSR with localhost/127.0.0.1 SANs
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout server.key -out server.csr -subj "/CN=localhost" \
+  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+
+# 3. Sign the server certificate with the dev CA
+printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\n' > san.ext
+openssl x509 -req -in server.csr -CA dev-ca.pem -CAkey dev-ca.key \
+  -CAcreateserial -out server.pem -days 365 -extfile san.ext
+chmod 600 server.key
+
+limnium --vault /srv/vault serve --token laptop=tok-laptop \
+  --tls-cert server.pem --tls-key server.key
+```
+
+Clients point at the HTTPS URL:
+
+```sh
+limnium --vault https://localhost:7878 agent --source ~/Documents \
+  --token tok-laptop
+limnium restore 1 --from https://localhost:7878 --path notes.txt \
+  --to ./restored --token tok-laptop
+limnium target add nas --serve-url https://localhost:7878 \
+  --token-file token.txt --schedule
+```
+
+A reverse proxy (ACME/Let's Encrypt, Tailscale, nginx/Caddy) remains
+supported instead of in-process TLS or in front of it, and
+loopback/private binds remain the default recommendation for plain HTTP.
+
 ## WebDAV provider (#105)
 
 A `WebDAV` collection (self-hosted NAS, Nextcloud/ownCloud, Apache
@@ -529,7 +626,14 @@ and reports that it is not available over `--daemon`.
   handshake failure (verification stays on), S3
   list/PUT/HEAD/ranged-GET/full-GET/DELETE and 404 over HTTPS, WebDAV
   MKCOL/PUT/ranged-GET/HEAD/PROPFIND/DELETE and not-found over HTTPS,
-  and HTTPS provider-range routing.
+  and HTTPS provider-range routing. Server TLS (`limnium serve
+  --tls-cert/--tls-key` and `serve.json`) is covered against
+  `127.0.0.1:0` with PEM fixtures derived from the same test
+  CA/leaf/key: catalog/locate/ranged slab GET/WebDAV over HTTPS, HTTPS
+  agent push + remote restore + target probe, plain-HTTP rejection on a
+  TLS port, untrusted-cert rejection without the test root, and clear
+  errors for missing/invalid/mismatched cert/key files, plus CLI
+  flag/`serve.json` smoke tests.
 - **WebDAV**: a std-TCP mock WebDAV server (`MockWebDav` in the same
   common module) speaks Basic auth, `PROPFIND` depth 0/1, `MKCOL`,
   `PUT`, ranged/full `GET`, `HEAD`, `DELETE`, optional `PROPFIND`

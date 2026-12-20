@@ -193,7 +193,7 @@ impl TargetConfig {
                 TargetKind::Serve { url, token_ref } => {
                     if !url.starts_with("http://") && !url.starts_with("https://") {
                         return Err(VaultError::Corrupt(format!(
-                            "target `{}` serve URL must start with http://: {url}",
+                            "target `{}` serve URL must start with http:// or https://: {url}",
                             target.id
                         )));
                     }
@@ -551,7 +551,7 @@ pub fn add_serve_target(
     let url = url.trim().trim_end_matches('/').to_string();
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(VaultError::InvalidInput(format!(
-            "serve URL must start with http://: {url}"
+            "serve URL must start with http:// or https://: {url}"
         )));
     }
     if let Some(reference) = token_ref {
@@ -991,6 +991,8 @@ mod tests {
             hosts,
             webdav: false,
             limits: crate::ratelimit::RateLimitConfig::default(),
+            tls_cert: None,
+            tls_key: None,
         };
         let mut server = Server::start(&serve_vault, "127.0.0.1:0", config).expect("start server");
         let url = server.url();

@@ -62,6 +62,7 @@ pub mod ssh;
 pub mod target;
 pub mod tier;
 pub mod tierpolicy;
+mod tls;
 pub mod tombstone;
 pub mod trash;
 pub mod vault;
