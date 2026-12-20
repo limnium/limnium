@@ -497,7 +497,7 @@ GUI.
 |---|---|
 | First run | One screen, one CTA: choose what to protect → "Protect this Mac" (Gemini entry). Limnium setup shows the reduction estimate before the first snapshot. |
 | Daemon offline | Status bar reads "Sample data — daemon offline"; every screen renders the labelled offline sample (`MockClient`) or an honest empty state — never fixtures presented as live data. Settings shows an offline banner. |
-| Scanning/snapshot in progress | The Overview hero becomes the progress panel; the menu-bar extra shows `Limnium (backing up)` with `Backing up · N / M files`; other screens stay usable. |
+| Scanning/snapshot in progress | The Overview hero becomes the progress panel; the menu-bar extra swaps to its backing-up glyph with the `Limnium (backing up)` tooltip and `Backing up · N / M files` progress line; other screens stay usable. |
 | Empty states | The lake ripple illustration + one sentence + the next action. Never a blank pane. |
 | Errors | Inline at the point of action, with the retry and the underlying cause (DaisyDisk's error taxonomy: permission / network / read-only / missing). |
 | Cold-tier touched | Cost sheet, always (Cost honesty). |
@@ -939,11 +939,18 @@ unexported), so macOS uses audited native shims instead of GPUI
 surfaces. The **menu-bar extra** is `packaging/macos/status/LimniumStatus.m`
 compiled to `Contents/Frameworks/LimniumStatus.dylib` (one `NSStatusItem`
 with an `NSMenu`: status line, Open Limnium, Back Up Now, Pause/Resume,
-separator, progress line), loaded with `dlopen()` by
+separator, progress line). The status item is a template SF Symbol
+(`drop.fill` protected, `arrow.triangle.2.circlepath` backing up,
+`pause.circle.fill` paused, `exclamationmark.triangle.fill` at risk,
+`wifi.slash` offline; text title fallback) and the full state title
+rides the tooltip. It is loaded with `dlopen()` by
 `limnium-app/src/statusbar.rs` with raw FFI isolated in one
-`#[allow(unsafe_code)]` module. Menu actions enqueue codes polled every
-1 s: Open activates the app (`NSApp activateIgnoringOtherApps` /
-`App::activate(true)`), Back Up Now rides `Request::Backup`, and
+`#[allow(unsafe_code)]` module. The shell entity is retained across
+window closes so polling keeps running with no window open; Dock /
+Finder activation (`cx.on_reopen`) and the menu-bar Open action reopen
+the window when it was closed and activate it otherwise. Menu actions
+enqueue codes polled every 1 s: Open activates and reopens, Back Up
+Now rides `Request::Backup`, and
 Pause/Resume sends `Request::PauseSchedule` (`limnium schedule --pause`
 / `--resume` persists `daemon.json` `paused`; scheduled cycles and
 continuous triggers skip while paused, manual backups still run,
@@ -952,6 +959,16 @@ The persisted `menu_bar_status` pref (default on) and a Settings →
 Alerts toggle control it; dev builds without the dylib show
 `menu-bar extra unavailable`, tests never create real status items (pure
 helpers/prefs only).
+
+**In-app daemon service setup**: Settings → **Background protection**
+(and the onboarding Finish step when `limniumd` is offline) installs,
+starts, and removes the per-user daemon service through the shared
+`limnium_cli::service` module using the bundled daemon helper
+(`Contents/Helpers/limniumd` in the macOS bundle, sibling `limniumd`
+otherwise) — the same launchd LaunchAgent / systemd user unit / Windows
+SCM service `limnium daemon install` manages, without requiring a
+terminal. `limnium-app/src/service_ui.rs` holds the helper-path
+resolution and status summary, both unit-tested.
 
 **Linux tray (`StatusNotifierItem` + `DBusMenu`)**: `limnium-app/src/tray.rs`
 implements the session-D-Bus tray directly in pure Rust with `zbus` 5 (MIT,

@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, AnyWindowHandle, ClickEvent, ClipboardItem, Context, CursorStyle,
-    Div, FocusHandle, FontWeight, IntoElement, KeyDownEvent, PathBuilder, PathPromptOptions, Rgba,
-    SharedString, Timer, Window,
+    div, point, prelude::*, px, size, AnyWindowHandle, App, Bounds, ClickEvent, ClipboardItem,
+    Context, CursorStyle, Div, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    PathBuilder, PathPromptOptions, Rgba, SharedString, Timer, TitlebarOptions, Window,
+    WindowBounds, WindowOptions,
 };
 
 use crate::ai_ui::{
@@ -54,6 +55,28 @@ const PICK_DUPLICATES_PROMPT: &str = "Choose Folders to Scan";
 const ALERT_POLL_INTERVAL_SECS: u64 = 15;
 /// How often the app drains menu-bar actions and refreshes the status item.
 const STATUS_POLL_INTERVAL_SECS: u64 = 1;
+
+/// Open the main application window with `entity` as its root view.
+/// Used at startup and to reopen the window after it was closed (Dock
+/// click, Finder activation, or the menu-bar Open action).
+#[must_use]
+pub fn open_app_window(cx: &mut App, entity: Entity<LimniumApp>) -> Option<AnyWindowHandle> {
+    let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Limnium".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |_, _| entity,
+        )
+        .ok()?;
+    Some(handle.into())
+}
 
 /// Keyboard hint shown in the status bar (macOS shows ⌘, elsewhere Ctrl).
 fn keyboard_hint(locale: Locale) -> &'static str {
@@ -165,6 +188,8 @@ pub struct LimniumApp {
     /// or when Refresh/Export runs.
     diag_panel: Option<limnium_core::DiagnosticsBundle>,
     diag_attempted: bool,
+    /// Settings → Background protection: cached daemon service state.
+    service_status: Option<crate::service_ui::ServiceStatus>,
     /// Shell-level focus fallback so app shortcuts keep working even
     /// when the previously focused control disappears on navigation.
     root_focus: FocusHandle,
@@ -343,6 +368,7 @@ impl LimniumApp {
             wizard_focus,
             diag_panel: None,
             diag_attempted: false,
+            service_status: None,
             root_focus,
             nav_focus,
             search_form: SearchForm::default(),
@@ -498,9 +524,17 @@ impl LimniumApp {
     fn dispatch_status_action(&mut self, action: StatusAction, cx: &mut Context<Self>) -> bool {
         match action {
             StatusAction::Open => {
-                #[cfg(target_os = "windows")]
-                if let Some(handle) = self.window_handle {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                let windows = cx.windows();
+                if windows.is_empty() {
+                    let entity = cx.entity();
+                    if let Some(handle) = open_app_window(cx, entity) {
+                        self.window_handle = Some(handle);
+                    }
+                } else {
+                    for handle in &windows {
+                        let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    }
+                    self.window_handle = windows.first().copied();
                 }
                 cx.activate(true);
                 false
@@ -4787,7 +4821,7 @@ impl LimniumApp {
             ))
     }
 
-    fn onboarding_finish_step(&self) -> Div {
+    fn onboarding_finish_step(&mut self, cx: &mut Context<Self>) -> Div {
         let probe = probe_vault(&self.vault_dir, !self.client.offline());
         let config = limnium_cli::config::DaemonConfig::load(&self.vault_dir).unwrap_or_default();
         let status = limnium_cli::setup::encryption_status(&self.vault_dir).ok();
@@ -4830,20 +4864,47 @@ impl LimniumApp {
             column = column.child(div().text_size(px(12.5)).text_color(FG_SOFT).child(line));
         }
         if !probe.daemon_online {
-            column = column.child(
-                div()
-                    .rounded_lg()
-                    .px_4()
-                    .py_3()
-                    .bg(dim(WARN, 0.10))
-                    .border_1()
-                    .border_color(dim(WARN, 0.35))
-                    .text_size(px(12.))
-                    .text_color(WARN)
-                    .child(
-                        "limniumd is not running. Your vault and settings are saved; start limniumd (or install the service with `limnium daemon install`) to begin snapshots. You can finish and explore the app now.",
-                    ),
-            );
+            let mut banner = div()
+                .rounded_lg()
+                .px_4()
+                .py_3()
+                .bg(dim(WARN, 0.10))
+                .border_1()
+                .border_color(dim(WARN, 0.35))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(WARN)
+                        .child(
+                            "limniumd is not running. Your vault and settings are saved — install the background service to start snapshotting automatically at login, or finish and explore the app now.",
+                        ),
+                );
+            banner = banner.child(Self::button(
+                cx,
+                "wizard-install-service",
+                "Install & start background service",
+                ACCENT,
+                BG,
+                |this, _, _, cx| {
+                    match crate::service_ui::install_service(&this.vault_dir) {
+                        Ok(message) => {
+                            this.wizard_set_message(true, format!("Background service: {message}"));
+                        }
+                        Err(error) => {
+                            this.wizard_set_message(
+                                false,
+                                format!("Install background service failed: {error}"),
+                            );
+                        }
+                    }
+                    this.client = crate::client::connect_vault(&this.vault_dir);
+                    cx.notify();
+                },
+            ));
+            column = column.child(banner);
         }
         column
     }
@@ -4860,7 +4921,7 @@ impl LimniumApp {
             OnboardingStep::Schedule => self.onboarding_schedule_step(cx),
             OnboardingStep::Encryption => self.onboarding_encryption_step(cx),
             OnboardingStep::Provider => self.onboarding_provider_step(),
-            OnboardingStep::Finish => self.onboarding_finish_step(),
+            OnboardingStep::Finish => self.onboarding_finish_step(cx),
         };
         let mut left = div().flex().items_center().gap_2();
         if step.prev().is_some() {
@@ -9432,6 +9493,7 @@ impl LimniumApp {
     fn render_settings(&mut self, cx: &mut Context<Self>) -> Div {
         self.ensure_diagnostics_loaded();
         self.ensure_ai_config_loaded();
+        self.ensure_service_status_loaded();
         let settings = self.client.settings();
         let offline = self.client.offline();
         let mut root = div().flex().flex_col().gap_4();
@@ -9464,6 +9526,7 @@ impl LimniumApp {
                 .child(Self::settings_vault_card(&settings, self.locale))
                 .child(Self::settings_daemon_card(&settings, offline, self.locale)),
         )
+        .child(self.settings_service_card(cx))
         .child(
             div()
                 .flex()
@@ -11035,6 +11098,128 @@ impl LimniumApp {
             .child(Self::hint("CLI: limnium daemon status".to_string()))
     }
 
+    // ----- Settings: background daemon service -------------------------
+
+    /// Load the cached daemon-service state once per Settings open.
+    fn ensure_service_status_loaded(&mut self) {
+        if self.service_status.is_none() {
+            self.service_status = Some(crate::service_ui::service_status());
+        }
+    }
+
+    fn refresh_service_status(&mut self) {
+        self.service_status = Some(crate::service_ui::service_status());
+    }
+
+    /// Install and start the per-user `limniumd` service (launchd /
+    /// systemd --user / Windows SCM) from the bundled daemon helper.
+    fn install_daemon_service(&mut self, cx: &mut Context<Self>) {
+        match crate::service_ui::install_service(&self.vault_dir) {
+            Ok(message) => {
+                self.toast = Some(format!("Background protection: {message}").into());
+                self.client = crate::client::connect_vault(&self.vault_dir);
+                self.diag_panel = None;
+                self.diag_attempted = false;
+            }
+            Err(error) => {
+                self.toast = Some(format!("Install background service failed: {error}").into());
+            }
+        }
+        self.refresh_service_status();
+        cx.notify();
+    }
+
+    /// Stop and remove the per-user `limniumd` service.
+    fn remove_daemon_service(&mut self, cx: &mut Context<Self>) {
+        match crate::service_ui::uninstall_service() {
+            Ok(message) => {
+                self.toast = Some(format!("Background protection removed: {message}").into());
+            }
+            Err(error) => {
+                self.toast = Some(format!("Remove background service failed: {error}").into());
+            }
+        }
+        self.refresh_service_status();
+        cx.notify();
+    }
+
+    /// Settings → Background protection: install, start, or remove the
+    /// `limniumd` service so scheduled snapshots run automatically at
+    /// login without opening a terminal.
+    fn settings_service_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let status = self
+            .service_status
+            .clone()
+            .unwrap_or_else(crate::service_ui::service_status);
+        let online = !self.client.offline();
+        let (tone, state_line) = if online {
+            (
+                OK,
+                format!("limniumd running · service {}", status.summary()),
+            )
+        } else if status.installed {
+            (
+                WARN,
+                format!("limniumd not reachable · service {}", status.summary()),
+            )
+        } else {
+            (
+                WARN,
+                "limniumd not running · background service not installed".to_string(),
+            )
+        };
+        let card = Self::panel("Background protection")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(dot(tone, 8.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(FG)
+                            .child(state_line),
+                    ),
+            )
+            .child(Self::hint(
+                "Runs limniumd at login and keeps scheduled snapshots going when Limnium is closed. Uses launchd (macOS), systemd --user (Linux), or the Windows service manager."
+                    .to_string(),
+            ));
+        let mut row = div().flex().flex_wrap().items_center().gap_2();
+        row = row.child(Self::button(
+            cx,
+            "service-install",
+            "Install & start background service",
+            ACCENT,
+            BG,
+            |this, _, _, cx| this.install_daemon_service(cx),
+        ));
+        if status.installed {
+            row = row.child(Self::button(
+                cx,
+                "service-remove",
+                "Stop & remove service",
+                MUTED,
+                FG,
+                |this, _, _, cx| this.remove_daemon_service(cx),
+            ));
+        }
+        row = row.child(Self::button(
+            cx,
+            "service-refresh",
+            "Refresh",
+            MUTED,
+            FG,
+            |this, _, _, cx| {
+                this.refresh_service_status();
+                cx.notify();
+            },
+        ));
+        card.child(row)
+    }
+
     // ----- Settings: alerts, keys, diagnostics (#91, #107) -------------
 
     /// Collect the diagnostics bundle once when Settings first opens
@@ -12371,9 +12556,7 @@ impl LimniumApp {
 
 impl Render for LimniumApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.window_handle.is_none() {
-            self.window_handle = Some(window.window_handle());
-        }
+        self.window_handle = Some(window.window_handle());
         // The shell root is the keyboard-focus fallback: make sure some
         // live element owns focus so app shortcuts always dispatch.
         if window.focused(cx).is_none() {
