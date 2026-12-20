@@ -56,6 +56,7 @@ pub mod search;
 pub mod serve;
 pub mod sftp;
 pub mod sigv4;
+pub mod smb;
 pub mod snapshot_verify;
 pub mod space;
 pub mod sparse;
@@ -209,6 +210,7 @@ pub use search::{
 };
 pub use serve::{HostConfig, ServeConfig, Server, TlsInfo};
 pub use sftp::{SftpAttrs, SftpClient, SftpError, SftpObjectInfo, SftpStatus, SftpTransport};
+pub use smb::{SmbClient, SmbError, SmbObjectInfo, SmbTransport};
 pub use snapshot_verify::{
     verify_restored_tree, verify_snapshot_from_source, RestoreVerification, VerifyMode,
     DEFAULT_VERIFY_SAMPLE,

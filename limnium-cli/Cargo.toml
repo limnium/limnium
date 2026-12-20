@@ -60,6 +60,13 @@ sha1 = "0.10"
 # Test-only: chacha20-poly1305@openssh.com in the shared mock server.
 chacha20 = "0.9"
 poly1305 = "0.8"
+# Test-only: the shared loopback mock SMB2 server in
+# `limnium-core/tests/common/smb.rs` uses smb2's message codecs and the
+# pure-Rust MD4/MD5 primitives (NTLMv2 session-key derivation). Not in the
+# CLI/daemon build.
+smb2 = { version = "=0.28.0", default-features = false, features = ["tokio"] }
+md4 = "0.11"
+md-5 = "0.11"
 
 [lints]
 workspace = true

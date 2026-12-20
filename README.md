@@ -600,7 +600,10 @@ redacted errors; list/put/ranged-get/metadata/delete, upload sessions/
 resumable uploads, cloud sync/resume/restore, and WORM refusal all mirror
 the WebDAV path. SFTP/SSH is implemented with a self-contained pure-Rust
 SSH-2 + SFTP v3 client (no C/assembly, MSRV 1.85; see `docs/providers.md`
-— SFTP provider).
+— SFTP provider). SMB2/3 is implemented with a pure-Rust client over the
+`smb2` crate (named-account NTLM, signed sessions by default, optional
+SMB3 encryption, no `libsmbclient`/subprocesses/OS mount; see
+`docs/providers.md` — SMB provider).
 
 ### Ransomware detection, WORM/Object Lock, and holds (#115)
 

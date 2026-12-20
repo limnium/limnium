@@ -137,6 +137,18 @@ sha1 = "0.10"
 # already in Cargo.lock through chacha20poly1305 0.10.1).
 chacha20 = "0.9"
 poly1305 = "0.8"
+# Pure-Rust SMB2/3 provider transport (wave 19). `smb2` 0.28.0 is
+# `#![forbid(unsafe_code)]`, MIT OR Apache-2.0, declares MSRV 1.85, and
+# pulls no C/FFI (no `-sys` crates, no ring/aws-lc-rs). Its crypto comes
+# from the RustCrypto crates; pinned exact so the audited tree does
+# not drift. 0.28.0 is the newest release that both declares MSRV 1.85
+# and accepts `ctutils ^0.4.2`: 0.29-0.34 cap ctutils below 0.4.3, which
+# conflicts with `rsa 0.10`'s `crypto-bigint` (`ctutils ^0.4.8`) already
+# in the SSH-2 tree, and 0.35+ raises MSRV above 1.85. Only the `tokio`
+# runtime backend is enabled (no smol); the transport drives it from a
+# small current-thread runtime per operation.
+smb2 = { version = "=0.28.0", default-features = false, features = ["tokio"] }
+tokio = { version = "1", default-features = false, features = ["rt"] }
 
 # Restore-side xattr materialization (#19, #23). `xattr` is
 # MIT/Apache-2.0, pure Rust, Unix-only; non-Unix targets report host
@@ -180,6 +192,14 @@ windows = { version = "0.58", features = [
     "Win32_System_Threading",
     "Win32_UI_Shell",
 ] }
+
+# Test-only: the loopback mock SMB2 server derives the NTLMv2 session key
+# from the client's AUTHENTICATE message (MD4/MD5 only; HMAC-MD5 and the
+# response signing use the pure-Rust primitives directly). Dev-dependencies
+# only; not in the core/CLI/daemon build.
+[dev-dependencies]
+md4 = "0.11"
+md-5 = "0.11"
 
 # Test-only platform crates for building fidelity fixtures.
 [target.'cfg(unix)'.dev-dependencies]

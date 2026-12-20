@@ -306,6 +306,9 @@ fn provider_credential_ref(transport: &ProviderTransport) -> Option<String> {
                 refs.push(redact_credential_ref(reference));
             }
         }
+        ProviderTransport::Smb(smb) => {
+            refs.push(redact_credential_ref(&smb.password_ref));
+        }
     }
     if refs.is_empty() {
         None
@@ -363,6 +366,13 @@ fn provider_targets(
                     ProviderTransport::Sftp(sftp) => (
                         "sftp".to_string(),
                         Some(format!("{}@{}:{}", sftp.username, sftp.host, sftp.port)),
+                    ),
+                    ProviderTransport::Smb(smb) => (
+                        "smb".to_string(),
+                        Some(format!(
+                            "{}@{}:{}/{}",
+                            smb.username, smb.host, smb.port, smb.share
+                        )),
                     ),
                 };
                 targets.insert(

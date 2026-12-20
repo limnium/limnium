@@ -24,6 +24,7 @@ use crate::provider_route::{
 };
 use crate::s3::S3Client;
 use crate::sftp::{SftpClient, SftpError};
+use crate::smb::{SmbClient, SmbError};
 use crate::vault::Vault;
 use crate::webdav_client::{WebDavClient, WebDavError};
 use crate::worm::{WormObjectKind, WormUploadContext};
@@ -78,6 +79,10 @@ fn map_onedrive_error(provider: &str, error: &OneDriveError) -> VaultError {
 }
 
 fn map_sftp_error(provider: &str, error: &SftpError) -> VaultError {
+    VaultError::Corrupt(format!("provider `{provider}`: {error}"))
+}
+
+fn map_smb_error(provider: &str, error: &SmbError) -> VaultError {
     VaultError::Corrupt(format!("provider `{provider}`: {error}"))
 }
 
@@ -463,6 +468,55 @@ pub fn test_provider_endpoint(
                 message: format!(
                     "connected to {}@{}:{} (prefix {})",
                     transport.username, transport.host, transport.port, transport.prefix
+                ),
+                warnings,
+            })
+        }
+        ProviderTransport::Smb(transport) => {
+            let started = Instant::now();
+            let client = SmbClient::from_transport(transport)
+                .map_err(|error| map_smb_error(&endpoint.id, &error))?;
+            let listed = client
+                .list_objects("")
+                .map_err(|error| map_smb_error(&endpoint.id, &error))?;
+            let mut warnings = Vec::new();
+            if write_probe {
+                let probe = format!(
+                    ".limnium-probe-{}-{}",
+                    std::process::id(),
+                    crate::vault::now_ms()
+                );
+                let probe_bytes = b"limnium connection probe";
+                client
+                    .put_object(&probe, probe_bytes)
+                    .map_err(|error| map_smb_error(&endpoint.id, &error))?;
+                let len = client
+                    .head_object(&probe)
+                    .map_err(|error| map_smb_error(&endpoint.id, &error))?;
+                let expected = Some(probe_bytes.len() as u64);
+                if len != expected {
+                    warnings.push(format!(
+                        "write probe length mismatch: expected {expected:?}, got {len:?}"
+                    ));
+                }
+                if let Err(error) = client.delete_object(&probe) {
+                    warnings.push(format!("write probe cleanup failed: {error}"));
+                }
+            }
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Ok(ConnectionTestReport {
+                provider: endpoint.id.clone(),
+                transport: "smb".to_string(),
+                ok: true,
+                objects_seen: listed.len(),
+                latency_ms,
+                message: format!(
+                    "connected to {}@{}:{} share `{}` (prefix {})",
+                    transport.username,
+                    transport.host,
+                    transport.port,
+                    transport.share,
+                    transport.root_path()
                 ),
                 warnings,
             })
@@ -894,6 +948,61 @@ pub fn bootstrap_provider(
                     "{}@{}:{}",
                     transport.username, transport.host, transport.port
                 ),
+                prefix: transport.prefix.clone(),
+                bucket_existed,
+                bucket_created,
+                existing_objects: listed.len(),
+                existing_bytes,
+                layout_ok,
+                warnings,
+            })
+        }
+        ProviderTransport::Smb(transport) => {
+            let client = SmbClient::from_transport(transport)
+                .map_err(|error| map_smb_error(&endpoint.id, &error))?;
+            let mut bucket_existed = true;
+            let mut bucket_created = false;
+            let listed = match client.list_objects("") {
+                Ok(listed) => listed,
+                Err(error) if error.is_not_found() => {
+                    bucket_existed = false;
+                    if !create_bucket {
+                        return Err(VaultError::Corrupt(format!(
+                            "provider `{}` SMB directory `{}` on share `{}` does not exist;                              pass --create-bucket to create it",
+                            endpoint.id,
+                            transport.root_path(),
+                            transport.share
+                        )));
+                    }
+                    bucket_created = client
+                        .ensure_root()
+                        .map_err(|error| map_smb_error(&endpoint.id, &error))?;
+                    match client.list_objects("") {
+                        Ok(listed) => listed,
+                        Err(error) if error.is_not_found() => Vec::new(),
+                        Err(error) => return Err(map_smb_error(&endpoint.id, &error)),
+                    }
+                }
+                Err(error) => return Err(map_smb_error(&endpoint.id, &error)),
+            };
+            let objects: Vec<(String, u64)> = listed
+                .iter()
+                .map(|object| (object.name.clone(), object.size))
+                .collect();
+            let existing_bytes: u64 = listed.iter().map(|object| object.size).sum();
+            let retrieval_class = endpoint.storage_class == Some(StorageClass::Cold);
+            let mut warnings = Vec::new();
+            let layout_ok = audit_listed_layout(&objects, retrieval_class, &mut warnings);
+            if bucket_created {
+                warnings.push(format!(
+                    "created SMB directory `{}`",
+                    transport.root_path()
+                ));
+            }
+            Ok(BootstrapReport {
+                provider: endpoint.id.clone(),
+                transport: "smb".to_string(),
+                bucket: format!("//{}/{}", transport.host, transport.share),
                 prefix: transport.prefix.clone(),
                 bucket_existed,
                 bucket_created,

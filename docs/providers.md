@@ -230,7 +230,7 @@ splits the storage-class bytes across replica providers by slab weight).
 
 ## Credential references and the OS keychain
 
-Every provider/OAuth/SFTP/AI/webhook secret is configured as a
+Every provider/OAuth/SFTP/SMB/AI/webhook secret is configured as a
 **credential reference** — Limnium never stores secret values in
 `providers.json` (or `ai.json`, `targets.json`, `policy.json`,
 `daemon.json`):
@@ -289,9 +289,9 @@ cmdkey /generic:limnium:limnium/s3-secret /user:s3-secret /pass:<secret>
 
 OAuth token files stay `file:PATH` (they are JSON documents with access
 and refresh tokens, rotated atomically on refresh); OAuth client
-secrets, passwords, API keys, SSH/SFTP passwords/keys/passphrases, S3
-keys, WebDAV passwords, serve bearer tokens, and alert webhook URLs may
-all use `keychain:SERVICE/ACCOUNT`.
+secrets, passwords, API keys, SSH/SFTP passwords/keys/passphrases, SMB
+passwords, S3 keys, WebDAV passwords, serve bearer tokens, and alert
+webhook URLs may all use `keychain:SERVICE/ACCOUNT`.
 
 ## S3-compatible transport (#89)
 
@@ -651,8 +651,9 @@ limnium provider setup --id nas --webdav-url http://127.0.0.1:8080/dav \
   Google Drive, OneDrive) are implemented over the same HTTP/1.1 +
   in-process TLS client — see "OAuth consumer storage providers" below;
   SFTP/SSH is implemented with a self-contained pure-Rust SSH-2 + SFTP v3
-  client — see "SFTP provider" below. The default build stays air-gapped
-  until configured.
+  client — see "SFTP provider" below; SMB2/3 is implemented with a
+  pure-Rust client over the `smb2` crate — see "SMB provider" below.
+  The default build stays air-gapped until configured.
 
 ## Guided onboarding and cloud sync (#90)
 
@@ -731,23 +732,25 @@ entirely over daemon IPC (IPC-first law — no second vault
 implementation in the GUI):
 
 - **List**: configured endpoints (`ProviderList`), transport kind
-  (`local-dir` / `http` / `s3` / `webdav` / `sftp` / consumer backends), location/prefix/detail,
+  (`local-dir` / `http` / `s3` / `webdav` / `sftp` / `smb` / consumer backends), location/prefix/detail,
   credential-reference summary (references, env var names, or
   credentials-file path only), latency, per-provider upload/read
   counters, and the current cloud-sync schedule.
 - **Add / edit**: a provider form with kind selection and fields for
   every transport (`ProviderSet`; saving an existing id replaces it).
-  S3, WebDAV, OAuth, and SFTP fields are **credential references only**
-  (`env:VAR` / `file:PATH` / `keychain:SERVICE/ACCOUNT`); the SFTP
-  form also exposes SSH config reference, host alias, `ProxyJump`, and
-  ssh-agent toggle fields; the form has no raw secret inputs,
-  and validation errors (missing id, empty bucket/path, bad scheme,
-  invalid endpoint/TLS host, invalid latency/storage class) appear as
-  toasts.
+  S3, WebDAV, OAuth, SFTP, and SMB fields are **credential references
+  only** (`env:VAR` / `file:PATH` / `keychain:SERVICE/ACCOUNT`); the
+  SFTP form also exposes SSH config reference, host alias, `ProxyJump`,
+  and ssh-agent toggle fields; the SMB form exposes host, port, share,
+  username, share-relative prefix, password reference, domain, and
+  require-signing / require-encryption toggles; the form has no raw
+  secret inputs, and validation errors (missing id, empty bucket/path,
+  bad scheme, invalid endpoint/TLS host, invalid latency/storage class)
+  appear as toasts.
 - **Test / test + write probe / Bootstrap**: `ProviderTest` (list +
   optional PUT/HEAD/DELETE probe), `ProviderBootstrap` (bucket,
-  WebDAV collection, or SFTP directory plus layout validation, creating
-  it if needed).
+  WebDAV collection, SFTP directory, or SMB share prefix plus layout
+  validation, creating it if needed).
 - **Sync / dry-run**: `CloudSync` for one provider or all configured
   providers, with a dry-run cost preview that performs no uploads, and
   a result toast reporting uploads, skips, deferrals, projected cost, or
@@ -826,8 +829,16 @@ and reports that it is not available over `--daemon`.
   through the SFTP replica, WORM refusal, CLI add/setup/test/bootstrap/
   sync/list/restore/remove, daemon IPC provider requests, and CLI
   `--daemon` parity.
+- **SMB**: a std-TCP loopback mock SMB2 server (`MockSmb` in
+  `limnium-core/tests/common/smb.rs`) speaks SMB2 negotiate/session/
+  tree connect with NTLMv2 auth, signing, encryption negotiation, and
+  failure injection. Tests cover CRUD/ranges/listing/retries,
+  credential-reference redaction, auth failures, signing/encryption
+  requirements, bootstrap/test/write probe/layout validation, cloud
+  sync cost preview + uploads + failure/resume, provider placement/
+  routing, restore through the SMB replica, and WORM refusal.
 - **GUI**: app model tests cover provider form validation/endpoint
-  building/round-tripping for every transport including SFTP,
+  building/round-tripping for every transport including SFTP and SMB,
   provider-list reply parsing (locations, credential-reference
   summaries, stats, schedule), and offline sample-client behavior.
 
@@ -1266,10 +1277,122 @@ limnium provider setup --id nas \
   placement/routing, and WORM refusal. No real network hosts or
   credentials are used.
 
+## SMB provider (wave 19)
+
+An SMB2/3 file server (Windows share, Samba, NAS appliance) can be a
+provider endpoint alongside S3-compatible buckets, WebDAV collections,
+OAuth consumer storages, SFTP servers, local directories, and read-only
+HTTP range endpoints. The client is pure Rust
+(`limnium-core/src/smb.rs`) over the `smb2` crate (MIT OR Apache-2.0,
+`#![forbid(unsafe_code)]`, MSRV 1.85, no C/FFI): no `libsmbclient`, no
+subprocesses, and no OS mount. It is opt-in: nothing is contacted until
+an SMB endpoint is configured and an operation is requested.
+
+```sh
+# Password via an environment-variable reference (default port 445)
+limnium provider add --id nas \
+  --smb-host nas.lan --smb-share backups --smb-username backup \
+  --smb-prefix limnium/slabs \
+  --smb-password-ref env:LIMNIUM_SMB_PASSWORD \
+  --smb-require-encryption
+
+# One-command onboarding with keychain credentials
+limnium provider setup --id nas \
+  --smb-host nas.lan --smb-port 445 --smb-share backups \
+  --smb-username backup --smb-domain CORP --smb-prefix limnium/slabs \
+  --smb-password-ref keychain:limnium/smb-backup \
+  --smb-require-signing true --smb-require-encryption \
+  --create-bucket --write-probe --schedule
+```
+
+- **Credentials are references only.** `providers.json` stores
+  `password_ref` as `env:VAR`, `file:PATH`, or
+  `keychain:SERVICE/ACCOUNT`; raw values are rejected by validation
+  (`SmbTransport` denies unknown fields, so a raw `"password"` key fails
+  deserialization with an error naming the field). Values resolve in
+  memory only when a connection is opened, `Debug` output for the
+  transport/client is redacted, and errors name references, hosts,
+  users, and shares — never secrets.
+- **Authentication and transport security**: named-account NTLM
+  (optional `domain` / `--smb-domain` for a NetBIOS/NT domain). The
+  `smb2` client signs every request on a named-account session
+  (HMAC-SHA256 on SMB 2.x, AES-CMAC/GMAC on SMB 3.x) and verifies every
+  response signature. `require_signing` (default **true**,
+  `--smb-require-signing`) refuses a guest/anonymous session that would
+  be unsigned. `require_encryption` (default false,
+  `--smb-require-encryption`) refuses a share/session that did not
+  negotiate SMB 3 encryption (AES-128/256-CCM/GCM). Encryption
+  otherwise follows what the server offers; there is no client-side
+  "force plaintext" switch.
+- **Configuration**: `providers.json` stores `"transport": {"smb":
+  {"host": "nas.lan", "port": 445, "share": "backups", "username":
+  "backup", "password_ref": "env:…", "domain": null,
+  "prefix": "limnium/slabs", "require_signing": true,
+  "require_encryption": false, "timeout_ms": 30000, "max_attempts": 3,
+  "retry_delay_ms": 200}}`. The prefix is share-relative (`""` is the
+  share root) and rejects `..`/`.` segments, backslashes, `:` and
+  control characters. Object names stay flat (no `/`, `\`, `:`, NUL,
+  control characters).
+- **Operations** (`limnium-core/src/smb.rs`): directory listing
+  (directories and temp/non-file entries skipped, sorted
+  deterministically by name), whole-object put (`CREATE` overwrite +
+  chunked `WRITE` + `FLUSH`), whole/ranged get (`CREATE` + offset
+  `READ`s — chunks capped at 512 KiB or the server's `MaxReadSize`),
+  `HEAD` (`CREATE` + `QUERY_INFO` compound for size), delete (`CREATE`
+  + `SET_INFO` disposition + `CLOSE`; not-found is idempotent success),
+  segment-by-segment idempotent directory creation, and object probes
+  for sync resume. Each operation opens a fresh SMB2 connection/session/
+  share tree on a current-thread runtime, closes it, and retries
+  retryable failures (`max_attempts`, default 3; exponential backoff
+  from `retry_delay_ms`, default 200 ms; `timeout_ms`, default 30 s).
+- **Bootstrap**: `provider bootstrap` lists the share prefix; when it is
+  missing and `--create-bucket` is given, the directory path is created
+  segment-by-segment. The same metadata-on-cold layout validation as
+  S3/WebDAV/SFTP applies.
+- **Test**: `provider test` lists the prefix; `--write-probe` adds a
+  `PUT` + `HEAD` + `DELETE` round-trip of a tiny probe object.
+- **Routing/placement/sync/restore**: SMB endpoints go through the same
+  provider router, placement, `provider sync`, cost preview,
+  resume/failure reports, usage counters, egress ledger, and ranged
+  restore path as S3/WebDAV/SFTP providers. `provider place`/`provider
+  sync` upload slab objects only. Object Lock / WORM is refused for SMB
+  providers with an explicit `PolicyRefused` error (SMB has no Object
+  Lock API).
+- **CLI**: `provider add` / `provider setup` accept `--smb-host`,
+  `--smb-port`, `--smb-share`, `--smb-username`, `--smb-password-ref`,
+  `--smb-domain`, `--smb-prefix`, `--smb-require-signing`,
+  `--smb-require-encryption`, `--smb-timeout-ms`, `--smb-max-attempts`,
+  and `--smb-retry-delay-ms`. `--smb-require-signing` takes a boolean
+  (`true` default; pass `--smb-require-signing false` to allow an
+  unsigned session). `--daemon provider add` maps the same fields onto
+  `Request::ProviderSet` (the endpoint's `smb` transport is carried in
+  the IPC JSON).
+- **GUI**: Settings → Provider setup offers an SMB kind with host,
+  port, share, username, share-relative prefix, password-reference,
+  domain, and require-signing / require-encryption toggles; saving goes
+  through `ProviderSet` over daemon IPC and the form has no raw
+  password field.
+- **Limitations**: SMB2/3 only (no SMB1/CIFS); no DFS referrals
+  (`dfs_enabled: false`), no SMB compression (`compression: false`), no
+  multi-channel, and no continuous change notifications. Each operation
+  opens a new session (no persistent connection pool). `smb2` is
+  pinned to `=0.28.0` (the newest release declaring MSRV 1.85 that
+  accepts the workspace's `ctutils`/`crypto-bigint` tree). Only
+  named-account username/password NTLM is wired (no Kerberos/SSO).
+- **Tests**: unit tests in `limnium-core/src/smb.rs` cover prefix/name
+  safety, transport validation, unknown-field/raw-password rejection,
+  and redaction; integration tests in
+  `limnium-core/tests/smb_provider.rs` run against a local loopback
+  mock SMB2 server (`MockSmb` in `limnium-core/tests/common/smb.rs`) —
+  CRUD/ranges/listing/retries, auth failures, signing/encryption
+  requirements, credential redaction, bootstrap/test/write probe/layout
+  validation, cloud sync cost preview + resume/restore, router
+  placement/routing, restore through the SMB replica, and WORM refusal.
+
 ### Consumer/object backends beyond S3 (#105) — status
 
 The provider layer (`SlabProvider` / provider router + `ProviderTransport`
 enum) remains the extension point, and `cloud_sync` operates on the
 router's list/write/head interface. **Implemented and tested**: WebDAV,
-Dropbox, Google Drive, OneDrive, and SFTP/SSH.
+Dropbox, Google Drive, OneDrive, SFTP/SSH, and SMB2/3.
 
