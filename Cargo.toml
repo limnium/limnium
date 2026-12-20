@@ -70,17 +70,18 @@ limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 # omnizip-lzma 0.21.133 BT4-walk speedup, 0.3.80 adds the fourth
 # extract pass (seekable extract seam, match-copy and pool tuning), and
 # 0.3.81 adds the fifth extract pass (CXF2 csv-xform payload, streaming
-# num-xform) (#380-#386).
+# num-xform), and 0.3.82 enables the omnizip-lzma 0.21.135 optimal-parser
+# knobs for max-ratio create (#380-#386).
 # `http` enables the engine's range-streaming HttpLocator (#2 tiered
 # locator); it is pure std TCP, no new dependency.
 # `key-wrap` + `signing` are the product-side vault encryption
 # primitives for issue #5 (HPKE X25519 envelopes, Ed25519 manifests).
-limnifs-core = { version = "0.3.81", features = ["http", "key-wrap", "signing"] }
+limnifs-core = { version = "0.3.82", features = ["http", "key-wrap", "signing"] }
 # `xattr` turns on host extended-attribute capture (macOS com.apple.*
 # resource forks/FinderInfo, user.* xattrs) during snapshot surveys
 # (#19, #23). The crate is MIT/Apache-2.0 and pure Rust.
-limnifs-write = { version = "0.3.81", features = ["xattr"] }
-limnifs-format = "0.3.81"
+limnifs-write = { version = "0.3.82", features = ["xattr"] }
+limnifs-format = "0.3.82"
 clap = { version = "4.5", features = ["derive", "string", "env"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
