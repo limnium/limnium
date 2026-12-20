@@ -1187,10 +1187,13 @@ impl ProviderForm {
                     ),
                     None => None,
                 };
+                let resolve_context = limnium_core::ssh_config::SshResolveContext {
+                    user: optional_trimmed(&self.sftp_username),
+                };
                 let resolved = match (&config, &host_alias) {
                     (Some(config), Some(alias)) => Some(
                         config
-                            .resolve_effective(alias)
+                            .resolve_effective_with_context(alias, &resolve_context)
                             .map_err(|error| error.to_string())?,
                     ),
                     _ => None,

@@ -4,6 +4,13 @@
 //!
 //! - `Host` blocks with `*` / `?` wildcards, comma/whitespace pattern
 //!   lists, and `!` negation;
+//! - `Match` blocks with the supported criteria `all`, `host`,
+//!   `originalhost`, and `user` (each taking comma/whitespace pattern
+//!   lists with `*` / `?` wildcards and `!` negation; multiple criteria
+//!   are combined with AND and criterion-level `!` negation is
+//!   supported).
+//!   `exec`, `canonical`, `final`, `localuser`, `localnetwork`, and
+//!   `tag` are rejected with an explicit unsupported-criterion error;
 //! - `HostName`, `Port`, `User`, `IdentityFile` (accumulated),
 //!   `ProxyJump`, and `ProxyCommand` (parsed only so callers can fail
 //!   closed with a clear "not supported" error);
@@ -15,9 +22,14 @@
 //!   parameter the first matching value in file order wins, while
 //!   `IdentityFile` accumulates every matched value in order.
 //!
-//! Unknown keywords are ignored, as OpenSSH does for client configs.
-//! `ProxyCommand` is deliberately unsupported (no subprocesses in
-//! product paths) and is surfaced to callers for an explicit error.
+//! `Match` criteria are evaluated while walking the blocks in file
+//! order against the resolution context: `originalhost` is the lookup
+//! alias, `host` is the effective hostname (updated as `HostName`
+//! directives take effect), and `user` is the supplied target user
+//! (see [`SshResolveContext`]) or the first `User` value matched so
+//! far. Unknown keywords are ignored, as OpenSSH does for client
+//! configs. `ProxyCommand` is deliberately unsupported (no subprocesses
+//! in product paths) and is surfaced to callers for an explicit error.
 //! Parsed values never include credentials and nothing here logs.
 
 use std::fmt;
@@ -62,9 +74,84 @@ enum HostPattern {
     Negative(String),
 }
 
+fn pattern_list_matches(patterns: &[HostPattern], text: &str) -> bool {
+    let mut positive = false;
+    for pattern in patterns {
+        match pattern {
+            HostPattern::Negative(pattern) => {
+                if glob_match(pattern, text) {
+                    return false;
+                }
+            }
+            HostPattern::Positive(pattern) => {
+                if glob_match(pattern, text) {
+                    positive = true;
+                }
+            }
+        }
+    }
+    positive
+}
+
+/// One `Match` block criterion. Criteria on a line combine with AND.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MatchCriterion {
+    All,
+    Host {
+        negated: bool,
+        patterns: Vec<HostPattern>,
+    },
+    OriginalHost {
+        negated: bool,
+        patterns: Vec<HostPattern>,
+    },
+    User {
+        negated: bool,
+        patterns: Vec<HostPattern>,
+    },
+}
+
+impl MatchCriterion {
+    fn matches(&self, context: &MatchContext<'_>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Host { negated, patterns } => {
+                pattern_list_matches(patterns, context.hostname) != *negated
+            }
+            Self::OriginalHost { negated, patterns } => {
+                pattern_list_matches(patterns, context.original_host) != *negated
+            }
+            Self::User { negated, patterns } => {
+                let matched = context
+                    .user
+                    .is_some_and(|user| pattern_list_matches(patterns, user));
+                matched != *negated
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum BlockSelector {
+    Host(Vec<HostPattern>),
+    Match(Vec<MatchCriterion>),
+}
+
+impl Default for BlockSelector {
+    fn default() -> Self {
+        Self::Host(vec![HostPattern::Positive("*".to_string())])
+    }
+}
+
+struct MatchContext<'a> {
+    original_host: &'a str,
+    hostname: &'a str,
+    user: Option<&'a str>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct ConfigBlock {
-    patterns: Vec<HostPattern>,
+    selector: BlockSelector,
     hostname: Option<String>,
     port: Option<u16>,
     user: Option<String>,
@@ -74,23 +161,13 @@ struct ConfigBlock {
 }
 
 impl ConfigBlock {
-    fn matches(&self, alias: &str) -> bool {
-        let mut positive = false;
-        for pattern in &self.patterns {
-            match pattern {
-                HostPattern::Negative(pattern) => {
-                    if glob_match(pattern, alias) {
-                        return false;
-                    }
-                }
-                HostPattern::Positive(pattern) => {
-                    if glob_match(pattern, alias) {
-                        positive = true;
-                    }
-                }
+    fn matches(&self, context: &MatchContext<'_>) -> bool {
+        match &self.selector {
+            BlockSelector::Host(patterns) => pattern_list_matches(patterns, context.original_host),
+            BlockSelector::Match(criteria) => {
+                criteria.iter().all(|criterion| criterion.matches(context))
             }
         }
-        positive
     }
 
     fn has_directives(&self) -> bool {
@@ -171,6 +248,30 @@ struct SourceLine {
     text: String,
 }
 
+/// Context for evaluating `Match` criteria and token expansion during
+/// [`SshConfig::resolve_with_context`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SshResolveContext {
+    /// Target username supplied out of band (for example
+    /// `--sftp-username` or `ssh -l`). When set, `Match user` evaluates
+    /// against it instead of any `User` directive and `%r` expands to
+    /// it. When `None`, `Match user` evaluates against the first
+    /// matching `User` value encountered before the `Match` block (if
+    /// any); with neither, a positive `Match user` criterion does not
+    /// match.
+    pub user: Option<String>,
+}
+
+impl SshResolveContext {
+    /// Context with an explicit target username.
+    #[must_use]
+    pub fn with_user(user: impl Into<String>) -> Self {
+        Self {
+            user: Some(user.into()),
+        }
+    }
+}
+
 impl SshConfig {
     /// Parse config text. `Include` directives are rejected here because
     /// there is no file context to resolve them against; use
@@ -198,8 +299,22 @@ impl SshConfig {
     }
 
     /// Resolve `alias` with first-match-wins scalar semantics and
-    /// accumulated `IdentityFile` values.
+    /// accumulated `IdentityFile` values, using the default resolution
+    /// context (no out-of-band target user).
     pub fn resolve(&self, alias: &str) -> Result<ResolvedSshHost, SshConfigError> {
+        self.resolve_with_context(alias, &SshResolveContext::default())
+    }
+
+    /// Resolve `alias` with OpenSSH first-match-wins scalar semantics
+    /// and accumulated `IdentityFile` values. `Match` blocks are
+    /// evaluated in file order against `context` and the state
+    /// accumulated so far (effective hostname and user).
+    #[allow(clippy::too_many_lines)]
+    pub fn resolve_with_context(
+        &self,
+        alias: &str,
+        context: &SshResolveContext,
+    ) -> Result<ResolvedSshHost, SshConfigError> {
         if alias.is_empty()
             || alias
                 .chars()
@@ -208,17 +323,38 @@ impl SshConfig {
             return Err(SshConfigError::new(format!("invalid host alias `{alias}`")));
         }
         let mut hostname: Option<String> = None;
+        let mut hostname_context = alias.to_string();
         let mut port: Option<u16> = None;
         let mut user: Option<String> = None;
         let mut identity_files: Vec<String> = Vec::new();
         let mut proxy_jump: Option<String> = None;
         let mut proxy_command: Option<String> = None;
         for block in &self.blocks {
-            if !block.matches(alias) {
+            let effective_user = context.user.as_deref().or(user.as_deref());
+            let match_context = MatchContext {
+                original_host: alias,
+                hostname: &hostname_context,
+                user: effective_user,
+            };
+            if !block.matches(&match_context) {
                 continue;
             }
             if hostname.is_none() {
-                hostname.clone_from(&block.hostname);
+                if let Some(value) = &block.hostname {
+                    hostname = Some(value.clone());
+                    let token_user = context
+                        .user
+                        .as_deref()
+                        .or(user.as_deref())
+                        .or(block.user.as_deref());
+                    hostname_context = expand_tokens(
+                        value,
+                        alias,
+                        port.or(block.port).unwrap_or(22),
+                        token_user,
+                        true,
+                    );
+                }
             }
             if port.is_none() {
                 port = block.port;
@@ -240,15 +376,16 @@ impl SshConfig {
         }
         let port = port.unwrap_or(22);
         let hostname = hostname.unwrap_or_else(|| alias.to_string());
-        let hostname = expand_tokens(&hostname, alias, port, user.as_deref(), true);
+        let token_user = context.user.as_deref().or(user.as_deref());
+        let hostname = expand_tokens(&hostname, alias, port, token_user, true);
         let identity_files = identity_files
             .into_iter()
-            .map(|path| expand_tokens(&path, alias, port, user.as_deref(), true))
+            .map(|path| expand_tokens(&path, alias, port, token_user, true))
             .collect();
         let proxy_jump =
-            proxy_jump.map(|value| expand_tokens(&value, alias, port, user.as_deref(), false));
+            proxy_jump.map(|value| expand_tokens(&value, alias, port, token_user, false));
         let proxy_command =
-            proxy_command.map(|value| expand_tokens(&value, alias, port, user.as_deref(), false));
+            proxy_command.map(|value| expand_tokens(&value, alias, port, token_user, false));
         Ok(ResolvedSshHost {
             alias: alias.to_string(),
             hostname,
@@ -262,7 +399,17 @@ impl SshConfig {
 
     /// Resolve `alias` and reject an active `ProxyCommand`.
     pub fn resolve_effective(&self, alias: &str) -> Result<ResolvedSshHost, SshConfigError> {
-        let resolved = self.resolve(alias)?;
+        self.resolve_effective_with_context(alias, &SshResolveContext::default())
+    }
+
+    /// Resolve `alias` with an explicit context and reject an active
+    /// `ProxyCommand`.
+    pub fn resolve_effective_with_context(
+        &self,
+        alias: &str,
+        context: &SshResolveContext,
+    ) -> Result<ResolvedSshHost, SshConfigError> {
+        let resolved = self.resolve_with_context(alias, context)?;
         let _ = resolved.effective_proxy_jump()?;
         Ok(resolved)
     }
@@ -270,10 +417,7 @@ impl SshConfig {
     #[allow(clippy::too_many_lines)]
     fn from_lines(lines: &[SourceLine]) -> Result<Self, SshConfigError> {
         let mut blocks: Vec<ConfigBlock> = Vec::new();
-        let mut current = ConfigBlock {
-            patterns: vec![HostPattern::Positive("*".to_string())],
-            ..ConfigBlock::default()
-        };
+        let mut current = ConfigBlock::default();
         for line in lines {
             let tokens = tokenize(&line.text).map_err(|message| {
                 SshConfigError::new(format!("{}:{}: {message}", line.source, line.number))
@@ -299,7 +443,7 @@ impl SshConfig {
                     let patterns = parse_host_patterns(&args)
                         .map_err(|message| SshConfigError::new(format!("{location}: {message}")))?;
                     current = ConfigBlock {
-                        patterns,
+                        selector: BlockSelector::Host(patterns),
                         ..ConfigBlock::default()
                     };
                 }
@@ -367,9 +511,15 @@ impl SshConfig {
                     )));
                 }
                 "match" => {
-                    return Err(SshConfigError::new(format!(
-                        "{location}: Match blocks are not supported"
-                    )));
+                    if current.has_directives() {
+                        blocks.push(std::mem::take(&mut current));
+                    }
+                    let criteria = parse_match_criteria(&args)
+                        .map_err(|message| SshConfigError::new(format!("{location}: {message}")))?;
+                    current = ConfigBlock {
+                        selector: BlockSelector::Match(criteria),
+                        ..ConfigBlock::default()
+                    };
                 }
                 _ => {}
             }
@@ -581,6 +731,10 @@ fn validate_user(user: &str) -> Result<(), SshConfigError> {
 }
 
 fn parse_host_patterns(args: &[String]) -> Result<Vec<HostPattern>, String> {
+    parse_patterns(args, "Host")
+}
+
+fn parse_patterns(args: &[String], owner: &str) -> Result<Vec<HostPattern>, String> {
     let mut patterns = Vec::new();
     for arg in args {
         for token in arg.split(',') {
@@ -589,7 +743,7 @@ fn parse_host_patterns(args: &[String]) -> Result<Vec<HostPattern>, String> {
             }
             if let Some(rest) = token.strip_prefix('!') {
                 if rest.is_empty() {
-                    return Err("negated Host pattern is empty".to_string());
+                    return Err(format!("negated {owner} pattern is empty"));
                 }
                 patterns.push(HostPattern::Negative(rest.to_string()));
             } else {
@@ -598,9 +752,88 @@ fn parse_host_patterns(args: &[String]) -> Result<Vec<HostPattern>, String> {
         }
     }
     if patterns.is_empty() {
-        return Err("Host has no usable patterns".to_string());
+        return Err(format!("{owner} has no usable patterns"));
     }
     Ok(patterns)
+}
+
+/// Every OpenSSH `Match` criterion keyword (including the ones this
+/// parser rejects) so a token in criterion position is never mistaken
+/// for a trailing pattern.
+const MATCH_CRITERION_KEYWORDS: &[&str] = &[
+    "all",
+    "canonical",
+    "exec",
+    "final",
+    "host",
+    "localnetwork",
+    "localuser",
+    "originalhost",
+    "tag",
+    "user",
+];
+
+fn is_match_criterion_token(token: &str) -> bool {
+    let body = token.strip_prefix('!').unwrap_or(token);
+    let lower = body.to_ascii_lowercase();
+    MATCH_CRITERION_KEYWORDS.contains(&lower.as_str())
+}
+
+fn parse_match_criteria(args: &[String]) -> Result<Vec<MatchCriterion>, String> {
+    if args.is_empty() {
+        return Err("Match requires at least one criterion".to_string());
+    }
+    let mut criteria = Vec::new();
+    let mut index = 0usize;
+    while index < args.len() {
+        let raw_keyword = &args[index];
+        let (negated, keyword) = match raw_keyword.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, raw_keyword.as_str()),
+        };
+        let keyword_lower = keyword.to_ascii_lowercase();
+        index += 1;
+        match keyword_lower.as_str() {
+            "all" => {
+                if negated {
+                    return Err("Match criterion `all` cannot be negated".to_string());
+                }
+                if args.len() != 1 {
+                    return Err("Match criterion `all` must appear alone".to_string());
+                }
+                criteria.push(MatchCriterion::All);
+            }
+            "host" | "originalhost" | "user" => {
+                let mut pattern_args: Vec<String> = Vec::new();
+                while index < args.len() && !is_match_criterion_token(&args[index]) {
+                    pattern_args.push(args[index].clone());
+                    index += 1;
+                }
+                if pattern_args.is_empty() {
+                    return Err(format!("Match criterion `{keyword}` requires a pattern"));
+                }
+                let patterns = parse_patterns(&pattern_args, &format!("Match {keyword}"))?;
+                criteria.push(match keyword_lower.as_str() {
+                    "host" => MatchCriterion::Host { negated, patterns },
+                    "originalhost" => MatchCriterion::OriginalHost { negated, patterns },
+                    _ => MatchCriterion::User { negated, patterns },
+                });
+            }
+            "exec" => {
+                return Err(
+                    "Match criterion `exec` is not supported (Limnium does not spawn subprocesses)"
+                        .to_string(),
+                );
+            }
+            "canonical" | "final" | "localnetwork" | "localuser" | "tag" => {
+                return Err(format!("Match criterion `{keyword}` is not supported"));
+            }
+            other => {
+                return Err(format!("unknown Match criterion `{other}`"));
+            }
+        }
+    }
+    Ok(criteria)
 }
 
 fn single_value(args: &[String], keyword: &str, location: &str) -> Result<String, SshConfigError> {
@@ -1100,9 +1333,6 @@ mod tests {
         let error =
             SshConfig::parse("Host x\n  User \"unterminated\n").expect_err("unterminated quote");
         assert!(error.to_string().contains("quote"), "{error}");
-        let error = SshConfig::parse("Host x\n  HostName x.lan\nMatch host x\n  User u\n")
-            .expect_err("Match blocks fail closed");
-        assert!(error.to_string().contains("Match"), "{error}");
         let config = SshConfig::parse(
             "# comment\nHost=x\n  UnknownDirective whatever secret-value\n  HostName=x.lan\n",
         )
@@ -1113,6 +1343,179 @@ mod tests {
             .resolve("bad host")
             .expect_err("invalid alias rejected");
         assert!(error.to_string().contains("alias"), "{error}");
+    }
+
+    #[test]
+    fn match_blocks_evaluate_all_host_originalhost_and_patterns() {
+        let config = SshConfig::parse(
+            "Match all\n  Port 2100\n\
+             Match host *.example,!bad.example\n  User listed\n\
+             Match host app.example web.example\n  HostName multi.internal\n",
+        )
+        .expect("parse match");
+        let app = config.resolve("app.example").expect("resolve app");
+        assert_eq!(app.port, 2100, "Match all sets the port");
+        assert_eq!(
+            app.user.as_deref(),
+            Some("listed"),
+            "comma-separated host patterns with negation"
+        );
+        assert_eq!(
+            app.hostname, "multi.internal",
+            "space-separated host patterns select the HostName"
+        );
+
+        let bad = config.resolve("bad.example").expect("resolve bad");
+        assert_eq!(bad.port, 2100);
+        assert_eq!(bad.user, None, "negated pattern excludes bad.example");
+        assert_eq!(bad.hostname, "bad.example");
+
+        let other = config.resolve("elsewhere.org").expect("resolve other");
+        assert_eq!(other.port, 2100);
+        assert_eq!(other.user, None, "host patterns require a positive match");
+        assert_eq!(other.hostname, "elsewhere.org");
+    }
+
+    #[test]
+    fn match_host_uses_effective_hostname_and_originalhost_uses_alias() {
+        let config = SshConfig::parse(
+            "Match host nas.internal\n  ProxyJump early\n\
+             Host nas\n  HostName nas.internal\n\
+             Match host nas.internal\n  User matched-hostname\n\
+             Match originalhost nas\n  Port 2222\n",
+        )
+        .expect("parse");
+        let host = config.resolve("nas").expect("resolve");
+        assert_eq!(host.hostname, "nas.internal");
+        assert_eq!(host.user.as_deref(), Some("matched-hostname"));
+        assert_eq!(host.port, 2222);
+        assert_eq!(
+            host.proxy_jump, None,
+            "Match host before HostName takes effect does not match"
+        );
+    }
+
+    #[test]
+    fn match_user_evaluates_against_context_and_config_user() {
+        let config = SshConfig::parse(
+            "Host alice-host\n  User alice\n\
+             Match user alice\n  Port 2400\n\
+             Match user bob\n  Port 2500\n\
+             Match host *.example user alice\n  ProxyJump alice-jump\n",
+        )
+        .expect("parse");
+        let config_user = config.resolve("alice-host").expect("resolve config user");
+        assert_eq!(
+            config_user.port, 2400,
+            "Match user sees the User set earlier"
+        );
+        assert_eq!(config_user.proxy_jump, None);
+
+        let bob = config
+            .resolve_with_context("alice-host", &SshResolveContext::with_user("bob"))
+            .expect("resolve supplied bob");
+        assert_eq!(
+            bob.port, 2500,
+            "supplied target user overrides config User for Match"
+        );
+        assert_eq!(
+            bob.user.as_deref(),
+            Some("alice"),
+            "resolved config user is unchanged"
+        );
+
+        let combined = config
+            .resolve_with_context("app.example", &SshResolveContext::with_user("alice"))
+            .expect("resolve combined");
+        assert_eq!(combined.proxy_jump.as_deref(), Some("alice-jump"));
+        let combined_bob = config
+            .resolve_with_context("app.example", &SshResolveContext::with_user("bob"))
+            .expect("resolve combined bob");
+        assert_eq!(combined_bob.proxy_jump, None, "combined criteria are ANDed");
+
+        let no_user = SshConfig::parse(
+            "Match user alice\n  Port 2600\n\
+             Match !user alice\n  User negated\n",
+        )
+        .expect("parse no user");
+        let plain = no_user.resolve("any").expect("resolve no user");
+        assert_eq!(
+            plain.port, 22,
+            "without a context user a positive Match user does not match"
+        );
+        assert_eq!(
+            plain.user.as_deref(),
+            Some("negated"),
+            "negated Match user matches when no user is known"
+        );
+    }
+
+    #[test]
+    fn match_rejects_unsupported_and_malformed_criteria() {
+        for criterion in [
+            "exec true",
+            "canonical",
+            "final",
+            "localuser alice",
+            "localnetwork 10.0.0.0/8",
+            "tag foo",
+        ] {
+            let text = format!("Match {criterion}\n  Port 2200\n");
+            let error = SshConfig::parse(&text).expect_err("unsupported criterion rejected");
+            let keyword = criterion.split_whitespace().next().expect("keyword");
+            assert!(error.to_string().contains(keyword), "{criterion}: {error}");
+            assert!(
+                error.to_string().contains("not supported"),
+                "{criterion}: {error}"
+            );
+        }
+        let error = SshConfig::parse("Match bogus x\n").expect_err("unknown criterion rejected");
+        assert!(error.to_string().contains("bogus"), "{error}");
+        let error = SshConfig::parse("Match all host app\n").expect_err("all must appear alone");
+        assert!(error.to_string().contains("all"), "{error}");
+        let error = SshConfig::parse("Match !all\n").expect_err("all cannot be negated");
+        assert!(error.to_string().contains("all"), "{error}");
+        let error = SshConfig::parse("Match host\n").expect_err("host needs a pattern");
+        assert!(error.to_string().contains("host"), "{error}");
+        let error = SshConfig::parse("Match\n").expect_err("Match needs criteria");
+        assert!(error.to_string().contains("Match"), "{error}");
+    }
+
+    #[test]
+    fn match_blocks_load_from_temp_config_file() {
+        let dir = temp_dir("match");
+        let path = dir.join("ssh_config");
+        std::fs::write(
+            &path,
+            "Host nas\n  HostName nas.internal\n\
+             Match host nas.internal user backup\n  Port 2222\n  IdentityFile ~/.ssh/nas_key\n\
+             Match originalhost nas !user root\n  ProxyJump bastion\n",
+        )
+        .expect("write");
+        let config = load_config_ref(&format!("file:{}", path.display())).expect("load");
+        let resolved = config
+            .resolve_effective_with_context("nas", &SshResolveContext::with_user("backup"))
+            .expect("resolve backup");
+        assert_eq!(resolved.hostname, "nas.internal");
+        assert_eq!(resolved.port, 2222);
+        assert_eq!(resolved.proxy_jump.as_deref(), Some("bastion"));
+        assert_eq!(
+            resolved.identity_files,
+            vec![expand_config_path("~/.ssh/nas_key")],
+            "Match IdentityFile expands ~"
+        );
+        let root = config
+            .resolve_with_context("nas", &SshResolveContext::with_user("root"))
+            .expect("resolve root");
+        assert_eq!(
+            root.port, 22,
+            "combined host+user criterion does not match root"
+        );
+        assert_eq!(
+            root.proxy_jump, None,
+            "negated user criterion excludes root"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -35,7 +35,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::ssh::{SshConnection, SshError, SshTarget, DEFAULT_TIMEOUT_MS};
-use crate::ssh_config::{load_config_ref, parse_proxy_jump_for, ProxyJumpHop, SshConfigError};
+use crate::ssh_config::{
+    load_config_ref, parse_proxy_jump_for, ProxyJumpHop, SshConfigError, SshResolveContext,
+};
 use crate::wire::{WireReader, WireWriter};
 
 /// Default SFTP/SSH port.
@@ -144,7 +146,7 @@ pub struct SftpTransport {
     pub retry_delay_ms: u64,
     /// Optional OpenSSH client-config reference (`env:VAR` or
     /// `file:PATH`) used to resolve `host_alias` and `ProxyJump` hop
-    /// aliases (`Host`/`HostName`/`Port`/`User`/`IdentityFile`/
+    /// aliases (`Host`/`Match`/`HostName`/`Port`/`User`/`IdentityFile`/
     /// `ProxyJump`/`Include`; `ProxyCommand` is unsupported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_ref: Option<String>,
@@ -252,8 +254,11 @@ impl SftpTransport {
             parse_proxy_jump_for(value, &self.host, self.port, Some(&self.username))
                 .map_err(|error| config_error(&error))?
         } else if let (Some(config), Some(alias)) = (&config, &self.host_alias) {
+            let context = SshResolveContext {
+                user: Some(self.username.clone()),
+            };
             let resolved = config
-                .resolve(alias)
+                .resolve_with_context(alias, &context)
                 .map_err(|error| config_error(&error))?;
             resolved
                 .effective_proxy_jump()
@@ -268,8 +273,11 @@ impl SftpTransport {
             let mut username = hop.user.clone().unwrap_or_else(|| self.username.clone());
             let mut key_ref = self.key_ref.clone();
             if let Some(config) = &config {
+                let context = SshResolveContext {
+                    user: hop.user.clone(),
+                };
                 let resolved = config
-                    .resolve(&hop.host)
+                    .resolve_with_context(&hop.host, &context)
                     .map_err(|error| hop_error(index, &hop.host, &error.to_string()))?;
                 let has_jump = resolved.proxy_jump.as_deref().is_some_and(|value| {
                     !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("none")
