@@ -727,9 +727,10 @@ panel API. The app therefore:
   only read capability, create/modify/delete/rename callbacks fail with
   `NSFileWriteNoPermissionError`, the trash container is unsupported, and
   working-set enumeration is empty so browsing does not feed a local
-  Spotlight/content index (no Spotlight importer ships — Spotlight
-  indexing remains a residual gap; opt-in content search stays
-  CLI/app-only with the existing secret exclusions). Vault selection is
+  Spotlight/content index (snapshot manifests get metadata-only
+  Spotlight indexing through the import extension below; no file
+  contents are indexed, and opt-in content search stays CLI/app-only
+  with the existing secret exclusions). Vault selection is
   `$LIMNIUM_VAULT`, then `vault_path` in
   `~/.limnium/app-settings.json` (`$LIMNIUM_APP_PREFS`), then
   `~/.limnium/vault`. The appex is signed inside-out with
@@ -744,6 +745,55 @@ panel API. The app therefore:
   owner's Developer ID/notarization secrets, and remain the honest
   signed-build follow-up. Fallbacks (`limnium serve --webdav`, `limnium
   mount`, Quick Look, preview restores) are unchanged.
+- ships a **read-only Spotlight import extension** (#137) — a
+  metadata-only `CSImportExtension` subclass
+  (`LimniumSpotlightImportExtension`) appex at
+  `Contents/PlugIns/LimniumSpotlight.appex`, built without an Xcode
+  project by `scripts/package-macos-app.sh` from
+  `packaging/macos/spotlight/LimniumSpotlightImportExtension.m` plus the
+  shared `packaging/macos/fileprovider/LimniumFileProviderIPC.m`
+  (`clang -fobjc-arc`, Foundation + CoreSpotlight +
+  UniformTypeIdentifiers, entry `_NSExtensionMain`;
+  `CFBundleIdentifier` = `com.limnium.Limnium.Spotlight`,
+  `NSExtensionPointIdentifier` = `com.apple.spotlight.import`,
+  `NSExtensionPrincipalClass` = `LimniumSpotlightImportExtension`,
+  `CSSupportedContentTypes` = `org.limnium.snapshot-manifest`,
+  `CSExtensionLabel` = `LimniumSnapshotsImporter`,
+  `CFBundlePackageType` = `XPC!`). The main app `Info.plist` exports the
+  UTI `org.limnium.snapshot-manifest` for `.lim` snapshot manifests
+  (`UTExportedTypeDeclarations`, conforms to `public.data`,
+  `public.filename-extension` = `lim`), so Spotlight routes
+  `<vault>/snapshots/<manifest>.lim` URLs to the extension. For those
+  URLs only (any other file is returned unchanged, `YES` with no
+  attributes), the extension reads the vault's `catalog.json` (never the
+  manifest, slab files, or payload bytes) and sets deterministic
+  attributes: `title` (`Snapshot 00000001 — <source last path
+  component>`), `contentDescription` (seq/source/tag/file
+  count/logical bytes/created UTC), `contentCreationDate` and
+  `contentModificationDate` from `created_ms`, `keywords` (`Limnium`,
+  `snapshot`, tag, source, seq, root — non-empty, de-duplicated), and
+  bounded `textContent` (a metadata summary block plus, when the vault's
+  `limniumd` is reachable, one `<path>\t<size>` line per snapshot path
+  from the `restore-listing` IPC; paths are path-sorted, capped at
+  512 KiB / 20,000 rows with a deterministic `[truncated]` marker line).
+  The IPC call uses `LMFPIPCRequestForVaultWithTimeout` with a 3-second
+  timeout and the manifest's own vault path; when the daemon is
+  unreachable or the catalog is unreadable/unmatched, the extension
+  falls back gracefully to catalog metadata alone (or leaves attributes
+  untouched). It is metadata-only and read-only by construction: it
+  never opens slab files or reads file payload bytes, never mutates the
+  vault, and never spawns subprocesses, so no file contents are exposed
+  to Spotlight (opt-in content search stays CLI/app-only with the
+  existing secret exclusions). The appex mirrors the File Provider
+  entitlements (`com.apple.security.app-sandbox = false`, no restricted
+  entitlements) and is signed inside-out; unsigned/CI builds compile it
+  and validate the embedded appex (plus the exported UTI) in
+  `scripts/release-preflight.sh` and `Limnium --self-test`. Real
+  Spotlight indexing only covers files under locations macOS Spotlight
+  indexes (hidden directories such as `~/.limnium` are not indexed by
+  default), requires the app to be installed/LaunchServices-registered,
+  and signed/notarized end-to-end verification remains the honest
+  owner-secret-gated follow-up.
 - ships **Restore to original location** and a drag-out path for
   Finder (#162): GPUI 0.2.2 cannot initiate cross-app drags (it only
   exposes in-window `on_drag`/`on_drop` and inbound `FileDropEvent`), so
@@ -884,10 +934,19 @@ and the sunburst centre control is 76 pt.
   `scripts/package-macos-app.sh`, validated by `release-preflight.sh` and
   `Limnium --self-test`; exposes `snapshots/<seq>/`, `latest/`, and
   `versions/` over daemon IPC and refuses mutations. Signed/notarized
-  Finder visibility, app-side domain registration, and the Spotlight
-  importer remain owner-secret-gated residuals (§6.7).
-- [ ] Remaining #137 gaps: Spotlight importer; Finder File Provider
-  domain registration + signed/notarized Finder verification (§6.7); the
+  Finder visibility and app-side domain registration remain
+  owner-secret-gated residuals (§6.7).
+- [x] Spotlight import extension (#137): metadata-only
+  `LimniumSpotlight.appex` (`CSImportExtension`) embedded in
+  `Contents/PlugIns`, compiled by `scripts/package-macos-app.sh`,
+  validated by `release-preflight.sh` and `Limnium --self-test`; the
+  main app `Info.plist` exports `org.limnium.snapshot-manifest` for
+  `.lim` manifests; reads `catalog.json` plus daemon
+  `restore-listing` (3-second IPC timeout, catalog-only fallback) and
+  never opens slab files or payload bytes. Signed/notarized Spotlight
+  verification remains owner-secret-gated (§6.7).
+- [ ] Remaining #137 gaps: Finder File Provider domain registration +
+  signed/notarized Finder verification (§6.7); the
   Windows tray needs an Explorer shell taskbar (native Windows
   notifications ship as WinRT toasts with a notification-area balloon
   fallback on that tray, and Linux notifications via
@@ -1090,8 +1149,9 @@ tiled and 1/2/4/8-bit palette TIFFs including JPEG-in-TIFF and packed
 mapping, and VP9-in-ISOBMFF are covered; other AIFF-C compression types
 and VP9 transfer metadata remain documented gaps).
 Finder browsing of snapshots ships as the read-only File Provider appex
-outside GPUI (§6.7); a Spotlight importer and signed/notarized Finder
-verification remain platform residuals; macOS Quick Look preview for
+outside GPUI and snapshot manifests get metadata-only Spotlight indexing
+through the Spotlight import extension (§6.7); signed/notarized Finder
+verification remains a platform residual; macOS Quick Look preview for
 live-disk and live duplicate rows is delivered through the audited
 `LimniumQuickLook.dylib` shim. Human
 visual/pixel

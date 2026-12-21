@@ -11,6 +11,7 @@ on:
     paths:
       - "limnium-app/**"
       - "packaging/macos/fileprovider/**"
+      - "packaging/macos/spotlight/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -19,6 +20,7 @@ on:
     paths:
       - "limnium-app/**"
       - "packaging/macos/fileprovider/**"
+      - "packaging/macos/spotlight/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -68,6 +70,17 @@ jobs:
             packaging/macos/fileprovider/LimniumFileProviderItem.m
           plutil -lint packaging/macos/fileprovider/Info.plist.in
           plutil -lint packaging/macos/fileprovider/LimniumFileProvider.entitlements
+      - name: Compile Spotlight import extension (unsigned check)
+        run: |
+          xcrun --sdk macosx clang -fobjc-arc -Wall \
+            -mmacosx-version-min=14.0 \
+            -framework Foundation -framework CoreSpotlight -framework UniformTypeIdentifiers \
+            -e _NSExtensionMain \
+            -o "${RUNNER_TEMP}/LimniumSpotlight" \
+            packaging/macos/spotlight/LimniumSpotlightImportExtension.m \
+            packaging/macos/fileprovider/LimniumFileProviderIPC.m
+          plutil -lint packaging/macos/spotlight/Info.plist.in
+          plutil -lint packaging/macos/spotlight/LimniumSpotlight.entitlements
 
   windows:
     name: Windows build

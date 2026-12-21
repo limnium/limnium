@@ -30,6 +30,10 @@
 #                                               extension (NSFileProviderReplicatedExtension)
 #                                               compiled from
 #                                               packaging/macos/fileprovider/*.m
+#   Contents/PlugIns/LimniumSpotlight.appex     read-only Spotlight import
+#                                               extension (CSImportExtension)
+#                                               compiled from
+#                                               packaging/macos/spotlight/*.m
 #
 # Sparkle 2 is fetched from its pinned GitHub release, verified against a
 # checked-in SHA-256, and cached in $SPARKLE_CACHE_DIR (default
@@ -188,10 +192,19 @@ FILEPROVIDER_SOURCES=(
     "${FILEPROVIDER_DIR}/LimniumFileProviderIPC.m"
     "${FILEPROVIDER_DIR}/LimniumFileProviderItem.m"
 )
+SPOTLIGHT_DIR="${REPO_ROOT}/packaging/macos/spotlight"
+SPOTLIGHT_PLIST_TEMPLATE="${SPOTLIGHT_DIR}/Info.plist.in"
+SPOTLIGHT_ENTITLEMENTS="${SPOTLIGHT_DIR}/LimniumSpotlight.entitlements"
+SPOTLIGHT_SOURCES=(
+    "${SPOTLIGHT_DIR}/LimniumSpotlightImportExtension.m"
+    "${FILEPROVIDER_DIR}/LimniumFileProviderIPC.m"
+)
 
 for required in "${TEMPLATE}" "${ICON}" "${PRIVACY}" "${ENTITLEMENTS}" \
     "${FILEPROVIDER_PLIST_TEMPLATE}" "${FILEPROVIDER_ENTITLEMENTS}" \
-    "${FILEPROVIDER_SOURCES[@]}"; do
+    "${FILEPROVIDER_SOURCES[@]}" \
+    "${SPOTLIGHT_PLIST_TEMPLATE}" "${SPOTLIGHT_ENTITLEMENTS}" \
+    "${SPOTLIGHT_SOURCES[@]}"; do
     if [[ ! -f "${required}" ]]; then
         echo "error: missing required packaging file: ${required}" >&2
         exit 1
@@ -674,6 +687,58 @@ PY
 
 build_file_provider_extension "${APP}"
 
+# Compile the read-only Spotlight import extension (CSImportExtension) as a
+# non-UI appex under Contents/PlugIns. No Xcode project is needed: clang
+# links the Objective-C sources directly with Foundation + CoreSpotlight and
+# NSExtensionMain from Foundation as the entry point. The extension reads
+# the vault's catalog.json (metadata only — never slab files or payload
+# bytes) and optionally asks limniumd for a snapshot's path listing over
+# <vault>/limniumd.sock with a short timeout.
+build_spotlight_extension() {
+    local app="$1"
+    app="$(cd "${app}" && pwd)"
+    local src_dir="${REPO_ROOT}/packaging/macos/spotlight"
+    local appex="${app}/Contents/PlugIns/LimniumSpotlight.appex"
+    local appex_bin="${appex}/Contents/MacOS/LimniumSpotlight"
+    local appex_plist="${appex}/Contents/Info.plist"
+    if ! command -v "${XCODE_BIN:-xcrun}" >/dev/null 2>&1; then
+        echo "error: ${XCODE_BIN:-xcrun} is required to compile the Spotlight import extension; install the Xcode command line tools" >&2
+        exit 1
+    fi
+    mkdir -p "${appex}/Contents/MacOS" "${appex}/Contents/Resources"
+    echo "=== Compiling Spotlight import extension (${SHIM_ARCH_FLAGS[*]}) ==="
+    "${XCODE_BIN:-xcrun}" --sdk macosx clang -fobjc-arc -Wall \
+        "${SHIM_ARCH_FLAGS[@]}" \
+        -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
+        -framework Foundation -framework CoreSpotlight -framework UniformTypeIdentifiers \
+        -e _NSExtensionMain \
+        -o "${appex_bin}" \
+        "${src_dir}/LimniumSpotlightImportExtension.m" \
+        "${FILEPROVIDER_DIR}/LimniumFileProviderIPC.m"
+    chmod 0755 "${appex_bin}"
+    python3 - "${src_dir}/Info.plist.in" "${appex_plist}" \
+        "@MARKETING_VERSION@" "${VERSION}" \
+        "@BUILD_NUMBER@" "${BUILD_NUMBER}" <<'PY'
+import sys
+
+template, dest = sys.argv[1], sys.argv[2]
+pairs = list(zip(sys.argv[3::2], sys.argv[4::2]))
+with open(template, encoding="utf-8") as fh:
+    text = fh.read()
+for old, new in pairs:
+    text = text.replace(old, new)
+leftover = [token for token in ("@MARKETING_VERSION@", "@BUILD_NUMBER@") if token in text]
+if leftover:
+    sys.exit("error: unsubstituted Spotlight Info.plist token(s): " + ", ".join(leftover))
+with open(dest, "w", encoding="utf-8") as fh:
+    fh.write(text)
+PY
+    plutil -lint "${appex_plist}" >/dev/null
+    echo "  $(lipo -archs "${appex_bin}")  PlugIns/LimniumSpotlight.appex/Contents/MacOS/LimniumSpotlight"
+}
+
+build_spotlight_extension "${APP}"
+
 # Sparkle 2 framework + shim (resolved above).
 if [[ -n "${SPARKLE_FRAMEWORK}" ]]; then
     mkdir -p "${APP}/Contents/Frameworks"
@@ -723,6 +788,8 @@ sign_app_bundle() {
             [[ -n "${appex}" ]] || continue
             if [[ -f "${FILEPROVIDER_ENTITLEMENTS}" && "${appex}" == *"/LimniumFileProvider.appex" ]]; then
                 "${sign_cmd[@]}" --entitlements "${FILEPROVIDER_ENTITLEMENTS}" "${appex}"
+            elif [[ -f "${SPOTLIGHT_ENTITLEMENTS}" && "${appex}" == *"/LimniumSpotlight.appex" ]]; then
+                "${sign_cmd[@]}" --entitlements "${SPOTLIGHT_ENTITLEMENTS}" "${appex}"
             else
                 "${sign_cmd[@]}" "${appex}"
             fi

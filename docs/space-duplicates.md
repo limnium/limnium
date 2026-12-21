@@ -883,9 +883,10 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
   toasts with notification-area balloon fallback, and Linux notifications ship
   via `org.freedesktop.Notifications` when a notification daemon is
   present), the Linux tray needs a session bus + SNI host (pure-Rust
-  `StatusNotifierItem` + `DBusMenu`), the Spotlight importer and
-  signed/notarized Finder File Provider verification (the read-only File
-  Provider appex itself ships; see design/app-ux.md §6.7), and full 100k
+  `StatusNotifierItem` + `DBusMenu`), signed/notarized Finder File
+  Provider verification (the read-only File Provider appex and the
+  metadata-only Spotlight import extension both ship; see
+  design/app-ux.md §6.7), and full 100k
   release benchmark runs in CI (the
   harness exists and a full run is recorded; see below).
   Supported perceptual formats: HEIC/HEIF and AVIF still images and image

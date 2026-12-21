@@ -22,7 +22,14 @@
 #      Contents/PlugIns/LimniumFileProvider.appex with a well-formed
 #      Info.plist (NSExtension point com.apple.fileprovider-nonui, principal
 #      class LimniumFileProviderExtension, XPC! package type) and executable.
-#   9. spctl assessment (informational; ad-hoc builds fail pre-notarization).
+#   9. Spotlight import extension embedded at
+#      Contents/PlugIns/LimniumSpotlight.appex with a well-formed Info.plist
+#      (NSExtension point com.apple.spotlight.import, principal class
+#      LimniumSpotlightImportExtension, XPC! package type, supported content
+#      type org.limnium.snapshot-manifest) and executable; the main app
+#      Info.plist exports the org.limnium.snapshot-manifest UTI for .lim
+#      snapshot manifests.
+#  10. spctl assessment (informational; ad-hoc builds fail pre-notarization).
 #
 # Usage:
 #   scripts/release-preflight.sh path/to/Limnium.app [--require-universal]
@@ -145,7 +152,8 @@ section "Entitlements and privacy manifest"
 # ------------------------------------------------------------------
 for f in "${REPO_ROOT}/packaging/macos/Limnium.entitlements" \
     "${REPO_ROOT}/packaging/macos/PrivacyInfo.xcprivacy" \
-    "${REPO_ROOT}/packaging/macos/fileprovider/LimniumFileProvider.entitlements"; do
+    "${REPO_ROOT}/packaging/macos/fileprovider/LimniumFileProvider.entitlements" \
+    "${REPO_ROOT}/packaging/macos/spotlight/LimniumSpotlight.entitlements"; do
     if [[ ! -f "${f}" ]]; then
         fail "missing ${f}"
     elif plutil -lint "${f}" >/dev/null 2>&1; then
@@ -283,6 +291,108 @@ if [[ -f "${APPEX_BIN}" ]]; then
 fi
 
 # ------------------------------------------------------------------
+section "Spotlight import extension"
+# ------------------------------------------------------------------
+SPOT_APPEX="${APP_PATH}/Contents/PlugIns/LimniumSpotlight.appex"
+SPOT_PLIST="${SPOT_APPEX}/Contents/Info.plist"
+SPOT_BIN="${SPOT_APPEX}/Contents/MacOS/LimniumSpotlight"
+if [[ -d "${SPOT_APPEX}" ]]; then
+    pass "Contents/PlugIns/LimniumSpotlight.appex present"
+else
+    fail "missing Contents/PlugIns/LimniumSpotlight.appex"
+fi
+spot_plist_get() {
+    plutil -extract "$1" raw -o - "${SPOT_PLIST}" 2>/dev/null || true
+}
+if [[ -f "${SPOT_PLIST}" ]]; then
+    if plutil -lint "${SPOT_PLIST}" >/dev/null 2>&1; then
+        pass "plutil -lint Spotlight appex Info.plist"
+    else
+        fail "plutil -lint Spotlight appex Info.plist"
+    fi
+    spot_expect() {
+        local key="$1" expected="$2" actual
+        actual="$(spot_plist_get "${key}")"
+        if [[ "${actual}" == "${expected}" ]]; then
+            pass "Spotlight appex ${key} = ${actual}"
+        else
+            fail "Spotlight appex ${key} = '${actual:-<missing>}' (expected '${expected}')"
+        fi
+    }
+    spot_expect CFBundleIdentifier "com.limnium.Limnium.Spotlight"
+    spot_expect CFBundleExecutable "LimniumSpotlight"
+    spot_expect CFBundlePackageType "XPC!"
+    spot_expect NSExtension.NSExtensionPointIdentifier "com.apple.spotlight.import"
+    spot_expect NSExtension.NSExtensionPrincipalClass "LimniumSpotlightImportExtension"
+    spot_content_types="$(plutil -extract NSExtension.NSExtensionAttributes.CSSupportedContentTypes json -o - "${SPOT_PLIST}" 2>/dev/null || true)"
+    if printf '%s\n' "${spot_content_types}" | grep -F '"org.limnium.snapshot-manifest"' >/dev/null; then
+        pass "Spotlight appex CSSupportedContentTypes contains org.limnium.snapshot-manifest"
+    else
+        fail "Spotlight appex CSSupportedContentTypes missing org.limnium.snapshot-manifest"
+    fi
+    for key in CFBundleShortVersionString CFBundleVersion LSMinimumSystemVersion; do
+        value="$(spot_plist_get "${key}")"
+        if [[ -n "${value}" ]]; then
+            pass "Spotlight appex ${key} present"
+        else
+            fail "Spotlight appex Info.plist missing ${key}"
+        fi
+    done
+else
+    fail "missing Spotlight appex Info.plist (${SPOT_PLIST})"
+fi
+if [[ -f "${SPOT_BIN}" && -x "${SPOT_BIN}" ]]; then
+    pass "Spotlight appex executable present and executable"
+else
+    fail "Spotlight appex executable missing or not executable (${SPOT_BIN})"
+fi
+if [[ -f "${SPOT_BIN}" ]]; then
+    spot_archs="$(lipo -archs "${SPOT_BIN}" 2>/dev/null || true)"
+    if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
+        if [[ "${spot_archs}" == *arm64* && "${spot_archs}" == *x86_64* ]]; then
+            pass "Spotlight appex executable universal (${spot_archs})"
+        else
+            fail "Spotlight appex executable is not universal: ${spot_archs}"
+        fi
+    else
+        info "Spotlight appex executable architectures: ${spot_archs}"
+    fi
+fi
+
+# The main app Info.plist must export the snapshot-manifest UTI so .lim
+# snapshot manifests resolve to org.limnium.snapshot-manifest and route to
+# the Spotlight import extension.
+PLISTBUDDY="/usr/libexec/PlistBuddy"
+if [[ -x "${PLISTBUDDY}" ]]; then
+    uti_index=""
+    if [[ -f "${PLIST}" ]]; then
+        idx=0
+        while true; do
+            ident="$("${PLISTBUDDY}" -c "Print :UTExportedTypeDeclarations:${idx}:UTTypeIdentifier" "${PLIST}" 2>/dev/null || true)"
+            [[ -n "${ident}" ]] || break
+            if [[ "${ident}" == "org.limnium.snapshot-manifest" ]]; then
+                uti_index="${idx}"
+                break
+            fi
+            idx=$((idx + 1))
+        done
+    fi
+    if [[ -n "${uti_index}" ]]; then
+        pass "Info.plist UTExportedTypeDeclarations includes org.limnium.snapshot-manifest"
+        uti_ext="$("${PLISTBUDDY}" -c "Print :UTExportedTypeDeclarations:${uti_index}:UTTypeTagSpecification:public.filename-extension:0" "${PLIST}" 2>/dev/null || true)"
+        if [[ "${uti_ext}" == "lim" ]]; then
+            pass "Info.plist UTI public.filename-extension = lim"
+        else
+            fail "Info.plist UTI public.filename-extension = '${uti_ext:-<missing>}' (expected 'lim')"
+        fi
+    else
+        fail "Info.plist UTExportedTypeDeclarations missing org.limnium.snapshot-manifest"
+    fi
+else
+    info "PlistBuddy unavailable; skipping exported snapshot-manifest UTI check"
+fi
+
+# ------------------------------------------------------------------
 section "Code signature"
 # ------------------------------------------------------------------
 SIGNED=0
@@ -303,7 +413,8 @@ else
         fail "Hardened Runtime flag not set on app bundle"
     fi
     for spec in "Contents/MacOS/Limnium" "Contents/Helpers/limnium" "Contents/Helpers/limniumd" \
-        "Contents/PlugIns/LimniumFileProvider.appex/Contents/MacOS/LimniumFileProvider"; do
+        "Contents/PlugIns/LimniumFileProvider.appex/Contents/MacOS/LimniumFileProvider" \
+        "Contents/PlugIns/LimniumSpotlight.appex/Contents/MacOS/LimniumSpotlight"; do
         BIN="${APP_PATH}/${spec}"
         [[ -f "${BIN}" ]] || continue
         CODESIGN_INFO="$(codesign -d --verbose=4 "${BIN}" 2>&1 || true)"
@@ -320,6 +431,15 @@ else
         else
             fail "codesign --verify --deep --strict (appex)"
             sed 's/^/    /' "${TMPDIR_PF}/codesign-appex.txt" || true
+        fi
+    fi
+    APPEX="${APP_PATH}/Contents/PlugIns/LimniumSpotlight.appex"
+    if [[ -d "${APPEX}" ]]; then
+        if codesign --verify --deep --strict --verbose=2 "${APPEX}" > "${TMPDIR_PF}/codesign-spotlight-appex.txt" 2>&1; then
+            pass "codesign --verify --deep --strict (Spotlight appex)"
+        else
+            fail "codesign --verify --deep --strict (Spotlight appex)"
+            sed 's/^/    /' "${TMPDIR_PF}/codesign-spotlight-appex.txt" || true
         fi
     fi
 fi

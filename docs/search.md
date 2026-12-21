@@ -242,12 +242,25 @@ extension ships as an embedded appex (#161; see
 [design/app-ux.md](design/app-ux.md) §6.7): `snapshots/<seq>/`,
 `latest/`, and `versions/` over daemon IPC, strictly **read-only** (no
 writes into snapshots or the vault), local-only (no network), with content
-indexing off (working-set enumeration is empty). A Spotlight importer is
-not implemented and remains a separate roadmap item. GPUI 0.2.2 has no
+indexing off (working-set enumeration is empty). The metadata-only
+Spotlight import extension ships as a second embedded appex
+(`LimniumSpotlight.appex`, `CSImportExtension`, #137; see
+[design/app-ux.md](design/app-ux.md) §6.7): `.lim` snapshot manifests
+(exported UTI `org.limnium.snapshot-manifest`) are indexed from
+`catalog.json` plus the daemon's `restore-listing` path/size rows (sorted,
+bounded, 3-second IPC timeout with catalog-only fallback) — **no file
+contents are indexed**: the importer never opens slab files or reads
+payload bytes, so secret-content exposure is unchanged and the opt-in
+content search above remains CLI/app-only. Both extensions are embedded
+appexes built by `scripts/package-macos-app.sh`; GPUI 0.2.2 has no
 Finder/Spotlight extension API, so no subprocess is spawned and no
-Finder/Spotlight extension is faked. (Live-disk and live duplicate rows
+extension is faked. Spotlight only indexes files under locations macOS
+Spotlight indexes (hidden directories such as `~/.limnium` are not
+indexed by default), and the app must be installed and
+LaunchServices-registered. (Live-disk and live duplicate rows
 in the app do get macOS Quick Look preview through the audited
 `LimniumQuickLook.dylib` `QLPreviewView` shim — see
 [design/app-ux.md](design/app-ux.md) §6.7 — which previews live files, not
-snapshot paths.) Signed/notarized Finder visibility and app-side
-`NSFileProviderDomain` registration remain owner-secret-gated follow-ups.
+snapshot paths.) Signed/notarized Finder and Spotlight verification and
+app-side `NSFileProviderDomain` registration remain owner-secret-gated
+follow-ups.

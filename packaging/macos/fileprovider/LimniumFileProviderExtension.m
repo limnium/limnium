@@ -17,7 +17,9 @@
 // `restore-listing`, `cat`). The extension is read-only by construction:
 // items advertise only read capability and every mutating callback fails
 // with NSFileReadOnlyError. Working-set enumeration is empty, so browsing
-// does not populate a local Spotlight index; no Spotlight importer ships.
+// does not populate a local Spotlight index; snapshot `.lim` manifests are
+// indexed metadata-only by the separate Spotlight import extension
+// (packaging/macos/spotlight/LimniumSpotlightImportExtension.m).
 //
 
 #import "LimniumFileProviderExtension.h"
