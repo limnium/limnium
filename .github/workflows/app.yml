@@ -10,6 +10,7 @@ on:
     branches: [main]
     paths:
       - "limnium-app/**"
+      - "packaging/macos/fileprovider/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -17,6 +18,7 @@ on:
   pull_request:
     paths:
       - "limnium-app/**"
+      - "packaging/macos/fileprovider/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -54,6 +56,18 @@ jobs:
         run: cargo test -p limnium-app
       - name: cargo build
         run: cargo build -p limnium-app
+      - name: Compile Finder File Provider extension (unsigned check)
+        run: |
+          xcrun --sdk macosx clang -fobjc-arc -Wall \
+            -mmacosx-version-min=14.0 \
+            -framework Foundation -framework FileProvider -framework UniformTypeIdentifiers \
+            -e _NSExtensionMain \
+            -o "${RUNNER_TEMP}/LimniumFileProvider" \
+            packaging/macos/fileprovider/LimniumFileProviderExtension.m \
+            packaging/macos/fileprovider/LimniumFileProviderIPC.m \
+            packaging/macos/fileprovider/LimniumFileProviderItem.m
+          plutil -lint packaging/macos/fileprovider/Info.plist.in
+          plutil -lint packaging/macos/fileprovider/LimniumFileProvider.entitlements
 
   windows:
     name: Windows build
