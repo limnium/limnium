@@ -343,6 +343,15 @@ pub fn edit_path_input(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    const TEST_ROOT: &str = r"C:\Users\lake\Documents";
+    #[cfg(not(windows))]
+    const TEST_ROOT: &str = "/Users/lake/Documents";
+    #[cfg(windows)]
+    const TEST_HOME: &str = r"C:\Users\lake";
+    #[cfg(not(windows))]
+    const TEST_HOME: &str = "/Users/lake";
+
     fn row(name: &str, kind: NodeKind, size: u64, cold: u64) -> RestoreRow {
         RestoreRow {
             name: name.to_string(),
@@ -566,12 +575,13 @@ mod tests {
     #[test]
     fn original_source_root_requires_absolute_traversal_free_paths() {
         assert_eq!(
-            original_source_root("/Users/lake/Documents"),
-            Ok(PathBuf::from("/Users/lake/Documents"))
+            original_source_root(TEST_ROOT),
+            Ok(PathBuf::from(TEST_ROOT))
         );
+        let trailing = format!("{TEST_ROOT}/");
         assert_eq!(
-            original_source_root("/Users/lake/Documents/"),
-            Ok(PathBuf::from("/Users/lake/Documents/"))
+            original_source_root(&trailing),
+            Ok(PathBuf::from(&trailing))
         );
         for bad in ["", "   ", "~/Documents", "Documents", "./Documents"] {
             assert_eq!(
@@ -580,16 +590,13 @@ mod tests {
                 "relative or empty sources are refused: {bad:?}"
             );
         }
+        let traversal = format!("{TEST_ROOT}/../etc");
         assert_eq!(
-            original_source_root("/Users/lake/../etc"),
-            Err(OriginalLocationError::SourceTraversal(
-                "/Users/lake/../etc".to_string()
-            ))
+            original_source_root(&traversal),
+            Err(OriginalLocationError::SourceTraversal(traversal.clone()))
         );
-        assert_eq!(
-            original_source_root("/Users/lake/./Documents"),
-            Ok(PathBuf::from("/Users/lake/./Documents"))
-        );
+        let dotted = format!("{TEST_ROOT}/./Documents");
+        assert_eq!(original_source_root(&dotted), Ok(PathBuf::from(&dotted)));
     }
 
     #[test]
@@ -626,21 +633,18 @@ mod tests {
     fn original_restore_root_validates_source_and_every_selected_target() {
         let listing = listing();
         let selection = restore_selection(&listing, &select(&[0, 5]));
-        let root = original_restore_root("/Users/lake/Documents", &selection)
-            .expect("valid original source root");
-        assert_eq!(root, PathBuf::from("/Users/lake/Documents"));
+        let root =
+            original_restore_root(TEST_ROOT, &selection).expect("valid original source root");
+        assert_eq!(root, PathBuf::from(TEST_ROOT));
         assert_eq!(
             selection.destinations(&root),
-            vec![
-                PathBuf::from("/Users/lake/Documents/Documents"),
-                PathBuf::from("/Users/lake/Documents"),
-            ],
+            vec![root.join("Documents"), root.clone()],
             "selected targets keep their snapshot-relative layout under the source root"
         );
         // An empty selection still validates the source itself.
         assert_eq!(
-            original_restore_root("/Users/lake/Documents", &RestoreSelection::default()),
-            Ok(PathBuf::from("/Users/lake/Documents"))
+            original_restore_root(TEST_ROOT, &RestoreSelection::default()),
+            Ok(PathBuf::from(TEST_ROOT))
         );
         assert_eq!(
             original_restore_root("~/Documents", &selection),
@@ -648,11 +652,10 @@ mod tests {
                 "~/Documents".to_string()
             ))
         );
+        let traversal = format!("{TEST_ROOT}/../lake/Documents");
         assert_eq!(
-            original_restore_root("/Users/lake/../lake/Documents", &selection),
-            Err(OriginalLocationError::SourceTraversal(
-                "/Users/lake/../lake/Documents".to_string()
-            ))
+            original_restore_root(&traversal, &selection),
+            Err(OriginalLocationError::SourceTraversal(traversal.clone()))
         );
         let escaping = RestoreSelection {
             targets: vec![RestoreTarget {
@@ -665,7 +668,7 @@ mod tests {
             cold_bytes: 0,
         };
         assert_eq!(
-            original_restore_root("/Users/lake/Documents", &escaping),
+            original_restore_root(TEST_ROOT, &escaping),
             Err(OriginalLocationError::UnsafeTarget(
                 "../outside.txt".to_string()
             ))
@@ -703,16 +706,16 @@ mod tests {
 
     #[test]
     fn original_location_warning_flags_missing_source_folder() {
-        let root = Path::new("/Users/lake/Documents");
+        let root = Path::new(TEST_ROOT);
         assert_eq!(original_location_warning(root, true), None);
         let warning = original_location_warning(root, false).expect("missing source warning");
-        assert!(warning.contains("/Users/lake/Documents"), "{warning}");
+        assert!(warning.contains(TEST_ROOT), "{warning}");
         assert!(warning.contains("recreates"), "{warning}");
     }
 
     #[test]
     fn unsafe_original_location_falls_back_to_the_default_restore_root() {
-        let home = Path::new("/Users/lake");
+        let home = Path::new(TEST_HOME);
         let selection = restore_selection(&listing(), &select(&[0]));
         let refused = original_restore_root("~/Documents", &selection);
         assert!(refused.is_err());
@@ -726,10 +729,10 @@ mod tests {
         assert!(error.to_string().contains("../outside.txt"), "{error}");
         // A safe source is adopted verbatim and still goes through the
         // same skip/overwrite confirmation sheet.
-        let chosen = original_restore_root("/Users/lake/Documents", &selection).ok();
+        let chosen = original_restore_root(TEST_ROOT, &selection).ok();
         assert_eq!(
             resolve_restore_root(chosen.as_deref(), home, 7),
-            PathBuf::from("/Users/lake/Documents")
+            PathBuf::from(TEST_ROOT)
         );
     }
 }
