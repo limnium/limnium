@@ -49,7 +49,13 @@ fn main() {
         return;
     }
 
-    Application::new().run(move |cx: &mut App| {
+    let app = Application::new();
+    app.on_open_urls(|urls| {
+        for url in urls {
+            limnium_app::deeplink::queue(&url);
+        }
+    });
+    app.run(move |cx: &mut App| {
         // Windows notification balloons ride the tray runtime, so the tray
         // runtime must be probed before the notification runtime.
         statusbar::start_runtime();

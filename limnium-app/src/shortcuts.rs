@@ -16,6 +16,8 @@ pub enum Shortcut {
     Screen(Screen),
     /// Focus the Timeline search box (`⌘F` / `Ctrl+F`, #113).
     FocusSearch,
+    /// Open the command palette (`⌘K` / `Ctrl+K`, #163).
+    CommandPalette,
     /// Close the topmost dismissible layer (Escape).
     Dismiss,
     /// Move focus to the next tab stop (Tab).
@@ -77,6 +79,15 @@ pub fn shortcut_for(key: &str, chord: KeyChord) -> Option<Shortcut> {
         && key.eq_ignore_ascii_case("f")
     {
         return Some(Shortcut::FocusSearch);
+    }
+    // Command palette: ⌘K / Ctrl+K (#163).
+    if (chord.platform || chord.control)
+        && !chord.alt
+        && !chord.shift
+        && !chord.function
+        && key.eq_ignore_ascii_case("k")
+    {
+        return Some(Shortcut::CommandPalette);
     }
     // Screen navigation: ⌘1…8, plus Ctrl+1…8 as a fallback.
     if (chord.platform || chord.control) && !chord.alt && !chord.shift && !chord.function {
@@ -277,5 +288,22 @@ mod tests {
             ..KeyChord::NONE
         }
         .modified());
+    }
+    #[test]
+    fn cmd_k_opens_the_command_palette() {
+        assert_eq!(shortcut_for("k", cmd()), Some(Shortcut::CommandPalette));
+        assert_eq!(shortcut_for("K", ctrl()), Some(Shortcut::CommandPalette));
+        assert_eq!(shortcut_for("k", KeyChord::NONE), None);
+        assert_eq!(
+            shortcut_for(
+                "k",
+                KeyChord {
+                    platform: true,
+                    shift: true,
+                    ..KeyChord::NONE
+                }
+            ),
+            None
+        );
     }
 }

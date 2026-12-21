@@ -256,6 +256,10 @@ pub struct LimniumApp {
     /// Policy screen: confirmation step before applying the resolved policy.
     policy_confirm: bool,
     toast: Option<SharedString>,
+    /// ⌘K command palette overlay state (#163).
+    palette_open: bool,
+    palette_query: String,
+    palette_selected: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -421,6 +425,9 @@ impl LimniumApp {
             decisions: BTreeMap::new(),
             policy_confirm: false,
             toast: None,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
             window_handle: None,
         };
         if !app.client.offline() && crate::notify::runtime_status().is_active() {
@@ -437,15 +444,19 @@ impl LimniumApp {
         app
     }
 
-    /// Poll for a show request forwarded by a second launch (#164).
+    /// Poll for a show request from a second launch (#164) and for
+    /// OS-delivered `limnium://` deep links (#163).
     fn spawn_activation_poll(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             Timer::after(Duration::from_millis(ACTIVATION_POLL_MILLIS)).await;
-            if !crate::single_instance::take_show_request() {
+            let show = crate::single_instance::take_show_request();
+            let links = crate::deeplink::take_pending();
+            if !show && links.is_empty() {
                 continue;
             }
             let updated = this.update(cx, |this, cx| {
                 this.show_main_window(cx);
+                this.apply_deep_links(&links);
                 cx.notify();
             });
             if updated.is_err() {
@@ -453,6 +464,259 @@ impl LimniumApp {
             }
         })
         .detach();
+    }
+
+    /// Apply queued `limnium://` deep links (#163).
+    fn apply_deep_links(&mut self, links: &[String]) {
+        for url in links {
+            match crate::deeplink::parse(url) {
+                crate::deeplink::DeepLink::Screen(screen) => {
+                    self.screen = screen;
+                    self.restore_sheet = false;
+                    self.palette_open = false;
+                }
+                crate::deeplink::DeepLink::Backup => {
+                    let outcome = self.client.trigger_backup();
+                    let offline = i18n::tr(self.locale, i18n_keys::MESSAGE_CONNECT_BACKUP);
+                    self.toast = Some(outcome_message(outcome, offline).into());
+                }
+                crate::deeplink::DeepLink::Pause => {
+                    let outcome = self.client.set_schedule_paused(true);
+                    self.toast = Some(
+                        outcome_message(
+                            outcome,
+                            "Connect to limniumd to pause scheduled snapshots",
+                        )
+                        .into(),
+                    );
+                }
+                crate::deeplink::DeepLink::Resume => {
+                    let outcome = self.client.set_schedule_paused(false);
+                    self.toast = Some(
+                        outcome_message(
+                            outcome,
+                            "Connect to limniumd to resume scheduled snapshots",
+                        )
+                        .into(),
+                    );
+                }
+                crate::deeplink::DeepLink::Unknown(raw) => {
+                    self.toast = Some(format!("Unsupported Limnium link: {raw}").into());
+                }
+            }
+        }
+    }
+
+    /// Keyboard handling while the ⌘K command palette is open (#163).
+    fn on_palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = &keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        match keystroke.key.as_str() {
+            "escape" => {
+                self.palette_open = false;
+                cx.notify();
+            }
+            "enter" => {
+                self.execute_palette_selected(cx);
+            }
+            "up" => {
+                let len = self.palette_matches().len();
+                self.palette_selected =
+                    crate::palette::move_selection(self.palette_selected, len, -1);
+                cx.notify();
+            }
+            "down" => {
+                let len = self.palette_matches().len();
+                self.palette_selected =
+                    crate::palette::move_selection(self.palette_selected, len, 1);
+                cx.notify();
+            }
+            "backspace" if !modified => {
+                self.palette_query.pop();
+                self.palette_selected = 0;
+                cx.notify();
+            }
+            _ if !modified => {
+                if let Some(ch) = keystroke.key_char.as_deref() {
+                    if ch.chars().count() == 1 && !ch.chars().any(char::is_control) {
+                        self.palette_query.push_str(ch);
+                        self.palette_selected = 0;
+                        cx.notify();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Indices into the palette command list matching the current query.
+    fn palette_matches(&self) -> Vec<usize> {
+        let commands = crate::palette::commands(self.client.status().schedule_paused);
+        crate::palette::filter(&commands, &self.palette_query)
+    }
+
+    fn execute_palette_selected(&mut self, cx: &mut Context<Self>) {
+        let commands = crate::palette::commands(self.client.status().schedule_paused);
+        let matches = crate::palette::filter(&commands, &self.palette_query);
+        if matches.is_empty() {
+            return;
+        }
+        let row = self.palette_selected.min(matches.len() - 1);
+        let action = commands[matches[row]].action.clone();
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.run_palette_action(&action, cx);
+        cx.notify();
+    }
+
+    fn run_palette_action(
+        &mut self,
+        action: &crate::palette::PaletteAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            crate::palette::PaletteAction::Screen(screen) => {
+                self.screen = *screen;
+                self.restore_sheet = false;
+            }
+            crate::palette::PaletteAction::Backup => {
+                let outcome = self.client.trigger_backup();
+                let offline = i18n::tr(self.locale, i18n_keys::MESSAGE_CONNECT_BACKUP);
+                self.toast = Some(outcome_message(outcome, offline).into());
+            }
+            crate::palette::PaletteAction::SetPaused(paused) => {
+                let outcome = self.client.set_schedule_paused(*paused);
+                let offline = if *paused {
+                    "Connect to limniumd to pause scheduled snapshots"
+                } else {
+                    "Connect to limniumd to resume scheduled snapshots"
+                };
+                self.toast = Some(outcome_message(outcome, offline).into());
+            }
+            crate::palette::PaletteAction::CheckUpdates => {
+                self.screen = Screen::Settings;
+                crate::updater::check_now(cx);
+                self.toast = Some("Checking for updates…".into());
+            }
+        }
+    }
+
+    /// ⌘K command palette overlay (#163).
+    #[allow(clippy::too_many_lines)]
+    fn render_palette(&mut self, cx: &mut Context<Self>) -> Div {
+        if !self.palette_open {
+            return div();
+        }
+        let commands = crate::palette::commands(self.client.status().schedule_paused);
+        let matches = crate::palette::filter(&commands, &self.palette_query);
+        let selected = crate::palette::move_selection(self.palette_selected, matches.len(), 0);
+        let mut list = div().flex().flex_col().gap_1();
+        for (row, &index) in matches.iter().enumerate() {
+            let command = &commands[index];
+            let label = command.label.clone();
+            let action = command.action.clone();
+            let active = row == selected;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("palette-item-{index}")))
+                    .focusable()
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .rounded_lg()
+                    .px_3()
+                    .py(px(7.))
+                    .min_h(px(MIN_HIT))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.5))
+                    .bg(if active { dim(ACCENT, 0.16) } else { CARD })
+                    .border_1()
+                    .border_color(if active { dim(ACCENT, 0.55) } else { BORDER })
+                    .text_color(if active { FG } else { FG_SOFT })
+                    .hover(|style| style.bg(dim(ACCENT, 0.2)))
+                    .focus(|style| style.border_color(ACCENT).text_color(FG))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.palette_open = false;
+                        this.palette_query.clear();
+                        this.palette_selected = 0;
+                        this.run_palette_action(&action, cx);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        if matches.is_empty() {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_size(px(12.))
+                    .text_color(FG_FAINT)
+                    .child("No matching commands"),
+            );
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x04_08_12_E6))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .mt(px(90.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .w(px(560.))
+                    .h(px(420.))
+                    .rounded_2xl()
+                    .p_4()
+                    .bg(card_bg())
+                    .border_1()
+                    .border_color(dim(ACCENT, 0.35))
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_lg()
+                            .px_3()
+                            .py(px(8.))
+                            .bg(BG)
+                            .border_1()
+                            .border_color(BORDER_HI)
+                            .text_size(px(13.))
+                            .text_color(if self.palette_query.is_empty() {
+                                FG_FAINT
+                            } else {
+                                FG
+                            })
+                            .child(if self.palette_query.is_empty() {
+                                "Type a command…".to_string()
+                            } else {
+                                self.palette_query.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("palette-list")
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(FG_FAINT)
+                            .child("↑↓ move · Enter run · Esc close · ⌘K"),
+                    ),
+            )
     }
 
     /// Show the main window: reopen it when it was closed, otherwise
@@ -891,6 +1155,10 @@ impl LimniumApp {
     /// a toast, then the search form/results (#113). Returns `true` when
     /// something was dismissed.
     fn dismiss_top_layer(&mut self) -> bool {
+        if self.palette_open {
+            self.palette_open = false;
+            return true;
+        }
         if self.restore_sheet {
             self.restore_sheet = false;
             return true;
@@ -923,6 +1191,11 @@ impl LimniumApp {
         if self.onboarding.is_some() {
             return;
         }
+        if self.palette_open {
+            self.on_palette_key(event, cx);
+            cx.stop_propagation();
+            return;
+        }
         let m = &event.keystroke.modifiers;
         let chord = KeyChord {
             platform: m.platform,
@@ -940,6 +1213,13 @@ impl LimniumApp {
             Some(Shortcut::FocusSearch) => {
                 self.navigate(Screen::Timeline, window);
                 window.focus(&self.search_focus);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            Some(Shortcut::CommandPalette) => {
+                self.palette_open = true;
+                self.palette_query.clear();
+                self.palette_selected = 0;
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -9538,6 +9818,7 @@ impl LimniumApp {
         .child(Self::settings_updates_card(cx))
         .child(self.settings_keys_card())
         .child(self.settings_diagnostics_card(cx))
+        .child(Self::settings_about_card(cx))
     }
 
     /// Interface-language selector in Settings: switches the whole app at
@@ -11054,6 +11335,53 @@ impl LimniumApp {
         ))
     }
 
+    /// Settings → About Limnium (#163): version, license, and links.
+    fn settings_about_card(cx: &mut Context<Self>) -> Div {
+        let version = env!("CARGO_PKG_VERSION");
+        Self::panel("About Limnium")
+            .child(Self::kv_row("Version", format!("Limnium {version}")))
+            .child(Self::kv_row("License", "Apache License 2.0".to_string()))
+            .child(Self::kv_row(
+                "Website",
+                "https://www.limnium.org".to_string(),
+            ))
+            .child(Self::kv_row(
+                "Source",
+                "https://github.com/limnium/limnium".to_string(),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::button(
+                        cx,
+                        "about-website",
+                        "Open website",
+                        MUTED,
+                        FG,
+                        |_, _, _, cx| cx.open_url("https://www.limnium.org"),
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "about-docs",
+                        "Documentation",
+                        MUTED,
+                        FG,
+                        |_, _, _, cx| cx.open_url("https://www.limnium.org/docs/"),
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "about-releases",
+                        "Releases",
+                        MUTED,
+                        FG,
+                        |_, _, _, cx| cx.open_url("https://github.com/limnium/limnium/releases"),
+                    )),
+            )
+    }
+
     fn settings_daemon_card(settings: &Settings, offline: bool, locale: Locale) -> Div {
         let (tone, label) = if offline {
             (WARN, "sample data — daemon offline")
@@ -12467,6 +12795,7 @@ impl Render for LimniumApp {
                     .child(self.render_status_bar()),
             )
             .child(self.render_toast())
+            .child(self.render_palette(cx))
             .into_any_element()
     }
 }

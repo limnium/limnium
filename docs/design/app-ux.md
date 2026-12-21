@@ -559,6 +559,7 @@ cross-fades ≤ 100 ms.
 |---|---|
 | `⌘1…7` (macOS; `Ctrl+1…7` fallback) | Jump to Overview, Timeline, Explore, Restore, Review, Costs, Settings |
 | `⌘F` (macOS; `Ctrl+F` fallback) | Focus the Timeline search box (#113) |
+| `⌘K` (macOS; `Ctrl+K` fallback) | Open the command palette (#163): type to filter screens and Back Up Now / Pause-Resume / Check for Updates, `↑`/`↓` move, `Enter` runs, `Esc` closes |
 | `Tab` / `Shift+Tab` | Move focus to the next / previous focus stop (paint order: sidebar, then content) |
 | `Enter` / `Space` | Activate the focused control or row (GPUI keyboard click); `Enter` in the search box or a filter runs the search; `Enter` in a Live disk / duplicates field runs that field's action (`Scan`, `Load history`, `Diff snapshots`, `Simulate reclaim`, or `Scan`) |
 | `Esc` | Close the restore sheet; when no sheet is open, clear the toast; then clear the search form/results/detail (#113); then clear the Live disk / duplicates panel state (#95/#96/#110/#111) |
@@ -748,6 +749,26 @@ and the sunburst centre control is 76 pt.
   `space scan` / `space junk` reports and text output when permission is
   denied; no escalation attempted.
 
+
+### 6.7b Deep links, About, and the command palette (#163)
+
+- **`limnium://` deep links** (declared in `Info.plist`): handled via
+  `Application::on_open_urls` through a bounded queue drained by the
+  app's poll loop. `limnium://open/<screen>` (or `limnium://<screen>`)
+  navigates to Overview/Timeline/Explore/Restore/Review/Costs/Policy/
+  Settings; `limnium://backup` triggers a manual backup (toast feedback);
+  `limnium://pause` / `limnium://resume` toggle scheduled snapshots;
+  unknown URLs show an "Unsupported Limnium link" toast and never act.
+  Opening a link brings the app forward and reopens the window when it
+  was closed.
+- **About Limnium** (Settings card): version (`CARGO_PKG_VERSION`),
+  Apache-2.0 license, website, source, and Open website / Documentation /
+  Releases buttons (`App::open_url`).
+- **Command palette** (`⌘K`): modal overlay listing the eight screens,
+  Back Up Now, Pause/Resume scheduled snapshots, and Check for Updates…
+  with case-insensitive multi-token filtering, wrap-around arrow
+  selection, mouse click, and Esc to dismiss; pure command/filter/selection
+  helpers live in `limnium-app/src/palette.rs` and are unit-tested.
 
 ### 6.8 Localization (issue #106)
 
