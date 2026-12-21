@@ -45,6 +45,29 @@
 			</array>
 		</dict>
 	</array>
+	<!-- Snapshot manifest UTI: maps `.lim` thin snapshot manifests to the
+	     embedded Spotlight import extension (LimniumSpotlight.appex,
+	     CSSupportedContentTypes = org.limnium.snapshot-manifest). -->
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.limnium.snapshot-manifest</string>
+			<key>UTTypeDescription</key>
+			<string>Limnium Snapshot Manifest</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>lim</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
 	<!-- Sparkle 2 auto-updater (see docs/release.md).
 	     SUPublicEDKey is the base64 Ed25519 public key matching the
 	     SPARKLE_EDDSA_PRIVATE_KEY secret used by the release workflow.

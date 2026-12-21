@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Limnium is distributed outside the App Store; the app and the
+	     embedded Spotlight import extension run non-sandboxed so the
+	     extension can read the vault's catalog.json and reach the
+	     vault's limniumd Unix socket over local IPC. Notarized builds are
+	     signed outside-in (the appex is sealed before the containing
+	     app). No restricted entitlements are requested. -->
+	<key>com.apple.security.app-sandbox</key>
+	<false/>
+</dict>
+</plist>

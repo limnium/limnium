@@ -85,7 +85,7 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
 
 | Platform | Artifact | Install |
 |---|---|---|
-| macOS 14+ | `Limnium-X.Y.Z.dmg` — signed + notarized `Limnium.app` (GPUI app + embedded `limnium`/`limniumd` helpers, Sparkle auto-update, native alert notifications, macOS menu-bar extra via the embedded `NSStatusItem` shim, Quick Look preview via the embedded `QLPreviewView` shim, native Finder-restorable Trash via the embedded `NSFileManager` shim) | Open the DMG, drag `Limnium` to `/Applications`; verify with `shasum -a 256 -c SHA256SUMS`. Homebrew cask/formula templates live in `packaging/homebrew-*`. |
+| macOS 14+ | `Limnium-X.Y.Z.dmg` — signed + notarized `Limnium.app` (GPUI app + embedded `limnium`/`limniumd` helpers, Sparkle auto-update, native alert notifications, macOS menu-bar extra via the embedded `NSStatusItem` shim, Quick Look preview via the embedded `QLPreviewView` shim, native Finder-restorable Trash via the embedded `NSFileManager` shim, read-only Finder File Provider and metadata-only Spotlight import extensions) | Open the DMG, drag `Limnium` to `/Applications`; verify with `shasum -a 256 -c SHA256SUMS`. Homebrew cask/formula templates live in `packaging/homebrew-*`. |
 | Linux (`x86_64`, `aarch64`) | `limnium-X.Y.Z-<arch>-linux.tar.gz` (CLI, `limniumd`, GPUI app when built — with the StatusNotifierItem tray and native freedesktop notifications when a desktop host is present — README, sample systemd user unit, inner `SHA256SUMS`), optional `limnium_X.Y.Z_<deb-arch>.deb`, optional `limnium-X.Y.Z-1.<arch>.rpm`, optional `limnium-X.Y.Z-<arch>.AppImage` (when `appimagetool` is available on the release runner) | `tar -xzf ...` then install `bin/limnium`, `bin/limniumd` (and `bin/limnium-app` when present) into `~/.local/bin` or `/usr/local/bin`, or `chmod +x limnium-X.Y.Z-<arch>.AppImage && ./limnium-X.Y.Z-<arch>.AppImage`; `limnium daemon install` installs the systemd **user** service (`~/.config/systemd/user/limniumd.service`). Verify with `sha256sum -c SHA256SUMS-linux` and the inner `SHA256SUMS`. |
 | Windows (`x86_64`) | `limnium-X.Y.Z-x86_64-windows.zip` (`limnium.exe`, `limniumd.exe`, `limnium-app.exe`, README, inner `SHA256SUMS`), optional `limnium-X.Y.Z-x86_64.msi` (WiX, when available on the release runner) | Unpack to a directory on `PATH`; from an elevated prompt `limnium.exe daemon install` registers `limniumd` with the Windows Service Control Manager (`sc.exe`). Verify with `Get-FileHash`/`certutil` against `SHA256SUMS-windows`. |
 
@@ -135,9 +135,10 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
   otherwise. The macOS app also offers
   **Quick Look** preview on live-disk rows and live duplicate members
   through the embedded `LimniumQuickLook.dylib` shim (dev builds and
-  non-macOS builds toast `Quick Look unavailable`; Finder/Quick Look
-  time-travel browsing for snapshots is still the read-only WebDAV
-  bridge, not an app extension). Safe-cleanup moves use the OS-native
+  non-macOS builds toast `Quick Look unavailable`; Finder time-travel
+  browsing for snapshots ships as the read-only File Provider appex, and
+  `.lim` snapshot manifests get metadata-only Spotlight indexing — the
+  read-only WebDAV bridge remains the fallback). Safe-cleanup moves use the OS-native
   Trash when available:
   the macOS `NSFileManager` shim (`LimniumTrash.dylib`, Finder Put Back),
   the pure-Rust Linux freedesktop.org Trash implementation
@@ -287,7 +288,7 @@ query streams thin manifests, so nothing needs rebuilding or repairing
 and name/path/metadata search reads zero slab bytes. The hit snapshot
 ids feed straight into `ls`, `cat`, `diff`, and `restore --path` for
 copying a selected file or subtree from any point in time. Details and
-the GUI / Finder / Spotlight roadmap decision:
+the GUI / Finder / Spotlight integration design:
 [`docs/search.md`](docs/search.md).
 
 ### Metadata fidelity (#19, #23)

@@ -30,6 +30,17 @@ FOUNDATION_EXPORT NSString *LMFPVaultPath(void);
 
 /// Send one JSON-line request to the local limniumd daemon over
 /// `<vault>/limniumd.sock` and return the reply's `result` value.
+/// `timeoutSecs` bounds both the send and receive socket operations
+/// (non-positive values are clamped to 1 second). Returns nil and sets
+/// `error` on transport, protocol, or daemon failure.
+FOUNDATION_EXPORT id _Nullable LMFPIPCRequestForVaultWithTimeout(
+    NSString *vault,
+    NSDictionary<NSString *, id> *request,
+    int timeoutSecs,
+    NSError * _Nullable * _Nullable error);
+
+/// Send one JSON-line request to the local limniumd daemon for the
+/// resolved vault (`LMFPVaultPath()`) with a 600-second timeout.
 /// Returns nil and sets `error` on transport, protocol, or daemon failure.
 FOUNDATION_EXPORT id _Nullable LMFPIPCRequest(NSDictionary<NSString *, id> *request,
                                               NSError * _Nullable * _Nullable error);

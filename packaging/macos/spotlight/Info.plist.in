@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Limnium Spotlight</string>
+	<key>CFBundleName</key>
+	<string>LimniumSpotlight</string>
+	<key>CFBundleExecutable</key>
+	<string>LimniumSpotlight</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.limnium.Limnium.Spotlight</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@MARKETING_VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@BUILD_NUMBER@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>CSExtensionLabel</key>
+	<string>LimniumSnapshotsImporter</string>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.spotlight.import</string>
+		<key>NSExtensionPrincipalClass</key>
+		<string>LimniumSpotlightImportExtension</string>
+		<key>NSExtensionAttributes</key>
+		<dict>
+			<key>CSSupportedContentTypes</key>
+			<array>
+				<string>org.limnium.snapshot-manifest</string>
+			</array>
+		</dict>
+	</dict>
+</dict>
+</plist>

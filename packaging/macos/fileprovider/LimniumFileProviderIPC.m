@@ -98,7 +98,10 @@ static BOOL LMFPWriteAll(int fd, const uint8_t *bytes, size_t length) {
     return YES;
 }
 
-id LMFPIPCRequest(NSDictionary<NSString *, id> *request, NSError **error) {
+id LMFPIPCRequestForVaultWithTimeout(NSString *vault,
+                                     NSDictionary<NSString *, id> *request,
+                                     int timeoutSecs,
+                                     NSError **error) {
     if (![NSJSONSerialization isValidJSONObject:request]) {
         if (error) {
             *error = LMFPIPCMakeError(LMFPIPCErrorProtocol, @"IPC request is not valid JSON");
@@ -116,7 +119,13 @@ id LMFPIPCRequest(NSDictionary<NSString *, id> *request, NSError **error) {
         return nil;
     }
 
-    NSString *vault = LMFPVaultPath();
+    if (![vault isKindOfClass:[NSString class]] || vault.length == 0) {
+        if (error) {
+            *error = LMFPIPCMakeError(LMFPIPCErrorUnreachable,
+                @"Limnium vault path is empty");
+        }
+        return nil;
+    }
     NSString *socketPath = [vault stringByAppendingPathComponent:@"limniumd.sock"];
     const char *socketRep = socketPath.fileSystemRepresentation;
     if (socketRep == NULL || strlen(socketRep) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
@@ -152,7 +161,7 @@ id LMFPIPCRequest(NSDictionary<NSString *, id> *request, NSError **error) {
     }
 
     struct timeval timeout;
-    timeout.tv_sec = 600;
+    timeout.tv_sec = timeoutSecs > 0 ? timeoutSecs : 1;
     timeout.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
@@ -239,6 +248,10 @@ id LMFPIPCRequest(NSDictionary<NSString *, id> *request, NSError **error) {
         return @{};
     }
     return result;
+}
+
+id LMFPIPCRequest(NSDictionary<NSString *, id> *request, NSError **error) {
+    return LMFPIPCRequestForVaultWithTimeout(LMFPVaultPath(), request, 600, error);
 }
 
 NSString *LMFPBase64URLEncode(NSString *text) {
