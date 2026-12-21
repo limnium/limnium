@@ -15,6 +15,7 @@ it. The actionable parity checklist is at the end.
 | Browse old versions | Finder "Enter Time Machine", Quick Look preview | GUI Timeline/Search/Explorer over `limniumd` IPC; CLI `search`, `versions --history`, `ls`, `cat`, `diff`, `sync`; read-only WebDAV bridge (`limnium serve --webdav`) for mounting snapshots as Finder volumes; native read-only FUSE mount (`limnium mount <seq\|latest> <mountpoint>`, built with `--features fuse`; Linux/macOS) |
 | Restore one file or whole snapshot | Finder restore, Full Disk restore | `limnium restore <seq> --path ... --to ...`; ranged remote restore `limnium restore --from http://...`; delta sync `limnium sync --from A --to B <tree>` |
 | Compare versions / preview | Time Machine per-file preview | `limnium diff`, `limnium versions --history`, `limnium space diff`, content search with `--content` |
+| Backup exclusions | Options → Exclude from backup (path patterns) | global + per-source path/glob patterns and inclusive min/max file sizes (`limnium schedule --exclude*`, `limnium backup --exclude*`, daemon IPC, Settings → Exclusions); skipped files reported per snapshot |
 | Verification | not user-visible; relies on filesystem checks | BLAKE3 drop/frame audits (`limnium verify`, `--frames`, scrub modes), restore fire drills (`limnium drill`), Reed-Solomon parity repair (`limnium parity`, `limnium repair`) |
 | Bootable recovery / Migration Assistant | macOS Recovery + Migration Assistant | `limnium recovery plan`, `limnium recovery bundle --to <dir>` (self-contained kit: binaries, runbook, plan, `SHA256SUMS`, `restore.sh`, `restore.ps1`), `limnium recovery verify <kit>` |
 | Default "set and forget" setup | settings toggle for disks and schedule | `limnium setup --local` preset: local vault, common sources (Documents/Desktop/Pictures when present, or `--source`), 1-hour RPO, GFS retention defaults, health notifications |
@@ -45,6 +46,106 @@ a consistent filesystem point-in-time.
   targets remain the durable copy. `tmutil` behavior is macOS-version
   dependent; command construction and output parsing are pure and
   unit-tested without invoking `tmutil`.
+
+## Backup exclusions: skip paths, globs, and sizes (#157)
+
+Sources can skip junk before it ever enters a snapshot: caches, build
+output, VM images, `node_modules`, or anything above/below a size. Rules
+live in `daemon.json` (serde-defaulted) alongside the schedule:
+
+- **Global rules** (`exclusions`) apply to every source.
+- **Per-source rules** (`sources[].exclusions`) apply to that source.
+- Effective rules are the union: patterns concatenate (deduplicated) and
+  size bounds take the tightest range. Empty rules serialize away, so
+  pre-#157 configs load unchanged.
+
+### Pattern semantics
+
+Patterns match the path **relative to the snapshot source root**,
+`/`-separated, using the same prefix/glob syntax as retention rules:
+
+- A pattern without glob metacharacters is a literal path prefix on
+  component boundaries: `node_modules` or `node_modules/` excludes that
+  directory and everything below it; `cache/data` matches that path and
+  its subtree.
+- A pattern with `*` (any run of characters, including `/`) or `?` (one
+  character) is a glob: `*.iso` matches `.iso` files at any depth,
+  `build/*.tmp` matches under any `build/` directory.
+- Without a leading `/` a pattern matches at any component boundary;
+  a leading `/` anchors it at the source root (`/node_modules` excludes
+  only the top-level one).
+- A matching directory is pruned together with its whole subtree.
+- Size bounds (`min_size`, `max_size`, bytes) are inclusive: a regular
+  file is kept when `min_size <= size <= max_size`; directories and
+  symlinks are unaffected by size bounds.
+- Invalid rules (empty pattern, root-matching `/`, `min_size > max_size`)
+  are rejected before anything is written.
+
+### CLI
+
+```sh
+# Configure the daemon schedule (global rules; persists in daemon.json):
+limnium schedule --exclude '*.iso' --exclude 'node_modules/' \
+  --exclude-min-size 4KB --exclude-max-size 1GB
+
+# Read patterns from a file (one per line; blank lines and # comments
+# ignored):
+limnium schedule --exclude-file ~/limnium-excludes.txt
+
+# Scope rules to one configured source instead of every source:
+limnium schedule --exclude-source ~/Pictures --exclude '*.tmp'
+
+# Clear global rules, or one source's rules:
+limnium schedule --clear-exclusions
+limnium schedule --exclude-source ~/Pictures --clear-exclusions
+
+# One-shot exclusions for a manual backup (not persisted):
+limnium backup ~/Projects --exclude '*.iso' --exclude-max-size 2GB
+limnium --daemon backup ~/Projects --exclude '*.tmp'
+```
+
+`--clear-exclusions` is mutually exclusive with the other exclusion
+flags. `--daemon` sends the same update over IPC: `ScheduleSet` carries
+`exclusions: {source?, patterns, min_size?, max_size?}` (global when
+`source` is omitted) and `Backup` carries an optional one-shot
+`exclusions` rule set that combines with the configured rules for that
+manual pass only. `limnium schedule --list` prints the full config
+including both rule sets.
+
+### GUI
+
+Settings → **Exclusions** edits the global rules or one source's rules:
+pick the scope, enter patterns (comma-separated), optional min/max sizes
+(`4KB`, `1GB`, or bytes), then **Apply exclusions** or **Clear
+exclusions**. Validation errors are shown inline; the card and the
+Sources card show active rule counts per scope.
+
+### Snapshots and telemetry
+
+- Exclusions only filter **new** snapshots. Existing snapshots are never
+  rewritten; retention, dedup, verification, and restore behave normally
+  for them.
+- The engine writer walks a real directory tree with no filter hook, so
+  when exclusions are non-empty `Vault::snapshot` stages a **filtered
+  mirror** of the source in the OS temp directory: included regular
+  files are hard-linked (zero copy; copied with mtime/permissions
+  preserved when hard links are unavailable), directories are recreated
+  with source permissions and timestamps, and excluded entries are never
+  linked. The staging directory is removed when the snapshot finishes
+  (and on drop). With no exclusions the source is walked directly,
+  exactly as before.
+- Because a staged directory is a fresh inode whose birthtime cannot be
+  reproduced, staged (excluded) snapshots disable the engine's
+  extended-metadata capture (`capture_extended_metadata`: birthtime,
+  ACLs, BSD/Linux flags, Windows attributes/ADS); permissions, mtimes
+  and contents still mirror the source.
+- Skipped regular files are reported as `excluded_files` and
+  `excluded_bytes` on `SnapshotEntry` (omitted from JSON when zero) and
+  as `excluded_files`/`excluded_bytes` in the daemon `snapshot`
+  telemetry event.
+- Snapshots are deterministic: the same source + rules produce the same
+  manifest root, including when comparing a staged snapshot across
+  fresh vaults.
 
 ## Guided target pairing
 
@@ -159,6 +260,9 @@ limnium setup --local [--source DIR ...] [--home DIR] [--rpo 1h] [--webhook http
       verification, and cross-platform restore scripts.
 - [x] Local-only default setup preset with RPO/retention defaults and
       health notifications.
+- [x] Backup exclusions (paths, globs, inclusive size bounds) applied to
+      new snapshots, editable from CLI, daemon IPC, and Settings →
+      Exclusions, with skipped counts reported per snapshot (#157).
 - [x] Comparison table and parity/exceed checklist in `docs/time-machine.md`.
 - [x] Exceeds Time Machine on: cross-snapshot and cross-host content
       dedup, BLAKE3/frame integrity audits, Reed-Solomon parity repair,

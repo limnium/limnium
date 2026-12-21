@@ -446,7 +446,7 @@ impl VaultClient for DaemonClient {
 
     fn trigger_backup(&self) -> Option<Outcome> {
         {
-            let reply = ipc::call(&self.vault, &Request::Backup).ok()?;
+            let reply = ipc::call(&self.vault, &Request::Backup { exclusions: None }).ok()?;
             Some(if reply.ok {
                 Outcome::done("Backup requested — limniumd is starting a snapshot")
             } else {
@@ -521,6 +521,7 @@ impl VaultClient for DaemonClient {
                 limits: None,
                 continuous: None,
                 duplicates_monitor: None,
+                exclusions: None,
             };
             match self.schedule_request(&request)? {
                 Ok(cfg) => Some(Outcome::done(format!(
@@ -543,6 +544,7 @@ impl VaultClient for DaemonClient {
                 limits: None,
                 continuous: None,
                 duplicates_monitor: None,
+                exclusions: None,
             };
             match self.schedule_request(&request)? {
                 Ok(cfg) => {
@@ -575,6 +577,7 @@ impl VaultClient for DaemonClient {
                 limits: None,
                 continuous: None,
                 duplicates_monitor: None,
+                exclusions: None,
             };
             match self.schedule_request(&request)? {
                 Ok(cfg) => Some(Outcome::done(format!(
@@ -583,6 +586,43 @@ impl VaultClient for DaemonClient {
                 ))),
                 Err(error) => Some(Outcome::failed(format!("remove source failed: {error}"))),
             }
+        }
+    }
+
+    fn set_exclusions(
+        &self,
+        source: Option<&str>,
+        rules: &limnium_core::exclusions::ExclusionRules,
+    ) -> Option<Outcome> {
+        let request = Request::ScheduleSet {
+            rpo_secs: None,
+            add_source: None,
+            remove_source: None,
+            limits: None,
+            continuous: None,
+            duplicates_monitor: None,
+            exclusions: Some(limnium_cli::ipc::ExclusionUpdate {
+                source: source.map(str::to_string),
+                exclusions: rules.clone(),
+            }),
+        };
+        match self.schedule_request(&request)? {
+            Ok(cfg) => {
+                let scope = source.unwrap_or("all sources");
+                let applied = source
+                    .and_then(|path| {
+                        cfg.sources
+                            .iter()
+                            .find(|entry| entry.path.to_string_lossy() == path)
+                            .map(|entry| &entry.exclusions)
+                    })
+                    .unwrap_or(&cfg.exclusions);
+                Some(Outcome::done(format!(
+                    "Exclusions updated for {scope} ({})",
+                    crate::exclusions_ui::summary(applied)
+                )))
+            }
+            Err(error) => Some(Outcome::failed(format!("set exclusions failed: {error}"))),
         }
     }
 

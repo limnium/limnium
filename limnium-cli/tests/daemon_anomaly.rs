@@ -222,7 +222,8 @@ mod daemon_tests {
             )
             .expect("encrypt in place");
         }
-        let backup = ipc::call(&vault, &Request::Backup).expect("request backup");
+        let backup =
+            ipc::call(&vault, &Request::Backup { exclusions: None }).expect("request backup");
         assert!(backup.ok);
 
         // Wait for the anomalous snapshot (seq 3) to be analyzed.

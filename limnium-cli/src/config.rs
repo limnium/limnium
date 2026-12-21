@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use limnium_core::continuous::ContinuousSyncConfig;
 use limnium_core::duplicates_monitor::{DuplicatesMonitorConfig, MIN_MONITOR_INTERVAL_SECS};
 use limnium_core::error::{Result, VaultError};
+use limnium_core::exclusions::ExclusionRules;
 use limnium_core::{RateLimitConfig, RetentionPolicy};
 
 pub const CONFIG_FILE: &str = "daemon.json";
@@ -69,6 +70,12 @@ pub struct Source {
     pub path: PathBuf,
     #[serde(default = "default_tag")]
     pub tag: String,
+    /// Per-source exclusions (#157): path patterns and optional size
+    /// bounds applied to snapshots of this source, combined with the
+    /// global `DaemonConfig::exclusions`. Serde-defaulted so older
+    /// configs load with no per-source exclusions.
+    #[serde(default, skip_serializing_if = "ExclusionRules::is_empty")]
+    pub exclusions: ExclusionRules,
 }
 
 fn default_tag() -> String {
@@ -137,6 +144,11 @@ pub struct DaemonConfig {
     /// `paused` flag stays separate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_until_ms: Option<u64>,
+    /// Global exclusions (#157) applied to every source, combined with
+    /// each source's own `exclusions`. Serde-defaulted so older configs
+    /// load with no exclusions.
+    #[serde(default, skip_serializing_if = "ExclusionRules::is_empty")]
+    pub exclusions: ExclusionRules,
 }
 
 fn default_rpo() -> u64 {
@@ -164,6 +176,7 @@ impl Default for DaemonConfig {
             duplicates_monitor: DuplicatesMonitorConfig::default(),
             paused: false,
             paused_until_ms: None,
+            exclusions: ExclusionRules::default(),
         }
     }
 }
@@ -244,6 +257,20 @@ impl DaemonConfig {
         monitor: DuplicatesMonitorConfig,
     ) -> DuplicatesMonitorConfig {
         std::mem::replace(&mut self.duplicates_monitor, monitor)
+    }
+
+    /// Set or replace the global exclusion rules (#157), returning the
+    /// previous value.
+    pub fn set_exclusions(&mut self, exclusions: ExclusionRules) -> ExclusionRules {
+        std::mem::replace(&mut self.exclusions, exclusions)
+    }
+
+    /// Effective exclusion rules for `source`: the global rules combined
+    /// with that source's own rules (union of patterns, tightest size
+    /// bounds).
+    #[must_use]
+    pub fn exclusions_for(&self, source: &Source) -> ExclusionRules {
+        self.exclusions.combined(&source.exclusions)
     }
 
     /// Pause or resume scheduled snapshot cycles, returning the previous
@@ -410,6 +437,7 @@ mod tests {
         cfg.sources.push(Source {
             path: dir.clone(),
             tag: "laptop".to_string(),
+            exclusions: ExclusionRules::default(),
         });
         cfg.set_rpo(900);
         cfg.save(&dir).unwrap();
@@ -482,6 +510,44 @@ mod tests {
         assert_eq!(back.paused_until_ms, Some(42_000));
         let legacy: DaemonConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.paused_until_ms, None);
+    }
+
+    #[test]
+    fn exclusions_default_empty_and_roundtrip() {
+        // Pre-#157 configs and sources load with no exclusions.
+        let legacy: DaemonConfig =
+            serde_json::from_str(r#"{"sources": [{"path": "/data/docs", "tag": "docs"}]}"#)
+                .unwrap();
+        assert!(legacy.exclusions.is_empty());
+        assert!(legacy.sources[0].exclusions.is_empty());
+
+        let mut cfg = DaemonConfig::default();
+        cfg.set_exclusions(ExclusionRules {
+            patterns: vec!["*.iso".to_string(), "node_modules/".to_string()],
+            min_size: Some(1024),
+            max_size: Some(1_000_000),
+        });
+        cfg.sources.push(Source {
+            path: PathBuf::from("/data/docs"),
+            tag: "docs".to_string(),
+            exclusions: ExclusionRules::from_patterns(["*.tmp"]),
+        });
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            json.contains("\"patterns\":[\"*.iso\",\"node_modules/\"]"),
+            "{json}"
+        );
+        let back: DaemonConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.exclusions, cfg.exclusions);
+        assert_eq!(back.sources[0].exclusions, cfg.sources[0].exclusions);
+        let effective = back.exclusions_for(&back.sources[0]);
+        assert_eq!(effective.patterns, vec!["*.iso", "node_modules/", "*.tmp"]);
+        assert_eq!(effective.min_size, Some(1024));
+        assert_eq!(effective.max_size, Some(1_000_000));
+
+        // An empty rule set is omitted from serialized configs.
+        let empty_json = serde_json::to_string(&DaemonConfig::default()).unwrap();
+        assert!(!empty_json.contains("exclusions"), "{empty_json}");
     }
 
     #[test]

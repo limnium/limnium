@@ -388,6 +388,8 @@ pub struct RestoreListing {
 pub struct SourceConfig {
     pub path: String,
     pub tag: String,
+    /// Per-source exclusion rules (#157).
+    pub exclusions: limnium_core::exclusions::ExclusionRules,
 }
 
 /// The daemon's schedule config as the Settings screen shows it.
@@ -398,6 +400,8 @@ pub struct ScheduleInfo {
     pub retention: Option<String>,
     pub power_policy: String,
     pub signing_key: Option<String>,
+    /// Global exclusion rules applied to every source (#157).
+    pub exclusions: limnium_core::exclusions::ExclusionRules,
 }
 
 /// RPO choices offered by Settings and the onboarding wizard:
@@ -1792,11 +1796,13 @@ pub fn schedule_info(cfg: &DaemonConfig) -> ScheduleInfo {
             .map(|s| SourceConfig {
                 path: s.path.display().to_string(),
                 tag: s.tag.clone(),
+                exclusions: s.exclusions.clone(),
             })
             .collect(),
         retention: cfg.retention.as_ref().map(retention_summary),
         power_policy: cfg.power_policy.clone(),
         signing_key: cfg.signing_key.as_ref().map(|p| p.display().to_string()),
+        exclusions: cfg.exclusions.clone(),
     }
 }
 
@@ -2419,6 +2425,18 @@ pub trait VaultClient {
         let _ = path;
         None
     }
+    /// Replace backup-exclusion rules (#157): the global rules when
+    /// `source` is `None`, that configured source's rules otherwise
+    /// (`Request::ScheduleSet` with an `ExclusionUpdate`). `None` when
+    /// this client cannot reach the daemon.
+    fn set_exclusions(
+        &self,
+        source: Option<&str>,
+        rules: &limnium_core::exclusions::ExclusionRules,
+    ) -> Option<Outcome> {
+        let _ = (source, rules);
+        None
+    }
     /// Trigger a restore through the daemon; `None` when this client
     /// cannot restore (mock-only backends).
     fn restore(&self, seq: u64, path: Option<&str>, to: &Path, overwrite: bool) -> Option<String> {
@@ -2759,6 +2777,8 @@ impl VaultClient for MockClient {
             regular_files: *files,
             duration_ms: *dur * 1_000,
             signature: None,
+            excluded_files: 0,
+            excluded_bytes: 0,
         })
         .collect()
     }
@@ -3030,19 +3050,23 @@ impl VaultClient for MockClient {
                     SourceConfig {
                         path: "~/Desktop".into(),
                         tag: "this-mac".into(),
+                        exclusions: limnium_core::exclusions::ExclusionRules::default(),
                     },
                     SourceConfig {
                         path: "~/Documents".into(),
                         tag: "this-mac".into(),
+                        exclusions: limnium_core::exclusions::ExclusionRules::default(),
                     },
                     SourceConfig {
                         path: "~/Photos".into(),
                         tag: "this-mac".into(),
+                        exclusions: limnium_core::exclusions::ExclusionRules::default(),
                     },
                 ],
                 retention: Some("hourly 7 · daily 30 · weekly 52 · monthly 12".into()),
                 power_policy: "ac-only".into(),
                 signing_key: None,
+                exclusions: limnium_core::exclusions::ExclusionRules::default(),
             },
             encryption_profile: "none".into(),
             locator_class: "local".into(),
@@ -3321,8 +3345,22 @@ mod tests {
                 retention: None,
                 power_policy: "ac-only".into(),
                 signing_key: None,
+                exclusions: limnium_core::exclusions::ExclusionRules::default(),
             }
         );
+
+        // #157: global and per-source exclusions map onto the view-model.
+        let with_exclusions: DaemonConfig = serde_json::from_str(
+            r#"{
+                "sources": [{"path": "/data", "tag": "data", "exclusions": {"patterns": ["*.tmp"]}}],
+                "exclusions": {"patterns": ["*.iso"], "min_size": 10, "max_size": 100}
+            }"#,
+        )
+        .expect("config with exclusions");
+        let info = schedule_info(&with_exclusions);
+        assert_eq!(info.exclusions.patterns, vec!["*.iso"]);
+        assert_eq!(info.exclusions.min_size, Some(10));
+        assert_eq!(info.sources[0].exclusions.patterns, vec!["*.tmp"]);
     }
 
     #[test]

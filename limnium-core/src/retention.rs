@@ -377,6 +377,8 @@ mod tests {
             regular_files: 0,
             duration_ms: 0,
             signature: None,
+            excluded_files: 0,
+            excluded_bytes: 0,
         }
     }
 

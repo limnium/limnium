@@ -345,9 +345,29 @@ pub fn map_daemon_config(
             .sources
             .iter()
             .filter(|source| source.enabled)
-            .map(|source| Source {
-                path: source.path.clone(),
-                tag: source.tag.clone(),
+            .map(|source| {
+                // Preserve per-source exclusions (#157) across policy
+                // applications for sources that survive unchanged.
+                let exclusions = existing
+                    .sources
+                    .iter()
+                    .find(|current| {
+                        current.path == source.path
+                            || match (
+                                std::fs::canonicalize(&current.path),
+                                std::fs::canonicalize(&source.path),
+                            ) {
+                                (Ok(a), Ok(b)) => a == b,
+                                _ => false,
+                            }
+                    })
+                    .map(|current| current.exclusions.clone())
+                    .unwrap_or_default();
+                Source {
+                    path: source.path.clone(),
+                    tag: source.tag.clone(),
+                    exclusions,
+                }
             })
             .collect();
         let disabled = policy.sources.iter().filter(|s| !s.enabled).count();
@@ -752,6 +772,7 @@ mod tests {
         existing.sources.push(Source {
             path: std::path::PathBuf::from("/old/src"),
             tag: "old".to_string(),
+            exclusions: limnium_core::exclusions::ExclusionRules::default(),
         });
         existing.retention = Some(RetentionPolicy {
             daily: Some(1),
