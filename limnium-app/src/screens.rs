@@ -55,6 +55,9 @@ const PICK_DUPLICATES_PROMPT: &str = "Choose Folders to Scan";
 const ALERT_POLL_INTERVAL_SECS: u64 = 15;
 /// How often the app drains menu-bar actions and refreshes the status item.
 const STATUS_POLL_INTERVAL_SECS: u64 = 1;
+/// How often the app checks for an activation request from a second
+/// launch (#164).
+const ACTIVATION_POLL_MILLIS: u64 = 500;
 
 /// Open the main application window with `entity` as its root view.
 /// Used at startup and to reopen the window after it was closed (Dock
@@ -435,7 +438,44 @@ impl LimniumApp {
             }
             Self::spawn_status_poll(cx);
         }
+        Self::spawn_activation_poll(cx);
         app
+    }
+
+    /// Poll for a show request forwarded by a second launch (#164).
+    fn spawn_activation_poll(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            Timer::after(Duration::from_millis(ACTIVATION_POLL_MILLIS)).await;
+            if !crate::single_instance::take_show_request() {
+                continue;
+            }
+            let updated = this.update(cx, |this, cx| {
+                this.show_main_window(cx);
+                cx.notify();
+            });
+            if updated.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// Show the main window: reopen it when it was closed, otherwise
+    /// activate every existing window and bring the app forward.
+    fn show_main_window(&mut self, cx: &mut Context<Self>) {
+        let windows = cx.windows();
+        if windows.is_empty() {
+            let entity = cx.entity();
+            if let Some(handle) = open_app_window(cx, entity) {
+                self.window_handle = Some(handle);
+            }
+        } else {
+            for handle in &windows {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+            self.window_handle = windows.first().copied();
+        }
+        cx.activate(true);
     }
 
     /// Poll the daemon's alert history while the app runs; every new alert
@@ -524,19 +564,7 @@ impl LimniumApp {
     fn dispatch_status_action(&mut self, action: StatusAction, cx: &mut Context<Self>) -> bool {
         match action {
             StatusAction::Open => {
-                let windows = cx.windows();
-                if windows.is_empty() {
-                    let entity = cx.entity();
-                    if let Some(handle) = open_app_window(cx, entity) {
-                        self.window_handle = Some(handle);
-                    }
-                } else {
-                    for handle in &windows {
-                        let _ = handle.update(cx, |_, window, _| window.activate_window());
-                    }
-                    self.window_handle = windows.first().copied();
-                }
-                cx.activate(true);
+                self.show_main_window(cx);
                 false
             }
             StatusAction::BackupNow => {

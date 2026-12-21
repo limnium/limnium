@@ -3704,6 +3704,7 @@ dependencies = [
 name = "limnium-app"
 version = "0.1.0"
 dependencies = [
+ "fs2",
  "gpui",
  "limnium-cli",
  "limnium-core",

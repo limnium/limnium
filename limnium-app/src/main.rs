@@ -43,6 +43,15 @@ fn main() {
     }
     let cli_locale = limnium_cli::i18n::locale_flag_value(&args);
 
+    // Single-instance guard (#164): a second launch asks the running
+    // instance to come forward and exits instead of opening a second
+    // window and menu-bar item.
+    if let Err(error) = limnium_app::single_instance::claim() {
+        limnium_app::single_instance::request_show();
+        eprintln!("Limnium is already running ({error})");
+        return;
+    }
+
     // Shared handle to the shell entity so the platform's reopen callback
     // (Dock click / Finder activation) can reopen the main window after
     // the user closed it.
