@@ -42,13 +42,17 @@ Windows has no FUSE build — use `serve --webdav`. See
   `Authorization: Bearer …`, or Basic auth with the host token as the
   password (`curl --user dav:<token>`; Finder prompts for user/password
   — any user name works, password is the token).
-- **Planned — native File Provider extension.** A macOS
-  `NSFileProviderReplicatedExtension` would live in the `limnium-app`
-  host (Swift/ObjC + Apple SDK) and expose `snapshots/<seq>/`,
-  `latest/` and `versions/` as domains through XPC/IPC. It is not part
-  of the pure-Rust core and is not implemented here; the WebDAV bridge
-  is the required deliverable and gives the same browsing/version
-  semantics today.
+- **Native File Provider extension (embedded, #161).** A macOS
+  `NSFileProviderReplicatedExtension` appex
+  (`Contents/PlugIns/LimniumFileProvider.appex`) ships in the app bundle,
+  compiled by `scripts/package-macos-app.sh` from the Objective-C sources
+  under `packaging/macos/fileprovider/` (Apple SDK + clang, no Xcode
+  project). It exposes the read-only `snapshots/<seq>/`, `latest/` and
+  `versions/` containers backed by local daemon IPC. The WebDAV bridge
+  remains the required non-extension deliverable and fallback; signed/
+  notarized Finder verification and app-side `NSFileProviderDomain`
+  registration are owner-secret-gated follow-ups (see
+  [design/app-ux.md](design/app-ux.md) §6.7).
 
 ## Quickstart
 

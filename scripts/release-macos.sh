@@ -205,6 +205,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "    Contents/Frameworks/LimniumTrash.dylib         native Trash shim (compiled from packaging/macos/trash/LimniumTrash.m)"
     echo "    Contents/Frameworks/LimniumKeychain.dylib      OS keychain shim (compiled from packaging/macos/keychain/LimniumKeychain.m)"
     echo "    Contents/Frameworks/LimniumPrivilege.dylib     Authorization Services shim for opt-in elevated scans (compiled from packaging/macos/privilege/LimniumPrivilege.m)"
+    echo "    Contents/PlugIns/LimniumFileProvider.appex     read-only Finder File Provider extension (compiled from packaging/macos/fileprovider/*.m)"
     if [[ "${SPARKLE_ALLOW_MISSING}" == "1" ]]; then
         echo "    Contents/Frameworks/Sparkle.framework  optional (SPARKLE_ALLOW_MISSING=1; releases-page fallback)"
     else

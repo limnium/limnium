@@ -664,11 +664,44 @@ panel API. The app therefore:
   prompt or an unavailable shim shows a toast and keeps the previous
   results; non-macOS documented flow is `sudo limnium space scan` (Linux)
   and an Administrator terminal (Windows).
-- does not ship a Finder File Provider extension or Spotlight importer —
-  those require a separately entitled, sandboxed, notarized extension
-  bundle and remain the documented platform roadmap item (strictly
-  read-only, local-only, content indexing off unless explicitly enabled
-  with the same secret exclusions as `limnium find --content`).
+- ships a **read-only Finder File Provider extension** (#161) — a non-UI
+  `NSFileProviderReplicatedExtension` appex at
+  `Contents/PlugIns/LimniumFileProvider.appex`, built without an Xcode
+  project by `scripts/package-macos-app.sh` from the Objective-C sources in
+  `packaging/macos/fileprovider/` (`clang -fobjc-arc`, Foundation +
+  FileProvider + UniformTypeIdentifiers, entry `_NSExtensionMain`;
+  `CFBundleIdentifier` = `com.limnium.Limnium.FileProvider`,
+  `NSExtensionPointIdentifier` = `com.apple.fileprovider-nonui`,
+  `CFBundlePackageType` = `XPC!`). The root exposes three virtual
+  containers: `snapshots/` (`snapshots/<seq>/` is each snapshot's manifest
+  tree), `latest/` (the newest snapshot's tree), and `versions/` (a mirror
+  of the latest snapshot's file paths in which each file path is a folder
+  of `snapshot-<seq>/` revision folders whose inner file fetches that
+  revision's bytes via `Request::FileVersions`). File contents are fetched
+  through local `limniumd` Unix-socket IPC (`snapshots`, `tree`,
+  `file-versions`, `restore-listing`, `cat`) and written to the File
+  Provider temporary directory; the daemon must be running for the
+  selected vault. The view is read-only by construction: items advertise
+  only read capability, create/modify/delete/rename callbacks fail with
+  `NSFileWriteNoPermissionError`, the trash container is unsupported, and
+  working-set enumeration is empty so browsing does not feed a local
+  Spotlight/content index (no Spotlight importer ships — Spotlight
+  indexing remains a residual gap; opt-in content search stays
+  CLI/app-only with the existing secret exclusions). Vault selection is
+  `$LIMNIUM_VAULT`, then `vault_path` in
+  `~/.limnium/app-settings.json` (`$LIMNIUM_APP_PREFS`), then
+  `~/.limnium/vault`. The appex is signed inside-out with
+  `packaging/macos/fileprovider/LimniumFileProvider.entitlements`
+  (`com.apple.security.app-sandbox = false`, matching the non-sandboxed
+  host). Unsigned/CI builds compile the extension and validate the embedded
+  appex in `scripts/release-preflight.sh` and `Limnium --self-test`;
+  registering an `NSFileProviderDomain` from the app
+  (`NSFileProviderManager addDomain:`), enabling it in System Settings →
+  General → Login Items & Extensions → File Provider/Finder, and verifying
+  browsing/copying in Finder require a signed, notarized build with the
+  owner's Developer ID/notarization secrets, and remain the honest
+  signed-build follow-up. Fallbacks (`limnium serve --webdav`, `limnium
+  mount`, Quick Look, preview restores) are unchanged.
 
 ### 6.3 Contrast (WCAG AA ≥ 4.5:1 for text)
 
@@ -798,10 +831,18 @@ and the sunburst centre control is 76 pt.
   message window, and `TrackPopupMenu` (tooltip/icon updates via
   `NIM_MODIFY`, re-added after Explorer restarts, Open restores and
   foregrounds the window, graceful no-op without the Explorer shell).
-- [ ] Remaining #137 gaps: Finder File Provider / Spotlight importer
-  extensions; the Windows tray needs an Explorer shell taskbar (native
-  Windows notifications ship as WinRT toasts with a notification-area
-  balloon fallback on that tray, and Linux notifications via
+- [x] Finder File Provider extension (#161): read-only
+  `LimniumFileProvider.appex` embedded in `Contents/PlugIns`, compiled by
+  `scripts/package-macos-app.sh`, validated by `release-preflight.sh` and
+  `Limnium --self-test`; exposes `snapshots/<seq>/`, `latest/`, and
+  `versions/` over daemon IPC and refuses mutations. Signed/notarized
+  Finder visibility, app-side domain registration, and the Spotlight
+  importer remain owner-secret-gated residuals (§6.7).
+- [ ] Remaining #137 gaps: Spotlight importer; Finder File Provider
+  domain registration + signed/notarized Finder verification (§6.7); the
+  Windows tray needs an Explorer shell taskbar (native Windows
+  notifications ship as WinRT toasts with a notification-area balloon
+  fallback on that tray, and Linux notifications via
   `org.freedesktop.Notifications`).
 - [x] Admin/root scan UX (#137): deterministic `privilege_hint` on
   `space scan` / `space junk` reports and text output when permission is
@@ -971,9 +1012,11 @@ tiled and 1/2/4/8-bit palette TIFFs including JPEG-in-TIFF and packed
 `Predictor` 2, H.264/HEVC/AV1 VUI color metadata with PQ/HLG HDR tone
 mapping, and VP9-in-ISOBMFF are covered; other AIFF-C compression types
 and VP9 transfer metadata remain documented gaps).
-Finder File Provider / Spotlight importer remain GPUI/platform gaps
-(§6.7); macOS Quick Look preview for live-disk and live duplicate rows is
-delivered through the audited `LimniumQuickLook.dylib` shim. Human
+Finder browsing of snapshots ships as the read-only File Provider appex
+outside GPUI (§6.7); a Spotlight importer and signed/notarized Finder
+verification remain platform residuals; macOS Quick Look preview for
+live-disk and live duplicate rows is delivered through the audited
+`LimniumQuickLook.dylib` shim. Human
 visual/pixel
 review is issue #60; GPUI Windows/Linux visual maturity remains a
 platform follow-up, with the Windows app built and tested on CI
