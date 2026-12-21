@@ -22,7 +22,7 @@ use std::rc::Rc;
 use gpui::{prelude::*, App, Application, Entity};
 
 use limnium_app::screens::{open_app_window, LimniumApp};
-use limnium_app::{notify, quicklook, self_test, statusbar, updater};
+use limnium_app::{notify, privilege, quicklook, self_test, statusbar, updater};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -82,6 +82,7 @@ fn main() {
         statusbar::start_runtime();
         notify::start_runtime();
         quicklook::start_runtime();
+        privilege::start_runtime();
         updater::install(cx);
         let root = cx.new(|cx| LimniumApp::new_with_locale(cx, cli_locale.as_deref()));
         // The shell entity is retained across window closes so the

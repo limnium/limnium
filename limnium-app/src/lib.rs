@@ -17,6 +17,7 @@ pub mod onboarding;
 pub mod palette;
 pub mod plan;
 pub mod prefs;
+pub mod privilege;
 pub mod quicklook;
 pub mod screens;
 pub mod search_ui;

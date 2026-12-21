@@ -241,9 +241,11 @@ panel combines three cards:
   logical/unique/allocated bytes, files/folders/symlinks/other and
   hardlink-saved counts, `depth limited` / `truncated` / unreadable-path
   flags, top directories, largest files, and scan errors (permission-denied
-  errors also show the report's `privilege_hint`: re-run with
-  `sudo`/Administrator for protected locations; no escalation is attempted),
-  plus a
+  errors also show the report's `privilege_hint`; with the bundled macOS
+  privilege shim the panel offers an opt-in **Scan as administrator…**
+  button — standard macOS Authorization Services prompt, bundled read-only
+  helper, elevated badge, cancellation toast keeps previous results; no
+  implicit escalation), plus a
   **sunburst** of the scanned tree (`usage_tree_to_tree_node` →
   `partition_segments` / `sunburst_map`; logical bytes, deterministic
   report order, a legend with labels and sizes, and the summary/rollup
@@ -624,6 +626,20 @@ panel API. The app therefore:
   scan root; no `qlmanage` subprocess is spawned (no-subprocess product
   rule). Dev builds without the bundled shim and non-macOS builds toast
   `Quick Look unavailable` and keep Reveal/Open.
+- delivers the opt-in **privileged scan** for protected folders (#160)
+  only on explicit **Scan as administrator…** clicks: the audited
+  Objective-C shim `packaging/macos/privilege/LimniumPrivilege.m`
+  (`kAuthorizationRightExecute` + `AuthorizationExecuteWithPrivileges`,
+  main-thread marshalled) is compiled into
+  `Contents/Frameworks/LimniumPrivilege.dylib` and `dlopen()`ed by
+  `limnium-app/src/privilege.rs`. It runs only the bundled
+  `Contents/Helpers/limnium space scan --json-out <temp> … -- <path>` as
+  root (no shell), deletes the temp report, never logs or persists
+  credentials, and the app marks the report with an **ELEVATED SCAN —
+  read-only** badge plus `space_scan_elevated` state. Dismissing the
+  prompt or an unavailable shim shows a toast and keeps the previous
+  results; non-macOS documented flow is `sudo limnium space scan` (Linux)
+  and an Administrator terminal (Windows).
 - does not ship a Finder File Provider extension or Spotlight importer —
   those require a separately entitled, sandboxed, notarized extension
   bundle and remain the documented platform roadmap item (strictly
@@ -819,6 +835,7 @@ workflow).
 | Timeline (all/file) | `limnium snapshots`, `limnium versions <path>` |
 | Explorer logical/physical | `limnium vault usage`, `limnium vault slabs` |
 | Explorer Live disk scan / snapshot scan | `limnium space scan <path>` / `limnium space snapshot [--seq N]` (`Request::SpaceScan` / `Request::SpaceSnapshot`; `--daemon space scan|snapshot`) |
+| Explorer privileged re-scan for protected folders | app: **Scan as administrator…** (macOS Authorization Services shim, read-only, `--json-out` temp report, marked elevated); CLI: `sudo limnium space scan <path>` (macOS/Linux) or `limnium space scan <path>` from an Administrator terminal (Windows) |
 | Explorer snapshot history / time-travel diff | `limnium space history [--source S] [--limit N]` / `limnium space diff FROM TO [--path P]` (`Request::SpaceHistory` / `Request::SpaceDiff`) |
 | Explorer reclaim simulator | `limnium reclaim simulate …` (`Request::SpaceReclaim`; `--daemon reclaim simulate`) — previews retention/cleanup/tier/cost/fill; never mutates |
 | Explorer/Review safe cleanup plan | `limnium reclaim cleanup …` / `limnium duplicates cleanup …` (`Request::SpaceCleanupPlan` / `Request::DuplicatesCleanupPlan`; `--daemon reclaim cleanup` / `--daemon duplicates cleanup`): builds a reviewed plan (optional pre-cleanup vault snapshot); never moves files |

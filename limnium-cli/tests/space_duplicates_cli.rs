@@ -252,6 +252,62 @@ fn cli_space_scan_and_duplicates_scan_json_and_text() {
     );
     assert_eq!(scan, scan_again, "deterministic JSON output");
 
+    let json_out = work.join("scan-report.json");
+    let scan_with_out = ok_json(
+        &vault,
+        &[
+            "--json",
+            "space",
+            "scan",
+            root_s,
+            "--summary-depth",
+            "2",
+            "--top",
+            "5",
+            "--json-out",
+            path_str(&json_out),
+        ],
+        "space scan --json-out",
+    );
+    assert_eq!(scan, scan_with_out, "--json-out keeps stdout unchanged");
+    let written: serde_json::Value =
+        serde_json::from_slice(&fs::read(&json_out).expect("read --json-out report"))
+            .expect("--json-out report is JSON");
+    assert_eq!(written, scan, "--json-out writes the same report as stdout");
+
+    // Text output still works with --json-out, and the elevated-scan argv
+    // layout (`space scan --json-out FILE ... -- <path>`) parses the same.
+    let layout_out = work.join("scan-layout-report.json");
+    let layout_scan = ok_json(
+        &vault,
+        &[
+            "--json",
+            "space",
+            "scan",
+            "--json-out",
+            path_str(&layout_out),
+            "--",
+            root_s,
+        ],
+        "space scan --json-out before -- path",
+    );
+    assert_eq!(layout_scan["root"].as_str(), Some(root_s));
+    let layout_written: serde_json::Value =
+        serde_json::from_slice(&fs::read(&layout_out).expect("read layout report"))
+            .expect("layout --json-out report is JSON");
+    assert_eq!(layout_written, layout_scan);
+    let text_out = work.join("scan-text-report.json");
+    let scan_text_with_out = ok_text(
+        &vault,
+        &["space", "scan", root_s, "--json-out", path_str(&text_out)],
+        "space scan text --json-out",
+    );
+    assert!(scan_text_with_out.contains("space scan"));
+    let text_written: serde_json::Value =
+        serde_json::from_slice(&fs::read(&text_out).expect("read text --json-out report"))
+            .expect("text --json-out report is JSON");
+    assert_eq!(text_written["root"].as_str(), Some(root_s));
+
     let dups = ok_json(
         &vault,
         &[
@@ -1185,6 +1241,26 @@ fn cli_daemon_space_and_duplicates_ipc() {
     );
     assert_eq!(scan["files"].as_u64(), Some(1));
     assert!(scan["logical_bytes"].as_u64().unwrap_or(0) > 0);
+
+    let daemon_out = work.join("daemon-scan-report.json");
+    let scan_with_out = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "space",
+            "scan",
+            src_s,
+            "--json-out",
+            path_str(&daemon_out),
+        ],
+        "daemon space scan --json-out",
+    );
+    assert_eq!(scan_with_out, scan);
+    let daemon_written: serde_json::Value =
+        serde_json::from_slice(&fs::read(&daemon_out).expect("read daemon --json-out report"))
+            .expect("daemon --json-out report is JSON");
+    assert_eq!(daemon_written, scan_with_out);
 
     let history = ok_json(
         &vault,

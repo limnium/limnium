@@ -39,6 +39,7 @@ Limnium.app/
       LimniumQuickLook.dylib           Objective-C Quick Look (QLPreviewView) shim compiled at package time
       LimniumTrash.dylib               Objective-C native Trash (NSFileManager) shim compiled at package time
       LimniumKeychain.dylib            Objective-C OS keychain (Security.framework) shim compiled at package time
+      LimniumPrivilege.dylib           Objective-C Authorization Services shim for opt-in elevated scans compiled at package time
 ```
 
 - **Universal binary**: `aarch64-apple-darwin` + `x86_64-apple-darwin`
@@ -93,8 +94,8 @@ Limnium.app/
 |---|---|
 | `scripts/generate-app-icon.py` | Regenerate `packaging/macos/AppIcon.icns` (local only, Pillow + `iconutil`). |
 | `scripts/fetch-sparkle.sh` | Download, SHA-256-verify, and cache the pinned Sparkle 2 distribution (framework + `sign_update`) under `build/sparkle/`. |
-| `scripts/package-macos-app.sh` | Build universal release binaries, assemble `Limnium.app`, render Info.plist, fetch/embed `Sparkle.framework`, compile the `LimniumSparkle.dylib`, `LimniumNotify.dylib`, `LimniumStatus.dylib`, `LimniumQuickLook.dylib`, `LimniumTrash.dylib`, and `LimniumKeychain.dylib` shims, codesign inside-out, run `Limnium --self-test`. |
-| `scripts/release-preflight.sh <app>` | Local audit: plist keys, entitlements/privacy lint, icon, helpers, `codesign --verify --deep --strict`, Hardened Runtime flag, `otool -L` audit, Sparkle framework + shim presence/linkage, `LimniumNotify.dylib`, `LimniumStatus.dylib`, `LimniumQuickLook.dylib`, `LimniumTrash.dylib`, and `LimniumKeychain.dylib` (plus its Security.framework linkage) presence, informational `spctl`. |
+| `scripts/package-macos-app.sh` | Build universal release binaries, assemble `Limnium.app`, render Info.plist, fetch/embed `Sparkle.framework`, compile the `LimniumSparkle.dylib`, `LimniumNotify.dylib`, `LimniumStatus.dylib`, `LimniumQuickLook.dylib`, `LimniumTrash.dylib`, `LimniumKeychain.dylib`, and `LimniumPrivilege.dylib` shims, codesign inside-out, run `Limnium --self-test`. |
+| `scripts/release-preflight.sh <app>` | Local audit: plist keys, entitlements/privacy lint, icon, helpers, `codesign --verify --deep --strict`, Hardened Runtime flag, `otool -L` audit, Sparkle framework + shim presence/linkage, `LimniumNotify.dylib`, `LimniumStatus.dylib`, `LimniumQuickLook.dylib`, `LimniumTrash.dylib`, `LimniumKeychain.dylib`, and `LimniumPrivilege.dylib` (plus Security.framework linkage) presence, informational `spctl`. |
 | `scripts/release-macos.sh` | Package -> preflight -> notarize+staple app -> DMG (create-dmg or hdiutil with Applications link) -> notarize+staple DMG -> `spctl` -> `SHA256SUMS`. `--dry-run` prints the plan without writing anything. Sparkle embedding is required unless `SPARKLE_ALLOW_MISSING=1`. |
 | `scripts/ci-release-dry-run.sh` | No-secret dry-run used by PR CI: plan + ad-hoc package + DMG + preflight + checksum verification. |
 | `scripts/package-linux.sh` | Build/collect the Linux release binaries (CLI, daemon, app) and write the deterministic `limnium-<version>-<arch>-linux.tar.gz`, optional `.deb` (dpkg-deb), optional `.rpm` (rpmbuild), and `SHA256SUMS` (see below). |
@@ -800,7 +801,7 @@ Owner setup (one-time):
 - **Shim**: `packaging/macos/sparkle/LimniumSparkle.m` is a small
   Objective-C shim (one of the audited C/Objective-C shims, alongside
   `LimniumNotify.m`, `LimniumStatus.m`, `LimniumQuickLook.m`,
-  `LimniumTrash.m`, and `LimniumKeychain.m`) wrapping
+  `LimniumTrash.m`, `LimniumKeychain.m`, and `LimniumPrivilege.m`) wrapping
   `SPUStandardUpdaterController` / `SPUUpdater` behind a C ABI:
   start, check, automatic-checks get/set, check interval, version, feed
   URL, last error. `package-macos-app.sh` compiles it at package time
@@ -850,7 +851,8 @@ Owner setup (one-time):
   `--require-sparkle`, checks the shim links Sparkle, checks universal
   slices for universal builds, requires `LimniumNotify.dylib`,
   `LimniumStatus.dylib`, `LimniumQuickLook.dylib`,
-  `LimniumTrash.dylib`, and `LimniumKeychain.dylib` (all universal when
+  `LimniumTrash.dylib`, `LimniumKeychain.dylib`, and
+  `LimniumPrivilege.dylib` (all universal when
   `--require-universal`), and audits all Mach-O dependencies with
   `otool -L`. `Limnium --self-test`
   verifies the Sparkle framework/shim when present (printing a note when
@@ -858,8 +860,9 @@ Owner setup (one-time):
   `Contents/Frameworks/LimniumNotify.dylib`,
   `Contents/Frameworks/LimniumStatus.dylib`,
   `Contents/Frameworks/LimniumQuickLook.dylib`,
-  `Contents/Frameworks/LimniumTrash.dylib`, and
-  `Contents/Frameworks/LimniumKeychain.dylib` in a bundle.
+  `Contents/Frameworks/LimniumTrash.dylib`,
+  `Contents/Frameworks/LimniumKeychain.dylib`, and
+  `Contents/Frameworks/LimniumPrivilege.dylib` in a bundle.
   `release-macos.sh` passes `--require-sparkle` by default
   (`SPARKLE_ALLOW_MISSING=1` restores optional packaging).
 - **Privacy / air-gapped**: automatic checks are opt-out and can be turned
@@ -1091,6 +1094,43 @@ build has no link-time dependency on Security.framework:
   confirm `limnium secret set keychain:limnium-test/api --stdin` /
   `limnium secret delete keychain:limnium-test/api` round-trips and is
   visible to the matching OS keychain tool.
+
+## Privilege shim (opt-in elevated scan, #160)
+
+The **Scan as administrator…** action in the Live disk panel uses the
+`LimniumPrivilege.dylib` shim so the Cargo build never links Authorization
+Services:
+
+- **Source**: `packaging/macos/privilege/LimniumPrivilege.m` requests
+  `kAuthorizationRightExecute` through Authorization Services (the standard
+  macOS administrator dialog) and runs one bundled helper with an explicit
+  argv vector via `AuthorizationExecuteWithPrivileges` (no shell). C ABI:
+  `limnium_privilege_abi_version`, `limnium_privilege_available`,
+  `limnium_privilege_run`, `limnium_privilege_last_error`,
+  `limnium_privilege_last_output`; ABI 1. A fresh `AuthorizationRef` is
+  freed with `kAuthorizationFlagDestroyRights`; credentials are never
+  logged or persisted.
+- **Packaging**: `scripts/package-macos-app.sh` compiles it with
+  `xcrun --sdk macosx clang -fobjc-arc -dynamiclib -Wall` for the same
+  host/universal `-arch` slices and links `Foundation` + `Security` into
+  `Contents/Frameworks/LimniumPrivilege.dylib`; the generic signing loop
+  covers it. `release-preflight.sh` requires it, its Security.framework
+  linkage, and universal slices under `--require-universal`;
+  `Limnium --self-test` checks it is present and non-empty; `release.yml`
+  smoke checks it in the mounted DMG.
+- **Runtime**: `limnium-app/src/privilege.rs` (macOS cfg) `dlopen()`s
+  `Contents/MacOS/../Frameworks/LimniumPrivilege.dylib`, verifies ABI 1, and
+  runs `Contents/Helpers/limnium space scan --json-out <temp> … -- <path>`;
+  the report is parsed into `SpaceScanReport`, the user-only temp dir is
+  removed, and the app marks the result elevated (`space_scan_elevated` +
+  badge). Dev builds and non-macOS builds report an unavailable error and
+  hide the button; CLI parity is `sudo limnium space scan` on Linux/macOS
+  and an Administrator terminal on Windows (docs/space-duplicates.md).
+- **Manual verification**: on a packaged bundle scan a folder with
+  permission-denied entries, click **Scan as administrator…**, cancel the
+  dialog once (toast, previous results kept), then approve it (results
+  replace the report and show the elevated badge); confirm no credentials
+  are stored in Keychain/login items.
 
 ## Homebrew packaging
 

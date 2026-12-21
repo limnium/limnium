@@ -594,10 +594,48 @@ CI runners.
   restores, use `--fidelity strict` when metadata must be exact, and
   keep an offsite/immutable copy (append-only `serve`, or Object Lock
   enabled buckets with retention).
-- **No external telemetry, no subprocesses in product paths, audited
+- **No external telemetry, no subprocesses in default product paths, audited
   `unsafe` only.** The daemon's `telemetry` lines are local stdout
   events; nothing is sent off-host. `unsafe_code` is denied
   workspace-wide with targeted, SAFETY-commented platform FFI blocks.
+  The opt-in privileged scan helper below is the only documented
+  subprocess path (bundled `limnium` helper, explicit admin prompt).
+
+### Opt-in privileged scan helper (#160)
+
+Scanning protected folders (`~/Library`, `/System`, other users' homes)
+normally reports permission-denied errors and a `privilege_hint`; it never
+escalates implicitly. The only elevated path is an explicit user action:
+
+- **macOS app:** **Scan as administrator…** appears only for a live scan
+  report with permission-denied evidence when the audited Objective-C shim
+  `packaging/macos/privilege/LimniumPrivilege.m`
+  (`Contents/Frameworks/LimniumPrivilege.dylib`, `dlopen()`ed by
+  `limnium-app/src/privilege.rs`) is available. The shim requests
+  `kAuthorizationRightExecute` through Authorization Services (the standard
+  macOS administrator dialog) and launches only the bundled
+  `Contents/Helpers/limnium space scan --json-out <temp> … -- <path>` with
+  an explicit argv vector — no shell, no user-controlled executable. The
+  scan stays read-only (no vault or live-file mutation); the temp report
+  directory is user-only (`0700`), parsed, and removed; the app marks the
+  report with `space_scan_elevated` plus an **ELEVATED SCAN — read-only**
+  badge. Dismissing the prompt or an unavailable shim shows a toast and
+  keeps the previous results.
+- **Credential hygiene:** the shim never logs or persists credentials; every
+  call creates a fresh `AuthorizationRef` and frees it with
+  `kAuthorizationFlagDestroyRights` so no rights survive the call. Error and
+  helper-output buffers are bounded in memory and never written to disk.
+- **Non-macOS:** documented manual flow only — `sudo limnium space scan
+  <path>` on Linux and an Administrator terminal on Windows; there is no
+  in-app elevation.
+- **Residual risk:** `AuthorizationExecuteWithPrivileges` is deprecated
+  since macOS 10.7 (still functional on macOS 14) and is isolated behind the
+  shim so a future `SMJobBless`/launchd privileged-helper migration touches
+  only the shim and `privilege.rs`; the elevated helper runs the bundled CLI
+  with full root rights (the app only builds read-only scan arguments), and
+  the admin-dialog path itself needs a manual GUI check beyond compile/
+  `dlopen` probes. `--json-out` and the UI eligibility/marking helpers are
+  unit-tested.
 
 ## 10. Known gaps summary
 
@@ -615,6 +653,7 @@ CI runners.
 | Ransomware / local tampering | Local vault mutable; no local WORM | Offsite append-only `serve`, multi-provider redundancy, Object Lock (operator/provider-enforced) |
 | Rollback | Catalog/index unsigned; old state replay possible | Immutable/offsite copies; signed manifests; future signed catalog |
 | Process memory | No mlock/zeroize guarantee for secrets | Accepted pre-1.0; review item |
+| Privileged scan helper | Opt-in macOS elevation uses deprecated `AuthorizationExecuteWithPrivileges` and runs the bundled `limnium` helper (read-only `space scan` args only) as root | Explicit user click → standard Authorization dialog, no shell, bundled helper only, temp report `0700` + deleted, no persisted credentials; migrate to `SMJobBless`/launchd helper before 1.0 review |
 | Supply chain | No release workflow, SBOM, signed artifacts, or reproducible-build verification yet | Required before 1.0 (§11) |
 | Independent review | Not yet performed | Required before 1.0 (§11) |
 

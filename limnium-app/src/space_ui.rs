@@ -582,6 +582,39 @@ pub fn scan_issue_line(issue: &limnium_core::space::ScanIssue) -> String {
     format!("{}: {}", issue.path, issue.error)
 }
 
+/// True when a live scan report carries permission-denied evidence that an
+/// opt-in elevated re-scan could address (#160). Snapshot reports are never
+/// eligible — they are manifest-only and never touch live permissions.
+#[must_use]
+pub fn elevation_eligible(report: &SpaceScanReport) -> bool {
+    if report.snapshot_seq.is_some() {
+        return false;
+    }
+    report.privilege_hint.is_some()
+        || limnium_core::space::privilege_hint_for_errors(
+            report.errors.iter().map(|issue| issue.error.as_str()),
+        )
+        .is_some()
+}
+
+/// Whether the "Scan as administrator…" action is offered: an
+/// elevation-eligible live report on a build with the privilege shim active.
+#[must_use]
+pub fn elevation_action_visible(report: &SpaceScanReport, shim_active: bool) -> bool {
+    shim_active && elevation_eligible(report)
+}
+
+/// Visible badge/banner marking a report produced by an elevated (read-only)
+/// scan; `None` when the report came from a normal unprivileged scan.
+#[must_use]
+pub const fn elevated_scan_badge(elevated: bool) -> Option<&'static str> {
+    if elevated {
+        Some("ELEVATED SCAN — read-only, run with administrator privileges")
+    } else {
+        None
+    }
+}
+
 /// Directory row: name, logical/unique bytes, file count, hardlink note.
 #[must_use]
 pub fn directory_row_line(node: &UsageNode) -> String {
@@ -1632,6 +1665,41 @@ mod tests {
         clean.truncated = false;
         clean.errors.clear();
         assert!(scan_flags(&clean).is_empty(), "clean form has no flags");
+    }
+
+    #[test]
+    fn elevation_helpers_gate_on_permission_errors_and_mark_elevated_scans() {
+        let report = sample_scan();
+        assert!(
+            elevation_eligible(&report),
+            "permission-denied error is elevation-eligible"
+        );
+        assert!(!elevation_action_visible(&report, false));
+        assert!(elevation_action_visible(&report, true));
+
+        // A report with only non-permission errors is not eligible, even if
+        // an explicit privilege hint is absent.
+        let mut other = report.clone();
+        other.privilege_hint = None;
+        other.errors = vec![limnium_core::space::ScanIssue {
+            path: "gone".to_string(),
+            error: "No such file or directory (os error 2)".to_string(),
+        }];
+        assert!(!elevation_eligible(&other));
+
+        // A privilege_hint alone is enough, and snapshots are never eligible.
+        other.privilege_hint = Some("re-run with elevated permissions".to_string());
+        assert!(elevation_eligible(&other));
+        let mut snapshot = report.clone();
+        snapshot.snapshot_seq = Some(3);
+        assert!(!elevation_eligible(&snapshot));
+        assert!(!elevation_action_visible(&snapshot, true));
+
+        assert_eq!(
+            elevated_scan_badge(true),
+            Some("ELEVATED SCAN — read-only, run with administrator privileges")
+        );
+        assert_eq!(elevated_scan_badge(false), None);
     }
 
     #[test]
