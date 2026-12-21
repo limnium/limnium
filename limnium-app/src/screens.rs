@@ -12349,7 +12349,7 @@ impl LimniumApp {
                 } else if cfg!(target_os = "linux") {
                     "Native notifications need a freedesktop.org notification server (org.freedesktop.Notifications) on the D-Bus session bus; this session has none. Alerts stay in the in-app history below and are delivered by webhooks."
                 } else if cfg!(target_os = "windows") {
-                    "Native notifications use the notification-area balloon and need the Windows notification area (Explorer shell) with the tray enabled; this session has none. Alerts stay in the in-app history below and are delivered by webhooks."
+                    "Native notifications post a Windows toast (falling back to a notification-area balloon) and need the Windows notification area (Explorer shell), with the tray enabled for the balloon fallback; this session has none. Alerts stay in the in-app history below and are delivered by webhooks."
                 } else {
                     "Native OS notifications are not available on this platform; alerts stay in the in-app history below and are delivered by webhooks."
                 };
@@ -12710,7 +12710,7 @@ impl LimniumApp {
                 .to_string(),
         ));
         card = card.child(Self::hint(
-            "Native notifications post one OS notification per new daemon alert (snapshot success/failure, at-risk RPO, low disk space, audit anomalies, and duplicates found when the duplicates monitor is configured). They stay on this machine; macOS asks for permission the first time, Linux needs a desktop notification daemon, and Windows uses the notification-area balloon."
+            "Native notifications post one OS notification per new daemon alert (snapshot success/failure, at-risk RPO, low disk space, audit anomalies, and duplicates found when the duplicates monitor is configured). They stay on this machine; macOS asks for permission the first time, Linux needs a desktop notification daemon, and Windows posts a native toast with a notification-area balloon fallback."
                 .to_string(),
         ));
         card = card.child(self.native_notifications_row(cx));

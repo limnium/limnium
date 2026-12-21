@@ -515,16 +515,17 @@ pub fn take_action() -> Option<StatusAction> {
     }
 }
 
-/// Show one native notification through the Windows notification-area
-/// tray (the Windows native-notification backend): a `Shell_NotifyIconW`
-/// `NIF_INFO` balloon on the existing tray icon. Returns an error when
-/// the tray runtime is unavailable or its icon is disabled; never
-/// panics.
+/// Show one native notification through the Windows tray runtime (the
+/// Windows native-notification backend): a `WinRT` toast first, falling
+/// back to a `Shell_NotifyIconW` `NIF_INFO` balloon on the existing tray
+/// icon. Returns an error when the tray runtime is unavailable or both
+/// paths fail; never panics.
 ///
 /// # Errors
 ///
 /// Returns a human-readable error when the tray runtime is not active,
-/// its icon is disabled, or the tray window cannot be reached.
+/// the toast path fails and the tray icon is disabled, or the tray
+/// window cannot be reached.
 #[cfg(target_os = "windows")]
 pub fn notify(title: &str, body: &str, level: crate::notify::NotifyLevel) -> Result<(), String> {
     match STATE.get() {
