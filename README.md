@@ -748,7 +748,7 @@ limnium --vault http://lake:7878 agent --source ~/Documents --token tok \
 The limiter is a shared token bucket: concurrent streams reserve fair
 waits, burst capacity defaults to one second of the rate, and pause
 windows (UTC, wrapping past midnight) pause between transfer chunks.
-Details, security boundary, macOS File Provider plan and the
+Details, security boundary, the macOS File Provider extension and the
 NAS/SMB/WebDAV pairing evaluation: [`docs/webdav-bandwidth.md`](docs/webdav-bandwidth.md).
 
 ### Exceed iCloud: device backup, Photos, continuous sync

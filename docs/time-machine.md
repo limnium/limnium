@@ -276,6 +276,11 @@ limnium setup --local [--source DIR ...] [--home DIR] [--rpo 1h] [--webhook http
       tiered object storage, client-side encryption with offline
       identity recovery, deterministic redacted recovery kits, and
       remote ranged restore.
-- [ ] Residual: no drag-and-restore Finder extension (Finder uses the
-      WebDAV bridge or the app); no in-app bootable media writer
+- [x] Finder integration: the read-only Finder File Provider extension
+      (#161) plus **Restore to original location** (#162), with Finder
+      drag-out of restored files via the File Provider extension; the
+      WebDAV bridge stays the fallback.
+- [ ] Residual: no Spotlight importer (signed/notarized Finder
+      verification and app-side `NSFileProviderDomain` registration
+      remain owner-secret-gated); no in-app bootable media writer
       (recovery kit + OS installer media is the documented flow).
