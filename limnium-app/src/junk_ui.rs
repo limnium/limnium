@@ -289,7 +289,7 @@ mod tests {
         };
         let home = Path::new("/home/tester");
         let request = form.build_request(Some(home)).expect("valid request");
-        assert_eq!(request.path, "/home/tester/tmp");
+        assert_eq!(request.path, home.join("tmp").display().to_string());
         assert_eq!(request.min_age_days, 7);
         assert_eq!(request.large_file_bytes, 4096);
         assert_eq!(request.max_entries, Some(100));
