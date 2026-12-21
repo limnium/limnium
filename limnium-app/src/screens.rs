@@ -2732,7 +2732,7 @@ impl LimniumApp {
         let live = report.snapshot_seq.is_none();
         let mut block = div().flex().flex_col().gap_2();
         if let Some(badge) = space_ui::elevated_scan_badge(elevated) {
-            block = block.child(Self::chip(badge, OK));
+            block = block.child(Self::chip(badge, theme::ok()));
         }
         block = block.child(
             div()
@@ -3092,8 +3092,8 @@ impl LimniumApp {
                             cx,
                             "space-scan-elevate",
                             crate::privilege::ELEVATE_SCAN_LABEL,
-                            ACCENT,
-                            BG,
+                            theme::accent(),
+                            theme::bg(),
                             |this, _, _, cx| {
                                 this.submit_space_scan_elevated();
                                 cx.notify();

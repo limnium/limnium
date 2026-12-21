@@ -311,7 +311,7 @@ fn create_report_dir(base: &Path) -> Result<PathBuf, PrivilegeError> {
                 }
                 return Ok(dir);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => {
                 return Err(PrivilegeError::Failed(format!(
                     "cannot create elevated scan temp directory: {error}"
