@@ -10,9 +10,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-#[cfg(unix)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -64,7 +62,21 @@ const SCHEDULED_DRILL_SAMPLE_FILES: usize = 4;
 /// `--once`). Returns a process exit code.
 #[cfg(any(unix, windows))]
 pub fn run(opts: &Options) -> i32 {
-    match try_run(opts) {
+    run_with_stop(opts, None, None)
+}
+
+/// [`run`] with external lifecycle hooks for a service host (#165).
+///
+/// `stop` lets a host (the Windows Service Control Manager dispatcher)
+/// request the same graceful exit as the IPC `Shutdown` request: the
+/// schedule loop checks it on every wake. `ready` is invoked exactly
+/// once after startup succeeds — the vault is open, policy is resolved,
+/// and the local IPC endpoint is accepting — immediately before the
+/// schedule loop begins, so the host can report RUNNING at the point
+/// `limnium daemon status` will agree.
+#[cfg(any(unix, windows))]
+pub fn run_with_stop(opts: &Options, stop: Option<&AtomicBool>, ready: Option<&dyn Fn()>) -> i32 {
+    match try_run(opts, stop, ready) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("limniumd: {e}");
@@ -168,7 +180,11 @@ fn load_identity(
 }
 
 #[allow(clippy::too_many_lines)] // startup sequence: config, policy, lock, IPC, schedule
-fn try_run(opts: &Options) -> Result<i32, String> {
+fn try_run(
+    opts: &Options,
+    external_stop: Option<&AtomicBool>,
+    ready: Option<&dyn Fn()>,
+) -> Result<i32, String> {
     let mut vault = if opts.multi_host {
         Vault::open_multi_host(&opts.vault)
     } else {
@@ -296,7 +312,13 @@ fn try_run(opts: &Options) -> Result<i32, String> {
         }),
     );
 
-    let code = schedule_loop(&shared, opts.once);
+    // The local IPC endpoint is live from here on: tell an external
+    // service host (Windows SCM, #165) the daemon is RUNNING before the
+    // schedule loop takes over.
+    if let Some(ready) = ready {
+        ready();
+    }
+    let code = schedule_loop(&shared, opts.once, external_stop);
     // A stopped daemon must not leave a stale socket behind: new
     // clients would hang on it instead of failing fast. (Windows has
     // no on-disk socket; the pipe dies with the process.)
@@ -3999,7 +4021,7 @@ fn schedule_wake(
 /// continuous sync enabled (#94) pending OS event journal activity also
 /// triggers a snapshot once the debounce/idle window elapses.
 #[allow(clippy::too_many_lines)]
-fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
+fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool, stop: Option<&AtomicBool>) -> i32 {
     const AUDIT_EVERY_CYCLES: u64 = 12;
     /// How long a held schedule waits before re-polling power.
     const HOLD_RECHECK_MS: u64 = 5_000;
@@ -4013,9 +4035,12 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
     // Time of the last continuous-triggered attempt (interval floor).
     let mut continuous_attempt_ms: u64 = 0;
     loop {
+        // An external stop (Windows SCM `SERVICE_CONTROL_STOP`, #165)
+        // behaves exactly like an IPC `Shutdown` request.
+        let external_stop = stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
         let (wake, sources, continuous, schedule_paused) = match shared.lock() {
             Ok(mut state) => {
-                if state.shutdown {
+                if state.shutdown || external_stop {
                     (
                         ScheduleWake::Shutdown,
                         Vec::new(),

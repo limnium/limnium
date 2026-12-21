@@ -743,8 +743,9 @@ and the sunburst centre control is 76 pt.
   foregrounds the window, graceful no-op without the Explorer shell).
 - [ ] Remaining #137 gaps: Finder File Provider / Spotlight importer
   extensions; the Windows tray needs an Explorer shell taskbar (native
-  Windows notifications ship as notification-area balloons on that tray,
-  and Linux notifications via `org.freedesktop.Notifications`).
+  Windows notifications ship as WinRT toasts with a notification-area
+  balloon fallback on that tray, and Linux notifications via
+  `org.freedesktop.Notifications`).
 - [x] Admin/root scan UX (#137): deterministic `privilege_hint` on
   `space scan` / `space junk` reports and text output when permission is
   denied; no escalation attempted.
@@ -937,8 +938,10 @@ baselines existing alerts at startup, and posts one native notification
 per new alert — macOS through the audited `LimniumNotify.dylib`
 Objective-C shim, Linux through `org.freedesktop.Notifications.Notify`
 on the session D-Bus (`linux_notify.rs`, `zbus`), Windows through a
-`Shell_NotifyIconW` `NIF_INFO` notification-area balloon
-(`win_tray.rs`) — with a persisted `native_notifications` toggle and
+WinRT toast (`ToastNotificationManager`, `ToastGeneric` template,
+AppUserModelID `com.limnium.Limnium`) with a `Shell_NotifyIconW`
+`NIF_INFO` notification-area balloon fallback (`win_tray.rs`) — with a
+persisted `native_notifications` toggle and
 test button; `limnium notify` CLI twin over the new `Notifications` /
 `NotificationsSet` / `NotifyTest` IPC requests; the daemon raises
 `snapshot_success`, `snapshot_failure`, `at_risk`, `low_space`,
@@ -1057,9 +1060,12 @@ without the dylib degrade to in-app history and webhooks); Linux uses a
 pure-Rust `zbus` thread calling `org.freedesktop.Notifications.Notify`
 with a stable `replaces_id`, urgency hint, 10 s timeout, and no actions
 (`linux_notify.rs`; unavailable without a session bus or notification
-daemon); and Windows queues `Shell_NotifyIconW` `NIF_INFO` balloons on
-the existing tray icon (`NIIF_INFO`/`NIIF_WARNING`/`NIIF_ERROR` from
-`NotifyLevel`; unavailable without the Explorer shell or enabled tray).
+daemon); and Windows posts a WinRT toast (`toast_xml` `ToastGeneric`
+template, AppUserModelID `com.limnium.Limnium`) and falls back to
+`Shell_NotifyIconW` `NIF_INFO` balloons on the existing tray icon
+(`NIIF_INFO`/`NIIF_WARNING`/`NIIF_ERROR` from `NotifyLevel`); both need
+the Explorer shell, the balloon fallback also needs the tray enabled,
+and they degrade gracefully otherwise.
 All three share `NotifyLevel`, `AlertTracker`, the
 `native_notifications` pref, and the Settings → Alerts status row;
 tests cover pure helpers only and never post real OS notifications.
