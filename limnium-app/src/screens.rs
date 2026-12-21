@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, AnyWindowHandle, ClickEvent, ClipboardItem, Context, CursorStyle,
-    Div, FocusHandle, FontWeight, IntoElement, KeyDownEvent, PathBuilder, PathPromptOptions, Rgba,
-    SharedString, Timer, Window,
+    div, point, prelude::*, px, size, AnyWindowHandle, App, Bounds, ClickEvent, ClipboardItem,
+    Context, CursorStyle, Div, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    PathBuilder, PathPromptOptions, Rgba, SharedString, Timer, TitlebarOptions, Window,
+    WindowBounds, WindowOptions,
 };
 
 use crate::ai_ui::{
@@ -54,6 +55,29 @@ const PICK_DUPLICATES_PROMPT: &str = "Choose Folders to Scan";
 const ALERT_POLL_INTERVAL_SECS: u64 = 15;
 /// How often the app drains menu-bar actions and refreshes the status item.
 const STATUS_POLL_INTERVAL_SECS: u64 = 1;
+/// How often the app checks for an activation request from a second
+/// launch (#164).
+const ACTIVATION_POLL_MILLIS: u64 = 500;
+
+/// Open the main application window with `entity` as its root view.
+#[must_use]
+pub fn open_app_window(cx: &mut App, entity: Entity<LimniumApp>) -> Option<AnyWindowHandle> {
+    let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Limnium".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |_, _| entity,
+        )
+        .ok()?;
+    Some(handle.into())
+}
 
 /// Keyboard hint shown in the status bar (macOS shows ⌘, elsewhere Ctrl).
 fn keyboard_hint(locale: Locale) -> &'static str {
@@ -409,7 +433,44 @@ impl LimniumApp {
             }
             Self::spawn_status_poll(cx);
         }
+        Self::spawn_activation_poll(cx);
         app
+    }
+
+    /// Poll for a show request forwarded by a second launch (#164).
+    fn spawn_activation_poll(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            Timer::after(Duration::from_millis(ACTIVATION_POLL_MILLIS)).await;
+            if !crate::single_instance::take_show_request() {
+                continue;
+            }
+            let updated = this.update(cx, |this, cx| {
+                this.show_main_window(cx);
+                cx.notify();
+            });
+            if updated.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// Show the main window: reopen it when it was closed, otherwise
+    /// activate every existing window and bring the app forward.
+    fn show_main_window(&mut self, cx: &mut Context<Self>) {
+        let windows = cx.windows();
+        if windows.is_empty() {
+            let entity = cx.entity();
+            if let Some(handle) = open_app_window(cx, entity) {
+                self.window_handle = Some(handle);
+            }
+        } else {
+            for handle in &windows {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+            self.window_handle = windows.first().copied();
+        }
+        cx.activate(true);
     }
 
     /// Poll the daemon's alert history while the app runs; every new alert
@@ -498,11 +559,7 @@ impl LimniumApp {
     fn dispatch_status_action(&mut self, action: StatusAction, cx: &mut Context<Self>) -> bool {
         match action {
             StatusAction::Open => {
-                #[cfg(target_os = "windows")]
-                if let Some(handle) = self.window_handle {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
-                }
-                cx.activate(true);
+                self.show_main_window(cx);
                 false
             }
             StatusAction::BackupNow => {
