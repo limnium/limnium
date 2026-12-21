@@ -37,7 +37,31 @@ enum {
 enum {
     LMLStatusFlagPaused = 1 << 0,
     LMLStatusFlagBackingUp = 1 << 1,
+    LMLStatusFlagOffline = 1 << 2,
+    LMLStatusFlagAtRisk = 1 << 3,
 };
+
+static NSImage *LMLStatusIcon(int flags) {
+    NSString *symbol = @"drop.fill";
+    if ((flags & LMLStatusFlagOffline) != 0) {
+        symbol = @"wifi.slash";
+    } else if ((flags & LMLStatusFlagBackingUp) != 0) {
+        symbol = @"arrow.triangle.2.circlepath";
+    } else if ((flags & LMLStatusFlagPaused) != 0) {
+        symbol = @"pause.circle.fill";
+    } else if ((flags & LMLStatusFlagAtRisk) != 0) {
+        symbol = @"exclamationmark.triangle.fill";
+    }
+    if (@available(macOS 11.0, *)) {
+        NSImage *image = [NSImage imageWithSystemSymbolName:symbol
+                                      accessibilityDescription:@"Limnium"];
+        if (image != nil) {
+            image.template = YES;
+        }
+        return image;
+    }
+    return nil;
+}
 
 static _Thread_local char gLastError[1024];
 
@@ -163,7 +187,14 @@ static int LMLCreateOnMain(void) {
             LMLSetError(@"could not allocate a status item");
             return -1;
         }
-        item.button.title = @"Limnium";
+        NSImage *initialIcon = LMLStatusIcon(0);
+        if (initialIcon != nil) {
+            item.button.image = initialIcon;
+            item.button.imagePosition = NSImageOnly;
+            item.button.title = @"";
+        } else {
+            item.button.title = @"Limnium";
+        }
         item.button.toolTip = @"Limnium";
 
         if (gController == nil) {
@@ -315,7 +346,15 @@ int limnium_status_update(const char *title, const char *status_line, const char
             }
             BOOL paused = (flags & LMLStatusFlagPaused) != 0;
             BOOL backingUp = (flags & LMLStatusFlagBackingUp) != 0;
-            gStatusItem.button.title = titleString;
+            NSImage *icon = LMLStatusIcon(flags);
+            if (icon != nil) {
+                gStatusItem.button.image = icon;
+                gStatusItem.button.imagePosition = NSImageOnly;
+                gStatusItem.button.title = @"";
+                gStatusItem.button.accessibilityLabel = titleString;
+            } else {
+                gStatusItem.button.title = titleString;
+            }
             gStatusItem.button.toolTip = tooltipString;
             gStatusLineItem.title = statusString.length == 0 ? titleString : statusString;
             gPauseItem.title = paused ? @"Resume" : @"Pause";
