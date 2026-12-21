@@ -3,9 +3,10 @@
 //! packaging verification; it exits before any window is created.
 //!
 //! The macOS build audits the `Limnium.app` bundle (Info.plist,
-//! resources, Sparkle, notification, menu-bar, Quick Look, Trash, and
-//! keychain shims). Other platforms check the `limnium` and `limniumd`
-//! helpers next to the executable.
+//! resources, Sparkle, notification, menu-bar, Quick Look, Trash,
+//! keychain shims, and the embedded File Provider extension). Other
+//! platforms check the `limnium` and `limniumd` helpers next to the
+//! executable.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,6 +28,8 @@ use limnium_core::trash::TRASH_SHIM_FILE;
 const BUNDLE_ID: &str = "com.limnium.Limnium";
 #[cfg(target_os = "macos")]
 const EXECUTABLE_NAME: &str = "Limnium";
+#[cfg(target_os = "macos")]
+const FILE_PROVIDER_BUNDLE_ID: &str = "com.limnium.Limnium.FileProvider";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Run the self-test, printing one line per check. Returns a process exit
@@ -63,7 +66,7 @@ pub fn run() -> i32 {
             contents_dir.join("Helpers")
         } else {
             println!(
-                "note: not running from a Limnium.app bundle; skipping Info.plist/Resources checks"
+                "note: not running from a Limnium.app bundle; skipping Info.plist/Resources/File Provider extension checks"
             );
             exe_dir
         }
@@ -117,6 +120,7 @@ fn check_bundle(contents: &Path, failures: &mut Vec<String>) {
     check_quicklook_shim(contents, failures);
     check_trash_shim(contents, failures);
     check_keychain_shim(contents, failures);
+    check_file_provider(contents, failures);
 }
 
 /// The packaged app always embeds the native notification shim; a bundle
@@ -187,6 +191,85 @@ fn check_keychain_shim(contents: &Path, failures: &mut Vec<String>) {
         failures.push(format!(
             "missing or empty Contents/Frameworks/{KEYCHAIN_SHIM_FILE}"
         ));
+    }
+}
+
+/// The packaged app always embeds the read-only Finder File Provider
+/// extension appex; a bundle without it silently loses Finder browsing of
+/// snapshots.
+#[cfg(target_os = "macos")]
+fn check_file_provider(contents: &Path, failures: &mut Vec<String>) {
+    let appex = contents.join("PlugIns/LimniumFileProvider.appex");
+    if !appex.is_dir() {
+        failures.push("missing Contents/PlugIns/LimniumFileProvider.appex".to_string());
+        return;
+    }
+    let plist = appex.join("Contents/Info.plist");
+    match plist_info(&plist) {
+        Ok(info) => check_file_provider_plist(&info, failures),
+        Err(error) => failures.push(format!("File Provider extension Info.plist: {error}")),
+    }
+    let executable = appex.join("Contents/MacOS/LimniumFileProvider");
+    if executable.is_file() && std::fs::metadata(&executable).is_ok_and(|meta| meta.len() > 0) {
+        println!("ok: PlugIns/LimniumFileProvider.appex/Contents/MacOS/LimniumFileProvider");
+    } else {
+        failures.push(
+            "missing or empty Contents/PlugIns/LimniumFileProvider.appex/Contents/MacOS/LimniumFileProvider"
+                .to_string(),
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn check_file_provider_plist(info: &serde_json::Value, failures: &mut Vec<String>) {
+    let string = |key: &str| info.get(key).and_then(serde_json::Value::as_str);
+    let expect = |key: &str, want: &str, failures: &mut Vec<String>| match string(key) {
+        Some(value) if value == want => {
+            println!("ok: File Provider Info.plist {key} = {value}");
+        }
+        Some(value) => failures.push(format!(
+            "File Provider Info.plist {key} = {value:?}, expected {want:?}"
+        )),
+        None => failures.push(format!("File Provider Info.plist missing {key}")),
+    };
+    expect("CFBundleIdentifier", FILE_PROVIDER_BUNDLE_ID, failures);
+    expect("CFBundleExecutable", "LimniumFileProvider", failures);
+    expect("CFBundlePackageType", "XPC!", failures);
+    let extension = info.get("NSExtension");
+    let extension_string = |key: &str| {
+        extension
+            .and_then(|value| value.get(key))
+            .and_then(serde_json::Value::as_str)
+    };
+    match extension_string("NSExtensionPointIdentifier") {
+        Some(value) if value == "com.apple.fileprovider-nonui" => {
+            println!("ok: File Provider Info.plist NSExtensionPointIdentifier = {value}");
+        }
+        Some(value) => failures.push(format!(
+            "File Provider Info.plist NSExtensionPointIdentifier = {value:?}, expected \"com.apple.fileprovider-nonui\""
+        )),
+        None => failures.push(
+            "File Provider Info.plist missing NSExtension.NSExtensionPointIdentifier".to_string(),
+        ),
+    }
+    match extension_string("NSExtensionPrincipalClass") {
+        Some(value) if value == "LimniumFileProviderExtension" => {
+            println!("ok: File Provider Info.plist NSExtensionPrincipalClass = {value}");
+        }
+        Some(value) => failures.push(format!(
+            "File Provider Info.plist NSExtensionPrincipalClass = {value:?}, expected \"LimniumFileProviderExtension\""
+        )),
+        None => failures.push(
+            "File Provider Info.plist missing NSExtension.NSExtensionPrincipalClass".to_string(),
+        ),
+    }
+    for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+        match string(key) {
+            Some(value) if !value.is_empty() => {
+                println!("ok: File Provider Info.plist {key} present");
+            }
+            _ => failures.push(format!("File Provider Info.plist missing or empty {key}")),
+        }
     }
 }
 
@@ -418,6 +501,57 @@ mod tests {
         let mut failures = Vec::new();
         super::check_keychain_shim(&dir, &mut failures);
         assert!(failures.is_empty(), "non-empty shim passes: {failures:?}");
+        std::fs::remove_dir_all(&dir).expect("cleanup test dir");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn file_provider_check_requires_bundle_plist_and_executable() {
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-selftest-fileprovider-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("test bundle dir");
+
+        let mut failures = Vec::new();
+        super::check_file_provider(&dir, &mut failures);
+        assert!(!failures.is_empty(), "missing appex fails: {failures:?}");
+
+        let appex = dir.join("PlugIns/LimniumFileProvider.appex");
+        std::fs::create_dir_all(appex.join("Contents/MacOS")).expect("appex dirs");
+        std::fs::write(
+            appex.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.limnium.Limnium.FileProvider</string>
+  <key>CFBundleExecutable</key><string>LimniumFileProvider</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleVersion</key><string>1000000</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.fileprovider-nonui</string>
+    <key>NSExtensionPrincipalClass</key><string>LimniumFileProviderExtension</string>
+  </dict>
+</dict>
+</plist>
+"#,
+        )
+        .expect("appex plist");
+        std::fs::write(appex.join("Contents/MacOS/LimniumFileProvider"), b"stub")
+            .expect("appex executable");
+
+        let mut failures = Vec::new();
+        super::check_file_provider(&dir, &mut failures);
+        assert!(
+            failures.is_empty(),
+            "well-formed appex passes: {failures:?}"
+        );
         std::fs::remove_dir_all(&dir).expect("cleanup test dir");
     }
 }
