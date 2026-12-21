@@ -1,5 +1,5 @@
 //! Launch-at-login helper for the desktop app (#159): writes or removes a
-//! per-user macOS LaunchAgent plist (`~/Library/LaunchAgents/com.limnium.Limnium.plist`)
+//! per-user macOS `LaunchAgent` plist (`~/Library/LaunchAgents/com.limnium.Limnium.plist`)
 //! pointing at the running app executable. Pure file operations — launchd
 //! loads the plist at the next login; no subprocess is spawned.
 //!
@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// Per-user LaunchAgent label for the desktop app.
+/// Per-user `LaunchAgent` label for the desktop app.
 pub const LABEL: &str = "com.limnium.Limnium";
 
 /// Default plist path (`$HOME/Library/LaunchAgents/com.limnium.Limnium.plist`).
@@ -32,7 +32,7 @@ fn xml_escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// LaunchAgent plist XML that runs `exe` at login.
+/// `LaunchAgent` plist XML that runs `exe` at login.
 #[must_use]
 pub fn plist_for_exe(exe: &Path) -> String {
     let escaped = xml_escape(&exe.display().to_string());
@@ -81,7 +81,7 @@ pub fn set_launch_at_login_in(exe: &Path, plist_path: &Path, enabled: bool) -> R
 /// # Errors
 ///
 /// Returns a human-readable error on unsupported platforms or when the
-/// LaunchAgent plist cannot be written/removed.
+/// `LaunchAgent` plist cannot be written/removed.
 pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {

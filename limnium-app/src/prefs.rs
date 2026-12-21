@@ -39,7 +39,7 @@ pub struct AppPrefs {
     /// its runtime is available. Default on; the Settings → Alerts toggle
     /// persists it.
     pub menu_bar_status: bool,
-    /// Launch the app at login (macOS LaunchAgent; #159).
+    /// Launch the app at login (macOS `LaunchAgent`; #159).
     pub launch_at_login: bool,
     /// Hide the Dock icon and run from the menu bar only (#159; macOS).
     pub menu_bar_only: bool,
