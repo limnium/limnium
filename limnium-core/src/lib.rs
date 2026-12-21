@@ -21,6 +21,7 @@ pub mod dropbox;
 pub mod duplicates;
 pub mod duplicates_monitor;
 pub mod error;
+pub mod exclusions;
 pub mod fidelity;
 pub mod gdrive;
 pub mod http;
@@ -130,6 +131,7 @@ pub use duplicates_monitor::{
     MIN_MONITOR_INTERVAL_SECS,
 };
 pub use error::{Result, VaultError};
+pub use exclusions::{ExcludedCounts, ExclusionRules, StagedTree};
 pub use fidelity::{FidelityLossEntry, FidelityReport};
 pub use gdrive::{
     GoogleDriveClient, GoogleDriveError, GoogleDriveObjectInfo, GoogleDriveTransport,

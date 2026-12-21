@@ -90,6 +90,9 @@ struct Shared {
     config: DaemonConfig,
     journal: ChangeJournal,
     backup_requested: bool,
+    /// One-shot exclusion rules carried by a manual `Backup` request
+    /// (#157); applied only to the manual pass that consumes them.
+    backup_exclusions: Option<limnium_core::exclusions::ExclusionRules>,
     shutdown: bool,
     /// Source currently being snapshotted, for live Status (#25, #57).
     in_progress: Option<InFlight>,
@@ -239,6 +242,7 @@ fn try_run(opts: &Options) -> Result<i32, String> {
         config: config.clone(),
         journal,
         backup_requested: opts.once,
+        backup_exclusions: None,
         shutdown: false,
         in_progress: None,
         cancel_requested: false,
@@ -367,6 +371,7 @@ fn push_source(config: &mut DaemonConfig, path: &Path) {
     config.sources.push(Source {
         path: canonical,
         tag,
+        exclusions: limnium_core::exclusions::ExclusionRules::default(),
     });
 }
 
@@ -1712,11 +1717,17 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             "version": env!("CARGO_PKG_VERSION"),
         })),
         Request::Status => handle_status(shared),
-        Request::Backup => {
+        Request::Backup { exclusions } => {
+            if let Some(rules) = exclusions {
+                if let Err(error) = rules.validate() {
+                    return Reply::err(format!("invalid exclusions: {error}"));
+                }
+            }
             let Ok(mut state) = shared.lock() else {
                 return Reply::err("daemon state poisoned");
             };
             state.backup_requested = true;
+            state.backup_exclusions.clone_from(exclusions);
             Reply::ok(serde_json::json!({"scheduled": true}))
         }
         Request::CancelBackup => handle_cancel_backup(shared),
@@ -1728,6 +1739,7 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             limits,
             continuous,
             duplicates_monitor,
+            exclusions,
         } => handle_schedule_set(
             shared,
             *rpo_secs,
@@ -1736,6 +1748,7 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             limits.as_ref(),
             continuous.as_ref(),
             duplicates_monitor.as_ref(),
+            exclusions.as_ref(),
         ),
         Request::SetApfsSnapshot { enabled } => handle_set_apfs_snapshot(shared, *enabled),
         Request::PauseSchedule { paused, until_ms } => {
@@ -2251,6 +2264,7 @@ fn handle_schedule(shared: &Arc<Mutex<Shared>>) -> Reply {
 /// Apply a partial schedule update, persist `<vault>/daemon.json`, and
 /// return the full updated config. `None` fields leave the setting
 /// untouched.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_schedule_set(
     shared: &Arc<Mutex<Shared>>,
     rpo_secs: Option<u64>,
@@ -2259,6 +2273,7 @@ fn handle_schedule_set(
     limits: Option<&limnium_core::RateLimitConfig>,
     continuous: Option<&ContinuousSyncConfig>,
     duplicates_monitor: Option<&DuplicatesMonitorPatch>,
+    exclusions: Option<&crate::ipc::ExclusionUpdate>,
 ) -> Reply {
     if let Some(limits) = limits {
         if let Err(e) = limits.validate() {
@@ -2268,6 +2283,11 @@ fn handle_schedule_set(
     if let Some(continuous) = continuous {
         if let Err(e) = continuous.validate() {
             return Reply::err(format!("invalid continuous sync: {e}"));
+        }
+    }
+    if let Some(update) = exclusions {
+        if let Err(e) = update.exclusions.validate() {
+            return Reply::err(format!("invalid exclusions: {e}"));
         }
     }
     let Ok(mut state) = shared.lock() else {
@@ -2306,7 +2326,26 @@ fn handle_schedule_set(
             next.sources.push(Source {
                 path: canonical,
                 tag,
+                exclusions: limnium_core::exclusions::ExclusionRules::default(),
             });
+        }
+    }
+    if let Some(update) = exclusions {
+        if let Some(path) = &update.source {
+            let trimmed = path.trim();
+            let canonical =
+                std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+            let raw = PathBuf::from(trimmed);
+            let Some(source) = next
+                .sources
+                .iter_mut()
+                .find(|s| s.path == canonical || s.path == raw)
+            else {
+                return Reply::err(format!("source not configured: {trimmed}"));
+            };
+            source.exclusions = update.exclusions.clone();
+        } else {
+            next.set_exclusions(update.exclusions.clone());
         }
     }
     if remove_source.is_some() && next.sources.is_empty() {
@@ -3343,10 +3382,31 @@ fn consolidate_merge(
 /// Status shows the run and its progress. Returns whether the
 /// snapshot succeeded.
 fn run_source_snapshot(shared: &Arc<Mutex<Shared>>, source: &Source) -> bool {
-    let signer = shared.lock().ok().and_then(|state| state.signer.clone());
+    run_source_snapshot_extra(shared, source, None)
+}
+
+/// [`run_source_snapshot`] with optional one-shot exclusion rules
+/// (a manual `Backup` request's `exclusions`, #157) combined with the
+/// configured global + per-source rules.
+fn run_source_snapshot_extra(
+    shared: &Arc<Mutex<Shared>>,
+    source: &Source,
+    extra: Option<&limnium_core::exclusions::ExclusionRules>,
+) -> bool {
+    let (signer, exclusions) = shared.lock().map_or_else(
+        |_| (None, limnium_core::exclusions::ExclusionRules::default()),
+        |state| {
+            let mut rules = state.config.exclusions_for(source);
+            if let Some(extra) = extra {
+                rules = rules.combined(extra);
+            }
+            (state.signer.clone(), rules)
+        },
+    );
     run_source_snapshot_with(shared, source, |vault, on_progress| {
         let opts = SnapshotOptions {
             signing: signer.clone(),
+            exclusions: exclusions.clone(),
             ..SnapshotOptions::default()
         };
         vault.snapshot_with_progress(&source.path, &source.tag, &opts, on_progress)
@@ -3465,6 +3525,8 @@ where
                 "duration_ms": entry.duration_ms,
                 "journal_paths_seen": seen,
                 "pruned_snapshots": pruned,
+                "excluded_files": entry.excluded_files,
+                "excluded_bytes": entry.excluded_bytes,
             });
             if let Some(outcome) = &apfs {
                 snapshot_event["apfs_snapshot"] =
@@ -4013,7 +4075,7 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
     // Time of the last continuous-triggered attempt (interval floor).
     let mut continuous_attempt_ms: u64 = 0;
     loop {
-        let (wake, sources, continuous, schedule_paused) = match shared.lock() {
+        let (wake, sources, continuous, schedule_paused, manual_exclusions) = match shared.lock() {
             Ok(mut state) => {
                 if state.shutdown {
                     (
@@ -4021,6 +4083,7 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
                         Vec::new(),
                         ContinuousDecision::Idle,
                         false,
+                        None,
                     )
                 } else {
                     if let Some(changed_ms) = state.reschedule_ms.take() {
@@ -4031,13 +4094,25 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
                     let paused = state.config.is_schedule_paused(now);
                     let wake = schedule_wake(now, next_due, manual, paused, false);
                     state.backup_requested = false;
+                    let manual_exclusions = if manual {
+                        state.backup_exclusions.take()
+                    } else {
+                        state.backup_exclusions = None;
+                        None
+                    };
                     let due = !matches!(wake, ScheduleWake::Idle);
                     let continuous = if due {
                         ContinuousDecision::Idle
                     } else {
                         continuous_decision_for_state(&state, now, continuous_attempt_ms)
                     };
-                    (wake, state.config.sources.clone(), continuous, paused)
+                    (
+                        wake,
+                        state.config.sources.clone(),
+                        continuous,
+                        paused,
+                        manual_exclusions,
+                    )
                 }
             }
             Err(_) => return 1,
@@ -4078,7 +4153,8 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
                     state.paused = None;
                 }
                 for source in &sources {
-                    if run_source_snapshot(shared, source) && once {
+                    if run_source_snapshot_extra(shared, source, manual_exclusions.as_ref()) && once
+                    {
                         run_scheduled_maintenance(shared);
                         run_scheduled_duplicates_monitor(shared);
                         return 0;
@@ -4259,6 +4335,7 @@ mod tests {
             config: DaemonConfig::default(),
             journal,
             backup_requested: false,
+            backup_exclusions: None,
             shutdown: false,
             in_progress: None,
             cancel_requested: false,
@@ -4292,6 +4369,7 @@ mod tests {
         let source = Source {
             path: dir.join("src"),
             tag: "test".to_string(),
+            exclusions: limnium_core::exclusions::ExclusionRules::default(),
         };
         let worker = Arc::clone(&shared);
         let worker_source = source.clone();
@@ -4568,6 +4646,7 @@ mod tests {
                 limits: None,
                 continuous: Some(enabled.clone()),
                 duplicates_monitor: None,
+                exclusions: None,
             },
             &shared,
         );
@@ -4590,6 +4669,7 @@ mod tests {
                 limits: None,
                 continuous: None,
                 duplicates_monitor: None,
+                exclusions: None,
             },
             &shared,
         );
@@ -4604,6 +4684,7 @@ mod tests {
                 limits: None,
                 continuous: Some(ContinuousSyncConfig::disabled()),
                 duplicates_monitor: None,
+                exclusions: None,
             },
             &shared,
         );
@@ -4614,6 +4695,165 @@ mod tests {
                 .continuous,
             ContinuousSyncConfig::disabled()
         );
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn schedule_set_exclusions_roundtrip_and_backup_one_shot() {
+        use crate::ipc::ExclusionUpdate;
+        use limnium_core::exclusions::ExclusionRules;
+
+        let dir = temp_dir("exclusions-ipc");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).expect("src dir");
+        let shared = test_shared(&dir.join("vault"));
+        let src_text = src.to_string_lossy().to_string();
+
+        // Global rules + a new source in one request.
+        let reply = handle_request(
+            &Request::ScheduleSet {
+                rpo_secs: None,
+                add_source: Some(src_text.clone()),
+                remove_source: None,
+                limits: None,
+                continuous: None,
+                duplicates_monitor: None,
+                exclusions: Some(ExclusionUpdate {
+                    source: None,
+                    exclusions: ExclusionRules {
+                        patterns: vec!["*.iso".to_string()],
+                        min_size: Some(10),
+                        max_size: Some(100),
+                    },
+                }),
+            },
+            &shared,
+        );
+        assert!(reply.ok, "{reply:?}");
+        let value = reply.result.expect("result");
+        assert_eq!(value["exclusions"]["patterns"][0], "*.iso");
+        assert_eq!(value["exclusions"]["max_size"], 100);
+        assert!(
+            value["sources"][0]["exclusions"].is_null(),
+            "source has no own rules yet"
+        );
+
+        // Per-source rules replace that source's own rules only.
+        let reply = handle_request(
+            &Request::ScheduleSet {
+                rpo_secs: None,
+                add_source: None,
+                remove_source: None,
+                limits: None,
+                continuous: None,
+                duplicates_monitor: None,
+                exclusions: Some(ExclusionUpdate {
+                    source: Some(src_text.clone()),
+                    exclusions: ExclusionRules::from_patterns(["*.tmp"]),
+                }),
+            },
+            &shared,
+        );
+        assert!(reply.ok, "{reply:?}");
+        let value = reply.result.expect("result");
+        assert_eq!(value["sources"][0]["exclusions"]["patterns"][0], "*.tmp");
+        assert_eq!(
+            value["exclusions"]["patterns"][0], "*.iso",
+            "global untouched"
+        );
+        let loaded = DaemonConfig::load(&dir.join("vault")).expect("reload");
+        assert_eq!(loaded.exclusions.patterns, vec!["*.iso"]);
+        assert_eq!(loaded.sources[0].exclusions.patterns, vec!["*.tmp"]);
+        let effective = loaded.exclusions_for(&loaded.sources[0]);
+        assert_eq!(effective.patterns, vec!["*.iso", "*.tmp"]);
+
+        // Invalid rules and unknown sources are refused without mutating.
+        let reply = handle_request(
+            &Request::ScheduleSet {
+                rpo_secs: None,
+                add_source: None,
+                remove_source: None,
+                limits: None,
+                continuous: None,
+                duplicates_monitor: None,
+                exclusions: Some(ExclusionUpdate {
+                    source: None,
+                    exclusions: ExclusionRules::from_patterns(["/"]),
+                }),
+            },
+            &shared,
+        );
+        assert!(!reply.ok, "{reply:?}");
+        let reply = handle_request(
+            &Request::ScheduleSet {
+                rpo_secs: None,
+                add_source: None,
+                remove_source: None,
+                limits: None,
+                continuous: None,
+                duplicates_monitor: None,
+                exclusions: Some(ExclusionUpdate {
+                    source: Some("/no/such/source".to_string()),
+                    exclusions: ExclusionRules::from_patterns(["*.log"]),
+                }),
+            },
+            &shared,
+        );
+        assert!(!reply.ok, "{reply:?}");
+        assert_eq!(
+            shared.lock().expect("lock").config.exclusions.patterns,
+            vec!["*.iso"],
+            "refused updates leave the config untouched"
+        );
+
+        // One-shot backup exclusions are validated and held for the
+        // next manual pass only.
+        let reply = handle_request(
+            &Request::Backup {
+                exclusions: Some(ExclusionRules::from_patterns(["*.bak"])),
+            },
+            &shared,
+        );
+        assert!(reply.ok, "{reply:?}");
+        {
+            let state = shared.lock().expect("lock");
+            assert!(state.backup_requested);
+            assert_eq!(
+                state
+                    .backup_exclusions
+                    .as_ref()
+                    .map(|rules| rules.patterns.clone()),
+                Some(vec!["*.bak".to_string()])
+            );
+        }
+        let reply = handle_request(
+            &Request::Backup {
+                exclusions: Some(ExclusionRules::from_patterns(["/"])),
+            },
+            &shared,
+        );
+        assert!(!reply.ok, "{reply:?}");
+
+        // Clearing replaces configured rules with an empty set.
+        let reply = handle_request(
+            &Request::ScheduleSet {
+                rpo_secs: None,
+                add_source: None,
+                remove_source: None,
+                limits: None,
+                continuous: None,
+                duplicates_monitor: None,
+                exclusions: Some(ExclusionUpdate {
+                    source: None,
+                    exclusions: ExclusionRules::default(),
+                }),
+            },
+            &shared,
+        );
+        assert!(reply.ok, "{reply:?}");
+        assert!(shared.lock().expect("lock").config.exclusions.is_empty());
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4660,6 +4900,7 @@ mod tests {
                 limits: None,
                 continuous: None,
                 duplicates_monitor: Some(patch),
+                exclusions: None,
             },
             &shared,
         );
@@ -4683,6 +4924,7 @@ mod tests {
                     interval_secs: Some(1),
                     ..DuplicatesMonitorPatch::default()
                 }),
+                exclusions: None,
             },
             &shared,
         );
@@ -4808,6 +5050,7 @@ mod tests {
                     enabled: Some(false),
                     ..DuplicatesMonitorPatch::default()
                 }),
+                exclusions: None,
             },
             &shared,
         );
@@ -4902,7 +5145,7 @@ mod tests {
             .expect("schedule result");
         assert_eq!(schedule["paused"], true, "{schedule}");
         // Manual backups remain requestable while paused.
-        let backup = handle_request(&Request::Backup, &shared);
+        let backup = handle_request(&Request::Backup { exclusions: None }, &shared);
         assert!(backup.ok, "{backup:?}");
         assert!(shared.lock().expect("lock").backup_requested);
 

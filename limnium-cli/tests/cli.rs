@@ -274,8 +274,11 @@ fn daemon_serves_ipc_and_schedules() {
     };
 
     // Request another backup, wait for it to land.
-    let backup =
-        limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Backup).expect("backup request");
+    let backup = limnium_cli::ipc::call(
+        &vault,
+        &limnium_cli::ipc::Request::Backup { exclusions: None },
+    )
+    .expect("backup request");
     assert!(backup.ok);
     let count = |reply: &limnium_cli::ipc::Reply| -> u64 {
         reply
@@ -1662,8 +1665,11 @@ fn daemon_reports_progress_and_cancels_snapshot() {
         .expect("write batch");
     }
     std::fs::write(&hold, b"hold").expect("hold file");
-    let backup =
-        limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Backup).expect("backup request");
+    let backup = limnium_cli::ipc::call(
+        &vault,
+        &limnium_cli::ipc::Request::Backup { exclusions: None },
+    )
+    .expect("backup request");
     assert!(backup.ok);
 
     let observed = wait_for_progress(&vault, deadline);
@@ -1694,8 +1700,11 @@ fn daemon_reports_progress_and_cancels_snapshot() {
         .expect("cancel idle");
     assert_eq!(cancel.result.expect("cancel result")["cancelled"], false);
 
-    let backup = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Backup)
-        .expect("backup after cancel");
+    let backup = limnium_cli::ipc::call(
+        &vault,
+        &limnium_cli::ipc::Request::Backup { exclusions: None },
+    )
+    .expect("backup after cancel");
     assert!(backup.ok);
     let deadline = Instant::now() + Duration::from_secs(60);
     while snapshot_count(&vault) <= base {
@@ -1780,6 +1789,7 @@ fn assert_schedule_validation_errors(vault: &Path, last_source: &Path) {
             limits: None,
             continuous: None,
             duplicates_monitor: None,
+            exclusions: None,
         },
     )
     .expect("zero rpo request");
@@ -1793,6 +1803,7 @@ fn assert_schedule_validation_errors(vault: &Path, last_source: &Path) {
             limits: None,
             continuous: None,
             duplicates_monitor: None,
+            exclusions: None,
         },
     )
     .expect("missing source request");
@@ -2023,8 +2034,11 @@ fn daemon_schedule_pause_resume_cli_and_manual_backup() {
     );
 
     // Manual Backup still works while the schedule is paused.
-    let backup =
-        limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Backup).expect("backup");
+    let backup = limnium_cli::ipc::call(
+        &vault,
+        &limnium_cli::ipc::Request::Backup { exclusions: None },
+    )
+    .expect("backup");
     assert!(backup.ok, "{backup:?}");
     let deadline = Instant::now() + Duration::from_secs(60);
     while snapshot_count(&vault) < base + 1 {
@@ -2094,6 +2108,7 @@ fn daemon_schedule_add_source_drives_scheduler() {
             limits: None,
             continuous: None,
             duplicates_monitor: None,
+            exclusions: None,
         },
     )
     .expect("add source request");
@@ -2104,8 +2119,11 @@ fn daemon_schedule_add_source_drives_scheduler() {
             .map(Vec::len),
         Some(2)
     );
-    let backup =
-        limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Backup).expect("backup");
+    let backup = limnium_cli::ipc::call(
+        &vault,
+        &limnium_cli::ipc::Request::Backup { exclusions: None },
+    )
+    .expect("backup");
     assert!(backup.ok);
     let deadline = Instant::now() + Duration::from_secs(60);
     while snapshot_count(&vault) < base + 2 {
@@ -2147,6 +2165,7 @@ fn daemon_limits_roundtrip_over_ipc() {
             limits: Some(limits),
             continuous: None,
             duplicates_monitor: None,
+            exclusions: None,
         },
     )
     .expect("set limits");
@@ -2183,6 +2202,7 @@ fn daemon_limits_roundtrip_over_ipc() {
             }),
             continuous: None,
             duplicates_monitor: None,
+            exclusions: None,
         },
     )
     .expect("bad limits request");
@@ -2891,4 +2911,119 @@ fn provider_cli_configures_two_providers_places_replicas_and_routes() {
     let out = run_bin(&["provider", "list"], &vault, None);
     let text = String::from_utf8_lossy(out.stdout.as_slice());
     assert!(text.contains("prov-b"), "{text}");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_backup_and_schedule_exclusions() {
+    let work = workdir("exclusions");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(src.join("node_modules/pkg")).expect("tree");
+    std::fs::write(src.join("keep.bin"), payload(16_000, 1)).expect("keep");
+    std::fs::write(src.join("disk.iso"), payload(90_000, 2)).expect("iso");
+    std::fs::write(src.join("node_modules/pkg/index.js"), payload(20_000, 3)).expect("node");
+    std::fs::write(src.join("tiny.txt"), b"tiny").expect("tiny");
+    run_bin(&["init"], &vault, None);
+
+    // One-shot offline backup exclusions: patterns from --exclude and
+    // --exclude-file, plus a minimum size bound.
+    let exclude_file = work.join("excludes.txt");
+    std::fs::write(&exclude_file, "# junk\n\nnode_modules/\n").expect("excludes file");
+    let out = run_bin(
+        &[
+            "backup",
+            src.to_str().expect("utf8"),
+            "--json",
+            "--exclude",
+            "*.iso",
+            "--exclude-file",
+            exclude_file.to_str().expect("utf8"),
+            "--exclude-min-size",
+            "10",
+        ],
+        &vault,
+        None,
+    );
+    let entry: serde_json::Value = serde_json::from_slice(&out.stdout).expect("backup json");
+    assert_eq!(
+        entry["regular_files"], 1,
+        "only keep.bin is captured: {entry}"
+    );
+    assert_eq!(entry["excluded_files"], 3, "{entry}");
+    assert_eq!(entry["excluded_bytes"], 90_000 + 20_000 + 4, "{entry}");
+    let out = run_bin(&["ls", "1", "--json"], &vault, None);
+    let listing: serde_json::Value = serde_json::from_slice(&out.stdout).expect("ls json");
+    let paths: Vec<&str> = listing["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert_eq!(paths, vec!["keep.bin"]);
+
+    // Direct schedule: global rules, per-source rules, and clearing.
+    let src_arg = src.to_str().expect("utf8");
+    run_bin(
+        &[
+            "schedule",
+            "--source",
+            src_arg,
+            "--exclude",
+            "*.iso",
+            "--exclude-max-size",
+            "1GB",
+        ],
+        &vault,
+        None,
+    );
+    let cfg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vault.join("daemon.json")).expect("daemon.json"),
+    )
+    .expect("config json");
+    assert_eq!(cfg["exclusions"]["patterns"][0], "*.iso");
+    assert_eq!(cfg["exclusions"]["max_size"], 1_000_000_000);
+
+    run_bin(
+        &[
+            "schedule",
+            "--exclude-source",
+            src_arg,
+            "--exclude",
+            "*.tmp",
+        ],
+        &vault,
+        None,
+    );
+    let cfg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vault.join("daemon.json")).expect("daemon.json"),
+    )
+    .expect("config json");
+    assert_eq!(cfg["sources"][0]["exclusions"]["patterns"][0], "*.tmp");
+    assert_eq!(cfg["exclusions"]["patterns"][0], "*.iso");
+
+    run_bin(&["schedule", "--clear-exclusions"], &vault, None);
+    let cfg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vault.join("daemon.json")).expect("daemon.json"),
+    )
+    .expect("config json");
+    assert!(
+        cfg.get("exclusions").is_none(),
+        "cleared global rules serialize away: {cfg}"
+    );
+    assert_eq!(cfg["sources"][0]["exclusions"]["patterns"][0], "*.tmp");
+
+    // --clear-exclusions is mutually exclusive with --exclude.
+    let bad = Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args(["schedule", "--clear-exclusions", "--exclude", "*.iso"])
+        .env("LIMNIUM_VAULT", &vault)
+        .output()
+        .expect("spawn limnium");
+    assert!(!bad.status.success(), "conflicting flags must fail");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("--clear-exclusions"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
 }

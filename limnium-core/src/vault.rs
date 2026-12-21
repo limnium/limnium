@@ -98,6 +98,19 @@ pub struct SnapshotEntry {
     /// (`<manifest>.sig`); `None` for unsigned snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// Regular files skipped by source exclusions (#157); omitted from
+    /// serialization for snapshots taken without exclusions.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub excluded_files: u64,
+    /// Logical bytes of the regular files skipped by source exclusions
+    /// (#157).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub excluded_bytes: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 impl SnapshotEntry {
@@ -151,6 +164,10 @@ pub struct SnapshotOptions {
     /// Ed25519 signing identity for the thin manifest; `None` leaves
     /// snapshots unsigned (legacy-compatible).
     pub signing: Option<crate::vaultkeys::SigningIdentity>,
+    /// Exclusion rules applied to this snapshot (#157): matching paths
+    /// and oversized/undersized files never enter the snapshot. Empty
+    /// by default (the snapshot path is unchanged).
+    pub exclusions: crate::exclusions::ExclusionRules,
 }
 
 impl Default for SnapshotOptions {
@@ -162,6 +179,7 @@ impl Default for SnapshotOptions {
             profile: None,
             slab_storage_class: None,
             signing: None,
+            exclusions: crate::exclusions::ExclusionRules::default(),
         }
     }
 }
@@ -213,6 +231,7 @@ struct PlainSnapshot<'a> {
     config: WriteConfig,
     files_total: u64,
     bytes_total: u64,
+    excluded: crate::exclusions::ExcludedCounts,
 }
 
 /// Top-level vault status for `limnium status` and the daemon IPC.
@@ -873,7 +892,27 @@ impl Vault {
         let prev_bytes = self.previous_manifest(&source_key)?;
         let config = snapshot_config(opts)?;
         let inline_threshold = u64::from(config.defaults.inline_threshold);
-        let (files_total, bytes_total) = scan_pending_totals(source, inline_threshold);
+        // Source exclusions (#157): mirror the included subset of the
+        // source into a staging tree the engine writer can walk. With
+        // no exclusions configured the source is walked directly,
+        // exactly as before.
+        let staged = if opts.exclusions.is_empty() {
+            None
+        } else {
+            Some(crate::exclusions::StagedTree::prepare(
+                source,
+                &opts.exclusions,
+            )?)
+        };
+        let excluded = staged
+            .as_ref()
+            .map_or_else(crate::exclusions::ExcludedCounts::default, |tree| {
+                tree.counts()
+            });
+        let write_root = staged
+            .as_ref()
+            .map_or(source, crate::exclusions::StagedTree::root);
+        let (files_total, bytes_total) = scan_pending_totals(write_root, inline_threshold);
         if !on_progress(SnapshotProgress {
             files_done: 0,
             files_total,
@@ -883,8 +922,13 @@ impl Vault {
             return Err(VaultError::Cancelled);
         }
         if let Some(key) = self.master_key.clone() {
-            let written =
-                self.write_snapshot_encrypted(source, prev_bytes.as_deref(), &config, &key, opts)?;
+            let written = self.write_snapshot_encrypted(
+                write_root,
+                prev_bytes.as_deref(),
+                &config,
+                &key,
+                opts,
+            )?;
             let _ = on_progress(SnapshotProgress {
                 files_done: files_total,
                 files_total,
@@ -892,13 +936,14 @@ impl Vault {
                 bytes_total,
             });
             let catalog_lock = multihost::CatalogLock::acquire(&self.dir)?;
-            let entry = self.record_snapshot_locked(&written, opts, started, source_key, tag)?;
+            let entry =
+                self.record_snapshot_locked(&written, opts, started, source_key, tag, excluded)?;
             drop(catalog_lock);
             self.store.checkpoint()?;
             return Ok(entry);
         }
         self.snapshot_plain(PlainSnapshot {
-            source,
+            source: write_root,
             tag,
             opts,
             on_progress,
@@ -908,6 +953,7 @@ impl Vault {
             config,
             files_total,
             bytes_total,
+            excluded,
         })
     }
 
@@ -924,6 +970,7 @@ impl Vault {
             config,
             files_total,
             bytes_total,
+            excluded,
         } = plan;
         // Refresh once more immediately before the dedup consult:
         // another host may have committed while we scanned.
@@ -954,7 +1001,8 @@ impl Vault {
                 let (_, root) = limnifs_core::vault::rewrite_as_thin(&artifact.bytes, vault_ref)?;
                 Ok(*root.as_bytes())
             })?;
-        let entry = self.record_snapshot(&artifact, &commit, opts, started, source_key, tag)?;
+        let entry =
+            self.record_snapshot(&artifact, &commit, opts, started, source_key, tag, excluded)?;
         drop(catalog_lock);
         self.store.checkpoint()?;
         Ok(entry)
@@ -1003,6 +1051,7 @@ impl Vault {
     /// Finish a committed snapshot under the held catalog lock: write
     /// the thin manifest (and signature sidecar), assign the next
     /// sequence number in the merged catalog, and persist the catalog.
+    #[allow(clippy::too_many_arguments)]
     fn record_snapshot(
         &mut self,
         artifact: &limnifs_write::WriteArtifact,
@@ -1011,6 +1060,7 @@ impl Vault {
         started: u64,
         source_key: String,
         tag: &str,
+        excluded: crate::exclusions::ExcludedCounts,
     ) -> Result<SnapshotEntry> {
         let (thin_manifest, merkle_root) =
             limnifs_core::vault::rewrite_as_thin(&artifact.bytes, &commit.vault_ref)?;
@@ -1020,7 +1070,7 @@ impl Vault {
             new_slabs: commit.new_slabs as u64,
             new_drops: commit.new_drops as u64,
         };
-        self.record_snapshot_locked(&written, opts, started, source_key, tag)
+        self.record_snapshot_locked(&written, opts, started, source_key, tag, excluded)
     }
 
     /// Write the thin manifest (and signature sidecar), assign the next
@@ -1033,6 +1083,7 @@ impl Vault {
         started: u64,
         source_key: String,
         tag: &str,
+        excluded: crate::exclusions::ExcludedCounts,
     ) -> Result<SnapshotEntry> {
         let root_hex = hex(&written.root);
         let (blob, root_inode) = parse_manifest(&written.thin_manifest)?;
@@ -1061,6 +1112,8 @@ impl Vault {
             regular_files: summary.regular_files,
             duration_ms: self.clock_ms().saturating_sub(started),
             signature,
+            excluded_files: excluded.files,
+            excluded_bytes: excluded.bytes,
         };
         catalog.snapshots.push(entry.clone());
         catalog

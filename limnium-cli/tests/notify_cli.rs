@@ -563,7 +563,7 @@ fn daemon_notifications_ipc_roundtrip_alerts_and_redaction() {
     assert_eq!(payload["event"], "snapshot_failure");
 
     // Another manual backup records a fresh snapshot_success alert.
-    let reply = ipc::call(&vault, &Request::Backup).expect("backup");
+    let reply = ipc::call(&vault, &Request::Backup { exclusions: None }).expect("backup");
     assert!(reply.ok);
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {

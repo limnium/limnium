@@ -1508,6 +1508,18 @@ enum Cmd {
         /// opt-in, macOS only — a no-op warning elsewhere).
         #[arg(long)]
         apfs_snapshot: bool,
+        /// Exclude paths matching this prefix or glob (#157; repeatable).
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Read exclusion patterns from a file, one per line (#157).
+        #[arg(long = "exclude-file")]
+        exclude_file: Option<PathBuf>,
+        /// Exclude regular files smaller than this size, e.g. `4KB` (#157).
+        #[arg(long = "exclude-min-size")]
+        exclude_min_size: Option<String>,
+        /// Exclude regular files larger than this size, e.g. `1GB` (#157).
+        #[arg(long = "exclude-max-size")]
+        exclude_max_size: Option<String>,
     },
     /// Vault encryption keys: recipients, envelopes, rotation.
     Key {
@@ -2107,6 +2119,26 @@ enum Cmd {
         /// Show the current schedule.
         #[arg(long)]
         list: bool,
+        /// Exclude paths matching this prefix or glob (#157; repeatable).
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Read exclusion patterns from a file, one per line (#157).
+        #[arg(long = "exclude-file")]
+        exclude_file: Option<PathBuf>,
+        /// Exclude regular files smaller than this size, e.g. `4KB` (#157).
+        #[arg(long = "exclude-min-size")]
+        exclude_min_size: Option<String>,
+        /// Exclude regular files larger than this size, e.g. `1GB` (#157).
+        #[arg(long = "exclude-max-size")]
+        exclude_max_size: Option<String>,
+        /// Scope the exclusion flags to this configured source instead of
+        /// all sources (#157).
+        #[arg(long = "exclude-source")]
+        exclude_source: Option<PathBuf>,
+        /// Clear configured exclusions (global, or the `--exclude-source`
+        /// rules) (#157).
+        #[arg(long = "clear-exclusions")]
+        clear_exclusions: bool,
     },
     /// Validate, explain, plan (what-if), or migrate the declarative
     /// policy document `<vault>/policy.json` (#114).
@@ -3189,12 +3221,14 @@ fn backup_cmd(
     multi_host: bool,
     identity: Option<&Path>,
     apfs_snapshot: bool,
+    exclusions: limnium_core::exclusions::ExclusionRules,
 ) -> CmdResult {
     let signing = signing_key.map(SigningIdentity::load).transpose()?;
     let opts = SnapshotOptions {
         avg_chunk_size: chunk_kb.map(|kb| kb * 1_024),
         profile,
         signing,
+        exclusions,
         ..SnapshotOptions::default()
     };
     with_vault_mode(vault_dir, multi_host, |vault| -> CmdResult {
@@ -3228,12 +3262,24 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         signing_key,
         multi_host,
         apfs_snapshot,
+        exclude,
+        exclude_file,
+        exclude_min_size,
+        exclude_max_size,
     } = cmd
     else {
         return Err(limnium_core::VaultError::Corrupt(
             "internal: backup_dispatch called with a non-backup command".to_string(),
         ));
     };
+    let exclusions = parse_exclusion_flags(
+        &exclude,
+        exclude_file.as_deref(),
+        exclude_min_size.as_deref(),
+        exclude_max_size.as_deref(),
+        false,
+    )?
+    .unwrap_or_default();
     backup_cmd(
         vault_dir,
         &source,
@@ -3244,6 +3290,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         multi_host,
         identity,
         apfs_snapshot,
+        exclusions,
     )
 }
 
@@ -3727,6 +3774,12 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             resume,
             pause_for,
             list,
+            exclude,
+            exclude_file,
+            exclude_min_size,
+            exclude_max_size,
+            exclude_source,
+            clear_exclusions,
         } => {
             let limits = if upload_bps.is_some()
                 || download_bps.is_some()
@@ -3784,6 +3837,18 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 (false, true) => Some(false),
                 (false, false) => None,
             };
+            let exclusion_rules = parse_exclusion_flags(
+                &exclude,
+                exclude_file.as_deref(),
+                exclude_min_size.as_deref(),
+                exclude_max_size.as_deref(),
+                clear_exclusions,
+            )?;
+            if exclude_source.is_some() && exclusion_rules.is_none() {
+                return Err(limnium_core::VaultError::Corrupt(
+                    "--exclude-source requires --exclude/--exclude-file/--exclude-min-size/--exclude-max-size/--clear-exclusions".to_string(),
+                ));
+            }
             schedule(
                 vault_dir,
                 source.as_deref(),
@@ -3806,6 +3871,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                     no_resume: cloud_sync_no_resume,
                     allow_archive: cloud_sync_allow_archive,
                 },
+                exclusion_rules.as_ref(),
+                exclude_source.as_deref(),
             )
         }
         Cmd::Daemon { action } => daemon_service(vault_dir, action),
@@ -3841,7 +3908,23 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
     match cmd {
         Cmd::Status => Ok(Request::Status),
         Cmd::Costs => Ok(Request::Costs),
-        Cmd::Backup { .. } => Ok(Request::Backup),
+        Cmd::Backup {
+            exclude,
+            exclude_file,
+            exclude_min_size,
+            exclude_max_size,
+            ..
+        } => {
+            let exclusions = parse_exclusion_flags(
+                exclude,
+                exclude_file.as_deref(),
+                exclude_min_size.as_deref(),
+                exclude_max_size.as_deref(),
+                false,
+            )
+            .map_err(|error| error_line(&error.to_string()))?;
+            Ok(Request::Backup { exclusions })
+        }
         Cmd::Cancel => Ok(Request::CancelBackup),
         Cmd::Snapshots => Ok(Request::Snapshots),
         Cmd::Versions {
@@ -3940,8 +4023,33 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             pause,
             resume,
             pause_for,
+            exclude,
+            exclude_file,
+            exclude_min_size,
+            exclude_max_size,
+            exclude_source,
+            clear_exclusions,
             ..
         } => {
+            let exclusion_rules = parse_exclusion_flags(
+                exclude,
+                exclude_file.as_deref(),
+                exclude_min_size.as_deref(),
+                exclude_max_size.as_deref(),
+                *clear_exclusions,
+            )
+            .map_err(|error| error_line(&error.to_string()))?;
+            if exclude_source.is_some() && exclusion_rules.is_none() {
+                return Err(error_line(
+                    "--exclude-source requires --exclude/--exclude-file/--exclude-min-size/--exclude-max-size/--clear-exclusions",
+                ));
+            }
+            let exclusion_update = exclusion_rules.map(|rules| limnium_cli::ipc::ExclusionUpdate {
+                source: exclude_source
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().to_string()),
+                exclusions: rules,
+            });
             let apfs = match (apfs_snapshot, no_apfs_snapshot) {
                 (true, true) => {
                     return Err(
@@ -4017,6 +4125,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     || continuous.is_some()
                     || duplicates_monitor.is_some()
                     || apfs.is_some()
+                    || exclusion_update.is_some()
                     || cloud_touched
                 {
                     return Err(error_line(
@@ -4037,9 +4146,10 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     || continuous.is_some()
                     || duplicates_monitor.is_some()
                     || apfs.is_some()
+                    || exclusion_update.is_some()
                 {
                     return Err(
-                        "error: cloud sync schedule options cannot be combined with                          --source/--remove-source/--rpo/--signing-key/rate-limit/--duplicates-monitor/--apfs-snapshot flags over daemon IPC"
+                        "error: cloud sync schedule options cannot be combined with                          --source/--remove-source/--rpo/--signing-key/rate-limit/--duplicates-monitor/--apfs-snapshot/--exclude flags over daemon IPC"
                             .to_string(),
                     );
                 }
@@ -4061,6 +4171,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 continuous,
                 duplicates_monitor,
                 apfs,
+                exclusion_update,
             )
             .map_err(|message| error_line(&message))
         }
@@ -5506,6 +5617,63 @@ fn duplicates_monitor_patch_from_args(
     Ok(Some(patch))
 }
 
+/// Parse the `--exclude*` flags (#157) into exclusion rules. `Ok(None)`
+/// when no exclusion flag was passed (leave configured rules untouched);
+/// `--clear-exclusions` returns `Some(default)` so the caller replaces
+/// the configured rules with an empty set.
+fn parse_exclusion_flags(
+    exclude: &[String],
+    exclude_file: Option<&Path>,
+    min_size: Option<&str>,
+    max_size: Option<&str>,
+    clear: bool,
+) -> Result<Option<limnium_core::exclusions::ExclusionRules>, limnium_core::VaultError> {
+    use limnium_core::exclusions::{parse_exclude_file, ExclusionRules};
+    let touched =
+        !exclude.is_empty() || exclude_file.is_some() || min_size.is_some() || max_size.is_some();
+    if clear {
+        if touched {
+            return Err(limnium_core::VaultError::Corrupt(
+                "--clear-exclusions cannot be combined with --exclude/--exclude-file/--exclude-min-size/--exclude-max-size"
+                    .to_string(),
+            ));
+        }
+        return Ok(Some(ExclusionRules::default()));
+    }
+    if !touched {
+        return Ok(None);
+    }
+    let mut patterns: Vec<String> = exclude
+        .iter()
+        .map(|pattern| pattern.trim().to_string())
+        .collect();
+    if let Some(path) = exclude_file {
+        let text = std::fs::read_to_string(path)?;
+        patterns.extend(parse_exclude_file(&text)?);
+    }
+    let min_size = min_size
+        .map(|text| {
+            limnium_core::parse_size(text).map_err(|error| {
+                limnium_core::VaultError::InvalidInput(format!("--exclude-min-size: {error}"))
+            })
+        })
+        .transpose()?;
+    let max_size = max_size
+        .map(|text| {
+            limnium_core::parse_size(text).map_err(|error| {
+                limnium_core::VaultError::InvalidInput(format!("--exclude-max-size: {error}"))
+            })
+        })
+        .transpose()?;
+    let rules = ExclusionRules {
+        patterns,
+        min_size,
+        max_size,
+    };
+    rules.validate()?;
+    Ok(Some(rules))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn schedule_daemon_request(
     source: Option<&Path>,
@@ -5516,6 +5684,7 @@ fn schedule_daemon_request(
     continuous: Option<limnium_core::ContinuousSyncConfig>,
     duplicates_monitor: Option<limnium_core::duplicates_monitor::DuplicatesMonitorPatch>,
     apfs: Option<bool>,
+    exclusions: Option<limnium_cli::ipc::ExclusionUpdate>,
 ) -> Result<Request, String> {
     if signing_key.is_some() {
         return Err(
@@ -5531,7 +5700,8 @@ fn schedule_daemon_request(
         || rpo_secs.is_some()
         || limits.is_some()
         || continuous.is_some()
-        || duplicates_monitor.is_some();
+        || duplicates_monitor.is_some()
+        || exclusions.is_some();
     if apfs.is_some() {
         if changed {
             return Err(
@@ -5553,6 +5723,7 @@ fn schedule_daemon_request(
         limits,
         continuous,
         duplicates_monitor,
+        exclusions,
     })
 }
 
@@ -5598,7 +5769,7 @@ fn parse_pause_for_ms(text: &str) -> Option<u64> {
     value.checked_mul(unit_ms)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn schedule(
     vault_dir: &Path,
     source: Option<&Path>,
@@ -5614,6 +5785,8 @@ fn schedule(
     paused: Option<bool>,
     pause_until_ms: Option<u64>,
     cloud: &ScheduleCloudArgs,
+    exclusions: Option<&limnium_core::exclusions::ExclusionRules>,
+    exclude_source: Option<&Path>,
 ) -> CmdResult {
     Vault::open(vault_dir)?;
     let changed = source.is_some()
@@ -5622,7 +5795,9 @@ fn schedule(
         || signing_key.is_some()
         || identity.is_some()
         || continuous.is_some()
-        || duplicates_monitor.is_some();
+        || duplicates_monitor.is_some()
+        || exclusions.is_some()
+        || exclude_source.is_some();
     let limits_changed = limits.is_some();
     let apfs_changed = apfs.is_some();
     let paused_changed = paused.is_some() || pause_until_ms.is_some();
@@ -5641,6 +5816,12 @@ fn schedule(
                 identity_key: identity,
                 continuous,
                 duplicates_monitor,
+                exclusions: if exclude_source.is_some() {
+                    None
+                } else {
+                    exclusions.cloned()
+                },
+                source_exclusions: exclude_source.zip(exclusions.cloned()),
             },
         )?
     } else {
@@ -5711,6 +5892,7 @@ fn schedule(
         "apfs_snapshot": cfg.apfs_snapshot,
         "paused": cfg.paused,
         "paused_until_ms": cfg.paused_until_ms,
+        "exclusions": cfg.exclusions,
     }))
 }
 
@@ -12191,5 +12373,170 @@ mod tests {
             secret_set_with("keychain:limnium-test", "value", &backend).is_err(),
             "malformed keychain reference is refused"
         );
+    }
+    #[test]
+    fn exclusion_flags_parse_and_validate() {
+        let err = parse_exclusion_flags(&["/".to_string()], None, None, None, false)
+            .expect_err("root pattern");
+        assert!(matches!(err, limnium_core::VaultError::InvalidInput(_)));
+        let err = parse_exclusion_flags(&["*.iso".to_string()], None, None, None, true)
+            .expect_err("clear + exclude");
+        assert!(err.to_string().contains("--clear-exclusions"));
+        let cleared = parse_exclusion_flags(&[], None, None, None, true)
+            .expect("clear")
+            .expect("clear yields rules");
+        assert!(cleared.is_empty());
+        assert!(parse_exclusion_flags(&[], None, None, None, false)
+            .expect("no flags")
+            .is_none());
+        let rules = parse_exclusion_flags(
+            &[" *.iso ".to_string(), "node_modules/".to_string()],
+            None,
+            Some("4KB"),
+            Some("2MB"),
+            false,
+        )
+        .expect("rules")
+        .expect("some rules");
+        assert_eq!(rules.patterns, vec!["*.iso", "node_modules/"]);
+        assert_eq!(rules.min_size, Some(4_000));
+        assert_eq!(rules.max_size, Some(2_000_000));
+
+        let dir = std::env::temp_dir().join(format!("limnium-excl-flags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("excludes.txt");
+        std::fs::write(&file, "# junk\n\n*.tmp\ncache/\n").expect("write");
+        let from_file = parse_exclusion_flags(&[], Some(&file), None, None, false)
+            .expect("file")
+            .expect("rules");
+        assert_eq!(from_file.patterns, vec!["*.tmp", "cache/"]);
+        let err = parse_exclusion_flags(&[], None, Some("1GB"), Some("1KB"), false)
+            .expect_err("inverted");
+        assert!(matches!(err, limnium_core::VaultError::InvalidInput(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_exclusion_flags_on_backup_and_schedule() {
+        let cli = Cli::try_parse_from([
+            "limnium",
+            "backup",
+            "/data",
+            "--exclude",
+            "*.iso",
+            "--exclude-file",
+            "/tmp/ex.txt",
+            "--exclude-min-size",
+            "4KB",
+            "--exclude-max-size",
+            "1GB",
+        ])
+        .expect("parse backup");
+        match cli.cmd {
+            Cmd::Backup {
+                exclude,
+                exclude_file,
+                exclude_min_size,
+                exclude_max_size,
+                ..
+            } => {
+                assert_eq!(exclude, vec!["*.iso"]);
+                assert_eq!(
+                    exclude_file.as_deref(),
+                    Some(std::path::Path::new("/tmp/ex.txt"))
+                );
+                assert_eq!(exclude_min_size.as_deref(), Some("4KB"));
+                assert_eq!(exclude_max_size.as_deref(), Some("1GB"));
+            }
+            _ => panic!("expected Backup"),
+        }
+        let cli = Cli::try_parse_from([
+            "limnium",
+            "schedule",
+            "--exclude",
+            "*.tmp",
+            "--exclude-source",
+            "/data",
+            "--clear-exclusions",
+        ])
+        .expect("parse schedule");
+        match cli.cmd {
+            Cmd::Schedule {
+                exclude,
+                exclude_source,
+                clear_exclusions,
+                ..
+            } => {
+                assert_eq!(exclude, vec!["*.tmp"]);
+                assert_eq!(
+                    exclude_source.as_deref(),
+                    Some(std::path::Path::new("/data"))
+                );
+                assert!(clear_exclusions);
+            }
+            _ => panic!("expected Schedule"),
+        }
+    }
+
+    #[test]
+    fn exclusion_flags_reach_daemon_requests() {
+        let cli = Cli::try_parse_from([
+            "limnium",
+            "--daemon",
+            "backup",
+            "/data",
+            "--exclude",
+            "*.iso",
+            "--exclude-max-size",
+            "1GB",
+        ])
+        .expect("parse");
+        match daemon_request(&cli.cmd).expect("backup request") {
+            Request::Backup {
+                exclusions: Some(rules),
+            } => {
+                assert_eq!(rules.patterns, vec!["*.iso"]);
+                assert_eq!(rules.max_size, Some(1_000_000_000));
+            }
+            _ => panic!("expected Backup with exclusions"),
+        }
+        let cli = Cli::try_parse_from([
+            "limnium",
+            "--daemon",
+            "schedule",
+            "--exclude",
+            "*.tmp",
+            "--exclude-source",
+            "/data",
+        ])
+        .expect("parse schedule");
+        match daemon_request(&cli.cmd).expect("schedule request") {
+            Request::ScheduleSet {
+                exclusions: Some(update),
+                ..
+            } => {
+                assert_eq!(update.source.as_deref(), Some("/data"));
+                assert_eq!(update.exclusions.patterns, vec!["*.tmp"]);
+            }
+            _ => panic!("expected ScheduleSet with exclusions"),
+        }
+        let cli = Cli::try_parse_from(["limnium", "--daemon", "schedule", "--clear-exclusions"])
+            .expect("parse clear");
+        match daemon_request(&cli.cmd).expect("clear request") {
+            Request::ScheduleSet {
+                exclusions: Some(update),
+                ..
+            } => {
+                assert!(update.source.is_none());
+                assert!(update.exclusions.is_empty());
+            }
+            _ => panic!("expected ScheduleSet clear"),
+        }
+        let cli =
+            Cli::try_parse_from(["limnium", "--daemon", "backup", "/data"]).expect("parse plain");
+        match daemon_request(&cli.cmd).expect("plain backup request") {
+            Request::Backup { exclusions: None } => {}
+            _ => panic!("expected plain Backup"),
+        }
     }
 }
