@@ -227,6 +227,9 @@ pub struct LimniumApp {
     space_focus: [FocusHandle; 19],
     space_scan_report: Option<limnium_core::space::SpaceScanReport>,
     space_scan_error: Option<String>,
+    /// True when `space_scan_report` came from the opt-in administrator
+    /// ("Scan as administrator…") flow (#160); reset by normal scans.
+    space_scan_elevated: bool,
     space_snapshot_report: Option<limnium_core::space::SpaceScanReport>,
     space_snapshot_error: Option<String>,
     space_history_report: Option<limnium_core::space::HistoryReport>,
@@ -422,6 +425,7 @@ impl LimniumApp {
             space_focus,
             space_scan_report: None,
             space_scan_error: None,
+            space_scan_elevated: false,
             space_snapshot_report: None,
             space_snapshot_error: None,
             space_history_report: None,
@@ -1422,6 +1426,7 @@ impl LimniumApp {
         self.space_form != SpaceForm::default()
             || self.space_scan_report.is_some()
             || self.space_scan_error.is_some()
+            || self.space_scan_elevated
             || self.space_snapshot_report.is_some()
             || self.space_snapshot_error.is_some()
             || self.space_history_report.is_some()
@@ -1437,6 +1442,7 @@ impl LimniumApp {
         self.space_form = SpaceForm::default();
         self.space_scan_report = None;
         self.space_scan_error = None;
+        self.space_scan_elevated = false;
         self.space_snapshot_report = None;
         self.space_snapshot_error = None;
         self.space_history_report = None;
@@ -1780,9 +1786,11 @@ impl LimniumApp {
             Err(error) => {
                 self.space_scan_report = None;
                 self.space_scan_error = Some(error);
+                self.space_scan_elevated = false;
                 return;
             }
         };
+        self.space_scan_elevated = false;
         match self.client.space_scan(&request) {
             Some(Ok(report)) => {
                 self.space_scan_report = Some(report);
@@ -1798,6 +1806,37 @@ impl LimniumApp {
                     self.client.offline(),
                     "scan a live directory",
                 ));
+            }
+        }
+    }
+
+    /// Opt-in privileged scan (#160): only runs when the user clicks "Scan as
+    /// administrator…"; the privilege shim shows the standard macOS
+    /// authorization prompt and runs the bundled read-only helper. On success
+    /// the elevated report replaces the live scan report and is marked as
+    /// elevated; on cancellation/unavailability/failure the previous results
+    /// stay on screen and the reason is toasted.
+    fn submit_space_scan_elevated(&mut self) {
+        let home = crate::model::home_dir();
+        let request = match self.space_form.build_scan(home.as_deref()) {
+            Ok(request) => request,
+            Err(error) => {
+                self.toast = Some(format!("Elevated scan: {error}").into());
+                return;
+            }
+        };
+        match crate::privilege::elevated_scan(&request) {
+            Ok(report) => {
+                self.space_scan_report = Some(report);
+                self.space_scan_error = None;
+                self.space_scan_elevated = true;
+                self.toast = Some(
+                    "Elevated scan complete — read-only results, administrator privileges used"
+                        .into(),
+                );
+            }
+            Err(error) => {
+                self.toast = Some(error.toast_message().into());
             }
         }
     }
@@ -2699,10 +2738,14 @@ impl LimniumApp {
 
     fn render_space_scan_report(
         report: &limnium_core::space::SpaceScanReport,
+        elevated: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let live = report.snapshot_seq.is_none();
         let mut block = div().flex().flex_col().gap_2();
+        if let Some(badge) = space_ui::elevated_scan_badge(elevated) {
+            block = block.child(Self::chip(badge, theme::ok()));
+        }
         block = block.child(
             div()
                 .text_size(px(12.5))
@@ -3044,7 +3087,33 @@ impl LimniumApp {
         }
         if let Some(report) = self.space_scan_report.clone() {
             scan_panel = scan_panel.child(Self::render_live_sunburst(&report));
-            scan_panel = scan_panel.child(Self::render_space_scan_report(&report, cx));
+            scan_panel = scan_panel.child(Self::render_space_scan_report(
+                &report,
+                self.space_scan_elevated,
+                cx,
+            ));
+            let shim_active = crate::privilege::runtime_status().is_active();
+            if space_ui::elevation_action_visible(&report, shim_active) {
+                scan_panel = scan_panel.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(Self::button(
+                            cx,
+                            "space-scan-elevate",
+                            crate::privilege::ELEVATE_SCAN_LABEL,
+                            theme::accent(),
+                            theme::bg(),
+                            |this, _, _, cx| {
+                                this.submit_space_scan_elevated();
+                                cx.notify();
+                            },
+                        ))
+                        .child(Self::hint(crate::privilege::ELEVATE_SCAN_HINT.to_string())),
+                );
+            }
         }
         if let Some(error) = self.space_snapshot_error.clone() {
             scan_panel = scan_panel.child(
@@ -3057,7 +3126,7 @@ impl LimniumApp {
         if let Some(report) = self.space_snapshot_report.clone() {
             scan_panel = scan_panel.child(Self::section_label("SNAPSHOT TREE"));
             scan_panel = scan_panel.child(Self::render_live_sunburst(&report));
-            scan_panel = scan_panel.child(Self::render_space_scan_report(&report, cx));
+            scan_panel = scan_panel.child(Self::render_space_scan_report(&report, false, cx));
         }
         root = root.child(scan_panel);
 
@@ -13927,6 +13996,7 @@ impl LimniumApp {
                 )),
         );
         card = card.child(Self::hint(crate::quicklook::runtime_status().summary()));
+        card = card.child(Self::hint(crate::privilege::runtime_status().summary()));
         if let Some(bundle) = self.diag_panel.clone() {
             for line in crate::diagnostics_ui::summary_lines(&bundle) {
                 card = card.child(

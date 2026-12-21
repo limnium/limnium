@@ -15,7 +15,8 @@
 #   7. Sparkle.framework + LimniumSparkle.dylib embedded (checked when
 #      present; --require-sparkle makes their absence a failure), and
 #      LimniumNotify.dylib / LimniumStatus.dylib / LimniumQuickLook.dylib /
-#      LimniumTrash.dylib / LimniumKeychain.dylib embedded (always built by
+#      LimniumTrash.dylib / LimniumKeychain.dylib /
+#      LimniumPrivilege.dylib embedded (always built by
 #      package-macos-app.sh).
 #   8. Finder File Provider extension embedded at
 #      Contents/PlugIns/LimniumFileProvider.appex with a well-formed
@@ -374,6 +375,7 @@ STATUS_SHIM="${APP_PATH}/Contents/Frameworks/LimniumStatus.dylib"
 QUICKLOOK_SHIM="${APP_PATH}/Contents/Frameworks/LimniumQuickLook.dylib"
 TRASH_SHIM="${APP_PATH}/Contents/Frameworks/LimniumTrash.dylib"
 KEYCHAIN_SHIM="${APP_PATH}/Contents/Frameworks/LimniumKeychain.dylib"
+PRIVILEGE_SHIM="${APP_PATH}/Contents/Frameworks/LimniumPrivilege.dylib"
 if [[ -f "${NOTIFY_SHIM}" ]]; then
     pass "LimniumNotify.dylib embedded"
     if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
@@ -443,6 +445,24 @@ if [[ -f "${KEYCHAIN_SHIM}" ]]; then
     fi
 else
     fail "LimniumKeychain.dylib missing (Contents/Frameworks)"
+fi
+if [[ -f "${PRIVILEGE_SHIM}" ]]; then
+    pass "LimniumPrivilege.dylib embedded"
+    if otool -L "${PRIVILEGE_SHIM}" 2>/dev/null | grep -F "Security.framework" >/dev/null; then
+        pass "LimniumPrivilege.dylib links Security.framework"
+    else
+        fail "LimniumPrivilege.dylib does not link Security.framework"
+    fi
+    if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
+        privilege_archs="$(lipo -archs "${PRIVILEGE_SHIM}" 2>/dev/null || true)"
+        if [[ "${privilege_archs}" == *arm64* && "${privilege_archs}" == *x86_64* ]]; then
+            pass "LimniumPrivilege.dylib universal (${privilege_archs})"
+        else
+            fail "LimniumPrivilege.dylib is not universal: ${privilege_archs}"
+        fi
+    fi
+else
+    fail "LimniumPrivilege.dylib missing (Contents/Frameworks)"
 fi
 if [[ -d "${SPARKLE_FW}" ]]; then
     if [[ -f "${SPARKLE_FW}/Versions/Current/Sparkle" || -f "${SPARKLE_FW}/Sparkle" || -f "${SPARKLE_FW}/Versions/B/Sparkle" ]]; then

@@ -1000,7 +1000,7 @@ enum SpaceAction {
     /// hardlinks are accounted once). Permission-denied paths are
     /// reported with a deterministic `privilege_hint` (re-run with
     /// sudo/Administrator for protected locations; no escalation is
-    /// attempted automatically).
+    /// attempted automatically). The scan is read-only either way.
     Scan {
         /// Directory or volume root to scan.
         path: PathBuf,
@@ -1016,6 +1016,11 @@ enum SpaceAction {
         /// Maximum filesystem entries to visit (bounded scan).
         #[arg(long)]
         max_entries: Option<usize>,
+        /// Write the JSON scan report to FILE (atomic replace) in addition
+        /// to the normal output. Used by the app's opt-in privileged scan
+        /// (`--json-out` is the only way root-run helpers hand results back).
+        #[arg(long = "json-out", value_name = "FILE")]
+        json_out: Option<PathBuf>,
     },
     /// Snapshot history from the vault: per-snapshot growth and
     /// per-source totals.
@@ -4201,6 +4206,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 top,
                 max_depth,
                 max_entries,
+                json_out: _,
             } => Ok(Request::SpaceScan {
                 path: path.to_string_lossy().to_string(),
                 summary_depth: *summary_depth,
@@ -4947,6 +4953,21 @@ fn daemon_plan_out_file(cmd: &Cmd) -> Option<(PathBuf, bool)> {
     }
 }
 
+/// Where a daemon-replied live scan report should be written (`--json-out`)
+/// for `space scan`.
+fn daemon_space_scan_out_file(cmd: &Cmd) -> Option<PathBuf> {
+    match cmd {
+        Cmd::Space {
+            action:
+                SpaceAction::Scan {
+                    json_out: Some(out),
+                    ..
+                },
+        } => Some(out.clone()),
+        _ => None,
+    }
+}
+
 fn run_via_daemon(
     vault_dir: &Path,
     cmd: &Cmd,
@@ -4981,6 +5002,12 @@ fn run_via_daemon(
                     return std::process::ExitCode::FAILURE;
                 }
                 if let Err(error) = write_plan_file(&out, plan_value) {
+                    eprintln!("{}", error_line(&error.to_string()));
+                    return std::process::ExitCode::FAILURE;
+                }
+            }
+            if let Some(out) = daemon_space_scan_out_file(cmd) {
+                if let Err(error) = write_json_atomic(&out, &value) {
                     eprintln!("{}", error_line(&error.to_string()));
                     return std::process::ExitCode::FAILURE;
                 }
@@ -7791,9 +7818,15 @@ fn space_cmd(vault_dir: &Path, action: SpaceAction, identity: Option<&Path>) -> 
             top,
             max_depth,
             max_entries,
+            json_out,
         } => {
             let opts = scan_opts_from(summary_depth, top, max_depth, max_entries);
-            to_json(limnium_core::space::scan_directory(&path, &opts)?)
+            let report = limnium_core::space::scan_directory(&path, &opts)?;
+            let value = to_json(report)?;
+            if let Some(out) = json_out.as_deref() {
+                write_json_atomic(out, &value)?;
+            }
+            Ok(value)
         }
         SpaceAction::History { source, limit } => {
             with_existing_vault(vault_dir, false, identity, |vault| {

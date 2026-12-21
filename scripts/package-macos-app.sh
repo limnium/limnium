@@ -24,6 +24,8 @@
 #                                               packaging/macos/trash/LimniumTrash.m
 #   Contents/Frameworks/LimniumKeychain.dylib   OS keychain shim compiled from
 #                                               packaging/macos/keychain/LimniumKeychain.m
+#   Contents/Frameworks/LimniumPrivilege.dylib  Authorization Services shim compiled from
+#                                               packaging/macos/privilege/LimniumPrivilege.m
 #   Contents/PlugIns/LimniumFileProvider.appex  read-only Finder File Provider
 #                                               extension (NSFileProviderReplicatedExtension)
 #                                               compiled from
@@ -588,6 +590,38 @@ build_keychain_shim() {
 
 build_keychain_shim "${APP}"
 
+# Compile the Authorization Services shim used by the opt-in privileged
+# ("Scan as administrator…") space scan and embed it in Contents/Frameworks.
+# Loaded at runtime with dlopen() by limnium-app/src/privilege.rs; dev builds
+# keep working without it (the elevated scan action is unavailable).
+build_privilege_shim() {
+    local app="$1"
+    app="$(cd "${app}" && pwd)"
+    local src="${REPO_ROOT}/packaging/macos/privilege/LimniumPrivilege.m"
+    local dest="${app}/Contents/Frameworks/LimniumPrivilege.dylib"
+    if [[ ! -f "${src}" ]]; then
+        echo "error: missing privilege shim source: ${src}" >&2
+        exit 1
+    fi
+    if ! command -v "${XCODE_BIN:-xcrun}" >/dev/null 2>&1; then
+        echo "error: ${XCODE_BIN:-xcrun} is required to compile the privilege shim (${src}); install the Xcode command line tools" >&2
+        exit 1
+    fi
+    mkdir -p "${app}/Contents/Frameworks"
+    echo "=== Compiling privilege shim (${SHIM_ARCH_FLAGS[*]}) ==="
+    "${XCODE_BIN:-xcrun}" --sdk macosx clang -fobjc-arc -dynamiclib -Wall \
+        "${SHIM_ARCH_FLAGS[@]}" \
+        -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
+        -framework Foundation -framework Security \
+        -install_name "@rpath/LimniumPrivilege.dylib" \
+        "-Wl,-rpath,@loader_path" \
+        "-Wl,-rpath,@executable_path/../Frameworks" \
+        -o "${dest}" "${src}"
+    chmod 0755 "${dest}"
+    echo "  $(lipo -archs "${dest}")  Frameworks/LimniumPrivilege.dylib"
+}
+
+build_privilege_shim "${APP}"
 # Compile the read-only Finder File Provider extension
 # (NSFileProviderReplicatedExtension) as a non-UI appex under
 # Contents/PlugIns. No Xcode project is needed: clang links the
@@ -718,7 +752,7 @@ elif [[ -n "${SIGN_IDENTITY}" ]]; then
 else
     echo "=== Ad-hoc codesigning (Hardened Runtime; no Developer ID identity) ==="
     SIGN_ENTITLEMENTS="${ENTITLEMENTS}"
-    if [[ -n "${SPARKLE_FRAMEWORK}" || -f "${APP}/Contents/Frameworks/LimniumNotify.dylib" || -f "${APP}/Contents/Frameworks/LimniumStatus.dylib" || -f "${APP}/Contents/Frameworks/LimniumQuickLook.dylib" || -f "${APP}/Contents/Frameworks/LimniumTrash.dylib" || -f "${APP}/Contents/Frameworks/LimniumKeychain.dylib" ]]; then
+    if [[ -n "${SPARKLE_FRAMEWORK}" || -f "${APP}/Contents/Frameworks/LimniumNotify.dylib" || -f "${APP}/Contents/Frameworks/LimniumStatus.dylib" || -f "${APP}/Contents/Frameworks/LimniumQuickLook.dylib" || -f "${APP}/Contents/Frameworks/LimniumTrash.dylib" || -f "${APP}/Contents/Frameworks/LimniumKeychain.dylib" || -f "${APP}/Contents/Frameworks/LimniumPrivilege.dylib" ]]; then
         # Ad-hoc signatures carry no Team ID, so dyld's library validation
         # rejects loading the in-bundle shims/framework into the hardened
         # process ("mapping process and mapped file have different Team

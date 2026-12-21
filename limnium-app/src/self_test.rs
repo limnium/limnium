@@ -4,15 +4,17 @@
 //!
 //! The macOS build audits the `Limnium.app` bundle (Info.plist,
 //! resources, Sparkle, notification, menu-bar, Quick Look, Trash,
-//! keychain shims, and the embedded File Provider extension). Other
-//! platforms check the `limnium` and `limniumd` helpers next to the
-//! executable.
+//! keychain shims, the privilege shim, and the embedded File
+//! Provider extension). Other platforms check the `limnium` and
+//! `limniumd` helpers next to the executable.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[cfg(target_os = "macos")]
 use crate::notify::NOTIFY_SHIM_FILE;
+#[cfg(target_os = "macos")]
+use crate::privilege::PRIVILEGE_SHIM_FILE;
 #[cfg(target_os = "macos")]
 use crate::quicklook::QUICKLOOK_SHIM_FILE;
 #[cfg(target_os = "macos")]
@@ -120,6 +122,7 @@ fn check_bundle(contents: &Path, failures: &mut Vec<String>) {
     check_quicklook_shim(contents, failures);
     check_trash_shim(contents, failures);
     check_keychain_shim(contents, failures);
+    check_privilege_shim(contents, failures);
     check_file_provider(contents, failures);
 }
 
@@ -190,6 +193,20 @@ fn check_keychain_shim(contents: &Path, failures: &mut Vec<String>) {
     } else {
         failures.push(format!(
             "missing or empty Contents/Frameworks/{KEYCHAIN_SHIM_FILE}"
+        ));
+    }
+}
+
+/// The packaged app always embeds the Authorization Services shim used by
+/// the opt-in "Scan as administrator…" flow (#160).
+#[cfg(target_os = "macos")]
+fn check_privilege_shim(contents: &Path, failures: &mut Vec<String>) {
+    let shim = contents.join("Frameworks").join(PRIVILEGE_SHIM_FILE);
+    if shim.is_file() && std::fs::metadata(&shim).is_ok_and(|meta| meta.len() > 0) {
+        println!("ok: Frameworks/{PRIVILEGE_SHIM_FILE}");
+    } else {
+        failures.push(format!(
+            "missing or empty Contents/Frameworks/{PRIVILEGE_SHIM_FILE}"
         ));
     }
 }
@@ -478,6 +495,30 @@ mod tests {
         } else {
             assert_eq!(helper_file_name("limnium"), "limnium");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn privilege_shim_check_requires_a_nonempty_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-selftest-privilege-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        let frameworks = dir.join("Frameworks");
+        std::fs::create_dir_all(&frameworks).expect("test frameworks dir");
+
+        let mut failures = Vec::new();
+        super::check_privilege_shim(&dir, &mut failures);
+        assert_eq!(failures.len(), 1, "missing shim fails: {failures:?}");
+
+        std::fs::write(frameworks.join(super::PRIVILEGE_SHIM_FILE), b"stub").expect("stub shim");
+        let mut failures = Vec::new();
+        super::check_privilege_shim(&dir, &mut failures);
+        assert!(failures.is_empty(), "non-empty shim passes: {failures:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "macos")]

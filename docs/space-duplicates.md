@@ -62,7 +62,39 @@ limnium space libraries --home /Volumes/Lake/Users/lake
   paths (Unix `EACCES`/`EPERM`, Windows access denied). It is a
   deterministic message telling the user to re-run with elevated
   permissions (`sudo` on macOS/Linux, Run as Administrator on Windows);
-  Limnium never attempts privilege escalation or spawns helpers.
+  Limnium never escalates privileges implicitly — the opt-in privileged
+  scan flow below is the only elevated path.
+
+### Opt-in privileged scan (#160)
+
+`limnium space scan` stays unprivileged by default. When a scan reports
+permission-denied paths, an explicit elevated re-scan is available:
+
+- **macOS app:** the Live disk panel shows **Scan as administrator…** when
+  the live scan report has permission-denied errors (`report.errors` /
+  `privilege_hint`) and the bundled `LimniumPrivilege.dylib` shim is
+  available. Clicking it presents the standard macOS administrator
+  authorization dialog (Authorization Services `kAuthorizationRightExecute`),
+  then runs the bundled read-only helper
+  `Contents/Helpers/limnium space scan --json-out <temp file> … -- <path>`
+  with an explicit argv vector (no shell). The temp report is parsed and
+  deleted; the report is marked **ELEVATED SCAN — read-only** in app state
+  (`space_scan_elevated`) and UI. Cancelling the dialog, or a
+  missing/unavailable shim, shows a toast and keeps the previous results.
+  Credentials are never logged or persisted (a fresh AuthorizationRef per
+  call, freed with `kAuthorizationFlagDestroyRights`); no scan mutates the
+  vault or live files.
+- **macOS/Linux CLI:** run `sudo limnium space scan <path>` (macOS packaged
+  app helper: `Contents/Helpers/limnium space scan <path>`). The scan is
+  still read-only; Limnium never elevates on its own.
+- **Windows:** run `limnium space scan <path>` from an Administrator
+  terminal (Run as administrator). There is no in-app elevation flow.
+
+`--json-out <FILE>` writes the same JSON report to a file (atomic replace)
+in addition to stdout, in both direct and `--daemon` modes; the macOS
+elevated helper uses it to hand the report back. Elevated results are
+clearly marked as scanned with elevated privileges; the normal unprivileged
+`space scan` behavior is unchanged.
 
 `limnium space history` reads the snapshot catalog (no manifests): each
 row carries `delta_logical_bytes` and `delta_files` against the previous
