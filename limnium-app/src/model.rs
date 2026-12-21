@@ -3311,6 +3311,31 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_info_carries_recorded_source_from_daemon_reply() {
+        let reply = serde_json::json!([{
+            "seq": 7,
+            "root": "abc",
+            "created_ms": 1_765_500_000_000u64,
+            "tag": "docs",
+            "source": "/Users/lake/Documents",
+            "manifest": "00000007-abc.lim",
+            "new_slabs": 2,
+            "new_drops": 3,
+            "logical_bytes": 100,
+            "regular_files": 4,
+            "duration_ms": 5
+        }]);
+        let snapshots: Vec<SnapshotInfo> = serde_json::from_value(reply).expect("snapshots reply");
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].seq, 7);
+        assert_eq!(snapshots[0].source, "/Users/lake/Documents");
+        assert!(MockClient
+            .snapshots()
+            .iter()
+            .all(|snapshot| !snapshot.source.is_empty()));
+    }
+
+    #[test]
     fn schedule_info_maps_daemon_config() {
         let cfg: DaemonConfig = serde_json::from_str(
             r#"{

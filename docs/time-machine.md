@@ -197,7 +197,14 @@ and GPUI app:
   `--overwrite`, subtree/path selection, and `--fidelity strict`;
   `limnium sync --from A --to B --delete` applies version deltas onto an
   existing restored tree without rewriting unchanged files (untracked
-  destination files are never touched).
+  destination files are never touched). In the GUI, **Restore to original
+  location** sets the restore root to the snapshot's recorded `source`
+  directory (absolute, no `..`; every selected target validated inside the
+  root), still going through the cost-preview/conflict confirmation sheet;
+  invalid/unsafe sources fall back to the default restore root with an
+  error message. GPUI 0.2.2 cannot initiate cross-app drags, so the button
+  action is the shipped path; Finder drag-out comes via the File Provider
+  extension (#161).
 
 ## Bootable recovery orchestration
 
