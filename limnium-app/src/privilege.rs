@@ -41,6 +41,7 @@ pub const ELEVATE_SCAN_HINT: &str =
      read-only limnium helper, and keeps nothing afterward. Credentials are never stored.";
 
 /// Shim result code for a user-cancelled authorization prompt.
+#[cfg(target_os = "macos")]
 const PRIVILEGE_CANCELLED_CODE: i32 = -2;
 
 /// Live state of the privilege runtime.
