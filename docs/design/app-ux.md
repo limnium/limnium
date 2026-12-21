@@ -174,12 +174,17 @@ ranked hit path, matched fields, change type, size/delta, source, and the
 snapshot ids/times holding each version run. Selecting a result loads its
 content-aware version history (`Request::PathHistory`, CLI `limnium
 versions <path> --history`) with per-version **Restore…** (jumps to the
-Restore browser with snapshot and row preselected), **Compare previous**
-(`Request::Diff`, CLI `limnium diff`), **Reveal in Finder**
-(`cx.reveal_path`), and **Open** (`cx.open_with_system`); the last two
-first restore that single version to a deterministic preview copy under
+Restore browser with snapshot and row preselected), **Restore to original
+location** (only when the snapshot's source is a usable absolute path:
+preselects the row, adopts the validated source root, and opens the
+confirmation sheet), **Compare previous** (`Request::Diff`, CLI
+`limnium diff`), **Reveal in Finder** (`cx.reveal_path`), and **Open**
+(`cx.open_with_system`); the last two first restore that single version to
+a deterministic preview copy under
 `~/Limnium Restore/preview/snapshot-<seq>/…` (never a write into the
-vault). **Show in Timeline** preselects the path for the per-file chart.
+vault). The Timeline's selected-snapshot and selected-version panels offer
+the same **Restore to original location** action. **Show in Timeline**
+preselects the path for the per-file chart.
 `⌘F`/`Ctrl+F` focuses the search box, `Enter` runs the search, and `Esc`
 clears the form, results, and detail. Offline sample data never fabricates
 search results or history — the panel states that `limniumd` is needed.
@@ -324,10 +329,28 @@ Browse any snapshot like Finder (#26 screen 4).
   `~/Limnium Restore/snapshot-<seq>`; **Choose Folder…** opens the native
   folder picker, and a **Manual path** field accepts a typed destination
   (`~/` expanded) with **Reset to default** restoring the deterministic
-  root. The sheet's **IF A FILE ALREADY EXISTS** control defaults to
-  *Skip existing files* and offers *Overwrite existing files*; the choice
-  is forwarded as `VaultClient::restore(.., overwrite)` / `Request::Restore
-  { overwrite }` (CLI twin: `limnium restore --to <dest> [--overwrite]`).
+  root. When the selected snapshot records an absolute, traversal-free
+  source path, **Restore to original location** (also offered in the
+  cost-preview sheet's DESTINATION block) adopts that source directory as
+  the restore root; the destination bar and confirmation sheet label it
+  `original location: <path>` and warn when the source folder no longer
+  exists (the vault restore recreates directories as needed). Path safety
+  is pure and tested (`limnium-app/src/plan.rs`): the source must be
+  absolute with no `..` components and every selected target
+  `<root>/<path>` must normalize inside the root; an invalid or unsafe
+  source falls back to the default restore root with an error message, and
+  `execute_restore` refuses any escaping target. The sheet's **IF A FILE
+  ALREADY EXISTS** control defaults to *Skip existing files* and offers
+  *Overwrite existing files*; the choice is forwarded as
+  `VaultClient::restore(.., overwrite)` / `Request::Restore { overwrite }`
+  (CLI twin: `limnium restore --to <dest> [--overwrite]`). The
+  confirmation sheet shows the resolved destination path and the first
+  landing paths before anything runs.
+- **Drag-and-drop (#162)**: GPUI 0.2.2 has no cross-app drag-out API
+  (only in-window `on_drag` / `on_drop` and inbound `FileDropEvent`), so
+  the shipped GUI path is the explicit button action above; no fake drag
+  affordance is shown. Finder drag-out of restored files belongs to the
+  File Provider extension (#161, separate PR).
 - Progress (P6): per-slab fetch + BLAKE3 verify counts; failures
   surface with the slab id and a repair suggestion (#6 EC).
 
@@ -628,7 +651,12 @@ panel API. The app therefore:
   those require a separately entitled, sandboxed, notarized extension
   bundle and remain the documented platform roadmap item (strictly
   read-only, local-only, content indexing off unless explicitly enabled
-  with the same secret exclusions as `limnium find --content`).
+  with the same secret exclusions as `limnium find --content`). Finder
+  drag-out of restored files and drag-and-drop restore therefore ship as
+  the explicit **Restore to original location** button/menu action (#162);
+  GPUI 0.2.2 cannot initiate cross-app drags (it only exposes in-window
+  `on_drag`/`on_drop` and inbound `FileDropEvent`), and the File Provider
+  extension (#161, separate PR) is the path for Finder drag-out.
 
 ### 6.3 Contrast (WCAG AA ≥ 4.5:1 for text)
 
@@ -809,6 +837,31 @@ workflow).
   error tests. `scripts/i18n-status.sh --strict` is the coverage/status
   gate.
 
+### 6.9 Restore to original location and drag-and-drop (#162)
+
+- [x] Restore destination bar offers **Restore to original location** only
+  when the selected snapshot's recorded `source` is a usable absolute
+  path; clicking adopts the source directory as the restore root and
+  labels it `original location: <path>` (also shown in the cost-preview
+  confirmation sheet, which still gates every restore with Skip/Overwrite
+  and resolved destination paths).
+- [x] Pure path-safety helpers (`limnium-app/src/plan.rs`): the source
+  must be absolute with no `..` components; every selected target
+  `<root>/<path>` must normalize inside the root; invalid or unsafe
+  sources fall back to the default restore root with an error message;
+  `execute_restore` refuses escaping targets.
+- [x] Missing source folders warn that the restore recreates the
+  directory (the vault restore creates directories as needed).
+- [x] Version-history rows and Timeline selected snapshot/version panels
+  offer the same original-location action (preselects the row, adopts the
+  validated source root, opens the confirmation sheet).
+- [x] Drag-and-drop: GPUI 0.2.2 cannot initiate cross-app drags
+  (`on_drag`/`on_drop` are in-window; `FileDropEvent` is inbound only);
+  shipped as the explicit button/menu action first. Finder drag-out comes
+  via the File Provider extension (#161, separate PR).
+- [x] Tests: destination resolution and path safety (`plan`), snapshot
+  `source` parsing from the daemon reply (`model`).
+
 ## 7. CLI parity table (feature-parity law)
 
 | GUI surface | CLI |
@@ -826,7 +879,9 @@ workflow).
 | Review live duplicates & similarity scan | `limnium duplicates scan …` (`Request::DuplicatesScan`; `--daemon duplicates scan`): paths/snapshots, min/max size, extensions, Jaccard, perceptual toggle, max-files, only-exact |
 | Review exact-only cleanup plan | `limnium duplicates cleanup --path <dir> --policy <newest-wins\|largest-wins> --out plan.json` (same `select_exact_cleanup`; GUI uses the same exact-only plan request and confirmation gate) |
 | Restore browser rows | `limnium ls <seq> [--path P]` (same `RestoreListing` data) |
-| Restore selected rows + cost preview | `limnium restore <seq> --path <P> --to <dest>` (prints the projected retrieval cost before restoring; GUI destination defaults to `~/Limnium Restore/snapshot-<seq>` and is selectable via the native picker or manual path; Skip/Overwrite maps to `--overwrite`; multiple selected rows = one `--path` restore each into the same root) |
+| Restore selected rows + cost preview | `limnium restore <seq> --path <P> --to <dest>` (prints the projected retrieval cost before restoring; GUI destination defaults to `~/Limnium Restore/snapshot-<seq>` and is selectable via the native picker or manual path; "Restore to original location" sets the root to the snapshot's validated absolute, traversal-free `source` directory, i.e. `--to <source root>`; Skip/Overwrite maps to `--overwrite`; multiple selected rows = one `--path` restore each into the same root) |
+| Restore to original location (#162) | app-local destination choice + confirmation sheet; CLI twin `limnium restore <seq> --path <P> --to <source root>`; unsafe/relative sources fall back to the default root with an error message |
+| Drag-and-drop restore (#162) | not available in GPUI 0.2.2 (no cross-app drag-out API); shipped as button/menu actions above; Finder drag-out via File Provider extension (#161) |
 | Consolidate stages | `limnium consolidate init/import/--analyze/--reconstruct/--merge` |
 | Apply / undo | `limnium sync`, restore of the pre-apply snapshot |
 | Costs & audit | `limnium vault cost`, `limnium audit history` |

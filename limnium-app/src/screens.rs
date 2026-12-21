@@ -32,8 +32,9 @@ use crate::onboarding::{
     OnboardingStep, VaultProbe,
 };
 use crate::plan::{
-    edit_path_input, normalize_restore_destination, resolve_restore_root, restore_selection,
-    PathInputEdit, RestoreConflict, RestoreSelection,
+    edit_path_input, normalize_restore_destination, original_location_warning,
+    original_restore_root, original_source_root, resolve_restore_root, restore_selection,
+    safe_restore_destination, PathInputEdit, RestoreConflict, RestoreSelection,
 };
 use crate::prefs::AppPrefs;
 use crate::search_ui::{SearchField, SearchForm};
@@ -167,6 +168,9 @@ pub struct LimniumApp {
     restore_dest: Option<PathBuf>,
     restore_dest_input: String,
     restore_dest_focus: FocusHandle,
+    /// Error from an invalid/unsafe "Restore to original location"
+    /// attempt; the destination fell back to the deterministic default.
+    restore_dest_error: Option<String>,
     /// Conflict handling forwarded as `VaultClient::restore(.., overwrite)`.
     restore_conflict: RestoreConflict,
     source_input: String,
@@ -371,6 +375,7 @@ impl LimniumApp {
             restore_dest: None,
             restore_dest_input: String::new(),
             restore_dest_focus,
+            restore_dest_error: None,
             restore_conflict: RestoreConflict::default(),
             source_input: String::new(),
             source_focus,
@@ -1483,7 +1488,67 @@ impl LimniumApp {
         self.restore_selected.insert(index);
         self.restore_sheet = false;
         self.restore_conflict = RestoreConflict::Skip;
+        self.restore_dest_error = None;
         true
+    }
+
+    /// Validate snapshot `seq`'s recorded `source` plus the current
+    /// restore selection and adopt the source directory as the restore
+    /// root ("Restore to original location", #162). On an invalid or
+    /// unsafe source/target the destination falls back to the
+    /// deterministic default root and an error message is recorded.
+    fn adopt_original_restore_root(&mut self, seq: u64, source: &str) -> bool {
+        let listing = self.client.restore_listing(seq);
+        let plan = restore_selection(&listing, &self.restore_selected);
+        match original_restore_root(source, &plan) {
+            Ok(root) => {
+                self.restore_dest = Some(root);
+                self.restore_dest_input.clear();
+                self.restore_dest_error = None;
+                true
+            }
+            Err(error) => {
+                let message = format!("{error} — using the default restore folder");
+                self.restore_dest = None;
+                self.restore_dest_input.clear();
+                self.restore_dest_error = Some(message.clone());
+                self.toast = Some(message.into());
+                false
+            }
+        }
+    }
+
+    /// "Restore to original location" from the destination panel/sheet:
+    /// look up snapshot `seq`'s recorded source and adopt it when usable.
+    fn use_original_restore_destination(&mut self, seq: u64) -> bool {
+        let snapshots = self.client.snapshots();
+        let Some(source) = snapshots
+            .iter()
+            .find(|snapshot| snapshot.seq == seq)
+            .map(|snapshot| snapshot.source.clone())
+        else {
+            self.restore_dest = None;
+            let message = format!(
+                "snapshot #{seq} has no recorded source path — using the default restore folder"
+            );
+            self.restore_dest_error = Some(message.clone());
+            self.toast = Some(message.into());
+            return false;
+        };
+        self.adopt_original_restore_root(seq, &source)
+    }
+
+    /// Restore one version straight to its original location: preselect
+    /// the row in the Restore browser, validate and adopt the snapshot's
+    /// original source root, and open the confirmation sheet (#162).
+    fn prepare_original_restore(&mut self, seq: u64, path: &str, source: &str) -> bool {
+        if !self.preselect_restore_path(seq, path) {
+            self.toast = Some(format!("{path} was not found in snapshot #{seq}").into());
+            return false;
+        }
+        let ok = self.adopt_original_restore_root(seq, source);
+        self.restore_sheet = ok;
+        ok
     }
 
     fn jump_to_timeline_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -6891,6 +6956,9 @@ impl LimniumApp {
         let path_restore = path.to_string();
         let path_reveal = path.to_string();
         let path_open = path.to_string();
+        let path_original = path.to_string();
+        let original_source = version.source.clone();
+        let original_ok = original_source_root(&original_source).is_ok();
         let mut actions = div()
             .flex()
             .flex_wrap()
@@ -6911,7 +6979,22 @@ impl LimniumApp {
                     }
                     cx.notify();
                 },
-            ))
+            ));
+        if original_ok {
+            actions = actions.child(Self::button(
+                cx,
+                SharedString::from(format!("search-restore-original-{index}")),
+                "Restore to original location",
+                MUTED,
+                FG,
+                move |this, _, window, cx| {
+                    this.prepare_original_restore(seq, &path_original, &original_source);
+                    this.navigate(Screen::Restore, window);
+                    cx.notify();
+                },
+            ));
+        }
+        actions = actions
             .child(Self::button(
                 cx,
                 SharedString::from(format!("search-reveal-{index}")),
@@ -7713,6 +7796,30 @@ impl LimniumApp {
                                 .child(Self::detail_stat("SNAPSHOT", format!("#{}", v.seq), FG)),
                         )
                         .child(Self::hint("carried forward where Δ = 0".to_string()));
+                    let snapshot_source = self
+                        .client
+                        .snapshots()
+                        .into_iter()
+                        .find(|snapshot| snapshot.seq == v.seq)
+                        .map(|snapshot| snapshot.source);
+                    if let Some(source) =
+                        snapshot_source.filter(|source| original_source_root(source).is_ok())
+                    {
+                        let seq = v.seq;
+                        let path_original = path.to_string();
+                        panel = panel.child(div().flex().gap_2().mt_2().child(Self::button(
+                            cx,
+                            "tl-version-original",
+                            "Restore to original location",
+                            MUTED,
+                            FG,
+                            move |this, _, window, cx| {
+                                this.prepare_original_restore(seq, &path_original, &source);
+                                this.navigate(Screen::Restore, window);
+                                cx.notify();
+                            },
+                        )));
+                    }
                 }
                 (Some(path), None) => {
                     let name = path.rsplit('/').next().unwrap_or(path);
@@ -7735,6 +7842,7 @@ impl LimniumApp {
         let snapshots = self.client.snapshots();
         let selected = self.tl_selected.and_then(|i| snapshots.get(i).cloned());
         let selected_seq = selected.as_ref().map(|s| s.seq);
+        let selected_source = selected.as_ref().map(|s| s.source.clone());
         let mut card = Self::panel("Selected snapshot");
         match selected {
             Some(s) => {
@@ -7781,9 +7889,13 @@ impl LimniumApp {
             }
         }
         if self.tl_selected.is_some() {
-            card = card.child(
+            let original_ok = selected_source
+                .as_deref()
+                .is_some_and(|source| original_source_root(source).is_ok());
+            let mut restore_actions =
                 div()
                     .flex()
+                    .items_center()
                     .gap_2()
                     .mt_2()
                     .child(Self::button(
@@ -7796,22 +7908,44 @@ impl LimniumApp {
                             this.restore_snapshot = selected_seq;
                             this.restore_selected.clear();
                             this.restore_sheet = false;
+                            this.restore_dest_error = None;
                             this.navigate(Screen::Restore, window);
                             cx.notify();
                         },
-                    ))
-                    .child(Self::button(
-                        cx,
-                        "tl-browse",
-                        self.text(i18n_keys::ACTION_BROWSE),
-                        MUTED,
-                        FG,
-                        |this, _, window, cx| {
-                            this.navigate(Screen::Explorer, window);
-                            cx.notify();
-                        },
-                    )),
-            );
+                    ));
+            if original_ok {
+                let original_source = selected_source.clone().unwrap_or_default();
+                restore_actions = restore_actions.child(Self::button(
+                    cx,
+                    "tl-restore-original",
+                    "Restore to original location",
+                    MUTED,
+                    FG,
+                    move |this, _, window, cx| {
+                        let Some(seq) = selected_seq else {
+                            return;
+                        };
+                        this.restore_snapshot = Some(seq);
+                        this.restore_selected.clear();
+                        this.restore_sheet = false;
+                        this.adopt_original_restore_root(seq, &original_source);
+                        this.navigate(Screen::Restore, window);
+                        cx.notify();
+                    },
+                ));
+            }
+            restore_actions = restore_actions.child(Self::button(
+                cx,
+                "tl-browse",
+                self.text(i18n_keys::ACTION_BROWSE),
+                MUTED,
+                FG,
+                |this, _, window, cx| {
+                    this.navigate(Screen::Explorer, window);
+                    cx.notify();
+                },
+            ));
+            card = card.child(restore_actions);
         }
         card
     }
@@ -8289,6 +8423,11 @@ impl LimniumApp {
         let listing = self.client.restore_listing(snap_id);
         let plan = restore_selection(&listing, &self.restore_selected);
         let dest_root = self.restore_root(snap_id);
+        let original_root = snapshots
+            .iter()
+            .find(|snapshot| snapshot.seq == snap_id)
+            .and_then(|snapshot| original_source_root(&snapshot.source).ok());
+        let dest_is_original = original_root.as_deref() == Some(dest_root.as_path());
 
         let mut root = div().flex().flex_col().gap_4();
         root = root.child(
@@ -8330,7 +8469,13 @@ impl LimniumApp {
                 ),
         );
         let rows = self.restore_rows(&listing, cx);
-        root = root.child(self.restore_destination_panel(&dest_root, cx));
+        root = root.child(self.restore_destination_panel(
+            snap_id,
+            &dest_root,
+            original_root.as_deref(),
+            dest_is_original,
+            cx,
+        ));
         let table = div()
             .flex()
             .flex_col()
@@ -8429,6 +8574,7 @@ impl LimniumApp {
         if self.restore_sheet {
             let costs = self.client.costs();
             let conflict = self.restore_conflict;
+            let dest_error = self.restore_dest_error.clone();
             root = root.child(Self::render_cost_sheet(
                 &plan,
                 &dest_root,
@@ -8437,6 +8583,9 @@ impl LimniumApp {
                 &costs.cold_restore_time,
                 snap_id,
                 self.locale,
+                original_root.is_some(),
+                dest_is_original,
+                dest_error,
                 cx,
             ));
         }
@@ -8452,9 +8601,18 @@ impl LimniumApp {
 
     /// Restore destination bar: shows the effective root, offers the native
     /// folder picker (GPUI `prompt_for_paths`), a reset to the deterministic
-    /// default, and a manual path fallback that stays fully typable.
+    /// default, an explicit "Restore to original location" choice when the
+    /// snapshot's recorded source is usable (#162), and a manual path
+    /// fallback that stays fully typable.
     #[allow(clippy::too_many_lines)]
-    fn restore_destination_panel(&mut self, dest_root: &Path, cx: &mut Context<Self>) -> Div {
+    fn restore_destination_panel(
+        &mut self,
+        seq: u64,
+        dest_root: &Path,
+        original_root: Option<&Path>,
+        dest_is_original: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let custom = self.restore_dest.is_some();
         let focus = self.restore_dest_focus.clone();
         let focus_click = focus.clone();
@@ -8498,6 +8656,19 @@ impl LimniumApp {
                 Self::pick_restore_destination(cx, this.locale);
             },
         ));
+        if original_root.is_some() && !dest_is_original {
+            actions = actions.child(Self::button(
+                cx,
+                "restore-dest-original",
+                "Restore to original location",
+                MUTED,
+                FG,
+                move |this, _, _, cx| {
+                    this.use_original_restore_destination(seq);
+                    cx.notify();
+                },
+            ));
+        }
         if custom {
             actions = actions.child(Self::button(
                 cx,
@@ -8507,10 +8678,16 @@ impl LimniumApp {
                 FG,
                 |this, _, _, cx| {
                     this.restore_dest = None;
+                    this.restore_dest_error = None;
                     cx.notify();
                 },
             ));
         }
+        let dest_label = if dest_is_original {
+            format!("original location: {}", dest_root.display())
+        } else {
+            dest_root.display().to_string()
+        };
         let top = div()
             .flex()
             .items_center()
@@ -8528,9 +8705,11 @@ impl LimniumApp {
                         div()
                             .text_size(px(12.5))
                             .text_color(FG_SOFT)
-                            .child(dest_root.display().to_string()),
+                            .child(dest_label),
                     )
-                    .child(if custom {
+                    .child(if dest_is_original {
+                        Self::chip("original location", OK)
+                    } else if custom {
                         Self::chip("custom", ACCENT)
                     } else {
                         Self::chip("default", FG_MUTED)
@@ -8559,7 +8738,7 @@ impl LimniumApp {
                     cx.notify();
                 },
             ));
-        div()
+        let mut panel = div()
             .flex()
             .flex_col()
             .gap_3()
@@ -8571,7 +8750,17 @@ impl LimniumApp {
             .border_color(BORDER)
             .shadow_sm()
             .child(top)
-            .child(manual)
+            .child(manual);
+        if dest_is_original {
+            let warning = original_location_warning(dest_root, dest_root.exists());
+            if let Some(warning) = warning {
+                panel = panel.child(div().text_size(px(11.5)).text_color(WARN).child(warning));
+            }
+        }
+        if let Some(error) = self.restore_dest_error.clone() {
+            panel = panel.child(div().text_size(px(11.5)).text_color(DANGER).child(error));
+        }
+        panel
     }
 
     /// Native folder picker for the restore destination. The GPUI modal
@@ -8589,6 +8778,7 @@ impl LimniumApp {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = this.update(cx, |this, cx| {
                         this.restore_dest = Some(path);
+                        this.restore_dest_error = None;
                         cx.notify();
                     });
                 }
@@ -8615,6 +8805,7 @@ impl LimniumApp {
         };
         self.restore_dest = Some(path);
         self.restore_dest_input.clear();
+        self.restore_dest_error = None;
     }
 
     fn on_restore_dest_key(
@@ -8681,6 +8872,7 @@ impl LimniumApp {
                         this.restore_snapshot = Some(seq);
                         this.restore_selected.clear();
                         this.restore_sheet = false;
+                        this.restore_dest_error = None;
                         cx.notify();
                     }))
                     .child(format!("snapshot #{seq}")),
@@ -8860,6 +9052,9 @@ impl LimniumApp {
         cold_restore_time: &str,
         seq: u64,
         locale: Locale,
+        original_available: bool,
+        dest_is_original: bool,
+        dest_error: Option<String>,
         cx: &mut Context<Self>,
     ) -> Div {
         let cold_bytes = plan.cold_bytes;
@@ -8869,6 +9064,75 @@ impl LimniumApp {
         let dest = dest_root.to_path_buf();
         let landing = plan.destinations(dest_root);
         let overwrite = conflict.overwrite();
+        let dest_label = if dest_is_original {
+            format!("original location: {}", dest.display())
+        } else {
+            dest.display().to_string()
+        };
+        let mut dest_block = div()
+            .rounded_lg()
+            .px_4()
+            .py_3()
+            .bg(MUTED)
+            .border_1()
+            .border_color(BORDER)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(FG_FAINT)
+                    .child("DESTINATION"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(FG_SOFT)
+                    .child(dest_label),
+            );
+        if dest_is_original {
+            let warning = original_location_warning(&dest, dest.exists());
+            if let Some(warning) = warning {
+                dest_block =
+                    dest_block.child(div().text_size(px(11.)).text_color(WARN).child(warning));
+            }
+        }
+        if let Some(error) = dest_error {
+            dest_block = dest_block.child(div().text_size(px(11.)).text_color(DANGER).child(error));
+        }
+        let mut landing_paths = div().flex().flex_col().gap_1();
+        for path in landing.iter().take(3) {
+            landing_paths = landing_paths.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(FG_MUTED)
+                    .child(format!("→ {}", path.display())),
+            );
+        }
+        if landing.len() > 3 {
+            landing_paths = landing_paths.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(FG_MUTED)
+                    .child(format!("+{} more target(s)", landing.len() - 3)),
+            );
+        }
+        dest_block = dest_block.child(landing_paths);
+        if original_available && !dest_is_original {
+            dest_block = dest_block.child(Self::button(
+                cx,
+                "sheet-restore-original",
+                "Restore to original location",
+                MUTED,
+                FG,
+                move |this, _, _, cx| {
+                    this.use_original_restore_destination(seq);
+                    cx.notify();
+                },
+            ));
+        }
         div()
             .absolute()
             .inset_0()
@@ -9013,50 +9277,7 @@ impl LimniumApp {
                                     .child(conflict.detail()),
                             ),
                     )
-                    .child(
-                        div()
-                            .rounded_lg()
-                            .px_4()
-                            .py_3()
-                            .bg(MUTED)
-                            .border_1()
-                            .border_color(BORDER)
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(FG_FAINT)
-                                    .child("DESTINATION"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(FG_SOFT)
-                                    .child(dest.display().to_string()),
-                            )
-                            .child({
-                                let mut paths = div().flex().flex_col().gap_1();
-                                for path in landing.iter().take(3) {
-                                    paths = paths.child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(FG_MUTED)
-                                            .child(format!("→ {}", path.display())),
-                                    );
-                                }
-                                if landing.len() > 3 {
-                                    paths = paths.child(
-                                        div().text_size(px(11.)).text_color(FG_MUTED).child(
-                                            format!("+{} more target(s)", landing.len() - 3),
-                                        ),
-                                    );
-                                }
-                                paths
-                            }),
-                    )
+                    .child(dest_block)
                     .child(
                         div()
                             .flex()
@@ -9158,9 +9379,19 @@ impl LimniumApp {
         if targets.is_empty() {
             return "Nothing selected to restore".to_string();
         }
-        let mut messages = Vec::new();
+        let mut destinations = Vec::with_capacity(targets.len());
         for target in targets {
-            let to = target.destination(dest_root);
+            let Some(to) = safe_restore_destination(dest_root, target) else {
+                return format!(
+                    "Refused to restore {} — its path escapes {}",
+                    target.path,
+                    dest_root.display()
+                );
+            };
+            destinations.push((target, to));
+        }
+        let mut messages = Vec::new();
+        for (target, to) in destinations {
             match self.client.restore(seq, Some(&target.path), &to, overwrite) {
                 Some(message) => messages.push(message),
                 None => {

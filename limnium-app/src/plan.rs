@@ -2,7 +2,7 @@
 //! GPUI app — no GPUI types, so it is unit-testable without a window.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::model::{NodeKind, RestoreListing, RestoreRow};
 
@@ -180,6 +180,122 @@ pub fn normalize_restore_destination(input: &str, home: Option<&Path>) -> Option
         return None;
     }
     Some(PathBuf::from(crate::model::expand_home(trimmed, home)))
+}
+
+/// Why a snapshot's recorded source cannot be used as its original
+/// restore location (#162).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OriginalLocationError {
+    /// The recorded `source` is empty or not an absolute path.
+    NotAbsolute(String),
+    /// The recorded `source` contains a `..` component.
+    SourceTraversal(String),
+    /// A selected target path is absolute, empty, or contains `..`, so
+    /// its destination would leave the original source root.
+    UnsafeTarget(String),
+}
+
+impl std::fmt::Display for OriginalLocationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAbsolute(source) => {
+                write!(f, "snapshot source is not an absolute path: {source}")
+            }
+            Self::SourceTraversal(source) => {
+                write!(
+                    f,
+                    "snapshot source contains a traversal component: {source}"
+                )
+            }
+            Self::UnsafeTarget(target) => {
+                write!(
+                    f,
+                    "restore target escapes the original source root: {target}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for OriginalLocationError {}
+
+/// Validate a snapshot's recorded `source` as its original restore root:
+/// absolute only, no `..` components.
+pub fn original_source_root(source: &str) -> Result<PathBuf, OriginalLocationError> {
+    if source.trim().is_empty() {
+        return Err(OriginalLocationError::NotAbsolute(source.to_string()));
+    }
+    let path = Path::new(source);
+    if !path.is_absolute() {
+        return Err(OriginalLocationError::NotAbsolute(source.to_string()));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(OriginalLocationError::SourceTraversal(source.to_string()));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Resolve one snapshot-relative target path under `root`, refusing
+/// absolute paths, empty paths, and `..` traversal. The returned path is
+/// guaranteed to stay inside `root`.
+pub fn safe_target_path(root: &Path, target: &str) -> Option<PathBuf> {
+    if target.trim().is_empty() {
+        return None;
+    }
+    let mut out = root.to_path_buf();
+    let mut saw_component = false;
+    for component in Path::new(target).components() {
+        match component {
+            Component::Normal(part) => {
+                out.push(part);
+                saw_component = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (saw_component && out.starts_with(root)).then_some(out)
+}
+
+/// Validate that restoring `target` under `root` stays inside `root`;
+/// returns the `to` directory passed to `Request::Restore` when safe.
+pub fn safe_restore_destination(root: &Path, target: &RestoreTarget) -> Option<PathBuf> {
+    let full = safe_target_path(root, &target.path)?;
+    let dest = target.destination(root);
+    (full.starts_with(root) && dest.starts_with(root)).then_some(dest)
+}
+
+/// Resolve the restore root for "Restore to original location" (#162):
+/// the snapshot's absolute, traversal-free `source`, validated so every
+/// selected target lands inside it.
+pub fn original_restore_root(
+    source: &str,
+    selection: &RestoreSelection,
+) -> Result<PathBuf, OriginalLocationError> {
+    let root = original_source_root(source)?;
+    for target in &selection.targets {
+        if safe_restore_destination(&root, target).is_none() {
+            return Err(OriginalLocationError::UnsafeTarget(target.path.clone()));
+        }
+    }
+    Ok(root)
+}
+
+/// Warning shown when the original source folder no longer exists on
+/// disk. The vault restore creates directories as needed, so the restore
+/// still succeeds — the warning keeps the user from being surprised.
+pub fn original_location_warning(root: &Path, exists: bool) -> Option<String> {
+    if exists {
+        None
+    } else {
+        Some(format!(
+            "original folder {} no longer exists — the restore recreates it",
+            root.display()
+        ))
+    }
 }
 
 /// One edit step of the minimal path text field (Settings → Add
@@ -445,5 +561,175 @@ mod tests {
         );
         assert_eq!(normalize_restore_destination("", Some(home)), None);
         assert_eq!(normalize_restore_destination("   \t ", Some(home)), None);
+    }
+
+    #[test]
+    fn original_source_root_requires_absolute_traversal_free_paths() {
+        assert_eq!(
+            original_source_root("/Users/lake/Documents"),
+            Ok(PathBuf::from("/Users/lake/Documents"))
+        );
+        assert_eq!(
+            original_source_root("/Users/lake/Documents/"),
+            Ok(PathBuf::from("/Users/lake/Documents/"))
+        );
+        for bad in ["", "   ", "~/Documents", "Documents", "./Documents"] {
+            assert_eq!(
+                original_source_root(bad),
+                Err(OriginalLocationError::NotAbsolute(bad.to_string())),
+                "relative or empty sources are refused: {bad:?}"
+            );
+        }
+        assert_eq!(
+            original_source_root("/Users/lake/../etc"),
+            Err(OriginalLocationError::SourceTraversal(
+                "/Users/lake/../etc".to_string()
+            ))
+        );
+        assert_eq!(
+            original_source_root("/Users/lake/./Documents"),
+            Ok(PathBuf::from("/Users/lake/./Documents"))
+        );
+    }
+
+    #[test]
+    fn safe_target_path_rejects_absolute_and_traversal_targets() {
+        let root = Path::new("/Users/lake/Documents");
+        assert_eq!(safe_target_path(root, "a.txt"), Some(root.join("a.txt")));
+        assert_eq!(
+            safe_target_path(root, "Work/thesis.ch"),
+            Some(root.join("Work/thesis.ch"))
+        );
+        assert_eq!(
+            safe_target_path(root, "./Work/./thesis.ch"),
+            Some(root.join("Work/thesis.ch"))
+        );
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../outside.txt",
+            "Work/../../outside.txt",
+            "/etc/passwd",
+            "/Users/lake/Documents/a.txt",
+        ] {
+            assert_eq!(
+                safe_target_path(root, bad),
+                None,
+                "unsafe target path is refused: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn original_restore_root_validates_source_and_every_selected_target() {
+        let listing = listing();
+        let selection = restore_selection(&listing, &select(&[0, 5]));
+        let root = original_restore_root("/Users/lake/Documents", &selection)
+            .expect("valid original source root");
+        assert_eq!(root, PathBuf::from("/Users/lake/Documents"));
+        assert_eq!(
+            selection.destinations(&root),
+            vec![
+                PathBuf::from("/Users/lake/Documents/Documents"),
+                PathBuf::from("/Users/lake/Documents"),
+            ],
+            "selected targets keep their snapshot-relative layout under the source root"
+        );
+        // An empty selection still validates the source itself.
+        assert_eq!(
+            original_restore_root("/Users/lake/Documents", &RestoreSelection::default()),
+            Ok(PathBuf::from("/Users/lake/Documents"))
+        );
+        assert_eq!(
+            original_restore_root("~/Documents", &selection),
+            Err(OriginalLocationError::NotAbsolute(
+                "~/Documents".to_string()
+            ))
+        );
+        assert_eq!(
+            original_restore_root("/Users/lake/../lake/Documents", &selection),
+            Err(OriginalLocationError::SourceTraversal(
+                "/Users/lake/../lake/Documents".to_string()
+            ))
+        );
+        let escaping = RestoreSelection {
+            targets: vec![RestoreTarget {
+                path: "../outside.txt".into(),
+                kind: NodeKind::File,
+                bytes: 10,
+                cold_bytes: 0,
+            }],
+            bytes: 10,
+            cold_bytes: 0,
+        };
+        assert_eq!(
+            original_restore_root("/Users/lake/Documents", &escaping),
+            Err(OriginalLocationError::UnsafeTarget(
+                "../outside.txt".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn safe_restore_destination_rejects_escaping_targets() {
+        let root = Path::new("/Users/lake/Documents");
+        let target = RestoreTarget {
+            path: "Work/thesis.ch".into(),
+            kind: NodeKind::File,
+            bytes: 1,
+            cold_bytes: 0,
+        };
+        assert_eq!(
+            safe_restore_destination(root, &target),
+            Some(root.join("Work"))
+        );
+        let escaping = RestoreTarget {
+            path: "../outside.txt".into(),
+            kind: NodeKind::File,
+            bytes: 1,
+            cold_bytes: 0,
+        };
+        assert_eq!(safe_restore_destination(root, &escaping), None);
+        let absolute = RestoreTarget {
+            path: "/etc/passwd".into(),
+            kind: NodeKind::File,
+            bytes: 1,
+            cold_bytes: 0,
+        };
+        assert_eq!(safe_restore_destination(root, &absolute), None);
+    }
+
+    #[test]
+    fn original_location_warning_flags_missing_source_folder() {
+        let root = Path::new("/Users/lake/Documents");
+        assert_eq!(original_location_warning(root, true), None);
+        let warning = original_location_warning(root, false).expect("missing source warning");
+        assert!(warning.contains("/Users/lake/Documents"), "{warning}");
+        assert!(warning.contains("recreates"), "{warning}");
+    }
+
+    #[test]
+    fn unsafe_original_location_falls_back_to_the_default_restore_root() {
+        let home = Path::new("/Users/lake");
+        let selection = restore_selection(&listing(), &select(&[0]));
+        let refused = original_restore_root("~/Documents", &selection);
+        assert!(refused.is_err());
+        let chosen = refused.ok();
+        assert_eq!(
+            resolve_restore_root(chosen.as_deref(), home, 7),
+            restore_root(home, 7),
+            "no validated source means the deterministic default root"
+        );
+        let error = OriginalLocationError::UnsafeTarget("../outside.txt".to_string());
+        assert!(error.to_string().contains("../outside.txt"), "{error}");
+        // A safe source is adopted verbatim and still goes through the
+        // same skip/overwrite confirmation sheet.
+        let chosen = original_restore_root("/Users/lake/Documents", &selection).ok();
+        assert_eq!(
+            resolve_restore_root(chosen.as_deref(), home, 7),
+            PathBuf::from("/Users/lake/Documents")
+        );
     }
 }
