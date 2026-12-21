@@ -19,6 +19,7 @@ pub mod quicklook;
 pub mod screens;
 pub mod search_ui;
 pub mod self_test;
+pub mod service_ui;
 pub mod shortcuts;
 pub mod single_instance;
 pub mod space_ui;
