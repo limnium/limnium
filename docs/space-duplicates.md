@@ -363,8 +363,10 @@ Report shape (`JunkReport`):
 - Whole-directory cleanup is not automated: cache/temp/log/empty
   directory entries are reported for review but the cleanup plan API
   moves regular files only.
-- No scheduled/watcher junk scans and no GUI junk screen yet (CLI +
-  daemon IPC only).
+- No scheduled/watcher junk scans yet. The GUI junk screen (#158) lives in
+  Review → smart junk & old large files (scan form, category toggles,
+  candidates with Quick Look/Reveal, and the confirmed plan → Trash → undo
+  flow over the same `space-junk` IPC).
 - Non-UTF-8 names are lossy in report path strings; hardlinked files are
   counted per path inside directory aggregates; `--max-depth` does not
   bound size measurement of an already-matched junk directory (bounded

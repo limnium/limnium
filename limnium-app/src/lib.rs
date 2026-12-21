@@ -8,6 +8,7 @@ pub mod diagnostics_ui;
 pub mod drill_ui;
 pub mod duplicates_ui;
 pub mod geometry;
+pub mod junk_ui;
 pub mod linux_notify;
 pub mod model;
 pub mod notify;

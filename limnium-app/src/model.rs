@@ -1902,6 +1902,30 @@ impl DrillRequest {
     }
 }
 
+/// One smart junk scan + safe cleanup plan request (`Request::SpaceJunk`,
+/// #132/#158). Read-only: the daemon scans candidates and builds a
+/// cleanup plan; nothing is moved until explicit confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JunkScanRequest {
+    pub path: String,
+    pub min_age_days: u64,
+    pub large_file_bytes: u64,
+    pub max_entries: Option<usize>,
+    pub max_depth: Option<usize>,
+    pub categories: Vec<limnium_core::junk::JunkCategory>,
+    pub include_hidden: bool,
+    pub backup: bool,
+    pub tag: Option<String>,
+}
+
+/// Reply of `Request::SpaceJunk` with `plan: true`: the read-only junk
+/// report plus the safe cleanup plan for its candidate files.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct JunkOutcome {
+    pub report: limnium_core::junk::JunkReport,
+    pub plan: CleanupPlan,
+}
+
 /// One live-directory space scan (`Request::SpaceScan`, #95/#110).
 /// Defaults mirror the CLI (`DEFAULT_TOP`, default summary depth).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2511,6 +2535,12 @@ pub trait VaultClient {
     /// Never mutates the vault; the safe cleanup plan/execute/undo
     /// requests below drive any mutation.
     fn space_reclaim(&self, request: &ReclaimRequest) -> Option<Result<ReclaimReport, String>> {
+        let _ = request;
+        None
+    }
+    /// Smart junk scan + safe cleanup plan (#132/#158, IPC
+    /// `Request::SpaceJunk` with `plan: true`). Read-only.
+    fn space_junk(&self, request: &JunkScanRequest) -> Option<Result<JunkOutcome, String>> {
         let _ = request;
         None
     }

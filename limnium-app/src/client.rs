@@ -15,10 +15,10 @@ use crate::model::{
     AiConfigSetRequest, AiConfigView, AiDuplicatesRequest, AiOrganizeApplyRequest,
     AiOrganizePlanRequest, CleanupUndoReport, CloudSyncScheduleUpdate, Costs, DrillRequest,
     DuplicatesCleanupOutcome, DuplicatesCleanupPlanRequest, DuplicatesScanRequest, Evidence,
-    MockClient, NotificationView, Outcome, Policy, PolicyInfo, Provenance, ProvidersView,
-    ReclaimRequest, RestoreListing, ReviewCluster, ReviewSummary, ScheduleInfo, Settings,
-    SpaceCleanupExecuteRequest, SpaceCleanupPlanRequest, SpaceCleanupUndoRequest, SpaceScanRequest,
-    SpendRow, Variant, VaultClient, VaultStatus,
+    JunkOutcome, JunkScanRequest, MockClient, NotificationView, Outcome, Policy, PolicyInfo,
+    Provenance, ProvidersView, ReclaimRequest, RestoreListing, ReviewCluster, ReviewSummary,
+    ScheduleInfo, Settings, SpaceCleanupExecuteRequest, SpaceCleanupPlanRequest,
+    SpaceCleanupUndoRequest, SpaceScanRequest, SpendRow, Variant, VaultClient, VaultStatus,
 };
 
 /// Client backed by a running `limniumd`. Every screen is served over
@@ -732,6 +732,26 @@ impl VaultClient for DaemonClient {
                     .map_err(|error| format!("malformed space snapshot reply: {error}"))
             }))
         }
+    }
+
+    fn space_junk(&self, request: &JunkScanRequest) -> Option<Result<JunkOutcome, String>> {
+        let value = self.request_value(&Request::SpaceJunk {
+            paths: vec![request.path.clone()],
+            min_age_days: request.min_age_days,
+            large_file_bytes: request.large_file_bytes,
+            max_entries: request.max_entries,
+            max_depth: request.max_depth,
+            categories: request.categories.clone(),
+            include_hidden: request.include_hidden,
+            now_ms: None,
+            plan: true,
+            backup: request.backup,
+            tag: request.tag.clone(),
+        })?;
+        Some(value.and_then(|value| {
+            serde_json::from_value::<JunkOutcome>(value)
+                .map_err(|error| format!("malformed junk scan reply: {error}"))
+        }))
     }
 
     fn space_reclaim(

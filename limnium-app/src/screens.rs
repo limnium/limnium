@@ -20,6 +20,7 @@ use crate::ai_ui::{
 use crate::drill_ui::ReportFormat;
 use crate::duplicates_ui::{self, DuplicatesField, DuplicatesForm};
 use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout, truncate_to_width};
+use crate::junk_ui::{self, JunkField, JunkForm};
 use crate::model::{
     expand_home, rpo_literal, AiConfigView, CleanupFlow, CloudSyncScheduleUpdate, Decisions,
     DrillRequest, Health, NodeKind, Outcome, Policy, PolicyInfo, Provenance, ProviderField,
@@ -51,6 +52,7 @@ use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
 
 const PICK_SPACE_PROMPT: &str = "Choose Folder or Volume to Scan";
 const PICK_DUPLICATES_PROMPT: &str = "Choose Folders to Scan";
+const PICK_JUNK_PROMPT: &str = "Choose Folder or Volume to Scan for Junk";
 /// How often the app polls daemon alert history for new native notifications.
 const ALERT_POLL_INTERVAL_SECS: u64 = 15;
 /// How often the app drains menu-bar actions and refreshes the status item.
@@ -233,6 +235,12 @@ pub struct LimniumApp {
     duplicates_preview_policy: limnium_core::duplicates::DuplicatePolicy,
     /// Duplicates exact-only safe-cleanup flow.
     duplicates_cleanup: CleanupFlow,
+    /// Review → smart junk scan state (#158).
+    junk_form: JunkForm,
+    junk_focus: [FocusHandle; 5],
+    junk_report: Option<limnium_core::junk::JunkReport>,
+    junk_error: Option<String>,
+    junk_cleanup: CleanupFlow,
     /// Advisory AI duplicate review state (read-only; never mutates).
     ai_dup_report: Option<limnium_core::ai::AiDuplicateReviewReport>,
     ai_dup_error: Option<String>,
@@ -278,6 +286,7 @@ enum ModePane {
 enum CleanupWhich {
     Space,
     Duplicates,
+    Junk,
 }
 
 impl CleanupWhich {
@@ -285,6 +294,7 @@ impl CleanupWhich {
         match self {
             Self::Space => "space",
             Self::Duplicates => "dups",
+            Self::Junk => "junk",
         }
     }
 }
@@ -409,6 +419,11 @@ impl LimniumApp {
             duplicates_keeps: BTreeMap::new(),
             duplicates_preview_policy: limnium_core::duplicates::DuplicatePolicy::NewestWins,
             duplicates_cleanup: CleanupFlow::default(),
+            junk_form: JunkForm::default(),
+            junk_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            junk_report: None,
+            junk_error: None,
+            junk_cleanup: CleanupFlow::default(),
             ai_dup_report: None,
             ai_dup_error: None,
             ai_config_view: None,
@@ -1777,6 +1792,7 @@ impl LimniumApp {
         match which {
             CleanupWhich::Space => &self.space_cleanup,
             CleanupWhich::Duplicates => &self.duplicates_cleanup,
+            CleanupWhich::Junk => &self.junk_cleanup,
         }
     }
 
@@ -1784,6 +1800,7 @@ impl LimniumApp {
         match which {
             CleanupWhich::Space => &mut self.space_cleanup,
             CleanupWhich::Duplicates => &mut self.duplicates_cleanup,
+            CleanupWhich::Junk => &mut self.junk_cleanup,
         }
     }
 
@@ -2092,6 +2109,317 @@ impl LimniumApp {
             }
         }
         block
+    }
+
+    // ----- Review: smart junk scan & safe cleanup (#158) ----------------
+
+    fn pick_junk_folder(cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(PICK_JUNK_PROMPT.into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.junk_form.path = path.display().to_string();
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.toast = Some(format!("Folder picker failed: {error}").into());
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) | Err(_) => {}
+        })
+        .detach();
+    }
+
+    fn on_junk_field_key(
+        &mut self,
+        field: JunkField,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        let current = field.value(&self.junk_form).to_string();
+        match edit_path_input(
+            &current,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                *field.value_mut(&mut self.junk_form) = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                self.submit_junk_scan();
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
+        }
+    }
+
+    fn junk_input_field(&self, cx: &mut Context<Self>, field: JunkField, width: f32) -> Div {
+        let focus = self.junk_focus[field.index()].clone();
+        let focus_click = focus.clone();
+        let raw = field.value(&self.junk_form);
+        let empty = raw.trim().is_empty();
+        let text = if empty {
+            field.placeholder().to_string()
+        } else {
+            raw.to_string()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(FG_MUTED)
+                    .child(field.label().to_string()),
+            )
+            .child(
+                div()
+                    .id(field.id())
+                    .track_focus(&focus)
+                    .cursor(CursorStyle::IBeam)
+                    .w(px(width))
+                    .min_h(px(MIN_HIT))
+                    .rounded_lg()
+                    .px_3()
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .bg(BG)
+                    .border_1()
+                    .border_color(BORDER_HI)
+                    .text_color(if empty { FG_FAINT } else { FG })
+                    .focus(|style| style.border_color(ACCENT))
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.focus(&focus_click);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.on_junk_field_key(field, event, window, cx);
+                    }))
+                    .child(text),
+            )
+    }
+
+    fn submit_junk_scan(&mut self) {
+        let home = crate::model::home_dir();
+        let request = match self.junk_form.build_request(home.as_deref()) {
+            Ok(request) => request,
+            Err(error) => {
+                self.junk_error = Some(error);
+                self.junk_report = None;
+                self.junk_cleanup = CleanupFlow::default();
+                return;
+            }
+        };
+        match self.client.space_junk(&request) {
+            Some(Ok(outcome)) => {
+                self.junk_error = None;
+                self.junk_report = Some(outcome.report);
+                self.junk_cleanup.set_plan(outcome.plan);
+            }
+            Some(Err(error)) => {
+                self.junk_error = Some(error);
+                self.junk_report = None;
+                self.junk_cleanup = CleanupFlow::default();
+            }
+            None => {
+                self.junk_error = Some(space_ui::unavailable_message(
+                    self.client.offline(),
+                    "junk scans",
+                ));
+                self.junk_report = None;
+                self.junk_cleanup = CleanupFlow::default();
+            }
+        }
+    }
+
+    /// Review → smart junk & old large files (#158): read-only scan plus
+    /// the confirmed safe cleanup flow (plan id, Trash, vault undo).
+    #[allow(clippy::too_many_lines)]
+    fn render_junk_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut panel = Self::panel("Smart junk & old large files").child(Self::hint(
+            "Read-only scan for cache/temp/log directories, stale installers, old large files, and empty items. Nothing moves until you confirm a cleanup plan."
+                .to_string(),
+        ));
+        let mut row = div().flex().flex_wrap().items_end().gap_3();
+        row = row.child(self.junk_input_field(cx, JunkField::Path, 360.0));
+        row = row.child(Self::button(
+            cx,
+            "junk-pick",
+            "Choose Folder…",
+            MUTED,
+            FG,
+            |_, _, _, cx| Self::pick_junk_folder(cx),
+        ));
+        row = row.child(Self::button(
+            cx,
+            "junk-scan",
+            "Scan & plan",
+            ACCENT,
+            BG,
+            |this, _, _, cx| {
+                this.submit_junk_scan();
+                cx.notify();
+            },
+        ));
+        panel = panel.child(row);
+        let mut numbers = div().flex().flex_wrap().items_end().gap_3();
+        for field in [
+            JunkField::MinAgeDays,
+            JunkField::LargeFileBytes,
+            JunkField::MaxEntries,
+            JunkField::MaxDepth,
+        ] {
+            numbers = numbers.child(self.junk_input_field(cx, field, 150.0));
+        }
+        panel = panel.child(numbers);
+        let mut categories = div().flex().flex_wrap().items_center().gap_2();
+        for (index, category) in limnium_core::junk::JunkCategory::ALL.iter().enumerate() {
+            let enabled = self.junk_form.categories[index];
+            let label = junk_ui::category_label(*category);
+            categories = categories.child(Self::toggle_pill(
+                cx,
+                format!("junk-cat-{}", category.as_str()),
+                label,
+                enabled,
+                move |this, _, _, cx| {
+                    this.junk_form.categories[index] = !this.junk_form.categories[index];
+                    cx.notify();
+                },
+            ));
+        }
+        panel = panel
+            .child(Self::section_label("CATEGORIES"))
+            .child(categories);
+        let mut toggles = div().flex().flex_wrap().items_center().gap_2();
+        toggles = toggles.child(Self::toggle_pill(
+            cx,
+            "junk-include-hidden",
+            "Include hidden items",
+            self.junk_form.include_hidden,
+            |this, _, _, cx| {
+                this.junk_form.include_hidden = !this.junk_form.include_hidden;
+                cx.notify();
+            },
+        ));
+        toggles = toggles.child(Self::toggle_pill(
+            cx,
+            "junk-backup",
+            "Snapshot source before cleanup",
+            self.junk_form.backup,
+            |this, _, _, cx| {
+                this.junk_form.backup = !this.junk_form.backup;
+                cx.notify();
+            },
+        ));
+        panel = panel.child(toggles);
+        if let Some(error) = self.junk_error.clone() {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("Junk scan failed: {error}")),
+            );
+        }
+        if let Some(report) = self.junk_report.clone() {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(FG_SOFT)
+                    .child(junk_ui::headline(&report)),
+            );
+            panel = panel.child(Self::render_text_lines(
+                "JUNK BY CATEGORY",
+                &junk_ui::category_lines(&report),
+            ));
+            let warnings = junk_ui::warning_lines(&report);
+            if !warnings.is_empty() {
+                panel = panel.child(Self::render_text_lines("SCAN NOTES", &warnings));
+            }
+            if report.entries.is_empty() {
+                panel = panel.child(Self::hint(
+                    "No junk candidates found under this root with the current filters."
+                        .to_string(),
+                ));
+            } else {
+                panel = panel.child(Self::section_label("CANDIDATES"));
+                for (index, entry) in report.entries.iter().take(12).enumerate() {
+                    let line = junk_ui::entry_line(entry);
+                    let root = entry.root.clone();
+                    let path = entry.path.clone();
+                    let ql_root = root.clone();
+                    let ql_path = path.clone();
+                    let entry_row = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(BORDER)
+                        .px_3()
+                        .py_2()
+                        .child(div().text_size(px(12.)).text_color(FG_SOFT).child(line))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Self::button(
+                                    cx,
+                                    SharedString::from(format!("junk-ql-{index}")),
+                                    "Quick Look",
+                                    MUTED,
+                                    FG,
+                                    move |this, _, _, cx| {
+                                        this.live_disk_quicklook(&ql_root, &ql_path);
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(Self::button(
+                                    cx,
+                                    SharedString::from(format!("junk-reveal-{index}")),
+                                    reveal_label(),
+                                    MUTED,
+                                    FG,
+                                    move |this, _, _, cx| {
+                                        this.live_disk_action(
+                                            PreviewAction::Reveal,
+                                            &root,
+                                            &path,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
+                        );
+                    panel = panel.child(entry_row);
+                }
+                if report.entries.len() > 12 {
+                    panel = panel.child(Self::hint(format!(
+                        "Showing 12 of {} candidates — the cleanup plan covers every candidate.",
+                        report.entries.len()
+                    )));
+                }
+            }
+        }
+        panel.child(self.cleanup_flow_panel(CleanupWhich::Junk, cx))
     }
 
     fn on_space_field_key(
@@ -8817,6 +9145,7 @@ impl LimniumApp {
 
     // ----- review ------------------------------------------------------
 
+    #[allow(clippy::too_many_lines)]
     fn render_review(&mut self, cx: &mut Context<Self>) -> Div {
         let summary = self.client.review_summary();
         let clusters = self.client.review_clusters();
@@ -8922,6 +9251,7 @@ impl LimniumApp {
                     )),
             )
             .child(self.render_duplicates_panel(cx))
+            .child(self.render_junk_panel(cx))
     }
 
     fn merge_staging_dir(&self) -> std::path::PathBuf {
