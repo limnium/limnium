@@ -350,7 +350,7 @@ Browse any snapshot like Finder (#26 screen 4).
   (only in-window `on_drag` / `on_drop` and inbound `FileDropEvent`), so
   the shipped GUI path is the explicit button action above; no fake drag
   affordance is shown. Finder drag-out of restored files belongs to the
-  File Provider extension (#161, separate PR).
+  File Provider extension (#161).
 - Progress (P6): per-slab fetch + BLAKE3 verify counts; failures
   surface with the slab id and a repair suggestion (#6 EC).
 
@@ -508,6 +508,12 @@ Grouped, Disk-Utility-class, no hidden pref panes:
    KO, PT, RU, ZH-Hans, ZH-Hant) as a wrapped row of native-name pills;
    switching applies immediately and persists `locale` in
    `app-settings.json`. Missing translations fall back to English.
+9. **Appearance** — System (default) / Dark / Light pills (#156);
+   System follows the OS window appearance live (GPUI
+   `observe_window_appearance`) and re-renders on OS light/dark changes,
+   while Dark/Light override the OS. Switching applies immediately and
+   persists `appearance` in `app-settings.json`; both palettes meet the
+   WCAG AA contrast audit (§6.3).
 
 CLI parity: every setting is a `limnium` flag/config key; the pane
 prints the equivalent command on change ("this sets
@@ -533,27 +539,45 @@ appears only in accent color and empty states.
 
 ### Color tokens (dark primary / light parity)
 
+The active palette is resolved at render time from the user's
+**Settings → Appearance** preference (`System`, the default / `Dark` /
+`Light`) combined with the GPUI window appearance
+(`WindowAppearance`). `System` follows the OS appearance live via
+`observe_window_appearance` and re-renders when macOS/Windows/Linux
+switches light/dark; choosing `Dark` or `Light` overrides the OS
+immediately. Render code reads tokens through the active palette
+accessors (`theme::bg()`, `theme::fg()`, …); the palette values live in
+`theme::Palette::{DARK, LIGHT}` (`limnium-app/src/theme.rs`) and are the
+source of truth for this table.
+
 | Token | Dark | Light | Use |
 |---|---|---|---|
-| `bg` | `#0F172A` | `#F8FAFC` | window background |
-| `card` | `#1B2336` | `#FFFFFF` | cards, sheets |
-| `muted` | `#272F42` | `#E2E8F0` | wells, hover |
-| `fg` | `#F8FAFC` | `#0F172A` | primary text |
-| `fg-muted` | `#94A3B8` | `#475569` | secondary text |
-| `border` | `#475569` | `#CBD5E1` | hairlines |
-| `accent` (lake) | `#22D3EE` | `#0891B2` | selection, links, focus ring, interactive |
-| `ok` | `#22C55E` | `#16A34A` | protected / verified / success |
-| `warn` | `#F59E0B` | `#D97706` | delayed / stale |
-| `danger` | `#EF4444` | `#DC2626` | at-risk / error — **never** a primary button |
-| `similar` | `#F59E0B` | `#D97706` | the "needs review" tier (P5) |
-| `exact` | `#22C55E` | `#16A34A` | the auto-resolved tier |
+| `bg` | `#080F1E` | `#F8FAFC` | window background |
+| `card` | `#111B30` | `#FFFFFF` | cards, sheets |
+| `muted` | `#19253E` | `#E2E8F0` | wells, hover |
+| `fg` | `#F4F7FB` | `#0F172A` | primary text |
+| `fg-muted` | `#8A9BB6` | `#475569` | secondary text |
+| `fg-faint` | `#8294B0` | `#526075` | caption text |
+| `border` | `#1E2C47` | `#CBD5E1` | hairlines |
+| `accent` (lake) | `#22D3EE` | `#0C6A85` | selection, links, focus ring, interactive |
+| `ok` | `#34D399` | `#166534` | protected / verified / success |
+| `warn` | `#FBBF24` | `#92400E` | delayed / stale |
+| `danger` | `#F87171` | `#B91C1C` | at-risk / error — **never** a primary button |
+| `similar` | `#FBBF24` | `#92400E` | the "needs review" tier (P5) |
+| `exact` | `#34D399` | `#166534` | the auto-resolved tier |
+
+The light state colors (`accent`, `ok`, `warn`, `danger`, `similar`,
+`exact`) are darkened from the design's brighter light column to keep
+WCAG AA contrast (≥ 4.5:1) on the light `muted` surface (`#E2E8F0`).
 
 Sunburst category palette (color-blind-checked, ordered): aqua `#2DD4BF`,
 blue `#60A5FA`, violet `#A78BFA`, magenta `#F472B6`, amber `#FBBF24`,
-lime `#A3E635`, orange `#FB923C`; files `#94A3B8`; consolidated
-`50%` alpha; carried-forward = category color at `45%` alpha with a
-diagonal hatch in the legend. Never encode state by hue alone — the
-sidebar and legend always carry the label (a11y).
+lime `#A3E635`, orange `#FB923C` on dark, deepened to the same hue order
+on light (`#0D9488`, `#2563EB`, `#7C3AED`, `#DB2777`, `#D97706`,
+`#65A30D`, `#EA580C`); files `#8D9CB4` dark / `#94A3B8` light;
+consolidated `50%` alpha; carried-forward = category color at `45%`
+alpha with a diagonal hatch in the legend. Never encode state by hue
+alone — the sidebar and legend always carry the label (a11y).
 
 ### Typography & spacing
 
@@ -647,26 +671,69 @@ panel API. The app therefore:
   scan root; no `qlmanage` subprocess is spawned (no-subprocess product
   rule). Dev builds without the bundled shim and non-macOS builds toast
   `Quick Look unavailable` and keep Reveal/Open.
-- does not ship a Finder File Provider extension or Spotlight importer —
-  those require a separately entitled, sandboxed, notarized extension
-  bundle and remain the documented platform roadmap item (strictly
-  read-only, local-only, content indexing off unless explicitly enabled
-  with the same secret exclusions as `limnium find --content`). Finder
-  drag-out of restored files and drag-and-drop restore therefore ship as
-  the explicit **Restore to original location** button/menu action (#162);
-  GPUI 0.2.2 cannot initiate cross-app drags (it only exposes in-window
-  `on_drag`/`on_drop` and inbound `FileDropEvent`), and the File Provider
-  extension (#161, separate PR) is the path for Finder drag-out.
+- ships a **read-only Finder File Provider extension** (#161) — a non-UI
+  `NSFileProviderReplicatedExtension` appex at
+  `Contents/PlugIns/LimniumFileProvider.appex`, built without an Xcode
+  project by `scripts/package-macos-app.sh` from the Objective-C sources in
+  `packaging/macos/fileprovider/` (`clang -fobjc-arc`, Foundation +
+  FileProvider + UniformTypeIdentifiers, entry `_NSExtensionMain`;
+  `CFBundleIdentifier` = `com.limnium.Limnium.FileProvider`,
+  `NSExtensionPointIdentifier` = `com.apple.fileprovider-nonui`,
+  `CFBundlePackageType` = `XPC!`). The root exposes three virtual
+  containers: `snapshots/` (`snapshots/<seq>/` is each snapshot's manifest
+  tree), `latest/` (the newest snapshot's tree), and `versions/` (a mirror
+  of the latest snapshot's file paths in which each file path is a folder
+  of `snapshot-<seq>/` revision folders whose inner file fetches that
+  revision's bytes via `Request::FileVersions`). File contents are fetched
+  through local `limniumd` Unix-socket IPC (`snapshots`, `tree`,
+  `file-versions`, `restore-listing`, `cat`) and written to the File
+  Provider temporary directory; the daemon must be running for the
+  selected vault. The view is read-only by construction: items advertise
+  only read capability, create/modify/delete/rename callbacks fail with
+  `NSFileWriteNoPermissionError`, the trash container is unsupported, and
+  working-set enumeration is empty so browsing does not feed a local
+  Spotlight/content index (no Spotlight importer ships — Spotlight
+  indexing remains a residual gap; opt-in content search stays
+  CLI/app-only with the existing secret exclusions). Vault selection is
+  `$LIMNIUM_VAULT`, then `vault_path` in
+  `~/.limnium/app-settings.json` (`$LIMNIUM_APP_PREFS`), then
+  `~/.limnium/vault`. The appex is signed inside-out with
+  `packaging/macos/fileprovider/LimniumFileProvider.entitlements`
+  (`com.apple.security.app-sandbox = false`, matching the non-sandboxed
+  host). Unsigned/CI builds compile the extension and validate the embedded
+  appex in `scripts/release-preflight.sh` and `Limnium --self-test`;
+  registering an `NSFileProviderDomain` from the app
+  (`NSFileProviderManager addDomain:`), enabling it in System Settings →
+  General → Login Items & Extensions → File Provider/Finder, and verifying
+  browsing/copying in Finder require a signed, notarized build with the
+  owner's Developer ID/notarization secrets, and remain the honest
+  signed-build follow-up. Fallbacks (`limnium serve --webdav`, `limnium
+  mount`, Quick Look, preview restores) are unchanged.
+- ships **Restore to original location** and a drag-out path for
+  Finder (#162): GPUI 0.2.2 cannot initiate cross-app drags (it only
+  exposes in-window `on_drag`/`on_drop` and inbound `FileDropEvent`), so
+  drag-and-drop restore ships as the explicit **Restore to original
+  location** button/menu action, and Finder drag-out of restored files
+  comes from the File Provider extension above (#161).
 
 ### 6.3 Contrast (WCAG AA ≥ 4.5:1 for text)
 
-The token audit is enforced by `theme::tests::text_tokens_meet_wcag_aa_contrast`:
+The token audit is enforced by `theme::tests::text_tokens_meet_wcag_aa_contrast`,
+which checks **both** palettes (`Palette::DARK` and `Palette::LIGHT`):
 `fg`, `fg-soft`, `fg-muted`, `fg-faint`, `accent`, `ok`, `warn`, `danger`,
 `similar` and `exact` all clear 4.5:1 on `bg`, `sidebar`, `card`,
-`card-top`, `card-bottom` and `muted`; primary-button text (`bg`) clears
-both accent gradient stops. `fg-faint` was raised from `#5E708D`
-(3.0–3.8:1) to `#8294B0` (4.9:1 on `muted`, 5.6:1 on `card`) to clear
-the floor. Status colors never appear alone (sentence + dot/icon).
+`card-top`, `card-bottom` and `muted` (plus the backdrop/hero endpoints
+and `card-hi` for the primary text tokens); primary-button text (`bg`)
+clears both accent gradient stops and secondary button text clears
+`muted`/`muted-hi`. `fg-faint` was raised from `#5E708D` (3.0–3.8:1) to
+`#8294B0` (4.9:1 on dark `muted`, 5.6:1 on `card`) to clear the floor;
+the dark hero-wash top stop was darkened from `#12334A` to `#0F2E42`
+(4.6:1 for `fg-faint`) to clear the floor there too; the light palette
+darkens `accent`/`ok`/`warn`/`danger`/`similar`/`exact`
+so they clear 4.5:1 on light `muted` (`#E2E8F0`). The same audit guards
+the active palette after **Settings → Appearance** switches between
+System / Dark / Light. Status colors never appear alone (sentence +
+dot/icon).
 
 ### 6.4 Motion
 
@@ -703,7 +770,15 @@ and the sunburst centre control is 76 pt.
   interactive controls.
 - [x] VoiceOver/roles: GPUI 0.2.2 limitation documented; all controls are
   text-labelled, no icon-only controls, no color-only state.
-- [x] Contrast ≥ 4.5:1 audited by unit test (`fg-faint` token raised).
+- [x] Contrast ≥ 4.5:1 audited by unit test (`fg-faint` token raised;
+  dark and light palettes both audited by
+  `text_tokens_meet_wcag_aa_contrast`).
+- [x] Light mode / follow system appearance (#156): dynamic
+  `Palette::{DARK, LIGHT}` resolved from Settings → Appearance
+  (`System` default / `Dark` / `Light`, persisted in `app-settings.json`)
+  and the GPUI window appearance, live OS following via
+  `observe_window_appearance`, all screens/onboarding/scrims use palette
+  tokens, `AppearancePref::resolve` + persistence + palette-switch tests.
 - [x] Reduced motion honored by construction (no animations).
 - [x] Unit tests: shortcut mapping (`shortcuts`), restore
   conflict/destination resolution (`plan`), mock restore signature
@@ -769,10 +844,19 @@ and the sunburst centre control is 76 pt.
   message window, and `TrackPopupMenu` (tooltip/icon updates via
   `NIM_MODIFY`, re-added after Explorer restarts, Open restores and
   foregrounds the window, graceful no-op without the Explorer shell).
-- [ ] Remaining #137 gaps: Finder File Provider / Spotlight importer
-  extensions; the Windows tray needs an Explorer shell taskbar (native
-  Windows notifications ship as notification-area balloons on that tray,
-  and Linux notifications via `org.freedesktop.Notifications`).
+- [x] Finder File Provider extension (#161): read-only
+  `LimniumFileProvider.appex` embedded in `Contents/PlugIns`, compiled by
+  `scripts/package-macos-app.sh`, validated by `release-preflight.sh` and
+  `Limnium --self-test`; exposes `snapshots/<seq>/`, `latest/`, and
+  `versions/` over daemon IPC and refuses mutations. Signed/notarized
+  Finder visibility, app-side domain registration, and the Spotlight
+  importer remain owner-secret-gated residuals (§6.7).
+- [ ] Remaining #137 gaps: Spotlight importer; Finder File Provider
+  domain registration + signed/notarized Finder verification (§6.7); the
+  Windows tray needs an Explorer shell taskbar (native Windows
+  notifications ship as WinRT toasts with a notification-area balloon
+  fallback on that tray, and Linux notifications via
+  `org.freedesktop.Notifications`).
 - [x] Admin/root scan UX (#137): deterministic `privilege_hint` on
   `space scan` / `space junk` reports and text output when permission is
   denied; no escalation attempted.
@@ -858,7 +942,7 @@ workflow).
 - [x] Drag-and-drop: GPUI 0.2.2 cannot initiate cross-app drags
   (`on_drag`/`on_drop` are in-window; `FileDropEvent` is inbound only);
   shipped as the explicit button/menu action first. Finder drag-out comes
-  via the File Provider extension (#161, separate PR).
+  via the File Provider extension (#161).
 - [x] Tests: destination resolution and path safety (`plan`), snapshot
   `source` parsing from the daemon reply (`model`).
 
@@ -967,9 +1051,11 @@ tiled and 1/2/4/8-bit palette TIFFs including JPEG-in-TIFF and packed
 `Predictor` 2, H.264/HEVC/AV1 VUI color metadata with PQ/HLG HDR tone
 mapping, and VP9-in-ISOBMFF are covered; other AIFF-C compression types
 and VP9 transfer metadata remain documented gaps).
-Finder File Provider / Spotlight importer remain GPUI/platform gaps
-(§6.7); macOS Quick Look preview for live-disk and live duplicate rows is
-delivered through the audited `LimniumQuickLook.dylib` shim. Human
+Finder browsing of snapshots ships as the read-only File Provider appex
+outside GPUI (§6.7); a Spotlight importer and signed/notarized Finder
+verification remain platform residuals; macOS Quick Look preview for
+live-disk and live duplicate rows is delivered through the audited
+`LimniumQuickLook.dylib` shim. Human
 visual/pixel
 review is issue #60; GPUI Windows/Linux visual maturity remains a
 platform follow-up, with the Windows app built and tested on CI
@@ -992,8 +1078,10 @@ baselines existing alerts at startup, and posts one native notification
 per new alert — macOS through the audited `LimniumNotify.dylib`
 Objective-C shim, Linux through `org.freedesktop.Notifications.Notify`
 on the session D-Bus (`linux_notify.rs`, `zbus`), Windows through a
-`Shell_NotifyIconW` `NIF_INFO` notification-area balloon
-(`win_tray.rs`) — with a persisted `native_notifications` toggle and
+WinRT toast (`ToastNotificationManager`, `ToastGeneric` template,
+AppUserModelID `com.limnium.Limnium`) with a `Shell_NotifyIconW`
+`NIF_INFO` notification-area balloon fallback (`win_tray.rs`) — with a
+persisted `native_notifications` toggle and
 test button; `limnium notify` CLI twin over the new `Notifications` /
 `NotificationsSet` / `NotifyTest` IPC requests; the daemon raises
 `snapshot_success`, `snapshot_failure`, `at_risk`, `low_space`,
@@ -1112,9 +1200,12 @@ without the dylib degrade to in-app history and webhooks); Linux uses a
 pure-Rust `zbus` thread calling `org.freedesktop.Notifications.Notify`
 with a stable `replaces_id`, urgency hint, 10 s timeout, and no actions
 (`linux_notify.rs`; unavailable without a session bus or notification
-daemon); and Windows queues `Shell_NotifyIconW` `NIF_INFO` balloons on
-the existing tray icon (`NIIF_INFO`/`NIIF_WARNING`/`NIIF_ERROR` from
-`NotifyLevel`; unavailable without the Explorer shell or enabled tray).
+daemon); and Windows posts a WinRT toast (`toast_xml` `ToastGeneric`
+template, AppUserModelID `com.limnium.Limnium`) and falls back to
+`Shell_NotifyIconW` `NIF_INFO` balloons on the existing tray icon
+(`NIIF_INFO`/`NIIF_WARNING`/`NIIF_ERROR` from `NotifyLevel`); both need
+the Explorer shell, the balloon fallback also needs the tray enabled,
+and they degrade gracefully otherwise.
 All three share `NotifyLevel`, `AlertTracker`, the
 `native_notifications` pref, and the Settings → Alerts status row;
 tests cover pure helpers only and never post real OS notifications.

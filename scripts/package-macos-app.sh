@@ -24,6 +24,10 @@
 #                                               packaging/macos/trash/LimniumTrash.m
 #   Contents/Frameworks/LimniumKeychain.dylib   OS keychain shim compiled from
 #                                               packaging/macos/keychain/LimniumKeychain.m
+#   Contents/PlugIns/LimniumFileProvider.appex  read-only Finder File Provider
+#                                               extension (NSFileProviderReplicatedExtension)
+#                                               compiled from
+#                                               packaging/macos/fileprovider/*.m
 #
 # Sparkle 2 is fetched from its pinned GitHub release, verified against a
 # checked-in SHA-256, and cached in $SPARKLE_CACHE_DIR (default
@@ -174,8 +178,18 @@ fi
 TEMPLATE="${REPO_ROOT}/packaging/macos/Info.plist.in"
 ICON="${REPO_ROOT}/packaging/macos/AppIcon.icns"
 PRIVACY="${REPO_ROOT}/packaging/macos/PrivacyInfo.xcprivacy"
+FILEPROVIDER_DIR="${REPO_ROOT}/packaging/macos/fileprovider"
+FILEPROVIDER_PLIST_TEMPLATE="${FILEPROVIDER_DIR}/Info.plist.in"
+FILEPROVIDER_ENTITLEMENTS="${FILEPROVIDER_DIR}/LimniumFileProvider.entitlements"
+FILEPROVIDER_SOURCES=(
+    "${FILEPROVIDER_DIR}/LimniumFileProviderExtension.m"
+    "${FILEPROVIDER_DIR}/LimniumFileProviderIPC.m"
+    "${FILEPROVIDER_DIR}/LimniumFileProviderItem.m"
+)
 
-for required in "${TEMPLATE}" "${ICON}" "${PRIVACY}" "${ENTITLEMENTS}"; do
+for required in "${TEMPLATE}" "${ICON}" "${PRIVACY}" "${ENTITLEMENTS}" \
+    "${FILEPROVIDER_PLIST_TEMPLATE}" "${FILEPROVIDER_ENTITLEMENTS}" \
+    "${FILEPROVIDER_SOURCES[@]}"; do
     if [[ ! -f "${required}" ]]; then
         echo "error: missing required packaging file: ${required}" >&2
         exit 1
@@ -574,6 +588,58 @@ build_keychain_shim() {
 
 build_keychain_shim "${APP}"
 
+# Compile the read-only Finder File Provider extension
+# (NSFileProviderReplicatedExtension) as a non-UI appex under
+# Contents/PlugIns. No Xcode project is needed: clang links the
+# Objective-C sources directly with Foundation + FileProvider and
+# NSExtensionMain from Foundation as the entry point. The extension talks
+# to limniumd over <vault>/limniumd.sock and never exposes mutations.
+build_file_provider_extension() {
+    local app="$1"
+    app="$(cd "${app}" && pwd)"
+    local src_dir="${REPO_ROOT}/packaging/macos/fileprovider"
+    local appex="${app}/Contents/PlugIns/LimniumFileProvider.appex"
+    local appex_bin="${appex}/Contents/MacOS/LimniumFileProvider"
+    local appex_plist="${appex}/Contents/Info.plist"
+    if ! command -v "${XCODE_BIN:-xcrun}" >/dev/null 2>&1; then
+        echo "error: ${XCODE_BIN:-xcrun} is required to compile the File Provider extension; install the Xcode command line tools" >&2
+        exit 1
+    fi
+    mkdir -p "${appex}/Contents/MacOS" "${appex}/Contents/Resources"
+    echo "=== Compiling File Provider extension (${SHIM_ARCH_FLAGS[*]}) ==="
+    "${XCODE_BIN:-xcrun}" --sdk macosx clang -fobjc-arc -Wall \
+        "${SHIM_ARCH_FLAGS[@]}" \
+        -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
+        -framework Foundation -framework FileProvider -framework UniformTypeIdentifiers \
+        -e _NSExtensionMain \
+        -o "${appex_bin}" \
+        "${src_dir}/LimniumFileProviderExtension.m" \
+        "${src_dir}/LimniumFileProviderIPC.m" \
+        "${src_dir}/LimniumFileProviderItem.m"
+    chmod 0755 "${appex_bin}"
+    python3 - "${src_dir}/Info.plist.in" "${appex_plist}" \
+        "@MARKETING_VERSION@" "${VERSION}" \
+        "@BUILD_NUMBER@" "${BUILD_NUMBER}" <<'PY'
+import sys
+
+template, dest = sys.argv[1], sys.argv[2]
+pairs = list(zip(sys.argv[3::2], sys.argv[4::2]))
+with open(template, encoding="utf-8") as fh:
+    text = fh.read()
+for old, new in pairs:
+    text = text.replace(old, new)
+leftover = [token for token in ("@MARKETING_VERSION@", "@BUILD_NUMBER@") if token in text]
+if leftover:
+    sys.exit("error: unsubstituted File Provider Info.plist token(s): " + ", ".join(leftover))
+with open(dest, "w", encoding="utf-8") as fh:
+    fh.write(text)
+PY
+    plutil -lint "${appex_plist}" >/dev/null
+    echo "  $(lipo -archs "${appex_bin}")  PlugIns/LimniumFileProvider.appex/Contents/MacOS/LimniumFileProvider"
+}
+
+build_file_provider_extension "${APP}"
+
 # Sparkle 2 framework + shim (resolved above).
 if [[ -n "${SPARKLE_FRAMEWORK}" ]]; then
     mkdir -p "${APP}/Contents/Frameworks"
@@ -611,6 +677,22 @@ sign_app_bundle() {
             "${sign_cmd[@]}" "${nested}"
         done < <(find "${frameworks}" -depth -type d \
             \( -name '*.xpc' -o -name '*.app' -o -name '*.framework' \) -print0)
+    fi
+
+    # 3) Embedded app extensions (PlugIns): sign each appex bundle with its
+    #    own entitlements so its seal covers the nested executable and
+    #    Info.plist before the containing app is sealed.
+    local plugins="${app}/Contents/PlugIns"
+    if [[ -d "${plugins}" ]]; then
+        local appex
+        while IFS= read -r -d '' appex; do
+            [[ -n "${appex}" ]] || continue
+            if [[ -f "${FILEPROVIDER_ENTITLEMENTS}" && "${appex}" == *"/LimniumFileProvider.appex" ]]; then
+                "${sign_cmd[@]}" --entitlements "${FILEPROVIDER_ENTITLEMENTS}" "${appex}"
+            else
+                "${sign_cmd[@]}" "${appex}"
+            fi
+        done < <(find "${plugins}" -depth -type d -name '*.appex' -print0)
     fi
 
     # Helpers and the main executable carry the explicit entitlements.

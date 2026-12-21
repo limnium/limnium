@@ -847,12 +847,14 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
 - **Still out of scope (honest remaining gaps for #133/#137):**
   the Windows tray needs an Explorer shell taskbar (Win32
   `Shell_NotifyIconW` + `TrackPopupMenu` in `limnium-app/src/win_tray.rs`,
-  graceful no-op otherwise; native Windows notifications ship as
-  notification-area balloons on that tray, and Linux notifications ship
+  graceful no-op otherwise; native Windows notifications ship as WinRT
+  toasts with notification-area balloon fallback, and Linux notifications ship
   via `org.freedesktop.Notifications` when a notification daemon is
   present), the Linux tray needs a session bus + SNI host (pure-Rust
-  `StatusNotifierItem` + `DBusMenu`), Finder File Provider / Spotlight
-  importer extensions, and full 100k release benchmark runs in CI (the
+  `StatusNotifierItem` + `DBusMenu`), the Spotlight importer and
+  signed/notarized Finder File Provider verification (the read-only File
+  Provider appex itself ships; see design/app-ux.md §6.7), and full 100k
+  release benchmark runs in CI (the
   harness exists and a full run is recorded; see below).
   Supported perceptual formats: HEIC/HEIF and AVIF still images and image
   sequences, AV1/HEVC/VP9/H.264 video keyframes in ISOBMFF and

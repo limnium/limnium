@@ -17,7 +17,11 @@
 #      LimniumNotify.dylib / LimniumStatus.dylib / LimniumQuickLook.dylib /
 #      LimniumTrash.dylib / LimniumKeychain.dylib embedded (always built by
 #      package-macos-app.sh).
-#   8. spctl assessment (informational; ad-hoc builds fail pre-notarization).
+#   8. Finder File Provider extension embedded at
+#      Contents/PlugIns/LimniumFileProvider.appex with a well-formed
+#      Info.plist (NSExtension point com.apple.fileprovider-nonui, principal
+#      class LimniumFileProviderExtension, XPC! package type) and executable.
+#   9. spctl assessment (informational; ad-hoc builds fail pre-notarization).
 #
 # Usage:
 #   scripts/release-preflight.sh path/to/Limnium.app [--require-universal]
@@ -139,7 +143,8 @@ fi
 section "Entitlements and privacy manifest"
 # ------------------------------------------------------------------
 for f in "${REPO_ROOT}/packaging/macos/Limnium.entitlements" \
-    "${REPO_ROOT}/packaging/macos/PrivacyInfo.xcprivacy"; do
+    "${REPO_ROOT}/packaging/macos/PrivacyInfo.xcprivacy" \
+    "${REPO_ROOT}/packaging/macos/fileprovider/LimniumFileProvider.entitlements"; do
     if [[ ! -f "${f}" ]]; then
         fail "missing ${f}"
     elif plutil -lint "${f}" >/dev/null 2>&1; then
@@ -214,6 +219,69 @@ for spec in "Contents/MacOS/Limnium" "Contents/Helpers/limnium" "Contents/Helper
 done
 
 # ------------------------------------------------------------------
+section "Finder File Provider extension"
+# ------------------------------------------------------------------
+APPEX="${APP_PATH}/Contents/PlugIns/LimniumFileProvider.appex"
+APPEX_PLIST="${APPEX}/Contents/Info.plist"
+APPEX_BIN="${APPEX}/Contents/MacOS/LimniumFileProvider"
+if [[ -d "${APPEX}" ]]; then
+    pass "Contents/PlugIns/LimniumFileProvider.appex present"
+else
+    fail "missing Contents/PlugIns/LimniumFileProvider.appex"
+fi
+appex_plist_get() {
+    plutil -extract "$1" raw -o - "${APPEX_PLIST}" 2>/dev/null || true
+}
+if [[ -f "${APPEX_PLIST}" ]]; then
+    if plutil -lint "${APPEX_PLIST}" >/dev/null 2>&1; then
+        pass "plutil -lint appex Info.plist"
+    else
+        fail "plutil -lint appex Info.plist"
+    fi
+    appex_expect() {
+        local key="$1" expected="$2" actual
+        actual="$(appex_plist_get "${key}")"
+        if [[ "${actual}" == "${expected}" ]]; then
+            pass "appex ${key} = ${actual}"
+        else
+            fail "appex ${key} = '${actual:-<missing>}' (expected '${expected}')"
+        fi
+    }
+    appex_expect CFBundleIdentifier "com.limnium.Limnium.FileProvider"
+    appex_expect CFBundleExecutable "LimniumFileProvider"
+    appex_expect CFBundlePackageType "XPC!"
+    appex_expect NSExtension.NSExtensionPointIdentifier "com.apple.fileprovider-nonui"
+    appex_expect NSExtension.NSExtensionPrincipalClass "LimniumFileProviderExtension"
+    for key in CFBundleShortVersionString CFBundleVersion LSMinimumSystemVersion; do
+        value="$(appex_plist_get "${key}")"
+        if [[ -n "${value}" ]]; then
+            pass "appex ${key} present"
+        else
+            fail "appex Info.plist missing ${key}"
+        fi
+    done
+else
+    fail "missing appex Info.plist (${APPEX_PLIST})"
+fi
+if [[ -f "${APPEX_BIN}" && -x "${APPEX_BIN}" ]]; then
+    pass "appex executable present and executable"
+else
+    fail "appex executable missing or not executable (${APPEX_BIN})"
+fi
+if [[ -f "${APPEX_BIN}" ]]; then
+    appex_archs="$(lipo -archs "${APPEX_BIN}" 2>/dev/null || true)"
+    if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
+        if [[ "${appex_archs}" == *arm64* && "${appex_archs}" == *x86_64* ]]; then
+            pass "appex executable universal (${appex_archs})"
+        else
+            fail "appex executable is not universal: ${appex_archs}"
+        fi
+    else
+        info "appex executable architectures: ${appex_archs}"
+    fi
+fi
+
+# ------------------------------------------------------------------
 section "Code signature"
 # ------------------------------------------------------------------
 SIGNED=0
@@ -233,7 +301,8 @@ else
     else
         fail "Hardened Runtime flag not set on app bundle"
     fi
-    for spec in "Contents/MacOS/Limnium" "Contents/Helpers/limnium" "Contents/Helpers/limniumd"; do
+    for spec in "Contents/MacOS/Limnium" "Contents/Helpers/limnium" "Contents/Helpers/limniumd" \
+        "Contents/PlugIns/LimniumFileProvider.appex/Contents/MacOS/LimniumFileProvider"; do
         BIN="${APP_PATH}/${spec}"
         [[ -f "${BIN}" ]] || continue
         CODESIGN_INFO="$(codesign -d --verbose=4 "${BIN}" 2>&1 || true)"
@@ -243,6 +312,15 @@ else
             fail "Hardened Runtime flag not set on ${spec}"
         fi
     done
+    APPEX="${APP_PATH}/Contents/PlugIns/LimniumFileProvider.appex"
+    if [[ -d "${APPEX}" ]]; then
+        if codesign --verify --deep --strict --verbose=2 "${APPEX}" > "${TMPDIR_PF}/codesign-appex.txt" 2>&1; then
+            pass "codesign --verify --deep --strict (appex)"
+        else
+            fail "codesign --verify --deep --strict (appex)"
+            sed 's/^/    /' "${TMPDIR_PF}/codesign-appex.txt" || true
+        fi
+    fi
 fi
 
 # ------------------------------------------------------------------
