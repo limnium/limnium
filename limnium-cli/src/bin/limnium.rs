@@ -2099,6 +2099,11 @@ enum Cmd {
         /// Resume scheduled snapshot cycles after a pause.
         #[arg(long)]
         resume: bool,
+        /// Pause scheduled snapshot cycles for a duration (`30m`, `2h`,
+        /// `1d`, or bare seconds); implies `--pause` and resumes
+        /// automatically when the deadline passes.
+        #[arg(long = "pause-for", value_name = "DURATION")]
+        pause_for: Option<String>,
         /// Show the current schedule.
         #[arg(long)]
         list: bool,
@@ -3720,6 +3725,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             no_apfs_snapshot,
             pause,
             resume,
+            pause_for,
             list,
         } => {
             let limits = if upload_bps.is_some()
@@ -3757,7 +3763,18 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 (false, true) => Some(false),
                 (false, false) => None,
             };
-            let paused = match (pause, resume) {
+            let pause_until_ms = pause_for
+                .as_deref()
+                .map(|text| {
+                    parse_pause_for_ms(text).ok_or_else(|| {
+                        limnium_core::VaultError::Corrupt(format!(
+                            "invalid --pause-for `{text}` (use e.g. 30m, 2h, 1d)"
+                        ))
+                    })
+                })
+                .transpose()?
+                .map(|ms| limnium_core::now_ms().saturating_add(ms));
+            let paused = match (pause || pause_for.is_some(), resume) {
                 (true, true) => {
                     return Err(limnium_core::VaultError::Corrupt(
                         "--pause and --resume are mutually exclusive".to_string(),
@@ -3780,6 +3797,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 monitor,
                 apfs,
                 paused,
+                pause_until_ms,
                 &ScheduleCloudArgs {
                     providers: cloud_sync_providers,
                     clear: clear_cloud_sync,
@@ -3921,6 +3939,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             no_apfs_snapshot,
             pause,
             resume,
+            pause_for,
             ..
         } => {
             let apfs = match (apfs_snapshot, no_apfs_snapshot) {
@@ -3970,7 +3989,18 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 || cloud_sync_bytes_per_second.is_some()
                 || *cloud_sync_no_resume
                 || *cloud_sync_allow_archive;
-            let paused = match (pause, resume) {
+            let pause_until_ms = pause_for
+                .as_deref()
+                .map(|text| {
+                    parse_pause_for_ms(text).ok_or_else(|| {
+                        error_line(&format!(
+                            "invalid --pause-for `{text}` (use e.g. 30m, 2h, 1d)"
+                        ))
+                    })
+                })
+                .transpose()?
+                .map(|ms| limnium_core::now_ms().saturating_add(ms));
+            let paused = match (*pause || pause_for.is_some(), *resume) {
                 (true, true) => {
                     return Err(error_line("--pause and --resume are mutually exclusive"));
                 }
@@ -3993,7 +4023,10 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                         "--pause/--resume cannot be combined with other schedule options over daemon IPC",
                     ));
                 }
-                return Ok(Request::PauseSchedule { paused });
+                return Ok(Request::PauseSchedule {
+                    paused,
+                    until_ms: if paused { pause_until_ms } else { None },
+                });
             }
             if cloud_touched {
                 if source.is_some()
@@ -5544,6 +5577,27 @@ impl ScheduleCloudArgs {
     }
 }
 
+/// Parse a `--pause-for` duration (`30m`, `2h`, `1d`, `45s`, or bare
+/// seconds) into milliseconds. `None` for empty, zero, or malformed text.
+fn parse_pause_for_ms(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (digits, unit_ms) = match text.as_bytes().last()? {
+        b's' | b'S' => (&text[..text.len() - 1], 1_000u64),
+        b'm' | b'M' => (&text[..text.len() - 1], 60_000u64),
+        b'h' | b'H' => (&text[..text.len() - 1], 3_600_000u64),
+        b'd' | b'D' => (&text[..text.len() - 1], 86_400_000u64),
+        _ => (text, 1_000u64),
+    };
+    let value: u64 = digits.trim().parse().ok()?;
+    if value == 0 {
+        return None;
+    }
+    value.checked_mul(unit_ms)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn schedule(
     vault_dir: &Path,
@@ -5558,6 +5612,7 @@ fn schedule(
     duplicates_monitor: Option<limnium_core::duplicates_monitor::DuplicatesMonitorPatch>,
     apfs: Option<bool>,
     paused: Option<bool>,
+    pause_until_ms: Option<u64>,
     cloud: &ScheduleCloudArgs,
 ) -> CmdResult {
     Vault::open(vault_dir)?;
@@ -5570,7 +5625,7 @@ fn schedule(
         || duplicates_monitor.is_some();
     let limits_changed = limits.is_some();
     let apfs_changed = apfs.is_some();
-    let paused_changed = paused.is_some();
+    let paused_changed = paused.is_some() || pause_until_ms.is_some();
     let cloud_changed = cloud.touched();
     let show =
         list || (!changed && !limits_changed && !cloud_changed && !apfs_changed && !paused_changed);
@@ -5598,7 +5653,9 @@ fn schedule(
     if let Some(value) = apfs {
         cfg.apfs_snapshot = value;
     }
-    if let Some(value) = paused {
+    if let Some(until) = pause_until_ms {
+        cfg.set_paused_until(Some(until), limnium_core::now_ms());
+    } else if let Some(value) = paused {
         cfg.set_paused(value);
     }
     if cloud.clear {
@@ -5653,6 +5710,7 @@ fn schedule(
         "duplicates_monitor": cfg.duplicates_monitor,
         "apfs_snapshot": cfg.apfs_snapshot,
         "paused": cfg.paused,
+        "paused_until_ms": cfg.paused_until_ms,
     }))
 }
 

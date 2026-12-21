@@ -1738,7 +1738,9 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             duplicates_monitor.as_ref(),
         ),
         Request::SetApfsSnapshot { enabled } => handle_set_apfs_snapshot(shared, *enabled),
-        Request::PauseSchedule { paused } => handle_pause_schedule(shared, *paused),
+        Request::PauseSchedule { paused, until_ms } => {
+            handle_pause_schedule(shared, *paused, *until_ms)
+        }
         Request::Snapshots => with_vault_json(shared, |vault| {
             serde_json::to_value(vault.snapshots()).map_err(|e| e.to_string())
         }),
@@ -2066,6 +2068,7 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
         in_progress,
         paused,
         schedule_paused,
+        paused_until_ms,
         maintenance,
         policy_source,
         policy_file,
@@ -2082,7 +2085,11 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
             state.config.rpo_secs,
             state.in_progress.clone(),
             state.paused,
-            state.config.paused,
+            state.config.is_schedule_paused(limnium_core::now_ms()),
+            state
+                .config
+                .paused_until_ms
+                .filter(|until| *until > limnium_core::now_ms()),
             state.maintenance.clone(),
             state.resolved_policy.source,
             policy_file,
@@ -2156,6 +2163,9 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
                     "schedule_paused".to_string(),
                     serde_json::json!(schedule_paused),
                 );
+                if let Some(until) = paused_until_ms {
+                    obj.insert("paused_until_ms".to_string(), serde_json::json!(until));
+                }
                 obj.insert(
                     "holds".to_string(),
                     serde_json::json!(
@@ -2177,17 +2187,37 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
 /// telemetry on change. Manual backups (`Request::Backup`, `--once`)
 /// still run while paused; the schedule loop skips due cycles and
 /// continuous triggers until resumed.
-fn handle_pause_schedule(shared: &Arc<Mutex<Shared>>, paused: bool) -> Reply {
+fn handle_pause_schedule(
+    shared: &Arc<Mutex<Shared>>,
+    paused: bool,
+    until_ms: Option<u64>,
+) -> Reply {
     let Ok(mut state) = shared.lock() else {
         return Reply::err("daemon state poisoned");
     };
+    let now = limnium_core::now_ms();
     let mut next = state.config.clone();
-    let previous = next.set_paused(paused);
+    let previous = next.is_schedule_paused(now);
+    let now_paused = if paused {
+        if let Some(until) = until_ms.filter(|until| *until > now) {
+            next.set_paused_until(Some(until), now)
+        } else if until_ms.is_some() {
+            // A deadline already in the past resumes instead of pausing.
+            next.set_paused(false);
+            false
+        } else {
+            next.set_paused(true);
+            next.is_schedule_paused(now)
+        }
+    } else {
+        next.set_paused(false);
+        next.is_schedule_paused(now)
+    };
     if let Err(e) = next.save(&state.vault_dir) {
         return Reply::err(format!("save daemon config: {e}"));
     }
     state.config = next;
-    if paused {
+    if now_paused {
         state.paused = Some("user");
     } else if state.paused == Some("user") {
         state.paused = None;
@@ -2197,8 +2227,11 @@ fn handle_pause_schedule(shared: &Arc<Mutex<Shared>>, paused: bool) -> Reply {
         Err(e) => return Reply::err(e.to_string()),
     };
     drop(state);
-    if previous != paused {
-        telemetry("schedule-paused", serde_json::json!({"paused": paused}));
+    if previous != now_paused {
+        telemetry(
+            "schedule-paused",
+            serde_json::json!({"paused": now_paused, "until_ms": until_ms}),
+        );
     }
     Reply::ok(value)
 }
@@ -3995,7 +4028,7 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool) -> i32 {
                     }
                     let manual = state.backup_requested;
                     let now = now_ms();
-                    let paused = state.config.paused;
+                    let paused = state.config.is_schedule_paused(now);
                     let wake = schedule_wake(now, next_due, manual, paused, false);
                     state.backup_requested = false;
                     let due = !matches!(wake, ScheduleWake::Idle);
@@ -4843,7 +4876,13 @@ mod tests {
         let shared = test_shared(&vault_dir);
         assert!(!shared.lock().expect("lock").config.paused);
 
-        let reply = handle_request(&Request::PauseSchedule { paused: true }, &shared);
+        let reply = handle_request(
+            &Request::PauseSchedule {
+                paused: true,
+                until_ms: None,
+            },
+            &shared,
+        );
         assert!(reply.ok, "{reply:?}");
         let value = reply.result.expect("result");
         assert_eq!(value["paused"], true, "{value}");
@@ -4867,7 +4906,13 @@ mod tests {
         assert!(backup.ok, "{backup:?}");
         assert!(shared.lock().expect("lock").backup_requested);
 
-        let reply = handle_request(&Request::PauseSchedule { paused: false }, &shared);
+        let reply = handle_request(
+            &Request::PauseSchedule {
+                paused: false,
+                until_ms: None,
+            },
+            &shared,
+        );
         assert!(reply.ok, "{reply:?}");
         let value = reply.result.expect("result");
         assert_eq!(value["paused"], false, "{value}");

@@ -2403,6 +2403,12 @@ pub trait VaultClient {
         let _ = paused;
         None
     }
+    /// Pause the daemon's scheduled snapshot cycles until `until_ms`
+    /// (unix ms; resumes automatically; #159). `None` when unreachable.
+    fn set_schedule_paused_until(&self, until_ms: u64) -> Option<Outcome> {
+        let _ = until_ms;
+        None
+    }
     /// Add/replace a protected source through IPC.
     fn add_source(&self, path: &str) -> Option<Outcome> {
         let _ = path;

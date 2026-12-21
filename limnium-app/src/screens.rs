@@ -460,6 +460,12 @@ impl LimniumApp {
             }
             Self::spawn_status_poll(cx);
         }
+        if app.prefs.menu_bar_only && crate::statusbar::runtime_status().is_active() {
+            let _ = crate::statusbar::set_dock_visible(false);
+        }
+        if app.prefs.launch_at_login {
+            let _ = crate::login_item::set_launch_at_login(true);
+        }
         Self::spawn_activation_poll(cx);
         app
     }
@@ -868,6 +874,29 @@ impl LimniumApp {
                 };
                 self.toast = Some(message.into());
                 true
+            }
+            StatusAction::PauseOneHour => {
+                let until = limnium_core::now_ms().saturating_add(3_600_000);
+                let message = match self.client.set_schedule_paused_until(until) {
+                    Some(outcome) => outcome.message,
+                    None => "Connect to limniumd to pause scheduled snapshots".to_string(),
+                };
+                self.toast = Some(message.into());
+                true
+            }
+            StatusAction::PauseUntilTomorrow => {
+                let now = limnium_core::now_ms();
+                let until = (now / 86_400_000 + 1) * 86_400_000;
+                let message = match self.client.set_schedule_paused_until(until) {
+                    Some(outcome) => outcome.message,
+                    None => "Connect to limniumd to pause scheduled snapshots".to_string(),
+                };
+                self.toast = Some(message.into());
+                true
+            }
+            StatusAction::Quit => {
+                cx.quit();
+                false
             }
         }
     }
@@ -10165,6 +10194,7 @@ impl LimniumApp {
                 .child(Self::settings_daemon_card(&settings, offline, self.locale)),
         )
         .child(self.settings_service_card(cx))
+        .child(self.settings_startup_card(cx))
         .child(
             div()
                 .flex()
@@ -11697,6 +11727,86 @@ impl LimniumApp {
              limnium schedule --cloud-sync-providers …"
                 .to_string(),
         ))
+    }
+
+    /// Settings → Startup & window (#159): launch at login and
+    /// menu-bar-only mode (macOS).
+    fn settings_startup_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let launch = self.prefs.launch_at_login;
+        let only = self.prefs.menu_bar_only;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded_xl()
+            .px_5()
+            .py_4()
+            .bg(card_bg())
+            .border_1()
+            .border_color(BORDER)
+            .shadow_sm()
+            .child(Self::section_label("STARTUP & WINDOW"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::toggle_pill(
+                        cx,
+                        "startup-launch-at-login",
+                        "Launch Limnium at login",
+                        launch,
+                        |this, _, _, cx| {
+                            let next = !this.prefs.launch_at_login;
+                            match crate::login_item::set_launch_at_login(next) {
+                                Ok(()) => {
+                                    this.prefs.launch_at_login = next;
+                                    let _ = this.prefs.save();
+                                    this.toast = Some(if next {
+                                        "Limnium will launch at login".into()
+                                    } else {
+                                        "Launch at login disabled".into()
+                                    });
+                                }
+                                Err(error) => {
+                                    this.toast =
+                                        Some(format!("Launch at login failed: {error}").into());
+                                }
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .child(Self::toggle_pill(
+                        cx,
+                        "startup-menu-bar-only",
+                        "Menu-bar only (hide Dock icon)",
+                        only,
+                        |this, _, _, cx| {
+                            let next = !this.prefs.menu_bar_only;
+                            match crate::statusbar::set_dock_visible(!next) {
+                                Ok(()) => {
+                                    this.prefs.menu_bar_only = next;
+                                    let _ = this.prefs.save();
+                                    this.toast = Some(if next {
+                                        "Menu-bar only — Dock icon hidden".into()
+                                    } else {
+                                        "Dock icon shown".into()
+                                    });
+                                }
+                                Err(error) => {
+                                    this.toast =
+                                        Some(format!("Menu-bar only failed: {error}").into());
+                                }
+                            }
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(Self::hint(
+                "Launch at login writes a per-user LaunchAgent plist; menu-bar only hides the Dock icon and keeps the menu-bar extra (macOS packaged app). Preferences persist in app-settings.json."
+                    .to_string(),
+            ))
     }
 
     /// Settings → About Limnium (#163): version, license, and links.

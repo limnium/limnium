@@ -960,7 +960,8 @@ unexported), so macOS uses audited native shims instead of GPUI
 surfaces. The **menu-bar extra** is `packaging/macos/status/LimniumStatus.m`
 compiled to `Contents/Frameworks/LimniumStatus.dylib` (one `NSStatusItem`
 with an `NSMenu`: status line, Open Limnium, Back Up Now, Pause/Resume,
-separator, progress line). The status item is a template SF Symbol
+Pause for 1 hour, Pause until tomorrow, separator, progress line,
+separator, Quit Limnium (#159)). The status item is a template SF Symbol
 (`drop.fill` protected, `arrow.triangle.2.circlepath` backing up,
 `pause.circle.fill` paused, `exclamationmark.triangle.fill` at risk,
 `wifi.slash` offline; text title fallback) and the full state title
@@ -971,7 +972,11 @@ window closes so polling keeps running with no window open; Dock /
 Finder activation (`cx.on_reopen`) and the menu-bar Open action reopen
 the window when it was closed and activate it otherwise. Menu actions
 enqueue codes polled every 1 s: Open activates and reopens, Back Up
-Now rides `Request::Backup`, and
+Now rides `Request::Backup`, Pause for 1 hour / Pause until tomorrow send
+`Request::PauseSchedule` with a timed deadline (daemon config
+`paused_until_ms`; scheduled cycles skip while `now < deadline` and
+resume automatically, CLI `limnium schedule --pause-for <30m|2h|1d>`),
+Quit exits the app, and
 Pause/Resume sends `Request::PauseSchedule` (`limnium schedule --pause`
 / `--resume` persists `daemon.json` `paused`; scheduled cycles and
 continuous triggers skip while paused, manual backups still run,
@@ -980,6 +985,13 @@ The persisted `menu_bar_status` pref (default on) and a Settings →
 Alerts toggle control it; dev builds without the dylib show
 `menu-bar extra unavailable`, tests never create real status items (pure
 helpers/prefs only).
+
+**Startup & window (#159)**: Settings → Startup & window carries the
+macOS **Launch Limnium at login** toggle (writes/removes
+`~/Library/LaunchAgents/com.limnium.Limnium.plist` pointing at the app
+executable) and **Menu-bar only (hide Dock icon)** (switches the
+activation policy to Accessory/Regular through the menu-bar shim).
+Preferences persist in `app-settings.json` and are re-applied at launch.
 
 **In-app daemon service setup**: Settings → **Background protection**
 (and the onboarding Finish step when `limniumd` is offline) installs,

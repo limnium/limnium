@@ -10,6 +10,7 @@ pub mod duplicates_ui;
 pub mod geometry;
 pub mod junk_ui;
 pub mod linux_notify;
+pub mod login_item;
 pub mod model;
 pub mod notify;
 pub mod onboarding;

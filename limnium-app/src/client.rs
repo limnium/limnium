@@ -460,7 +460,14 @@ impl VaultClient for DaemonClient {
 
     fn set_schedule_paused(&self, paused: bool) -> Option<Outcome> {
         {
-            let reply = ipc::call(&self.vault, &Request::PauseSchedule { paused }).ok()?;
+            let reply = ipc::call(
+                &self.vault,
+                &Request::PauseSchedule {
+                    paused,
+                    until_ms: None,
+                },
+            )
+            .ok()?;
             Some(if reply.ok {
                 let mut outcome = Outcome::done(if paused {
                     "Scheduled backups paused — manual Back Up Now still works"
@@ -484,6 +491,25 @@ impl VaultClient for DaemonClient {
                 ))
             })
         }
+    }
+
+    fn set_schedule_paused_until(&self, until_ms: u64) -> Option<Outcome> {
+        let reply = ipc::call(
+            &self.vault,
+            &Request::PauseSchedule {
+                paused: true,
+                until_ms: Some(until_ms),
+            },
+        )
+        .ok()?;
+        Some(if reply.ok {
+            Outcome::done("Scheduled backups paused — they resume automatically at the deadline")
+        } else {
+            Outcome::failed(format!(
+                "pause schedule failed: {}",
+                reply.error.unwrap_or_else(|| "unknown".to_string())
+            ))
+        })
     }
 
     fn set_rpo(&self, rpo_secs: u64) -> Option<Outcome> {

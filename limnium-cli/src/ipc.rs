@@ -60,6 +60,12 @@ pub enum Request {
     /// a field.
     PauseSchedule {
         paused: bool,
+        /// Optional timed-pause deadline (unix ms). With `paused: true`
+        /// the schedule pauses until this instant and then resumes
+        /// automatically; `None` keeps the indefinite pause. Ignored
+        /// (resume) when `paused` is false or the deadline has passed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_ms: Option<u64>,
     },
     /// Enable/disable the opt-in macOS APFS local-snapshot hook (#93)
     /// in `<vault>/daemon.json` and the running daemon.
@@ -1116,11 +1122,30 @@ mod tests {
         let pause: Request = serde_json::from_str(r#"{"cmd":"pause-schedule","paused":true}"#)
             .expect("pause schedule");
         match pause {
-            Request::PauseSchedule { paused } => assert!(paused),
+            Request::PauseSchedule { paused, until_ms } => {
+                assert!(paused);
+                assert_eq!(until_ms, None);
+            }
             other => panic!("expected PauseSchedule, got {other:?}"),
         }
-        let resume_line = serde_json::to_string(&Request::PauseSchedule { paused: false })
-            .expect("serialize resume");
+        let timed_line = serde_json::to_string(&Request::PauseSchedule {
+            paused: true,
+            until_ms: Some(1234),
+        })
+        .expect("serialize timed pause");
+        assert!(timed_line.contains(r#""until_ms":1234"#), "{timed_line}");
+        match serde_json::from_str::<Request>(&timed_line).expect("parse timed") {
+            Request::PauseSchedule { paused, until_ms } => {
+                assert!(paused);
+                assert_eq!(until_ms, Some(1234));
+            }
+            other => panic!("expected PauseSchedule, got {other:?}"),
+        }
+        let resume_line = serde_json::to_string(&Request::PauseSchedule {
+            paused: false,
+            until_ms: None,
+        })
+        .expect("serialize resume");
         assert!(
             resume_line.contains(r#""cmd":"pause-schedule""#)
                 && resume_line.contains(r#""paused":false"#),

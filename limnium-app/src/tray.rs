@@ -63,6 +63,14 @@ pub const MENU_ID_TOGGLE_PAUSE: i32 = 4;
 pub const MENU_ID_SEPARATOR: i32 = 5;
 /// Disabled progress line (visible while a snapshot is running).
 pub const MENU_ID_PROGRESS: i32 = 6;
+/// `Pause for 1 hour` (#159).
+pub const MENU_ID_PAUSE_ONE_HOUR: i32 = 7;
+/// `Pause until tomorrow` (#159).
+pub const MENU_ID_PAUSE_UNTIL_TOMORROW: i32 = 8;
+/// Separator before the Quit item.
+pub const MENU_ID_SEPARATOR_QUIT: i32 = 9;
+/// `Quit Limnium` (#159).
+pub const MENU_ID_QUIT: i32 = 10;
 
 /// Label for the `Open Limnium` item.
 pub const LABEL_OPEN: &str = "Open Limnium";
@@ -72,6 +80,12 @@ pub const LABEL_BACKUP_NOW: &str = "Back Up Now";
 pub const LABEL_PAUSE: &str = "Pause";
 /// Label for the pause toggle when scheduled snapshots are paused.
 pub const LABEL_RESUME: &str = "Resume";
+/// Label for the timed one-hour pause item.
+pub const LABEL_PAUSE_ONE_HOUR: &str = "Pause for 1 hour";
+/// Label for the timed pause-until-tomorrow item.
+pub const LABEL_PAUSE_UNTIL_TOMORROW: &str = "Pause until tomorrow";
+/// Label for the Quit item.
+pub const LABEL_QUIT: &str = "Quit Limnium";
 
 /// Kind of one menu entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +234,20 @@ pub fn menu_entries(display: &StatusDisplay) -> Vec<MenuEntry> {
             kind: MenuEntryKind::Standard,
         },
         MenuEntry {
+            id: MENU_ID_PAUSE_ONE_HOUR,
+            label: LABEL_PAUSE_ONE_HOUR.to_string(),
+            enabled: true,
+            visible: true,
+            kind: MenuEntryKind::Standard,
+        },
+        MenuEntry {
+            id: MENU_ID_PAUSE_UNTIL_TOMORROW,
+            label: LABEL_PAUSE_UNTIL_TOMORROW.to_string(),
+            enabled: true,
+            visible: true,
+            kind: MenuEntryKind::Standard,
+        },
+        MenuEntry {
             id: MENU_ID_SEPARATOR,
             label: String::new(),
             enabled: false,
@@ -233,6 +261,20 @@ pub fn menu_entries(display: &StatusDisplay) -> Vec<MenuEntry> {
             visible: progress_visible(display),
             kind: MenuEntryKind::Standard,
         },
+        MenuEntry {
+            id: MENU_ID_SEPARATOR_QUIT,
+            label: String::new(),
+            enabled: false,
+            visible: true,
+            kind: MenuEntryKind::Separator,
+        },
+        MenuEntry {
+            id: MENU_ID_QUIT,
+            label: LABEL_QUIT.to_string(),
+            enabled: true,
+            visible: true,
+            kind: MenuEntryKind::Standard,
+        },
     ]
 }
 
@@ -243,6 +285,9 @@ pub fn action_for_menu_id(id: i32) -> Option<StatusAction> {
         MENU_ID_OPEN => Some(StatusAction::Open),
         MENU_ID_BACKUP_NOW => Some(StatusAction::BackupNow),
         MENU_ID_TOGGLE_PAUSE => Some(StatusAction::TogglePause),
+        MENU_ID_PAUSE_ONE_HOUR => Some(StatusAction::PauseOneHour),
+        MENU_ID_PAUSE_UNTIL_TOMORROW => Some(StatusAction::PauseUntilTomorrow),
+        MENU_ID_QUIT => Some(StatusAction::Quit),
         _ => None,
     }
 }
@@ -1034,8 +1079,12 @@ mod tests {
                 MENU_ID_OPEN,
                 MENU_ID_BACKUP_NOW,
                 MENU_ID_TOGGLE_PAUSE,
+                MENU_ID_PAUSE_ONE_HOUR,
+                MENU_ID_PAUSE_UNTIL_TOMORROW,
                 MENU_ID_SEPARATOR,
-                MENU_ID_PROGRESS
+                MENU_ID_PROGRESS,
+                MENU_ID_SEPARATOR_QUIT,
+                MENU_ID_QUIT
             ],
             "menu order is deterministic"
         );
@@ -1044,8 +1093,12 @@ mod tests {
         assert_eq!(entries[1].label, "Open Limnium");
         assert_eq!(entries[2].label, "Back Up Now");
         assert_eq!(entries[3].label, "Pause");
-        assert_eq!(entries[4].kind, MenuEntryKind::Separator);
-        assert!(!entries[5].visible, "progress hidden while idle");
+        assert_eq!(entries[4].label, LABEL_PAUSE_ONE_HOUR);
+        assert_eq!(entries[5].label, LABEL_PAUSE_UNTIL_TOMORROW);
+        assert_eq!(entries[6].kind, MenuEntryKind::Separator);
+        assert!(!entries[7].visible, "progress hidden while idle");
+        assert_eq!(entries[8].kind, MenuEntryKind::Separator);
+        assert_eq!(entries[9].label, LABEL_QUIT);
         assert_eq!(action_for_menu_id(MENU_ID_OPEN), Some(StatusAction::Open));
         assert_eq!(
             action_for_menu_id(MENU_ID_BACKUP_NOW),
@@ -1055,8 +1108,18 @@ mod tests {
             action_for_menu_id(MENU_ID_TOGGLE_PAUSE),
             Some(StatusAction::TogglePause)
         );
+        assert_eq!(
+            action_for_menu_id(MENU_ID_PAUSE_ONE_HOUR),
+            Some(StatusAction::PauseOneHour)
+        );
+        assert_eq!(
+            action_for_menu_id(MENU_ID_PAUSE_UNTIL_TOMORROW),
+            Some(StatusAction::PauseUntilTomorrow)
+        );
+        assert_eq!(action_for_menu_id(MENU_ID_QUIT), Some(StatusAction::Quit));
         assert_eq!(action_for_menu_id(MENU_ID_STATUS), None);
         assert_eq!(action_for_menu_id(MENU_ID_SEPARATOR), None);
+        assert_eq!(action_for_menu_id(MENU_ID_SEPARATOR_QUIT), None);
         assert_eq!(action_for_menu_id(MENU_ID_PROGRESS), None);
         assert_eq!(action_for_menu_id(99), None);
     }
@@ -1067,8 +1130,8 @@ mod tests {
         status.progress_line = "Backing up · 4 / 10 files".to_string();
         let entries = menu_entries(&status);
         assert_eq!(entries[3].label, "Resume", "paused flips pause label");
-        assert!(entries[5].visible, "progress visible while backing up");
-        assert_eq!(entries[5].label, "Backing up · 4 / 10 files");
+        assert!(entries[7].visible, "progress visible while backing up");
+        assert_eq!(entries[7].label, "Backing up · 4 / 10 files");
         assert!(progress_visible(&status), "backing up with progress text");
 
         status.progress_line.clear();
@@ -1093,7 +1156,7 @@ mod tests {
             root.property("children-display"),
             Some(&MenuPropertyValue::Str("submenu".to_string()))
         );
-        assert_eq!(root.children.len(), 6, "six top-level menu entries");
+        assert_eq!(root.children.len(), 10, "ten top-level menu entries");
         let open = layout_node(&root, MENU_ID_OPEN).expect("open node");
         assert_eq!(
             open.property("label"),
@@ -1110,8 +1173,8 @@ mod tests {
         );
         assert_eq!(
             layout_nodes(&root).len(),
-            7,
-            "root plus six entries in pre-order"
+            11,
+            "root plus ten entries in pre-order"
         );
         assert!(layout_node(&root, 99).is_none(), "unknown id not found");
     }
