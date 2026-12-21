@@ -332,8 +332,8 @@ mod tests {
         }
         assert_eq!(JunkField::Path.index(), 0);
         assert_eq!(JunkField::MaxDepth.index(), 4);
-        assert!(!JunkField::Path.label().is_empty());
-        assert!(!JunkField::MaxEntries.placeholder().is_empty());
+        assert_ne!(JunkField::Path.label(), "");
+        assert_ne!(JunkField::MaxEntries.placeholder(), "");
     }
 
     #[test]

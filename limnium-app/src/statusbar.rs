@@ -537,7 +537,7 @@ pub fn notify(title: &str, body: &str, level: crate::notify::NotifyLevel) -> Res
 #[cfg(target_os = "linux")]
 // The shared runtime API returns `Result` for every backend; the Linux
 // queue has no error path for `take_action`.
-#[allow(clippy::unnecessary_wraps)]
+#[allow(clippy::unnecessary_wraps, clippy::unused_self)]
 mod imp {
     use super::{StatusAction, StatusDisplay};
 
@@ -576,7 +576,7 @@ mod imp {
 #[cfg(target_os = "windows")]
 // The shared runtime API returns `Result` for every backend; the Windows
 // queue has no error path for `take_action`.
-#[allow(clippy::unnecessary_wraps)]
+#[allow(clippy::unnecessary_wraps, clippy::unused_self)]
 mod imp {
     use super::{StatusAction, StatusDisplay};
 

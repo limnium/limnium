@@ -122,7 +122,7 @@ mod tests {
         let backups = filter(&all, "BACK up");
         assert_eq!(backups.len(), 1, "multi-token match, case-insensitive");
         assert_eq!(all[backups[0]].action, PaletteAction::Backup);
-        assert!(filter(&all, "zzz-no-match").is_empty());
+        assert_eq!(filter(&all, "zzz-no-match"), Vec::<usize>::new());
     }
 
     #[test]
