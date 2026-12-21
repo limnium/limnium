@@ -890,7 +890,7 @@ impl Vault {
         }
         let source_key = canonical_key(source);
         let prev_bytes = self.previous_manifest(&source_key)?;
-        let config = snapshot_config(opts)?;
+        let mut config = snapshot_config(opts)?;
         let inline_threshold = u64::from(config.defaults.inline_threshold);
         // Source exclusions (#157): mirror the included subset of the
         // source into a staging tree the engine writer can walk. With
@@ -904,6 +904,15 @@ impl Vault {
                 &opts.exclusions,
             )?)
         };
+        if staged.is_some() {
+            // A staged mirror's directories are freshly created inodes:
+            // their birthtime cannot be reproduced (Linux cannot set it
+            // at all), so extended-metadata capture would make the
+            // manifest root differ between two snapshots of the same
+            // unchanged source (#157 determinism). Permissions, mtimes
+            // and contents still mirror the source.
+            config.capture_extended_metadata = false;
+        }
         let excluded = staged
             .as_ref()
             .map_or_else(crate::exclusions::ExcludedCounts::default, |tree| {

@@ -130,10 +130,15 @@ Sources card show active rule counts per scope.
   mirror** of the source in the OS temp directory: included regular
   files are hard-linked (zero copy; copied with mtime/permissions
   preserved when hard links are unavailable), directories are recreated
-  with source permissions and mtimes, and excluded entries are never
+  with source permissions and timestamps, and excluded entries are never
   linked. The staging directory is removed when the snapshot finishes
   (and on drop). With no exclusions the source is walked directly,
   exactly as before.
+- Because a staged directory is a fresh inode whose birthtime cannot be
+  reproduced, staged (excluded) snapshots disable the engine's
+  extended-metadata capture (`capture_extended_metadata`: birthtime,
+  ACLs, BSD/Linux flags, Windows attributes/ADS); permissions, mtimes
+  and contents still mirror the source.
 - Skipped regular files are reported as `excluded_files` and
   `excluded_bytes` on `SnapshotEntry` (omitted from JSON when zero) and
   as `excluded_files`/`excluded_bytes` in the daemon `snapshot`

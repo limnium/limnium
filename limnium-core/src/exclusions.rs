@@ -34,11 +34,17 @@
 //! ([`StagedTree`]): included regular files are hard-linked (zero copy,
 //! metadata preserved bit-for-bit), excluded entries are never linked,
 //! and directories are recreated with their source permissions and
-//! (on unix) mtimes restored. The staging directory lives in the OS
-//! temp directory and is removed when the snapshot finishes. When
-//! hard links are unavailable (vault and temp directory on different
-//! filesystems, or a filesystem without hard links) files are copied
-//! with their mtime and permissions preserved.
+//! timestamps restored. The staging directory lives in the OS temp
+//! directory and is removed when the snapshot finishes. When hard links
+//! are unavailable (vault and temp directory on different filesystems,
+//! or a filesystem without hard links) files are copied with their mtime
+//! and permissions preserved.
+//!
+//! Staged snapshots disable the engine's extended-metadata capture
+//! (`capture_extended_metadata`): a staged directory is a fresh inode
+//! whose birthtime cannot be reproduced, so capturing it would make the
+//! manifest root differ between two snapshots of the same unchanged
+//! source (and leak staging-run timestamps into restored metadata).
 //!
 //! Existing snapshots are never rewritten: exclusions only filter new
 //! snapshots.
@@ -410,24 +416,57 @@ fn apply_dir_metadata(dst: &Path, meta: &fs::Metadata) -> Result<()> {
     // Permissions after the children exist: a read-only source dir must
     // not block staging writes.
     fs::set_permissions(dst, meta.permissions())?;
-    #[cfg(unix)]
-    {
-        // Directory mtimes are part of the snapshot metadata; restore
-        // them on unix (Windows has no std API to open a directory for
-        // timestamp updates).
-        let mut times = FileTimes::new();
-        if let Ok(modified) = meta.modified() {
-            times = times.set_modified(modified);
-        }
-        if let Ok(accessed) = meta.accessed() {
-            times = times.set_accessed(accessed);
-        }
-        if let Ok(dir) = fs::File::open(dst) {
-            let _ = dir.set_times(times);
-        }
-    }
+    restore_dir_times(dst, meta);
     Ok(())
 }
+
+#[cfg(any(unix, windows))]
+fn dir_times(meta: &fs::Metadata) -> FileTimes {
+    let mut times = FileTimes::new();
+    if let Ok(modified) = meta.modified() {
+        times = times.set_modified(modified);
+    }
+    if let Ok(accessed) = meta.accessed() {
+        times = times.set_accessed(accessed);
+    }
+    times
+}
+
+#[cfg(unix)]
+fn restore_dir_times(dst: &Path, meta: &fs::Metadata) {
+    // Directory mtimes are part of the snapshot metadata; `File::open`
+    // can open a directory read-only on unix.
+    if let Ok(dir) = fs::File::open(dst) {
+        let _ = dir.set_times(dir_times(meta));
+    }
+}
+
+#[cfg(windows)]
+fn restore_dir_times(dst: &Path, meta: &fs::Metadata) {
+    // Windows `File::open` cannot open a directory; a handle with
+    // `FILE_FLAG_BACKUP_SEMANTICS` and attribute access can carry
+    // `SetFileTime` (the same technique as `fidelity.rs`).
+    use std::os::windows::fs::{FileTimesExt as _, OpenOptionsExt as _};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+    };
+    let access = FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0;
+    let Ok(dir) = fs::OpenOptions::new()
+        .access_mode(access)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(dst)
+    else {
+        return;
+    };
+    let mut times = dir_times(meta);
+    if let Ok(created) = meta.created() {
+        times = times.set_created(created);
+    }
+    let _ = dir.set_times(times);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn restore_dir_times(_dst: &Path, _meta: &fs::Metadata) {}
 
 fn count_excluded(path: &Path, meta: &fs::Metadata, counts: &mut ExcludedCounts) {
     if meta.file_type().is_symlink() {
