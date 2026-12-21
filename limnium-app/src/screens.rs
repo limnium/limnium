@@ -19,6 +19,7 @@ use crate::ai_ui::{
 };
 use crate::drill_ui::ReportFormat;
 use crate::duplicates_ui::{self, DuplicatesField, DuplicatesForm};
+use crate::exclusions_ui::{ExclusionField, ExclusionsForm};
 use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout, truncate_to_width};
 use crate::junk_ui::{self, JunkField, JunkForm};
 use crate::model::{
@@ -169,6 +170,11 @@ pub struct LimniumApp {
     restore_conflict: RestoreConflict,
     source_input: String,
     source_focus: FocusHandle,
+    /// Settings → Backup exclusions editor (#157).
+    exclusions_form: ExclusionsForm,
+    exclusions_focus: [FocusHandle; 3],
+    exclusions_error: Option<String>,
+    exclusions_loaded: bool,
     /// Alert webhook URL input (Settings → Alerts).
     webhook_input: String,
     webhook_focus: FocusHandle,
@@ -335,6 +341,8 @@ impl LimniumApp {
         let root_focus = cx.focus_handle();
         let nav_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let source_focus = cx.focus_handle().tab_stop(true);
+        let exclusions_focus: [FocusHandle; 3] =
+            std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let webhook_focus = cx.focus_handle().tab_stop(true);
         let provider_focus = cx.focus_handle().tab_stop(true);
         let wizard_focus = cx.focus_handle().tab_stop(true);
@@ -384,6 +392,10 @@ impl LimniumApp {
             restore_conflict: RestoreConflict::default(),
             source_input: String::new(),
             source_focus,
+            exclusions_form: ExclusionsForm::default(),
+            exclusions_focus,
+            exclusions_error: None,
+            exclusions_loaded: false,
             webhook_input: String::new(),
             webhook_focus,
             native_alerts,
@@ -10731,6 +10743,14 @@ impl LimniumApp {
         self.ensure_ai_config_loaded();
         self.ensure_service_status_loaded();
         let settings = self.client.settings();
+        if !self.exclusions_loaded {
+            self.exclusions_form = ExclusionsForm::from_schedule(
+                self.exclusions_form.target.clone(),
+                &settings.schedule,
+            );
+            self.exclusions_error = None;
+            self.exclusions_loaded = true;
+        }
         let offline = self.client.offline();
         let mut root = div().flex().flex_col().gap_4();
         if offline {
@@ -10773,6 +10793,7 @@ impl LimniumApp {
                 .child(Self::settings_retention_card(&settings, self.locale)),
         )
         .child(self.settings_sources_card(&settings, cx))
+        .child(self.settings_exclusions_card(&settings, cx))
         .child(Self::settings_providers_card(&settings, self.locale))
         .child(self.settings_language_card(cx))
         .child(self.settings_appearance_card(cx))
@@ -11078,6 +11099,15 @@ impl LimniumApp {
                                                 i18n_keys::SETTINGS_TAG,
                                                 &[("tag", &source.tag)],
                                             )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme::fg_faint())
+                                            .child(format!(
+                                                "Exclusions: {}",
+                                                crate::exclusions_ui::summary(&source.exclusions)
+                                            )),
                                     ),
                             ),
                     )
@@ -11185,6 +11215,206 @@ impl LimniumApp {
         card.child(add_row).child(Self::hint(
             "CLI: limnium --daemon schedule --source <dir> · --remove-source <dir>".to_string(),
         ))
+    }
+
+    /// Settings → Backup exclusions (#157): edit the global rules or
+    /// one configured source's rules; show the active summary.
+    #[allow(clippy::too_many_lines)]
+    fn settings_exclusions_card(&mut self, settings: &Settings, cx: &mut Context<Self>) -> Div {
+        let current_target = self.exclusions_form.target.clone();
+        let active: Vec<(String, limnium_core::exclusions::ExclusionRules)> = settings
+            .schedule
+            .sources
+            .iter()
+            .map(|source| (source.path.clone(), source.exclusions.clone()))
+            .collect();
+        let mut card = Self::panel("Exclusions").child(Self::hint(
+            crate::exclusions_ui::active_summary(&settings.schedule.exclusions, &active),
+        ));
+        // Scope selector: the global rules or one source's own rules.
+        let mut scope_row = div().flex().flex_wrap().items_center().gap_2();
+        let mut targets: Vec<(Option<String>, String)> =
+            vec![(None, "All sources (global)".to_string())];
+        for source in &settings.schedule.sources {
+            targets.push((Some(source.path.clone()), source.path.clone()));
+        }
+        for (target, label) in targets {
+            let selected = current_target == target;
+            let click_target = target.clone();
+            let scope_id = target.as_deref().unwrap_or("global").to_string();
+            scope_row = scope_row.child(
+                div()
+                    .id(SharedString::from(format!("exclusions-scope-{scope_id}")))
+                    .focusable()
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .rounded_full()
+                    .px_3()
+                    .py(px(6.))
+                    .min_h(px(MIN_HIT))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(if selected {
+                        dim(theme::accent(), 0.16)
+                    } else {
+                        theme::card()
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        dim(theme::accent(), 0.55)
+                    } else {
+                        theme::border()
+                    })
+                    .text_color(if selected {
+                        theme::fg()
+                    } else {
+                        theme::fg_muted()
+                    })
+                    .hover(|s| {
+                        s.bg(if selected {
+                            dim(theme::accent(), 0.2)
+                        } else {
+                            theme::muted()
+                        })
+                    })
+                    .focus(|s| s.border_color(theme::accent()).text_color(theme::fg()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let settings = this.client.settings();
+                        this.exclusions_form =
+                            ExclusionsForm::from_schedule(click_target.clone(), &settings.schedule);
+                        this.exclusions_error = None;
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        card = card.child(scope_row);
+        card = card
+            .child(self.exclusion_input_field(
+                cx,
+                "exclusions-patterns",
+                ExclusionField::Patterns,
+                420.0,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(self.exclusion_input_field(
+                        cx,
+                        "exclusions-min",
+                        ExclusionField::MinSize,
+                        140.0,
+                    ))
+                    .child(self.exclusion_input_field(
+                        cx,
+                        "exclusions-max",
+                        ExclusionField::MaxSize,
+                        140.0,
+                    )),
+            );
+        if let Some(error) = &self.exclusions_error {
+            card = card.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::danger())
+                    .child(format!("Exclusions: {error}")),
+            );
+        }
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(Self::button(
+                    cx,
+                    "exclusions-apply",
+                    "Apply exclusions",
+                    theme::accent(),
+                    theme::bg(),
+                    |this, _, _, cx| {
+                        this.submit_exclusions();
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "exclusions-clear",
+                    "Clear exclusions",
+                    theme::muted(),
+                    theme::fg(),
+                    |this, _, _, cx| {
+                        this.clear_exclusions();
+                        cx.notify();
+                    },
+                )),
+        );
+        card.child(Self::hint(
+            "Patterns are path prefixes (node_modules/) or globs (*.iso, *.tmp), comma-separated. \
+             Size bounds are inclusive (files are kept when min <= size <= max). \
+             CLI: limnium schedule --exclude <glob> --exclude-max-size 1GB"
+                .to_string(),
+        ))
+    }
+
+    fn exclusion_input_field(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        field: ExclusionField,
+        width: f32,
+    ) -> Div {
+        let focus = self.exclusions_focus[field.index()].clone();
+        let focus_click = focus.clone();
+        let raw = self.exclusions_form.field(field);
+        let empty = raw.trim().is_empty();
+        let text = if empty {
+            field.placeholder().to_string()
+        } else {
+            raw.to_string()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::fg_muted())
+                    .child(field.label().to_string()),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .track_focus(&focus)
+                    .cursor(CursorStyle::IBeam)
+                    .w(px(width))
+                    .min_h(px(MIN_HIT))
+                    .rounded_lg()
+                    .px_3()
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .bg(theme::bg())
+                    .border_1()
+                    .border_color(theme::border_hi())
+                    .text_color(if empty {
+                        theme::fg_faint()
+                    } else {
+                        theme::fg()
+                    })
+                    .focus(|s| s.border_color(theme::accent()))
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.focus(&focus_click);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.on_exclusion_field_key(field, event, window, cx);
+                    }))
+                    .child(text),
+            )
     }
 
     fn settings_retention_card(settings: &Settings, locale: Locale) -> Div {
@@ -13987,6 +14217,78 @@ impl LimniumApp {
             }
             PathInputEdit::Ignore => {}
         }
+    }
+
+    fn on_exclusion_field_key(
+        &mut self,
+        field: ExclusionField,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        let current = self.exclusions_form.field(field).to_string();
+        match edit_path_input(
+            &current,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                *self.exclusions_form.field_mut(field) = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                self.submit_exclusions();
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
+        }
+    }
+
+    /// Settings → Exclusions: validate the form and send the rules to
+    /// the daemon for the selected scope (global or one source).
+    fn submit_exclusions(&mut self) {
+        let offline = "Sample data — connect limniumd to change exclusions";
+        match self.exclusions_form.rules() {
+            Ok(rules) => {
+                let target = self.exclusions_form.target.clone();
+                let outcome = self.client.set_exclusions(target.as_deref(), &rules);
+                let ok = outcome.as_ref().is_some_and(|outcome| outcome.ok);
+                if ok {
+                    self.exclusions_error = None;
+                    let settings = self.client.settings();
+                    self.exclusions_form =
+                        ExclusionsForm::from_schedule(target, &settings.schedule);
+                } else {
+                    self.exclusions_error = Some(outcome_message(outcome.clone(), offline));
+                }
+                self.toast = Some(outcome_message(outcome, offline).into());
+            }
+            Err(message) => {
+                self.exclusions_error = Some(message.clone());
+                self.toast = Some(format!("Invalid exclusions: {message}").into());
+            }
+        }
+    }
+
+    /// Settings → Exclusions: clear the rules for the selected scope.
+    fn clear_exclusions(&mut self) {
+        let offline = "Sample data — connect limniumd to change exclusions";
+        let target = self.exclusions_form.target.clone();
+        let outcome = self.client.set_exclusions(
+            target.as_deref(),
+            &limnium_core::exclusions::ExclusionRules::default(),
+        );
+        let ok = outcome.as_ref().is_some_and(|outcome| outcome.ok);
+        if ok {
+            self.exclusions_error = None;
+            let settings = self.client.settings();
+            self.exclusions_form = ExclusionsForm::from_schedule(target, &settings.schedule);
+        }
+        self.toast = Some(outcome_message(outcome, offline).into());
     }
 
     // ----- root --------------------------------------------------------
