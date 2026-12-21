@@ -1782,6 +1782,7 @@ pub struct MockAiRequest {
     pub method: String,
     pub path: String,
     pub authorization: Option<String>,
+    pub accept: Option<String>,
     pub body: serde_json::Value,
     pub body_text: String,
 }
@@ -1796,18 +1797,26 @@ enum MockAiReply {
         status: u16,
         body: String,
     },
+    /// Raw SSE body chunks written with a flush (and optional delay in
+    /// milliseconds) between each chunk; `chunked` wraps them in HTTP
+    /// chunked framing.
+    Sse {
+        chunks: Vec<(String, u64)>,
+        chunked: bool,
+    },
 }
 
 struct MockAiState {
     requests: Vec<MockAiRequest>,
     next_reply: MockAiReply,
+    reply_queue: VecDeque<MockAiReply>,
 }
 
 /// Handle to a running mock chat-completions server. Serves
 /// `POST /v1/chat/completions` with a `choices[0].message.content`
-/// reply; records every request (method, path, authorization header,
-/// parsed and raw body) so tests can assert the wire shape and that
-/// nothing was sent on `--dry-run`.
+/// reply (or queued raw/SSE replies); records every request (method,
+/// path, authorization/accept headers, parsed and raw body) so tests
+/// can assert the wire shape and that nothing was sent on `--dry-run`.
 #[derive(Clone)]
 pub struct MockAi {
     endpoint: String,
@@ -1824,6 +1833,7 @@ impl MockAi {
                 content: "{\"ok\":true}".to_string(),
                 usage: Some((7, 5, 12)),
             },
+            reply_queue: VecDeque::new(),
         }));
         let thread_state = Arc::clone(&state);
         thread::spawn(move || {
@@ -1865,6 +1875,64 @@ impl MockAi {
             status,
             body: body.to_string(),
         };
+    }
+
+    /// Queue a JSON reply for the next request (in order; the persistent
+    /// `set_*` reply is used once the queue is empty).
+    pub fn queue_content(&self, content: &str) {
+        self.state
+            .lock()
+            .expect("mock ai state")
+            .reply_queue
+            .push_back(MockAiReply::Json {
+                content: content.to_string(),
+                usage: Some((11, 7, 18)),
+            });
+    }
+
+    /// Queue a raw HTTP status + body reply for the next request.
+    pub fn queue_raw(&self, status: u16, body: &str) {
+        self.state
+            .lock()
+            .expect("mock ai state")
+            .reply_queue
+            .push_back(MockAiReply::Raw {
+                status,
+                body: body.to_string(),
+            });
+    }
+
+    /// Queue an SSE reply for the next request built from payload
+    /// events (each becomes `data: <payload>\n\n`). Pass `"[DONE]"` as
+    /// an event for the terminal sentinel. Events are written in
+    /// chunked framing across separate flushed writes.
+    pub fn queue_sse_events(&self, events: &[&str]) {
+        let chunks: Vec<(String, u64)> = events
+            .iter()
+            .map(|event| (format!("data: {event}\n\n"), 0))
+            .collect();
+        self.state
+            .lock()
+            .expect("mock ai state")
+            .reply_queue
+            .push_back(MockAiReply::Sse {
+                chunks,
+                chunked: true,
+            });
+    }
+
+    /// Queue a raw SSE reply from body chunks written in order with a
+    /// flush (and optional delay in milliseconds) between them.
+    pub fn queue_sse_chunks(&self, chunks: &[(&str, u64)], chunked: bool) {
+        let chunks: Vec<(String, u64)> = chunks
+            .iter()
+            .map(|(text, delay)| ((*text).to_string(), *delay))
+            .collect();
+        self.state
+            .lock()
+            .expect("mock ai state")
+            .reply_queue
+            .push_back(MockAiReply::Sse { chunks, chunked });
     }
 
     pub fn requests(&self) -> Vec<MockAiRequest> {
@@ -1912,6 +1980,7 @@ fn handle_ai_connection(stream: TcpStream, state: &Arc<Mutex<MockAiState>>) -> s
     let path = parts.next().unwrap_or("").to_string();
     let mut content_length = 0usize;
     let mut authorization = None;
+    let mut accept = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -1928,6 +1997,9 @@ fn handle_ai_connection(stream: TcpStream, state: &Arc<Mutex<MockAiState>>) -> s
             if name.eq_ignore_ascii_case("authorization") {
                 authorization = Some(value.trim().to_string());
             }
+            if name.eq_ignore_ascii_case("accept") {
+                accept = Some(value.trim().to_string());
+            }
         }
     }
     let mut body = vec![0u8; content_length];
@@ -1942,14 +2014,52 @@ fn handle_ai_connection(stream: TcpStream, state: &Arc<Mutex<MockAiState>>) -> s
             method,
             path,
             authorization,
+            accept,
             body: body_json,
             body_text,
         });
-        guard.next_reply.clone()
+        guard
+            .reply_queue
+            .pop_front()
+            .unwrap_or_else(|| guard.next_reply.clone())
     };
+    let stream = reader.get_mut();
+    if let MockAiReply::Sse { chunks, chunked } = reply {
+        if chunked {
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )?;
+            stream.flush()?;
+            for (text, delay_ms) in chunks {
+                if delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                }
+                stream.write_all(format!("{:x}\r\n{}\r\n", text.len(), text).as_bytes())?;
+                stream.flush()?;
+            }
+            stream.write_all(b"0\r\n\r\n")?;
+            stream.flush()?;
+        } else {
+            let total: usize = chunks.iter().map(|(text, _)| text.len()).sum();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(head.as_bytes())?;
+            stream.flush()?;
+            for (text, delay_ms) in chunks {
+                if delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                }
+                stream.write_all(text.as_bytes())?;
+                stream.flush()?;
+            }
+        }
+        return Ok(());
+    }
     let (status, response_body) = match reply {
         MockAiReply::Json { content, usage } => (200, mock_ai_completion(&content, usage)),
         MockAiReply::Raw { status, body } => (status, body),
+        MockAiReply::Sse { .. } => unreachable!("handled above"),
     };
     let reason = match status {
         200 => "OK",
@@ -1963,7 +2073,6 @@ fn handle_ai_connection(stream: TcpStream, state: &Arc<Mutex<MockAiState>>) -> s
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         response_body.len()
     );
-    let stream = reader.get_mut();
     stream.write_all(head.as_bytes())?;
     stream.write_all(response_body.as_bytes())?;
     stream.flush()

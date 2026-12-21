@@ -141,12 +141,34 @@ struct MockState {
     status: u16,
     content: String,
     raw_body: Option<String>,
+    queue: std::collections::VecDeque<MockQueued>,
+}
+
+enum MockQueued {
+    Raw { status: u16, body: String },
+    Sse { chunks: Vec<String> },
 }
 
 struct MockRequest {
     authorization: Option<String>,
+    accept: Option<String>,
     body: serde_json::Value,
     body_text: String,
+}
+
+fn mock_completion(content: &str) -> String {
+    serde_json::json!({
+        "id": "chatcmpl-mock",
+        "object": "chat.completion",
+        "model": "mock-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+    })
+    .to_string()
 }
 
 impl Mock {
@@ -158,6 +180,7 @@ impl Mock {
             status: 200,
             content: "{\"ok\":true}".to_string(),
             raw_body: None,
+            queue: std::collections::VecDeque::new(),
         }));
         let thread_state = Arc::clone(&state);
         thread::spawn(move || {
@@ -191,6 +214,35 @@ impl Mock {
         state.raw_body = Some(body.to_string());
     }
 
+    fn queue_raw(&self, status: u16, body: &str) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .queue
+            .push_back(MockQueued::Raw {
+                status,
+                body: body.to_string(),
+            });
+    }
+
+    fn queue_content(&self, content: &str) {
+        self.queue_raw(200, &mock_completion(content));
+    }
+
+    /// Queue a chunked SSE reply built from payload events (each becomes
+    /// `data: <payload>\n\n`; pass `"[DONE]"` for the sentinel).
+    fn queue_sse_events(&self, events: &[&str]) {
+        let chunks: Vec<String> = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect();
+        self.state
+            .lock()
+            .expect("mock state")
+            .queue
+            .push_back(MockQueued::Sse { chunks });
+    }
+
     fn requests(&self) -> Vec<MockRequest> {
         let state = self.state.lock().expect("mock state");
         state
@@ -198,6 +250,7 @@ impl Mock {
             .iter()
             .map(|req| MockRequest {
                 authorization: req.authorization.clone(),
+                accept: req.accept.clone(),
                 body: req.body.clone(),
                 body_text: req.body_text.clone(),
             })
@@ -217,6 +270,7 @@ fn handle_mock(stream: TcpStream, state: &Arc<Mutex<MockState>>) -> std::io::Res
     }
     let mut content_length = 0usize;
     let mut authorization = None;
+    let mut accept = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -233,6 +287,9 @@ fn handle_mock(stream: TcpStream, state: &Arc<Mutex<MockState>>) -> std::io::Res
             if name.eq_ignore_ascii_case("authorization") {
                 authorization = Some(value.trim().to_string());
             }
+            if name.eq_ignore_ascii_case("accept") {
+                accept = Some(value.trim().to_string());
+            }
         }
     }
     let mut body = vec![0u8; content_length];
@@ -241,35 +298,45 @@ fn handle_mock(stream: TcpStream, state: &Arc<Mutex<MockState>>) -> std::io::Res
     }
     let body_text = String::from_utf8_lossy(&body).into_owned();
     let body_json = serde_json::from_str(&body_text).unwrap_or(serde_json::Value::Null);
-    let (status, response_body) = {
+    let queued: Option<MockQueued> = {
         let mut guard = state.lock().expect("mock state");
         guard.requests.push(MockRequest {
             authorization,
+            accept,
             body: body_json,
             body_text,
         });
-        if let Some(raw) = &guard.raw_body {
-            (guard.status, raw.clone())
-        } else {
-            let completion = serde_json::json!({
-                "id": "chatcmpl-mock",
-                "object": "chat.completion",
-                "model": "mock-model",
-                "choices": [{
-                    "index": 0,
-                    "message": {"role": "assistant", "content": guard.content},
-                    "finish_reason": "stop"
-                }],
-                "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
-            });
-            (200, completion.to_string())
+        guard.queue.pop_front()
+    };
+    let stream = reader.get_mut();
+    if let Some(MockQueued::Sse { chunks }) = queued {
+        stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        )?;
+        stream.flush()?;
+        for text in chunks {
+            stream.write_all(format!("{:x}\r\n{}\r\n", text.len(), text).as_bytes())?;
+            stream.flush()?;
+        }
+        stream.write_all(b"0\r\n\r\n")?;
+        return stream.flush();
+    }
+    let (status, response_body) = match queued {
+        Some(MockQueued::Raw { status, body }) => (status, body),
+        Some(MockQueued::Sse { .. }) => unreachable!("handled above"),
+        None => {
+            let guard = state.lock().expect("mock state");
+            if let Some(raw) = &guard.raw_body {
+                (guard.status, raw.clone())
+            } else {
+                (200, mock_completion(&guard.content))
+            }
         }
     };
     let head = format!(
         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         response_body.len()
     );
-    let stream = reader.get_mut();
     stream.write_all(head.as_bytes())?;
     stream.write_all(response_body.as_bytes())?;
     stream.flush()
@@ -2012,4 +2079,489 @@ fn ai_daemon_cli_parity_config_test_ask_duplicates_and_organize() {
         root.join("note.txt").is_file() && !root.join("docs/note.txt").exists(),
         "undo reverses the journaled move"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Streaming, conversation history, chat REPL, and read-only tools (CLI)
+// ---------------------------------------------------------------------------
+
+fn run_in_with_stdin(vault: &Path, args: &[&str], input: &str) -> Output {
+    use std::process::Stdio;
+    let mut cmd = bin();
+    cmd.arg("--vault").arg(vault).args(args);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn limnium");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write stdin");
+    drop(child.stdin.take());
+    child.wait_with_output().expect("wait limnium")
+}
+
+#[test]
+fn ai_ask_stream_json_and_human_output_contract() {
+    let work = Work::new("ask-stream");
+    let vault = work.join("vault");
+    let mock = Mock::start();
+    configure_ai(&vault, &mock, true);
+
+    let chunk_one = serde_json::json!({
+        "model": "mock-model",
+        "choices": [{"index": 0, "delta": {"content": "Streamed "}}]
+    })
+    .to_string();
+    let chunk_two = serde_json::json!({
+        "choices": [{"index": 0, "delta": {"content": "answer"}}]
+    })
+    .to_string();
+    mock.queue_sse_events(&[&chunk_one, &chunk_two, "[DONE]"]);
+    let out = run_in(&vault, &["--json", "ai", "ask", "stream?", "--stream"]);
+    assert_ok(&out, "json stream ask");
+    let value: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout stays one valid JSON report");
+    assert_eq!(value["answer"], "Streamed answer");
+    assert_eq!(value["sent"], true);
+    assert_eq!(value["streamed"], true);
+    assert!(stderr(&out).contains("Streamed "), "{}", stderr(&out));
+    assert!(stderr(&out).contains("answer"), "{}", stderr(&out));
+    let request = mock.requests().remove(0);
+    assert_eq!(request.body["stream"], true);
+    assert!(request
+        .accept
+        .as_deref()
+        .unwrap_or("")
+        .contains("text/event-stream"));
+
+    // Human output: deltas stream to stdout and the final report lines
+    // follow without duplicating the full answer text.
+    mock.queue_sse_events(&[&chunk_one, &chunk_two, "[DONE]"]);
+    let out = run_in(&vault, &["ai", "ask", "stream?", "--stream"]);
+    assert_ok(&out, "human stream ask");
+    let text = stdout(&out);
+    assert_eq!(
+        text.matches("Streamed answer").count(),
+        1,
+        "answer text is not duplicated: {text}"
+    );
+    assert!(text.contains("ai ask · model mock-model"), "{text}");
+    assert!(
+        text.contains("total 18") || text.contains("tokens"),
+        "{text}"
+    );
+
+    // Dry run with --stream sends nothing and prints the preview.
+    let before = mock.count();
+    let dry = ok_json(
+        &vault,
+        &["--json", "ai", "ask", "q", "--dry-run", "--stream"],
+        "dry stream ask",
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["sent"], false);
+    assert_eq!(dry["streamed"], false);
+    assert_eq!(dry["preview"]["stream"], true);
+    assert_eq!(mock.count(), before, "dry run sends nothing");
+}
+
+#[test]
+fn ai_ask_history_file_sends_turns_and_validates_malformed_files() {
+    let work = Work::new("ask-history");
+    let vault = work.join("vault");
+    let mock = Mock::start();
+    configure_ai(&vault, &mock, true);
+    let history_path = work.join("history.json");
+    fs::write(
+        &history_path,
+        r#"[{"question":"first q","answer":"first a"},{"question":"second q","answer":"second a"}]"#,
+    )
+    .expect("write history");
+    mock.set_content("third answer");
+    let live = ok_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "ask",
+            "third question",
+            "--history-file",
+            path_str(&history_path),
+        ],
+        "ask with history file",
+    );
+    assert_eq!(live["answer"], "third answer");
+    assert_eq!(live["history_turns"], 2);
+    assert_eq!(live["streamed"], false);
+    assert_eq!(live["prompt_digest"].as_str().map(str::len), Some(64));
+    let request = mock.requests().remove(0);
+    let messages = request.body["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 6);
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[1]["content"], "Question: first q");
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[2]["content"], "first a");
+    assert_eq!(messages[3]["content"], "Question: second q");
+    assert_eq!(messages[4]["content"], "second a");
+    assert_eq!(messages[5]["role"], "user");
+    assert!(messages[5]["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("third question"));
+
+    // Malformed files fail clearly before any request.
+    let before = mock.count();
+    let cases: [(&str, &str); 5] = [
+        ("not json", "not valid JSON"),
+        (r#"{"question":"q"}"#, "JSON array"),
+        (
+            r#"[{"question":"q","answer":"a","extra":1}]"#,
+            "unexpected key",
+        ),
+        (r#"[{"question":"  ","answer":"a"}]"#, "empty question"),
+        (r#"[{"question":"q"}]"#, "string `answer`"),
+    ];
+    for (index, (content, expected)) in cases.iter().enumerate() {
+        let name = format!("bad-history-{index}.json");
+        let path = work.join(&name);
+        fs::write(&path, content).expect("write bad history");
+        let (_, error) = error_json(
+            &vault,
+            &[
+                "--json",
+                "ai",
+                "ask",
+                "q",
+                "--history-file",
+                path_str(&path),
+            ],
+            "bad history file",
+        );
+        let message = error["error"].as_str().unwrap_or("");
+        assert!(
+            message.contains(expected) && message.contains("--history-file"),
+            "case {content}: {message}"
+        );
+    }
+    let missing = work.join("missing-history.json");
+    let (_, error) = error_json(
+        &vault,
+        &[
+            "--json",
+            "ai",
+            "ask",
+            "q",
+            "--history-file",
+            path_str(&missing),
+        ],
+        "missing history file",
+    );
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cannot read --history-file"),
+        "{error}"
+    );
+    assert_eq!(mock.count(), before, "invalid history sends nothing");
+}
+
+#[test]
+fn ai_ask_tools_require_budget_prints_trace_and_previews() {
+    let work = Work::new("ask-tools");
+    let vault = work.join("vault");
+    let mock = Mock::start();
+    configure_ai(&vault, &mock, true);
+
+    // Default budget is 1: live tools are refused with guidance.
+    let (_, error) = error_json(
+        &vault,
+        &["--json", "ai", "ask", "q", "--tools"],
+        "tools below budget",
+    );
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("max-requests-per-call"),
+        "{error}"
+    );
+    assert_eq!(mock.count(), 0, "no request sent");
+
+    // Raise the budget with the existing config flag.
+    assert_ok(
+        &run_in(
+            &vault,
+            &["--json", "ai", "config", "--max-requests-per-call", "2"],
+        ),
+        "raise max requests",
+    );
+    let tool_completion = serde_json::json!({
+        "id": "chatcmpl-tool",
+        "object": "chat.completion",
+        "model": "mock-model",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "context_overview", "arguments": "{}"}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+    })
+    .to_string();
+    mock.queue_raw(200, &tool_completion);
+    mock.queue_content("tool final answer");
+    let live = ok_json(
+        &vault,
+        &["--json", "ai", "ask", "what is here?", "--tools"],
+        "tools ask",
+    );
+    assert_eq!(live["answer"], "tool final answer");
+    assert_eq!(live["tool_calls"][0]["name"], "context_overview");
+    assert!(live["tool_calls"][0].get("error").is_none());
+    assert_eq!(
+        live["tool_calls"][0]["arguments_digest"]
+            .as_str()
+            .map(str::len),
+        Some(64)
+    );
+    assert_eq!(live["usage"]["total_tokens"], 25);
+    assert_eq!(mock.count(), 2);
+    let requests = mock.requests();
+    assert_eq!(requests[0].body["tools"].as_array().map(Vec::len), Some(4));
+    assert_eq!(requests[1].body["messages"][2]["role"], "assistant");
+    assert!(requests[1].body["messages"][2]["content"].is_null());
+    assert_eq!(requests[1].body["messages"][3]["role"], "tool");
+
+    // Human trace output.
+    mock.queue_raw(200, &tool_completion);
+    mock.queue_content("tool final answer");
+    let out = run_in(&vault, &["ai", "ask", "what is here?", "--tools"]);
+    assert_ok(&out, "human tools ask");
+    let text = stdout(&out);
+    assert!(
+        text.contains("tool: context_overview -> "),
+        "trace line printed: {text}"
+    );
+    assert!(text.contains("tool final answer"), "{text}");
+
+    // Dry run with tools includes the schema in the preview and sends nothing.
+    let before = mock.count();
+    let dry = ok_json(
+        &vault,
+        &["--json", "ai", "ask", "q", "--tools", "--dry-run"],
+        "tools dry run",
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["sent"], false);
+    assert_eq!(dry["preview"]["tools"], true);
+    assert_eq!(mock.count(), before);
+}
+
+#[test]
+fn ai_stream_with_daemon_fails_clearly_for_ask_and_chat() {
+    let work = Work::new("stream-daemon");
+    let vault = work.join("vault");
+    let out = run_in(&vault, &["--daemon", "ai", "ask", "q", "--stream"]);
+    assert!(!out.status.success(), "daemon ask --stream fails");
+    assert!(
+        stderr(&out).contains("--stream works only in direct mode"),
+        "{}",
+        stderr(&out)
+    );
+    let out = run_in_with_stdin(
+        &vault,
+        &["--daemon", "--json", "ai", "chat", "--stream"],
+        "q\n",
+    );
+    assert!(!out.status.success(), "daemon chat --stream fails");
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json error");
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--stream works only in direct mode"),
+        "{value}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ai_chat_repl_ndjson_history_clear_dry_run_and_stream() {
+    let work = Work::new("chat");
+    let vault = work.join("vault");
+    let mock = Mock::start();
+    configure_ai(&vault, &mock, true);
+
+    // Multi-turn NDJSON: history accumulates, /clear resets it, /quit ends.
+    mock.queue_content("answer one");
+    mock.queue_content("answer two");
+    mock.queue_content("answer three");
+    let out = run_in_with_stdin(
+        &vault,
+        &["--json", "ai", "chat"],
+        "first question\n\nsecond question\n/clear\nthird question\n/quit\nnot asked\n",
+    );
+    assert_ok(&out, "json chat");
+    let chat_text = stdout(&out);
+    let lines: Vec<&str> = chat_text.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines.len(), 3, "one NDJSON report per turn: {lines:?}");
+    let reports: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("ndjson report"))
+        .collect();
+    assert_eq!(reports[0]["answer"], "answer one");
+    assert!(reports[0].get("history_turns").is_none());
+    assert_eq!(reports[1]["answer"], "answer two");
+    assert_eq!(reports[1]["history_turns"], 1);
+    assert_eq!(reports[2]["answer"], "answer three");
+    assert!(reports[2].get("history_turns").is_none());
+    assert_eq!(mock.count(), 3);
+    let requests = mock.requests();
+    let first_messages = requests[0].body["messages"].as_array().expect("messages");
+    assert_eq!(first_messages.len(), 2);
+    assert!(first_messages[1]["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("first question"));
+    let second_messages = requests[1].body["messages"].as_array().expect("messages");
+    assert_eq!(second_messages.len(), 4);
+    assert_eq!(second_messages[1]["content"], "Question: first question");
+    assert_eq!(second_messages[2]["role"], "assistant");
+    assert_eq!(second_messages[2]["content"], "answer one");
+    assert!(second_messages[3]["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("second question"));
+    let third_messages = requests[2].body["messages"].as_array().expect("messages");
+    assert_eq!(third_messages.len(), 2, "/clear resets history");
+    assert!(third_messages[1]["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("third question"));
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.body_text.contains("not asked")),
+        "lines after /quit are not sent"
+    );
+
+    // Dry-run previews each turn and sends nothing; history is not appended.
+    let before = mock.count();
+    let out = run_in_with_stdin(
+        &vault,
+        &["--json", "ai", "chat", "--dry-run"],
+        "dry one\ndry two\n",
+    );
+    assert_ok(&out, "dry chat");
+    let dry_text = stdout(&out);
+    let lines: Vec<&str> = dry_text.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines.len(), 2);
+    for line in lines {
+        let report: serde_json::Value = serde_json::from_str(line).expect("dry report");
+        assert_eq!(report["dry_run"], true);
+        assert_eq!(report["sent"], false);
+        assert!(report["preview"].is_object());
+        assert!(report.get("history_turns").is_none());
+    }
+    assert_eq!(mock.count(), before, "dry-run chat sends nothing");
+
+    // Human chat output smoke.
+    mock.set_content("hello back");
+    let out = run_in_with_stdin(&vault, &["ai", "chat"], "hello\n");
+    assert_ok(&out, "human chat");
+    assert!(stdout(&out).contains("hello back"), "{}", stdout(&out));
+
+    // Streaming chat: NDJSON on stdout, deltas as progress on stderr.
+    let record_one = serde_json::json!({
+        "model": "mock-model",
+        "choices": [{"index": 0, "delta": {"content": "chat "}}]
+    })
+    .to_string();
+    let record_two = serde_json::json!({
+        "choices": [{"index": 0, "delta": {"content": "delta"}}]
+    })
+    .to_string();
+    mock.queue_sse_events(&[&record_one, &record_two, "[DONE]"]);
+    let out = run_in_with_stdin(&vault, &["--json", "ai", "chat", "--stream"], "stream q\n");
+    assert_ok(&out, "stream chat");
+    let value: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("one json report line");
+    assert_eq!(value["answer"], "chat delta");
+    assert_eq!(value["streamed"], true);
+    assert!(stderr(&out).contains("chat "), "{}", stderr(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn ai_chat_over_daemon_carries_history_turns() {
+    let short = std::path::PathBuf::from("/tmp").join(format!("limai-chat-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&short);
+    fs::create_dir_all(&short).expect("short workdir");
+    let work = Work { path: short };
+    let vault = work.join("vault");
+    let src = work.join("src");
+    write(&src.join("keep.txt"), b"keep me");
+    assert_ok(&run_in(&vault, &["--json", "init"]), "init");
+    assert_ok(
+        &run_in(&vault, &["--json", "backup", path_str(&src)]),
+        "backup",
+    );
+    let _daemon = start_ai_daemon(&vault, &src);
+    let mock = Mock::start();
+    let configured = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "config",
+            "--endpoint",
+            mock.endpoint(),
+            "--model",
+            "mock-model",
+        ],
+        "daemon ai config",
+    );
+    assert_eq!(configured["valid"], true, "{configured}");
+
+    mock.queue_content("first daemon answer");
+    mock.queue_content("second daemon answer");
+    let out = run_in_with_stdin(
+        &vault,
+        &["--daemon", "--json", "ai", "chat"],
+        "first daemon question\nsecond daemon question\n",
+    );
+    assert_ok(&out, "daemon chat");
+    let chat_text = stdout(&out);
+    let lines: Vec<&str> = chat_text.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let first: serde_json::Value = serde_json::from_str(lines[0]).expect("first report");
+    let second: serde_json::Value = serde_json::from_str(lines[1]).expect("second report");
+    assert_eq!(first["answer"], "first daemon answer");
+    assert_eq!(second["answer"], "second daemon answer");
+    assert_eq!(second["history_turns"], 1);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let second_messages = requests[1].body["messages"].as_array().expect("messages");
+    assert_eq!(second_messages.len(), 4);
+    assert_eq!(
+        second_messages[1]["content"],
+        "Question: first daemon question"
+    );
+    assert_eq!(second_messages[2]["content"], "first daemon answer");
+    assert!(second_messages[3]["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("second daemon question"));
 }

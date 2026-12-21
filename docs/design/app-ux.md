@@ -521,6 +521,21 @@ Grouped, Disk-Utility-class, no hidden pref panes:
    persists `appearance` in `app-settings.json`; both palettes meet the
    WCAG AA contrast audit (§6.3).
 
+**AI assistant (Settings).** The AI assistant card holds the opt-in
+provider config (endpoint, model, credential reference, max output
+tokens, JSON mode) and the read-only Q&A panel. The Q&A panel keeps a
+bounded in-memory conversation transcript across asks (prior Q/A turns,
+newest last; same limits as the CLI history — at most 8 turns / 16 KiB,
+long answers truncated) and includes the bounded history in each
+`ai-ask` IPC request; **Clear conversation** forgets the transcript (it
+is also cleared on vault switch). **Allow read-only tools** sends
+`tools: true` for the bounded metadata-only tool loop and the answer
+shows the compact tool-call trace (`tool: <name> -> N bytes` / error);
+dry run previews send nothing. The panel renders the offline/unavailable
+state honestly and never fabricates sample history. Streaming is not
+available in the GUI (request/reply over daemon IPC); `limnium ai
+ask/chat --stream` is direct-mode only.
+
 CLI parity: every setting is a `limnium` flag/config key; the pane
 prints the equivalent command on change ("this sets
 `--rpo 15m` in `~/.limnium/config.toml`") — teach the CLI from the
@@ -1011,6 +1026,7 @@ workflow).
 | Settings — Native notifications toggle / test | app-local (`native_notifications` in `~/.limnium/app-settings.json`, `$LIMNIUM_APP_PREFS` override); daemon-side alerting remains `limnium notify …` |
 | Settings — Help & diagnostics export / log view | `limnium diagnostics [--out <file\|dir>] [--json] [--log-lines N]` |
 | Settings — Language (app) | `limnium --locale <tag> …`, `$LIMNIUM_LOCALE` (shared locale list: EN, DE, ES, FR, IT, JA, KO, PT, RU, ZH-Hans, ZH-Hant) |
+| Settings — AI assistant Q&A / history / tools | `limnium ai ask … [--context] [--path DIR] [--history-file FILE] [--tools] [--dry-run] --json`, `limnium ai chat … [--include-vault] [--path DIR] [--tools] [--dry-run] [--json]` (`Request::AiAsk` carries `history` + `tools`; streaming `--stream` is direct-mode only and not available in the GUI) |
 
 Every GUI action goes through a daemon request that the CLI also
 issues: `Backup`, `CancelBackup`, `Restore`, `Schedule` /

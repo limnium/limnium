@@ -14,8 +14,8 @@ use gpui::{
 };
 
 use crate::ai_ui::{
-    self, AiAskField, AiAskForm, AiConfigField, AiConfigForm, AiConfigStatus, AiOrganizeField,
-    AiOrganizeFlow,
+    self, AiAskField, AiAskForm, AiConfigField, AiConfigForm, AiConfigStatus, AiConversation,
+    AiOrganizeField, AiOrganizeFlow,
 };
 use crate::drill_ui::ReportFormat;
 use crate::duplicates_ui::{self, DuplicatesField, DuplicatesForm};
@@ -275,6 +275,8 @@ pub struct LimniumApp {
     ai_ask_focus: [FocusHandle; 2],
     ai_ask_report: Option<limnium_core::ai::AiAskReport>,
     ai_ask_error: Option<String>,
+    /// Bounded in-memory Q&A transcript (prior turns sent with each ask).
+    ai_ask_conversation: AiConversation,
     /// AI folder organizer flow (plan → exact-id confirm → apply → undo).
     ai_organize: AiOrganizeFlow,
     ai_organize_focus: [FocusHandle; 2],
@@ -465,6 +467,7 @@ impl LimniumApp {
             ai_ask_focus,
             ai_ask_report: None,
             ai_ask_error: None,
+            ai_ask_conversation: AiConversation::default(),
             ai_organize: AiOrganizeFlow::default(),
             ai_organize_focus,
             drill_report,
@@ -4060,19 +4063,31 @@ impl LimniumApp {
         let mut form = self.ai_ask_form.clone();
         let home = crate::model::home_dir();
         form.path = crate::model::expand_home(&form.path, home.as_deref());
-        let request = match form.build_request(dry_run) {
-            Ok(request) => request,
-            Err(error) => {
-                self.ai_ask_report = None;
-                self.ai_ask_error = Some(error);
-                return;
-            }
-        };
+        let request =
+            match form.build_request_with_history(dry_run, self.ai_ask_conversation.turns()) {
+                Ok(request) => request,
+                Err(error) => {
+                    self.ai_ask_report = None;
+                    self.ai_ask_error = Some(error);
+                    return;
+                }
+            };
         let offline = self.client.offline();
         match self.client.ai_ask(&request) {
             Some(Ok(report)) => {
+                let mut history_error = None;
+                if report.sent && !report.dry_run && !report.answer.trim().is_empty() {
+                    if let Err(error) = self
+                        .ai_ask_conversation
+                        .record(&request.question, &report.answer)
+                    {
+                        history_error = Some(format!(
+                            "answer received but conversation history could not be updated: {error}"
+                        ));
+                    }
+                }
                 self.ai_ask_report = Some(report);
-                self.ai_ask_error = None;
+                self.ai_ask_error = history_error;
             }
             Some(Err(error)) => {
                 self.ai_ask_report = None;
@@ -4918,6 +4933,10 @@ impl LimniumApp {
         self.drill_report = crate::drill_ui::load_last_drill(&self.vault_dir);
         self.drill_error = None;
         self.reset_search();
+        // A conversation belongs to the vault it was asked about.
+        self.ai_ask_conversation.clear();
+        self.ai_ask_report = None;
+        self.ai_ask_error = None;
     }
 
     fn wizard_initialize_vault(&mut self) {
@@ -13819,7 +13838,7 @@ impl LimniumApp {
             .border_color(theme::border());
         section = section.child(Self::section_label("ASK AI — READ-ONLY Q&A"));
         section = section.child(Self::hint(
-            "Ask a question about your vault or a folder. Only deterministic metadata summaries (vault status, latest snapshot rows, bounded space-scan summary) are sent — never file contents. The answer is advisory and read-only: nothing is deleted, moved, or changed. Answers are bounded on screen; remember the model can be wrong."
+            "Ask a question about your vault or a folder. Only deterministic metadata summaries (vault status, latest snapshot rows, bounded space-scan summary) are sent — never file contents. Prior Q/A turns are kept in a bounded in-memory conversation (same limits as the CLI history: at most 8 turns / 16 KiB, long answers truncated) and sent with each ask; Clear conversation forgets them. Allow read-only tools lets the model call four bounded metadata-only tools over that same context (no file contents, no vault access, no mutation; needs max_requests_per_call >= 2 in the daemon's ai.json). The answer is advisory and read-only: nothing is deleted, moved, or changed. Answers are bounded on screen; remember the model can be wrong. Streaming is CLI/direct-mode only and not available in this panel."
                 .to_string(),
         ));
         if offline {
@@ -13849,6 +13868,29 @@ impl LimniumApp {
                     self.ai_ask_form.include_vault,
                     |this, _, _, cx| {
                         this.ai_ask_form.include_vault = !this.ai_ask_form.include_vault;
+                        cx.notify();
+                    },
+                ))
+                .child(Self::toggle_pill(
+                    cx,
+                    "ai-ask-tools",
+                    "Allow read-only tools",
+                    self.ai_ask_form.tools,
+                    |this, _, _, cx| {
+                        this.ai_ask_form.tools = !this.ai_ask_form.tools;
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "ai-ask-clear",
+                    "Clear conversation",
+                    theme::muted(),
+                    theme::fg(),
+                    |this, _, _, cx| {
+                        this.ai_ask_conversation.clear();
+                        this.ai_ask_report = None;
+                        this.ai_ask_error = None;
                         cx.notify();
                     },
                 ))
@@ -13883,6 +13925,12 @@ impl LimniumApp {
                     .child(format!("AI ask failed: {error}")),
             );
         }
+        if !self.ai_ask_conversation.is_empty() {
+            section = section.child(Self::render_text_lines(
+                "AI CONVERSATION — PRIOR TURNS",
+                &ai_ui::conversation_lines(&self.ai_ask_conversation),
+            ));
+        }
         if let Some(report) = self.ai_ask_report.clone() {
             section = section.child(Self::render_text_lines(
                 "AI ASK",
@@ -13890,7 +13938,7 @@ impl LimniumApp {
             ));
         }
         section.child(Self::hint(
-            "Dry run sends nothing (redacted preview only). Enter in the question field runs a live ask. CLI twin: limnium ai ask <question> [--context] [--path DIR] [--dry-run] --json (also over --daemon).".to_string(),
+            "Dry run sends nothing (redacted preview only). Enter in the question field runs a live ask. CLI twin: limnium ai ask <question> [--context] [--path DIR] [--stream] [--tools] [--history-file FILE] [--dry-run] --json and limnium ai chat (also over --daemon; streaming is direct-mode only).".to_string(),
         ))
     }
 

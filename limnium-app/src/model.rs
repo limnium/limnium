@@ -2336,13 +2336,16 @@ impl Default for AiDuplicatesRequest {
 
 /// Read-only Q&A request (`Request::AiAsk`). Context is deterministic
 /// vault/space metadata only; file contents are never sent and nothing
-/// is mutated.
+/// is mutated. Prior conversation `history` is bounded by the core
+/// limits; `tools` enables the bounded read-only metadata tool loop.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AiAskRequest {
     pub question: String,
     pub include_vault: bool,
     pub path: Option<String>,
     pub dry_run: bool,
+    pub history: Vec<limnium_core::ai::AskHistoryTurn>,
+    pub tools: bool,
 }
 
 /// Organize plan request (`Request::AiOrganizePlan`). Read-only: never

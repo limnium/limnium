@@ -85,6 +85,124 @@ pub fn prompt_digest(system: &str, user: &str) -> String {
     hex_lower(&hasher.finalize())
 }
 
+/// Deterministic digest over the full Q&A message sequence: the system
+/// message, each kept prior history turn (question + answer), and the
+/// current user message. With an empty history this is byte-identical
+/// to [`prompt_digest`].
+#[must_use]
+pub fn prompt_digest_with_history(system: &str, history: &[AskHistoryTurn], user: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"system\n");
+    hasher.update(system.as_bytes());
+    for turn in history {
+        hasher.update(b"\nhistory-question\n");
+        hasher.update(turn.question.as_bytes());
+        hasher.update(b"\nhistory-answer\n");
+        hasher.update(turn.answer.as_bytes());
+    }
+    hasher.update(b"\nuser\n");
+    hasher.update(user.as_bytes());
+    hex_lower(&hasher.finalize())
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// One prior question/answer pair in read-only Q&A conversation history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskHistoryTurn {
+    pub question: String,
+    pub answer: String,
+}
+
+/// Maximum number of prior turns kept in Q&A conversation history.
+pub const ASK_MAX_HISTORY_TURNS: usize = 8;
+/// Maximum total bytes of kept history (question + answer text),
+/// measured per message text; oldest turns are dropped first.
+pub const ASK_MAX_HISTORY_BYTES: usize = 16 * 1024;
+/// Maximum characters of a prior answer kept in history; longer answers
+/// are truncated with a trailing `…`.
+pub const ASK_MAX_HISTORY_ANSWER_CHARS: usize = 4_000;
+
+/// Maximum tool calls accepted from one model response when tools are
+/// enabled; extra calls receive a deterministic error tool result and
+/// are not executed.
+pub const ASK_MAX_TOOL_CALLS_PER_RESPONSE: usize = 4;
+/// Maximum tool calls executed across one Q&A call; extra calls receive
+/// a deterministic error tool result and are not executed.
+pub const ASK_MAX_TOOL_CALLS_TOTAL: usize = 8;
+
+fn truncate_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+/// Validate and bound conversation history deterministically.
+///
+/// * A turn with an empty or over-long question (over
+///   [`ASK_MAX_QUESTION_CHARS`] characters) is rejected with
+///   [`VaultError::InvalidInput`].
+/// * An answer longer than [`ASK_MAX_HISTORY_ANSWER_CHARS`] characters
+///   is truncated and suffixed with `…`.
+/// * The oldest turns are dropped until at most
+///   [`ASK_MAX_HISTORY_TURNS`] turns and [`ASK_MAX_HISTORY_BYTES`] bytes
+///   (question + answer text) remain. Trimming keeps the newest
+///   contiguous suffix; a newest turn larger than the whole byte budget
+///   is rejected with [`VaultError::InvalidInput`].
+///
+/// The function is idempotent: bounding an already-bounded history
+/// returns it unchanged.
+pub fn bound_ask_history(history: &[AskHistoryTurn]) -> Result<Vec<AskHistoryTurn>> {
+    let mut normalized = Vec::with_capacity(history.len());
+    for (index, turn) in history.iter().enumerate() {
+        let question = turn.question.trim();
+        if question.is_empty() {
+            return Err(VaultError::InvalidInput(format!(
+                "AI ask history turn {} has an empty question",
+                index + 1
+            )));
+        }
+        let question_chars = question.chars().count();
+        if question_chars > ASK_MAX_QUESTION_CHARS {
+            return Err(VaultError::InvalidInput(format!(
+                "AI ask history question {} is too long ({question_chars} characters; max {ASK_MAX_QUESTION_CHARS})",
+                index + 1
+            )));
+        }
+        let answer = truncate_chars_with_ellipsis(turn.answer.trim(), ASK_MAX_HISTORY_ANSWER_CHARS);
+        normalized.push(AskHistoryTurn {
+            question: question.to_string(),
+            answer,
+        });
+    }
+    let mut kept: Vec<AskHistoryTurn> = Vec::new();
+    let mut bytes = 0usize;
+    for turn in normalized.into_iter().rev() {
+        if kept.len() >= ASK_MAX_HISTORY_TURNS {
+            break;
+        }
+        let turn_bytes = turn.question.len() + turn.answer.len();
+        if kept.is_empty() && turn_bytes > ASK_MAX_HISTORY_BYTES {
+            return Err(VaultError::InvalidInput(format!(
+                "AI ask history turn is too large ({turn_bytes} bytes; max {ASK_MAX_HISTORY_BYTES})"
+            )));
+        }
+        if bytes + turn_bytes > ASK_MAX_HISTORY_BYTES {
+            break;
+        }
+        bytes += turn_bytes;
+        kept.push(turn);
+    }
+    kept.reverse();
+    Ok(kept)
+}
+
 /// Redact URL userinfo (if any) from an endpoint for logs, previews,
 /// and errors. Empty endpoints render as an empty string.
 #[must_use]
@@ -488,14 +606,94 @@ pub struct AiRequestPreview {
     pub total_prompt_chars: usize,
     /// Size of the canonical request body in bytes.
     pub request_bytes: usize,
-    /// SHA-256 over the system and user prompt text.
+    /// SHA-256 over the prompt message sequence (system, history, user).
     pub prompt_digest: String,
+    /// Number of kept prior history turns included in the request body.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub history_turns: usize,
+    /// Total characters across kept history questions and answers.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub history_chars: usize,
+    /// Whether the request body asks for a streamed SSE response.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stream: bool,
+    /// Whether the request body includes the read-only tool schema.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tools: bool,
 }
 
-#[derive(Serialize)]
-struct ChatMessage<'a> {
-    role: &'a str,
-    content: &'a str,
+#[derive(Clone, Debug, Serialize)]
+struct WireToolFunction {
+    name: String,
+    arguments: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct WireToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    function: WireToolFunction,
+}
+
+/// One outgoing chat message. `content` is always serialized so an
+/// assistant tool-call message carries the protocol shape
+/// `{"role":"assistant","content":null,"tool_calls":[...]}`.
+#[derive(Clone, Debug, Serialize)]
+struct WireMessage {
+    role: &'static str,
+    content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<WireToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+}
+
+impl WireMessage {
+    fn system(content: &str) -> Self {
+        Self {
+            role: "system",
+            content: Some(content.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user",
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant",
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    fn assistant_tool_calls(tool_calls: Vec<WireToolCall>) -> Self {
+        Self {
+            role: "assistant",
+            content: None,
+            tool_calls: Some(tool_calls),
+            tool_call_id: None,
+        }
+    }
+
+    fn tool_result(tool_call_id: String, content: String) -> Self {
+        Self {
+            role: "tool",
+            content: Some(content),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -504,34 +702,58 @@ struct ResponseFormat {
     kind: &'static str,
 }
 
+#[derive(Clone, Serialize)]
+struct ToolSpec {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: ToolSpecFunction,
+}
+
+#[derive(Clone, Serialize)]
+struct ToolSpecFunction {
+    name: &'static str,
+    description: &'static str,
+    parameters: serde_json::Value,
+}
+
 #[derive(Serialize)]
-struct ChatRequest<'a> {
-    model: &'a str,
-    messages: Vec<ChatMessage<'a>>,
+struct ChatRequest {
+    model: String,
+    messages: Vec<WireMessage>,
     temperature: f64,
     max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<ToolSpec>>,
 }
 
-fn build_chat_request(
+/// Message sequence for one Q&A call: system, then each kept prior
+/// turn as a user `Question: ...` message and assistant answer message,
+/// then the current user message.
+fn build_messages(system: &str, history: &[AskHistoryTurn], user: &str) -> Vec<WireMessage> {
+    let mut messages = Vec::with_capacity(history.len() * 2 + 2);
+    messages.push(WireMessage::system(system));
+    for turn in history {
+        messages.push(WireMessage::user(format!("Question: {}", turn.question)));
+        messages.push(WireMessage::assistant(turn.answer.clone()));
+    }
+    messages.push(WireMessage::user(user));
+    messages
+}
+
+fn build_chat_body(
     config: &AiConfig,
-    system: &str,
-    user: &str,
+    messages: Vec<WireMessage>,
     json_requested: bool,
+    stream: bool,
+    tools: Option<Vec<ToolSpec>>,
 ) -> Result<Vec<u8>> {
     let request = ChatRequest {
-        model: config.model.as_str(),
-        messages: vec![
-            ChatMessage {
-                role: "system",
-                content: system,
-            },
-            ChatMessage {
-                role: "user",
-                content: user,
-            },
-        ],
+        model: config.model.clone(),
+        messages,
         temperature: config.temperature,
         max_tokens: config.max_output_tokens,
         response_format: if json_requested && config.json_mode {
@@ -541,6 +763,8 @@ fn build_chat_request(
         } else {
             None
         },
+        stream,
+        tools,
     };
     serde_json::to_vec(&request)
         .map_err(|error| VaultError::Unavailable(format!("AI request encoding: {error}")))
@@ -556,10 +780,69 @@ pub fn preview_request(
     user: &str,
     json_requested: bool,
 ) -> Result<AiRequestPreview> {
+    preview_request_inner(
+        config,
+        purpose,
+        system,
+        user,
+        json_requested,
+        &[],
+        false,
+        false,
+    )
+}
+
+/// Build a deterministic, secret-free preview including bounded
+/// conversation history, stream mode, and/or the read-only tool schema.
+/// `request_bytes` reflects the exact body (history messages, `stream`,
+/// and the tool schema when enabled); `history_turns`/`history_chars`
+/// reflect the kept history; `prompt_digest` covers the full message
+/// sequence. Makes zero network calls and resolves no credential.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_request_with_options(
+    config: &AiConfig,
+    purpose: &str,
+    system: &str,
+    user: &str,
+    json_requested: bool,
+    history: &[AskHistoryTurn],
+    stream: bool,
+    tools: bool,
+) -> Result<AiRequestPreview> {
+    preview_request_inner(
+        config,
+        purpose,
+        system,
+        user,
+        json_requested,
+        history,
+        stream,
+        tools,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preview_request_inner(
+    config: &AiConfig,
+    purpose: &str,
+    system: &str,
+    user: &str,
+    json_requested: bool,
+    history: &[AskHistoryTurn],
+    stream: bool,
+    tools: bool,
+) -> Result<AiRequestPreview> {
     config.validate()?;
-    let body = build_chat_request(config, system, user, json_requested)?;
+    let kept = bound_ask_history(history)?;
+    let messages = build_messages(system, &kept, user);
+    let tool_specs = if tools { Some(ask_tool_specs()) } else { None };
+    let body = build_chat_body(config, messages, json_requested, stream, tool_specs)?;
     let system_chars = system.chars().count();
     let user_chars = user.chars().count();
+    let history_chars: usize = kept
+        .iter()
+        .map(|turn| turn.question.chars().count() + turn.answer.chars().count())
+        .sum();
     Ok(AiRequestPreview {
         purpose: purpose.to_string(),
         endpoint: redact_endpoint(&config.endpoint),
@@ -575,9 +858,13 @@ pub fn preview_request(
         max_output_tokens: config.max_output_tokens,
         system_chars,
         user_chars,
-        total_prompt_chars: system_chars + user_chars,
+        total_prompt_chars: system_chars + history_chars + user_chars,
         request_bytes: body.len(),
-        prompt_digest: prompt_digest(system, user),
+        prompt_digest: prompt_digest_with_history(system, &kept, user),
+        history_turns: kept.len(),
+        history_chars,
+        stream,
+        tools,
     })
 }
 
@@ -627,6 +914,47 @@ fn estimate_cost(config: &AiConfig, usage: &AiUsage) -> Option<f64> {
     Some(input + output)
 }
 
+fn parse_usage(root: &serde_json::Value) -> AiUsage {
+    let usage_value = root.get("usage");
+    let mut usage = AiUsage {
+        prompt_tokens: usage_value
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(serde_json::Value::as_u64),
+        completion_tokens: usage_value
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(serde_json::Value::as_u64),
+        total_tokens: usage_value
+            .and_then(|u| u.get("total_tokens"))
+            .and_then(serde_json::Value::as_u64),
+    };
+    if usage.total_tokens.is_none() {
+        if let (Some(prompt), Some(completion)) = (usage.prompt_tokens, usage.completion_tokens) {
+            usage.total_tokens = Some(prompt.saturating_add(completion));
+        }
+    }
+    usage
+}
+
+fn join_text_parts(parts: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+/// Extract text content from an `OpenAI` `content` value: a string or an
+/// array of `{type, text}` parts.
+fn extract_content(value: Option<&serde_json::Value>) -> Option<String> {
+    match value? {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Array(parts) => Some(join_text_parts(parts)),
+        _ => None,
+    }
+}
+
 fn parse_completion(
     config: &AiConfig,
     body_text: &str,
@@ -649,38 +977,14 @@ fn parse_completion(
     })?;
     let content = match first.pointer("/message/content") {
         Some(serde_json::Value::String(text)) => text.clone(),
-        Some(serde_json::Value::Array(parts)) => {
-            let mut out = String::new();
-            for part in parts {
-                if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
-                    out.push_str(text);
-                }
-            }
-            out
-        }
+        Some(serde_json::Value::Array(parts)) => join_text_parts(parts),
         _ => {
             return Err(VaultError::Unavailable(
                 "AI response has no `choices[0].message.content` text".to_string(),
             ));
         }
     };
-    let usage_value = root.get("usage");
-    let mut usage = AiUsage {
-        prompt_tokens: usage_value
-            .and_then(|u| u.get("prompt_tokens"))
-            .and_then(serde_json::Value::as_u64),
-        completion_tokens: usage_value
-            .and_then(|u| u.get("completion_tokens"))
-            .and_then(serde_json::Value::as_u64),
-        total_tokens: usage_value
-            .and_then(|u| u.get("total_tokens"))
-            .and_then(serde_json::Value::as_u64),
-    };
-    if usage.total_tokens.is_none() {
-        if let (Some(prompt), Some(completion)) = (usage.prompt_tokens, usage.completion_tokens) {
-            usage.total_tokens = Some(prompt.saturating_add(completion));
-        }
-    }
+    let usage = parse_usage(&root);
     let model = root
         .get("model")
         .and_then(serde_json::Value::as_str)
@@ -757,14 +1061,41 @@ impl AiClient {
         self.send(system, user, true)
     }
 
-    fn send(&mut self, system: &str, user: &str, json_requested: bool) -> Result<AiCompletion> {
+    /// Send one plain chat-completions request with `"stream": true`
+    /// (no `response_format`), forwarding each content delta to
+    /// `on_delta` as it arrives and returning the accumulated
+    /// completion. `model` is captured from the stream chunks (falling
+    /// back to the configured model). Usage is captured only when a
+    /// chunk carries a `usage` object; when the streaming endpoint
+    /// omits usage, the usage fields stay `None` and
+    /// `estimated_cost_usd` stays `None` (never guessed). Enforces
+    /// `max_requests_per_call` identically to [`Self::complete`].
+    pub fn stream_chat(
+        &mut self,
+        system: &str,
+        user: &str,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<AiCompletion> {
+        let messages = build_messages(system, &[], user);
+        self.stream_messages(messages, on_delta)
+    }
+
+    fn ensure_budget(&self) -> Result<()> {
         if self.requests_made >= self.config.max_requests_per_call {
             return Err(VaultError::InvalidInput(format!(
                 "AI request budget exceeded: max_requests_per_call is {} for this command",
                 self.config.max_requests_per_call
             )));
         }
-        let body = build_chat_request(&self.config, system, user, json_requested)?;
+        Ok(())
+    }
+
+    /// POST a prepared body to the configured endpoint, enforcing the
+    /// request budget, resolving the credential at call time, and
+    /// redacting the secret from every error. Returns the response body
+    /// text plus the resolved token (for caller-side redaction).
+    fn post_body(&mut self, body: &[u8]) -> Result<(String, Option<String>)> {
+        self.ensure_budget()?;
         let token = self.config.resolve_api_key()?;
         let endpoint_label = redact_endpoint(&self.config.endpoint);
         let client = crate::http::HttpClient::new(&self.config.endpoint, token.clone())
@@ -773,7 +1104,7 @@ impl AiClient {
             })?
             .with_timeout(std::time::Duration::from_secs(self.config.timeout_secs));
         self.requests_made += 1;
-        let response = client.post_json_endpoint(&body).map_err(|error| {
+        let response = client.post_json_endpoint(body).map_err(|error| {
             let message = redact_optional_secret(&error.to_string(), token.as_deref());
             VaultError::Unavailable(format!("AI endpoint {endpoint_label}: {message}"))
         })?;
@@ -785,8 +1116,166 @@ impl AiClient {
                 snippet(&body_text, 240)
             )));
         }
-        let body_text = response.body_text();
+        Ok((response.body_text(), token))
+    }
+
+    fn send_messages(
+        &mut self,
+        messages: Vec<WireMessage>,
+        json_requested: bool,
+    ) -> Result<AiCompletion> {
+        self.ensure_budget()?;
+        let body = build_chat_body(&self.config, messages, json_requested, false, None)?;
+        let (body_text, token) = self.post_body(&body)?;
         parse_completion(&self.config, &body_text, json_requested, token.as_deref())
+    }
+
+    fn send(&mut self, system: &str, user: &str, json_requested: bool) -> Result<AiCompletion> {
+        let messages = build_messages(system, &[], user);
+        self.send_messages(messages, json_requested)
+    }
+
+    fn stream_messages(
+        &mut self,
+        messages: Vec<WireMessage>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<AiCompletion> {
+        self.ensure_budget()?;
+        let body = build_chat_body(&self.config, messages, false, true, None)?;
+        let token = self.config.resolve_api_key()?;
+        let endpoint_label = redact_endpoint(&self.config.endpoint);
+        let client = crate::http::HttpClient::new(&self.config.endpoint, token.clone())
+            .map_err(|error| {
+                VaultError::Unavailable(format!("AI endpoint {endpoint_label}: {error}"))
+            })?
+            .with_timeout(std::time::Duration::from_secs(self.config.timeout_secs));
+        self.requests_made += 1;
+        let mut acc = StreamAccumulator::default();
+        let stream_result = client.post_json_sse("", &body, &mut |payload| {
+            if acc.error.is_some() {
+                return;
+            }
+            if let Err(error) = acc.consume(payload, token.as_deref(), on_delta) {
+                acc.error = Some(error);
+            }
+        });
+        match stream_result {
+            Ok(()) => {
+                if let Some(error) = acc.error.take() {
+                    return Err(error);
+                }
+                Ok(acc.finish(&self.config))
+            }
+            Err(error) => {
+                let message = redact_optional_secret(&error.to_string(), token.as_deref());
+                Err(VaultError::Unavailable(format!(
+                    "AI endpoint {endpoint_label}: {message}"
+                )))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct StreamAccumulator {
+    content: String,
+    model: Option<String>,
+    usage: AiUsage,
+    error: Option<VaultError>,
+}
+
+impl StreamAccumulator {
+    fn consume(
+        &mut self,
+        payload: &str,
+        secret: Option<&str>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<()> {
+        let root: serde_json::Value = serde_json::from_str(payload).map_err(|error| {
+            VaultError::Unavailable(format!(
+                "AI streaming chunk is not valid JSON: {error} (chunk: {})",
+                redact_optional_secret(&snippet(payload, 160), secret)
+            ))
+        })?;
+        if !root.is_object() {
+            return Err(VaultError::Unavailable(
+                "AI streaming chunk is not a JSON object".to_string(),
+            ));
+        }
+        if let Some(model) = root
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.is_empty())
+        {
+            self.model = Some(model.to_string());
+        }
+        let has_usage = root.get("usage").is_some_and(serde_json::Value::is_object);
+        if has_usage {
+            let usage = parse_usage(&root);
+            if usage.prompt_tokens.is_some() {
+                self.usage.prompt_tokens = usage.prompt_tokens;
+            }
+            if usage.completion_tokens.is_some() {
+                self.usage.completion_tokens = usage.completion_tokens;
+            }
+            if usage.total_tokens.is_some() {
+                self.usage.total_tokens = usage.total_tokens;
+            }
+        }
+        let choices = match root.get("choices") {
+            None | Some(serde_json::Value::Null) => {
+                if has_usage {
+                    return Ok(());
+                }
+                return Err(VaultError::Unavailable(
+                    "AI streaming chunk has no `choices` array".to_string(),
+                ));
+            }
+            Some(serde_json::Value::Array(choices)) => choices,
+            Some(_) => {
+                return Err(VaultError::Unavailable(
+                    "AI streaming chunk `choices` must be an array".to_string(),
+                ));
+            }
+        };
+        let Some(first) = choices.first() else {
+            return Ok(());
+        };
+        let content = first.get("delta").and_then(|delta| delta.get("content"));
+        let text = match content {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(text)) => text.clone(),
+            Some(serde_json::Value::Array(parts)) => join_text_parts(parts),
+            Some(_) => {
+                return Err(VaultError::Unavailable(
+                    "AI streaming chunk has an invalid `choices[0].delta.content`".to_string(),
+                ));
+            }
+        };
+        if !text.is_empty() {
+            self.content.push_str(&text);
+            on_delta(&text);
+        }
+        Ok(())
+    }
+
+    fn finish(self, config: &AiConfig) -> AiCompletion {
+        let model = self.model.unwrap_or_else(|| config.model.clone());
+        let mut usage = self.usage;
+        if usage.total_tokens.is_none() {
+            if let (Some(prompt), Some(completion)) = (usage.prompt_tokens, usage.completion_tokens)
+            {
+                usage.total_tokens = Some(prompt.saturating_add(completion));
+            }
+        }
+        let estimated_cost_usd = estimate_cost(config, &usage);
+        AiCompletion {
+            model,
+            content: self.content,
+            json: None,
+            usage,
+            estimated_cost_usd,
+        }
     }
 }
 
@@ -1692,7 +2181,9 @@ pub fn ask_space_context(report: &SpaceScanReport) -> AskSpaceContext {
     }
 }
 
-/// Deterministic Q&A prompt plus context metadata.
+/// Deterministic Q&A prompt plus context metadata. `history_turns` is
+/// the number of kept prior history turns that bracket the system and
+/// current user messages in the message sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AskPrompt {
     pub system: String,
@@ -1701,6 +2192,7 @@ pub struct AskPrompt {
     pub context_bytes: usize,
     pub context_digest: Option<String>,
     pub context_sources: Vec<String>,
+    pub history_turns: usize,
 }
 
 fn serialize_context(context: &AskContext) -> Result<String> {
@@ -1741,6 +2233,28 @@ fn bounded_context(context: &AskContext) -> Result<(AskContext, String)> {
 /// the bounded context (never file contents). The context is trimmed
 /// deterministically when it exceeds [`ASK_MAX_CONTEXT_BYTES`].
 pub fn build_ask_prompt(question: &str, context: &AskContext) -> Result<AskPrompt> {
+    Ok(build_ask_prompt_inner(question, context, &[])?.0)
+}
+
+/// Same as [`build_ask_prompt`] with bounded prior conversation
+/// history: the message sequence becomes system, then for each kept
+/// turn a user message (`Question: <question>`) and an assistant
+/// message (the answer), then the current user message (unchanged
+/// format including context). History is validated and bounded by
+/// [`bound_ask_history`].
+pub fn build_ask_prompt_with_history(
+    question: &str,
+    context: &AskContext,
+    history: &[AskHistoryTurn],
+) -> Result<AskPrompt> {
+    Ok(build_ask_prompt_inner(question, context, history)?.0)
+}
+
+fn build_ask_prompt_inner(
+    question: &str,
+    context: &AskContext,
+    history: &[AskHistoryTurn],
+) -> Result<(AskPrompt, Vec<AskHistoryTurn>)> {
     let question = question.trim();
     if question.is_empty() {
         return Err(VaultError::InvalidInput(
@@ -1753,33 +2267,68 @@ pub fn build_ask_prompt(question: &str, context: &AskContext) -> Result<AskPromp
             question.chars().count()
         )));
     }
+    let kept_history = bound_ask_history(history)?;
     let sources = context.sources();
     if context.is_empty() {
-        return Ok(AskPrompt {
-            system: ASK_SYSTEM_PROMPT.to_string(),
-            user: format!("Question: {question}"),
-            context_included: false,
-            context_bytes: 0,
-            context_digest: None,
-            context_sources: sources,
-        });
+        return Ok((
+            AskPrompt {
+                system: ASK_SYSTEM_PROMPT.to_string(),
+                user: format!("Question: {question}"),
+                context_included: false,
+                context_bytes: 0,
+                context_digest: None,
+                context_sources: sources,
+                history_turns: kept_history.len(),
+            },
+            kept_history,
+        ));
     }
     let (_, json) = bounded_context(context)?;
     let user = format!(
         "Question: {question}\n\nLimnium context (JSON, deterministic summary; file contents are never included):\n{json}\n\nAnswer the question using only this context."
     );
-    Ok(AskPrompt {
-        system: ASK_SYSTEM_PROMPT.to_string(),
-        user,
-        context_included: true,
-        context_bytes: json.len(),
-        context_digest: Some(sha256_hex(json.as_bytes())),
-        context_sources: sources,
-    })
+    Ok((
+        AskPrompt {
+            system: ASK_SYSTEM_PROMPT.to_string(),
+            user,
+            context_included: true,
+            context_bytes: json.len(),
+            context_digest: Some(sha256_hex(json.as_bytes())),
+            context_sources: sources,
+            history_turns: kept_history.len(),
+        },
+        kept_history,
+    ))
+}
+
+/// One bounded metadata record of a read-only tool call requested by
+/// the model (name, canonical-arguments digest, result byte size, and
+/// an optional bounded error). Never carries secrets or file contents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiToolCallRecord {
+    pub name: String,
+    pub arguments_digest: String,
+    pub result_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Options for a read-only Q&A call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AskOptions {
+    /// Prior turns (validated and bounded by [`bound_ask_history`]).
+    pub history: Vec<AskHistoryTurn>,
+    /// Enable the bounded read-only metadata tool loop. A live call
+    /// requires `max_requests_per_call >= 2`.
+    pub tools: bool,
+    /// Request a streamed SSE response and forward deltas to the
+    /// callback. Direct mode only; cannot be combined with `tools`.
+    pub stream: bool,
 }
 
 /// Result of `limnium ai ask` (or its dry run).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AiAskReport {
     pub schema: u32,
     pub dry_run: bool,
@@ -1802,6 +2351,641 @@ pub struct AiAskReport {
     pub answer: String,
     #[serde(default)]
     pub notes: Vec<String>,
+    /// Number of kept prior history turns included in the prompt
+    /// (omitted from JSON when zero).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub history_turns: usize,
+    /// Bounded metadata trace of read-only tool calls made during the
+    /// call (omitted from JSON when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<AiToolCallRecord>,
+    /// Whether the response was consumed as a streamed SSE reply.
+    #[serde(default)]
+    pub streamed: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Bounded read-only metadata tools
+// ---------------------------------------------------------------------------
+
+const ASK_TOOL_DEFAULT_LIMIT: usize = 20;
+const ASK_TOOL_MAX_LIMIT: usize = 50;
+
+fn ask_tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "find_snapshots",
+                description: "Filter the bounded vault snapshot summary rows already present in the Q&A context. Returns deterministic JSON {rows:[{seq,tag,source,created_ms,logical_bytes,regular_files}],total,truncated} with rows ordered by seq ascending. Reads only the bounded metadata context; never file contents.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "case-insensitive substring matched against snapshot tag or source"},
+                        "tag": {"type": "string", "description": "exact snapshot tag"},
+                        "source": {"type": "string", "description": "exact snapshot source"},
+                        "from_seq": {"type": "integer", "minimum": 0, "description": "inclusive minimum snapshot seq"},
+                        "to_seq": {"type": "integer", "minimum": 0, "description": "inclusive maximum snapshot seq"},
+                        "min_bytes": {"type": "integer", "minimum": 0, "description": "inclusive minimum logical_bytes"},
+                        "max_bytes": {"type": "integer", "minimum": 0, "description": "inclusive maximum logical_bytes"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
+                    },
+                    "additionalProperties": false
+                }),
+            },
+        },
+        ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "list_space_directories",
+                description: "Filter the bounded top-directory rows of the space-scan context by optional path substring and minimum logical bytes, preserving the deterministic context order. Returns JSON {rows:[{path,logical_bytes,files}],total,truncated}.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "case-insensitive substring matched against the directory path"},
+                        "min_bytes": {"type": "integer", "minimum": 0, "description": "inclusive minimum logical_bytes"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
+                    },
+                    "additionalProperties": false
+                }),
+            },
+        },
+        ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "list_largest_files",
+                description: "Filter the bounded largest-file rows of the space-scan context by optional path substring and minimum size, preserving the deterministic context order. Returns JSON {rows:[{path,size}],total,truncated}.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "case-insensitive substring matched against the file path"},
+                        "min_bytes": {"type": "integer", "minimum": 0, "description": "inclusive minimum size in bytes"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
+                    },
+                    "additionalProperties": false
+                }),
+            },
+        },
+        ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "context_overview",
+                description: "Summarize the bounded vault and space metadata context (counts and byte totals only). Takes no arguments; returns JSON {vault,space} with null for a missing source.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+        },
+    ]
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindSnapshotsArgs {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    from_seq: Option<u64>,
+    #[serde(default)]
+    to_seq: Option<u64>,
+    #[serde(default)]
+    min_bytes: Option<u64>,
+    #[serde(default)]
+    max_bytes: Option<u64>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListSpaceArgs {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    min_bytes: Option<u64>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyToolArgs {}
+
+fn parse_tool_args<T: serde::de::DeserializeOwned>(
+    name: &str,
+    raw: &str,
+) -> std::result::Result<T, String> {
+    let text = if raw.trim().is_empty() { "{}" } else { raw };
+    serde_json::from_str::<T>(text)
+        .map_err(|error| format!("invalid arguments for {name}: {error}"))
+}
+
+fn resolve_tool_limit(name: &str, limit: Option<u64>) -> std::result::Result<usize, String> {
+    let value = limit.unwrap_or(ASK_TOOL_DEFAULT_LIMIT as u64);
+    if !(1..=ASK_TOOL_MAX_LIMIT as u64).contains(&value) {
+        return Err(format!(
+            "invalid arguments for {name}: limit must be between 1 and {ASK_TOOL_MAX_LIMIT} (got {value})"
+        ));
+    }
+    Ok(value as usize)
+}
+
+#[derive(Serialize)]
+struct FindSnapshotsPayload {
+    rows: Vec<AskSnapshotRow>,
+    total: usize,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct SpaceDirectoriesPayload {
+    rows: Vec<AskSpaceDirRow>,
+    total: usize,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct SpaceFilesPayload {
+    rows: Vec<AskSpaceFileRow>,
+    total: usize,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct OverviewVault {
+    dir: String,
+    snapshots: usize,
+    slabs: usize,
+    slab_bytes: u64,
+    pending_reclaim_bytes: u64,
+    tombstones: usize,
+    hot_bytes: u64,
+    warm_bytes: u64,
+    cold_bytes: u64,
+    snapshot_rows: usize,
+    latest_seq: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct OverviewSpace {
+    root: String,
+    logical_bytes: u64,
+    unique_bytes: u64,
+    allocated_bytes: u64,
+    files: u64,
+    dirs: u64,
+    symlinks: u64,
+    hardlink_duplicates: u64,
+    hardlink_saved_bytes: u64,
+    truncated: bool,
+    depth_limited: bool,
+    top_directories: usize,
+    largest_files: usize,
+}
+
+#[derive(Serialize)]
+struct OverviewPayload {
+    vault: Option<OverviewVault>,
+    space: Option<OverviewSpace>,
+}
+
+#[derive(Serialize)]
+struct ToolErrorPayload<'a> {
+    error: &'a str,
+}
+
+fn tool_error_payload(message: &str) -> String {
+    serde_json::to_string(&ToolErrorPayload { error: message })
+        .unwrap_or_else(|_| "{\"error\":\"tool error encoding failed\"}".to_string())
+}
+
+fn encode_tool_payload<T: Serialize>(value: &T) -> std::result::Result<String, String> {
+    serde_json::to_string(value).map_err(|error| format!("tool result encoding failed: {error}"))
+}
+
+fn tool_find_snapshots(context: &AskContext, raw: &str) -> std::result::Result<String, String> {
+    let args: FindSnapshotsArgs = parse_tool_args("find_snapshots", raw)?;
+    let limit = resolve_tool_limit("find_snapshots", args.limit)?;
+    let mut rows: Vec<AskSnapshotRow> = context
+        .vault
+        .as_ref()
+        .map(|vault| vault.snapshot_rows.clone())
+        .unwrap_or_default();
+    rows.sort_by_key(|row| row.seq);
+    let query = args.query.map(|value| value.to_lowercase());
+    let mut total = 0usize;
+    let mut selected: Vec<AskSnapshotRow> = Vec::new();
+    for row in rows {
+        if let Some(query) = &query {
+            if !row.tag.to_lowercase().contains(query) && !row.source.to_lowercase().contains(query)
+            {
+                continue;
+            }
+        }
+        if args
+            .tag
+            .as_deref()
+            .is_some_and(|tag| row.tag.as_str() != tag)
+        {
+            continue;
+        }
+        if args
+            .source
+            .as_deref()
+            .is_some_and(|source| row.source.as_str() != source)
+        {
+            continue;
+        }
+        if args.from_seq.is_some_and(|from| row.seq < from) {
+            continue;
+        }
+        if args.to_seq.is_some_and(|to| row.seq > to) {
+            continue;
+        }
+        if args.min_bytes.is_some_and(|min| row.logical_bytes < min) {
+            continue;
+        }
+        if args.max_bytes.is_some_and(|max| row.logical_bytes > max) {
+            continue;
+        }
+        total += 1;
+        if selected.len() < limit {
+            selected.push(row);
+        }
+    }
+    let truncated = total > selected.len();
+    encode_tool_payload(&FindSnapshotsPayload {
+        rows: selected,
+        total,
+        truncated,
+    })
+}
+
+fn tool_list_space_directories(
+    context: &AskContext,
+    raw: &str,
+) -> std::result::Result<String, String> {
+    let args: ListSpaceArgs = parse_tool_args("list_space_directories", raw)?;
+    let limit = resolve_tool_limit("list_space_directories", args.limit)?;
+    let query = args.query.map(|value| value.to_lowercase());
+    let rows = context
+        .space
+        .as_ref()
+        .map(|space| space.top_directories.clone())
+        .unwrap_or_default();
+    let mut total = 0usize;
+    let mut selected: Vec<AskSpaceDirRow> = Vec::new();
+    for row in rows {
+        if let Some(query) = &query {
+            if !row.path.to_lowercase().contains(query) {
+                continue;
+            }
+        }
+        if args.min_bytes.is_some_and(|min| row.logical_bytes < min) {
+            continue;
+        }
+        total += 1;
+        if selected.len() < limit {
+            selected.push(row);
+        }
+    }
+    let truncated = total > selected.len();
+    encode_tool_payload(&SpaceDirectoriesPayload {
+        rows: selected,
+        total,
+        truncated,
+    })
+}
+
+fn tool_list_largest_files(context: &AskContext, raw: &str) -> std::result::Result<String, String> {
+    let args: ListSpaceArgs = parse_tool_args("list_largest_files", raw)?;
+    let limit = resolve_tool_limit("list_largest_files", args.limit)?;
+    let query = args.query.map(|value| value.to_lowercase());
+    let rows = context
+        .space
+        .as_ref()
+        .map(|space| space.largest_files.clone())
+        .unwrap_or_default();
+    let mut total = 0usize;
+    let mut selected: Vec<AskSpaceFileRow> = Vec::new();
+    for row in rows {
+        if let Some(query) = &query {
+            if !row.path.to_lowercase().contains(query) {
+                continue;
+            }
+        }
+        if args.min_bytes.is_some_and(|min| row.size < min) {
+            continue;
+        }
+        total += 1;
+        if selected.len() < limit {
+            selected.push(row);
+        }
+    }
+    let truncated = total > selected.len();
+    encode_tool_payload(&SpaceFilesPayload {
+        rows: selected,
+        total,
+        truncated,
+    })
+}
+
+fn tool_context_overview(context: &AskContext, raw: &str) -> std::result::Result<String, String> {
+    let _: EmptyToolArgs = parse_tool_args("context_overview", raw)?;
+    let vault = context.vault.as_ref().map(|vault| OverviewVault {
+        dir: vault.dir.clone(),
+        snapshots: vault.snapshots,
+        slabs: vault.slabs,
+        slab_bytes: vault.slab_bytes,
+        pending_reclaim_bytes: vault.pending_reclaim_bytes,
+        tombstones: vault.tombstones,
+        hot_bytes: vault.hot_bytes,
+        warm_bytes: vault.warm_bytes,
+        cold_bytes: vault.cold_bytes,
+        snapshot_rows: vault.snapshot_rows.len(),
+        latest_seq: vault.latest.as_ref().map(|row| row.seq),
+    });
+    let space = context.space.as_ref().map(|space| OverviewSpace {
+        root: space.root.clone(),
+        logical_bytes: space.logical_bytes,
+        unique_bytes: space.unique_bytes,
+        allocated_bytes: space.allocated_bytes,
+        files: space.files,
+        dirs: space.dirs,
+        symlinks: space.symlinks,
+        hardlink_duplicates: space.hardlink_duplicates,
+        hardlink_saved_bytes: space.hardlink_saved_bytes,
+        truncated: space.truncated,
+        depth_limited: space.depth_limited,
+        top_directories: space.top_directories.len(),
+        largest_files: space.largest_files.len(),
+    });
+    encode_tool_payload(&OverviewPayload { vault, space })
+}
+
+/// Execute one strictly-local read-only tool against the bounded
+/// metadata context only. Unknown names and invalid arguments do not
+/// execute anything; they produce a deterministic bounded JSON error
+/// payload and a bounded error string for the trace.
+fn run_ask_tool(context: &AskContext, name: &str, raw_args: &str) -> (String, Option<String>) {
+    let outcome: std::result::Result<String, String> = match name {
+        "find_snapshots" => tool_find_snapshots(context, raw_args),
+        "list_space_directories" => tool_list_space_directories(context, raw_args),
+        "list_largest_files" => tool_list_largest_files(context, raw_args),
+        "context_overview" => tool_context_overview(context, raw_args),
+        _ => Err(format!("unknown tool `{}`", snippet(name, 64))),
+    };
+    match outcome {
+        Ok(payload) => (payload, None),
+        Err(message) => {
+            let message = snippet(&message, 240);
+            (tool_error_payload(&message), Some(message))
+        }
+    }
+}
+
+fn canonical_tool_args(raw: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(raw).map_or_else(
+        |_| raw.to_string(),
+        |value| serde_json::to_string(&value).unwrap_or_else(|_| raw.to_string()),
+    )
+}
+
+struct ParsedModelToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+struct ToolLoopResponse {
+    model: Option<String>,
+    content: String,
+    tool_calls: Vec<ParsedModelToolCall>,
+    usage: AiUsage,
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_tool_loop_response(body_text: &str, secret: Option<&str>) -> Result<ToolLoopResponse> {
+    let redact = |text: &str| redact_optional_secret(text, secret);
+    let root: serde_json::Value = serde_json::from_str(body_text).map_err(|error| {
+        VaultError::Unavailable(format!(
+            "AI response is not valid JSON: {error} (body: {})",
+            redact(&snippet(body_text, 160))
+        ))
+    })?;
+    let choices = root
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| VaultError::Unavailable("AI response has no `choices` array".to_string()))?;
+    let first = choices.first().ok_or_else(|| {
+        VaultError::Unavailable("AI response has an empty `choices` array".to_string())
+    })?;
+    let message = first
+        .get("message")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            VaultError::Unavailable("AI response has no `choices[0].message` object".to_string())
+        })?;
+    let mut tool_calls: Vec<ParsedModelToolCall> = Vec::new();
+    if let Some(value) = message.get("tool_calls") {
+        if !value.is_null() {
+            let calls = value.as_array().ok_or_else(|| {
+                VaultError::Unavailable(
+                    "AI response `choices[0].message.tool_calls` must be an array".to_string(),
+                )
+            })?;
+            for (index, item) in calls.iter().enumerate() {
+                let object = item.as_object().ok_or_else(|| {
+                    VaultError::Unavailable(format!(
+                        "AI response tool_calls[{index}] must be an object"
+                    ))
+                })?;
+                let id = object
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        VaultError::Unavailable(format!(
+                            "AI response tool_calls[{index}].id must be a non-empty string"
+                        ))
+                    })?;
+                if let Some(kind) = object.get("type") {
+                    let kind = kind.as_str().ok_or_else(|| {
+                        VaultError::Unavailable(format!(
+                            "AI response tool_calls[{index}].type must be a string"
+                        ))
+                    })?;
+                    if kind != "function" {
+                        return Err(VaultError::Unavailable(format!(
+                            "AI response tool_calls[{index}].type must be `function` (got `{}`)",
+                            snippet(kind, 32)
+                        )));
+                    }
+                }
+                let function = object
+                    .get("function")
+                    .and_then(serde_json::Value::as_object)
+                    .ok_or_else(|| {
+                        VaultError::Unavailable(format!(
+                            "AI response tool_calls[{index}].function must be an object"
+                        ))
+                    })?;
+                let name = function
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        VaultError::Unavailable(format!(
+                            "AI response tool_calls[{index}].function.name must be a non-empty string"
+                        ))
+                    })?;
+                let arguments = match function.get("arguments") {
+                    Some(serde_json::Value::String(text)) => text.clone(),
+                    Some(value @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                        serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string())
+                    }
+                    Some(serde_json::Value::Null) | None => "{}".to_string(),
+                    Some(_) => {
+                        return Err(VaultError::Unavailable(format!(
+                            "AI response tool_calls[{index}].function.arguments must be a string"
+                        )));
+                    }
+                };
+                tool_calls.push(ParsedModelToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    arguments,
+                });
+            }
+        }
+    }
+    let content = if tool_calls.is_empty() {
+        let Some(content) = extract_content(message.get("content")) else {
+            return Err(VaultError::Unavailable(
+                "AI response has no `choices[0].message.content` text".to_string(),
+            ));
+        };
+        content
+    } else {
+        String::new()
+    };
+    let usage = parse_usage(&root);
+    let model = root
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(ToString::to_string);
+    Ok(ToolLoopResponse {
+        model,
+        content,
+        tool_calls,
+        usage,
+    })
+}
+
+fn add_usage_field(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        _ => None,
+    }
+}
+
+fn sum_usage(left: &AiUsage, right: &AiUsage) -> AiUsage {
+    AiUsage {
+        prompt_tokens: add_usage_field(left.prompt_tokens, right.prompt_tokens),
+        completion_tokens: add_usage_field(left.completion_tokens, right.completion_tokens),
+        total_tokens: add_usage_field(left.total_tokens, right.total_tokens),
+    }
+}
+
+fn run_ask_tool_loop(
+    client: &mut AiClient,
+    config: &AiConfig,
+    system: &str,
+    history: &[AskHistoryTurn],
+    user: &str,
+    context: &AskContext,
+) -> Result<(AiCompletion, Vec<AiToolCallRecord>)> {
+    let mut messages = build_messages(system, history, user);
+    let tools = ask_tool_specs();
+    let mut records: Vec<AiToolCallRecord> = Vec::new();
+    let mut total_calls = 0usize;
+    let mut usage_acc = AiUsage::default();
+    let mut usage_seen = false;
+    let mut model: Option<String> = None;
+    loop {
+        if client.requests_made() >= config.max_requests_per_call {
+            return Err(VaultError::InvalidInput(format!(
+                "AI request budget exceeded during the read-only tool loop: max_requests_per_call is {} for this command; raise it with `limnium ai config --max-requests-per-call <N>`",
+                config.max_requests_per_call
+            )));
+        }
+        let body = build_chat_body(config, messages.clone(), false, false, Some(tools.clone()))?;
+        let (body_text, token) = client.post_body(&body)?;
+        let response = parse_tool_loop_response(&body_text, token.as_deref())?;
+        if let Some(name) = response.model {
+            model = Some(name);
+        }
+        if usage_seen {
+            usage_acc = sum_usage(&usage_acc, &response.usage);
+        } else {
+            usage_acc = response.usage.clone();
+            usage_seen = true;
+        }
+        if response.tool_calls.is_empty() {
+            let completion = AiCompletion {
+                model: model.unwrap_or_else(|| config.model.clone()),
+                content: response.content,
+                json: None,
+                usage: usage_acc.clone(),
+                estimated_cost_usd: estimate_cost(config, &usage_acc),
+            };
+            return Ok((completion, records));
+        }
+        let echo_calls: Vec<WireToolCall> = response
+            .tool_calls
+            .iter()
+            .map(|call| WireToolCall {
+                id: call.id.clone(),
+                kind: "function".to_string(),
+                function: WireToolFunction {
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                },
+            })
+            .collect();
+        messages.push(WireMessage::assistant_tool_calls(echo_calls));
+        for (index, call) in response.tool_calls.iter().enumerate() {
+            let arguments_digest = sha256_hex(canonical_tool_args(&call.arguments).as_bytes());
+            let (payload, error) = if index >= ASK_MAX_TOOL_CALLS_PER_RESPONSE {
+                let message = format!(
+                    "tool-call limit per response exceeded (max {ASK_MAX_TOOL_CALLS_PER_RESPONSE}); not executed"
+                );
+                (tool_error_payload(&message), Some(message))
+            } else if total_calls >= ASK_MAX_TOOL_CALLS_TOTAL {
+                let message = format!(
+                    "tool-call limit exceeded (max {ASK_MAX_TOOL_CALLS_TOTAL}); not executed"
+                );
+                (tool_error_payload(&message), Some(message))
+            } else {
+                total_calls += 1;
+                run_ask_tool(context, &call.name, &call.arguments)
+            };
+            records.push(AiToolCallRecord {
+                name: snippet(&call.name, 64),
+                arguments_digest,
+                result_bytes: payload.len(),
+                error: error.map(|message| snippet(&message, 240)),
+            });
+            messages.push(WireMessage::tool_result(call.id.clone(), payload));
+        }
+    }
 }
 
 /// Answer a read-only question with the configured model. Context is
@@ -1812,16 +2996,60 @@ pub fn answer_question(
     context: &AskContext,
     dry_run: bool,
 ) -> Result<AiAskReport> {
-    let prompt = build_ask_prompt(question, context)?;
-    let preview = preview_request(config, AI_PURPOSE_ASK, &prompt.system, &prompt.user, false)?;
-    let digest = prompt_digest(&prompt.system, &prompt.user);
+    answer_question_with_options(
+        config,
+        question,
+        context,
+        &AskOptions::default(),
+        dry_run,
+        &mut |_| {},
+    )
+}
+
+/// Answer a read-only question with optional bounded conversation
+/// history, a streamed SSE reply (deltas forwarded to `on_delta`), or
+/// the bounded read-only metadata tool loop. Context is deterministic
+/// metadata only; file contents are never included. The Trust law still
+/// applies: the tool loop is strictly local and read-only and never
+/// mutates anything.
+///
+/// # Errors
+///
+/// Invalid question/history, invalid config, unsupported option
+/// combinations (`stream` with `tools`), a missing request budget for
+/// tools, HTTP/streaming failures, or empty model answers.
+pub fn answer_question_with_options(
+    config: &AiConfig,
+    question: &str,
+    context: &AskContext,
+    options: &AskOptions,
+    dry_run: bool,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<AiAskReport> {
+    let (prompt, kept_history) = build_ask_prompt_inner(question, context, &options.history)?;
+    if options.stream && options.tools {
+        return Err(VaultError::InvalidInput(
+            "AI ask: --stream cannot be combined with --tools (streamed tool-call loops are not supported); rerun with one of them"
+                .to_string(),
+        ));
+    }
+    let preview = preview_request_inner(
+        config,
+        AI_PURPOSE_ASK,
+        &prompt.system,
+        &prompt.user,
+        false,
+        &kept_history,
+        options.stream,
+        options.tools,
+    )?;
     let mut report = AiAskReport {
         schema: AI_REPORT_SCHEMA,
         dry_run,
         sent: false,
         endpoint: preview.endpoint.clone(),
         model: config.model.clone(),
-        prompt_digest: digest,
+        prompt_digest: preview.prompt_digest.clone(),
         question: question.trim().to_string(),
         context_included: prompt.context_included,
         context_bytes: prompt.context_bytes,
@@ -1832,17 +3060,48 @@ pub fn answer_question(
         estimated_cost_usd: None,
         answer: String::new(),
         notes: Vec::new(),
+        history_turns: kept_history.len(),
+        tool_calls: Vec::new(),
+        streamed: false,
     };
     if dry_run {
         report.preview = Some(preview);
-        report.notes.push(
+        let mut note =
             "dry run: no request was sent; context is bounded metadata only (never file contents)"
-                .to_string(),
-        );
+                .to_string();
+        if options.tools {
+            note.push_str(
+                "; the preview body includes the read-only tool schema (tools run only against the bounded metadata context)",
+            );
+        }
+        report.notes.push(note);
         return Ok(report);
     }
+    if options.tools && config.max_requests_per_call < 2 {
+        return Err(VaultError::InvalidInput(format!(
+            "AI tools need a request budget of at least 2: max_requests_per_call is {}; raise it with `limnium ai config --max-requests-per-call 2`",
+            config.max_requests_per_call
+        )));
+    }
     let mut client = AiClient::new(config)?;
-    let completion = client.complete(&prompt.system, &prompt.user)?;
+    let completion = if options.tools {
+        let (completion, tool_calls) = run_ask_tool_loop(
+            &mut client,
+            config,
+            &prompt.system,
+            &kept_history,
+            &prompt.user,
+            context,
+        )?;
+        report.tool_calls = tool_calls;
+        completion
+    } else if options.stream {
+        let messages = build_messages(&prompt.system, &kept_history, &prompt.user);
+        client.stream_messages(messages, on_delta)?
+    } else {
+        let messages = build_messages(&prompt.system, &kept_history, &prompt.user);
+        client.send_messages(messages, false)?
+    };
     let answer = completion.content.trim().to_string();
     if answer.is_empty() {
         return Err(VaultError::Unavailable(
@@ -1850,6 +3109,7 @@ pub fn answer_question(
         ));
     }
     report.sent = true;
+    report.streamed = options.stream;
     report.answer = answer;
     report.usage = completion.usage;
     report.estimated_cost_usd = completion.estimated_cost_usd;
