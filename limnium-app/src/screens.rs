@@ -9,8 +9,8 @@ use std::time::Duration;
 use gpui::{
     div, point, prelude::*, px, size, AnyWindowHandle, App, Bounds, ClickEvent, ClipboardItem,
     Context, CursorStyle, Div, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    PathBuilder, PathPromptOptions, Rgba, SharedString, Timer, TitlebarOptions, Window,
-    WindowBounds, WindowOptions,
+    PathBuilder, PathPromptOptions, Rgba, SharedString, Subscription, Timer, TitlebarOptions,
+    Window, WindowAppearance, WindowBounds, WindowOptions,
 };
 
 use crate::ai_ui::{
@@ -41,9 +41,7 @@ use crate::shortcuts::{shortcut_for, KeyChord, Shortcut};
 use crate::space_ui::{self, SpaceField, SpaceForm, SpaceSubmit};
 use crate::statusbar::StatusAction;
 use crate::theme::{
-    accent_gradient, backdrop, card_bg, dim, hero_bg, ACCENT, BG, BORDER, BORDER_HI, CARD, DANGER,
-    EXACT, FG, FG_FAINT, FG_MUTED, FG_SOFT, MIN_HIT, MUTED, MUTED_HI, OK, PALETTE, SIDEBAR,
-    SIMILAR, WARN,
+    self, accent_gradient, backdrop, card_bg, dim, hero_bg, AppearancePref, MIN_HIT,
 };
 use crate::widgets::{
     dot, glyph, logo, paint, partition_segments, progress_bar, ring, Glyph, SUN_SIZE,
@@ -182,6 +180,13 @@ pub struct LimniumApp {
     /// Root window handle captured on first render; used by the Windows tray
     /// `Open` action to restore and foreground the app window.
     window_handle: Option<AnyWindowHandle>,
+    /// Last OS window appearance reported by GPUI; combined with
+    /// `prefs.appearance` to resolve the active palette (#156).
+    os_appearance: WindowAppearance,
+    /// Window whose appearance observer is currently installed.
+    appearance_window: Option<AnyWindowHandle>,
+    /// Keeps the window-appearance observer alive across renders.
+    appearance_subscription: Option<Subscription>,
     /// Settings → Providers setup form state (#90).
     provider_form: ProviderForm,
     provider_editing: bool,
@@ -351,6 +356,8 @@ impl LimniumApp {
             let existing = client.notifications();
             native_alerts.baseline(&existing.alerts);
         }
+        let os_appearance = cx.window_appearance();
+        theme::apply(prefs.appearance, os_appearance);
         let mut app = Self {
             client,
             screen,
@@ -449,6 +456,9 @@ impl LimniumApp {
             palette_query: String::new(),
             palette_selected: 0,
             window_handle: None,
+            os_appearance,
+            appearance_window: None,
+            appearance_subscription: None,
         };
         if !app.client.offline() && crate::notify::runtime_status().is_active() {
             Self::spawn_alert_poll(cx);
@@ -658,12 +668,24 @@ impl LimniumApp {
                     .flex()
                     .items_center()
                     .text_size(px(12.5))
-                    .bg(if active { dim(ACCENT, 0.16) } else { CARD })
+                    .bg(if active {
+                        dim(theme::accent(), 0.16)
+                    } else {
+                        theme::card()
+                    })
                     .border_1()
-                    .border_color(if active { dim(ACCENT, 0.55) } else { BORDER })
-                    .text_color(if active { FG } else { FG_SOFT })
-                    .hover(|style| style.bg(dim(ACCENT, 0.2)))
-                    .focus(|style| style.border_color(ACCENT).text_color(FG))
+                    .border_color(if active {
+                        dim(theme::accent(), 0.55)
+                    } else {
+                        theme::border()
+                    })
+                    .text_color(if active {
+                        theme::fg()
+                    } else {
+                        theme::fg_soft()
+                    })
+                    .hover(|style| style.bg(dim(theme::accent(), 0.2)))
+                    .focus(|style| style.border_color(theme::accent()).text_color(theme::fg()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.palette_open = false;
                         this.palette_query.clear();
@@ -680,14 +702,14 @@ impl LimniumApp {
                     .px_3()
                     .py_2()
                     .text_size(px(12.))
-                    .text_color(FG_FAINT)
+                    .text_color(theme::fg_faint())
                     .child("No matching commands"),
             );
         }
         div()
             .absolute()
             .inset_0()
-            .bg(gpui::rgba(0x04_08_12_E6))
+            .bg(theme::scrim())
             .flex()
             .justify_center()
             .child(
@@ -702,7 +724,7 @@ impl LimniumApp {
                     .p_4()
                     .bg(card_bg())
                     .border_1()
-                    .border_color(dim(ACCENT, 0.35))
+                    .border_color(dim(theme::accent(), 0.35))
                     .shadow_lg()
                     .child(
                         div()
@@ -712,14 +734,14 @@ impl LimniumApp {
                             .rounded_lg()
                             .px_3()
                             .py(px(8.))
-                            .bg(BG)
+                            .bg(theme::bg())
                             .border_1()
-                            .border_color(BORDER_HI)
+                            .border_color(theme::border_hi())
                             .text_size(px(13.))
                             .text_color(if self.palette_query.is_empty() {
-                                FG_FAINT
+                                theme::fg_faint()
                             } else {
-                                FG
+                                theme::fg()
                             })
                             .child(if self.palette_query.is_empty() {
                                 "Type a command…".to_string()
@@ -739,7 +761,7 @@ impl LimniumApp {
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(FG_FAINT)
+                            .text_color(theme::fg_faint())
                             .child("↑↓ move · Enter run · Esc close · ⌘K"),
                     ),
             )
@@ -933,6 +955,15 @@ impl LimniumApp {
         let _ = self.prefs.save();
     }
 
+    /// Switch the interface appearance (Settings → Appearance, #156) and
+    /// remember the choice in app preferences. The resolved palette is
+    /// applied immediately; the next `cx.notify()` re-renders the shell.
+    pub fn set_appearance(&mut self, appearance: AppearancePref) {
+        self.prefs.appearance = appearance;
+        let _ = self.prefs.save();
+        theme::apply(appearance, self.os_appearance);
+    }
+
     // ----- shared bits -------------------------------------------------
 
     fn button(
@@ -943,7 +974,7 @@ impl LimniumApp {
         _fg: Rgba,
         on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
-        let primary = bg == ACCENT;
+        let primary = bg == theme::accent();
         let base = div()
             .id(id.into())
             .focusable()
@@ -963,26 +994,26 @@ impl LimniumApp {
             .child(label.into());
         if primary {
             base.bg(accent_gradient())
-                .text_color(BG)
+                .text_color(theme::bg())
                 .border_1()
-                .border_color(dim(FG, 0.18))
+                .border_color(dim(theme::fg(), 0.18))
                 .shadow_md()
                 .hover(|s| s.opacity(0.92))
-                .focus(|s| s.border_color(FG))
-        } else if bg == DANGER {
-            base.bg(dim(DANGER, 0.14))
-                .text_color(DANGER)
+                .focus(|s| s.border_color(theme::fg()))
+        } else if bg == theme::danger() {
+            base.bg(dim(theme::danger(), 0.14))
+                .text_color(theme::danger())
                 .border_1()
-                .border_color(dim(DANGER, 0.42))
-                .hover(|s| s.bg(dim(DANGER, 0.22)))
-                .focus(|s| s.border_color(ACCENT))
+                .border_color(dim(theme::danger(), 0.42))
+                .hover(|s| s.bg(dim(theme::danger(), 0.22)))
+                .focus(|s| s.border_color(theme::accent()))
         } else {
-            base.bg(MUTED)
-                .text_color(FG_SOFT)
+            base.bg(theme::muted())
+                .text_color(theme::fg_soft())
                 .border_1()
-                .border_color(BORDER_HI)
-                .hover(|s| s.bg(MUTED_HI).text_color(FG))
-                .focus(|s| s.border_color(ACCENT).text_color(FG))
+                .border_color(theme::border_hi())
+                .hover(|s| s.bg(theme::muted_hi()).text_color(theme::fg()))
+                .focus(|s| s.border_color(theme::accent()).text_color(theme::fg()))
         }
     }
 
@@ -1005,12 +1036,18 @@ impl LimniumApp {
             .flex()
             .items_center()
             .gap_2()
-            .child(div().w(px(3.)).h(px(12.)).rounded_full().bg(ACCENT))
+            .child(
+                div()
+                    .w(px(3.))
+                    .h(px(12.))
+                    .rounded_full()
+                    .bg(theme::accent()),
+            )
             .child(
                 div()
                     .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(text.to_string()),
             )
     }
@@ -1019,21 +1056,21 @@ impl LimniumApp {
         if !status.online() {
             return (
                 i18n::tr(locale, i18n_keys::STATUS_OFFLINE),
-                WARN,
+                theme::warn(),
                 i18n::tr(locale, i18n_keys::STATUS_OFFLINE_SENTENCE).to_string(),
             );
         }
         if !status.protected || status.schedule_paused {
             return (
                 i18n::tr(locale, i18n_keys::STATUS_PAUSED),
-                WARN,
+                theme::warn(),
                 i18n::tr(locale, i18n_keys::STATUS_PAUSED_SENTENCE).to_string(),
             );
         }
         if status.backup_in_progress {
             return (
                 i18n::tr(locale, i18n_keys::STATUS_BACKING_UP),
-                ACCENT,
+                theme::accent(),
                 status.backup_sentence_localized(locale),
             );
         }
@@ -1043,7 +1080,7 @@ impl LimniumApp {
                 let next = (status.next_snapshot_secs / 60).to_string();
                 (
                     i18n::tr(locale, i18n_keys::STATUS_PROTECTED),
-                    OK,
+                    theme::ok(),
                     i18n::format(
                         locale,
                         i18n_keys::STATUS_PROTECTED_SENTENCE,
@@ -1056,7 +1093,7 @@ impl LimniumApp {
                 let rpo = (status.rpo_secs / 60).to_string();
                 (
                     i18n::tr(locale, i18n_keys::STATUS_DELAYED),
-                    WARN,
+                    theme::warn(),
                     i18n::format(
                         locale,
                         i18n_keys::STATUS_DELAYED_SENTENCE,
@@ -1068,7 +1105,7 @@ impl LimniumApp {
                 let hours = (status.last_snapshot_secs_ago / 3600).to_string();
                 (
                     i18n::tr(locale, i18n_keys::STATUS_AT_RISK),
-                    DANGER,
+                    theme::danger(),
                     i18n::format(
                         locale,
                         i18n_keys::STATUS_AT_RISK_SENTENCE,
@@ -1090,7 +1127,7 @@ impl LimniumApp {
             .p_5()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(Self::section_label(title))
     }
@@ -1101,7 +1138,12 @@ impl LimniumApp {
             if line.is_empty() {
                 continue;
             }
-            col = col.child(div().text_size(px(13.)).text_color(FG_SOFT).child(line));
+            col = col.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme::fg_soft())
+                    .child(line),
+            );
         }
         col
     }
@@ -1127,12 +1169,34 @@ impl LimniumApp {
             .items_center()
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
-            .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+            .bg(if selected {
+                dim(theme::accent(), 0.16)
+            } else {
+                theme::card()
+            })
             .border_1()
-            .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
-            .text_color(if selected { FG } else { FG_MUTED })
-            .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
-            .focus(|s| s.border_color(ACCENT).text_color(FG).bg(dim(ACCENT, 0.2)))
+            .border_color(if selected {
+                dim(theme::accent(), 0.55)
+            } else {
+                theme::border()
+            })
+            .text_color(if selected {
+                theme::fg()
+            } else {
+                theme::fg_muted()
+            })
+            .hover(|s| {
+                s.bg(if selected {
+                    dim(theme::accent(), 0.2)
+                } else {
+                    theme::muted()
+                })
+            })
+            .focus(|s| {
+                s.border_color(theme::accent())
+                    .text_color(theme::fg())
+                    .bg(dim(theme::accent(), 0.2))
+            })
             .on_click(cx.listener(move |this, ev, win, cx| on_click(this, ev, win, cx)))
             .child(label.into())
     }
@@ -1158,12 +1222,34 @@ impl LimniumApp {
             .items_center()
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
-            .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+            .bg(if selected {
+                dim(theme::accent(), 0.16)
+            } else {
+                theme::card()
+            })
             .border_1()
-            .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
-            .text_color(if selected { FG } else { FG_MUTED })
-            .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
-            .focus(|s| s.border_color(ACCENT).text_color(FG).bg(dim(ACCENT, 0.2)))
+            .border_color(if selected {
+                dim(theme::accent(), 0.55)
+            } else {
+                theme::border()
+            })
+            .text_color(if selected {
+                theme::fg()
+            } else {
+                theme::fg_muted()
+            })
+            .hover(|s| {
+                s.bg(if selected {
+                    dim(theme::accent(), 0.2)
+                } else {
+                    theme::muted()
+                })
+            })
+            .focus(|s| {
+                s.border_color(theme::accent())
+                    .text_color(theme::fg())
+                    .bg(dim(theme::accent(), 0.2))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 match pane {
                     ModePane::Timeline => this.tl_file_mode = value,
@@ -1994,7 +2080,7 @@ impl LimniumApp {
             block = block.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Cleanup plan failed: {error}")),
             );
         }
@@ -2008,10 +2094,13 @@ impl LimniumApp {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(Self::chip("moves files to Trash · never deletes", OK))
+                .child(Self::chip(
+                    "moves files to Trash · never deletes",
+                    theme::ok(),
+                ))
                 .child(Self::chip(
                     &format!("plan {}", space_ui::short_plan_id(&plan)),
-                    FG_MUTED,
+                    theme::fg_muted(),
                 )),
         );
         if let Some(outcome) = flow.duplicates_outcome.as_ref() {
@@ -2051,8 +2140,8 @@ impl LimniumApp {
                 cx,
                 format!("{id_prefix}-cleanup-clear"),
                 "Clear plan",
-                MUTED,
-                FG,
+                theme::muted(),
+                theme::fg(),
                 move |this, _, _, cx| {
                     this.clear_cleanup_plan(which);
                     cx.notify();
@@ -2063,8 +2152,8 @@ impl LimniumApp {
                 cx,
                 format!("{id_prefix}-cleanup-execute"),
                 format!("Move {} file(s) to Trash (confirmed)", plan.files.len()),
-                DANGER,
-                DANGER,
+                theme::danger(),
+                theme::danger(),
                 move |this, _, _, cx| {
                     this.submit_cleanup_execute(which);
                     cx.notify();
@@ -2085,7 +2174,7 @@ impl LimniumApp {
             block = block.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Cleanup execute failed: {error}")),
             );
         }
@@ -2102,8 +2191,8 @@ impl LimniumApp {
                     cx,
                     format!("{id_prefix}-cleanup-undo"),
                     "Undo — restore from vault",
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     move |this, _, _, cx| {
                         this.submit_cleanup_undo(which);
                         cx.notify();
@@ -2122,7 +2211,7 @@ impl LimniumApp {
                 block = block.child(
                     div()
                         .text_size(px(12.5))
-                        .text_color(DANGER)
+                        .text_color(theme::danger())
                         .child(format!("Cleanup undo failed: {error}")),
                 );
             }
@@ -2216,7 +2305,7 @@ impl LimniumApp {
                 div()
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(field.label().to_string()),
             )
             .child(
@@ -2230,11 +2319,15 @@ impl LimniumApp {
                     .px_3()
                     .py(px(6.))
                     .text_size(px(12.))
-                    .bg(BG)
+                    .bg(theme::bg())
                     .border_1()
-                    .border_color(BORDER_HI)
-                    .text_color(if empty { FG_FAINT } else { FG })
-                    .focus(|style| style.border_color(ACCENT))
+                    .border_color(theme::border_hi())
+                    .text_color(if empty {
+                        theme::fg_faint()
+                    } else {
+                        theme::fg()
+                    })
+                    .focus(|style| style.border_color(theme::accent()))
                     .on_click(cx.listener(move |_this, _, window, cx| {
                         window.focus(&focus_click);
                         cx.notify();
@@ -2293,16 +2386,16 @@ impl LimniumApp {
             cx,
             "junk-pick",
             "Choose Folder…",
-            MUTED,
-            FG,
+            theme::muted(),
+            theme::fg(),
             |_, _, _, cx| Self::pick_junk_folder(cx),
         ));
         row = row.child(Self::button(
             cx,
             "junk-scan",
             "Scan & plan",
-            ACCENT,
-            BG,
+            theme::accent(),
+            theme::bg(),
             |this, _, _, cx| {
                 this.submit_junk_scan();
                 cx.notify();
@@ -2363,7 +2456,7 @@ impl LimniumApp {
             panel = panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Junk scan failed: {error}")),
             );
         }
@@ -2371,7 +2464,7 @@ impl LimniumApp {
             panel = panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(FG_SOFT)
+                    .text_color(theme::fg_soft())
                     .child(junk_ui::headline(&report)),
             );
             panel = panel.child(Self::render_text_lines(
@@ -2401,10 +2494,15 @@ impl LimniumApp {
                         .gap_1()
                         .rounded_lg()
                         .border_1()
-                        .border_color(BORDER)
+                        .border_color(theme::border())
                         .px_3()
                         .py_2()
-                        .child(div().text_size(px(12.)).text_color(FG_SOFT).child(line))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::fg_soft())
+                                .child(line),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -2414,8 +2512,8 @@ impl LimniumApp {
                                     cx,
                                     SharedString::from(format!("junk-ql-{index}")),
                                     "Quick Look",
-                                    MUTED,
-                                    FG,
+                                    theme::muted(),
+                                    theme::fg(),
                                     move |this, _, _, cx| {
                                         this.live_disk_quicklook(&ql_root, &ql_path);
                                         cx.notify();
@@ -2425,8 +2523,8 @@ impl LimniumApp {
                                     cx,
                                     SharedString::from(format!("junk-reveal-{index}")),
                                     reveal_label(),
-                                    MUTED,
-                                    FG,
+                                    theme::muted(),
+                                    theme::fg(),
                                     move |this, _, _, cx| {
                                         this.live_disk_action(
                                             PreviewAction::Reveal,
@@ -2509,7 +2607,7 @@ impl LimniumApp {
                 div()
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(field.label().to_string()),
             )
             .child(
@@ -2523,11 +2621,15 @@ impl LimniumApp {
                     .px_3()
                     .py(px(6.))
                     .text_size(px(12.))
-                    .bg(BG)
+                    .bg(theme::bg())
                     .border_1()
-                    .border_color(BORDER_HI)
-                    .text_color(if empty { FG_FAINT } else { FG })
-                    .focus(|s| s.border_color(ACCENT))
+                    .border_color(theme::border_hi())
+                    .text_color(if empty {
+                        theme::fg_faint()
+                    } else {
+                        theme::fg()
+                    })
+                    .focus(|s| s.border_color(theme::accent()))
                     .on_click(cx.listener(move |_this, _, window, cx| {
                         window.focus(&focus_click);
                         cx.notify();
@@ -2576,7 +2678,7 @@ impl LimniumApp {
             block = block.child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(FG_SOFT)
+                    .text_color(theme::fg_soft())
                     .child(line.clone()),
             );
         }
@@ -2592,13 +2694,13 @@ impl LimniumApp {
         block = block.child(
             div()
                 .text_size(px(12.5))
-                .text_color(FG_SOFT)
+                .text_color(theme::fg_soft())
                 .child(space_ui::scan_headline(report)),
         );
         block = block.child(
             div()
                 .text_size(px(11.5))
-                .text_color(FG_MUTED)
+                .text_color(theme::fg_muted())
                 .child(space_ui::scan_counts_line(report)),
         );
         let flags = space_ui::scan_flags(report);
@@ -2606,9 +2708,9 @@ impl LimniumApp {
             let mut row = div().flex().flex_wrap().items_center().gap_2();
             for flag in flags {
                 let tone = if flag.contains("unreadable") {
-                    DANGER
+                    theme::danger()
                 } else {
-                    WARN
+                    theme::warn()
                 };
                 row = row.child(Self::chip(&flag, tone));
             }
@@ -2683,16 +2785,16 @@ impl LimniumApp {
             .gap_2()
             .rounded_lg()
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .px_3()
             .py_2()
-            .bg(dim(BG, 0.3))
+            .bg(dim(theme::bg(), 0.3))
             .child(
                 div()
                     .flex_grow()
                     .min_w(px(180.))
                     .text_size(px(11.5))
-                    .text_color(FG_SOFT)
+                    .text_color(theme::fg_soft())
                     .child(text),
             );
         if !live || space_ui::resolve_live_path(root, entry).is_none() {
@@ -2705,8 +2807,8 @@ impl LimniumApp {
             cx,
             SharedString::from(format!("{id_base}-reveal")),
             reveal_label(),
-            MUTED,
-            FG,
+            theme::muted(),
+            theme::fg(),
             move |this, _, _, cx| {
                 this.live_disk_action(PreviewAction::Reveal, &reveal_root, &reveal_entry, cx);
                 cx.notify();
@@ -2718,8 +2820,8 @@ impl LimniumApp {
             cx,
             SharedString::from(format!("{id_base}-quicklook")),
             crate::quicklook::QUICKLOOK_LABEL,
-            MUTED,
-            FG,
+            theme::muted(),
+            theme::fg(),
             move |this, _, _, cx| {
                 this.live_disk_quicklook(&quicklook_root, &quicklook_entry);
                 cx.notify();
@@ -2732,8 +2834,8 @@ impl LimniumApp {
                 cx,
                 SharedString::from(format!("{id_base}-open")),
                 "Open",
-                MUTED,
-                FG,
+                theme::muted(),
+                theme::fg(),
                 move |this, _, _, cx| {
                     this.live_disk_action(PreviewAction::Open, &open_root, &open_entry, cx);
                     cx.notify();
@@ -2768,13 +2870,13 @@ impl LimniumApp {
             .p_4()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(Self::section_label(&title))
             .child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(format!(
                         "{scope} · {}",
                         space_ui::sunburst_label(&report.tree)
@@ -2795,7 +2897,7 @@ impl LimniumApp {
             let color = if child.kind == NodeKind::Dir {
                 crate::theme::palette(i)
             } else {
-                crate::theme::FILE_GREY
+                crate::theme::file_grey()
             };
             legend = legend.child(
                 div()
@@ -2803,11 +2905,12 @@ impl LimniumApp {
                     .items_center()
                     .gap_2()
                     .child(dot(color, 8.))
-                    .child(div().text_size(px(11.)).text_color(FG_MUTED).child(format!(
-                        "{} ({})",
-                        child.label,
-                        fmt_bytes(child.size)
-                    ))),
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::fg_muted())
+                            .child(format!("{} ({})", child.label, fmt_bytes(child.size))),
+                    ),
             );
         }
         let map_id = if report.snapshot_seq.is_some() {
@@ -2831,11 +2934,11 @@ impl LimniumApp {
 
     fn render_reclaim_report(report: &limnium_core::space::ReclaimReport) -> Div {
         let mut block = div().flex().flex_col().gap_2();
-        block = block.child(Self::chip("SIMULATION ONLY — nothing changed", OK));
+        block = block.child(Self::chip("SIMULATION ONLY — nothing changed", theme::ok()));
         block = block.child(
             div()
                 .text_size(px(12.5))
-                .text_color(FG_SOFT)
+                .text_color(theme::fg_soft())
                 .child(space_ui::reclaim_headline(report)),
         );
         block = block.child(Self::render_text_lines(
@@ -2890,8 +2993,8 @@ impl LimniumApp {
                     cx,
                     "space-scan-run",
                     "Scan",
-                    ACCENT,
-                    BG,
+                    theme::accent(),
+                    theme::bg(),
                     |this, _, _, cx| {
                         this.submit_space_scan();
                         cx.notify();
@@ -2901,8 +3004,8 @@ impl LimniumApp {
                     cx,
                     "space-scan-pick",
                     "Choose Folder…",
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |_this, _, _, cx| {
                         Self::pick_space_folder(cx);
                     },
@@ -2911,8 +3014,8 @@ impl LimniumApp {
                     cx,
                     "space-snapshot-run",
                     "Scan latest snapshot",
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |this, _, _, cx| {
                         this.submit_space_snapshot();
                         cx.notify();
@@ -2923,7 +3026,7 @@ impl LimniumApp {
             scan_panel = scan_panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Live scan failed: {error}")),
             );
         }
@@ -2935,7 +3038,7 @@ impl LimniumApp {
             scan_panel = scan_panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Snapshot scan failed: {error}")),
             );
         }
@@ -2972,8 +3075,8 @@ impl LimniumApp {
                     cx,
                     "space-history-run",
                     "Load history",
-                    ACCENT,
-                    BG,
+                    theme::accent(),
+                    theme::bg(),
                     |this, _, _, cx| {
                         this.submit_space_history();
                         cx.notify();
@@ -2984,7 +3087,7 @@ impl LimniumApp {
             history_panel = history_panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("History failed: {error}")),
             );
         }
@@ -2992,14 +3095,14 @@ impl LimniumApp {
             history_panel = history_panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(FG_SOFT)
+                    .text_color(theme::fg_soft())
                     .child(space_ui::history_headline(&report)),
             );
             for row in &report.snapshots {
                 history_panel = history_panel.child(
                     div()
                         .text_size(px(11.5))
-                        .text_color(FG_SOFT)
+                        .text_color(theme::fg_soft())
                         .child(space_ui::history_row_line(row)),
                 );
             }
@@ -3007,7 +3110,7 @@ impl LimniumApp {
                 history_panel = history_panel.child(
                     div()
                         .text_size(px(11.))
-                        .text_color(FG_MUTED)
+                        .text_color(theme::fg_muted())
                         .child(space_ui::source_history_line(summary)),
                 );
             }
@@ -3025,8 +3128,8 @@ impl LimniumApp {
                     cx,
                     "space-diff-run",
                     "Diff snapshots",
-                    ACCENT,
-                    BG,
+                    theme::accent(),
+                    theme::bg(),
                     |this, _, _, cx| {
                         this.submit_space_diff();
                         cx.notify();
@@ -3037,7 +3140,7 @@ impl LimniumApp {
             history_panel = history_panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Diff failed: {error}")),
             );
         }
@@ -3045,13 +3148,13 @@ impl LimniumApp {
             history_panel = history_panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(FG_SOFT)
+                    .text_color(theme::fg_soft())
                     .child(space_ui::diff_headline(&report)),
             );
             history_panel = history_panel.child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(space_ui::diff_bytes_line(&report)),
             );
             let growth: Vec<String> = report
@@ -3124,8 +3227,8 @@ impl LimniumApp {
                     cx,
                     "space-use-scan-folder",
                     "Use scanned folder",
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |this, _, _, cx| {
                         let path = this.space_form.path.trim().to_string();
                         if !path.is_empty() {
@@ -3156,8 +3259,8 @@ impl LimniumApp {
                     cx,
                     "space-cleanup-plan",
                     "Build cleanup plan",
-                    ACCENT,
-                    BG,
+                    theme::accent(),
+                    theme::bg(),
                     |this, _, _, cx| {
                         this.submit_space_cleanup_plan();
                         cx.notify();
@@ -3199,8 +3302,8 @@ impl LimniumApp {
                     cx,
                     "space-reclaim-run",
                     "Simulate reclaim",
-                    ACCENT,
-                    BG,
+                    theme::accent(),
+                    theme::bg(),
                     |this, _, _, cx| {
                         this.submit_space_reclaim();
                         cx.notify();
@@ -3211,7 +3314,7 @@ impl LimniumApp {
             reclaim_panel = reclaim_panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Reclaim simulation failed: {error}")),
             );
         }
@@ -3247,8 +3350,8 @@ impl LimniumApp {
                 cx,
                 "ai-dups-dry",
                 "Ask AI · dry run",
-                MUTED,
-                FG,
+                theme::muted(),
+                theme::fg(),
                 |this, _, _, cx| {
                     this.submit_ai_duplicate_review(true);
                     cx.notify();
@@ -3258,8 +3361,8 @@ impl LimniumApp {
                 cx,
                 "ai-dups-live",
                 "Ask AI for review (advisory)",
-                ACCENT,
-                BG,
+                theme::accent(),
+                theme::bg(),
                 |this, _, _, cx| {
                     this.submit_ai_duplicate_review(false);
                     cx.notify();
@@ -3275,7 +3378,7 @@ impl LimniumApp {
             block = block.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("AI duplicate review failed: {error}")),
             );
         }
@@ -3283,7 +3386,7 @@ impl LimniumApp {
             block = block.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(FG_SOFT)
+                    .text_color(theme::fg_soft())
                     .child(ai_ui::review_headline(&report)),
             );
             block = block.child(Self::hint(ai_ui::review_state_line(&report)));
@@ -3298,9 +3401,9 @@ impl LimniumApp {
             }
             for suggestion in &report.suggestions {
                 let tone = if ai_ui::trust_requires_review(&suggestion.trust) {
-                    WARN
+                    theme::warn()
                 } else {
-                    EXACT
+                    theme::exact()
                 };
                 let mut card = div()
                     .flex()
@@ -3309,9 +3412,9 @@ impl LimniumApp {
                     .rounded_lg()
                     .px_4()
                     .py_3()
-                    .bg(dim(BG, 0.4))
+                    .bg(dim(theme::bg(), 0.4))
                     .border_1()
-                    .border_color(BORDER)
+                    .border_color(theme::border())
                     .child(
                         div()
                             .flex()
@@ -3325,12 +3428,17 @@ impl LimniumApp {
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(FG_SOFT)
+                                    .text_color(theme::fg_soft())
                                     .child(ai_ui::review_suggestion_headline(suggestion)),
                             ),
                     );
                 for line in ai_ui::review_suggestion_lines(suggestion, ai_ui::MAX_PATH_LINES) {
-                    card = card.child(div().text_size(px(11.5)).text_color(FG_MUTED).child(line));
+                    card = card.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme::fg_muted())
+                            .child(line),
+                    );
                 }
                 block = block.child(card);
             }
@@ -3372,8 +3480,8 @@ impl LimniumApp {
                     cx,
                     "ai-organize-dry",
                     "Organize with AI · dry run",
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |this, _, _, cx| {
                         this.submit_ai_organize_plan(true);
                         cx.notify();
@@ -3383,8 +3491,8 @@ impl LimniumApp {
                     cx,
                     "ai-organize-plan",
                     "Organize with AI",
-                    ACCENT,
-                    BG,
+                    theme::accent(),
+                    theme::bg(),
                     |this, _, _, cx| {
                         this.submit_ai_organize_plan(false);
                         cx.notify();
@@ -3395,7 +3503,7 @@ impl LimniumApp {
             panel = panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Organize plan failed: {error}")),
             );
         }
@@ -3412,7 +3520,10 @@ impl LimniumApp {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(Self::chip("same-root rename only · never overwrites", OK))
+                    .child(Self::chip(
+                        "same-root rename only · never overwrites",
+                        theme::ok(),
+                    ))
                     .child(Self::toggle_pill(
                         cx,
                         "ai-organize-backup",
@@ -3437,8 +3548,8 @@ impl LimniumApp {
                     cx,
                     "ai-organize-apply",
                     format!("Apply {} move(s) (confirmed)", plan.moves.len()),
-                    DANGER,
-                    DANGER,
+                    theme::danger(),
+                    theme::danger(),
                     |this, _, _, cx| {
                         this.submit_ai_organize_apply();
                         cx.notify();
@@ -3453,8 +3564,8 @@ impl LimniumApp {
                 cx,
                 "ai-organize-undo",
                 "Undo journaled moves",
-                MUTED,
-                FG,
+                theme::muted(),
+                theme::fg(),
                 |this, _, _, cx| {
                     this.submit_ai_organize_undo();
                     cx.notify();
@@ -3464,8 +3575,8 @@ impl LimniumApp {
                 cx,
                 "ai-organize-clear",
                 "Clear plan",
-                MUTED,
-                FG,
+                theme::muted(),
+                theme::fg(),
                 |this, _, _, cx| {
                     this.ai_organize.reset_plan_state();
                     cx.notify();
@@ -3485,7 +3596,7 @@ impl LimniumApp {
             panel = panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Organize apply failed: {error}")),
             );
         }
@@ -3499,7 +3610,7 @@ impl LimniumApp {
             panel = panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Organize undo failed: {error}")),
             );
         }
@@ -3627,7 +3738,7 @@ impl LimniumApp {
                 div()
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(field.label().to_string()),
             )
             .child(
@@ -3641,11 +3752,15 @@ impl LimniumApp {
                     .px_3()
                     .py(px(6.))
                     .text_size(px(12.))
-                    .bg(BG)
+                    .bg(theme::bg())
                     .border_1()
-                    .border_color(BORDER_HI)
-                    .text_color(if empty { FG_FAINT } else { FG })
-                    .focus(|s| s.border_color(ACCENT))
+                    .border_color(theme::border_hi())
+                    .text_color(if empty {
+                        theme::fg_faint()
+                    } else {
+                        theme::fg()
+                    })
+                    .focus(|s| s.border_color(theme::accent()))
                     .on_click(cx.listener(move |_this, _, window, cx| {
                         window.focus(&focus_click);
                         cx.notify();
@@ -3761,7 +3876,7 @@ impl LimniumApp {
                 div()
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(field.label().to_string()),
             )
             .child(
@@ -3775,11 +3890,15 @@ impl LimniumApp {
                     .px_3()
                     .py(px(6.))
                     .text_size(px(12.))
-                    .bg(BG)
+                    .bg(theme::bg())
                     .border_1()
-                    .border_color(BORDER_HI)
-                    .text_color(if empty { FG_FAINT } else { FG })
-                    .focus(|s| s.border_color(ACCENT))
+                    .border_color(theme::border_hi())
+                    .text_color(if empty {
+                        theme::fg_faint()
+                    } else {
+                        theme::fg()
+                    })
+                    .focus(|s| s.border_color(theme::accent()))
                     .on_click(cx.listener(move |_this, _, window, cx| {
                         window.focus(&focus_click);
                         cx.notify();
@@ -3920,7 +4039,7 @@ impl LimniumApp {
                 div()
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(field.label().to_string()),
             )
             .child(
@@ -3934,11 +4053,15 @@ impl LimniumApp {
                     .px_3()
                     .py(px(6.))
                     .text_size(px(12.))
-                    .bg(BG)
+                    .bg(theme::bg())
                     .border_1()
-                    .border_color(BORDER_HI)
-                    .text_color(if empty { FG_FAINT } else { FG })
-                    .focus(|s| s.border_color(ACCENT))
+                    .border_color(theme::border_hi())
+                    .text_color(if empty {
+                        theme::fg_faint()
+                    } else {
+                        theme::fg()
+                    })
+                    .focus(|s| s.border_color(theme::accent()))
                     .on_click(cx.listener(move |_this, _, window, cx| {
                         window.focus(&focus_click);
                         cx.notify();
@@ -4068,7 +4191,7 @@ impl LimniumApp {
                 div()
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(field.label().to_string()),
             )
             .child(
@@ -4082,11 +4205,15 @@ impl LimniumApp {
                     .px_3()
                     .py(px(6.))
                     .text_size(px(12.))
-                    .bg(BG)
+                    .bg(theme::bg())
                     .border_1()
-                    .border_color(BORDER_HI)
-                    .text_color(if empty { FG_FAINT } else { FG })
-                    .focus(|s| s.border_color(ACCENT))
+                    .border_color(theme::border_hi())
+                    .text_color(if empty {
+                        theme::fg_faint()
+                    } else {
+                        theme::fg()
+                    })
+                    .focus(|s| s.border_color(theme::accent()))
                     .on_click(cx.listener(move |_this, _, window, cx| {
                         window.focus(&focus_click);
                         cx.notify();
@@ -4154,9 +4281,9 @@ impl LimniumApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let tone = match cluster.kind {
-            limnium_core::duplicates::DuplicateKind::Exact => EXACT,
-            limnium_core::duplicates::DuplicateKind::Near => SIMILAR,
-            limnium_core::duplicates::DuplicateKind::Perceptual => ACCENT,
+            limnium_core::duplicates::DuplicateKind::Exact => theme::exact(),
+            limnium_core::duplicates::DuplicateKind::Near => theme::similar(),
+            limnium_core::duplicates::DuplicateKind::Perceptual => theme::accent(),
         };
         let mut members = div()
             .flex()
@@ -4164,9 +4291,9 @@ impl LimniumApp {
             .gap_1()
             .rounded_lg()
             .p_1()
-            .bg(dim(BG, 0.45))
+            .bg(dim(theme::bg(), 0.45))
             .border_1()
-            .border_color(BORDER);
+            .border_color(theme::border());
         for member in &cluster.members {
             let keep = duplicates_ui::is_keep(cluster, &self.duplicates_keeps, &member.path);
             let cluster_id = cluster.id.clone();
@@ -4195,46 +4322,53 @@ impl LimniumApp {
                 .gap_3()
                 .border_1()
                 .border_color(if keep {
-                    dim(OK, 0.55)
+                    dim(theme::ok(), 0.55)
                 } else {
-                    dim(ACCENT, 0.0)
+                    dim(theme::accent(), 0.0)
                 })
-                .bg(if keep { dim(OK, 0.10) } else { dim(BG, 0.0) })
-                .hover(|s| s.bg(MUTED))
-                .focus(|s| s.border_color(ACCENT))
+                .bg(if keep {
+                    dim(theme::ok(), 0.10)
+                } else {
+                    dim(theme::bg(), 0.0)
+                })
+                .hover(|s| s.bg(theme::muted()))
+                .focus(|s| s.border_color(theme::accent()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.duplicates_keeps
                         .insert(cluster_id.clone(), member_path.clone());
                     cx.notify();
                 }))
                 .child(if keep {
-                    Self::chip("keep", OK)
+                    Self::chip("keep", theme::ok())
                 } else {
-                    Self::chip("choose keep", FG_MUTED)
+                    Self::chip("choose keep", theme::fg_muted())
                 })
                 .child(
                     div()
                         .flex_grow()
                         .truncate()
                         .text_size(px(12.))
-                        .text_color(FG)
+                        .text_color(theme::fg())
                         .child(member.path.clone()),
                 )
                 .child(
                     div()
                         .text_size(px(11.5))
-                        .text_color(FG_MUTED)
+                        .text_color(theme::fg_muted())
                         .font_weight(FontWeight::MEDIUM)
                         .child(fmt_bytes(member.size)),
                 )
                 .child(
                     div()
                         .text_size(px(11.))
-                        .text_color(FG_FAINT)
+                        .text_color(theme::fg_faint())
                         .child(duplicates_ui::member_origin_label(&member.origin)),
                 );
             if !member.origin.is_live() {
-                row = row.child(Self::chip("snapshot history — immutable", FG_MUTED));
+                row = row.child(Self::chip(
+                    "snapshot history — immutable",
+                    theme::fg_muted(),
+                ));
             }
             if quicklook_ready {
                 if let Some(root) = live_root {
@@ -4246,8 +4380,8 @@ impl LimniumApp {
                             cluster.id, member.path
                         )),
                         crate::quicklook::QUICKLOOK_LABEL,
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.live_disk_quicklook(&root, &ql_path);
@@ -4260,7 +4394,7 @@ impl LimniumApp {
         }
         let mut evidence = div().flex().flex_wrap().items_center().gap_2();
         for line in duplicates_ui::evidence_lines(cluster) {
-            evidence = evidence.child(Self::chip(&line, FG_MUTED));
+            evidence = evidence.child(Self::chip(&line, theme::fg_muted()));
         }
         let keep_label = match duplicates_ui::effective_keep(cluster, &self.duplicates_keeps) {
             Some(path) => format!("effective keep: {path}"),
@@ -4274,7 +4408,7 @@ impl LimniumApp {
             .p_4()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(
                 div()
@@ -4292,13 +4426,17 @@ impl LimniumApp {
                                 div()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(FG)
+                                    .text_color(theme::fg())
                                     .child(duplicates_ui::cluster_heading(cluster)),
                             ),
                     )
                     .child(Self::chip(
                         &duplicates_ui::trust_badge(cluster),
-                        if cluster.auto_selectable { OK } else { SIMILAR },
+                        if cluster.auto_selectable {
+                            theme::ok()
+                        } else {
+                            theme::similar()
+                        },
                     )),
             )
             .child(members)
@@ -4306,13 +4444,13 @@ impl LimniumApp {
             .child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(FG_SOFT)
+                    .text_color(theme::fg_soft())
                     .child(duplicates_ui::policy_line(cluster)),
             )
             .child(
                 div()
                     .text_size(px(11.))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(keep_label),
             );
         card = if cluster.auto_selectable {
@@ -4321,10 +4459,13 @@ impl LimniumApp {
                     "reclaimable upper bound {}",
                     fmt_bytes(cluster.reclaimable_bytes)
                 ),
-                OK,
+                theme::ok(),
             ))
         } else {
-            card.child(Self::chip("never auto-selected — review only", SIMILAR))
+            card.child(Self::chip(
+                "never auto-selected — review only",
+                theme::similar(),
+            ))
         };
         card
     }
@@ -4342,7 +4483,7 @@ impl LimniumApp {
             .p_4()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(Self::section_label(
                 "EXACT-ONLY CLEANUP PREVIEW & PLAN (TRUST LAW)",
@@ -4390,8 +4531,8 @@ impl LimniumApp {
                     cx,
                     "dups-cleanup-plan",
                     "Build exact-duplicate cleanup plan",
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |this, _, _, cx| {
                         this.submit_duplicates_cleanup_plan();
                         cx.notify();
@@ -4427,8 +4568,8 @@ impl LimniumApp {
                     cx,
                     "dups-scan-run",
                     "Scan",
-                    ACCENT,
-                    BG,
+                    theme::accent(),
+                    theme::bg(),
                     |this, _, _, cx| {
                         this.submit_duplicates_scan();
                         cx.notify();
@@ -4438,8 +4579,8 @@ impl LimniumApp {
                     cx,
                     "dups-scan-pick",
                     "Choose Folders…",
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |_this, _, _, cx| {
                         Self::pick_duplicates_folder(cx);
                     },
@@ -4543,7 +4684,7 @@ impl LimniumApp {
             panel = panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Duplicates scan failed: {error}")),
             );
         }
@@ -4551,13 +4692,13 @@ impl LimniumApp {
             panel = panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(FG_SOFT)
+                    .text_color(theme::fg_soft())
                     .child(duplicates_ui::report_headline(&report)),
             );
             panel = panel.child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(duplicates_ui::report_counters_line(&report)),
             );
             if !report.errors.is_empty() {
@@ -5085,11 +5226,15 @@ impl LimniumApp {
             .px_3()
             .py(px(8.))
             .text_size(px(12.5))
-            .bg(BG)
+            .bg(theme::bg())
             .border_1()
-            .border_color(BORDER_HI)
-            .text_color(if value.is_empty() { FG_FAINT } else { FG })
-            .focus(|s| s.border_color(ACCENT))
+            .border_color(theme::border_hi())
+            .text_color(if value.is_empty() {
+                theme::fg_faint()
+            } else {
+                theme::fg()
+            })
+            .focus(|s| s.border_color(theme::accent()))
             .on_click(cx.listener(move |_this, _, window, cx| {
                 window.focus(&focus_click);
                 cx.notify();
@@ -5115,11 +5260,17 @@ impl LimniumApp {
             cx,
         );
         let (tone, label) = if probe.initialized {
-            (OK, self.text(i18n_keys::ONBOARDING_VAULT_INITIALIZED))
+            (
+                theme::ok(),
+                self.text(i18n_keys::ONBOARDING_VAULT_INITIALIZED),
+            )
         } else if probe.exists {
-            (WARN, self.text(i18n_keys::ONBOARDING_NOT_INITIALIZED))
+            (
+                theme::warn(),
+                self.text(i18n_keys::ONBOARDING_NOT_INITIALIZED),
+            )
         } else {
-            (FG_MUTED, self.text(i18n_keys::ONBOARDING_MISSING))
+            (theme::fg_muted(), self.text(i18n_keys::ONBOARDING_MISSING))
         };
         let daemon_note = if probe.daemon_online {
             "limniumd is answering on this vault's IPC socket."
@@ -5158,8 +5309,8 @@ impl LimniumApp {
                         cx,
                         "wizard-init",
                         self.text(i18n_keys::ACTION_INITIALIZE_VAULT),
-                        ACCENT,
-                        BG,
+                        theme::accent(),
+                        theme::bg(),
                         |this, _, _, cx| {
                             this.wizard_initialize_vault();
                             cx.notify();
@@ -5169,8 +5320,8 @@ impl LimniumApp {
                         cx,
                         "wizard-open",
                         self.text(i18n_keys::ACTION_OPEN_EXISTING_VAULT),
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         |this, _, _, cx| {
                             Self::wizard_pick_vault_folder(cx, this.locale);
                         },
@@ -5200,7 +5351,7 @@ impl LimniumApp {
             column = column.child(
                 div()
                     .text_size(px(13.))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(self.text(i18n_keys::ONBOARDING_NO_SOURCES)),
             );
         }
@@ -5213,10 +5364,10 @@ impl LimniumApp {
                     .rounded_lg()
                     .px_4()
                     .py_3()
-                    .bg(dim(BG, 0.4))
+                    .bg(dim(theme::bg(), 0.4))
                     .border_1()
-                    .border_color(BORDER)
-                    .child(glyph(Glyph::Folder, ACCENT, 15.))
+                    .border_color(theme::border())
+                    .child(glyph(Glyph::Folder, theme::accent(), 15.))
                     .child(
                         div()
                             .flex()
@@ -5226,13 +5377,13 @@ impl LimniumApp {
                                 div()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(FG)
+                                    .text_color(theme::fg())
                                     .child(source.path.display().to_string()),
                             )
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(FG_FAINT)
+                                    .text_color(theme::fg_faint())
                                     .child(format!("tag {}", source.tag)),
                             ),
                     ),
@@ -5254,8 +5405,8 @@ impl LimniumApp {
                         cx,
                         "wizard-source-add",
                         "Add",
-                        ACCENT,
-                        BG,
+                        theme::accent(),
+                        theme::bg(),
                         |this, _, _, cx| {
                             this.wizard_submit_source();
                             cx.notify();
@@ -5265,8 +5416,8 @@ impl LimniumApp {
                         cx,
                         "wizard-source-pick",
                         "Choose Folder…",
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         |this, _, _, cx| {
                             Self::wizard_pick_source_folder(cx, this.locale);
                         },
@@ -5298,12 +5449,30 @@ impl LimniumApp {
                     .items_center()
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+                    .bg(if selected {
+                        dim(theme::accent(), 0.16)
+                    } else {
+                        theme::card()
+                    })
                     .border_1()
-                    .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
-                    .text_color(if selected { FG } else { FG_MUTED })
-                    .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
-                    .focus(|s| s.border_color(ACCENT).text_color(FG))
+                    .border_color(if selected {
+                        dim(theme::accent(), 0.55)
+                    } else {
+                        theme::border()
+                    })
+                    .text_color(if selected {
+                        theme::fg()
+                    } else {
+                        theme::fg_muted()
+                    })
+                    .hover(|s| {
+                        s.bg(if selected {
+                            dim(theme::accent(), 0.2)
+                        } else {
+                            theme::muted()
+                        })
+                    })
+                    .focus(|s| s.border_color(theme::accent()).text_color(theme::fg()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.wizard_set_rpo(secs);
                         cx.notify();
@@ -5329,10 +5498,10 @@ impl LimniumApp {
                         div()
                             .text_size(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG)
+                            .text_color(theme::fg())
                             .child(format!("RPO {}", rpo_literal(current))),
                     )
-                    .child(Self::chip("snapshots at least this often", ACCENT)),
+                    .child(Self::chip("snapshots at least this often", theme::accent())),
             )
             .child(choices)
             .child(Self::hint(
@@ -5382,7 +5551,7 @@ impl LimniumApp {
                         } else {
                             "encryption not configured"
                         },
-                        if enabled { OK } else { WARN },
+                        if enabled { theme::ok() } else { theme::warn() },
                     ))
                     .child(Self::hint(format!("{recipients} recipient(s)"))),
             )
@@ -5408,8 +5577,8 @@ impl LimniumApp {
                         cx,
                         "wizard-identity-create",
                         self.text(i18n_keys::ACTION_CREATE_IDENTITY),
-                        ACCENT,
-                        BG,
+                        theme::accent(),
+                        theme::bg(),
                         |this, _, _, cx| {
                             this.wizard_create_identity();
                             cx.notify();
@@ -5419,8 +5588,8 @@ impl LimniumApp {
                         cx,
                         "wizard-identity-use",
                         self.text(i18n_keys::ACTION_USE_IDENTITY),
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         |this, _, _, cx| {
                             this.wizard_use_identity();
                             cx.notify();
@@ -5430,8 +5599,8 @@ impl LimniumApp {
                         cx,
                         "wizard-identity-pick",
                         self.text(i18n_keys::ACTION_CHOOSE_IDENTITY_PROMPT),
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         |this, _, _, cx| {
                             Self::wizard_pick_identity_file(cx, this.locale);
                         },
@@ -5448,8 +5617,8 @@ impl LimniumApp {
                         cx,
                         "wizard-signing",
                         self.text(i18n_keys::ACTION_GENERATE_SIGNING_KEY),
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         |this, _, _, cx| {
                             this.wizard_create_signing_key();
                             cx.notify();
@@ -5471,12 +5640,12 @@ impl LimniumApp {
             .gap_3()
             .child(div().flex().items_center().gap_3().child(Self::chip(
                 &format!("{providers} provider(s) configured"),
-                if providers > 0 { OK } else { FG_MUTED },
+                if providers > 0 { theme::ok() } else { theme::fg_muted() },
             )))
             .child(
                 div()
                     .text_size(px(13.))
-                    .text_color(FG_SOFT)
+                    .text_color(theme::fg_soft())
                     .child(
                         "Cloud providers are optional — a vault on local storage works with zero providers. Provider endpoint setup is not implemented in this wizard yet; configure it from the CLI (limnium provider add …). This step is a placeholder so you can continue.",
                     ),
@@ -5526,23 +5695,28 @@ impl LimniumApp {
         }
         let mut column = div().flex().flex_col().gap_2();
         for line in lines {
-            column = column.child(div().text_size(px(12.5)).text_color(FG_SOFT).child(line));
+            column = column.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(theme::fg_soft())
+                    .child(line),
+            );
         }
         if !probe.daemon_online {
             let mut banner = div()
                 .rounded_lg()
                 .px_4()
                 .py_3()
-                .bg(dim(WARN, 0.10))
+                .bg(dim(theme::warn(), 0.10))
                 .border_1()
-                .border_color(dim(WARN, 0.35))
+                .border_color(dim(theme::warn(), 0.35))
                 .flex()
                 .flex_col()
                 .gap_2()
                 .child(
                     div()
                         .text_size(px(12.))
-                        .text_color(WARN)
+                        .text_color(theme::warn())
                         .child(
                             "limniumd is not running. Your vault and settings are saved — install the background service to start snapshotting automatically at login, or finish and explore the app now.",
                         ),
@@ -5551,8 +5725,8 @@ impl LimniumApp {
                 cx,
                 "wizard-install-service",
                 "Install & start background service",
-                ACCENT,
-                BG,
+                theme::accent(),
+                theme::bg(),
                 |this, _, _, cx| {
                     match crate::service_ui::install_service(&this.vault_dir) {
                         Ok(message) => {
@@ -5594,8 +5768,8 @@ impl LimniumApp {
                 cx,
                 "wizard-back",
                 self.text(i18n_keys::ACTION_BACK),
-                MUTED,
-                FG,
+                theme::muted(),
+                theme::fg(),
                 |this, _, _, cx| {
                     this.wizard_back();
                     cx.notify();
@@ -5607,8 +5781,8 @@ impl LimniumApp {
                 cx,
                 "wizard-finish",
                 self.text(i18n_keys::ACTION_FINISH),
-                ACCENT,
-                BG,
+                theme::accent(),
+                theme::bg(),
                 |this, _, _, cx| {
                     this.wizard_finish();
                     cx.notify();
@@ -5620,8 +5794,8 @@ impl LimniumApp {
                 cx,
                 "wizard-next",
                 self.text(i18n_keys::ACTION_NEXT),
-                ACCENT,
-                BG,
+                theme::accent(),
+                theme::bg(),
                 |this, _, _, cx| {
                     this.wizard_next();
                     cx.notify();
@@ -5639,11 +5813,11 @@ impl LimniumApp {
         let mut steps = div().flex().items_center().gap_1();
         for candidate in OnboardingStep::ALL {
             let color = if candidate == step {
-                ACCENT
+                theme::accent()
             } else if candidate.index() < step.index() {
-                OK
+                theme::ok()
             } else {
-                FG_FAINT
+                theme::fg_faint()
             };
             steps = steps.child(div().h(px(4.)).w(px(36.)).rounded_full().bg(color));
         }
@@ -5655,7 +5829,7 @@ impl LimniumApp {
             .rounded_xl()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .p_8()
             .shadow_lg()
             .child(
@@ -5672,27 +5846,30 @@ impl LimniumApp {
                                     div()
                                         .text_size(px(20.))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(FG)
+                                        .text_color(theme::fg())
                                         .child(self.text(i18n_keys::ONBOARDING_SETUP_TITLE)),
                                 )
-                                .child(div().text_size(px(11.5)).text_color(FG_MUTED).child(
-                                    self.format_text(
-                                        i18n_keys::ONBOARDING_STEP_INDICATOR,
-                                        &[
-                                            ("current", &step.number().to_string()),
-                                            ("total", &OnboardingStep::total().to_string()),
-                                            ("title", step.title_localized(self.locale)),
-                                        ],
-                                    ),
-                                )),
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme::fg_muted())
+                                        .child(self.format_text(
+                                            i18n_keys::ONBOARDING_STEP_INDICATOR,
+                                            &[
+                                                ("current", &step.number().to_string()),
+                                                ("total", &OnboardingStep::total().to_string()),
+                                                ("title", step.title_localized(self.locale)),
+                                            ],
+                                        )),
+                                ),
                         ),
                     )
                     .child(Self::button(
                         cx,
                         "wizard-skip",
                         self.text(i18n_keys::ACTION_SKIP),
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         |this, _, _, cx| {
                             this.wizard_skip();
                             cx.notify();
@@ -5704,18 +5881,18 @@ impl LimniumApp {
                 div()
                     .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(FG)
+                    .text_color(theme::fg())
                     .child(step.title_localized(self.locale).to_string()),
             )
             .child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(step.subtitle_localized(self.locale).to_string()),
             )
             .child(body);
         if let Some((ok, text)) = message {
-            let tone = if ok { OK } else { WARN };
+            let tone = if ok { theme::ok() } else { theme::warn() };
             card = card.child(
                 div()
                     .flex()
@@ -5731,7 +5908,7 @@ impl LimniumApp {
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(if ok { FG } else { WARN })
+                            .text_color(if ok { theme::fg() } else { theme::warn() })
                             .child(text),
                     ),
             );
@@ -5746,7 +5923,7 @@ impl LimniumApp {
             .overflow_y_scroll()
             .justify_center()
             .bg(backdrop())
-            .text_color(FG)
+            .text_color(theme::fg())
             .py_8()
             .child(card)
             .child(self.render_toast())
@@ -5779,7 +5956,7 @@ impl LimniumApp {
                 .cursor_pointer()
                 .rounded_lg()
                 .border_1()
-                .border_color(dim(ACCENT, 0.0))
+                .border_color(dim(theme::accent(), 0.0))
                 .px_3()
                 .py(px(8.))
                 .min_h(px(MIN_HIT))
@@ -5792,17 +5969,35 @@ impl LimniumApp {
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(if selected { FG } else { FG_MUTED })
-                .bg(if selected { dim(ACCENT, 0.13) } else { SIDEBAR })
-                .hover(|s| s.bg(if selected { dim(ACCENT, 0.18) } else { MUTED }))
-                .focus(|s| s.border_color(ACCENT).text_color(FG))
+                .text_color(if selected {
+                    theme::fg()
+                } else {
+                    theme::fg_muted()
+                })
+                .bg(if selected {
+                    dim(theme::accent(), 0.13)
+                } else {
+                    theme::sidebar()
+                })
+                .hover(|s| {
+                    s.bg(if selected {
+                        dim(theme::accent(), 0.18)
+                    } else {
+                        theme::muted()
+                    })
+                })
+                .focus(|s| s.border_color(theme::accent()).text_color(theme::fg()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.navigate(screen, window);
                     cx.notify();
                 }))
                 .child(glyph(
                     nav_glyph(screen),
-                    if selected { ACCENT } else { FG_FAINT },
+                    if selected {
+                        theme::accent()
+                    } else {
+                        theme::fg_faint()
+                    },
                     16.,
                 ))
                 .child(
@@ -5813,7 +6008,7 @@ impl LimniumApp {
                         .child(truncate_to_width(screen.label_localized(self.locale), 14)),
                 );
             if screen == Screen::Review && undecided > 0 {
-                row = row.child(Self::chip(&undecided.to_string(), SIMILAR));
+                row = row.child(Self::chip(&undecided.to_string(), theme::similar()));
             }
             nav = nav.child(row);
         }
@@ -5824,9 +6019,9 @@ impl LimniumApp {
             .justify_between()
             .w(px(232.))
             .h_full()
-            .bg(SIDEBAR)
+            .bg(theme::sidebar())
             .border_r_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .px_3()
             .py_4()
             .child(
@@ -5849,13 +6044,13 @@ impl LimniumApp {
                                         div()
                                             .text_size(px(17.))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(FG)
+                                            .text_color(theme::fg())
                                             .child("Limnium"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(10.))
-                                            .text_color(FG_FAINT)
+                                            .text_color(theme::fg_faint())
                                             .child(self.text(i18n_keys::APP_TAGLINE)),
                                     ),
                             ),
@@ -5871,7 +6066,7 @@ impl LimniumApp {
                                     .pt_2()
                                     .text_size(px(10.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(FG_FAINT)
+                                    .text_color(theme::fg_faint())
                                     .child(self.text(i18n_keys::APP_WORKSPACE)),
                             )
                             .child(nav),
@@ -5889,7 +6084,7 @@ impl LimniumApp {
                             .p_3()
                             .bg(card_bg())
                             .border_1()
-                            .border_color(BORDER)
+                            .border_color(theme::border())
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -5898,13 +6093,13 @@ impl LimniumApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(glyph(Glyph::Shield, ACCENT, 14.))
+                                    .child(glyph(Glyph::Shield, theme::accent(), 14.))
                                     .child(
                                         div()
                                             .flex_grow()
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(FG)
+                                            .text_color(theme::fg())
                                             .child(status.name.clone()),
                                     ),
                             )
@@ -5917,13 +6112,13 @@ impl LimniumApp {
                                     .child(
                                         div()
                                             .text_size(px(11.))
-                                            .text_color(FG_MUTED)
+                                            .text_color(theme::fg_muted())
                                             .child(state_label.to_string()),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(10.))
-                                            .text_color(FG_FAINT)
+                                            .text_color(theme::fg_faint())
                                             .child(self.text(i18n_keys::APP_LOCAL_VAULT)),
                                     ),
                             ),
@@ -5932,7 +6127,7 @@ impl LimniumApp {
                         div()
                             .px_1()
                             .text_size(px(10.))
-                            .text_color(FG_FAINT)
+                            .text_color(theme::fg_faint())
                             .child(self.text(i18n_keys::APP_LAKE_PHRASE)),
                     ),
             )
@@ -5949,9 +6144,9 @@ impl LimniumApp {
             .w_full()
             .px_6()
             .py(px(8.))
-            .bg(SIDEBAR)
+            .bg(theme::sidebar())
             .border_t_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .child(
                 div()
                     .flex()
@@ -5961,7 +6156,7 @@ impl LimniumApp {
                     .child(
                         div()
                             .text_size(px(11.5))
-                            .text_color(FG_MUTED)
+                            .text_color(theme::fg_muted())
                             .child(sentence),
                     ),
             )
@@ -5973,17 +6168,27 @@ impl LimniumApp {
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(FG_FAINT)
+                            .text_color(theme::fg_faint())
                             .child(keyboard_hint(self.locale)),
                     )
-                    .child(dot(if self.client.offline() { WARN } else { OK }, 6.))
-                    .child(div().text_size(px(11.)).text_color(FG_FAINT).child(
+                    .child(dot(
                         if self.client.offline() {
-                            self.text(i18n_keys::APP_STATUS_OFFLINE)
+                            theme::warn()
                         } else {
-                            self.text(i18n_keys::APP_STATUS_LIVE)
+                            theme::ok()
                         },
-                    )),
+                        6.,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::fg_faint())
+                            .child(if self.client.offline() {
+                                self.text(i18n_keys::APP_STATUS_OFFLINE)
+                            } else {
+                                self.text(i18n_keys::APP_STATUS_LIVE)
+                            }),
+                    ),
             )
     }
 
@@ -6001,11 +6206,11 @@ impl LimniumApp {
                 .gap_2()
                 .bg(card_bg())
                 .border_1()
-                .border_color(dim(ACCENT, 0.5))
+                .border_color(dim(theme::accent(), 0.5))
                 .text_size(px(12.))
-                .text_color(FG)
+                .text_color(theme::fg())
                 .shadow_lg()
-                .child(dot(ACCENT, 6.))
+                .child(dot(theme::accent(), 6.))
                 .child(msg.clone()),
             None => div(),
         }
@@ -6122,8 +6327,8 @@ impl LimniumApp {
                 cx,
                 "drill-run",
                 self.text(i18n_keys::ACTION_RUN_DRILL_NOW),
-                ACCENT,
-                BG,
+                theme::accent(),
+                theme::bg(),
                 move |this, _, _, cx| {
                     this.run_drill_now(rpo_secs);
                     cx.notify();
@@ -6145,8 +6350,8 @@ impl LimniumApp {
             cx,
             "drill-export",
             self.text(i18n_keys::ACTION_EXPORT_REPORT),
-            MUTED,
-            FG,
+            theme::muted(),
+            theme::fg(),
             |this, _, _, cx| {
                 this.export_drill_report(cx);
             },
@@ -6156,7 +6361,7 @@ impl LimniumApp {
             panel = panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Restore drill: {error}")),
             );
         }
@@ -6179,13 +6384,13 @@ impl LimniumApp {
             panel = panel.child(Self::section_label("RECENT DRILL ALERTS"));
             for alert in alerts.iter().take(5) {
                 let tone = match alert.kind {
-                    limnium_core::AlertKind::SnapshotSuccess => OK,
-                    limnium_core::AlertKind::SnapshotFailure => DANGER,
+                    limnium_core::AlertKind::SnapshotSuccess => theme::ok(),
+                    limnium_core::AlertKind::SnapshotFailure => theme::danger(),
                     limnium_core::AlertKind::AtRisk
                     | limnium_core::AlertKind::LowSpace
-                    | limnium_core::AlertKind::DuplicatesFound => WARN,
-                    limnium_core::AlertKind::AuditAnomaly => SIMILAR,
-                    limnium_core::AlertKind::Test => ACCENT,
+                    | limnium_core::AlertKind::DuplicatesFound => theme::warn(),
+                    limnium_core::AlertKind::AuditAnomaly => theme::similar(),
+                    limnium_core::AlertKind::Test => theme::accent(),
                 };
                 panel = panel.child(
                     div()
@@ -6195,21 +6400,21 @@ impl LimniumApp {
                         .rounded_lg()
                         .px_4()
                         .py_2()
-                        .bg(dim(BG, 0.35))
+                        .bg(dim(theme::bg(), 0.35))
                         .border_1()
-                        .border_color(BORDER)
+                        .border_color(theme::border())
                         .child(Self::chip(alert.kind.title(), tone))
                         .child(
                             div()
                                 .flex_grow()
                                 .text_size(px(12.))
-                                .text_color(FG_SOFT)
+                                .text_color(theme::fg_soft())
                                 .child(alert.message.clone()),
                         )
                         .child(
                             div()
                                 .text_size(px(10.5))
-                                .text_color(FG_FAINT)
+                                .text_color(theme::fg_faint())
                                 .child(limnium_cli::fmtutil::fmt_time(alert.ts_ms)),
                         ),
                 );
@@ -6224,9 +6429,9 @@ impl LimniumApp {
     #[allow(clippy::too_many_lines)]
     fn render_drill_report(report: &limnium_core::DrillReport) -> Div {
         let (verdict, tone) = if report.passed {
-            ("PASS", OK)
+            ("PASS", theme::ok())
         } else {
-            ("FAIL", DANGER)
+            ("FAIL", theme::danger())
         };
         let mut col = div().flex().flex_col().gap_3();
         col = col.child(
@@ -6240,14 +6445,19 @@ impl LimniumApp {
                     div()
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(FG)
+                        .text_color(theme::fg())
                         .child(crate::drill_ui::drill_headline(report)),
                 )
-                .child(div().text_size(px(11.)).text_color(FG_FAINT).child(format!(
-                    "ran {} → {}",
-                    limnium_cli::fmtutil::fmt_time(report.started_ms),
-                    limnium_cli::fmtutil::fmt_time(report.finished_ms),
-                ))),
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::fg_faint())
+                        .child(format!(
+                            "ran {} → {}",
+                            limnium_cli::fmtutil::fmt_time(report.started_ms),
+                            limnium_cli::fmtutil::fmt_time(report.finished_ms),
+                        )),
+                ),
         );
         col = col.child(
             div()
@@ -6261,25 +6471,33 @@ impl LimniumApp {
                         report.snapshot,
                         limnium_cli::fmtutil::fmt_time(report.snapshot_created_ms)
                     ),
-                    FG,
+                    theme::fg(),
                 ))
                 .child(Self::detail_stat(
                     "RPO",
                     crate::drill_ui::rpo_summary(report),
-                    if report.rpo_compliant { OK } else { DANGER },
+                    if report.rpo_compliant {
+                        theme::ok()
+                    } else {
+                        theme::danger()
+                    },
                 ))
                 .child(Self::detail_stat(
                     "RTO",
                     crate::drill_ui::rto_summary(report),
-                    if report.rto_ok { OK } else { DANGER },
+                    if report.rto_ok {
+                        theme::ok()
+                    } else {
+                        theme::danger()
+                    },
                 ))
                 .child(Self::detail_stat(
                     "DROPS",
                     format!("{} / {}", report.drops_verified, report.drops_total),
                     if report.drops_verified == report.drops_total {
-                        OK
+                        theme::ok()
                     } else {
-                        DANGER
+                        theme::danger()
                     },
                 ))
                 .child(Self::detail_stat(
@@ -6289,7 +6507,7 @@ impl LimniumApp {
                         fmt_bytes(report.bytes_restored),
                         fmt_bytes(report.bytes_verified)
                     ),
-                    FG,
+                    theme::fg(),
                 ))
                 .child(Self::detail_stat(
                     "SAMPLE",
@@ -6297,7 +6515,7 @@ impl LimniumApp {
                         "seed {} · {} of {} regular file(s)",
                         report.seed, report.files_selected, report.files_total
                     ),
-                    FG_SOFT,
+                    theme::fg_soft(),
                 )),
         );
         col = col.child(
@@ -6312,7 +6530,11 @@ impl LimniumApp {
                     } else {
                         "scratch retained"
                     },
-                    if report.scratch_cleaned { OK } else { WARN },
+                    if report.scratch_cleaned {
+                        theme::ok()
+                    } else {
+                        theme::warn()
+                    },
                 ))
                 .child(Self::chip(
                     if report.rpo_compliant {
@@ -6320,7 +6542,11 @@ impl LimniumApp {
                     } else {
                         "RPO breach"
                     },
-                    if report.rpo_compliant { OK } else { DANGER },
+                    if report.rpo_compliant {
+                        theme::ok()
+                    } else {
+                        theme::danger()
+                    },
                 ))
                 .child(Self::chip(
                     if report.rto_ok {
@@ -6328,14 +6554,18 @@ impl LimniumApp {
                     } else {
                         "RTO breach"
                     },
-                    if report.rto_ok { OK } else { DANGER },
+                    if report.rto_ok {
+                        theme::ok()
+                    } else {
+                        theme::danger()
+                    },
                 )),
         );
         if let Some(error) = &report.error {
             col = col.child(
                 div()
                     .text_size(px(12.))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Error: {error}")),
             );
         }
@@ -6346,7 +6576,11 @@ impl LimniumApp {
             ));
         }
         for file in &report.files {
-            let tone = if file.passed { OK } else { DANGER };
+            let tone = if file.passed {
+                theme::ok()
+            } else {
+                theme::danger()
+            };
             let mut row = div()
                 .flex()
                 .flex_wrap()
@@ -6356,28 +6590,28 @@ impl LimniumApp {
                 .px_4()
                 .py_2()
                 .min_h(px(MIN_HIT))
-                .bg(dim(BG, 0.35))
+                .bg(dim(theme::bg(), 0.35))
                 .border_1()
-                .border_color(BORDER)
+                .border_color(theme::border())
                 .child(Self::chip(if file.passed { "PASS" } else { "FAIL" }, tone))
                 .child(
                     div()
                         .flex_grow()
                         .text_size(px(12.))
-                        .text_color(FG_SOFT)
+                        .text_color(theme::fg_soft())
                         .child(file.path.clone()),
                 )
                 .child(
                     div()
                         .text_size(px(11.))
-                        .text_color(FG_MUTED)
+                        .text_color(theme::fg_muted())
                         .child(crate::drill_ui::drill_file_meta(file)),
                 );
             if !file.errors.is_empty() {
                 row = row.child(
                     div()
                         .text_size(px(11.))
-                        .text_color(DANGER)
+                        .text_color(theme::danger())
                         .child(file.errors.join("; ")),
                 );
             }
@@ -6417,7 +6651,7 @@ impl LimniumApp {
                 div()
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(label.to_string()),
             )
             .child(
@@ -6431,11 +6665,15 @@ impl LimniumApp {
                     .px_3()
                     .py(px(6.))
                     .text_size(px(12.))
-                    .bg(BG)
+                    .bg(theme::bg())
                     .border_1()
-                    .border_color(BORDER_HI)
-                    .text_color(if empty { FG_FAINT } else { FG })
-                    .focus(|s| s.border_color(ACCENT))
+                    .border_color(theme::border_hi())
+                    .text_color(if empty {
+                        theme::fg_faint()
+                    } else {
+                        theme::fg()
+                    })
+                    .focus(|s| s.border_color(theme::accent()))
                     .on_click(cx.listener(move |_this, _, window, cx| {
                         window.focus(&focus_click);
                         cx.notify();
@@ -6477,11 +6715,15 @@ impl LimniumApp {
             .px_3()
             .py(px(8.))
             .text_size(px(13.))
-            .bg(BG)
+            .bg(theme::bg())
             .border_1()
-            .border_color(BORDER_HI)
-            .text_color(if query_empty { FG_FAINT } else { FG })
-            .focus(|s| s.border_color(ACCENT))
+            .border_color(theme::border_hi())
+            .text_color(if query_empty {
+                theme::fg_faint()
+            } else {
+                theme::fg()
+            })
+            .focus(|s| s.border_color(theme::accent()))
             .on_click(cx.listener(move |_this, _, window, cx| {
                 window.focus(&focus_click);
                 cx.notify();
@@ -6498,8 +6740,8 @@ impl LimniumApp {
                     cx,
                     "search-run",
                     "Search",
-                    ACCENT,
-                    BG,
+                    theme::accent(),
+                    theme::bg(),
                     |this, _, _, cx| {
                         this.submit_search();
                         cx.notify();
@@ -6509,8 +6751,8 @@ impl LimniumApp {
                     cx,
                     "search-clear",
                     "Clear",
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |this, _, _, cx| {
                         this.reset_search();
                         cx.notify();
@@ -6522,7 +6764,7 @@ impl LimniumApp {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(Self::chip("filename + path", ACCENT))
+            .child(Self::chip("filename + path", theme::accent()))
             .child(Self::toggle_pill(
                 cx,
                 "search-meta",
@@ -6607,7 +6849,7 @@ impl LimniumApp {
             panel = panel.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Search failed: {error}")),
             );
         }
@@ -6635,7 +6877,7 @@ impl LimniumApp {
                 .child(
                     div()
                         .text_size(px(11.5))
-                        .text_color(FG_MUTED)
+                        .text_color(theme::fg_muted())
                         .child(crate::search_ui::search_report_summary(report)),
                 ),
         );
@@ -6652,8 +6894,8 @@ impl LimniumApp {
         for (index, hit) in report.hits.iter().enumerate() {
             let selected = self.search_selected == Some(index);
             let change_tone = match hit.change {
-                limnium_core::SearchChange::Added => OK,
-                limnium_core::SearchChange::Changed => SIMILAR,
+                limnium_core::SearchChange::Added => theme::ok(),
+                limnium_core::SearchChange::Changed => theme::similar(),
             };
             let mut row = div()
                 .id(("search-hit", index))
@@ -6662,7 +6904,11 @@ impl LimniumApp {
                 .cursor_pointer()
                 .rounded_lg()
                 .border_1()
-                .border_color(if selected { dim(ACCENT, 0.6) } else { BORDER })
+                .border_color(if selected {
+                    dim(theme::accent(), 0.6)
+                } else {
+                    theme::border()
+                })
                 .px_4()
                 .py_3()
                 .min_h(px(MIN_HIT))
@@ -6670,12 +6916,15 @@ impl LimniumApp {
                 .flex_col()
                 .gap_2()
                 .bg(if selected {
-                    dim(ACCENT, 0.10)
+                    dim(theme::accent(), 0.10)
                 } else {
-                    dim(BG, 0.35)
+                    dim(theme::bg(), 0.35)
                 })
-                .hover(|s| s.bg(MUTED))
-                .focus(|s| s.border_color(ACCENT).bg(dim(ACCENT, 0.12)))
+                .hover(|s| s.bg(theme::muted()))
+                .focus(|s| {
+                    s.border_color(theme::accent())
+                        .bg(dim(theme::accent(), 0.12))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_search_hit(index);
                     cx.notify();
@@ -6690,7 +6939,7 @@ impl LimniumApp {
                             div()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(FG)
+                                .text_color(theme::fg())
                                 .child(hit.path.clone()),
                         )
                         .child(Self::chip(
@@ -6699,7 +6948,7 @@ impl LimniumApp {
                         ))
                         .child(Self::chip(
                             &crate::search_ui::matched_fields_text(&hit.matched),
-                            FG_MUTED,
+                            theme::fg_muted(),
                         )),
                 )
                 .child(
@@ -6709,14 +6958,19 @@ impl LimniumApp {
                         .items_center()
                         .gap_3()
                         .text_size(px(11.5))
-                        .text_color(FG_MUTED)
+                        .text_color(theme::fg_muted())
                         .child(crate::search_ui::hit_snapshot_line(hit))
                         .child(crate::search_ui::hit_change_line(hit))
                         .child(format!("source {}", hit.source))
                         .child(format!("score {}", hit.score)),
                 );
             if let Some(snippet) = crate::search_ui::hit_snippet_line(hit) {
-                row = row.child(div().text_size(px(12.)).text_color(FG_SOFT).child(snippet));
+                row = row.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::fg_soft())
+                        .child(snippet),
+                );
             }
             col = col.child(row);
         }
@@ -6744,45 +6998,50 @@ impl LimniumApp {
                         div()
                             .text_size(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG)
+                            .text_color(theme::fg())
                             .child(hit.path.clone()),
                     )
-                    .child(div().text_size(px(11.)).text_color(FG_FAINT).child(format!(
-                        "{} · {} · source {}",
-                        crate::search_ui::kind_label(hit.kind),
-                        fmt_bytes(hit.size),
-                        hit.source
-                    ))),
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::fg_faint())
+                            .child(format!(
+                                "{} · {} · source {}",
+                                crate::search_ui::kind_label(hit.kind),
+                                fmt_bytes(hit.size),
+                                hit.source
+                            )),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_3()
-                    .child(Self::detail_stat("SIZE", fmt_bytes(hit.size), FG))
+                    .child(Self::detail_stat("SIZE", fmt_bytes(hit.size), theme::fg()))
                     .child(Self::detail_stat(
                         "CHANGE",
                         crate::search_ui::change_text(hit.change).to_string(),
                         if hit.change == limnium_core::SearchChange::Changed {
-                            SIMILAR
+                            theme::similar()
                         } else {
-                            OK
+                            theme::ok()
                         },
                     ))
                     .child(Self::detail_stat(
                         "SNAPSHOTS",
                         hit.snapshot_count.to_string(),
-                        ACCENT,
+                        theme::accent(),
                     ))
                     .child(Self::detail_stat(
                         "FIRST SEEN",
                         limnium_cli::fmtutil::fmt_time(hit.first_seen_ms),
-                        FG_SOFT,
+                        theme::fg_soft(),
                     ))
                     .child(Self::detail_stat(
                         "LAST SEEN",
                         limnium_cli::fmtutil::fmt_time(hit.last_seen_ms),
-                        FG_SOFT,
+                        theme::fg_soft(),
                     )),
             )
             .child(Self::hint(format!(
@@ -6803,8 +7062,8 @@ impl LimniumApp {
                     cx,
                     "search-show-timeline",
                     "Show in Timeline",
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     move |this, _, window, cx| {
                         this.jump_to_timeline_path(&timeline_path, window, cx);
                     },
@@ -6813,8 +7072,8 @@ impl LimniumApp {
                     cx,
                     "search-restore-latest",
                     self.text(i18n_keys::ACTION_RESTORE),
-                    ACCENT,
-                    BG,
+                    theme::accent(),
+                    theme::bg(),
                     move |this, _, window, cx| {
                         if this.preselect_restore_path(last_seq, &restore_path) {
                             this.navigate(Screen::Restore, window);
@@ -6841,7 +7100,7 @@ impl LimniumApp {
             panel = panel.child(
                 div()
                     .text_size(px(12.))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Version history unavailable: {error}")),
             );
         }
@@ -6864,7 +7123,7 @@ impl LimniumApp {
             panel = panel.child(
                 div()
                     .text_size(px(12.))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("Diff unavailable: {error}")),
             );
         }
@@ -6883,8 +7142,8 @@ impl LimniumApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let tone = match version.change {
-            limnium_core::SearchChange::Added => OK,
-            limnium_core::SearchChange::Changed => SIMILAR,
+            limnium_core::SearchChange::Added => theme::ok(),
+            limnium_core::SearchChange::Changed => theme::similar(),
         };
         let seq = version.last_seq;
         let kind = version.kind;
@@ -6900,8 +7159,8 @@ impl LimniumApp {
                 cx,
                 SharedString::from(format!("search-restore-{index}")),
                 i18n::tr(locale, i18n_keys::ACTION_RESTORE),
-                ACCENT,
-                BG,
+                theme::accent(),
+                theme::bg(),
                 move |this, _, window, cx| {
                     if this.preselect_restore_path(seq, &path_restore) {
                         this.navigate(Screen::Restore, window);
@@ -6916,8 +7175,8 @@ impl LimniumApp {
                 cx,
                 SharedString::from(format!("search-reveal-{index}")),
                 reveal_label(),
-                MUTED,
-                FG,
+                theme::muted(),
+                theme::fg(),
                 move |this, _, _, cx| {
                     this.preview_version(PreviewAction::Reveal, seq, &path_reveal, kind, cx);
                     cx.notify();
@@ -6927,8 +7186,8 @@ impl LimniumApp {
                 cx,
                 SharedString::from(format!("search-open-{index}")),
                 "Open",
-                MUTED,
-                FG,
+                theme::muted(),
+                theme::fg(),
                 move |this, _, _, cx| {
                     this.preview_version(PreviewAction::Open, seq, &path_open, kind, cx);
                     cx.notify();
@@ -6939,8 +7198,8 @@ impl LimniumApp {
                 cx,
                 SharedString::from(format!("search-diff-{index}")),
                 "Compare previous",
-                MUTED,
-                FG,
+                theme::muted(),
+                theme::fg(),
                 move |this, _, _, cx| {
                     this.compare_version(index);
                     cx.notify();
@@ -6953,10 +7212,10 @@ impl LimniumApp {
             .gap_2()
             .rounded_lg()
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .px_4()
             .py_3()
-            .bg(dim(BG, 0.3))
+            .bg(dim(theme::bg(), 0.3))
             .child(
                 div()
                     .flex()
@@ -6967,7 +7226,7 @@ impl LimniumApp {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG)
+                            .text_color(theme::fg())
                             .child(format!("v{} · seq #{seq}", index + 1)),
                     )
                     .child(Self::chip(
@@ -6977,14 +7236,14 @@ impl LimniumApp {
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(FG_SOFT)
+                            .text_color(theme::fg_soft())
                             .child(crate::search_ui::version_change_line(version)),
                     ),
             )
             .child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(format!(
                         "source {} · {} · in snapshots: {}",
                         version.source,
@@ -7006,9 +7265,9 @@ impl LimniumApp {
         }
         for entry in report.entries.iter().take(20) {
             let tone = match entry.change {
-                limnium_core::DiffChange::Added => OK,
-                limnium_core::DiffChange::Removed => DANGER,
-                limnium_core::DiffChange::Changed => SIMILAR,
+                limnium_core::DiffChange::Added => theme::ok(),
+                limnium_core::DiffChange::Removed => theme::danger(),
+                limnium_core::DiffChange::Changed => theme::similar(),
             };
             col = col.child(
                 div()
@@ -7017,7 +7276,7 @@ impl LimniumApp {
                     .items_center()
                     .gap_2()
                     .text_size(px(11.5))
-                    .text_color(FG_SOFT)
+                    .text_color(theme::fg_soft())
                     .child(Self::chip(
                         crate::search_ui::diff_change_text(entry.change),
                         tone,
@@ -7026,7 +7285,7 @@ impl LimniumApp {
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(FG_MUTED)
+                            .text_color(theme::fg_muted())
                             .child(crate::search_ui::diff_entry_meta(entry)),
                     ),
             );
@@ -7060,7 +7319,7 @@ impl LimniumApp {
             .p(px(26.))
             .bg(hero_bg())
             .border_1()
-            .border_color(dim(ACCENT, 0.22))
+            .border_color(dim(theme::accent(), 0.22))
             .shadow_md()
             .overflow_hidden()
             .child(lake_ripples())
@@ -7069,12 +7328,12 @@ impl LimniumApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(glyph(Glyph::Shield, ACCENT, 15.))
+                    .child(glyph(Glyph::Shield, theme::accent(), 15.))
                     .child(
                         div()
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ACCENT)
+                            .text_color(theme::accent())
                             .child(self.text(i18n_keys::OVERVIEW_VAULT_PROTECTION)),
                     )
                     .child(dot(dot_color, 7.))
@@ -7082,13 +7341,13 @@ impl LimniumApp {
                         div()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(FG_SOFT)
+                            .text_color(theme::fg_soft())
                             .child(state_label.to_string()),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(FG_FAINT)
+                            .text_color(theme::fg_faint())
                             .child(format!("· {}", status.name)),
                     ),
             )
@@ -7107,7 +7366,7 @@ impl LimniumApp {
                                 div()
                                     .text_size(px(29.))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(FG)
+                                    .text_color(theme::fg())
                                     .child(self.format_text(
                                         i18n_keys::OVERVIEW_LOGICAL_STORED,
                                         &[
@@ -7116,16 +7375,19 @@ impl LimniumApp {
                                         ],
                                     )),
                             )
-                            .child(div().text_size(px(12.5)).text_color(FG_MUTED).child(
-                                self.format_text(
-                                    if snapshots == 1 {
-                                        i18n_keys::OVERVIEW_SNAPSHOTS_SUMMARY_ONE
-                                    } else {
-                                        i18n_keys::OVERVIEW_SNAPSHOTS_SUMMARY_OTHER
-                                    },
-                                    &[("count", &snapshots.to_string())],
-                                ),
-                            )),
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme::fg_muted())
+                                    .child(self.format_text(
+                                        if snapshots == 1 {
+                                            i18n_keys::OVERVIEW_SNAPSHOTS_SUMMARY_ONE
+                                        } else {
+                                            i18n_keys::OVERVIEW_SNAPSHOTS_SUMMARY_OTHER
+                                        },
+                                        &[("count", &snapshots.to_string())],
+                                    )),
+                            ),
                     )
                     .child(
                         div()
@@ -7137,14 +7399,14 @@ impl LimniumApp {
                                 div()
                                     .text_size(px(42.))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(ACCENT)
+                                    .text_color(theme::accent())
                                     .child(format!("{ratio:.1}×")),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(FG_MUTED)
+                                    .text_color(theme::fg_muted())
                                     .child(self.text(i18n_keys::OVERVIEW_SPACE_SAVED)),
                             ),
                     ),
@@ -7171,7 +7433,7 @@ impl LimniumApp {
         let mut health_card = Self::stat_card(
             self.text(i18n_keys::OVERVIEW_VAULT_HEALTH),
             Glyph::Shield,
-            OK,
+            theme::ok(),
             self.format_text(
                 i18n_keys::OVERVIEW_VERIFIED_PERCENT,
                 &[("percent", &format!("{:.0}", coverage * 100.0))],
@@ -7182,20 +7444,24 @@ impl LimniumApp {
             ),
         );
         health_card = health_card
-            .child(progress_bar(220., coverage as f32, OK))
+            .child(progress_bar(220., coverage as f32, theme::ok()))
             .child(div().flex().items_center().gap_2().child(Self::chip(
                 if status.redundancy_ok {
                     self.text(i18n_keys::OVERVIEW_REDUNDANCY_OK)
                 } else {
                     self.text(i18n_keys::OVERVIEW_REDUNDANCY_INCOMPLETE)
                 },
-                if status.redundancy_ok { OK } else { WARN },
+                if status.redundancy_ok {
+                    theme::ok()
+                } else {
+                    theme::warn()
+                },
             )));
 
         let storage_card = Self::stat_card(
             self.text(i18n_keys::OVERVIEW_SNAPSHOTS),
             Glyph::Folder,
-            ACCENT,
+            theme::accent(),
             format!("{snapshots}"),
             self.format_text(
                 i18n_keys::OVERVIEW_STORAGE_SUMMARY,
@@ -7237,7 +7503,7 @@ impl LimniumApp {
             .p_5()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(
                 div()
@@ -7258,7 +7524,7 @@ impl LimniumApp {
                         div()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG_MUTED)
+                            .text_color(theme::fg_muted())
                             .child(title.to_string()),
                     ),
             )
@@ -7266,10 +7532,15 @@ impl LimniumApp {
                 div()
                     .text_size(px(22.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(FG)
+                    .text_color(theme::fg())
                     .child(value),
             )
-            .child(div().text_size(px(12.)).text_color(FG_MUTED).child(sub))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::fg_muted())
+                    .child(sub),
+            )
     }
 
     fn backup_progress_panel(status: &VaultStatus, locale: Locale, cx: &mut Context<Self>) -> Div {
@@ -7303,7 +7574,7 @@ impl LimniumApp {
             .p_5()
             .bg(card_bg())
             .border_1()
-            .border_color(dim(ACCENT, 0.4))
+            .border_color(dim(theme::accent(), 0.4))
             .shadow_sm()
             .child(
                 div()
@@ -7315,12 +7586,12 @@ impl LimniumApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(dot(ACCENT, 8.))
+                            .child(dot(theme::accent(), 8.))
                             .child(
                                 div()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(FG)
+                                    .text_color(theme::fg())
                                     .child(i18n::tr(
                                         locale,
                                         i18n_keys::OVERVIEW_SNAPSHOT_IN_FLIGHT,
@@ -7331,8 +7602,8 @@ impl LimniumApp {
                         cx,
                         "backup-stop",
                         i18n::tr(locale, i18n_keys::ACTION_STOP),
-                        DANGER,
-                        BG,
+                        theme::danger(),
+                        theme::bg(),
                         move |this, _, _, cx| {
                             this.toast = Some(
                                 this.client
@@ -7347,8 +7618,13 @@ impl LimniumApp {
                         },
                     )),
             )
-            .child(progress_bar(760., fraction, ACCENT))
-            .child(div().text_size(px(12.)).text_color(FG_MUTED).child(detail))
+            .child(progress_bar(760., fraction, theme::accent()))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::fg_muted())
+                    .child(detail),
+            )
     }
 
     /// Overview action row: Back Up Now through daemon IPC, plus Stop
@@ -7358,8 +7634,8 @@ impl LimniumApp {
             cx,
             "backup-now",
             i18n::tr(locale, i18n_keys::ACTION_BACK_UP_NOW),
-            ACCENT,
-            BG,
+            theme::accent(),
+            theme::bg(),
             move |this, _, _, cx| {
                 let outcome = this.client.trigger_backup();
                 this.toast = Some(
@@ -7374,8 +7650,8 @@ impl LimniumApp {
                 cx,
                 "backup-stop",
                 i18n::tr(locale, i18n_keys::ACTION_STOP),
-                DANGER,
-                BG,
+                theme::danger(),
+                theme::bg(),
                 move |this, _, _, cx| {
                     this.toast = Some(
                         this.client
@@ -7460,8 +7736,13 @@ impl LimniumApp {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(dot(ACCENT, 6.))
-                        .child(div().text_size(px(11.5)).text_color(FG_MUTED).child(legend)),
+                        .child(dot(theme::accent(), 6.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme::fg_muted())
+                                .child(legend),
+                        ),
                 ),
         );
         root = root.child(chart);
@@ -7469,6 +7750,7 @@ impl LimniumApp {
         root
     }
 
+    #[allow(clippy::too_many_lines)]
     fn timeline_chart_snapshots(&mut self) -> Div {
         let snapshots = self.client.snapshots();
         let times: Vec<u64> = snapshots.iter().map(|s| s.created_ms).collect();
@@ -7488,7 +7770,7 @@ impl LimniumApp {
                     .right_0()
                     .top(px(230.0 * frac))
                     .h(px(1.))
-                    .bg(dim(BORDER, 0.45)),
+                    .bg(dim(theme::border(), 0.45)),
             );
         }
         chart = chart.child(
@@ -7498,7 +7780,7 @@ impl LimniumApp {
                 .right_0()
                 .bottom(px(22.))
                 .h(px(1.))
-                .bg(BORDER_HI),
+                .bg(theme::border_hi()),
         );
         if snapshots.is_empty() {
             chart = chart.child(empty_state(
@@ -7521,7 +7803,11 @@ impl LimniumApp {
                     .bottom(px(22.))
                     .w(px(2.))
                     .h(px(stem_h))
-                    .bg(if selected { ACCENT } else { dim(ACCENT, 0.28) }),
+                    .bg(if selected {
+                        theme::accent()
+                    } else {
+                        dim(theme::accent(), 0.28)
+                    }),
             );
             let mut dot_view = div()
                 .id(("tl-dot", i))
@@ -7531,11 +7817,15 @@ impl LimniumApp {
                 .bottom(px(y))
                 .size(px(d))
                 .rounded_full()
-                .bg(if selected { ACCENT } else { dim(ACCENT, 0.78) })
+                .bg(if selected {
+                    theme::accent()
+                } else {
+                    dim(theme::accent(), 0.78)
+                })
                 .border_1()
-                .border_color(dim(ACCENT, 0.55));
+                .border_color(dim(theme::accent(), 0.55));
             if selected {
-                dot_view = dot_view.border_2().border_color(FG);
+                dot_view = dot_view.border_2().border_color(theme::fg());
             }
             chart = chart.child(dot_view);
         }
@@ -7548,7 +7838,7 @@ impl LimniumApp {
             .p_5()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(
                 div()
@@ -7559,7 +7849,7 @@ impl LimniumApp {
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(FG_FAINT)
+                            .text_color(theme::fg_faint())
                             .child(format!("{} snapshots", snapshots.len())),
                     ),
             )
@@ -7580,7 +7870,7 @@ impl LimniumApp {
                     .right_0()
                     .top(px(230.0 * frac))
                     .h(px(1.))
-                    .bg(dim(BORDER, 0.45)),
+                    .bg(dim(theme::border(), 0.45)),
             );
         }
         chart = chart.child(
@@ -7590,7 +7880,7 @@ impl LimniumApp {
                 .right_0()
                 .bottom(px(22.))
                 .h(px(1.))
-                .bg(BORDER_HI),
+                .bg(theme::border_hi()),
         );
         if versions.is_empty() {
             chart = chart.child(empty_state(
@@ -7605,7 +7895,11 @@ impl LimniumApp {
             let t = ((v.size as f64) / (max_size as f64).max(1.0)).sqrt() as f32;
             let stem_h = 34.0 + t * 120.0;
             let selected = self.tl_selected == Some(i);
-            let color = if changed { ACCENT } else { FG_MUTED };
+            let color = if changed {
+                theme::accent()
+            } else {
+                theme::fg_muted()
+            };
             chart = chart.child(
                 div()
                     .absolute()
@@ -7623,11 +7917,15 @@ impl LimniumApp {
                 .bottom(px(22.0 + stem_h - 5.0))
                 .size(px(10.))
                 .rounded_full()
-                .bg(if changed { ACCENT } else { dim(FG_MUTED, 0.8) })
+                .bg(if changed {
+                    theme::accent()
+                } else {
+                    dim(theme::fg_muted(), 0.8)
+                })
                 .border_1()
                 .border_color(dim(color, 0.6));
             if selected {
-                dot_view = dot_view.border_2().border_color(FG);
+                dot_view = dot_view.border_2().border_color(theme::fg());
             }
             chart = chart.child(dot_view);
         }
@@ -7643,7 +7941,7 @@ impl LimniumApp {
             .p_5()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(
                 div()
@@ -7654,7 +7952,7 @@ impl LimniumApp {
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(FG_FAINT)
+                            .text_color(theme::fg_faint())
                             .child(format!("{title} · {} revisions", versions.len())),
                     ),
             )
@@ -7690,13 +7988,13 @@ impl LimniumApp {
                                     div()
                                         .text_size(px(16.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(FG)
+                                        .text_color(theme::fg())
                                         .child(name.to_string()),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11.))
-                                        .text_color(FG_FAINT)
+                                        .text_color(theme::fg_faint())
                                         .child(path.to_string()),
                                 ),
                         )
@@ -7704,13 +8002,21 @@ impl LimniumApp {
                             div()
                                 .flex()
                                 .gap_3()
-                                .child(Self::detail_stat("SIZE", fmt_bytes(v.size), FG))
+                                .child(Self::detail_stat("SIZE", fmt_bytes(v.size), theme::fg()))
                                 .child(Self::detail_stat(
                                     "CHANGE",
                                     delta,
-                                    if v.delta_bytes > 0 { ACCENT } else { FG_MUTED },
+                                    if v.delta_bytes > 0 {
+                                        theme::accent()
+                                    } else {
+                                        theme::fg_muted()
+                                    },
                                 ))
-                                .child(Self::detail_stat("SNAPSHOT", format!("#{}", v.seq), FG)),
+                                .child(Self::detail_stat(
+                                    "SNAPSHOT",
+                                    format!("#{}", v.seq),
+                                    theme::fg(),
+                                )),
                         )
                         .child(Self::hint("carried forward where Δ = 0".to_string()));
                 }
@@ -7721,7 +8027,7 @@ impl LimniumApp {
                             div()
                                 .text_size(px(16.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(FG)
+                                .text_color(theme::fg())
                                 .child(name.to_string()),
                         )
                         .child(Self::hint(
@@ -7748,12 +8054,12 @@ impl LimniumApp {
                                 div()
                                     .text_size(px(18.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(FG)
+                                    .text_color(theme::fg())
                                     .child(format!("Snapshot #{}", s.seq)),
                             )
                             .child(Self::chip(
                                 if s.tag.is_empty() { "untagged" } else { &s.tag },
-                                ACCENT,
+                                theme::accent(),
                             )),
                     )
                     .child(
@@ -7763,15 +8069,23 @@ impl LimniumApp {
                             .child(Self::detail_stat(
                                 "NEW DROPS",
                                 format!("+{}", s.new_drops),
-                                ACCENT,
+                                theme::accent(),
                             ))
-                            .child(Self::detail_stat("FILES", fmt_count(s.regular_files), FG))
+                            .child(Self::detail_stat(
+                                "FILES",
+                                fmt_count(s.regular_files),
+                                theme::fg(),
+                            ))
                             .child(Self::detail_stat(
                                 "DURATION",
                                 format!("{:.1} s", s.duration_ms as f64 / 1000.0),
-                                FG,
+                                theme::fg(),
                             ))
-                            .child(Self::detail_stat("LOGICAL", fmt_bytes(s.logical_bytes), FG)),
+                            .child(Self::detail_stat(
+                                "LOGICAL",
+                                fmt_bytes(s.logical_bytes),
+                                theme::fg(),
+                            )),
                     );
             }
             None => {
@@ -7790,8 +8104,8 @@ impl LimniumApp {
                         cx,
                         "tl-restore",
                         self.text(i18n_keys::ACTION_RESTORE_THIS_SNAPSHOT),
-                        ACCENT,
-                        BG,
+                        theme::accent(),
+                        theme::bg(),
                         move |this, _, window, cx| {
                             this.restore_snapshot = selected_seq;
                             this.restore_selected.clear();
@@ -7804,8 +8118,8 @@ impl LimniumApp {
                         cx,
                         "tl-browse",
                         self.text(i18n_keys::ACTION_BROWSE),
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         |this, _, window, cx| {
                             this.navigate(Screen::Explorer, window);
                             cx.notify();
@@ -7867,7 +8181,7 @@ impl LimniumApp {
                             true,
                         )),
                 )
-                .child(div().text_size(px(11.5)).text_color(FG_MUTED).child(
+                .child(div().text_size(px(11.5)).text_color(theme::fg_muted()).child(
                     if self.explorer_live {
                         "Live scans and sunburst, snapshot time travel, reclaim preview, and confirmed vault-backed cleanup"
                     } else if self.explorer_physical {
@@ -7898,7 +8212,7 @@ impl LimniumApp {
             let color = if child.kind == NodeKind::Dir {
                 crate::theme::palette(i)
             } else {
-                crate::theme::FILE_GREY
+                crate::theme::file_grey()
             };
             legend = legend.child(
                 div()
@@ -7909,7 +8223,7 @@ impl LimniumApp {
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(FG_MUTED)
+                            .text_color(theme::fg_muted())
                             .child(child.label.clone()),
                     ),
             );
@@ -7923,7 +8237,7 @@ impl LimniumApp {
             .p_5()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(Self::sunburst_map(
                 &segments,
@@ -7946,7 +8260,7 @@ impl LimniumApp {
             .p_4()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(
                 div()
@@ -7962,7 +8276,7 @@ impl LimniumApp {
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(FG_FAINT)
+                            .text_color(theme::fg_faint())
                             .child(format!("{count} items")),
                     ),
             )
@@ -8015,7 +8329,7 @@ impl LimniumApp {
                     .top(px(14.))
                     .size(px(halo))
                     .rounded_full()
-                    .bg(dim(MUTED, 0.45)),
+                    .bg(dim(theme::muted(), 0.45)),
             )
             .child(
                 div().absolute().size(px(SUN_SIZE)).child(
@@ -8035,19 +8349,19 @@ impl LimniumApp {
                     .top(px((SUN_SIZE - 76.) / 2.))
                     .size(px(76.))
                     .rounded_full()
-                    .bg(SIDEBAR)
+                    .bg(theme::sidebar())
                     .border_1()
-                    .border_color(BORDER_HI)
+                    .border_color(theme::border_hi())
                     .shadow_md()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .hover(|s| s.bg(MUTED))
+                    .hover(|s| s.bg(theme::muted()))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG_SOFT)
+                            .text_color(theme::fg_soft())
                             .child(label),
                     ),
             )
@@ -8061,7 +8375,7 @@ impl LimniumApp {
                 div()
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(FG_SOFT)
+                    .text_color(theme::fg_soft())
                     .child(format!("/{}", node.label)),
             ),
         );
@@ -8074,7 +8388,7 @@ impl LimniumApp {
                     .cursor_pointer()
                     .rounded_lg()
                     .border_1()
-                    .border_color(dim(ACCENT, 0.0))
+                    .border_color(dim(theme::accent(), 0.0))
                     .px_3()
                     .py_2()
                     .min_h(px(MIN_HIT))
@@ -8083,9 +8397,9 @@ impl LimniumApp {
                     .gap_2()
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(ACCENT)
-                    .hover(|s| s.bg(MUTED))
-                    .focus(|s| s.border_color(ACCENT).text_color(FG))
+                    .text_color(theme::accent())
+                    .hover(|s| s.bg(theme::muted()))
+                    .focus(|s| s.border_color(theme::accent()).text_color(theme::fg()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.explorer_path.pop();
                         cx.notify();
@@ -8103,7 +8417,7 @@ impl LimniumApp {
                     top_slot
                 })
             } else {
-                crate::theme::FILE_GREY
+                crate::theme::file_grey()
             };
             let mut row = div()
                 .id(("sb-row", i))
@@ -8112,15 +8426,15 @@ impl LimniumApp {
                 .cursor_pointer()
                 .rounded_lg()
                 .border_1()
-                .border_color(dim(ACCENT, 0.0))
+                .border_color(dim(theme::accent(), 0.0))
                 .px_3()
                 .py(px(8.))
                 .min_h(px(MIN_HIT))
                 .flex()
                 .items_center()
                 .gap_3()
-                .hover(|s| s.bg(MUTED))
-                .focus(|s| s.border_color(ACCENT))
+                .hover(|s| s.bg(theme::muted()))
+                .focus(|s| s.border_color(theme::accent()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.explorer_path.push(i);
                     cx.notify();
@@ -8140,29 +8454,32 @@ impl LimniumApp {
                                 } else {
                                     FontWeight::NORMAL
                                 })
-                                .text_color(FG)
+                                .text_color(theme::fg())
                                 .child(child.label.clone()),
                         )
                         .child(
                             div()
                                 .text_size(px(10.5))
-                                .text_color(FG_FAINT)
+                                .text_color(theme::fg_faint())
                                 .child(if is_dir { "folder" } else { "file" }),
                         ),
                 );
             if carried {
-                row = row.child(Self::chip("carried", FG_MUTED));
+                row = row.child(Self::chip("carried", theme::fg_muted()));
             }
             row = row
                 .child(
                     div()
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(FG_MUTED)
+                        .text_color(theme::fg_muted())
                         .child(fmt_bytes(child.size)),
                 )
                 .child(if is_dir {
-                    div().text_size(px(14.)).text_color(FG_FAINT).child("›")
+                    div()
+                        .text_size(px(14.))
+                        .text_color(theme::fg_faint())
+                        .child("›")
                 } else {
                     div()
                 });
@@ -8180,18 +8497,23 @@ impl LimniumApp {
         let parity = unique / 10;
         let metadata = unique / 100;
         let shares = [
-            ("Unique data", unique, OK, "stored once, content-addressed"),
+            (
+                "Unique data",
+                unique,
+                theme::ok(),
+                "stored once, content-addressed",
+            ),
             (
                 "Deduplicated savings",
                 dedup_saved,
-                ACCENT,
+                theme::accent(),
                 "bytes never stored twice",
             ),
-            ("Parity + EC", parity, WARN, "repair capacity"),
+            ("Parity + EC", parity, theme::warn(), "repair capacity"),
             (
                 "Metadata + index",
                 metadata,
-                FG_MUTED,
+                theme::fg_muted(),
                 "manifests and catalog",
             ),
         ];
@@ -8210,7 +8532,7 @@ impl LimniumApp {
             .h(px(30.))
             .rounded_lg()
             .overflow_hidden()
-            .bg(MUTED);
+            .bg(theme::muted());
         for (_, value, color, _) in shares {
             bar = bar.child(div().w(px(pct(value) / 100.0 * 820.0)).h_full().bg(color));
         }
@@ -8226,7 +8548,7 @@ impl LimniumApp {
                     .p_4()
                     .bg(card_bg())
                     .border_1()
-                    .border_color(BORDER)
+                    .border_color(theme::border())
                     .shadow_sm()
                     .child(
                         div()
@@ -8238,7 +8560,7 @@ impl LimniumApp {
                                 div()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(FG_SOFT)
+                                    .text_color(theme::fg_soft())
                                     .child(label.to_string()),
                             ),
                     )
@@ -8246,13 +8568,13 @@ impl LimniumApp {
                         div()
                             .text_size(px(19.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG)
+                            .text_color(theme::fg())
                             .child(fmt_bytes(value)),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(FG_FAINT)
+                            .text_color(theme::fg_faint())
                             .child(format!("{:.1}% · {note}", pct(value))),
                     ),
             );
@@ -8265,15 +8587,20 @@ impl LimniumApp {
             .p_5()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(Self::section_label("Physical footprint"))
-            .child(div().text_size(px(13.)).text_color(FG_SOFT).child(format!(
-                "{} logical → {} stored · {} never stored twice",
-                fmt_bytes(logical),
-                fmt_bytes(unique),
-                fmt_bytes(dedup_saved)
-            )))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme::fg_soft())
+                    .child(format!(
+                        "{} logical → {} stored · {} never stored twice",
+                        fmt_bytes(logical),
+                        fmt_bytes(unique),
+                        fmt_bytes(dedup_saved)
+                    )),
+            )
             .child(bar);
         div().flex().flex_col().gap_4().child(header).child(tiles)
     }
@@ -8301,7 +8628,7 @@ impl LimniumApp {
                 .py_4()
                 .bg(card_bg())
                 .border_1()
-                .border_color(BORDER)
+                .border_color(theme::border())
                 .shadow_sm()
                 .child(
                     div()
@@ -8316,11 +8643,11 @@ impl LimniumApp {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(dot(ACCENT, 6.))
+                        .child(dot(theme::accent(), 6.))
                         .child(
                             div()
                                 .text_size(px(11.5))
-                                .text_color(FG_MUTED)
+                                .text_color(theme::fg_muted())
                                 .child(format!(
                                     "browsing snapshot #{} · {} items",
                                     listing.snapshot_id,
@@ -8337,7 +8664,7 @@ impl LimniumApp {
             .rounded_xl()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .overflow_hidden()
             .child(
@@ -8347,14 +8674,14 @@ impl LimniumApp {
                     .justify_between()
                     .px_5()
                     .py_2()
-                    .bg(dim(MUTED, 0.5))
+                    .bg(dim(theme::muted(), 0.5))
                     .border_b_1()
-                    .border_color(BORDER)
+                    .border_color(theme::border())
                     .child(
                         div()
                             .text_size(px(10.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG_FAINT)
+                            .text_color(theme::fg_faint())
                             .child("NAME"),
                     )
                     .child(
@@ -8379,7 +8706,7 @@ impl LimniumApp {
             .py_4()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(
                 div()
@@ -8390,16 +8717,19 @@ impl LimniumApp {
                         div()
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(FG)
+                            .text_color(theme::fg())
                             .child(format!(
                                 "{} target{} selected",
                                 plan.targets.len(),
                                 if plan.targets.len() == 1 { "" } else { "s" }
                             )),
                     )
-                    .child(Self::chip(&fmt_bytes(plan.bytes), ACCENT))
+                    .child(Self::chip(&fmt_bytes(plan.bytes), theme::accent()))
                     .child(if plan.cold_bytes > 0 {
-                        Self::chip(&format!("cold {}", fmt_bytes(plan.cold_bytes)), WARN)
+                        Self::chip(
+                            &format!("cold {}", fmt_bytes(plan.cold_bytes)),
+                            theme::warn(),
+                        )
                     } else {
                         div()
                     }),
@@ -8408,8 +8738,8 @@ impl LimniumApp {
                 cx,
                 "restore-btn",
                 self.text(i18n_keys::ACTION_RESTORE),
-                ACCENT,
-                BG,
+                theme::accent(),
+                theme::bg(),
                 |this, _, _, cx| {
                     if !this.restore_selected.is_empty() {
                         this.restore_sheet = true;
@@ -8473,15 +8803,15 @@ impl LimniumApp {
             .px_3()
             .py(px(8.))
             .text_size(px(12.5))
-            .bg(BG)
+            .bg(theme::bg())
             .border_1()
-            .border_color(BORDER_HI)
+            .border_color(theme::border_hi())
             .text_color(if self.restore_dest_input.is_empty() {
-                FG_FAINT
+                theme::fg_faint()
             } else {
-                FG
+                theme::fg()
             })
-            .focus(|s| s.border_color(ACCENT))
+            .focus(|s| s.border_color(theme::accent()))
             .on_click(cx.listener(move |_this, _, window, cx| {
                 window.focus(&focus_click);
                 cx.notify();
@@ -8492,8 +8822,8 @@ impl LimniumApp {
             cx,
             "restore-dest-pick",
             "Choose Folder…",
-            MUTED,
-            FG,
+            theme::muted(),
+            theme::fg(),
             |this, _, _, cx| {
                 Self::pick_restore_destination(cx, this.locale);
             },
@@ -8503,8 +8833,8 @@ impl LimniumApp {
                 cx,
                 "restore-dest-reset",
                 "Reset to default",
-                MUTED,
-                FG,
+                theme::muted(),
+                theme::fg(),
                 |this, _, _, cx| {
                     this.restore_dest = None;
                     cx.notify();
@@ -8523,17 +8853,17 @@ impl LimniumApp {
                     .gap_2()
                     .flex_grow()
                     .child(Self::section_label("Restore destination"))
-                    .child(glyph(Glyph::Folder, ACCENT, 14.))
+                    .child(glyph(Glyph::Folder, theme::accent(), 14.))
                     .child(
                         div()
                             .text_size(px(12.5))
-                            .text_color(FG_SOFT)
+                            .text_color(theme::fg_soft())
                             .child(dest_root.display().to_string()),
                     )
                     .child(if custom {
-                        Self::chip("custom", ACCENT)
+                        Self::chip("custom", theme::accent())
                     } else {
-                        Self::chip("default", FG_MUTED)
+                        Self::chip("default", theme::fg_muted())
                     }),
             )
             .child(actions);
@@ -8544,7 +8874,7 @@ impl LimniumApp {
             .child(
                 div()
                     .text_size(px(11.))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child("Manual path"),
             )
             .child(field)
@@ -8552,8 +8882,8 @@ impl LimniumApp {
                 cx,
                 "restore-dest-use",
                 "Use path",
-                MUTED,
-                FG,
+                theme::muted(),
+                theme::fg(),
                 |this, _, _, cx| {
                     this.submit_restore_dest();
                     cx.notify();
@@ -8568,7 +8898,7 @@ impl LimniumApp {
             .py_4()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(top)
             .child(manual)
@@ -8650,7 +8980,7 @@ impl LimniumApp {
             return picker.child(
                 div()
                     .text_size(px(12.))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child("no snapshots yet"),
             );
         }
@@ -8671,12 +9001,30 @@ impl LimniumApp {
                     .items_center()
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+                    .bg(if selected {
+                        dim(theme::accent(), 0.16)
+                    } else {
+                        theme::card()
+                    })
                     .border_1()
-                    .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
-                    .text_color(if selected { FG } else { FG_MUTED })
-                    .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
-                    .focus(|s| s.border_color(ACCENT).text_color(FG))
+                    .border_color(if selected {
+                        dim(theme::accent(), 0.55)
+                    } else {
+                        theme::border()
+                    })
+                    .text_color(if selected {
+                        theme::fg()
+                    } else {
+                        theme::fg_muted()
+                    })
+                    .hover(|s| {
+                        s.bg(if selected {
+                            dim(theme::accent(), 0.2)
+                        } else {
+                            theme::muted()
+                        })
+                    })
+                    .focus(|s| s.border_color(theme::accent()).text_color(theme::fg()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.restore_snapshot = Some(seq);
                         this.restore_selected.clear();
@@ -8689,6 +9037,7 @@ impl LimniumApp {
         picker
     }
 
+    #[allow(clippy::too_many_lines)]
     fn restore_rows(&mut self, listing: &RestoreListing, cx: &mut Context<Self>) -> Div {
         let mut rows = div().flex().flex_col().gap_1();
         if listing.rows.is_empty() {
@@ -8697,7 +9046,7 @@ impl LimniumApp {
                     .px_3()
                     .py_4()
                     .text_size(px(12.))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child("no rows — the snapshot is empty or the daemon is offline"),
             );
         }
@@ -8709,12 +9058,12 @@ impl LimniumApp {
                 .justify_end()
                 .items_center()
                 .gap_2()
-                .text_color(FG)
+                .text_color(theme::fg())
                 .child(fmt_bytes(row.size));
             if row.cold_bytes > 0 {
                 size_text = size_text.child(Self::chip(
                     &format!("cold {}", fmt_bytes(row.cold_bytes)),
-                    WARN,
+                    theme::warn(),
                 ));
             }
             let is_dir = row.kind == NodeKind::Dir;
@@ -8722,25 +9071,38 @@ impl LimniumApp {
                 .size(px(16.))
                 .rounded_md()
                 .border_1()
-                .border_color(if checked { ACCENT } else { BORDER_HI })
-                .bg(if checked { ACCENT } else { BG })
+                .border_color(if checked {
+                    theme::accent()
+                } else {
+                    theme::border_hi()
+                })
+                .bg(if checked {
+                    theme::accent()
+                } else {
+                    theme::bg()
+                })
                 .flex()
                 .items_center()
                 .justify_center();
             if checked {
-                checkbox = checkbox.child(glyph(Glyph::Check, BG, 10.));
+                checkbox = checkbox.child(glyph(Glyph::Check, theme::bg(), 10.));
             }
-            let mut name_cell = div().flex().items_center().gap_2().text_color(FG).child(
-                div()
-                    .font_weight(if is_dir {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .child(row.name.clone()),
-            );
+            let mut name_cell = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_color(theme::fg())
+                .child(
+                    div()
+                        .font_weight(if is_dir {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .child(row.name.clone()),
+                );
             if is_dir {
-                name_cell = name_cell.child(Self::chip("folder", FG_MUTED));
+                name_cell = name_cell.child(Self::chip("folder", theme::fg_muted()));
             }
             rows = rows.child(
                 div()
@@ -8750,7 +9112,7 @@ impl LimniumApp {
                     .cursor_pointer()
                     .rounded_lg()
                     .border_1()
-                    .border_color(dim(ACCENT, 0.0))
+                    .border_color(dim(theme::accent(), 0.0))
                     .px_3()
                     .py(px(9.))
                     .min_h(px(MIN_HIT))
@@ -8759,12 +9121,15 @@ impl LimniumApp {
                     .justify_between()
                     .text_size(px(13.))
                     .bg(if checked {
-                        dim(ACCENT, 0.08)
+                        dim(theme::accent(), 0.08)
                     } else {
-                        dim(CARD, 0.0)
+                        dim(theme::card(), 0.0)
                     })
-                    .hover(|s| s.bg(MUTED))
-                    .focus(|s| s.border_color(ACCENT).bg(dim(ACCENT, 0.1)))
+                    .hover(|s| s.bg(theme::muted()))
+                    .focus(|s| {
+                        s.border_color(theme::accent())
+                            .bg(dim(theme::accent(), 0.1))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.restore_selected.contains(&i) {
                             this.restore_selected.remove(&i);
@@ -8800,7 +9165,7 @@ impl LimniumApp {
             .flex()
             .items_center()
             .gap_3()
-            .text_color(FG_MUTED)
+            .text_color(theme::fg_muted())
             .child(
                 div()
                     .w(px(32.))
@@ -8832,9 +9197,9 @@ impl LimniumApp {
                     .py_1()
                     .text_size(px(11.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(ACCENT)
-                    .hover(|s| s.bg(dim(ACCENT, 0.14)))
-                    .focus(|s| s.bg(dim(ACCENT, 0.22)).text_color(FG))
+                    .text_color(theme::accent())
+                    .hover(|s| s.bg(dim(theme::accent(), 0.14)))
+                    .focus(|s| s.bg(dim(theme::accent(), 0.22)).text_color(theme::fg()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.tl_path = Some(path.clone());
                         this.tl_file_mode = true;
@@ -8872,7 +9237,7 @@ impl LimniumApp {
         div()
             .absolute()
             .inset_0()
-            .bg(gpui::rgba(0x04_08_12_E6))
+            .bg(theme::scrim())
             .flex()
             .items_center()
             .justify_center()
@@ -8886,7 +9251,7 @@ impl LimniumApp {
                     .p_6()
                     .bg(card_bg())
                     .border_1()
-                    .border_color(dim(ACCENT, 0.35))
+                    .border_color(dim(theme::accent(), 0.35))
                     .shadow_lg()
                     .child(
                         div()
@@ -8897,11 +9262,11 @@ impl LimniumApp {
                                 div()
                                     .size(px(36.))
                                     .rounded_lg()
-                                    .bg(dim(ACCENT, 0.16))
+                                    .bg(dim(theme::accent(), 0.16))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(glyph(Glyph::Restore, ACCENT, 18.)),
+                                    .child(glyph(Glyph::Restore, theme::accent(), 18.)),
                             )
                             .child(
                                 div()
@@ -8912,12 +9277,19 @@ impl LimniumApp {
                                         div()
                                             .text_size(px(16.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(FG)
+                                            .text_color(theme::fg())
                                             .child("Restore cost preview"),
                                     )
-                                    .child(div().text_size(px(11.5)).text_color(FG_MUTED).child(
-                                        format!("snapshot #{} · {} target(s)", seq, targets.len()),
-                                    )),
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme::fg_muted())
+                                            .child(format!(
+                                                "snapshot #{} · {} target(s)",
+                                                seq,
+                                                targets.len()
+                                            )),
+                                    ),
                             ),
                     )
                     .child(
@@ -8925,9 +9297,9 @@ impl LimniumApp {
                             .rounded_lg()
                             .px_4()
                             .py_3()
-                            .bg(dim(OK, 0.10))
+                            .bg(dim(theme::ok(), 0.10))
                             .border_1()
-                            .border_color(dim(OK, 0.28))
+                            .border_color(dim(theme::ok(), 0.28))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -8936,11 +9308,11 @@ impl LimniumApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(dot(OK, 8.))
+                                    .child(dot(theme::ok(), 8.))
                                     .child(
                                         div()
                                             .text_size(px(12.5))
-                                            .text_color(FG_SOFT)
+                                            .text_color(theme::fg_soft())
                                             .child("Hot tier — free, instant"),
                                     ),
                             )
@@ -8948,7 +9320,7 @@ impl LimniumApp {
                                 div()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(FG)
+                                    .text_color(theme::fg())
                                     .child(fmt_bytes(hot_bytes)),
                             ),
                     )
@@ -8960,26 +9332,51 @@ impl LimniumApp {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .bg(dim(if cold_bytes > 0 { WARN } else { FG_MUTED }, 0.08))
+                            .bg(dim(
+                                if cold_bytes > 0 {
+                                    theme::warn()
+                                } else {
+                                    theme::fg_muted()
+                                },
+                                0.08,
+                            ))
                             .border_1()
-                            .border_color(dim(if cold_bytes > 0 { WARN } else { BORDER_HI }, 0.28))
+                            .border_color(dim(
+                                if cold_bytes > 0 {
+                                    theme::warn()
+                                } else {
+                                    theme::border_hi()
+                                },
+                                0.28,
+                            ))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(dot(if cold_bytes > 0 { WARN } else { FG_FAINT }, 8.))
+                                    .child(dot(
+                                        if cold_bytes > 0 {
+                                            theme::warn()
+                                        } else {
+                                            theme::fg_faint()
+                                        },
+                                        8.,
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(12.5))
-                                            .text_color(FG_SOFT)
+                                            .text_color(theme::fg_soft())
                                             .child("Cold tier"),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.5))
-                                    .text_color(if cold_bytes > 0 { WARN } else { FG_MUTED })
+                                    .text_color(if cold_bytes > 0 {
+                                        theme::warn()
+                                    } else {
+                                        theme::fg_muted()
+                                    })
                                     .child(if cold_bytes > 0 {
                                         cold_line
                                     } else {
@@ -8992,9 +9389,9 @@ impl LimniumApp {
                             .rounded_lg()
                             .px_4()
                             .py_3()
-                            .bg(MUTED)
+                            .bg(theme::muted())
                             .border_1()
-                            .border_color(BORDER)
+                            .border_color(theme::border())
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -9002,14 +9399,14 @@ impl LimniumApp {
                                 div()
                                     .text_size(px(9.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(FG_FAINT)
+                                    .text_color(theme::fg_faint())
                                     .child("IF A FILE ALREADY EXISTS"),
                             )
                             .child(Self::restore_conflict_choices(conflict, cx))
                             .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(FG_MUTED)
+                                    .text_color(theme::fg_muted())
                                     .child(conflict.detail()),
                             ),
                     )
@@ -9018,9 +9415,9 @@ impl LimniumApp {
                             .rounded_lg()
                             .px_4()
                             .py_3()
-                            .bg(MUTED)
+                            .bg(theme::muted())
                             .border_1()
-                            .border_color(BORDER)
+                            .border_color(theme::border())
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -9028,13 +9425,13 @@ impl LimniumApp {
                                 div()
                                     .text_size(px(9.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(FG_FAINT)
+                                    .text_color(theme::fg_faint())
                                     .child("DESTINATION"),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.5))
-                                    .text_color(FG_SOFT)
+                                    .text_color(theme::fg_soft())
                                     .child(dest.display().to_string()),
                             )
                             .child({
@@ -9043,15 +9440,19 @@ impl LimniumApp {
                                     paths = paths.child(
                                         div()
                                             .text_size(px(11.))
-                                            .text_color(FG_MUTED)
+                                            .text_color(theme::fg_muted())
                                             .child(format!("→ {}", path.display())),
                                     );
                                 }
                                 if landing.len() > 3 {
                                     paths = paths.child(
-                                        div().text_size(px(11.)).text_color(FG_MUTED).child(
-                                            format!("+{} more target(s)", landing.len() - 3),
-                                        ),
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(theme::fg_muted())
+                                            .child(format!(
+                                                "+{} more target(s)",
+                                                landing.len() - 3
+                                            )),
                                     );
                                 }
                                 paths
@@ -9062,11 +9463,11 @@ impl LimniumApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(glyph(Glyph::Check, OK, 13.))
+                            .child(glyph(Glyph::Check, theme::ok(), 13.))
                             .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(FG_MUTED)
+                                    .text_color(theme::fg_muted())
                                     .child("every slab is BLAKE3-verified on arrival"),
                             ),
                     )
@@ -9080,8 +9481,8 @@ impl LimniumApp {
                                 cx,
                                 "sheet-cancel",
                                 i18n::tr(locale, i18n_keys::ACTION_CANCEL),
-                                MUTED,
-                                FG,
+                                theme::muted(),
+                                theme::fg(),
                                 |this, _, _, cx| {
                                     this.restore_sheet = false;
                                     cx.notify();
@@ -9091,8 +9492,8 @@ impl LimniumApp {
                                 cx,
                                 "sheet-confirm",
                                 i18n::tr(locale, i18n_keys::ACTION_RESTORE_NOW),
-                                ACCENT,
-                                BG,
+                                theme::accent(),
+                                theme::bg(),
                                 move |this, _, _, cx| {
                                     this.restore_sheet = false;
                                     let result =
@@ -9130,12 +9531,30 @@ impl LimniumApp {
                     .items_center()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+                    .bg(if selected {
+                        dim(theme::accent(), 0.16)
+                    } else {
+                        theme::card()
+                    })
                     .border_1()
-                    .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
-                    .text_color(if selected { FG } else { FG_MUTED })
-                    .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED_HI }))
-                    .focus(|s| s.border_color(ACCENT).text_color(FG))
+                    .border_color(if selected {
+                        dim(theme::accent(), 0.55)
+                    } else {
+                        theme::border()
+                    })
+                    .text_color(if selected {
+                        theme::fg()
+                    } else {
+                        theme::fg_muted()
+                    })
+                    .hover(|s| {
+                        s.bg(if selected {
+                            dim(theme::accent(), 0.2)
+                        } else {
+                            theme::muted_hi()
+                        })
+                    })
+                    .focus(|s| s.border_color(theme::accent()).text_color(theme::fg()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.restore_conflict = option;
                         cx.notify();
@@ -9214,8 +9633,13 @@ impl LimniumApp {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(dot(ACCENT, 6.))
-                    .child(div().text_size(px(12.5)).text_color(FG_SOFT).child(line)),
+                    .child(dot(theme::accent(), 6.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme::fg_soft())
+                            .child(line),
+                    ),
             );
         }
 
@@ -9236,18 +9660,18 @@ impl LimniumApp {
                     .py_4()
                     .bg(card_bg())
                     .border_1()
-                    .border_color(BORDER)
+                    .border_color(theme::border())
                     .shadow_sm()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(progress_bar(150., fraction, OK))
+                            .child(progress_bar(150., fraction, theme::ok()))
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(FG_MUTED)
+                                    .text_color(theme::fg_muted())
                                     .child(format!(
                                         "{decided}/{} clusters decided",
                                         clusters.len()
@@ -9258,8 +9682,8 @@ impl LimniumApp {
                         cx,
                         "review-commit",
                         "Build decision report",
-                        ACCENT,
-                        BG,
+                        theme::accent(),
+                        theme::bg(),
                         |this, _, _, cx| {
                             let policy = this
                                 .decisions
@@ -9295,45 +9719,50 @@ impl LimniumApp {
             .child(Self::stat_card(
                 "AUTO-RESOLVED · EXACT",
                 Glyph::Check,
-                OK,
+                theme::ok(),
                 fmt_bytes(summary.exact_bytes),
                 format!("{} groups collapse to one copy each", summary.exact_groups),
             ))
             .child(Self::stat_card(
                 "NEEDS REVIEW · SIMILAR",
                 Glyph::Review,
-                SIMILAR,
+                theme::similar(),
                 fmt_bytes(summary.similar_bytes),
                 format!("{} clusters wait for your call", summary.similar_clusters),
             ))
             .child(Self::stat_card(
                 "UNIQUE DATA",
                 Glyph::Folder,
-                ACCENT,
+                theme::accent(),
                 fmt_bytes(summary.unique_bytes),
                 "stored once, no variants".to_string(),
             ))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn cluster_card(&mut self, cluster: &ReviewCluster, cx: &mut Context<Self>) -> Div {
         let decided = self.decisions.get(&cluster.id).copied();
-        let tone = if decided.is_some() { OK } else { SIMILAR };
+        let tone = if decided.is_some() {
+            theme::ok()
+        } else {
+            theme::similar()
+        };
         let mut variants = div()
             .flex()
             .flex_col()
             .gap_1()
             .rounded_lg()
             .p_1()
-            .bg(dim(BG, 0.45))
+            .bg(dim(theme::bg(), 0.45))
             .border_1()
-            .border_color(BORDER);
+            .border_color(theme::border());
         for v in &cluster.variants {
             variants = variants.child(Self::variant_row(v));
         }
         let decision_chip = if let Some(policy) = decided {
-            Self::chip(&format!("decided: {}", policy.label()), OK)
+            Self::chip(&format!("decided: {}", policy.label()), theme::ok())
         } else {
-            Self::chip("undecided", FG_MUTED)
+            Self::chip("undecided", theme::fg_muted())
         };
         let mut card = div()
             .flex()
@@ -9344,9 +9773,9 @@ impl LimniumApp {
             .bg(card_bg())
             .border_1()
             .border_color(if decided.is_some() {
-                dim(OK, 0.55)
+                dim(theme::ok(), 0.55)
             } else {
-                BORDER
+                theme::border()
             })
             .shadow_sm()
             .child(
@@ -9378,16 +9807,19 @@ impl LimniumApp {
                                         div()
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(FG)
+                                            .text_color(theme::fg())
                                             .child(format!("Cluster #{}", cluster.id)),
                                     )
-                                    .child(div().text_size(px(11.)).text_color(FG_MUTED).child(
-                                        format!(
-                                            "{} variants · {}% shared chunks",
-                                            cluster.variants.len(),
-                                            (cluster.shared_chunk_ratio * 100.0) as u64
-                                        ),
-                                    )),
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(theme::fg_muted())
+                                            .child(format!(
+                                                "{} variants · {}% shared chunks",
+                                                cluster.variants.len(),
+                                                (cluster.shared_chunk_ratio * 100.0) as u64
+                                            )),
+                                    ),
                             ),
                     )
                     .child(
@@ -9397,7 +9829,7 @@ impl LimniumApp {
                             .gap_2()
                             .child(Self::chip(
                                 &format!("suggested: {}", cluster.suggested.label()),
-                                SIMILAR,
+                                theme::similar(),
                             ))
                             .child(decision_chip),
                     ),
@@ -9406,7 +9838,10 @@ impl LimniumApp {
 
         let mut evidence = div().flex().flex_wrap().items_center().gap_2();
         for e in &cluster.evidence {
-            evidence = evidence.child(Self::chip(&format!("{}: {}", e.kind, e.detail), FG_MUTED));
+            evidence = evidence.child(Self::chip(
+                &format!("{}: {}", e.kind, e.detail),
+                theme::fg_muted(),
+            ));
         }
         card = card.child(evidence);
         card.child(Self::policy_buttons(cluster, decided, cx))
@@ -9414,9 +9849,9 @@ impl LimniumApp {
 
     fn variant_row(v: &Variant) -> Div {
         let prov_color = match v.provenance {
-            Provenance::Known => OK,
-            Provenance::Inferred => FG_MUTED,
-            Provenance::Untrusted => WARN,
+            Provenance::Known => theme::ok(),
+            Provenance::Inferred => theme::fg_muted(),
+            Provenance::Untrusted => theme::warn(),
         };
         div()
             .flex()
@@ -9426,22 +9861,26 @@ impl LimniumApp {
             .px_3()
             .py_2()
             .text_size(px(12.))
-            .hover(|s| s.bg(MUTED))
+            .hover(|s| s.bg(theme::muted()))
             .child(Self::chip(&v.source, source_color(&v.source)))
             .child(
                 div()
                     .flex_grow()
                     .truncate()
-                    .text_color(FG)
+                    .text_color(theme::fg())
                     .child(v.path.clone()),
             )
             .child(
                 div()
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .font_weight(FontWeight::MEDIUM)
                     .child(fmt_bytes(v.size)),
             )
-            .child(div().text_color(FG_FAINT).child(v.modified.clone()))
+            .child(
+                div()
+                    .text_color(theme::fg_faint())
+                    .child(v.modified.clone()),
+            )
             .child(Self::chip(v.provenance.label(), prov_color))
     }
 
@@ -9455,7 +9894,7 @@ impl LimniumApp {
             div()
                 .text_size(px(11.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(FG_FAINT)
+                .text_color(theme::fg_faint())
                 .child("DECIDE"),
         );
         for policy in [
@@ -9481,12 +9920,30 @@ impl LimniumApp {
                     .items_center()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .bg(if active { dim(OK, 0.18) } else { CARD })
+                    .bg(if active {
+                        dim(theme::ok(), 0.18)
+                    } else {
+                        theme::card()
+                    })
                     .border_1()
-                    .border_color(if active { dim(OK, 0.55) } else { BORDER })
-                    .text_color(if active { OK } else { FG_MUTED })
-                    .hover(|s| s.bg(if active { dim(OK, 0.24) } else { MUTED_HI }))
-                    .focus(|s| s.border_color(ACCENT).text_color(FG))
+                    .border_color(if active {
+                        dim(theme::ok(), 0.55)
+                    } else {
+                        theme::border()
+                    })
+                    .text_color(if active {
+                        theme::ok()
+                    } else {
+                        theme::fg_muted()
+                    })
+                    .hover(|s| {
+                        s.bg(if active {
+                            dim(theme::ok(), 0.24)
+                        } else {
+                            theme::muted_hi()
+                        })
+                    })
+                    .focus(|s| s.border_color(theme::accent()).text_color(theme::fg()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.decisions.insert(cluster_id, policy);
                         cx.notify();
@@ -9517,7 +9974,7 @@ impl LimniumApp {
             .p_5()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(
                 div()
@@ -9528,17 +9985,17 @@ impl LimniumApp {
                         div()
                             .size(px(28.))
                             .rounded_lg()
-                            .bg(dim(ACCENT, 0.16))
+                            .bg(dim(theme::accent(), 0.16))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(glyph(Glyph::Costs, ACCENT, 15.)),
+                            .child(glyph(Glyph::Costs, theme::accent(), 15.)),
                     )
                     .child(
                         div()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG_MUTED)
+                            .text_color(theme::fg_muted())
                             .child("MONTH TO DATE"),
                     ),
             )
@@ -9546,16 +10003,25 @@ impl LimniumApp {
                 div()
                     .text_size(px(30.))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(FG)
+                    .text_color(theme::fg())
                     .child(format!("${:.2}", costs.month_to_date_usd)),
             )
-            .child(div().text_size(px(12.)).text_color(FG_MUTED).child(format!(
-                "${:.2} projected this month",
-                costs.projected_month_usd
-            )))
-            .child(progress_bar(300., mtd_fraction, ACCENT));
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::fg_muted())
+                    .child(format!(
+                        "${:.2} projected this month",
+                        costs.projected_month_usd
+                    )),
+            )
+            .child(progress_bar(300., mtd_fraction, theme::accent()));
 
-        let audit_tone = if costs.has_audit { OK } else { FG_FAINT };
+        let audit_tone = if costs.has_audit {
+            theme::ok()
+        } else {
+            theme::fg_faint()
+        };
         let audit_card = div()
             .flex()
             .flex_col()
@@ -9565,7 +10031,7 @@ impl LimniumApp {
             .p_5()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(
                 div()
@@ -9586,7 +10052,7 @@ impl LimniumApp {
                         div()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG_MUTED)
+                            .text_color(theme::fg_muted())
                             .child("AUDIT COVERAGE"),
                     ),
             )
@@ -9609,20 +10075,23 @@ impl LimniumApp {
                                 div()
                                     .text_size(px(22.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(FG)
+                                    .text_color(theme::fg())
                                     .child(if costs.has_audit {
                                         format!("{:.0}% verified", costs.audit_coverage * 100.0)
                                     } else {
                                         "Not yet audited".to_string()
                                     }),
                             )
-                            .child(div().text_size(px(12.)).text_color(FG_MUTED).child(
-                                if costs.has_audit {
-                                    format!("last audit {} h ago", costs.last_audit_hours_ago)
-                                } else {
-                                    "no audit recorded yet".to_string()
-                                },
-                            )),
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::fg_muted())
+                                    .child(if costs.has_audit {
+                                        format!("last audit {} h ago", costs.last_audit_hours_ago)
+                                    } else {
+                                        "no audit recorded yet".to_string()
+                                    }),
+                            ),
                     ),
             );
 
@@ -9639,7 +10108,7 @@ impl LimniumApp {
                         .flex_grow()
                         .text_size(px(10.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(FG_FAINT)
+                        .text_color(theme::fg_faint())
                         .child("PROVIDER"),
                 )
                 .child(
@@ -9647,7 +10116,7 @@ impl LimniumApp {
                         .w(px(64.))
                         .text_size(px(10.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(FG_FAINT)
+                        .text_color(theme::fg_faint())
                         .child("CLASS"),
                 )
                 .child(
@@ -9657,7 +10126,7 @@ impl LimniumApp {
                         .justify_end()
                         .text_size(px(10.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(FG_FAINT)
+                        .text_color(theme::fg_faint())
                         .child("STORED"),
                 )
                 .child(
@@ -9667,7 +10136,7 @@ impl LimniumApp {
                         .justify_end()
                         .text_size(px(10.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(FG_FAINT)
+                        .text_color(theme::fg_faint())
                         .child("MONTH"),
                 ),
         );
@@ -9677,7 +10146,7 @@ impl LimniumApp {
                     .px_3()
                     .py_3()
                     .text_size(px(12.))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child("No provider spend recorded yet"),
             );
         }
@@ -9690,9 +10159,9 @@ impl LimniumApp {
                     .rounded_lg()
                     .px_3()
                     .py(px(9.))
-                    .bg(dim(MUTED, 0.35))
+                    .bg(dim(theme::muted(), 0.35))
                     .border_1()
-                    .border_color(dim(BORDER, 0.7))
+                    .border_color(dim(theme::border(), 0.7))
                     .text_size(px(13.))
                     .child(
                         div()
@@ -9704,7 +10173,7 @@ impl LimniumApp {
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(FG)
+                                    .text_color(theme::fg())
                                     .child(r.provider.clone()),
                             ),
                     )
@@ -9718,7 +10187,7 @@ impl LimniumApp {
                             .w(px(100.))
                             .flex()
                             .justify_end()
-                            .text_color(FG_MUTED)
+                            .text_color(theme::fg_muted())
                             .child(fmt_bytes(r.bytes)),
                     )
                     .child(
@@ -9727,7 +10196,7 @@ impl LimniumApp {
                             .flex()
                             .justify_end()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(FG)
+                            .text_color(theme::fg())
                             .child(format!("${:.2}/mo", r.month_cost_usd)),
                     ),
             );
@@ -9748,7 +10217,7 @@ impl LimniumApp {
             .p_5()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(Self::section_label("Per provider"))
             .child(table)
@@ -9758,11 +10227,11 @@ impl LimniumApp {
                     .items_center()
                     .gap_2()
                     .pt_1()
-                    .child(glyph(Glyph::Clock, FG_FAINT, 13.))
+                    .child(glyph(Glyph::Clock, theme::fg_faint(), 13.))
                     .child(
                         div()
                             .text_size(px(11.5))
-                            .text_color(FG_MUTED)
+                            .text_color(theme::fg_muted())
                             .child(cold_note),
                     ),
             );
@@ -9784,14 +10253,14 @@ impl LimniumApp {
             .rounded_lg()
             .px_3()
             .py_2()
-            .bg(MUTED)
+            .bg(theme::muted())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .child(
                 div()
                     .text_size(px(9.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(FG_FAINT)
+                    .text_color(theme::fg_faint())
                     .child(label.to_string()),
             )
             .child(
@@ -9812,14 +10281,14 @@ impl LimniumApp {
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(label.to_string()),
             )
             .child(
                 div()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(FG_SOFT)
+                    .text_color(theme::fg_soft())
                     .child(value),
             )
     }
@@ -9829,7 +10298,7 @@ impl LimniumApp {
             .w(px(width))
             .text_size(px(10.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(FG_FAINT)
+            .text_color(theme::fg_faint())
             .child(label.to_string())
     }
 
@@ -9840,12 +10309,15 @@ impl LimniumApp {
             .justify_end()
             .text_size(px(10.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(FG_FAINT)
+            .text_color(theme::fg_faint())
             .child(label.to_string())
     }
 
     fn hint(text: String) -> Div {
-        div().text_size(px(11.)).text_color(FG_MUTED).child(text)
+        div()
+            .text_size(px(11.))
+            .text_color(theme::fg_muted())
+            .child(text)
     }
 
     // ----- policy ------------------------------------------------------
@@ -9857,25 +10329,32 @@ impl LimniumApp {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(Self::chip(&format!("source: {}", info.source), ACCENT))
+                .child(Self::chip(
+                    &format!("source: {}", info.source),
+                    theme::accent(),
+                ))
                 .child(Self::chip(
                     if info.policy_file {
                         "policy.json present"
                     } else {
                         "policy.json absent"
                     },
-                    if info.policy_file { OK } else { WARN },
+                    if info.policy_file {
+                        theme::ok()
+                    } else {
+                        theme::warn()
+                    },
                 ))
                 .child(Self::chip(
                     info.name.as_deref().unwrap_or("unnamed"),
-                    FG_MUTED,
+                    theme::fg_muted(),
                 )),
         );
         if info.sections.is_empty() {
             card = card.child(
                 div()
                     .text_size(px(13.))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child("no policy sections available"),
             );
         }
@@ -9889,13 +10368,13 @@ impl LimniumApp {
                         div()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG_FAINT)
+                            .text_color(theme::fg_faint())
                             .child(section.section.clone()),
                     )
                     .child(
                         div()
                             .text_size(px(12.5))
-                            .text_color(FG_SOFT)
+                            .text_color(theme::fg_soft())
                             .child(section.summary.clone()),
                     ),
             );
@@ -9904,7 +10383,11 @@ impl LimniumApp {
     }
 
     fn policy_guardrails_card(info: &PolicyInfo) -> Div {
-        let tone = if info.guardrails_ok { OK } else { DANGER };
+        let tone = if info.guardrails_ok {
+            theme::ok()
+        } else {
+            theme::danger()
+        };
         let mut card = Self::panel("Guardrails")
             .flex_1()
             .child(
@@ -9933,7 +10416,7 @@ impl LimniumApp {
             card = card.child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(violation.clone()),
             );
         }
@@ -9982,9 +10465,9 @@ impl LimniumApp {
         let mut card = Self::panel("Maintenance").flex_1();
         if let Some(last) = info.maintenance_last_ms {
             let (label, tone) = match info.maintenance_ok {
-                Some(true) => ("last run ok", OK),
-                Some(false) => ("last run has failures", DANGER),
-                None => ("last run", FG_MUTED),
+                Some(true) => ("last run ok", theme::ok()),
+                Some(false) => ("last run has failures", theme::danger()),
+                None => ("last run", theme::fg_muted()),
             };
             card = card.child(
                 div()
@@ -9992,16 +10475,21 @@ impl LimniumApp {
                     .items_center()
                     .gap_2()
                     .child(dot(tone, 8.))
-                    .child(div().text_size(px(12.5)).text_color(FG_SOFT).child(format!(
-                        "{label} · {}",
-                        limnium_cli::fmtutil::fmt_time(last)
-                    ))),
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme::fg_soft())
+                            .child(format!(
+                                "{label} · {}",
+                                limnium_cli::fmtutil::fmt_time(last)
+                            )),
+                    ),
             );
         } else {
             card = card.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child("no maintenance run yet"),
             );
         }
@@ -10011,18 +10499,25 @@ impl LimniumApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(dot(if action.ok { OK } else { DANGER }, 7.))
+                    .child(dot(
+                        if action.ok {
+                            theme::ok()
+                        } else {
+                            theme::danger()
+                        },
+                        7.,
+                    ))
                     .child(
                         div()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG_SOFT)
+                            .text_color(theme::fg_soft())
                             .child(action.action.clone()),
                     )
                     .child(
                         div()
                             .text_size(px(11.5))
-                            .text_color(FG_MUTED)
+                            .text_color(theme::fg_muted())
                             .child(action.summary.clone()),
                     ),
             );
@@ -10033,10 +10528,15 @@ impl LimniumApp {
     fn policy_actions_card(&mut self, cx: &mut Context<Self>) -> Div {
         let mut card = Self::panel("Apply & reload");
         if self.policy_confirm {
-            card = card.child(div().text_size(px(12.5)).text_color(FG_SOFT).child(
-                "Apply the resolved policy to daemon schedule/sources/retention, tier, \
+            card = card.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(theme::fg_soft())
+                    .child(
+                        "Apply the resolved policy to daemon schedule/sources/retention, tier, \
                          cost, cloud sync, limits, and alert configs? Legal holds are preserved.",
-            ));
+                    ),
+            );
             card = card.child(
                 div()
                     .flex()
@@ -10045,8 +10545,8 @@ impl LimniumApp {
                         cx,
                         "policy-apply-confirm",
                         self.text(i18n_keys::ACTION_CONFIRM_APPLY),
-                        ACCENT,
-                        BG,
+                        theme::accent(),
+                        theme::bg(),
                         |this, _, _, cx| {
                             let outcome = this.client.apply_policy();
                             this.toast = Some(
@@ -10064,8 +10564,8 @@ impl LimniumApp {
                         cx,
                         "policy-apply-cancel",
                         self.text(i18n_keys::ACTION_CANCEL),
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         |this, _, _, cx| {
                             this.policy_confirm = false;
                             cx.notify();
@@ -10081,8 +10581,8 @@ impl LimniumApp {
                         cx,
                         "policy-apply-open",
                         self.text(i18n_keys::ACTION_APPLY_POLICY),
-                        ACCENT,
-                        BG,
+                        theme::accent(),
+                        theme::bg(),
                         |this, _, _, cx| {
                             this.policy_confirm = true;
                             cx.notify();
@@ -10092,8 +10592,8 @@ impl LimniumApp {
                         cx,
                         "policy-reload",
                         self.text(i18n_keys::ACTION_RELOAD),
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         |this, _, _, cx| {
                             let outcome = this.client.reload_policy();
                             this.toast = Some(
@@ -10126,14 +10626,14 @@ impl LimniumApp {
                     .rounded_lg()
                     .px_4()
                     .py_3()
-                    .bg(dim(WARN, 0.10))
+                    .bg(dim(theme::warn(), 0.10))
                     .border_1()
-                    .border_color(dim(WARN, 0.35))
-                    .child(dot(WARN, 8.))
+                    .border_color(dim(theme::warn(), 0.35))
+                    .child(dot(theme::warn(), 8.))
                     .child(
                         div()
                             .text_size(px(12.5))
-                            .text_color(WARN)
+                            .text_color(theme::warn())
                             .child(self.text(i18n_keys::MESSAGE_POLICY_OFFLINE)),
                     ),
             );
@@ -10173,14 +10673,14 @@ impl LimniumApp {
                     .rounded_lg()
                     .px_4()
                     .py_3()
-                    .bg(dim(WARN, 0.10))
+                    .bg(dim(theme::warn(), 0.10))
                     .border_1()
-                    .border_color(dim(WARN, 0.35))
-                    .child(dot(WARN, 8.))
+                    .border_color(dim(theme::warn(), 0.35))
+                    .child(dot(theme::warn(), 8.))
                     .child(
                         div()
                             .text_size(px(12.5))
-                            .text_color(WARN)
+                            .text_color(theme::warn())
                             .child(self.text(i18n_keys::SETTINGS_OFFLINE_BANNER)),
                     ),
             );
@@ -10206,6 +10706,7 @@ impl LimniumApp {
         .child(self.settings_sources_card(&settings, cx))
         .child(Self::settings_providers_card(&settings, self.locale))
         .child(self.settings_language_card(cx))
+        .child(self.settings_appearance_card(cx))
         .child(self.settings_provider_setup_card(cx))
         .child(self.settings_alerts_card(cx))
         .child(self.settings_ai_card(cx))
@@ -10213,6 +10714,31 @@ impl LimniumApp {
         .child(self.settings_keys_card())
         .child(self.settings_diagnostics_card(cx))
         .child(Self::settings_about_card(cx))
+    }
+
+    /// Settings → Appearance (#156): follow the OS appearance or override
+    /// it with dark/light. Applies immediately and persists in app prefs.
+    fn settings_appearance_card(&self, cx: &mut Context<Self>) -> Div {
+        let selected = self.prefs.appearance;
+        let mut row = div().flex().flex_wrap().items_center().gap_2();
+        for option in AppearancePref::ALL {
+            row = row.child(Self::toggle_pill(
+                cx,
+                format!("appearance-{}", option.key()),
+                option.label(),
+                option == selected,
+                move |this, _, _, cx| {
+                    this.set_appearance(option);
+                    cx.notify();
+                },
+            ));
+        }
+        Self::panel("APPEARANCE")
+            .child(Self::hint(
+                "Choose System to follow the OS appearance, or override with Dark or Light. Changes apply immediately and persist in app-settings.json."
+                    .to_string(),
+            ))
+            .child(row)
     }
 
     /// Interface-language selector in Settings: switches the whole app at
@@ -10239,12 +10765,30 @@ impl LimniumApp {
                     .items_center()
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+                    .bg(if selected {
+                        dim(theme::accent(), 0.16)
+                    } else {
+                        theme::card()
+                    })
                     .border_1()
-                    .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
-                    .text_color(if selected { FG } else { FG_MUTED })
-                    .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
-                    .focus(|s| s.border_color(ACCENT).text_color(FG))
+                    .border_color(if selected {
+                        dim(theme::accent(), 0.55)
+                    } else {
+                        theme::border()
+                    })
+                    .text_color(if selected {
+                        theme::fg()
+                    } else {
+                        theme::fg_muted()
+                    })
+                    .hover(|s| {
+                        s.bg(if selected {
+                            dim(theme::accent(), 0.2)
+                        } else {
+                            theme::muted()
+                        })
+                    })
+                    .focus(|s| s.border_color(theme::accent()).text_color(theme::fg()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_locale(locale);
                         cx.notify();
@@ -10275,14 +10819,14 @@ impl LimniumApp {
                         div()
                             .text_size(px(10.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG_FAINT)
+                            .text_color(theme::fg_faint())
                             .child(i18n::tr(locale, i18n_keys::SETTINGS_VAULT_PATH)),
                     )
                     .child(
                         div()
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(FG)
+                            .text_color(theme::fg())
                             .child(vault_path.to_string()),
                     ),
             )
@@ -10292,19 +10836,20 @@ impl LimniumApp {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(Self::chip(&settings.encryption_profile, ACCENT))
+                    .child(Self::chip(&settings.encryption_profile, theme::accent()))
                     .child(Self::chip(
                         &i18n::format(
                             locale,
                             i18n_keys::SETTINGS_LOCATOR,
                             &[("class", &settings.locator_class)],
                         ),
-                        FG_MUTED,
+                        theme::fg_muted(),
                     )),
             )
             .child(Self::hint("CLI: limnium status".to_string()))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn settings_schedule_card(settings: &Settings, locale: Locale, cx: &mut Context<Self>) -> Div {
         let current_rpo = settings.schedule.rpo_secs;
         let rpo_text = if current_rpo == 0 {
@@ -10323,7 +10868,7 @@ impl LimniumApp {
                         div()
                             .text_size(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG)
+                            .text_color(theme::fg())
                             .child(format!("RPO {rpo_text}")),
                     )
                     .child(Self::chip(
@@ -10332,7 +10877,7 @@ impl LimniumApp {
                             i18n_keys::SETTINGS_POWER_POLICY,
                             &[("policy", &settings.schedule.power_policy)],
                         ),
-                        ACCENT,
+                        theme::accent(),
                     )),
             );
         let mut choices_row = div().flex().flex_wrap().items_center().gap_2();
@@ -10352,12 +10897,30 @@ impl LimniumApp {
                     .items_center()
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+                    .bg(if selected {
+                        dim(theme::accent(), 0.16)
+                    } else {
+                        theme::card()
+                    })
                     .border_1()
-                    .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
-                    .text_color(if selected { FG } else { FG_MUTED })
-                    .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
-                    .focus(|s| s.border_color(ACCENT).text_color(FG))
+                    .border_color(if selected {
+                        dim(theme::accent(), 0.55)
+                    } else {
+                        theme::border()
+                    })
+                    .text_color(if selected {
+                        theme::fg()
+                    } else {
+                        theme::fg_muted()
+                    })
+                    .hover(|s| {
+                        s.bg(if selected {
+                            dim(theme::accent(), 0.2)
+                        } else {
+                            theme::muted()
+                        })
+                    })
+                    .focus(|s| s.border_color(theme::accent()).text_color(theme::fg()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let outcome = this.client.set_rpo(secs);
                         this.toast = Some(
@@ -10380,7 +10943,7 @@ impl LimniumApp {
                     i18n_keys::SETTINGS_CUSTOM_RPO,
                     &[("rpo", &rpo_text)],
                 ),
-                WARN,
+                theme::warn(),
             ));
         }
         card.child(Self::hint(format!(
@@ -10401,7 +10964,7 @@ impl LimniumApp {
             card = card.child(
                 div()
                     .text_size(px(13.))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(self.text(i18n_keys::SETTINGS_NO_SOURCES)),
             );
         }
@@ -10416,15 +10979,15 @@ impl LimniumApp {
                     .rounded_lg()
                     .px_4()
                     .py_3()
-                    .bg(dim(BG, 0.4))
+                    .bg(dim(theme::bg(), 0.4))
                     .border_1()
-                    .border_color(BORDER)
+                    .border_color(theme::border())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(glyph(Glyph::Folder, ACCENT, 15.))
+                            .child(glyph(Glyph::Folder, theme::accent(), 15.))
                             .child(
                                 div()
                                     .flex()
@@ -10434,16 +10997,19 @@ impl LimniumApp {
                                         div()
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(FG)
+                                            .text_color(theme::fg())
                                             .child(source.path.clone()),
                                     )
-                                    .child(div().text_size(px(10.5)).text_color(FG_FAINT).child(
-                                        i18n::format(
-                                            locale,
-                                            i18n_keys::SETTINGS_TAG,
-                                            &[("tag", &source.tag)],
-                                        ),
-                                    )),
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme::fg_faint())
+                                            .child(i18n::format(
+                                                locale,
+                                                i18n_keys::SETTINGS_TAG,
+                                                &[("tag", &source.tag)],
+                                            )),
+                                    ),
                             ),
                     )
                     .child(
@@ -10460,15 +11026,19 @@ impl LimniumApp {
                             .items_center()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(FG_MUTED)
+                            .text_color(theme::fg_muted())
                             .border_1()
-                            .border_color(BORDER_HI)
+                            .border_color(theme::border_hi())
                             .hover(|s| {
-                                s.bg(dim(DANGER, 0.14))
-                                    .text_color(DANGER)
-                                    .border_color(dim(DANGER, 0.45))
+                                s.bg(dim(theme::danger(), 0.14))
+                                    .text_color(theme::danger())
+                                    .border_color(dim(theme::danger(), 0.45))
                             })
-                            .focus(|s| s.bg(dim(ACCENT, 0.14)).text_color(FG).border_color(ACCENT))
+                            .focus(|s| {
+                                s.bg(dim(theme::accent(), 0.14))
+                                    .text_color(theme::fg())
+                                    .border_color(theme::accent())
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let outcome = this.client.remove_source(&path);
                                 this.toast = Some(
@@ -10502,15 +11072,15 @@ impl LimniumApp {
             .px_3()
             .py(px(8.))
             .text_size(px(12.5))
-            .bg(BG)
+            .bg(theme::bg())
             .border_1()
-            .border_color(BORDER_HI)
+            .border_color(theme::border_hi())
             .text_color(if self.source_input.is_empty() {
-                FG_FAINT
+                theme::fg_faint()
             } else {
-                FG
+                theme::fg()
             })
-            .focus(|s| s.border_color(ACCENT))
+            .focus(|s| s.border_color(theme::accent()))
             .on_click(cx.listener(move |_this, _, window, cx| {
                 window.focus(&focus_click);
                 cx.notify();
@@ -10526,8 +11096,8 @@ impl LimniumApp {
                 cx,
                 "source-add",
                 self.text(i18n_keys::ACTION_ADD),
-                ACCENT,
-                BG,
+                theme::accent(),
+                theme::bg(),
                 |this, _, _, cx| {
                     this.submit_source();
                     cx.notify();
@@ -10537,8 +11107,8 @@ impl LimniumApp {
                 cx,
                 "source-pick",
                 self.text(i18n_keys::ACTION_CHOOSE_FOLDER),
-                MUTED,
-                FG,
+                theme::muted(),
+                theme::fg(),
                 |this, _, _, cx| {
                     Self::pick_source_folder(cx, this.locale);
                 },
@@ -10564,14 +11134,22 @@ impl LimniumApp {
                     .gap_3()
                     .child(glyph(
                         Glyph::Clock,
-                        if configured { ACCENT } else { FG_FAINT },
+                        if configured {
+                            theme::accent()
+                        } else {
+                            theme::fg_faint()
+                        },
                         16.,
                     ))
                     .child(
                         div()
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if configured { FG } else { FG_MUTED })
+                            .text_color(if configured {
+                                theme::fg()
+                            } else {
+                                theme::fg_muted()
+                            })
                             .child(retention.to_string()),
                     ),
             )
@@ -10586,7 +11164,7 @@ impl LimniumApp {
             card = card.child(
                 div()
                     .text_size(px(13.))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(i18n::tr(locale, i18n_keys::SETTINGS_NO_PROVIDERS)),
             );
         }
@@ -10599,9 +11177,9 @@ impl LimniumApp {
                     .rounded_lg()
                     .px_4()
                     .py(px(9.))
-                    .bg(dim(BG, 0.4))
+                    .bg(dim(theme::bg(), 0.4))
                     .border_1()
-                    .border_color(BORDER)
+                    .border_color(theme::border())
                     .text_size(px(13.))
                     .child(
                         div()
@@ -10612,7 +11190,7 @@ impl LimniumApp {
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(FG)
+                                    .text_color(theme::fg())
                                     .child(row.provider.clone()),
                             )
                             .child(Self::chip(&row.tier, tier_color(&row.tier))),
@@ -10622,11 +11200,15 @@ impl LimniumApp {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(div().text_color(FG_MUTED).child(fmt_bytes(row.bytes)))
+                            .child(
+                                div()
+                                    .text_color(theme::fg_muted())
+                                    .child(fmt_bytes(row.bytes)),
+                            )
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(FG)
+                                    .text_color(theme::fg())
                                     .child(format!("${:.2}/mo", row.month_cost_usd)),
                             ),
                     ),
@@ -10640,20 +11222,20 @@ impl LimniumApp {
                 .rounded_lg()
                 .px_4()
                 .py_3()
-                .bg(dim(ACCENT, 0.07))
+                .bg(dim(theme::accent(), 0.07))
                 .border_1()
-                .border_color(dim(ACCENT, 0.22))
+                .border_color(dim(theme::accent(), 0.22))
                 .child(
                     div()
                         .text_size(px(12.))
-                        .text_color(FG_MUTED)
+                        .text_color(theme::fg_muted())
                         .child(i18n::tr(locale, i18n_keys::SETTINGS_PROJECTED_MONTH)),
                 )
                 .child(
                     div()
                         .text_size(px(16.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(FG)
+                        .text_color(theme::fg())
                         .child(format!("${:.2}/mo", settings.projected_month_usd)),
                 ),
         )
@@ -10695,11 +11277,19 @@ impl LimniumApp {
             .px_3()
             .py(px(7.))
             .text_size(px(12.))
-            .bg(BG)
+            .bg(theme::bg())
             .border_1()
-            .border_color(if active { ACCENT } else { BORDER_HI })
-            .text_color(if value.is_empty() { FG_FAINT } else { FG })
-            .focus(|s| s.border_color(ACCENT))
+            .border_color(if active {
+                theme::accent()
+            } else {
+                theme::border_hi()
+            })
+            .text_color(if value.is_empty() {
+                theme::fg_faint()
+            } else {
+                theme::fg()
+            })
+            .focus(|s| s.border_color(theme::accent()))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.provider_active_field = field;
                 window.focus(&focus_click);
@@ -10717,7 +11307,7 @@ impl LimniumApp {
                 div()
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(FG_FAINT)
+                    .text_color(theme::fg_faint())
                     .child(label.to_string()),
             )
             .child(input)
@@ -10819,11 +11409,18 @@ impl LimniumApp {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(dot(if schedule_enabled { OK } else { FG_MUTED }, 8.))
+            .child(dot(
+                if schedule_enabled {
+                    theme::ok()
+                } else {
+                    theme::fg_muted()
+                },
+                8.,
+            ))
             .child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(FG_SOFT)
+                    .text_color(theme::fg_soft())
                     .child(schedule_line),
             );
         let all_ids: Vec<String> = view
@@ -10837,8 +11434,8 @@ impl LimniumApp {
             cx,
             "provider-sync-all",
             "Sync all now",
-            ACCENT,
-            BG,
+            theme::accent(),
+            theme::bg(),
             move |this, _, _, cx| {
                 let outcome =
                     this.client
@@ -10855,8 +11452,8 @@ impl LimniumApp {
             cx,
             "provider-dry-run-all",
             "Dry run all",
-            MUTED,
-            FG,
+            theme::muted(),
+            theme::fg(),
             move |this, _, _, cx| {
                 let outcome = this
                     .client
@@ -10873,8 +11470,8 @@ impl LimniumApp {
                 cx,
                 "provider-schedule-off",
                 "Disable schedule",
-                MUTED,
-                FG,
+                theme::muted(),
+                theme::fg(),
                 |this, _, _, cx| {
                     let update = CloudSyncScheduleUpdate::default();
                     let outcome = this.client.set_cloud_sync_schedule(&update);
@@ -10895,7 +11492,7 @@ impl LimniumApp {
             card = card.child(
                 div()
                     .text_size(px(13.))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child("no providers configured — add one below"),
             );
         }
@@ -10941,8 +11538,8 @@ impl LimniumApp {
                     cx,
                     SharedString::from(format!("provider-edit-{edit_id}")),
                     "Edit",
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     move |this, _, _, cx| {
                         this.provider_form = ProviderForm::from_endpoint(&endpoint);
                         this.provider_editing = true;
@@ -10957,8 +11554,8 @@ impl LimniumApp {
                     cx,
                     SharedString::from(format!("provider-test-{test_id}")),
                     "Test",
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     move |this, _, _, cx| {
                         let outcome = this.client.test_provider(&test_id, false);
                         this.toast = Some(
@@ -10975,8 +11572,8 @@ impl LimniumApp {
                     cx,
                     SharedString::from(format!("provider-probe-{probe_id}")),
                     "Test + write probe",
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     move |this, _, _, cx| {
                         let outcome = this.client.test_provider(&probe_id, true);
                         this.toast = Some(
@@ -10993,8 +11590,8 @@ impl LimniumApp {
                     cx,
                     SharedString::from(format!("provider-bootstrap-{bootstrap_id}")),
                     "Bootstrap",
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     move |this, _, _, cx| {
                         let outcome = this.client.bootstrap_provider(&bootstrap_id, true);
                         this.toast = Some(
@@ -11011,8 +11608,8 @@ impl LimniumApp {
                     cx,
                     SharedString::from(format!("provider-sync-{sync_id}")),
                     "Sync now",
-                    ACCENT,
-                    BG,
+                    theme::accent(),
+                    theme::bg(),
                     move |this, _, _, cx| {
                         let outcome = this.client.cloud_sync(
                             false,
@@ -11035,8 +11632,8 @@ impl LimniumApp {
                     cx,
                     SharedString::from(format!("provider-schedule-{schedule_id}")),
                     if scheduled { "Unschedule" } else { "Schedule" },
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     move |this, _, _, cx| {
                         let mut update = if scheduled {
                             let mut base = schedule_existing
@@ -11087,8 +11684,8 @@ impl LimniumApp {
                     cx,
                     SharedString::from(format!("provider-remove-{remove_id}")),
                     "Remove",
-                    DANGER,
-                    FG,
+                    theme::danger(),
+                    theme::fg(),
                     move |this, _, _, cx| {
                         let outcome = this.client.remove_provider(&remove_id);
                         this.toast = Some(
@@ -11110,9 +11707,9 @@ impl LimniumApp {
                     .rounded_lg()
                     .px_4()
                     .py_3()
-                    .bg(dim(BG, 0.4))
+                    .bg(dim(theme::bg(), 0.4))
                     .border_1()
-                    .border_color(BORDER)
+                    .border_color(theme::border())
                     .child(
                         div()
                             .flex()
@@ -11122,16 +11719,21 @@ impl LimniumApp {
                                 div()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(FG)
+                                    .text_color(theme::fg())
                                     .child(id.clone()),
                             )
-                            .child(Self::chip(&entry.kind, ACCENT))
-                            .child(div().text_size(px(11.5)).text_color(FG_MUTED).child(meta)),
+                            .child(Self::chip(&entry.kind, theme::accent()))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::fg_muted())
+                                    .child(meta),
+                            ),
                     )
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(FG_FAINT)
+                            .text_color(theme::fg_faint())
                             .child(stats_line),
                     )
                     .child(buttons),
@@ -11161,12 +11763,30 @@ impl LimniumApp {
                     .items_center()
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+                    .bg(if selected {
+                        dim(theme::accent(), 0.16)
+                    } else {
+                        theme::card()
+                    })
                     .border_1()
-                    .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
-                    .text_color(if selected { FG } else { FG_MUTED })
-                    .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
-                    .focus(|s| s.border_color(ACCENT).text_color(FG))
+                    .border_color(if selected {
+                        dim(theme::accent(), 0.55)
+                    } else {
+                        theme::border()
+                    })
+                    .text_color(if selected {
+                        theme::fg()
+                    } else {
+                        theme::fg_muted()
+                    })
+                    .hover(|s| {
+                        s.bg(if selected {
+                            dim(theme::accent(), 0.2)
+                        } else {
+                            theme::muted()
+                        })
+                    })
+                    .focus(|s| s.border_color(theme::accent()).text_color(theme::fg()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.provider_form.kind = kind;
                         cx.notify();
@@ -11437,8 +12057,8 @@ impl LimniumApp {
                     cx,
                     "provider-sftp-agent",
                     agent_label,
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |this, _, _, cx| {
                         this.provider_form.sftp_agent = !this.provider_form.sftp_agent;
                         cx.notify();
@@ -11522,8 +12142,8 @@ impl LimniumApp {
                     cx,
                     "provider-smb-require-signing",
                     signing_label,
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |this, _, _, cx| {
                         this.provider_form.smb_require_signing =
                             !this.provider_form.smb_require_signing;
@@ -11539,8 +12159,8 @@ impl LimniumApp {
                     cx,
                     "provider-smb-require-encryption",
                     encryption_label,
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |this, _, _, cx| {
                         this.provider_form.smb_require_encryption =
                             !this.provider_form.smb_require_encryption;
@@ -11652,12 +12272,30 @@ impl LimniumApp {
                     .items_center()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .bg(if selected { dim(ACCENT, 0.16) } else { CARD })
+                    .bg(if selected {
+                        dim(theme::accent(), 0.16)
+                    } else {
+                        theme::card()
+                    })
                     .border_1()
-                    .border_color(if selected { dim(ACCENT, 0.55) } else { BORDER })
-                    .text_color(if selected { FG } else { FG_MUTED })
-                    .hover(|s| s.bg(if selected { dim(ACCENT, 0.2) } else { MUTED }))
-                    .focus(|s| s.border_color(ACCENT).text_color(FG))
+                    .border_color(if selected {
+                        dim(theme::accent(), 0.55)
+                    } else {
+                        theme::border()
+                    })
+                    .text_color(if selected {
+                        theme::fg()
+                    } else {
+                        theme::fg_muted()
+                    })
+                    .hover(|s| {
+                        s.bg(if selected {
+                            dim(theme::accent(), 0.2)
+                        } else {
+                            theme::muted()
+                        })
+                    })
+                    .focus(|s| s.border_color(theme::accent()).text_color(theme::fg()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.provider_form.storage_class.clone_from(&stored);
                         cx.notify();
@@ -11674,8 +12312,8 @@ impl LimniumApp {
             cx,
             "provider-allow-archive",
             allow_label,
-            MUTED,
-            FG,
+            theme::muted(),
+            theme::fg(),
             |this, _, _, cx| {
                 this.provider_form.allow_archive = !this.provider_form.allow_archive;
                 cx.notify();
@@ -11693,8 +12331,8 @@ impl LimniumApp {
             } else {
                 "Add provider"
             },
-            ACCENT,
-            BG,
+            theme::accent(),
+            theme::bg(),
             |this, _, _, cx| {
                 this.submit_provider();
                 cx.notify();
@@ -11704,8 +12342,8 @@ impl LimniumApp {
             cx,
             "provider-form-clear",
             "Clear",
-            MUTED,
-            FG,
+            theme::muted(),
+            theme::fg(),
             |this, _, _, cx| {
                 this.provider_form = ProviderForm::default();
                 this.provider_editing = false;
@@ -11743,7 +12381,7 @@ impl LimniumApp {
             .py_4()
             .bg(card_bg())
             .border_1()
-            .border_color(BORDER)
+            .border_color(theme::border())
             .shadow_sm()
             .child(Self::section_label("STARTUP & WINDOW"))
             .child(
@@ -11833,24 +12471,24 @@ impl LimniumApp {
                         cx,
                         "about-website",
                         "Open website",
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         |_, _, _, cx| cx.open_url("https://www.limnium.org"),
                     ))
                     .child(Self::button(
                         cx,
                         "about-docs",
                         "Documentation",
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         |_, _, _, cx| cx.open_url("https://www.limnium.org/docs/"),
                     ))
                     .child(Self::button(
                         cx,
                         "about-releases",
                         "Releases",
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         |_, _, _, cx| cx.open_url("https://github.com/limnium/limnium/releases"),
                     )),
             )
@@ -11858,9 +12496,9 @@ impl LimniumApp {
 
     fn settings_daemon_card(settings: &Settings, offline: bool, locale: Locale) -> Div {
         let (tone, label) = if offline {
-            (WARN, "sample data — daemon offline")
+            (theme::warn(), "sample data — daemon offline")
         } else {
-            (OK, "connected · live via limniumd IPC")
+            (theme::ok(), "connected · live via limniumd IPC")
         };
         Self::panel(i18n::tr(locale, i18n_keys::SETTINGS_DAEMON))
             .flex_1()
@@ -11874,7 +12512,7 @@ impl LimniumApp {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(FG)
+                            .text_color(theme::fg())
                             .child(label),
                     ),
             )
@@ -11950,17 +12588,17 @@ impl LimniumApp {
         let online = !self.client.offline();
         let (tone, state_line) = if online {
             (
-                OK,
+                theme::ok(),
                 format!("limniumd running · service {}", status.summary()),
             )
         } else if status.installed {
             (
-                WARN,
+                theme::warn(),
                 format!("limniumd not reachable · service {}", status.summary()),
             )
         } else {
             (
-                WARN,
+                theme::warn(),
                 "limniumd not running · background service not installed".to_string(),
             )
         };
@@ -11975,7 +12613,7 @@ impl LimniumApp {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(FG)
+                            .text_color(theme::fg())
                             .child(state_line),
                     ),
             )
@@ -11988,8 +12626,8 @@ impl LimniumApp {
             cx,
             "service-install",
             "Install & start background service",
-            ACCENT,
-            BG,
+            theme::accent(),
+            theme::bg(),
             |this, _, _, cx| this.install_daemon_service(cx),
         ));
         if status.installed {
@@ -11997,8 +12635,8 @@ impl LimniumApp {
                 cx,
                 "service-remove",
                 "Stop & remove service",
-                MUTED,
-                FG,
+                theme::muted(),
+                theme::fg(),
                 |this, _, _, cx| this.remove_daemon_service(cx),
             ));
         }
@@ -12006,8 +12644,8 @@ impl LimniumApp {
             cx,
             "service-refresh",
             "Refresh",
-            MUTED,
-            FG,
+            theme::muted(),
+            theme::fg(),
             |this, _, _, cx| {
                 this.refresh_service_status();
                 cx.notify();
@@ -12131,9 +12769,9 @@ impl LimniumApp {
 
         let status = updater::runtime_status();
         let (chip_label, chip_color) = match &status {
-            RuntimeStatus::Active(_) => ("Sparkle 2 runtime active", OK),
-            RuntimeStatus::Failed(_) => ("Sparkle runtime failed", WARN),
-            RuntimeStatus::Unavailable => ("releases-page fallback", FG_MUTED),
+            RuntimeStatus::Active(_) => ("Sparkle 2 runtime active", theme::ok()),
+            RuntimeStatus::Failed(_) => ("Sparkle runtime failed", theme::warn()),
+            RuntimeStatus::Unavailable => ("releases-page fallback", theme::fg_muted()),
         };
         let mut card = Self::panel("Updates").child(
             div()
@@ -12149,8 +12787,8 @@ impl LimniumApp {
             cx,
             "updates-check-now",
             "Check for Updates…",
-            ACCENT,
-            BG,
+            theme::accent(),
+            theme::bg(),
             |this, _, _, cx| {
                 updater::check_now(cx);
                 this.toast = Some("Checking for updates…".into());
@@ -12187,7 +12825,7 @@ impl LimniumApp {
                                 } else {
                                     "automatic weekly checks: off"
                                 },
-                                if enabled { OK } else { FG_MUTED },
+                                if enabled { theme::ok() } else { theme::fg_muted() },
                             ))
                             .child(Self::button(
                                 cx,
@@ -12197,8 +12835,8 @@ impl LimniumApp {
                                 } else {
                                     "Enable Automatic Checks"
                                 },
-                                MUTED,
-                                FG,
+                                theme::muted(),
+                                theme::fg(),
                                 |this, _, _, cx| {
                                     let next = !updater::automatic_checks_enabled().unwrap_or(false);
                                     match updater::set_automatic_checks(next) {
@@ -12265,7 +12903,7 @@ impl LimniumApp {
                         } else {
                             "native notifications: off"
                         },
-                        if enabled { OK } else { FG_MUTED },
+                        if enabled { theme::ok() } else { theme::fg_muted() },
                     ))
                     .child(Self::button(
                         cx,
@@ -12275,8 +12913,8 @@ impl LimniumApp {
                         } else {
                             "Enable Native Notifications"
                         },
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         |this, _, _, cx| {
                             let next = !this.prefs.native_notifications;
                             this.prefs.native_notifications = next;
@@ -12306,8 +12944,8 @@ impl LimniumApp {
                         cx,
                         "native-notifications-test",
                         "Send Test Notification",
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         |this, _, _, cx| {
                             let message = match crate::notify::post(
                                 "Limnium",
@@ -12338,7 +12976,7 @@ impl LimniumApp {
             }
             RuntimeStatus::Failed(error) => {
                 row = row
-                    .child(Self::chip("native notifications unavailable", FG_MUTED))
+                    .child(Self::chip("native notifications unavailable", theme::fg_muted()))
                     .child(Self::hint(format!(
                         "The notification runtime is present but not usable ({error}). Alerts stay in the in-app history below and are delivered by webhooks."
                     )));
@@ -12349,12 +12987,15 @@ impl LimniumApp {
                 } else if cfg!(target_os = "linux") {
                     "Native notifications need a freedesktop.org notification server (org.freedesktop.Notifications) on the D-Bus session bus; this session has none. Alerts stay in the in-app history below and are delivered by webhooks."
                 } else if cfg!(target_os = "windows") {
-                    "Native notifications use the notification-area balloon and need the Windows notification area (Explorer shell) with the tray enabled; this session has none. Alerts stay in the in-app history below and are delivered by webhooks."
+                    "Native notifications post a Windows toast (falling back to a notification-area balloon) and need the Windows notification area (Explorer shell), with the tray enabled for the balloon fallback; this session has none. Alerts stay in the in-app history below and are delivered by webhooks."
                 } else {
                     "Native OS notifications are not available on this platform; alerts stay in the in-app history below and are delivered by webhooks."
                 };
                 row = row
-                    .child(Self::chip("native notifications unavailable", FG_MUTED))
+                    .child(Self::chip(
+                        "native notifications unavailable",
+                        theme::fg_muted(),
+                    ))
                     .child(Self::hint(hint.to_string()));
             }
         }
@@ -12382,7 +13023,14 @@ impl LimniumApp {
                     .flex_wrap()
                     .items_center()
                     .gap_3()
-                    .child(Self::chip(&chip, if enabled { OK } else { FG_MUTED }))
+                    .child(Self::chip(
+                        &chip,
+                        if enabled {
+                            theme::ok()
+                        } else {
+                            theme::fg_muted()
+                        },
+                    ))
                     .child(Self::button(
                         cx,
                         "menu-bar-status-toggle",
@@ -12391,8 +13039,8 @@ impl LimniumApp {
                         } else {
                             format!("Enable {kind_title}")
                         },
-                        MUTED,
-                        FG,
+                        theme::muted(),
+                        theme::fg(),
                         move |this, _, _, cx| {
                             let next = !this.prefs.menu_bar_status;
                             let message = match statusbar::set_enabled(next) {
@@ -12427,7 +13075,7 @@ impl LimniumApp {
             }
             RuntimeStatus::Failed(error) => {
                 row = row
-                    .child(Self::chip(&format!("{kind} unavailable"), FG_MUTED))
+                    .child(Self::chip(&format!("{kind} unavailable"), theme::fg_muted()))
                     .child(Self::hint(format!(
                         "The {kind} runtime is present but not usable ({error}). The in-app status bar and `limnium schedule --pause`/`--resume` stay available."
                     )));
@@ -12455,7 +13103,7 @@ impl LimniumApp {
                     )
                 };
                 row = row
-                    .child(Self::chip(chip, FG_MUTED))
+                    .child(Self::chip(chip, theme::fg_muted()))
                     .child(Self::hint(hint));
             }
         }
@@ -12467,9 +13115,11 @@ impl LimniumApp {
         let offline = self.client.offline();
         let status = AiConfigStatus::from_view(self.ai_config_view.as_ref(), offline);
         let tone = match status {
-            AiConfigStatus::Configured => OK,
-            AiConfigStatus::NotConfigured => FG_MUTED,
-            AiConfigStatus::Invalid | AiConfigStatus::Offline | AiConfigStatus::Unavailable => WARN,
+            AiConfigStatus::Configured => theme::ok(),
+            AiConfigStatus::NotConfigured => theme::fg_muted(),
+            AiConfigStatus::Invalid | AiConfigStatus::Offline | AiConfigStatus::Unavailable => {
+                theme::warn()
+            }
         };
         let mut card = Self::panel("AI assistant");
         card = card.child(Self::hint(
@@ -12491,7 +13141,7 @@ impl LimniumApp {
                 card = card.child(
                     div()
                         .text_size(px(12.))
-                        .text_color(WARN)
+                        .text_color(theme::warn())
                         .child(format!("not valid yet: {error}")),
                 );
             }
@@ -12552,8 +13202,8 @@ impl LimniumApp {
                             cx,
                             "ai-config-save",
                             "Save AI settings",
-                            ACCENT,
-                            BG,
+                            theme::accent(),
+                            theme::bg(),
                             |this, _, _, cx| {
                                 this.submit_ai_config();
                                 cx.notify();
@@ -12563,8 +13213,8 @@ impl LimniumApp {
                             cx,
                             "ai-config-test-dry",
                             "Test · dry run",
-                            MUTED,
-                            FG,
+                            theme::muted(),
+                            theme::fg(),
                             |this, _, _, cx| {
                                 this.run_ai_test(true);
                                 cx.notify();
@@ -12574,8 +13224,8 @@ impl LimniumApp {
                             cx,
                             "ai-config-test-live",
                             "Test connection",
-                            MUTED,
-                            FG,
+                            theme::muted(),
+                            theme::fg(),
                             |this, _, _, cx| {
                                 this.run_ai_test(false);
                                 cx.notify();
@@ -12587,7 +13237,7 @@ impl LimniumApp {
             card = card.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("AI config failed: {error}")),
             );
         }
@@ -12595,7 +13245,7 @@ impl LimniumApp {
             card = card.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("AI connection test failed: {error}")),
             );
         }
@@ -12621,7 +13271,7 @@ impl LimniumApp {
             .pt_2()
             .mt_2()
             .border_t_1()
-            .border_color(BORDER);
+            .border_color(theme::border());
         section = section.child(Self::section_label("ASK AI — READ-ONLY Q&A"));
         section = section.child(Self::hint(
             "Ask a question about your vault or a folder. Only deterministic metadata summaries (vault status, latest snapshot rows, bounded space-scan summary) are sent — never file contents. The answer is advisory and read-only: nothing is deleted, moved, or changed. Answers are bounded on screen; remember the model can be wrong."
@@ -12661,8 +13311,8 @@ impl LimniumApp {
                     cx,
                     "ai-ask-dry",
                     "Ask AI · dry run",
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |this, _, _, cx| {
                         this.submit_ai_ask(true);
                         cx.notify();
@@ -12672,8 +13322,8 @@ impl LimniumApp {
                     cx,
                     "ai-ask-live",
                     "Ask AI",
-                    ACCENT,
-                    BG,
+                    theme::accent(),
+                    theme::bg(),
                     |this, _, _, cx| {
                         this.submit_ai_ask(false);
                         cx.notify();
@@ -12684,7 +13334,7 @@ impl LimniumApp {
             section = section.child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(DANGER)
+                    .text_color(theme::danger())
                     .child(format!("AI ask failed: {error}")),
             );
         }
@@ -12710,7 +13360,7 @@ impl LimniumApp {
                 .to_string(),
         ));
         card = card.child(Self::hint(
-            "Native notifications post one OS notification per new daemon alert (snapshot success/failure, at-risk RPO, low disk space, audit anomalies, and duplicates found when the duplicates monitor is configured). They stay on this machine; macOS asks for permission the first time, Linux needs a desktop notification daemon, and Windows uses the notification-area balloon."
+            "Native notifications post one OS notification per new daemon alert (snapshot success/failure, at-risk RPO, low disk space, audit anomalies, and duplicates found when the duplicates monitor is configured). They stay on this machine; macOS asks for permission the first time, Linux needs a desktop notification daemon, and Windows posts a native toast with a notification-area balloon fallback."
                 .to_string(),
         ));
         card = card.child(self.native_notifications_row(cx));
@@ -12725,7 +13375,7 @@ impl LimniumApp {
             card = card.child(
                 div()
                     .text_size(px(13.))
-                    .text_color(FG_MUTED)
+                    .text_color(theme::fg_muted())
                     .child(i18n::tr(locale, i18n_keys::SETTINGS_NO_WEBHOOKS)),
             );
         }
@@ -12750,15 +13400,15 @@ impl LimniumApp {
                     .rounded_lg()
                     .px_4()
                     .py_3()
-                    .bg(dim(BG, 0.4))
+                    .bg(dim(theme::bg(), 0.4))
                     .border_1()
-                    .border_color(BORDER)
+                    .border_color(theme::border())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(glyph(Glyph::Shield, ACCENT, 15.))
+                            .child(glyph(Glyph::Shield, theme::accent(), 15.))
                             .child(
                                 div()
                                     .flex()
@@ -12768,11 +13418,14 @@ impl LimniumApp {
                                         div()
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(FG)
+                                            .text_color(theme::fg())
                                             .child(webhook.label.clone()),
                                     )
                                     .child(
-                                        div().text_size(px(10.5)).text_color(FG_FAINT).child(meta),
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme::fg_faint())
+                                            .child(meta),
                                     ),
                             ),
                     )
@@ -12790,15 +13443,19 @@ impl LimniumApp {
                             .items_center()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(FG_MUTED)
+                            .text_color(theme::fg_muted())
                             .border_1()
-                            .border_color(BORDER_HI)
+                            .border_color(theme::border_hi())
                             .hover(|s| {
-                                s.bg(dim(DANGER, 0.14))
-                                    .text_color(DANGER)
-                                    .border_color(dim(DANGER, 0.45))
+                                s.bg(dim(theme::danger(), 0.14))
+                                    .text_color(theme::danger())
+                                    .border_color(dim(theme::danger(), 0.45))
                             })
-                            .focus(|s| s.bg(dim(ACCENT, 0.14)).text_color(FG).border_color(ACCENT))
+                            .focus(|s| {
+                                s.bg(dim(theme::accent(), 0.14))
+                                    .text_color(theme::fg())
+                                    .border_color(theme::accent())
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let outcome = this.client.remove_webhook(&url);
                                 this.toast = Some(
@@ -12832,15 +13489,15 @@ impl LimniumApp {
             .px_3()
             .py(px(8.))
             .text_size(px(12.5))
-            .bg(BG)
+            .bg(theme::bg())
             .border_1()
-            .border_color(BORDER_HI)
+            .border_color(theme::border_hi())
             .text_color(if self.webhook_input.is_empty() {
-                FG_FAINT
+                theme::fg_faint()
             } else {
-                FG
+                theme::fg()
             })
-            .focus(|s| s.border_color(ACCENT))
+            .focus(|s| s.border_color(theme::accent()))
             .on_click(cx.listener(move |_this, _, window, cx| {
                 window.focus(&focus_click);
                 cx.notify();
@@ -12857,8 +13514,8 @@ impl LimniumApp {
                     cx,
                     "webhook-add",
                     self.text(i18n_keys::ACTION_ADD_WEBHOOK),
-                    ACCENT,
-                    BG,
+                    theme::accent(),
+                    theme::bg(),
                     |this, _, _, cx| {
                         this.submit_webhook();
                         cx.notify();
@@ -12868,8 +13525,8 @@ impl LimniumApp {
                     cx,
                     "webhook-test",
                     self.text(i18n_keys::ACTION_SEND_TEST_ALERT),
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |this, _, _, cx| {
                         let outcome = this.client.test_notification();
                         this.toast = Some(
@@ -12894,13 +13551,13 @@ impl LimniumApp {
             card = card.child(Self::section_label("RECENT ALERTS"));
             for alert in alerts.iter().rev().take(6) {
                 let tone = match alert.kind {
-                    limnium_core::notify::AlertKind::SnapshotSuccess => OK,
-                    limnium_core::notify::AlertKind::SnapshotFailure => DANGER,
+                    limnium_core::notify::AlertKind::SnapshotSuccess => theme::ok(),
+                    limnium_core::notify::AlertKind::SnapshotFailure => theme::danger(),
                     limnium_core::notify::AlertKind::AtRisk
                     | limnium_core::notify::AlertKind::LowSpace
-                    | limnium_core::notify::AlertKind::DuplicatesFound => WARN,
-                    limnium_core::notify::AlertKind::AuditAnomaly => SIMILAR,
-                    limnium_core::notify::AlertKind::Test => ACCENT,
+                    | limnium_core::notify::AlertKind::DuplicatesFound => theme::warn(),
+                    limnium_core::notify::AlertKind::AuditAnomaly => theme::similar(),
+                    limnium_core::notify::AlertKind::Test => theme::accent(),
                 };
                 card = card.child(
                     div()
@@ -12910,21 +13567,21 @@ impl LimniumApp {
                         .rounded_lg()
                         .px_4()
                         .py_2()
-                        .bg(dim(BG, 0.35))
+                        .bg(dim(theme::bg(), 0.35))
                         .border_1()
-                        .border_color(BORDER)
+                        .border_color(theme::border())
                         .child(Self::chip(alert.kind.title(), tone))
                         .child(
                             div()
                                 .flex_grow()
                                 .text_size(px(12.))
-                                .text_color(FG_SOFT)
+                                .text_color(theme::fg_soft())
                                 .child(alert.message.clone()),
                         )
                         .child(
                             div()
                                 .text_size(px(10.5))
-                                .text_color(FG_FAINT)
+                                .text_color(theme::fg_faint())
                                 .child(limnium_cli::fmtutil::fmt_time(alert.ts_ms)),
                         ),
                 );
@@ -12954,7 +13611,7 @@ impl LimniumApp {
                     } else {
                         "encryption not configured"
                     },
-                    if enabled { OK } else { WARN },
+                    if enabled { theme::ok() } else { theme::warn() },
                 ))
                 .child(Self::hint(format!("{recipients} recipient(s)"))),
         );
@@ -12989,8 +13646,8 @@ impl LimniumApp {
                     cx,
                     "diag-export",
                     self.text(i18n_keys::ACTION_EXPORT_DIAGNOSTICS),
-                    ACCENT,
-                    BG,
+                    theme::accent(),
+                    theme::bg(),
                     |this, _, _, cx| {
                         Self::export_diagnostics(this.vault_dir.clone(), cx);
                     },
@@ -12999,8 +13656,8 @@ impl LimniumApp {
                     cx,
                     "diag-refresh",
                     self.text(i18n_keys::ACTION_REFRESH_LOGS),
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |this, _, _, cx| {
                         this.refresh_diagnostics();
                         this.toast = Some("Diagnostics refreshed".into());
@@ -13011,8 +13668,8 @@ impl LimniumApp {
                     cx,
                     "diag-copy",
                     self.text(i18n_keys::ACTION_COPY_REDACTED_LOGS),
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |this, _, _, cx| {
                         if let Some(bundle) = &this.diag_panel {
                             let text = crate::diagnostics_ui::logs_copy_text(bundle);
@@ -13029,8 +13686,8 @@ impl LimniumApp {
                     cx,
                     "diag-wizard",
                     self.text(i18n_keys::ACTION_SETUP_WIZARD),
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |this, _, _, cx| {
                         reopen_onboarding(&mut this.prefs);
                         let _ = this.prefs.save();
@@ -13042,7 +13699,12 @@ impl LimniumApp {
         card = card.child(Self::hint(crate::quicklook::runtime_status().summary()));
         if let Some(bundle) = self.diag_panel.clone() {
             for line in crate::diagnostics_ui::summary_lines(&bundle) {
-                card = card.child(div().text_size(px(11.5)).text_color(FG_MUTED).child(line));
+                card = card.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme::fg_muted())
+                        .child(line),
+                );
             }
             card = card.child(Self::section_label("RECENT LOGS (REDACTED)"));
             let mut log_box = div()
@@ -13052,16 +13714,16 @@ impl LimniumApp {
                 .gap_1()
                 .rounded_lg()
                 .p_3()
-                .bg(BG)
+                .bg(theme::bg())
                 .border_1()
-                .border_color(BORDER)
+                .border_color(theme::border())
                 .h(px(180.))
                 .overflow_y_scroll();
             if bundle.recent_logs.is_empty() {
                 log_box = log_box.child(
                     div()
                         .text_size(px(11.))
-                        .text_color(FG_FAINT)
+                        .text_color(theme::fg_faint())
                         .child("(no daemon log lines captured)"),
                 );
             } else {
@@ -13069,7 +13731,7 @@ impl LimniumApp {
                     log_box = log_box.child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(FG_SOFT)
+                            .text_color(theme::fg_soft())
                             .child(line.clone()),
                     );
                 }
@@ -13083,16 +13745,16 @@ impl LimniumApp {
                 .gap_1()
                 .rounded_lg()
                 .p_3()
-                .bg(BG)
+                .bg(theme::bg())
                 .border_1()
-                .border_color(BORDER)
+                .border_color(theme::border())
                 .h(px(120.))
                 .overflow_y_scroll();
             if bundle.recent_errors.is_empty() {
                 error_box = error_box.child(
                     div()
                         .text_size(px(11.))
-                        .text_color(FG_FAINT)
+                        .text_color(theme::fg_faint())
                         .child("(no recent errors)"),
                 );
             } else {
@@ -13100,7 +13762,7 @@ impl LimniumApp {
                     error_box = error_box.child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(DANGER)
+                            .text_color(theme::danger())
                             .child(line.clone()),
                     );
                 }
@@ -13110,7 +13772,7 @@ impl LimniumApp {
                 card = card.child(
                     div()
                         .text_size(px(10.5))
-                        .text_color(WARN)
+                        .text_color(theme::warn())
                         .child(format!("warning: {warning}")),
                 );
             }
@@ -13132,7 +13794,7 @@ impl LimniumApp {
                     } else {
                         "crash reporting consent: off"
                     },
-                    if consent { OK } else { FG_MUTED },
+                    if consent { theme::ok() } else { theme::fg_muted() },
                 ))
                 .child(Self::button(
                     cx,
@@ -13142,8 +13804,8 @@ impl LimniumApp {
                     } else {
                         "Give Consent"
                     },
-                    MUTED,
-                    FG,
+                    theme::muted(),
+                    theme::fg(),
                     |this, _, _, cx| {
                         this.prefs.crash_reports_consent = !this.prefs.crash_reports_consent;
                         match this.prefs.save() {
@@ -13292,13 +13954,13 @@ impl LimniumApp {
                                 div()
                                     .text_size(px(26.))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(FG)
+                                    .text_color(theme::fg())
                                     .child(title.to_string()),
                             )
                             .child(
                                 div()
                                     .text_size(px(13.))
-                                    .text_color(FG_MUTED)
+                                    .text_color(theme::fg_muted())
                                     .truncate()
                                     .child(subtitle.to_string()),
                             ),
@@ -13318,13 +13980,13 @@ impl LimniumApp {
                                     .py(px(5.))
                                     .bg(card_bg())
                                     .border_1()
-                                    .border_color(BORDER)
+                                    .border_color(theme::border())
                                     .child(dot(dot_color, 7.))
                                     .child(
                                         div()
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(FG_SOFT)
+                                            .text_color(theme::fg_soft())
                                             .child(state_label.to_string()),
                                     ),
                             )
@@ -13335,9 +13997,9 @@ impl LimniumApp {
                                     .py(px(5.))
                                     .bg(card_bg())
                                     .border_1()
-                                    .border_color(BORDER)
+                                    .border_color(theme::border())
                                     .text_size(px(11.))
-                                    .text_color(FG_FAINT)
+                                    .text_color(theme::fg_faint())
                                     .child(if self.client.offline() {
                                         self.text(i18n_keys::APP_SAMPLE_DATA)
                                     } else {
@@ -13352,7 +14014,22 @@ impl LimniumApp {
 
 impl Render for LimniumApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.window_handle = Some(window.window_handle());
+        let window_handle = window.window_handle();
+        self.window_handle = Some(window_handle);
+        // Observe OS appearance changes on the current window so System
+        // mode follows macOS/Windows/Linux live (#156). Re-subscribe when
+        // the window is reopened under a new handle.
+        if self.appearance_window != Some(window_handle) {
+            self.appearance_window = Some(window_handle);
+            self.appearance_subscription =
+                Some(cx.observe_window_appearance(window, |this, window, cx| {
+                    this.os_appearance = window.appearance();
+                    theme::apply(this.prefs.appearance, this.os_appearance);
+                    cx.notify();
+                }));
+        }
+        self.os_appearance = window.appearance();
+        theme::apply(self.prefs.appearance, self.os_appearance);
         // The shell root is the keyboard-focus fallback: make sure some
         // live element owns focus so app shortcuts always dispatch.
         if window.focused(cx).is_none() {
@@ -13377,7 +14054,7 @@ impl Render for LimniumApp {
             .flex()
             .size_full()
             .bg(backdrop())
-            .text_color(FG)
+            .text_color(theme::fg())
             .child(self.render_sidebar(cx))
             .child(
                 div()
@@ -13460,20 +14137,20 @@ fn outcome_message(outcome: Option<Outcome>, offline: &str) -> String {
 
 fn source_color(source: &str) -> Rgba {
     match source {
-        "macA" | "this-mac" => ACCENT,
-        "macB-recovered" => DANGER,
-        "icloud-now" => OK,
-        "tm-macA" => PALETTE[2],
-        _ => FG_MUTED,
+        "macA" | "this-mac" => theme::accent(),
+        "macB-recovered" => theme::danger(),
+        "icloud-now" => theme::ok(),
+        "tm-macA" => theme::palette(2),
+        _ => theme::fg_muted(),
     }
 }
 
 fn tier_color(tier: &str) -> Rgba {
     match tier {
-        "hot" => OK,
-        "warm" => ACCENT,
-        "cold" | "archive" => WARN,
-        _ => FG_MUTED,
+        "hot" => theme::ok(),
+        "warm" => theme::accent(),
+        "cold" | "archive" => theme::warn(),
+        _ => theme::fg_muted(),
     }
 }
 
@@ -13502,7 +14179,7 @@ fn lake_ripples() -> Div {
                         b.move_to(point(px(cx - r), px(cy)));
                         b.arc_to(rad, px(0.0), false, true, point(px(cx + r), px(cy)));
                         if let Ok(path) = b.build() {
-                            window.paint_path(path, dim(ACCENT, alpha));
+                            window.paint_path(path, dim(theme::accent(), alpha));
                         }
                     }
                 },
@@ -13521,18 +14198,18 @@ fn empty_state(icon: Glyph, title: &str, sub: &str) -> Div {
         .items_center()
         .justify_center()
         .gap_2()
-        .child(glyph(icon, FG_FAINT, 26.))
+        .child(glyph(icon, theme::fg_faint(), 26.))
         .child(
             div()
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(FG_SOFT)
+                .text_color(theme::fg_soft())
                 .child(title.to_string()),
         )
         .child(
             div()
                 .text_size(px(11.5))
-                .text_color(FG_MUTED)
+                .text_color(theme::fg_muted())
                 .child(sub.to_string()),
         )
 }

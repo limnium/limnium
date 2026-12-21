@@ -42,9 +42,12 @@ struct Args {
     identity: Option<std::path::PathBuf>,
 
     /// Launched by the Windows service control manager (the registered
-    /// binPath carries this flag, #55). The daemon loop is identical;
-    /// the flag marks SCM launch so the future SCM handshake (see
-    /// `service.rs`'s documented tradeoff) can key off it.
+    /// binPath carries this flag, #55). On Windows this runs the SCM
+    /// dispatcher handshake (`StartServiceCtrlDispatcher`, #165) so
+    /// `sc query` reports RUNNING; when the process was not started by
+    /// the SCM (for example run by hand from a terminal) the flag is a
+    /// no-op and the ordinary foreground daemon loop runs. Ignored on
+    /// other platforms.
     #[arg(long)]
     service_run: bool,
 
@@ -68,9 +71,7 @@ fn main() -> ExitCode {
                 std::process::exit(2);
             }
         });
-    // The service-run marker changes nothing today (see the arg doc).
-    let _ = args.service_run;
-    let code = daemon::run(&Options {
+    let options = Options {
         vault: vault_dir,
         rpo_override: rpo,
         sources: args.source,
@@ -78,6 +79,21 @@ fn main() -> ExitCode {
         once: args.once,
         multi_host: args.multi_host,
         identity: args.identity,
-    });
+    };
+    // Windows service launches (#165): `--service-run` enters the SCM
+    // dispatcher handshake. `run_service` returns `None` when the
+    // process was not started by the SCM (ERROR_FAILED_SERVICE_CONTROLLER_CONNECT),
+    // in which case the daemon runs in the foreground exactly as before.
+    #[cfg(target_os = "windows")]
+    let code = if args.service_run {
+        limnium_cli::service::run_service(&options).unwrap_or_else(|| daemon::run(&options))
+    } else {
+        daemon::run(&options)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let code = {
+        let _ = args.service_run;
+        daemon::run(&options)
+    };
     ExitCode::from(code.clamp(0, 255) as u8)
 }

@@ -125,11 +125,14 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
   shared `limnium-app/src/notify.rs` flow: macOS posts through its
   embedded notification shim, Linux calls
   `org.freedesktop.Notifications.Notify` over the session D-Bus (needs
-  a desktop notification daemon), and Windows shows a
-  `Shell_NotifyIconW` `NIF_INFO` notification-area balloon (needs the
-  Explorer shell and the tray enabled); all share the Settings → Alerts
-  toggle and test button, and degrade gracefully with the in-app alert
-  history and opt-in webhooks otherwise. The macOS app also offers
+  a desktop notification daemon), and Windows posts a native toast
+  through WinRT (`ToastNotificationManager`, AppUserModelID
+  `com.limnium.Limnium`), falling back to a `Shell_NotifyIconW`
+  `NIF_INFO` notification-area balloon when the toast path fails (needs
+  the Explorer shell; the balloon fallback also needs the tray
+  enabled); all share the Settings → Alerts toggle and test button, and
+  degrade gracefully with the in-app alert history and opt-in webhooks
+  otherwise. The macOS app also offers
   **Quick Look** preview on live-disk rows and live duplicate members
   through the embedded `LimniumQuickLook.dylib` shim (dev builds and
   non-macOS builds toast `Quick Look unavailable`; Finder/Quick Look
@@ -147,10 +150,11 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
   report a deterministic `privilege_hint` for permission-denied paths
   (re-run with `sudo`/Administrator; no escalation is attempted).
   Native notifications need a desktop notification daemon on Linux and
-  the Explorer shell plus enabled tray on Windows; the Windows tray
-  needs an Explorer shell taskbar and the Linux tray needs a
-  StatusNotifierItem host. Webhook alerting accepts both `http://` and
-  `https://` URLs (HTTPS via the in-process pure-Rust TLS client with
+  the Explorer shell on Windows (the balloon fallback additionally
+  needs the tray enabled); the Windows tray needs an Explorer shell
+  taskbar and the Linux tray needs a StatusNotifierItem host. Webhook
+  alerting accepts both `http://` and `https://` URLs (HTTPS via the
+  in-process pure-Rust TLS client with
   OS trust roots). `scripts/package-windows.ps1` builds the optional MSI
   only when WiX `candle.exe`/`light.exe` are on `PATH` (otherwise it
   warns and ships the zip); `scripts/package-linux.sh` builds the
@@ -160,9 +164,13 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
   otherwise; the release workflow downloads it).
 - **Services**: `limnium daemon install|status|uninstall` is the single
   service command across platforms — launchd agent on macOS, systemd
-  user unit on Linux, `sc.exe` service on Windows (the SCM shows a
-  cosmetic start timeout because `limniumd` has no dispatcher
-  handshake). The Linux sample unit is
+  user unit on Linux, `sc.exe` service on Windows. On Windows
+  `limniumd --service-run` hosts the SCM dispatcher handshake
+  (`StartServiceCtrlDispatcherW`), reports `SERVICE_RUNNING` once the
+  vault is open and the named-pipe IPC endpoint is live, and maps
+  `SERVICE_CONTROL_STOP` / `SHUTDOWN` to the same graceful exit as an
+  IPC `Shutdown` request, so `sc query` shows RUNNING
+  (`limnium-cli/src/service.rs`). The Linux sample unit is
   `packaging/linux/limniumd.service`.
 - **Build from source**: the Quickstart below still works on every
   supported platform (`cargo build --release`).

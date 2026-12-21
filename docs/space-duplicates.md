@@ -847,8 +847,8 @@ Behaviour (deterministic; `now_ms` is injectable in core/daemon tests):
 - **Still out of scope (honest remaining gaps for #133/#137):**
   the Windows tray needs an Explorer shell taskbar (Win32
   `Shell_NotifyIconW` + `TrackPopupMenu` in `limnium-app/src/win_tray.rs`,
-  graceful no-op otherwise; native Windows notifications ship as
-  notification-area balloons on that tray, and Linux notifications ship
+  graceful no-op otherwise; native Windows notifications ship as WinRT
+  toasts with notification-area balloon fallback, and Linux notifications ship
   via `org.freedesktop.Notifications` when a notification daemon is
   present), the Linux tray needs a session bus + SNI host (pure-Rust
   `StatusNotifierItem` + `DBusMenu`), the Spotlight importer and
