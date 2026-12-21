@@ -12,8 +12,10 @@
 //!   `org.freedesktop.Notifications.Notify` on the session bus over pure-Rust
 //!   `zbus`; it is active only when a session bus and a notification server
 //!   are present.
-//! * **Windows** — the notification-area balloon (`Shell_NotifyIconW`
-//!   `NIF_INFO` in [`crate::win_tray`]) shown by the running tray runtime;
+//! * **Windows** — a native Windows toast through `WinRT`
+//!   (`ToastNotificationManager` with the `ToastGeneric` template in
+//!   [`crate::win_tray`]), falling back to the notification-area balloon
+//!   (`Shell_NotifyIconW` `NIF_INFO`) shown by the running tray runtime;
 //!   it is active only when the tray runtime is.
 //!
 //! Every entry point degrades to an `Err` when its backend is absent or
@@ -52,7 +54,7 @@ const MAX_NOTIFICATION_BODY_CHARS: usize = 400;
 
 /// Severity of one native notification. Mapped to platform presentation:
 /// the freedesktop urgency hint on Linux (`0` low, `1` normal, `2`
-/// critical) and the balloon icon on Windows (`NIIF_INFO` /
+/// critical) and the Windows balloon fallback icon (`NIIF_INFO` /
 /// `NIIF_WARNING` / `NIIF_ERROR`); macOS ignores it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotifyLevel {
@@ -322,7 +324,8 @@ fn active_summary() -> String {
 
 #[cfg(target_os = "windows")]
 fn active_summary() -> String {
-    "Native notifications active — new daemon alerts show a notification-area balloon".to_string()
+    "Native notifications active — new daemon alerts show a Windows toast (balloon fallback)"
+        .to_string()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -533,13 +536,14 @@ mod imp {
 mod imp {
     use super::NotifyLevel;
 
-    /// Handle to the Windows notification-area balloon backend. The tray
-    /// runtime itself lives in `statusbar`; this unit handle delegates.
+    /// Handle to the Windows notification backend. The tray runtime
+    /// itself lives in `statusbar`; this unit handle delegates (`WinRT`
+    /// toast first, notification-area balloon fallback).
     pub(crate) struct NotifyRuntime;
 
     impl NotifyRuntime {
         pub(crate) fn request_authorization(&self) -> Result<(), String> {
-            // The notification-area balloon has no authorization step.
+            // Toasts and the balloon fallback have no authorization step.
             Ok(())
         }
 
@@ -550,8 +554,8 @@ mod imp {
             identifier: &str,
             level: NotifyLevel,
         ) -> Result<(), String> {
-            // Windows balloons have no stable string identity; each post
-            // replaces any balloon already shown by the tray icon.
+            // Windows notifications have no stable string identity; each
+            // post replaces any balloon already shown by the tray icon.
             let _ = identifier;
             crate::statusbar::notify(title, body, level)
         }

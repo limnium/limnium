@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::theme::AppearancePref;
+
 /// App-local settings. Every field defaults to a safe first-run state:
 /// onboarding not yet handled, no vault override, crash reporting
 /// **off** (no consent, nothing uploaded), and native macOS alert
@@ -43,6 +45,10 @@ pub struct AppPrefs {
     pub launch_at_login: bool,
     /// Hide the Dock icon and run from the menu bar only (#159; macOS).
     pub menu_bar_only: bool,
+    /// Interface appearance preference (#156): follow the OS (`System`,
+    /// the default), or force `Dark` / `Light`. Persists the Settings →
+    /// Appearance choice.
+    pub appearance: AppearancePref,
 }
 
 impl Default for AppPrefs {
@@ -57,6 +63,7 @@ impl Default for AppPrefs {
             menu_bar_status: true,
             launch_at_login: false,
             menu_bar_only: false,
+            appearance: AppearancePref::System,
         }
     }
 }
@@ -150,6 +157,11 @@ mod tests {
             prefs.menu_bar_status,
             "menu-bar extra defaults on when the shim is available"
         );
+        assert_eq!(
+            prefs.appearance,
+            AppearancePref::System,
+            "appearance follows the OS by default"
+        );
     }
 
     #[test]
@@ -167,6 +179,7 @@ mod tests {
             menu_bar_status: false,
             launch_at_login: true,
             menu_bar_only: true,
+            appearance: AppearancePref::Light,
         };
         prefs.save_to(&path).expect("save");
         assert_eq!(AppPrefs::load_from(&path), prefs);
@@ -197,9 +210,22 @@ mod tests {
         assert!(!prefs.native_notifications);
         assert!(!prefs.onboarding_completed);
         assert!(prefs.menu_bar_status, "missing menu_bar_status defaults on");
+        assert_eq!(
+            prefs.appearance,
+            AppearancePref::System,
+            "missing appearance defaults to System"
+        );
         std::fs::write(&path, r#"{"menu_bar_status": false}"#).expect("write");
         let prefs = AppPrefs::load_from(&path);
         assert!(!prefs.menu_bar_status);
+        assert!(prefs.native_notifications, "other fields stay default");
+        std::fs::write(&path, r#"{"appearance": "light"}"#).expect("write");
+        let prefs = AppPrefs::load_from(&path);
+        assert_eq!(prefs.appearance, AppearancePref::Light);
+        assert!(
+            prefs.menu_bar_status,
+            "other fields stay default (menu-bar extra on)"
+        );
         assert!(prefs.native_notifications, "other fields stay default");
         let _ = std::fs::remove_dir_all(&dir);
     }

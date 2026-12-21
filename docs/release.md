@@ -328,9 +328,11 @@ removed for it are:
   shell taskbar is required; without it the tray is a graceful no-op.
 - `notify.rs` dispatches native notifications per platform: the macOS
   `LimniumNotify.dylib` shim, Linux `linux_notify.rs`
-  (`org.freedesktop.Notifications` over `zbus`), and Windows
-  notification-area balloons through the tray runtime; a missing
-  host/server degrades to the explanatory unavailable state.
+  (`org.freedesktop.Notifications` over `zbus`), and Windows native
+  toasts through WinRT (`ToastNotificationManager`, AppUserModelID
+  `com.limnium.Limnium`) with a notification-area balloon fallback
+  through the tray runtime; a missing host/server degrades to the
+  explanatory unavailable state.
 
 Linux build dependencies for GPUI 0.2.2 (Ubuntu 22.04):
 `build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev
@@ -543,9 +545,12 @@ The Windows README (`packaging/windows/README.md.in`) documents:
   `sc.exe create limniumd binPath= "...\limniumd.exe --vault ... --service-run"
   start= auto` and starts it), `limnium.exe daemon status`,
   `limnium.exe daemon uninstall`;
-- the documented SCM caveat: `limniumd` has no
-  `StartServiceCtrlDispatcher` handshake, so `sc query` can report a
-  30 s start timeout (error 1053) while the daemon process runs
+- the SCM dispatcher handshake (#165): `limniumd --service-run` calls
+  `StartServiceCtrlDispatcherW`, registers a control handler, reports
+  `SERVICE_RUNNING` from the daemon's ready hook (vault open, named-pipe
+  IPC endpoint live) so `sc query` shows RUNNING with no 30 s/1053 start
+  timeout, and maps `SERVICE_CONTROL_STOP` / `SERVICE_CONTROL_SHUTDOWN`
+  to the same graceful exit as an IPC `Shutdown` request
   (`limnium-cli/src/service.rs`);
 - `limniumd.exe --once` for Task Scheduler; default vault
   `%USERPROFILE%\.limnium\vault` (`--vault` or `%LIMNIUM_VAULT%`);
@@ -555,11 +560,13 @@ The Windows README (`packaging/windows/README.md.in`) documents:
   tooltip/icon, Open Limnium — restores and foregrounds the window —
   Back Up Now, Pause/Resume, live progress) when the Explorer shell is
   present, graceful no-op otherwise. Native alert notifications use the
-  same tray runtime: a `Shell_NotifyIconW` `NIF_INFO` balloon on the
-  existing icon (needs the Explorer shell and the tray enabled;
-  graceful error otherwise). The app binary is a console-subsystem
-  executable, so the headless `--self-test` / `--help` smoke flags print
-  to stdout.
+  same tray runtime: a WinRT toast (`ToastGeneric` XML from `toast_xml`,
+  AppUserModelID `com.limnium.Limnium`) first, falling back to a
+  `Shell_NotifyIconW` `NIF_INFO` balloon on the existing icon whenever
+  the toast path fails (needs the Explorer shell; the balloon fallback
+  also needs the tray enabled); graceful error otherwise. The app binary
+  is a console-subsystem executable, so the headless `--self-test` /
+  `--help` smoke flags print to stdout.
 
 ### Release workflow integration
 
@@ -660,9 +667,11 @@ The Windows README (`packaging/windows/README.md.in`) documents:
   when the Explorer shell is present, graceful no-op otherwise. `Open`
   restores/foregrounds the app window; menu actions share the same
   `StatusAction` queue as macOS/Linux. Native alert notifications are
-  `Shell_NotifyIconW` `NIF_INFO` balloons on the existing tray icon
-  (`NIIF_INFO`/`NIIF_WARNING`/`NIIF_ERROR` by level); they need the
-  Explorer shell and the tray enabled and fail gracefully otherwise.
+  WinRT toasts (`ToastGeneric` template, AppUserModelID
+  `com.limnium.Limnium`) with a `Shell_NotifyIconW` `NIF_INFO` balloon
+  fallback on the existing tray icon (`NIIF_INFO`/`NIIF_WARNING`/
+  `NIIF_ERROR` by level); they need the Explorer shell, the fallback
+  also needs the tray enabled, and they fail gracefully otherwise.
 - **macOS**: app menu (Check for Updates…, Quit), menu bar, and the
   menu-bar extra (`LimniumStatus.dylib`: status title/menu, Open
   Limnium, Back Up Now, Pause/Resume scheduled snapshots, live progress;
@@ -926,8 +935,9 @@ Sparkle (see `docs/onboarding-alerts-diagnostics.md` §2):
   poll, 200 remembered identities). Dev builds without the dylib show
   "native notifications unavailable"; Linux and Windows dispatch the
   same `notify` API to `linux_notify.rs` (`org.freedesktop.Notifications`
-  over the session D-Bus) and `win_tray.rs` (`Shell_NotifyIconW`
-  `NIF_INFO` balloons). `Settings → Alerts` has the persisted
+  over the session D-Bus) and `win_tray.rs` (WinRT
+  `ToastNotificationManager` toast first, `Shell_NotifyIconW` `NIF_INFO`
+  balloon fallback). `Settings → Alerts` has the persisted
   `native_notifications` toggle (default on) and a test button.
 - **Preflight / self-test**: `release-preflight.sh` fails when
   `LimniumNotify.dylib` is missing (and when non-universal under
@@ -1193,13 +1203,17 @@ Use these instructions when updating it:
   `win_tray.rs` notification-area tray (needs the Explorer shell
   taskbar). Native alert notifications are delivered on all three
   platforms (macOS shim, Linux `org.freedesktop.Notifications` needing a
-  desktop notification daemon, Windows `NIF_INFO` balloon needing the
-  Explorer shell and enabled tray); Quick Look remains macOS-only. The
-  Windows Recycle Bin move-to-Trash (`SHFileOperationW`) has no
-  programmatic undo; explicit `--trash-dir` stays available.
-- The Windows service uses `sc.exe`; `limniumd` has no SCM dispatcher
-  handshake, so `sc query` can show a start timeout (1053) while the
-  daemon runs (documented tradeoff in `limnium-cli/src/service.rs`).
+  desktop notification daemon, Windows WinRT toast with an `NIF_INFO`
+  balloon fallback, both needing the Explorer shell and the fallback
+  additionally needing the tray enabled); Quick Look remains
+  macOS-only. The Windows Recycle Bin move-to-Trash (`SHFileOperationW`)
+  has no programmatic undo; explicit `--trash-dir` stays available.
+- The Windows service uses `sc.exe`; `limniumd --service-run` hosts the
+  SCM dispatcher handshake (`StartServiceCtrlDispatcherW`, #165) and
+  reports `SERVICE_RUNNING` once the vault is open and the named-pipe
+  IPC endpoint is live, so `sc query` shows RUNNING and
+  STOP/SHUTDOWN stop the daemon gracefully
+  (`limnium-cli/src/service.rs`).
 - Linux `.deb` output depends on `dpkg-deb` and `.rpm` output depends on
   `rpmbuild` (each skipped gracefully with a note when absent); the
   Windows MSI depends on WiX `candle.exe`/`light.exe` (skipped gracefully

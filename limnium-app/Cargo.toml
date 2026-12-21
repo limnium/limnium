@@ -25,12 +25,16 @@ fs2.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5"
 
-# Windows notification-area tray (#137): Shell_NotifyIconW, a hidden
-# message window, and TrackPopupMenu through the same `windows` 0.58
-# crate the CLI/daemon use (MIT/Apache-2.0, already in Cargo.lock).
-# Pure Rust bindings; the audited Win32 calls live in `src/win_tray.rs`.
+# Windows notification-area tray (#137) and native toast notifications
+# (#165): Shell_NotifyIconW, a hidden message window, TrackPopupMenu and
+# WinRT `Windows.UI.Notifications` / `Windows.Data.Xml.Dom` through the
+# same `windows` 0.58 crate the CLI/daemon use (MIT/Apache-2.0, already
+# in Cargo.lock). Pure Rust bindings; the audited Win32/WinRT calls live
+# in `src/win_tray.rs`.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
+    "Data_Xml_Dom",
+    "UI_Notifications",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",

@@ -7,14 +7,29 @@
 //! (`TrackPopupMenu`) on right-click with the same entries as the macOS
 //! menu-bar extra and the Linux `StatusNotifierItem` tray. Left-clicking the
 //! icon queues `Open`. Every failure (no Explorer shell, `Shell_NotifyIconW`
-//! error, missing window) degrades to a graceful no-op; the pure model
-//! helpers below are compiled and tested on every platform, while the Win32
-//! service is `cfg(windows)` and lives behind the audited `unsafe` boundary
-//! mirroring `limnium-cli/src/pipe.rs` and `limnium-core/src/trash.rs`.
+//! error, missing window) degrades to a graceful no-op.
+//!
+//! Alert notifications (#165) prefer a native Windows toast through `WinRT`
+//! (`ToastNotificationManager` with the `ToastGeneric` template, attributed
+//! to [`APP_USER_MODEL_ID`]) so they land in Action Center with Focus Assist
+//! and per-app notification settings. When the toast path fails (for example
+//! an unpackaged build with no Start-menu registration), the notification
+//! falls back to the notification-area balloon (`Shell_NotifyIconW`
+//! `NIF_INFO`) on the existing tray icon; when neither is available it is a
+//! graceful no-op.
+//!
+//! The pure model helpers below (including [`toast_xml`]) are compiled and
+//! tested on every platform, while the Win32/`WinRT` service is `cfg(windows)`
+//! and lives behind the audited `unsafe` boundary mirroring
+//! `limnium-cli/src/pipe.rs` and `limnium-core/src/trash.rs`.
 
 use crate::notify::NotifyLevel;
 use crate::statusbar::{StatusDisplay, FLAG_AT_RISK, FLAG_OFFLINE};
 use crate::tray::{menu_entries, MenuEntry, MenuEntryKind};
+
+/// Application User Model ID the Windows toast notifier is created with
+/// (`ToastNotificationManager::CreateToastNotifierWithId`).
+pub const APP_USER_MODEL_ID: &str = "com.limnium.Limnium";
 
 /// Maximum characters kept in the tray tooltip (`NOTIFYICONDATAW::szTip`
 /// holds 128 UTF-16 units including the NUL terminator).
@@ -82,6 +97,35 @@ pub fn copy_wide(text: &str, out: &mut [u16]) -> usize {
         out[len] = 0;
     }
     len
+}
+
+/// Escape `text` for inclusion in XML character data.
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Build the XML payload for one Windows toast notification: the
+/// `ToastGeneric` template with a title line and a body line, both
+/// XML-escaped. Pure so it is unit-tested on every platform; the
+/// `cfg(windows)` toast path hands it to `XmlDocument::LoadXml`.
+#[must_use]
+pub fn toast_xml(title: &str, body: &str) -> String {
+    format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        xml_escape(title),
+        xml_escape(body)
+    )
 }
 
 /// Truncated `(title, body)` for the fixed-size balloon buffers.
@@ -182,7 +226,8 @@ mod service {
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     use std::time::Duration;
 
-    use windows::core::PCWSTR;
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Data::Xml::Dom::XmlDocument;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
@@ -198,14 +243,15 @@ mod service {
         TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
         WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
     };
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
     use crate::notify::NotifyLevel;
     use crate::statusbar::{StatusAction, StatusDisplay};
     use crate::tray::{action_for_menu_id, MenuEntryKind};
 
     use super::{
-        balloon_kind, balloon_text, copy_wide, icon_kind, tooltip_text, visible_menu_entries,
-        BalloonKind, TrayIconKind,
+        balloon_kind, balloon_text, copy_wide, icon_kind, toast_xml, tooltip_text,
+        visible_menu_entries, BalloonKind, TrayIconKind, APP_USER_MODEL_ID,
     };
 
     const TRAY_WINDOW_CLASS: &str = "LimniumTrayWindow";
@@ -343,22 +389,28 @@ mod service {
             post_refresh(self.hwnd)
         }
 
-        /// Queue one notification-area balloon (`NIF_INFO`) and wake the
-        /// tray thread to show it on the existing icon. Fails gracefully
-        /// when the tray icon is disabled or the tray window is gone.
+        /// Post one native notification (#165): a `WinRT` toast first
+        /// (`ToastGeneric`, attributed to [`APP_USER_MODEL_ID`]), falling
+        /// back to a queued notification-area balloon (`NIF_INFO`) on the
+        /// existing tray icon whenever the toast path fails. Fails
+        /// gracefully when the toast fails and the tray icon is disabled or
+        /// the tray window is gone.
         pub(crate) fn notify(
             &self,
             title: &str,
             body: &str,
             level: NotifyLevel,
         ) -> Result<(), String> {
+            let toast_error = match show_toast(title, body) {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
             if !self.shared.enabled.load(Ordering::Relaxed)
                 || !self.shared.icon_added.load(Ordering::Relaxed)
             {
-                return Err(
-                    "the Windows tray icon is not enabled; enable the tray to show notification balloons"
-                        .to_string(),
-                );
+                return Err(format!(
+                    "the Windows tray icon is not enabled and the toast notification failed ({toast_error}); enable the tray to show notification balloons"
+                ));
             }
             let (title, body) = balloon_text(title, body);
             self.shared.push_balloon(Balloon {
@@ -373,6 +425,29 @@ mod service {
         pub(crate) fn take_action(&self) -> Option<StatusAction> {
             self.shared.take_action()
         }
+    }
+
+    /// Show one Windows toast notification through `WinRT` with the
+    /// `ToastGeneric` template. Every failure (`WinRT` unavailable, no
+    /// registration for the `AppUserModelID`, notifications disabled by
+    /// policy) is returned so [`WinTrayRuntime::notify`] can fall back to
+    /// the tray balloon. The `toast_xml` output is well-formed XML with
+    /// escaped text; `XmlDocument::LoadXml` parses it into the DOM `WinRT`
+    /// expects.
+    fn show_toast(title: &str, body: &str) -> Result<(), String> {
+        let document =
+            XmlDocument::new().map_err(|error| format!("toast XML document: {error}"))?;
+        document
+            .LoadXml(&HSTRING::from(toast_xml(title, body)))
+            .map_err(|error| format!("toast XML load: {error}"))?;
+        let toast = ToastNotification::CreateToastNotification(&document)
+            .map_err(|error| format!("toast creation: {error}"))?;
+        let notifier =
+            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID))
+                .map_err(|error| format!("toast notifier: {error}"))?;
+        notifier
+            .Show(&toast)
+            .map_err(|error| format!("toast show: {error}"))
     }
 
     fn post_refresh(hwnd: isize) -> Result<(), String> {
@@ -647,10 +722,9 @@ mod service {
         data
     }
 
-    /// Show every queued balloon on the existing tray icon. The shell
-    /// displays them as notification-area balloons (toasts on modern
-    /// Windows); each `NIM_MODIFY` with `NIF_INFO` replaces the previous
-    /// balloon if one is still visible.
+    /// Show every queued balloon on the existing tray icon. This is the
+    /// fallback when the `WinRT` toast path failed: each `NIM_MODIFY` with
+    /// `NIF_INFO` replaces the previous balloon if one is still visible.
     fn show_balloons(hwnd: HWND, shared: &Shared) {
         while let Some(balloon) = shared.take_balloon() {
             if !shared.icon_added.load(Ordering::Relaxed) {
@@ -781,6 +855,24 @@ mod tests {
         assert_eq!(balloon_kind(NotifyLevel::Info), BalloonKind::Info);
         assert_eq!(balloon_kind(NotifyLevel::Warning), BalloonKind::Warning);
         assert_eq!(balloon_kind(NotifyLevel::Error), BalloonKind::Error);
+    }
+
+    #[test]
+    fn toast_xml_uses_generic_template_with_escaped_text() {
+        assert_eq!(
+            toast_xml("Snapshot failed", "Tag docs: timed out"),
+            "<toast><visual><binding template=\"ToastGeneric\"><text>Snapshot failed</text><text>Tag docs: timed out</text></binding></visual></toast>"
+        );
+        let xml = toast_xml("Backup & \"restore\" <check>", "a < b > c & 'd'");
+        assert_eq!(
+            xml,
+            "<toast><visual><binding template=\"ToastGeneric\"><text>Backup &amp; &quot;restore&quot; &lt;check&gt;</text><text>a &lt; b &gt; c &amp; &apos;d&apos;</text></binding></visual></toast>",
+            "XML metacharacters are escaped in both text lines"
+        );
+        assert_eq!(
+            APP_USER_MODEL_ID, "com.limnium.Limnium",
+            "the notifier id stays stable for per-app notification settings"
+        );
     }
 
     #[test]

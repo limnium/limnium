@@ -34,10 +34,12 @@ Control Manager. From an elevated (Administrator) prompt:
 
 The default vault is `%USERPROFILE%\.limnium\vault`; `--vault <dir>` or
 `$env:LIMNIUM_VAULT` overrides it. `limniumd.exe --once` runs a single
-snapshot pass for Task Scheduler. Note: `limniumd` does not implement
-the SCM dispatcher handshake, so `sc query` can report a start timeout
-(error 1053) while the daemon process runs; this is a documented
-cosmetic limitation (see docs/release.md).
+snapshot pass for Task Scheduler. `limniumd --service-run` hosts the
+SCM dispatcher handshake (`StartServiceCtrlDispatcherW`): it reports
+`SERVICE_RUNNING` once the vault is open and the named-pipe IPC
+endpoint is live, so `sc query` shows RUNNING, and `SERVICE_CONTROL_STOP`
+/ `SHUTDOWN` stop the daemon gracefully like an IPC `Shutdown` request
+(see docs/release.md).
 
 ## Verify
 
