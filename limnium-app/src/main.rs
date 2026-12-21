@@ -77,8 +77,9 @@ fn main() {
         }
     });
     app.run(move |cx: &mut App| {
-        // Windows notification balloons ride the tray runtime, so the tray
-        // runtime must be probed before the notification runtime.
+        // Windows notifications (WinRT toast with tray balloon fallback)
+        // ride the tray runtime, so the tray runtime must be probed
+        // before the notification runtime.
         statusbar::start_runtime();
         notify::start_runtime();
         quicklook::start_runtime();

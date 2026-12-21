@@ -19,10 +19,10 @@ pub fn partition_segments(root: &crate::model::TreeNode) -> Vec<Segment> {
 /// grey; consolidated groups get muted grey-blue.
 fn color_for(seg: &Segment, top_slot: usize) -> Rgba {
     if seg.consolidated {
-        return dim(theme::FILE_GREY, 0.5);
+        return dim(theme::file_grey(), 0.5);
     }
     if seg.kind == NodeKind::File {
-        theme::FILE_GREY
+        theme::file_grey()
     } else {
         let base = theme::palette(top_slot);
         if seg.carried {
@@ -436,7 +436,7 @@ pub fn logo(size: f32) -> gpui::Div {
                         b.move_to(start);
                         b.arc_to(rad, px(0.0), false, true, end);
                         if let Ok(path) = b.build() {
-                            window.paint_path(path, dim(theme::BG, alpha));
+                            window.paint_path(path, dim(theme::bg(), alpha));
                         }
                     }
                 },
@@ -452,7 +452,7 @@ pub fn progress_bar(width: f32, fraction: f32, color: Rgba) -> gpui::Div {
         .w(px(width))
         .h(px(6.))
         .rounded_full()
-        .bg(theme::MUTED)
+        .bg(theme::muted())
         .overflow_hidden()
         .child(
             gpui::div()
@@ -484,7 +484,7 @@ pub fn ring(fraction: f32, size: f32, color: Rgba) -> gpui::Div {
                 track.arc_to(rad, px(0.0), false, true, point(px(cx - r), px(cy)));
                 track.arc_to(rad, px(0.0), false, true, point(px(cx + r), px(cy)));
                 if let Ok(path) = track.build() {
-                    window.paint_path(path, theme::BORDER_HI);
+                    window.paint_path(path, theme::border_hi());
                 }
                 if frac <= 0.0 {
                     return;

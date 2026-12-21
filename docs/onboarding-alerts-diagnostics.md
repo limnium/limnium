@@ -332,7 +332,8 @@ preference and Settings → Alerts status row / toggle / test button, and
 the same `post_with_level(title, body, identifier, level)` entry point.
 Alert kinds map to `NotifyLevel` (`snapshot_failure` / `audit_anomaly`
 → Error, `at_risk` / `low_space` → Warning, everything else → Info),
-which drives the Linux urgency hint and the Windows balloon icon.
+which drives the Linux urgency hint and the Windows balloon fallback
+icon (a native toast carries the level through its presentation).
 
 * **Linux** (`limnium-app/src/linux_notify.rs`, `cfg(target_os =
   "linux")`): a pure-Rust background thread (`limnium-notify`, `zbus`
@@ -349,19 +350,25 @@ which drives the Linux urgency hint and the Windows balloon icon.
   `notify_call`) are unit-tested on every platform; tests never post a
   real notification.
 * **Windows** (`limnium-app/src/win_tray.rs`, `cfg(windows)`): the
-  notification-area tray thread owns a hidden message window;
-  notifications are `Shell_NotifyIconW` `NIM_MODIFY` calls with
-  `NIF_INFO` (`szInfoTitle` ≤ 63 chars, `szInfo` ≤ 255 chars,
-  `NIIF_INFO` / `NIIF_WARNING` / `NIIF_ERROR` mapped from
-  `NotifyLevel`, 10 s `uTimeout`), queued and shown on the existing
-  tray icon. `notify::runtime_status()` maps the tray runtime state
-  (the tray is probed first at launch), so the Settings → Alerts row
-  reflects it. It needs the Explorer shell and the tray enabled
-  (`menu_bar_status`); without them the post fails gracefully and the
-  app stays usable. Whether the shell renders a balloon or a toast is
-  chosen by Windows. Pure helpers (`balloon_kind`, `balloon_text`,
-  `copy_wide`) are unit-tested on every platform; no test creates a
-  real tray item or balloon.
+  notification-area tray thread owns a hidden message window. Native
+  notifications (#165) are posted as Windows toasts through WinRT:
+  `toast_xml` builds the `ToastGeneric` template (escaped title and
+  body lines) for `XmlDocument::LoadXml`, and
+  `ToastNotificationManager::CreateToastNotifierWithId` with the
+  AppUserModelID `com.limnium.Limnium` shows a `ToastNotification` in
+  Action Center. When the toast path fails for any reason (for example
+  an unpackaged build with no Start-menu registration), the
+  notification falls back to the existing tray balloon path:
+  `Shell_NotifyIconW` `NIM_MODIFY` with `NIF_INFO` (`szInfoTitle` ≤ 63
+  chars, `szInfo` ≤ 255 chars, `NIIF_INFO` / `NIIF_WARNING` /
+  `NIIF_ERROR` mapped from `NotifyLevel`, 10 s `uTimeout`), queued and
+  shown on the existing tray icon, which needs the tray enabled
+  (`menu_bar_status`). `notify::runtime_status()` maps the tray runtime
+  state (the tray is probed first at launch), so the Settings → Alerts
+  row reflects it; without the Explorer shell the post fails gracefully
+  and the app stays usable. Pure helpers (`toast_xml`, `balloon_kind`,
+  `balloon_text`, `copy_wide`) are unit-tested on every platform; no
+  test creates a real tray item, balloon, or toast.
 
 ## 3. Diagnostics and log viewer (#107)
 
@@ -493,10 +500,11 @@ which drives the Linux urgency hint and the Windows balloon icon.
    Native notifications on these platforms follow the same Settings
    toggle and Send Test Notification button: on Linux a desktop
    notification appears when a notification daemon
-   (`org.freedesktop.Notifications`) is running; on Windows a
-   notification-area balloon appears when the tray is enabled and the
-   Explorer shell is present; in a headless session the row shows
-   `native notifications unavailable` with the requirement.
+   (`org.freedesktop.Notifications`) is running; on Windows a native
+   toast appears (falling back to a notification-area balloon when the
+   toast path is unavailable) when the Explorer shell is present, with
+   the tray enabled for the balloon fallback; in a headless session the
+   row shows `native notifications unavailable` with the requirement.
 11. Windows app IPC: with `limniumd` running on Windows the app connects
    over the named pipe (`\\.\pipe\limnium-<vault-hash>`) and shows live
    status/snapshots; with no daemon it shows the labelled offline sample
@@ -550,13 +558,15 @@ which drives the Linux urgency hint and the Windows balloon icon.
   `LimniumNotify.dylib` Objective-C shim (`UNUserNotificationCenter`
   with `NSUserNotificationCenter` fallback); Linux uses a pure-Rust
   `zbus` `org.freedesktop.Notifications.Notify` call and needs a
-  desktop notification daemon on the session bus; Windows uses a
-  notification-area balloon (`Shell_NotifyIconW` `NIF_INFO`) shown by
-  the tray runtime and needs the Explorer shell with the tray enabled.
-  All share the persisted `native_notifications` toggle and test
-  button. Tests cover selection/prefs/pure helpers only (live banners /
-  balloons are a manual checklist item; no test posts a real OS
-  notification or creates a tray item).
+  desktop notification daemon on the session bus; Windows posts a
+  native toast through WinRT (`ToastNotificationManager`, AppUserModelID
+  `com.limnium.Limnium`) and falls back to a notification-area balloon
+  (`Shell_NotifyIconW` `NIF_INFO`, needing the tray enabled) when the
+  toast path fails; both need the Explorer shell. All share the
+  persisted `native_notifications` toggle and test button. Tests cover
+  selection/prefs/pure helpers only (live banners / toasts / balloons
+  are a manual checklist item; no test posts a real OS notification or
+  creates a tray item).
 * **Webhook TLS** — delivered: `https://` webhook URLs use the
   in-process pure-Rust TLS client (`limnium_core::http`, OS native
   trust roots, certificate verification always on; no
