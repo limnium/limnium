@@ -44,7 +44,7 @@
 //! snapshots.
 
 use std::ffi::OsString;
-use std::fs::{self, File, FileTimes};
+use std::fs::{self, FileTimes};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -422,7 +422,7 @@ fn apply_dir_metadata(dst: &Path, meta: &fs::Metadata) -> Result<()> {
         if let Ok(accessed) = meta.accessed() {
             times = times.set_accessed(accessed);
         }
-        if let Ok(dir) = File::open(dst) {
+        if let Ok(dir) = fs::File::open(dst) {
             let _ = dir.set_times(times);
         }
     }

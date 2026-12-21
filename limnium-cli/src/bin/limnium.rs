@@ -12418,125 +12418,130 @@ mod tests {
 
     #[test]
     fn cli_parses_exclusion_flags_on_backup_and_schedule() {
-        let cli = Cli::try_parse_from([
-            "limnium",
-            "backup",
-            "/data",
-            "--exclude",
-            "*.iso",
-            "--exclude-file",
-            "/tmp/ex.txt",
-            "--exclude-min-size",
-            "4KB",
-            "--exclude-max-size",
-            "1GB",
-        ])
-        .expect("parse backup");
-        match cli.cmd {
-            Cmd::Backup {
-                exclude,
-                exclude_file,
-                exclude_min_size,
-                exclude_max_size,
-                ..
-            } => {
-                assert_eq!(exclude, vec!["*.iso"]);
-                assert_eq!(
-                    exclude_file.as_deref(),
-                    Some(std::path::Path::new("/tmp/ex.txt"))
-                );
-                assert_eq!(exclude_min_size.as_deref(), Some("4KB"));
-                assert_eq!(exclude_max_size.as_deref(), Some("1GB"));
+        on_large_stack(|| {
+            let cli = Cli::try_parse_from([
+                "limnium",
+                "backup",
+                "/data",
+                "--exclude",
+                "*.iso",
+                "--exclude-file",
+                "/tmp/ex.txt",
+                "--exclude-min-size",
+                "4KB",
+                "--exclude-max-size",
+                "1GB",
+            ])
+            .expect("parse backup");
+            match cli.cmd {
+                Cmd::Backup {
+                    exclude,
+                    exclude_file,
+                    exclude_min_size,
+                    exclude_max_size,
+                    ..
+                } => {
+                    assert_eq!(exclude, vec!["*.iso"]);
+                    assert_eq!(
+                        exclude_file.as_deref(),
+                        Some(std::path::Path::new("/tmp/ex.txt"))
+                    );
+                    assert_eq!(exclude_min_size.as_deref(), Some("4KB"));
+                    assert_eq!(exclude_max_size.as_deref(), Some("1GB"));
+                }
+                _ => panic!("expected Backup"),
             }
-            _ => panic!("expected Backup"),
-        }
-        let cli = Cli::try_parse_from([
-            "limnium",
-            "schedule",
-            "--exclude",
-            "*.tmp",
-            "--exclude-source",
-            "/data",
-            "--clear-exclusions",
-        ])
-        .expect("parse schedule");
-        match cli.cmd {
-            Cmd::Schedule {
-                exclude,
-                exclude_source,
-                clear_exclusions,
-                ..
-            } => {
-                assert_eq!(exclude, vec!["*.tmp"]);
-                assert_eq!(
-                    exclude_source.as_deref(),
-                    Some(std::path::Path::new("/data"))
-                );
-                assert!(clear_exclusions);
+            let cli = Cli::try_parse_from([
+                "limnium",
+                "schedule",
+                "--exclude",
+                "*.tmp",
+                "--exclude-source",
+                "/data",
+                "--clear-exclusions",
+            ])
+            .expect("parse schedule");
+            match cli.cmd {
+                Cmd::Schedule {
+                    exclude,
+                    exclude_source,
+                    clear_exclusions,
+                    ..
+                } => {
+                    assert_eq!(exclude, vec!["*.tmp"]);
+                    assert_eq!(
+                        exclude_source.as_deref(),
+                        Some(std::path::Path::new("/data"))
+                    );
+                    assert!(clear_exclusions);
+                }
+                _ => panic!("expected Schedule"),
             }
-            _ => panic!("expected Schedule"),
-        }
+        });
     }
 
     #[test]
     fn exclusion_flags_reach_daemon_requests() {
-        let cli = Cli::try_parse_from([
-            "limnium",
-            "--daemon",
-            "backup",
-            "/data",
-            "--exclude",
-            "*.iso",
-            "--exclude-max-size",
-            "1GB",
-        ])
-        .expect("parse");
-        match daemon_request(&cli.cmd).expect("backup request") {
-            Request::Backup {
-                exclusions: Some(rules),
-            } => {
-                assert_eq!(rules.patterns, vec!["*.iso"]);
-                assert_eq!(rules.max_size, Some(1_000_000_000));
+        on_large_stack(|| {
+            let cli = Cli::try_parse_from([
+                "limnium",
+                "--daemon",
+                "backup",
+                "/data",
+                "--exclude",
+                "*.iso",
+                "--exclude-max-size",
+                "1GB",
+            ])
+            .expect("parse");
+            match daemon_request(&cli.cmd).expect("backup request") {
+                Request::Backup {
+                    exclusions: Some(rules),
+                } => {
+                    assert_eq!(rules.patterns, vec!["*.iso"]);
+                    assert_eq!(rules.max_size, Some(1_000_000_000));
+                }
+                _ => panic!("expected Backup with exclusions"),
             }
-            _ => panic!("expected Backup with exclusions"),
-        }
-        let cli = Cli::try_parse_from([
-            "limnium",
-            "--daemon",
-            "schedule",
-            "--exclude",
-            "*.tmp",
-            "--exclude-source",
-            "/data",
-        ])
-        .expect("parse schedule");
-        match daemon_request(&cli.cmd).expect("schedule request") {
-            Request::ScheduleSet {
-                exclusions: Some(update),
-                ..
-            } => {
-                assert_eq!(update.source.as_deref(), Some("/data"));
-                assert_eq!(update.exclusions.patterns, vec!["*.tmp"]);
+            let cli = Cli::try_parse_from([
+                "limnium",
+                "--daemon",
+                "schedule",
+                "--exclude",
+                "*.tmp",
+                "--exclude-source",
+                "/data",
+            ])
+            .expect("parse schedule");
+            match daemon_request(&cli.cmd).expect("schedule request") {
+                Request::ScheduleSet {
+                    exclusions: Some(update),
+                    ..
+                } => {
+                    assert_eq!(update.source.as_deref(), Some("/data"));
+                    assert_eq!(update.exclusions.patterns, vec!["*.tmp"]);
+                }
+                _ => panic!("expected ScheduleSet with exclusions"),
             }
-            _ => panic!("expected ScheduleSet with exclusions"),
-        }
-        let cli = Cli::try_parse_from(["limnium", "--daemon", "schedule", "--clear-exclusions"])
-            .expect("parse clear");
-        match daemon_request(&cli.cmd).expect("clear request") {
-            Request::ScheduleSet {
-                exclusions: Some(update),
-                ..
-            } => {
-                assert!(update.source.is_none());
-                assert!(update.exclusions.is_empty());
+            let cli =
+                Cli::try_parse_from(["limnium", "--daemon", "schedule", "--clear-exclusions"])
+                    .expect("parse clear");
+            match daemon_request(&cli.cmd).expect("clear request") {
+                Request::ScheduleSet {
+                    exclusions: Some(update),
+                    ..
+                } => {
+                    assert!(update.source.is_none());
+                    assert!(update.exclusions.is_empty());
+                }
+                _ => panic!("expected ScheduleSet clear"),
             }
-            _ => panic!("expected ScheduleSet clear"),
-        }
-        let cli =
-            Cli::try_parse_from(["limnium", "--daemon", "backup", "/data"]).expect("parse plain");
-        match daemon_request(&cli.cmd).expect("plain backup request") {
-            Request::Backup { exclusions: None } => {}
-            _ => panic!("expected plain Backup"),
-        }
+            let cli = Cli::try_parse_from(["limnium", "--daemon", "backup", "/data"])
+                .expect("parse plain");
+            match daemon_request(&cli.cmd).expect("plain backup request") {
+                Request::Backup { exclusions: None } => {}
+                _ => panic!("expected plain Backup"),
+            }
+        });
     }
 }
