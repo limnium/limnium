@@ -630,7 +630,10 @@ pub enum Request {
         dry_run: bool,
     },
     /// Read-only Q&A over deterministic vault/space metadata context
-    /// (`limnium ai ask`). Never sends file contents.
+    /// (`limnium ai ask`). Never sends file contents. Optional bounded
+    /// conversation `history` and the read-only metadata `tools` toggle
+    /// are serde-defaulted so older requests without them still parse;
+    /// streaming is direct-mode only (not over the single-reply IPC).
     AiAsk {
         #[serde(default)]
         question: String,
@@ -640,6 +643,10 @@ pub enum Request {
         path: Option<String>,
         #[serde(default)]
         dry_run: bool,
+        #[serde(default)]
+        history: Vec<limnium_core::ai::AskHistoryTurn>,
+        #[serde(default)]
+        tools: bool,
     },
     /// Advisory duplicate-cluster review over a live and/or vault
     /// snapshot scan (`limnium ai duplicates`). Read-only: never deletes
@@ -1960,11 +1967,62 @@ mod tests {
                 include_vault,
                 path,
                 dry_run,
+                history,
+                tools,
             } => {
                 assert_eq!(question, "hi");
                 assert!(!include_vault);
                 assert!(path.is_none());
                 assert!(!dry_run);
+                assert!(history.is_empty(), "old JSON has empty history");
+                assert!(!tools, "old JSON defaults tools to false");
+            }
+            other => panic!("expected AiAsk, got {other:?}"),
+        }
+        let ask_new: Request = serde_json::from_str(
+            r#"{"cmd":"ai-ask","question":"follow up","include_vault":true,"path":"/tmp","dry_run":false,"history":[{"question":"first","answer":"answer one"}],"tools":true}"#,
+        )
+        .expect("new ai ask fields");
+        match &ask_new {
+            Request::AiAsk {
+                question,
+                include_vault,
+                path,
+                history,
+                tools,
+                ..
+            } => {
+                assert_eq!(question, "follow up");
+                assert!(*include_vault);
+                assert_eq!(path.as_deref(), Some("/tmp"));
+                assert_eq!(
+                    history,
+                    &vec![limnium_core::ai::AskHistoryTurn {
+                        question: "first".to_string(),
+                        answer: "answer one".to_string(),
+                    }]
+                );
+                assert!(*tools);
+            }
+            other => panic!("expected AiAsk, got {other:?}"),
+        }
+        let roundtrip_value = serde_json::to_value(&ask_new).expect("serialize ai ask");
+        assert_eq!(roundtrip_value["cmd"], "ai-ask");
+        assert_eq!(roundtrip_value["history"][0]["question"], "first");
+        assert_eq!(roundtrip_value["tools"], true);
+        let roundtrip: Request =
+            serde_json::from_value(roundtrip_value).expect("round-trip ai ask");
+        match roundtrip {
+            Request::AiAsk {
+                question,
+                history,
+                tools,
+                ..
+            } => {
+                assert_eq!(question, "follow up");
+                assert_eq!(history.len(), 1);
+                assert_eq!(history[0].answer, "answer one");
+                assert!(tools);
             }
             other => panic!("expected AiAsk, got {other:?}"),
         }

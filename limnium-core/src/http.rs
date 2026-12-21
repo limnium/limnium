@@ -786,6 +786,170 @@ impl HttpClient {
         self.request("POST", "", &headers, Some(body))
     }
 
+    /// POST a JSON body and consume a `text/event-stream` (SSE)
+    /// response incrementally. Sends `Accept: text/event-stream`, reads
+    /// the response headers, then decodes the body (chunked transfer
+    /// encoding, `Content-Length`, or EOF) delivering each complete SSE
+    /// event's joined `data:` payload to `on_event` as bytes arrive — the
+    /// stream is never buffered whole first. CRLF and LF line endings,
+    /// multi-line `data:` fields (joined with `\n`), and comments/other
+    /// fields (ignored) are handled. `data: [DONE]` terminates the
+    /// stream and is not delivered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Corrupt`] for a non-2xx status (status plus
+    /// a bounded, token-redacted body snippet), malformed chunked
+    /// framing, or an over-long SSE line; [`VaultError::Io`] for
+    /// connection, read, timeout, or truncated-body failures. The
+    /// existing non-streaming methods are unchanged.
+    #[allow(clippy::too_many_lines)]
+    pub fn post_json_sse(
+        &self,
+        path: &str,
+        body: &[u8],
+        on_event: &mut dyn FnMut(&str),
+    ) -> Result<()> {
+        let mut stream = self.connect()?;
+        let mut target_path = self.endpoint.path(path);
+        if target_path.is_empty() {
+            target_path.push('/');
+        }
+        let mut head = format!(
+            "POST {target_path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: limnium/{}\r\n\
+             Connection: close\r\nAccept: text/event-stream\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n",
+            self.endpoint.host_header,
+            env!("CARGO_PKG_VERSION"),
+            body.len()
+        );
+        if let Some(token) = &self.token {
+            let _ = write!(head, "Authorization: Bearer {token}\r\n");
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes())?;
+        if let Some(limiter) = &self.limiter {
+            for chunk in body.chunks(limiter.io_chunk_bytes()) {
+                limiter.throttle(TransferDirection::Upload, chunk.len() as u64);
+                stream.write_all(chunk)?;
+            }
+        } else {
+            stream.write_all(body)?;
+        }
+        stream.flush()?;
+
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let mut reader = BufReader::new(stream);
+        let (status, headers) = read_status_and_headers(&mut reader)?;
+        if !(200..300).contains(&status) {
+            let body_bytes = read_bounded_error_body(&mut reader, &headers)?;
+            let text = String::from_utf8_lossy(&body_bytes).into_owned();
+            let text = match &self.token {
+                Some(token) if !token.is_empty() => text.replace(token, "<redacted>"),
+                _ => text,
+            };
+            let snippet: String = text
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(240)
+                .collect();
+            return Err(VaultError::Corrupt(format!(
+                "HTTP {status}: {}",
+                snippet.trim()
+            )));
+        }
+        let chunked = headers
+            .iter()
+            .find(|(k, _)| k == "transfer-encoding")
+            .is_some_and(|(_, v)| v.to_ascii_lowercase().contains("chunked"));
+        let content_length = headers
+            .iter()
+            .find(|(k, _)| k == "content-length")
+            .and_then(|(_, v)| v.parse::<u64>().ok());
+        let mut decoder = SseDecoder::new();
+        let mut bytes_in = 0u64;
+        if chunked {
+            loop {
+                if decoder.is_done() {
+                    break;
+                }
+                let mut line = String::new();
+                if reader.read_line(&mut line)? == 0 {
+                    return Err(VaultError::Corrupt(
+                        "chunked SSE body truncated mid-size".to_string(),
+                    ));
+                }
+                let size_text = line.trim().split(';').next().unwrap_or("").trim();
+                let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+                    VaultError::Corrupt(format!("invalid chunk size: {size_text:?}"))
+                })?;
+                if size == 0 {
+                    loop {
+                        let mut tail = String::new();
+                        let n = reader.read_line(&mut tail)?;
+                        if n == 0 || tail.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                let mut remaining = size;
+                let mut buf = [0u8; 8192];
+                while remaining > 0 {
+                    let step = remaining.min(buf.len());
+                    if let Some(limiter) = &self.limiter {
+                        limiter.throttle(TransferDirection::Download, step as u64);
+                    }
+                    reader.read_exact(&mut buf[..step])?;
+                    remaining -= step;
+                    bytes_in += step as u64;
+                    decoder.feed(&buf[..step], on_event)?;
+                    if decoder.is_done() {
+                        break;
+                    }
+                }
+                if decoder.is_done() {
+                    break;
+                }
+                let mut crlf = [0u8; 2];
+                reader.read_exact(&mut crlf)?;
+            }
+        } else if let Some(mut remaining) = content_length {
+            let mut buf = [0u8; 8192];
+            while remaining > 0 && !decoder.is_done() {
+                let step = remaining.min(buf.len() as u64) as usize;
+                if let Some(limiter) = &self.limiter {
+                    limiter.throttle(TransferDirection::Download, step as u64);
+                }
+                reader.read_exact(&mut buf[..step])?;
+                remaining -= step as u64;
+                bytes_in += step as u64;
+                decoder.feed(&buf[..step], on_event)?;
+            }
+        } else {
+            let mut buf = [0u8; 8192];
+            loop {
+                if decoder.is_done() {
+                    break;
+                }
+                let read = reader.read(&mut buf)?;
+                if read == 0 {
+                    break;
+                }
+                if let Some(limiter) = &self.limiter {
+                    limiter.throttle(TransferDirection::Download, read as u64);
+                }
+                bytes_in += read as u64;
+                decoder.feed(&buf[..read], on_event)?;
+            }
+        }
+        if !decoder.is_done() {
+            decoder.finish(on_event)?;
+        }
+        self.bytes_in.fetch_add(bytes_in, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Value sent in the `Host` header for this endpoint.
     #[must_use]
     pub fn host_header(&self) -> &str {
@@ -853,11 +1017,7 @@ impl HttpClient {
     }
 }
 
-fn read_response(
-    reader: &mut impl BufRead,
-    limiter: Option<&RateLimiter>,
-    head_only: bool,
-) -> Result<HttpResponse> {
+fn read_status_and_headers(reader: &mut impl BufRead) -> Result<(u16, Vec<(String, String)>)> {
     let mut status_line = String::new();
     if reader.read_line(&mut status_line)? == 0 {
         return Err(VaultError::Corrupt(
@@ -891,6 +1051,190 @@ fn read_response(
             headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
         }
     }
+    Ok((status, headers))
+}
+
+/// Read at most a bounded prefix of an error response body for a
+/// diagnostic snippet (same framing rules as a normal response).
+fn read_bounded_error_body(
+    reader: &mut impl BufRead,
+    headers: &[(String, String)],
+) -> Result<Vec<u8>> {
+    const MAX_ERROR_BODY: usize = 4096;
+    let header = |name: &str| -> Option<&str> {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    let chunked =
+        header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    if chunked {
+        let mut out = Vec::new();
+        while out.len() < MAX_ERROR_BODY {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let size_text = line.trim().split(';').next().unwrap_or("").trim();
+            let Ok(size) = usize::from_str_radix(size_text, 16) else {
+                break;
+            };
+            if size == 0 {
+                break;
+            }
+            let take = size.min(MAX_ERROR_BODY - out.len());
+            let mut chunk = vec![0u8; take];
+            if reader.read_exact(&mut chunk).is_err() {
+                break;
+            }
+            out.extend_from_slice(&chunk);
+            if take < size {
+                break;
+            }
+            let mut crlf = [0u8; 2];
+            if reader.read_exact(&mut crlf).is_err() {
+                break;
+            }
+        }
+        Ok(out)
+    } else if let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok()) {
+        let take = len.min(MAX_ERROR_BODY);
+        let mut buf = vec![0u8; take];
+        let mut filled = 0usize;
+        while filled < take {
+            let read = reader.read(&mut buf[filled..])?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        buf.truncate(filled);
+        Ok(buf)
+    } else {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        while out.len() < MAX_ERROR_BODY {
+            let want = (MAX_ERROR_BODY - out.len()).min(buf.len());
+            let read = reader.read(&mut buf[..want])?;
+            if read == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..read]);
+        }
+        Ok(out)
+    }
+}
+
+const MAX_SSE_LINE: usize = 1024 * 1024;
+
+/// Incremental SSE line/event decoder. Bytes are fed as they are read;
+/// complete `data:` events are dispatched immediately, never buffered
+/// as a whole body.
+struct SseDecoder {
+    line: Vec<u8>,
+    data: Vec<String>,
+    done: bool,
+}
+
+impl SseDecoder {
+    fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            data: Vec::new(),
+            done: false,
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.done
+    }
+
+    fn feed(&mut self, bytes: &[u8], on_event: &mut dyn FnMut(&str)) -> Result<()> {
+        for &byte in bytes {
+            if self.done {
+                break;
+            }
+            if byte == b'\n' {
+                let line = std::mem::take(&mut self.line);
+                self.process_line(line, on_event)?;
+            } else {
+                if self.line.len() >= MAX_SSE_LINE {
+                    return Err(VaultError::Corrupt(format!(
+                        "SSE line exceeds {MAX_SSE_LINE} bytes"
+                    )));
+                }
+                self.line.push(byte);
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush a trailing line without a newline and any pending event at
+    /// a clean EOF.
+    fn finish(&mut self, on_event: &mut dyn FnMut(&str)) -> Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        if !self.line.is_empty() {
+            let line = std::mem::take(&mut self.line);
+            self.process_line(line, on_event)?;
+        }
+        if !self.done && !self.data.is_empty() {
+            let payload = self.data.join("\n");
+            self.data.clear();
+            if payload.trim() == "[DONE]" {
+                self.done = true;
+            } else {
+                on_event(&payload);
+            }
+        }
+        Ok(())
+    }
+
+    fn process_line(&mut self, mut raw: Vec<u8>, on_event: &mut dyn FnMut(&str)) -> Result<()> {
+        if raw.last() == Some(&b'\r') {
+            raw.pop();
+        }
+        let line = String::from_utf8_lossy(&raw).into_owned();
+        if line.is_empty() {
+            if !self.data.is_empty() {
+                let payload = self.data.join("\n");
+                self.data.clear();
+                if payload.trim() == "[DONE]" {
+                    self.done = true;
+                } else {
+                    on_event(&payload);
+                }
+            }
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        let (field, value) = match line.find(':') {
+            Some(pos) => (&line[..pos], &line[pos + 1..]),
+            None => (line.as_str(), ""),
+        };
+        if field == "data" {
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            if self.data.len() >= 1024 {
+                return Err(VaultError::Corrupt(
+                    "SSE event has too many data lines".to_string(),
+                ));
+            }
+            self.data.push(value.to_string());
+        }
+        Ok(())
+    }
+}
+
+fn read_response(
+    reader: &mut impl BufRead,
+    limiter: Option<&RateLimiter>,
+    head_only: bool,
+) -> Result<HttpResponse> {
+    let (status, headers) = read_status_and_headers(reader)?;
 
     let header = |name: &str| -> Option<&str> {
         headers
@@ -1348,5 +1692,216 @@ mod tests {
             "composed client auth + CA config"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn spawn_raw_http(response: String) -> String {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw http");
+        let addr = listener.local_addr().expect("raw http addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = trimmed.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                if content_length > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/v1/chat/completions")
+    }
+
+    #[test]
+    fn sse_chunked_stream_delivers_events_as_they_arrive() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind sse");
+        let addr = listener.local_addr().expect("sse addr");
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let server_gate = Arc::clone(&gate);
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut request_head = String::new();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).expect("read line") == 0 {
+                    break;
+                }
+                request_head.push_str(&line);
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = trimmed.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            if content_length > 0 {
+                reader.read_exact(&mut body).expect("request body");
+            }
+            assert!(
+                request_head.contains("Accept: text/event-stream"),
+                "SSE request must advertise Accept: text/event-stream: {request_head}"
+            );
+            let write_chunk = |stream: &mut TcpStream, text: &str| {
+                stream
+                    .write_all(format!("{:x}\r\n{}\r\n", text.len(), text).as_bytes())
+                    .expect("write chunk");
+                stream.flush().expect("flush chunk");
+            };
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                      Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .expect("head");
+            stream.flush().expect("flush head");
+            write_chunk(&mut stream, ": comment line ignored\r\n\r\n");
+            write_chunk(&mut stream, "event: message\r\ndata: {\"n\":1}\r\n\r\n");
+            // Block until the client's callback has seen the first event:
+            // proves events are delivered incrementally, not buffered.
+            let (lock, condvar) = &*server_gate;
+            let mut signaled = lock.lock().expect("gate");
+            while !*signaled {
+                let (guard, _) = condvar
+                    .wait_timeout(signaled, Duration::from_secs(5))
+                    .expect("wait gate");
+                signaled = guard;
+            }
+            write_chunk(&mut stream, "data: part1\ndata: part2\n\n");
+            write_chunk(&mut stream, "data: [DONE]\n\ndata: never\n\n");
+            stream.write_all(b"0\r\n\r\n").expect("final chunk");
+            stream.flush().expect("flush final");
+        });
+
+        let client =
+            HttpClient::new(&format!("http://{addr}/v1/chat/completions"), None).expect("client");
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cb_events = Arc::clone(&events);
+        let cb_gate = Arc::clone(&gate);
+        let mut on_event = |event: &str| {
+            let mut guard = cb_events.lock().expect("events");
+            guard.push(event.to_string());
+            if guard.len() == 1 {
+                let (lock, condvar) = &*cb_gate;
+                *lock.lock().expect("gate") = true;
+                condvar.notify_all();
+            }
+        };
+        client
+            .post_json_sse("", b"{\"stream\":true}", &mut on_event)
+            .expect("chunked sse");
+        handle.join().expect("server thread");
+        let events = events.lock().expect("events").clone();
+        assert_eq!(
+            events,
+            vec!["{\"n\":1}".to_string(), "part1\npart2".to_string()],
+            "[DONE] and trailing events are not delivered"
+        );
+        assert!(
+            *gate.0.lock().expect("gate"),
+            "first event was delivered before the stream finished"
+        );
+        assert_eq!(client.requests(), 1);
+        assert!(client.bytes_in() > 0);
+    }
+
+    #[test]
+    fn sse_content_length_lf_path_delivers_raw_payloads_without_parsing() {
+        // Malformed JSON is forwarded verbatim; the caller layer handles it.
+        let body = "data: not json\n\ndata: {\"ok\":true}\n\ndata: [DONE]\n\n";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let url = spawn_raw_http(response);
+        let client = HttpClient::new(&url, None).expect("client");
+        let mut events = Vec::new();
+        client
+            .post_json_sse("", b"{}", &mut |event| events.push(event.to_string()))
+            .expect("sse");
+        assert_eq!(
+            events,
+            vec!["not json".to_string(), "{\"ok\":true}".to_string()]
+        );
+    }
+
+    #[test]
+    fn sse_non_success_status_reports_bounded_redacted_snippet() {
+        let secret = "sk-sse-secret-token-abcdef";
+        let body = format!("invalid api key {secret}: {}", "x".repeat(5000));
+        let response = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let url = spawn_raw_http(response);
+        let client = HttpClient::new(&url, Some(secret.to_string())).expect("client");
+        let mut events = Vec::new();
+        let err = client
+            .post_json_sse("", b"{}", &mut |event| events.push(event.to_string()))
+            .expect_err("non-2xx is an error");
+        let text = err.to_string();
+        assert!(text.contains("HTTP 401"), "{text}");
+        assert!(!text.contains(secret), "secret leaked: {text}");
+        assert!(text.contains("<redacted>"), "redaction marker: {text}");
+        assert!(text.len() < 600, "snippet is bounded: {} chars", text.len());
+        assert!(events.is_empty(), "no events delivered on error");
+    }
+
+    #[test]
+    fn sse_premature_eof_propagates_io_error() {
+        // Chunked framing promises 0x100 bytes but the server closes after 5.
+        let response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n100\r\ndata: x\n".to_string();
+        let url = spawn_raw_http(response);
+        let client = HttpClient::new(&url, None).expect("client");
+        let err = client
+            .post_json_sse("", b"{}", &mut |_| {})
+            .expect_err("truncated chunked body errors");
+        assert!(
+            err.to_string().to_lowercase().contains("eof")
+                || err
+                    .to_string()
+                    .to_lowercase()
+                    .contains("failed to fill whole buffer"),
+            "unexpected error: {err}"
+        );
+
+        // Content-Length says 100 bytes but only 5 arrive.
+        let response =
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\ndata:".to_string();
+        let url = spawn_raw_http(response);
+        let client = HttpClient::new(&url, None).expect("client");
+        let err = client
+            .post_json_sse("", b"{}", &mut |_| {})
+            .expect_err("truncated content-length body errors");
+        assert!(
+            err.to_string().to_lowercase().contains("eof")
+                || err
+                    .to_string()
+                    .to_lowercase()
+                    .contains("failed to fill whole buffer"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -137,7 +137,7 @@ limnium ai test --dry-run --json
 limnium ai test --json
 ```
 
-### `limnium ai ask <question...> [--context] [--path DIR] [--dry-run] [--json]`
+### `limnium ai ask <question...> [--context] [--path DIR] [--history-file FILE] [--tools] [--stream] [--dry-run] [--json]`
 
 Read-only Q&A. Context is deterministic metadata only — **never file
 contents**:
@@ -157,12 +157,182 @@ contents**:
   comparable.
 * The prompt sends paths and metadata to the configured model endpoint;
   no file contents are read or transmitted.
+* `--history-file FILE` loads scripted follow-up history from a JSON
+  array of `{"question":"...","answer":"..."}` objects (bounded and
+  validated — see **Conversation history** below). Malformed files fail
+  with a clear validation error before any request.
+* `--tools` enables the bounded read-only metadata tool loop (see
+  **Bounded read-only tools** below); a live call needs
+  `max_requests_per_call >= 2`, otherwise it fails with guidance naming
+  `limnium ai config --max-requests-per-call`.
+* `--stream` requests an SSE response and prints deltas as they arrive
+  (see **Streaming** below). Works only in direct mode (not with
+  `--daemon`) and cannot be combined with `--tools`.
+* `--dry-run` prints the deterministic, secret-free request preview and
+  sends nothing (with `--stream`/`--tools` the preview body still
+  reflects `"stream": true` and the tool schema, including
+  `request_bytes` and the history counts).
 
 ```sh
 limnium ai ask "summarize my vault growth" --context --dry-run --json
 limnium ai ask "what is unusually large?" --path ~/Downloads --dry-run
 limnium ai ask "how many snapshots do I have?" --context --json
+limnium ai ask "and which is newest?" --history-file history.json --json
+limnium ai ask "what changed?" --context --tools --json
+limnium ai ask "how many snapshots?" --stream
 ```
+
+### `limnium ai chat [--include-vault] [--path DIR] [--tools] [--stream] [--dry-run] [--json]`
+
+Interactive multi-turn read-only Q&A over stdin: each non-empty line is
+one turn until EOF or `/exit`/`/quit`; `/clear` resets the accumulated
+history. Piped stdin works the same as typed input. Each turn prints the
+answer (and appends the completed live turn to the bounded history that
+is sent with later turns). Flags:
+
+* `--include-vault` (alias `--context`) and `--path DIR` build the same
+  bounded metadata context as `ai ask`, once per session.
+* `--tools` enables the read-only tool loop per turn; `--stream`
+  streams each turn's deltas (human output: deltas to stdout, final
+  report lines follow without repeating the answer; `--json`: deltas as
+  progress on stderr so stdout stays NDJSON). `--stream` works only in
+  direct mode (not with `--daemon`) and not with `--tools`.
+* `--dry-run` previews every turn, sends nothing, and appends no
+  history. Failed turns print an error (or a `{"ok":false,"error":...}`
+  JSON line under `--json`), continue reading, and make the final exit
+  code non-zero.
+* `--json` prints one JSON `AiAskReport` per line (NDJSON, in input
+  order).
+* With `--daemon`, each turn is one `ai-ask` IPC call carrying the
+  accumulated history (works; streaming is not available over the
+  single-reply IPC).
+
+```sh
+printf 'how many snapshots?\nwhat is newest?\n' | limnium ai chat --include-vault --json
+limnium ai chat --path ~/Downloads --tools
+```
+
+### Streaming (direct mode)
+
+`limnium ai ask --stream` and `limnium ai chat --stream` send
+`Accept: text/event-stream` and decode the SSE body incrementally
+(chunked transfer encoding, `Content-Length`, or EOF; CRLF/LF line
+endings; multi-line `data:` fields joined with `\n`; comments/other
+fields ignored; `data: [DONE]` terminates). Events are delivered to the
+CLI as they arrive — the stream is not buffered whole first. The request
+body carries `"stream": true` and no `response_format` for ask. Each
+chunk's `choices[0].delta.content` (string or array of text parts) is
+accumulated and forwarded.
+
+* Human output: deltas go to stdout as they arrive; the final report
+  lines (model, history count, usage) follow without duplicating the
+  full answer text.
+* `--json` output: deltas go to **stderr** as progress; stdout stays one
+  valid JSON report (or one NDJSON line per turn in `ai chat`).
+* **Cost honesty when streaming:** OpenAI-compatible servers often omit
+  `usage` on streaming responses. Usage is captured only when a chunk
+  carries a `usage` object; otherwise the usage fields stay unset and
+  `estimated_cost_usd` stays unset (never guessed). `AiAskReport`
+  carries `"streamed": true` when a live streamed reply was consumed.
+* `--dry-run --stream` sends nothing and prints the preview.
+* **Daemon limit:** the daemon IPC is one JSON reply per request, so
+  streaming cannot cross it. `--daemon ai ask --stream` and
+  `--daemon ai chat --stream` fail with a clear error telling you
+  `--stream` works only in direct mode. Non-streaming `--daemon ai ask`
+  and `--daemon ai chat` keep working.
+* Streaming cannot be combined with `--tools` (streamed tool-call loops
+  are not supported); the combination fails with a clear error.
+
+### Conversation history
+
+History turns are `AskHistoryTurn { question, answer }` pairs. They are
+validated and bounded deterministically by `bound_ask_history`:
+
+* At most **8** prior turns (`ASK_MAX_HISTORY_TURNS`) and at most
+  **16 KiB** total question+answer text (`ASK_MAX_HISTORY_BYTES`); the
+  oldest turns are dropped first (the newest contiguous suffix is kept).
+* Answers longer than **4000** characters
+  (`ASK_MAX_HISTORY_ANSWER_CHARS`) are truncated with a trailing `…`.
+* Empty questions or questions over 8000 characters are rejected with a
+  clear `InvalidInput` error; a single newest turn larger than the whole
+  byte budget is rejected too.
+* The message sequence becomes: system, then for each kept prior turn a
+  user message `Question: <question>` and an assistant message (the
+  answer), then the current user message (unchanged format, including
+  context). `AskPrompt.history_turns` and
+  `AiAskReport.history_turns` report the kept count (omitted from JSON
+  when zero).
+* `prompt_digest` covers the full deterministic message sequence. With
+  empty history it is byte-identical to the previous
+  `prompt_digest(system, user)` digest, so existing goldens are
+  unchanged; `prompt_digest_with_history` exposes the general form.
+* The dry-run preview stays deterministic and secret-free:
+  `history_turns`, `history_chars`, `total_prompt_chars`, and
+  `request_bytes` reflect the included history.
+* IPC `ai-ask` carries `history: Vec<AskHistoryTurn>` (`#[serde(default)]`);
+  old request JSON without the field still parses.
+* `limnium ai ask --history-file FILE` reads a JSON array of
+  `{question, answer}` objects with strict validation (must be an array
+  of objects with string `question`/`answer` and no extra keys; the same
+  bounds are applied; errors name the file and the problem).
+
+### Bounded read-only tools
+
+`--tools` (CLI `ai ask`/`ai chat`, IPC `ai-ask` `tools: true`, GUI Q&A
+panel toggle) runs an OpenAI-compatible function-calling loop over four
+strictly-local, **read-only** tools that operate **only on the
+already-bounded `AskContext` metadata** — never file contents, never
+vault access, no new data sources, no mutation (Trust law unaffected):
+
+| Tool | Arguments (strict JSON schema, `additionalProperties: false`) | Result JSON |
+|---|---|---|
+| `find_snapshots` | optional `query` (case-insensitive substring of tag or source), exact `tag`, exact `source`, inclusive `from_seq`/`to_seq`, inclusive `min_bytes`/`max_bytes` (on `logical_bytes`), `limit` 1..=50 (default 20) | `{rows:[{seq,tag,source,created_ms,logical_bytes,regular_files}], total, truncated}` ordered by `seq` ascending |
+| `list_space_directories` | optional `query` (substring of path), `min_bytes` (on `logical_bytes`), `limit` 1..=50 (default 20) | `{rows:[{path,logical_bytes,files}], total, truncated}` (context order preserved) |
+| `list_largest_files` | optional `query` (substring of path), `min_bytes` (on `size`), `limit` 1..=50 (default 20) | `{rows:[{path,size}], total, truncated}` (context order preserved) |
+| `context_overview` | no arguments (`{}`) | `{vault, space}` counts and byte totals from the context (`null` for a missing source) |
+
+Loop mechanics:
+
+* The first request includes the `tools` array (each
+  `{"type":"function","function":{"name","description","parameters"}}`
+  with the strict parameter schema). Responses are parsed for
+  `choices[0].message.tool_calls` (`{id, type:"function",
+  function:{name, arguments}}`). When tool calls are present the
+  assistant message is appended with the protocol shape
+  `{"role":"assistant","content":null,"tool_calls":[...]}`, followed by
+  one tool result message `{"role":"tool","tool_call_id":...,"content":
+  "<deterministic JSON>"}` per call, and the request is repeated with
+  `tools`. The loop stops when a response carries final `content`.
+* **Argument validation is strict:** unknown fields, wrong types, and
+  out-of-range values are rejected. Unknown tool names or invalid
+  arguments/JSON **do not execute anything**; the model receives a
+  deterministic bounded error payload `{"error":"..."}` as the tool
+  result message so it can recover (still bounded by budget), and the
+  error is recorded in the trace. Structurally malformed tool calls
+  (missing id/name, wrong types, non-`function` type) fail the call with
+  a clear error.
+* **Caps:** at most **4** tool calls per response
+  (`ASK_MAX_TOOL_CALLS_PER_RESPONSE`) and **8** executed calls per Q&A
+  call (`ASK_MAX_TOOL_CALLS_TOTAL`); extra calls get a deterministic
+  error tool result (not executed) and are recorded. Every tool result
+  is bounded (the underlying context rows are already bounded).
+* **Budget:** a live `--tools` call requires `max_requests_per_call >= 2`
+  (`limnium ai config --max-requests-per-call N`), since the loop needs
+  at least one follow-up request; otherwise the call fails with guidance.
+  `max_requests_per_call` stays the hard request limit: exhausting it
+  mid-loop returns a clear error. Dry-run previews still work with a
+  budget of 1.
+* **Trace:** `AiAskReport.tool_calls` records `{name, arguments_digest
+  (SHA-256 over canonical args), result_bytes, error?}` — bounded
+  metadata only, no secrets, omitted from JSON when empty. CLI text
+  output prints one compact deterministic line per call (e.g. `tool:
+  find_snapshots -> 128 bytes` or `tool: <name> -> error: ...`). Usage
+  across loop requests is summed only when every response reports it
+  (otherwise unset — never guessed).
+* **Dry run** includes the tool schema in the preview body and sends
+  nothing.
+* History and tools combine: the history messages precede the tool loop
+  messages.
 
 ### `limnium ai duplicates [--path DIR]... [--from-snapshots] [--include-snapshots] [--seq N]... [--min-size S] [--no-perceptual] [--max-clusters N] [--dry-run] [--json] [--review-out FILE]`
 
@@ -315,7 +485,7 @@ endpoint, credential references only, no secret values in errors).
 | `ai-config-get` | Current `<vault>/ai.json` config with the endpoint redacted and `api_key_ref` shown as the reference only; `configured` / `valid` / `validation_error` fields mirror `limnium ai config` |
 | `ai-config-set` | Partial config patch (endpoint, model, `api_key_ref`, `clear_api_key_ref`, max output tokens, timeout, prices, insecure-http flag, JSON mode, request budget, temperature). Only `env:NAME` / `file:PATH` references are accepted; raw secrets are refused before saving; validation uses the core `AiConfig` rules |
 | `ai-test` | `AiTest { dry_run }` — connectivity check or redacted preview; dry run sends nothing and resolves no credential |
-| `ai-ask` | `AiAsk { question, include_vault, path, dry_run }` — read-only Q&A over deterministic vault/space metadata (never file contents) |
+| `ai-ask` | `AiAsk { question, include_vault, path, dry_run, history, tools }` — read-only Q&A over deterministic vault/space metadata (never file contents); `history` (`Vec<AskHistoryTurn>`) and `tools` are serde-defaulted so older requests without them still parse; supports the bounded history (multi-turn `ai chat` sends each turn over IPC) and the bounded read-only metadata tool loop; streaming is direct-mode only (not over the single-reply IPC) |
 | `ai-duplicates` | `AiDuplicates { paths, from_snapshots, include_snapshots, seqs, filters/options, max_clusters, max_members_per_cluster, max_prompt_bytes, dry_run }` — live and/or vault snapshot scan (same flags as `duplicates scan`) + advisory model review; returns the validated review report, never deletes or moves files; snapshot members stay immutable |
 | `ai-organize-plan` | `AiOrganizePlan { root, max_files, dry_run }` — bounded metadata inventory + model call; returns the validated plan report (`plan` is nested and stateless JSON) and touches no files |
 | `ai-organize-apply` | `AiOrganizeApply { plan, confirm, no_backup, tag, plan_file }` — core revalidates the plan digest and filesystem, requires `confirm == plan.plan_id`, takes a pre-organize vault snapshot by default, journals every move, and returns the apply report |
@@ -338,11 +508,21 @@ The GPUI app is a client of the same daemon IPC:
   displayed. Below the config card is a **read-only Q&A panel**:
   question input, optional include-vault-context toggle (metadata
   only — never file contents), optional live path for a bounded
-  space-scan summary, **Ask AI · dry run** (redacted preview, sends
-  nothing) and **Ask AI** buttons, a bounded answer rendering, usage
-  and estimated cost, preview/context digest lines, and an
-  offline/unavailable message. It never mutates anything and uses the
-  same `Request::AiAsk` IPC as `limnium ai ask`.
+  space-scan summary, an **Allow read-only tools** toggle (sends
+  `tools: true`; the bounded metadata-only tool loop with the same
+  schema/caps/budget requirement as the CLI), **Clear conversation**
+  (forgets the bounded in-memory transcript; the transcript is also
+  cleared on vault switch), **Ask AI · dry run** (redacted preview,
+  sends nothing) and **Ask AI** buttons, the prior Q/A turns (newest
+  last, bounded by the same core history limits: 8 turns / 16 KiB,
+  answers truncated at 4000 chars), a bounded answer rendering with its
+  tool-call trace (`tool: <name> -> N bytes` / error), usage and
+  estimated cost, preview/context digest lines, and an
+  offline/unavailable message. Each `Request::AiAsk` carries the bounded
+  history (completed live turns only — dry runs, errors, and offline
+  replies never fabricate history). Streaming is not available in the
+  GUI (request/reply over daemon IPC). It never mutates anything and
+  uses the same `Request::AiAsk` IPC as `limnium ai ask`.
 * **Review → duplicates** — after a scan, **Ask AI for review
   (advisory)** (or dry run) sends `ai-duplicates` over the same scan
   form's filters — live folders and/or vault snapshot settings
@@ -373,17 +553,49 @@ The GPUI app is a client of the same daemon IPC:
   endpoint omits usage, cost stays unset rather than guessed.
 * `max_output_tokens` bounds the requested completion length;
   `max_requests_per_call` (default 1) is a hard per-command request
-  budget enforced by the client. Prompts have deterministic byte caps
-  (64 KiB duplicate digest, 256 KiB organize inventory, 16 KiB ask
-  context, 8000-char question).
+  budget enforced by the client. The `--tools` loop requires
+  `max_requests_per_call >= 2` for a live call (one follow-up request)
+  and still cannot exceed the budget; tool calls are capped at 4 per
+  response and 8 per call. Prompts have deterministic byte caps (64 KiB
+  duplicate digest, 256 KiB organize inventory, 16 KiB ask context,
+  8000-char question, 8 history turns / 16 KiB history, 4000-char
+  history answers).
 * `response_format: {"type":"json_object"}` is sent only for structured
-  calls when `json_mode` is true; `ask` sends plain chat.
+  calls when `json_mode` is true; `ask` sends plain chat. Streamed asks
+  send `"stream": true` and no `response_format`.
+* Streaming usage/cost: streaming endpoints often omit usage; usage is
+  captured only when a stream chunk carries a `usage` object, and
+  `estimated_cost_usd` stays unset otherwise (never guessed). Multi-request
+  tool-loop usage is summed only when every response reports it;
+  otherwise usage/cost stays unset.
 
 ## Residual gaps (honest)
 
-* No streaming, conversation history, or multi-request tool loops;
-  one prompt in, one structured answer out. The GUI Q&A panel shows one
-  bounded answer (4000 characters on screen) and keeps no history.
+* **Streaming is direct-mode only.** The daemon IPC is one JSON reply
+  per request, so `--daemon ai ask --stream` and `--daemon ai chat
+  --stream` fail with a clear error, and the GUI Q&A panel is
+  request/reply (no streaming in the GUI). `--stream` cannot be combined
+  with `--tools` (streamed tool-call loops are not supported). Usage and
+  cost stay unset when a streaming endpoint omits usage — never guessed.
+* **Conversation history is bounded and in-memory.** At most 8 turns /
+  16 KiB (oldest dropped first, answers truncated at 4000 chars with an
+  ellipsis, over-long questions rejected). The CLI `ai chat` session and
+  GUI transcript are not persisted; `ai ask --history-file` reads a
+  caller-supplied JSON array. `ai chat` appends only completed live
+  turns (dry runs and errors are not appended).
+* **Tools are bounded read-only metadata queries only.** The four tools
+  (`find_snapshots`, `list_space_directories`, `list_largest_files`,
+  `context_overview`) operate strictly on the already-bounded
+  `AskContext` metadata — never file contents, never vault access, no
+  new data sources, no mutation, no arbitrary tool execution. Unknown
+  tools, invalid arguments/JSON, and calls beyond the caps (4 per
+  response, 8 per call) get deterministic bounded error tool results and
+  are recorded in the metadata-only trace; nothing is executed for them.
+  A live tools call needs `max_requests_per_call >= 2`; exhausting the
+  request budget mid-loop is a clear error.
+* The GUI Q&A panel shows the bounded transcript (prior turns) plus one
+  bounded answer (4000 characters on screen) with its tool trace; it
+  never fabricates sample history offline.
 * Duplicate review is single-shot over at most `--max-clusters` and
   `max_members_per_cluster`; clusters dropped by budget/limits are
   flagged (`clusters_truncated`, `members_truncated`), and suggestions
@@ -415,17 +627,27 @@ Core: `limnium-core/tests/ai.rs` and
 `limnium-core/tests/organize.rs` (config validation, redaction,
 fenced-JSON parsing, usage/cost math, request budget,
 duplicate-response rejection matrix, context bounds, inventory bounds,
-plan tamper/drift refusal, source content fingerprints at plan time and
-modified-source refusal at apply, legacy fingerprint-less plans, apply→undo
-roundtrip, conflict handling, mid-flight failure via an injected rename in
-`organize.rs` unit tests, backup snapshot). CLI: `limnium-cli/tests/ai_cli.rs`
-(config, test dry-run/live, ask context determinism, duplicate review
+streaming SSE deltas/model/usage-or-omitted honesty/budget/redaction,
+history bounds/trim/truncation/digest compatibility/preview,
+tool loop execution + strict argument validation + caps + budget +
+history+tools combination, plan tamper/drift refusal, source content
+fingerprints at plan time and modified-source refusal at apply, legacy
+fingerprint-less plans, apply→undo roundtrip, conflict handling,
+mid-flight failure via an injected rename in `organize.rs` unit tests,
+backup snapshot). HTTP SSE framing/failure tests live in `http.rs` unit
+tests (chunked split writes with incremental delivery, content-length,
+`[DONE]`, non-2xx redacted snippet, premature EOF). CLI: `limnium-cli/tests/ai_cli.rs`
+(config, test dry-run/live, ask context determinism, `--stream`
+JSON/human output contract, `--history-file` validation, `--tools`
+budget/trace/dry-run, `ai chat` NDJSON/history/`/clear`/dry-run/stream
+and daemon history turns, `--daemon --stream` clear errors, duplicate review
 over live and snapshot scans + `--review-out` + flag validation, organize
 plan/apply/undo + modified-source refusal + conflict + `--no-backup`,
 localized help, `--daemon` parity including snapshot review). Daemon IPC:
 unit tests in `limnium-cli/src/daemon.rs` cover config get/set
 (redaction, raw-secret refusal), test/ask against a local mock HTTP
-server, duplicate review (live and snapshot-only, advisory only), and
+server (including history and tools pass-through and old/new request JSON),
+duplicate review (live and snapshot-only, advisory only), and
 organize plan→apply→undo over the IPC handlers including wrong/missing
 confirmation, tampered-plan refusal, and journal re-apply refusal. GUI:
 `limnium-app/src/ai_ui.rs` pure helper tests (config form/secret

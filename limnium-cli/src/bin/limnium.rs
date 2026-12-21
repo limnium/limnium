@@ -1,7 +1,7 @@
 //! `limnium` — the CLI client. Works standalone (direct vault
 //! access) or as a client of `limniumd` when the daemon is running.
 
-use std::io::Write as _;
+use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -1398,6 +1398,34 @@ enum AiAction {
         /// Include a space-scan summary of this directory (metadata only).
         #[arg(long)]
         path: Option<PathBuf>,
+        /// Stream response deltas as they arrive (direct mode only; not with --daemon).
+        #[arg(long)]
+        stream: bool,
+        /// Allow the bounded read-only metadata tools (live calls need `max_requests_per_call` >= 2).
+        #[arg(long)]
+        tools: bool,
+        /// JSON array of prior {question, answer} turns for scripted follow-ups.
+        #[arg(long = "history-file", value_name = "FILE")]
+        history_file: Option<PathBuf>,
+    },
+    /// Interactive multi-turn read-only Q&A reading questions line by line from stdin
+    /// (`/clear` resets history; `/exit` or `/quit` ends the session).
+    Chat {
+        /// Include vault status and latest-snapshot summary context in each turn.
+        #[arg(long = "include-vault", alias = "context")]
+        include_vault: bool,
+        /// Include a space-scan summary of this directory (metadata only).
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Print the redacted request preview for each turn without sending anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Stream response deltas as they arrive (direct mode only; not with --daemon).
+        #[arg(long)]
+        stream: bool,
+        /// Allow the bounded read-only metadata tools (live calls need `max_requests_per_call` >= 2).
+        #[arg(long)]
+        tools: bool,
     },
     /// Advisory duplicate-cluster review with the configured model (never deletes or moves files).
     Duplicates {
@@ -2614,6 +2642,30 @@ fn run_cli() -> ExitCode {
         };
     }
 
+    // `ai chat` is an interactive multi-turn loop: each turn is one
+    // `ai-ask` request (direct or over daemon IPC), so it is dispatched
+    // before the single-command daemon/direct pipelines.
+    if let Cmd::Ai {
+        action:
+            AiAction::Chat {
+                include_vault,
+                path,
+                dry_run,
+                stream,
+                tools,
+            },
+    } = &cli.cmd
+    {
+        let options = AiChatCliOptions {
+            include_vault: *include_vault,
+            path: path.clone(),
+            dry_run: *dry_run,
+            stream: *stream,
+            tools: *tools,
+        };
+        return run_ai_chat(&vault_dir, identity.as_deref(), json, cli.daemon, &options);
+    }
+
     // Daemon-first commands: when the daemon is running, drive it.
     if cli.daemon
         && !matches!(
@@ -3751,7 +3803,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Space { action } => space_cmd(vault_dir, action, identity),
         Cmd::Reclaim { action } => reclaim_cmd(vault_dir, action, identity),
         Cmd::Duplicates { action } => duplicates_cmd(vault_dir, action, identity),
-        Cmd::Ai { action } => ai_cmd(vault_dir, identity, action),
+        Cmd::Ai { action } => ai_cmd(vault_dir, identity, json, action),
         Cmd::Parity { action } => parity_cmd(vault_dir, action),
         Cmd::Repair => repair_cmd(vault_dir),
         Cmd::Redundancy { action } => redundancy_cmd(vault_dir, &action),
@@ -4641,12 +4693,31 @@ fn ai_daemon_request(action: &AiAction) -> Result<Request, String> {
             dry_run,
             context,
             path,
-        } => Ok(Request::AiAsk {
-            question: question.join(" "),
-            include_vault: *context,
-            path: path.as_ref().map(|dir| dir.to_string_lossy().to_string()),
-            dry_run: *dry_run,
-        }),
+            stream,
+            tools,
+            history_file,
+        } => {
+            if *stream {
+                return Err(error_line(
+                    "--stream works only in direct mode (daemon IPC returns one reply per request; rerun without --daemon)",
+                ));
+            }
+            let history = match history_file {
+                Some(path) => load_ai_history_file(path).map_err(|message| error_line(&message))?,
+                None => Vec::new(),
+            };
+            Ok(Request::AiAsk {
+                question: question.join(" "),
+                include_vault: *context,
+                path: path.as_ref().map(|dir| dir.to_string_lossy().to_string()),
+                dry_run: *dry_run,
+                history,
+                tools: *tools,
+            })
+        }
+        AiAction::Chat { .. } => Err(error_line(
+            "ai chat is handled as a sequence of ai-ask requests before daemon request mapping",
+        )),
         AiAction::Duplicates {
             paths,
             from_snapshots,
@@ -8334,7 +8405,7 @@ fn duplicates_cmd(
 }
 
 #[allow(clippy::too_many_lines)]
-fn ai_cmd(vault_dir: &Path, identity: Option<&Path>, action: AiAction) -> CmdResult {
+fn ai_cmd(vault_dir: &Path, identity: Option<&Path>, json: bool, action: AiAction) -> CmdResult {
     match action {
         AiAction::Config {
             endpoint,
@@ -8475,14 +8546,26 @@ fn ai_cmd(vault_dir: &Path, identity: Option<&Path>, action: AiAction) -> CmdRes
             dry_run,
             context,
             path,
+            stream,
+            tools,
+            history_file,
         } => ai_ask_cmd(
             vault_dir,
             identity,
-            &question,
-            dry_run,
-            context,
-            path.as_deref(),
+            json,
+            &AiAskCliOptions {
+                question: question.join(" "),
+                dry_run,
+                include_vault: context,
+                path,
+                stream,
+                tools,
+                history_file,
+            },
         ),
+        AiAction::Chat { .. } => Err(limnium_core::VaultError::Corrupt(
+            "internal: ai chat is dispatched before the single-command pipeline".to_string(),
+        )),
         AiAction::Duplicates {
             paths,
             from_snapshots,
@@ -8510,16 +8593,32 @@ fn ai_cmd(vault_dir: &Path, identity: Option<&Path>, action: AiAction) -> CmdRes
     }
 }
 
-fn ai_ask_cmd(
-    vault_dir: &Path,
-    identity: Option<&Path>,
-    words: &[String],
+#[allow(clippy::struct_excessive_bools)]
+struct AiAskCliOptions {
+    question: String,
     dry_run: bool,
     include_vault: bool,
+    path: Option<PathBuf>,
+    stream: bool,
+    tools: bool,
+    history_file: Option<PathBuf>,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+struct AiChatCliOptions {
+    include_vault: bool,
+    path: Option<PathBuf>,
+    dry_run: bool,
+    stream: bool,
+    tools: bool,
+}
+
+fn build_ask_context(
+    vault_dir: &Path,
+    identity: Option<&Path>,
+    include_vault: bool,
     path: Option<&Path>,
-) -> CmdResult {
-    let question = words.join(" ");
-    let config = limnium_core::ai::AiConfig::load(vault_dir)?;
+) -> Result<limnium_core::ai::AskContext, limnium_core::VaultError> {
     let mut context = limnium_core::ai::AskContext::default();
     if include_vault {
         ensure_vault_dir(vault_dir)?;
@@ -8539,8 +8638,296 @@ fn ai_ask_cmd(
         let scan = limnium_core::space::scan_directory(dir, &scan_opts)?;
         context.space = Some(limnium_core::ai::ask_space_context(&scan));
     }
-    let report = limnium_core::ai::answer_question(&config, &question, &context, dry_run)?;
-    to_json(report)
+    Ok(context)
+}
+
+fn load_ai_history_file(path: &Path) -> Result<Vec<limnium_core::ai::AskHistoryTurn>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read --history-file {}: {error}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "--history-file {} is not valid JSON: {error}",
+            path.display()
+        )
+    })?;
+    let array = value.as_array().ok_or_else(|| {
+        format!(
+            "--history-file {} must be a JSON array of {{question, answer}} objects",
+            path.display()
+        )
+    })?;
+    let mut turns = Vec::with_capacity(array.len());
+    for (index, item) in array.iter().enumerate() {
+        let object = item.as_object().ok_or_else(|| {
+            format!(
+                "--history-file {} entry {index} must be an object with string question and answer",
+                path.display()
+            )
+        })?;
+        for key in object.keys() {
+            if key != "question" && key != "answer" {
+                return Err(format!(
+                    "--history-file {} entry {index} has unexpected key `{key}`",
+                    path.display()
+                ));
+            }
+        }
+        let question = object
+            .get("question")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                format!(
+                    "--history-file {} entry {index} needs a string `question`",
+                    path.display()
+                )
+            })?;
+        let answer = object
+            .get("answer")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                format!(
+                    "--history-file {} entry {index} needs a string `answer`",
+                    path.display()
+                )
+            })?;
+        turns.push(limnium_core::ai::AskHistoryTurn {
+            question: question.to_string(),
+            answer: answer.to_string(),
+        });
+    }
+    limnium_core::ai::bound_ask_history(&turns)
+        .map_err(|error| format!("--history-file {}: {error}", path.display()))
+}
+
+/// Streams response deltas to stderr as progress under `--json` (so
+/// stdout stays one valid JSON report) or to stdout otherwise.
+struct StreamPrinter {
+    json: bool,
+    active: bool,
+    wrote: bool,
+}
+
+impl StreamPrinter {
+    fn new(json: bool, active: bool) -> Self {
+        Self {
+            json,
+            active,
+            wrote: false,
+        }
+    }
+
+    fn emit(&mut self, delta: &str) {
+        if !self.active || delta.is_empty() {
+            return;
+        }
+        self.wrote = true;
+        if self.json {
+            eprint!("{delta}");
+            let _ = std::io::stderr().flush();
+        } else {
+            print!("{delta}");
+            let _ = std::io::stdout().flush();
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.active && self.wrote {
+            if self.json {
+                eprintln!();
+            } else {
+                println!();
+            }
+        }
+    }
+}
+
+fn ai_ask_cmd(
+    vault_dir: &Path,
+    identity: Option<&Path>,
+    json: bool,
+    options: &AiAskCliOptions,
+) -> CmdResult {
+    let config = limnium_core::ai::AiConfig::load(vault_dir)?;
+    let context = build_ask_context(
+        vault_dir,
+        identity,
+        options.include_vault,
+        options.path.as_deref(),
+    )?;
+    let history = match &options.history_file {
+        Some(path) => load_ai_history_file(path).map_err(limnium_core::VaultError::InvalidInput)?,
+        None => Vec::new(),
+    };
+    let ask_options = limnium_core::ai::AskOptions {
+        history,
+        tools: options.tools,
+        stream: options.stream,
+    };
+    let mut printer = StreamPrinter::new(json, options.stream && !options.dry_run);
+    let result = limnium_core::ai::answer_question_with_options(
+        &config,
+        &options.question,
+        &context,
+        &ask_options,
+        options.dry_run,
+        &mut |delta| printer.emit(delta),
+    );
+    printer.finish();
+    to_json(result?)
+}
+
+fn print_cli_error(json: bool, message: &str) {
+    if json {
+        println!("{}", serde_json::json!({"ok": false, "error": message}));
+    } else {
+        eprintln!("{}", error_line(message));
+    }
+}
+
+/// Interactive multi-turn read-only Q&A: reads questions line by line
+/// from stdin until EOF or `/exit`/`/quit`; `/clear` resets history.
+/// Each turn is one `ai-ask` request (direct or over daemon IPC) with
+/// the accumulated bounded history. Under `--json` each turn prints one
+/// JSON report per line (NDJSON, deterministically ordered by input).
+#[allow(clippy::too_many_lines)]
+fn run_ai_chat(
+    vault_dir: &Path,
+    identity: Option<&Path>,
+    json: bool,
+    daemon: bool,
+    chat: &AiChatCliOptions,
+) -> ExitCode {
+    if chat.stream && daemon {
+        let message = "--stream works only in direct mode (daemon IPC returns one reply per request; rerun without --daemon)";
+        if json {
+            println!("{}", serde_json::json!({"ok": false, "error": message}));
+        } else {
+            eprintln!("{}", error_line(message));
+        }
+        return ExitCode::FAILURE;
+    }
+    let direct = if daemon {
+        None
+    } else {
+        let config = match limnium_core::ai::AiConfig::load(vault_dir) {
+            Ok(config) => config,
+            Err(error) => {
+                print_cli_error(json, &error.to_string());
+                return ExitCode::FAILURE;
+            }
+        };
+        let context = match build_ask_context(
+            vault_dir,
+            identity,
+            chat.include_vault,
+            chat.path.as_deref(),
+        ) {
+            Ok(context) => context,
+            Err(error) => {
+                print_cli_error(json, &error.to_string());
+                return ExitCode::FAILURE;
+            }
+        };
+        Some((config, context))
+    };
+    let mut history: Vec<limnium_core::ai::AskHistoryTurn> = Vec::new();
+    let mut had_error = false;
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                print_cli_error(json, &format!("cannot read standard input: {error}"));
+                return ExitCode::FAILURE;
+            }
+        }
+        let question = line.trim();
+        if question.is_empty() {
+            continue;
+        }
+        if question == "/exit" || question == "/quit" {
+            break;
+        }
+        if question == "/clear" {
+            history.clear();
+            if !json {
+                println!("conversation cleared");
+            }
+            continue;
+        }
+        let ask_options = limnium_core::ai::AskOptions {
+            history: history.clone(),
+            tools: chat.tools,
+            stream: chat.stream,
+        };
+        let outcome: Result<serde_json::Value, String> = if let Some((config, context)) = &direct {
+            let mut printer = StreamPrinter::new(json, chat.stream && !chat.dry_run);
+            let result = limnium_core::ai::answer_question_with_options(
+                config,
+                question,
+                context,
+                &ask_options,
+                chat.dry_run,
+                &mut |delta| printer.emit(delta),
+            );
+            printer.finish();
+            result
+                .map_err(|error| error.to_string())
+                .and_then(|report| to_json(report).map_err(|error| error.to_string()))
+        } else {
+            let request = Request::AiAsk {
+                question: question.to_string(),
+                include_vault: chat.include_vault,
+                path: chat
+                    .path
+                    .as_ref()
+                    .map(|dir| dir.to_string_lossy().to_string()),
+                dry_run: chat.dry_run,
+                history: ask_options.history.clone(),
+                tools: chat.tools,
+            };
+            match ipc::call(vault_dir, &request) {
+                Ok(reply) if reply.ok => Ok(reply.result.unwrap_or_else(|| serde_json::json!({}))),
+                Ok(reply) => Err(reply.error.unwrap_or_default()),
+                Err(error) => Err(daemon_not_reachable_line(&error.to_string())),
+            }
+        };
+        match outcome {
+            Ok(value) => {
+                if let Ok(report) =
+                    serde_json::from_value::<limnium_core::ai::AiAskReport>(value.clone())
+                {
+                    if !chat.dry_run && report.sent && !report.answer.is_empty() {
+                        let mut next = history.clone();
+                        next.push(limnium_core::ai::AskHistoryTurn {
+                            question: report.question.clone(),
+                            answer: report.answer.clone(),
+                        });
+                        if let Ok(bounded) = limnium_core::ai::bound_ask_history(&next) {
+                            history = bounded;
+                        }
+                    }
+                }
+                if json {
+                    println!("{value}");
+                } else {
+                    print_ai_ask(&value);
+                }
+            }
+            Err(message) => {
+                had_error = true;
+                print_cli_error(json, &message);
+            }
+        }
+    }
+    if had_error {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
@@ -10048,6 +10435,11 @@ fn print_ai_test(value: &serde_json::Value) {
 fn print_ai_ask(value: &serde_json::Value) {
     if value["dry_run"].as_bool().unwrap_or(false) {
         println!("ai ask (dry run): no request sent");
+        if let Some(turns) = value["history_turns"].as_u64() {
+            if turns > 0 {
+                println!("  history: {turns} prior turn(s)");
+            }
+        }
         print_ai_preview(&value["preview"]);
         if let Some(digest) = value["context_digest"].as_str() {
             println!(
@@ -10058,7 +10450,25 @@ fn print_ai_ask(value: &serde_json::Value) {
         return;
     }
     println!("ai ask · model {}", value["model"].as_str().unwrap_or("?"));
-    println!("{}", value["answer"].as_str().unwrap_or(""));
+    if let Some(turns) = value["history_turns"].as_u64() {
+        if turns > 0 {
+            println!("history: {turns} prior turn(s)");
+        }
+    }
+    for call in value["tool_calls"].as_array().into_iter().flatten() {
+        let name = call["name"].as_str().unwrap_or("?");
+        if let Some(error) = call["error"].as_str() {
+            println!("tool: {name} -> error: {error}");
+        } else {
+            println!(
+                "tool: {name} -> {} bytes",
+                call["result_bytes"].as_u64().unwrap_or(0)
+            );
+        }
+    }
+    if !value["streamed"].as_bool().unwrap_or(false) {
+        println!("{}", value["answer"].as_str().unwrap_or(""));
+    }
     print_ai_usage(value);
 }
 
@@ -12253,6 +12663,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             AiAction::Config { .. } => "ai-config",
             AiAction::Test { .. } => "ai-test",
             AiAction::Ask { .. } => "ai-ask",
+            AiAction::Chat { .. } => "ai-chat",
             AiAction::Duplicates { .. } => "ai-duplicates",
             AiAction::Organize { action } => match action {
                 OrganizeAction::Plan { .. } => "ai-organize-plan",

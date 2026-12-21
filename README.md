@@ -424,6 +424,9 @@ limnium ai config --endpoint http://127.0.0.1:11434/v1/chat/completions \
   --model llama3.1                       # any OpenAI-compatible endpoint (Ollama, LM Studio, ...)
 limnium ai test --dry-run               # redacted preview only; zero network
 limnium ai ask "how are my snapshots growing?" --context --json
+limnium ai ask "what changed?" --context --tools --json     # bounded read-only metadata tools
+limnium ai ask "and which is newest?" --stream              # streamed SSE deltas (direct mode)
+limnium ai chat --include-vault --json                      # multi-turn REPL (NDJSON), bounded history
 limnium ai duplicates --path ~/Pictures --dry-run --json
 limnium ai duplicates --path ~/Pictures --review-out ~/ai-review.json --json
 limnium ai organize plan ~/Downloads --plan-out ~/organize-plan.json --json
@@ -435,7 +438,16 @@ Air-gapped by default: nothing is sent until you configure an endpoint
 and invoke a live command; `--dry-run` prints the redacted request
 preview. The API key is stored only as an `env:VAR`, `file:PATH`, or
 `keychain:SERVICE/ACCOUNT` reference and resolved at call time. Prompts carry paths and metadata
-(size, timestamps, evidence) — never file contents. Duplicate review is
+(size, timestamps, evidence) — never file contents. Conversation
+history is bounded (8 turns / 16 KiB; answers truncated at 4000 chars),
+passable via `ai ask --history-file FILE` or the `ai chat` REPL. The
+optional `--tools` loop runs four strictly-local read-only tools over
+the bounded metadata context only (no file contents, no vault access,
+no mutation), with strict argument validation, caps (4 per response,
+8 per call), verbatim error tool messages, and a metadata-only trace;
+live tools need `max_requests_per_call >= 2`. `--stream` decodes SSE
+incrementally in direct mode only (never over the single-reply daemon
+IPC; usage/cost stay unset when the stream omits usage). Duplicate review is
 advisory under the Trust law (exact clusters get `trust: "exact"`,
 similar clusters `review_required`; this command never deletes).
 Organize plans are strictly validated (relative paths only, no
@@ -445,9 +457,13 @@ default, journal every move, and undo without clobbering user data.
 Full reference, privacy model, local-model examples, cost/token honesty
 and residual gaps: [`docs/ai.md`](docs/ai.md).
 
-Every AI command also runs through the resident daemon with `--daemon`,
-and the desktop app exposes the same daemon IPC flows: **Settings → AI
-assistant** (config, status, dry-run and live test), the duplicates
+Every AI command also runs through the resident daemon with `--daemon`
+(streaming is direct-mode only), and the desktop app exposes the same
+daemon IPC flows: **Settings → AI
+assistant** (config, status, dry-run and live test, plus a read-only Q&A
+panel with a bounded in-memory conversation transcript, Clear
+conversation, an Allow read-only tools toggle with its trace, and
+honest offline/sample states), the duplicates
 panel's **Ask AI for review (advisory)** (Trust-law badges, never
 mutates), and **Explorer → Live disk → AI folder organizer** (advisory
 plan summary, typed exact plan-id confirmation, Apply with a

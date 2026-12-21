@@ -1490,6 +1490,8 @@ fn handle_ai_ask_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Repl
         include_vault,
         path,
         dry_run,
+        history,
+        tools,
     } = request
     else {
         return Reply::err("internal: not an ai ask request");
@@ -1526,7 +1528,19 @@ fn handle_ai_ask_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Repl
         };
         context.space = Some(limnium_core::ai::ask_space_context(&scan));
     }
-    match limnium_core::ai::answer_question(&config, question, &context, *dry_run) {
+    let options = limnium_core::ai::AskOptions {
+        history: history.clone(),
+        tools: *tools,
+        stream: false,
+    };
+    match limnium_core::ai::answer_question_with_options(
+        &config,
+        question,
+        &context,
+        &options,
+        *dry_run,
+        &mut |_| {},
+    ) {
         Ok(report) => match serde_json::to_value(&report) {
             Ok(value) => Reply::ok(value),
             Err(error) => Reply::err(error.to_string()),
@@ -5288,6 +5302,7 @@ mod tests {
         requests: usize,
         status: u16,
         content: String,
+        bodies: Vec<serde_json::Value>,
     }
 
     struct MockAi {
@@ -5304,6 +5319,7 @@ mod tests {
                 requests: 0,
                 status: 200,
                 content: "{\"ok\":true}".to_string(),
+                bodies: Vec::new(),
             }));
             let thread_state = Arc::clone(&state);
             std::thread::spawn(move || {
@@ -5332,6 +5348,10 @@ mod tests {
 
         fn request_count(&self) -> usize {
             self.state.lock().expect("mock ai state").requests
+        }
+
+        fn bodies(&self) -> Vec<serde_json::Value> {
+            self.state.lock().expect("mock ai state").bodies.clone()
         }
     }
 
@@ -5365,9 +5385,11 @@ mod tests {
         if content_length > 0 {
             reader.read_exact(&mut body)?;
         }
+        let body_json = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
         let (status, response_body) = {
             let mut guard = state.lock().expect("mock ai state");
             guard.requests += 1;
+            guard.bodies.push(body_json);
             let completion = serde_json::json!({
                 "id": "chatcmpl-daemon-mock",
                 "object": "chat.completion",
@@ -5569,6 +5591,8 @@ mod tests {
                 include_vault: true,
                 path: Some(space.display().to_string()),
                 dry_run: false,
+                history: Vec::new(),
+                tools: false,
             },
             &shared,
         );
@@ -5596,6 +5620,8 @@ mod tests {
                 include_vault: false,
                 path: None,
                 dry_run: true,
+                history: Vec::new(),
+                tools: false,
             },
             &shared,
         );
@@ -5604,6 +5630,102 @@ mod tests {
         assert_eq!(value["sent"], false);
         assert!(value["preview"].is_object(), "{value}");
         assert_eq!(mock.request_count(), 2, "dry ask sends nothing");
+
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_ask_over_ipc_passes_history_and_tools_to_the_model() {
+        let dir = temp_dir("ai-ask-history-tools-ipc");
+        let vault_dir = dir.join("vault");
+        let shared = test_shared(&vault_dir);
+        let mock = MockAi::start();
+        configure_mock_ai(&vault_dir, &shared, mock.endpoint());
+        mock.set_content("follow-up answer");
+        let history = vec![limnium_core::ai::AskHistoryTurn {
+            question: "first q".to_string(),
+            answer: "first a".to_string(),
+        }];
+        let ask = handle_request(
+            &Request::AiAsk {
+                question: "second q".to_string(),
+                include_vault: false,
+                path: None,
+                dry_run: false,
+                history,
+                tools: false,
+            },
+            &shared,
+        );
+        assert!(ask.ok, "{ask:?}");
+        let value = ask.result.expect("ask result");
+        assert_eq!(value["answer"], "follow-up answer");
+        assert_eq!(value["history_turns"], 1);
+        let bodies = mock.bodies();
+        let messages = bodies[0]["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[1]["content"], "Question: first q");
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[2]["content"], "first a");
+        assert_eq!(messages[3]["content"], "Question: second q");
+        assert!(bodies[0].get("tools").is_none());
+
+        // Tools pass through the IPC request once the budget allows the loop.
+        let raised = handle_request(
+            &Request::AiConfigSet {
+                endpoint: None,
+                model: None,
+                api_key_ref: None,
+                clear_api_key_ref: false,
+                max_output_tokens: None,
+                timeout_secs: None,
+                input_cost_per_million_usd: None,
+                output_cost_per_million_usd: None,
+                allow_insecure_http: None,
+                json_mode: None,
+                max_requests_per_call: Some(2),
+                temperature: None,
+            },
+            &shared,
+        );
+        assert!(raised.ok, "{raised:?}");
+        mock.set_content("tools answer");
+        let tools_ask = handle_request(
+            &Request::AiAsk {
+                question: "tool q".to_string(),
+                include_vault: false,
+                path: None,
+                dry_run: false,
+                history: Vec::new(),
+                tools: true,
+            },
+            &shared,
+        );
+        assert!(tools_ask.ok, "{tools_ask:?}");
+        let value = tools_ask.result.expect("tools result");
+        assert_eq!(value["answer"], "tools answer");
+        let bodies = mock.bodies();
+        let last = bodies.last().expect("last request");
+        assert_eq!(last["tools"].as_array().map(Vec::len), Some(4));
+
+        // Dry run with tools previews the schema and sends nothing.
+        let before = mock.request_count();
+        let dry = handle_request(
+            &Request::AiAsk {
+                question: "q".to_string(),
+                include_vault: false,
+                path: None,
+                dry_run: true,
+                history: Vec::new(),
+                tools: true,
+            },
+            &shared,
+        );
+        assert!(dry.ok, "{dry:?}");
+        let value = dry.result.expect("dry");
+        assert_eq!(value["preview"]["tools"], true);
+        assert_eq!(mock.request_count(), before);
 
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);

@@ -1400,6 +1400,8 @@ impl VaultClient for DaemonClient {
             include_vault: request.include_vault,
             path: request.path.clone(),
             dry_run: request.dry_run,
+            history: request.history.clone(),
+            tools: request.tools,
         })?;
         Some(value.and_then(|value| {
             serde_json::from_value::<limnium_core::ai::AiAskReport>(value)

@@ -431,15 +431,35 @@ pub struct AiAskForm {
     pub include_vault: bool,
     /// Optional live folder whose bounded space-scan summary is included.
     pub path: String,
+    /// Allow the bounded read-only metadata tools (no vault access, no
+    /// file contents, no mutation).
+    pub tools: bool,
 }
 
 impl AiAskForm {
-    /// Build a `Request::AiAsk` from the form fields.
+    /// Build a `Request::AiAsk` from the form fields (no prior history).
     ///
     /// # Errors
     ///
-    /// Empty question or a question over `ASK_MAX_QUESTION_CHARS`.
+    /// Empty question, a question over `ASK_MAX_QUESTION_CHARS`, or
+    /// invalid history.
     pub fn build_request(&self, dry_run: bool) -> Result<AiAskRequest, String> {
+        self.build_request_with_history(dry_run, &[])
+    }
+
+    /// Build a `Request::AiAsk` from the form fields plus bounded prior
+    /// conversation history (validated and bounded by
+    /// [`limnium_core::ai::bound_ask_history`]).
+    ///
+    /// # Errors
+    ///
+    /// Empty question, a question over `ASK_MAX_QUESTION_CHARS`, or
+    /// invalid history.
+    pub fn build_request_with_history(
+        &self,
+        dry_run: bool,
+        history: &[limnium_core::ai::AskHistoryTurn],
+    ) -> Result<AiAskRequest, String> {
         let question = self.question.trim();
         if question.is_empty() {
             return Err("enter a question to ask the AI assistant".to_string());
@@ -457,13 +477,83 @@ impl AiAskForm {
         } else {
             Some(path.to_string())
         };
+        let bounded =
+            limnium_core::ai::bound_ask_history(history).map_err(|error| error.to_string())?;
         Ok(AiAskRequest {
             question: question.to_string(),
             include_vault: self.include_vault,
             path,
             dry_run,
+            history: bounded,
+            tools: self.tools,
         })
     }
+}
+
+/// Bounded in-memory conversation transcript for the Q&A panel: the
+/// newest kept prior turns, bounded by the same core limits as
+/// `ai ask --history-file` (at most `ASK_MAX_HISTORY_TURNS` turns and
+/// `ASK_MAX_HISTORY_BYTES` bytes, long answers truncated).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AiConversation {
+    history: Vec<limnium_core::ai::AskHistoryTurn>,
+}
+
+impl AiConversation {
+    /// The bounded prior turns (oldest first).
+    #[must_use]
+    pub fn turns(&self) -> &[limnium_core::ai::AskHistoryTurn] {
+        &self.history
+    }
+
+    /// Whether no turns are recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.history.is_empty()
+    }
+
+    /// Append one completed live Q/A turn and re-bound the transcript
+    /// deterministically (oldest turns dropped first; overlong answers
+    /// truncated by the core helper).
+    ///
+    /// # Errors
+    ///
+    /// Returns the core validation error when the turn cannot be bounded
+    /// (for example an over-long question).
+    pub fn record(&mut self, question: &str, answer: &str) -> Result<(), String> {
+        let mut next = self.history.clone();
+        next.push(limnium_core::ai::AskHistoryTurn {
+            question: question.trim().to_string(),
+            answer: answer.to_string(),
+        });
+        self.history =
+            limnium_core::ai::bound_ask_history(&next).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// Forget all prior turns.
+    pub fn clear(&mut self) {
+        self.history.clear();
+    }
+}
+
+/// Display lines for the prior Q/A turns (newest last, each bounded).
+#[must_use]
+pub fn conversation_lines(conversation: &AiConversation) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (index, turn) in conversation.turns().iter().enumerate() {
+        lines.push(format!(
+            "Q{}: {}",
+            index + 1,
+            bounded_answer(turn.question.trim(), MAX_ANSWER_CHARS)
+        ));
+        lines.push(format!(
+            "A{}: {}",
+            index + 1,
+            bounded_answer(&turn.answer, MAX_ANSWER_CHARS)
+        ));
+    }
+    lines
 }
 
 /// One text input in the Q&A panel (fixed order matches the focus-handle
@@ -592,6 +682,23 @@ pub fn ask_headline(report: &AiAskReport) -> String {
     )
 }
 
+/// Compact deterministic trace lines for read-only tool calls in a Q&A
+/// report (`tool: <name> -> <bytes> bytes` or `-> error: <message>`).
+#[must_use]
+pub fn ask_tool_lines(report: &AiAskReport) -> Vec<String> {
+    report
+        .tool_calls
+        .iter()
+        .map(|call| {
+            if let Some(error) = &call.error {
+                format!("tool: {} -> error: {error}", call.name)
+            } else {
+                format!("tool: {} -> {} bytes", call.name, call.result_bytes)
+            }
+        })
+        .collect()
+}
+
 /// Full Q&A report as plain lines (headline, state, context, preview or
 /// bounded answer, usage/cost, notes).
 #[must_use]
@@ -604,6 +711,13 @@ pub fn ask_report_lines(report: &AiAskReport) -> Vec<String> {
     if !report.question.trim().is_empty() {
         lines.push(format!("question: {}", report.question));
     }
+    if report.history_turns > 0 {
+        lines.push(format!(
+            "history: {} prior turn(s) included",
+            report.history_turns
+        ));
+    }
+    lines.extend(ask_tool_lines(report));
     if let Some(preview) = ask_preview_line(report) {
         lines.push(preview);
     }
@@ -1422,6 +1536,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn ask_form_builds_request_and_formats_bounded_read_only_report() {
         let mut form = AiAskForm::default();
         assert!(!form.include_vault, "vault context is opt-in");
@@ -1476,11 +1591,18 @@ mod tests {
                 total_prompt_chars: 30,
                 request_bytes: 100,
                 prompt_digest: "digest".to_string(),
+                history_turns: 0,
+                history_chars: 0,
+                stream: false,
+                tools: false,
             }),
             usage: AiUsage::default(),
             estimated_cost_usd: None,
             answer: String::new(),
             notes: vec!["dry run: no request sent".to_string()],
+            history_turns: 0,
+            tool_calls: Vec::new(),
+            streamed: false,
         };
         let dry_lines = ask_report_lines(&dry).join("\n");
         assert!(dry_lines.contains("AI ask (dry run"), "{dry_lines}");
@@ -1524,6 +1646,145 @@ mod tests {
             bounded_answer("short", 10) == "short",
             "short answers unchanged"
         );
+    }
+
+    #[test]
+    fn ask_conversation_is_bounded_records_live_turns_and_clears() {
+        let mut conversation = AiConversation::default();
+        assert!(conversation.is_empty());
+        assert!(
+            conversation_lines(&conversation).is_empty(),
+            "empty conversation has no lines"
+        );
+        assert!(conversation.record("first q", "first a").is_ok());
+        assert!(conversation.record("second q", "second a").is_ok());
+        assert_eq!(conversation.turns().len(), 2);
+        assert_eq!(
+            conversation_lines(&conversation),
+            vec![
+                "Q1: first q".to_string(),
+                "A1: first a".to_string(),
+                "Q2: second q".to_string(),
+                "A2: second a".to_string(),
+            ]
+        );
+        // Recording more than the cap keeps the newest turns only.
+        for index in 0..10 {
+            conversation
+                .record(&format!("q{index}"), &format!("a{index}"))
+                .expect("record");
+        }
+        assert_eq!(
+            conversation.turns().len(),
+            limnium_core::ai::ASK_MAX_HISTORY_TURNS
+        );
+        assert_eq!(conversation.turns().last().expect("last").question, "q9");
+        assert!(conversation
+            .turns()
+            .iter()
+            .all(|turn| !turn.question.starts_with("first")));
+        // Overlong answers are truncated with an ellipsis by the shared helper.
+        let long = "x".repeat(limnium_core::ai::ASK_MAX_HISTORY_ANSWER_CHARS + 30);
+        let mut single = AiConversation::default();
+        single.record("long q", &long).expect("record long");
+        assert_eq!(
+            single.turns()[0].answer.chars().count(),
+            limnium_core::ai::ASK_MAX_HISTORY_ANSWER_CHARS + 1
+        );
+        assert!(single.turns()[0].answer.ends_with('…'));
+        // An unbounded question is rejected and leaves the transcript intact.
+        let huge = "q".repeat(limnium_core::ai::ASK_MAX_QUESTION_CHARS + 1);
+        let err = single.record(&huge, "a").expect_err("huge question");
+        assert!(err.contains("too long"), "{err}");
+        assert_eq!(single.turns().len(), 1);
+        single.clear();
+        assert!(single.is_empty());
+    }
+
+    #[test]
+    fn ask_form_carries_bounded_history_and_tools_toggle_into_request() {
+        let mut form = AiAskForm {
+            question: "follow up?".to_string(),
+            include_vault: false,
+            path: String::new(),
+            tools: true,
+        };
+        let history = vec![limnium_core::ai::AskHistoryTurn {
+            question: "first".to_string(),
+            answer: "answer".to_string(),
+        }];
+        let request = form
+            .build_request_with_history(false, &history)
+            .expect("ask with history");
+        assert!(request.tools, "tools toggle carried into the request");
+        assert_eq!(request.history, history);
+        assert_eq!(request.history.len(), 1);
+        assert!(
+            form.build_request(true).expect("plain").history.is_empty(),
+            "plain request carries no history"
+        );
+        assert!(form.build_request(true).expect("plain").tools);
+        form.tools = false;
+        assert!(!form.build_request(true).expect("plain").tools);
+        // Invalid history fails clearly.
+        let invalid = vec![limnium_core::ai::AskHistoryTurn {
+            question: "  ".to_string(),
+            answer: "a".to_string(),
+        }];
+        let err = form
+            .build_request_with_history(false, &invalid)
+            .expect_err("empty history question");
+        assert!(err.contains("empty question"), "{err}");
+
+        // Tool trace and history count appear in the report lines.
+        let report = AiAskReport {
+            schema: 1,
+            dry_run: false,
+            sent: true,
+            endpoint: "http://127.0.0.1:1/v1".to_string(),
+            model: "mock".to_string(),
+            prompt_digest: "digest".to_string(),
+            question: "follow up?".to_string(),
+            context_included: false,
+            context_bytes: 0,
+            context_digest: None,
+            context_sources: Vec::new(),
+            preview: None,
+            usage: AiUsage::default(),
+            estimated_cost_usd: None,
+            answer: "tool answer".to_string(),
+            notes: Vec::new(),
+            history_turns: 1,
+            tool_calls: vec![
+                limnium_core::ai::AiToolCallRecord {
+                    name: "find_snapshots".to_string(),
+                    arguments_digest: "a".repeat(64),
+                    result_bytes: 128,
+                    error: None,
+                },
+                limnium_core::ai::AiToolCallRecord {
+                    name: "context_overview".to_string(),
+                    arguments_digest: "b".repeat(64),
+                    result_bytes: 40,
+                    error: Some("unknown tool".to_string()),
+                },
+            ],
+            streamed: false,
+        };
+        let lines = ask_report_lines(&report).join("\n");
+        assert!(
+            lines.contains("history: 1 prior turn(s) included"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("tool: find_snapshots -> 128 bytes"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("tool: context_overview -> error: unknown tool"),
+            "{lines}"
+        );
+        assert!(lines.contains("answer: tool answer"), "{lines}");
     }
 
     #[test]

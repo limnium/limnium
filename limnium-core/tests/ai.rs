@@ -9,12 +9,16 @@ use std::path::{Path, PathBuf};
 
 use common::MockAi;
 use limnium_core::ai::{
-    answer_question, ask_space_context, ask_vault_context, build_ask_prompt,
+    answer_question, answer_question_with_options, ask_space_context, ask_vault_context,
+    bound_ask_history, build_ask_prompt, build_ask_prompt_with_history,
     build_duplicate_review_prompt, complete_json, parse_json_content, preview_request,
-    prompt_digest, redact_endpoint, review_duplicates, test_connection, validate_ai_endpoint,
-    validate_duplicate_review_response, AiClient, AiConfig, AiDuplicateReviewOptions,
-    AiDuplicateSuggestion, AskContext, AskSpaceContext, AskVaultContext, DuplicateReviewPrompt,
-    ASK_MAX_CONTEXT_BYTES, MAX_OUTPUT_TOKENS_CAP,
+    preview_request_with_options, prompt_digest, prompt_digest_with_history, redact_endpoint,
+    review_duplicates, test_connection, validate_ai_endpoint, validate_duplicate_review_response,
+    AiAskReport, AiClient, AiConfig, AiDuplicateReviewOptions, AiDuplicateSuggestion, AskContext,
+    AskHistoryTurn, AskOptions, AskSnapshotRow, AskSpaceContext, AskSpaceDirRow, AskSpaceFileRow,
+    AskVaultContext, DuplicateReviewPrompt, ASK_MAX_CONTEXT_BYTES, ASK_MAX_HISTORY_ANSWER_CHARS,
+    ASK_MAX_HISTORY_BYTES, ASK_MAX_HISTORY_TURNS, ASK_MAX_QUESTION_CHARS,
+    ASK_MAX_TOOL_CALLS_PER_RESPONSE, ASK_MAX_TOOL_CALLS_TOTAL, MAX_OUTPUT_TOKENS_CAP,
 };
 use limnium_core::duplicates::{
     ChunkSizes, ClusterEvidence, DuplicateCluster, DuplicateKind, DuplicateMember,
@@ -1365,4 +1369,1021 @@ fn public_review_types_are_constructible() {
         latest: None,
         snapshot_rows: Vec::new(),
     };
+}
+
+// ---------------------------------------------------------------------------
+// Streaming, conversation history, and bounded read-only tools
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stream_chat_streams_deltas_captures_model_usage_and_honors_cost_honesty() {
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.input_cost_per_million_usd = Some(1.0);
+    config.output_cost_per_million_usd = Some(2.0);
+    let events = [
+        serde_json::json!({
+            "model": "stream-model",
+            "choices": [{"index": 0, "delta": {"role": "assistant"}}]
+        })
+        .to_string(),
+        serde_json::json!({
+            "model": "stream-model",
+            "choices": [{"index": 0, "delta": {"content": "Hello "}}]
+        })
+        .to_string(),
+        serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": [{"type": "text", "text": "world"}]}}]
+        })
+        .to_string(),
+        serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": "!"}}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7}
+        })
+        .to_string(),
+        "[DONE]".to_string(),
+    ];
+    let refs: Vec<&str> = events.iter().map(String::as_str).collect();
+    mock.queue_sse_events(&refs);
+    let mut client = AiClient::new(&config).expect("client");
+    let mut deltas: Vec<String> = Vec::new();
+    let completion = client
+        .stream_chat("sys", "usr", &mut |delta| deltas.push(delta.to_string()))
+        .expect("stream");
+    assert_eq!(deltas, vec!["Hello ", "world", "!"]);
+    assert_eq!(completion.content, "Hello world!");
+    assert_eq!(completion.model, "stream-model");
+    assert!(completion.json.is_none());
+    assert_eq!(completion.usage.prompt_tokens, Some(4));
+    assert_eq!(completion.usage.completion_tokens, Some(3));
+    assert_eq!(completion.usage.total_tokens, Some(7));
+    let expected_cost = 4.0 / 1_000_000.0 + 3.0 * 2.0 / 1_000_000.0;
+    let cost = completion
+        .estimated_cost_usd
+        .expect("cost from chunk usage");
+    assert!(
+        (cost - expected_cost).abs() < 1e-15,
+        "cost {cost} vs {expected_cost}"
+    );
+    assert_eq!(client.requests_made(), 1);
+    let request = mock.requests().remove(0);
+    assert_eq!(request.body["stream"], true);
+    assert!(
+        request.body.get("response_format").is_none(),
+        "plain stream omits response_format"
+    );
+    assert_eq!(request.body["messages"][0]["role"], "system");
+    assert_eq!(request.body["messages"][1]["content"], "usr");
+    assert!(request
+        .accept
+        .as_deref()
+        .unwrap_or("")
+        .contains("text/event-stream"));
+
+    // Missing usage in the stream is never guessed.
+    let mock2 = MockAi::start();
+    let mut config2 = base_config(mock2.endpoint());
+    config2.input_cost_per_million_usd = Some(1.0);
+    config2.output_cost_per_million_usd = Some(1.0);
+    let events2 = [
+        serde_json::json!({"choices": [{"index": 0, "delta": {"content": "plain"}}]}).to_string(),
+        "[DONE]".to_string(),
+    ];
+    let refs2: Vec<&str> = events2.iter().map(String::as_str).collect();
+    mock2.queue_sse_events(&refs2);
+    let mut client2 = AiClient::new(&config2).expect("client2");
+    let mut deltas2 = Vec::new();
+    let completion2 = client2
+        .stream_chat("sys", "usr", &mut |delta| deltas2.push(delta.to_string()))
+        .expect("stream2");
+    assert_eq!(
+        completion2.model, "test-model",
+        "fallback to configured model when chunks omit it"
+    );
+    assert_eq!(completion2.usage, limnium_core::ai::AiUsage::default());
+    assert!(
+        completion2.estimated_cost_usd.is_none(),
+        "no usage -> no cost"
+    );
+    assert_eq!(deltas2, vec!["plain"]);
+}
+
+#[test]
+fn stream_chat_enforces_budget_redacts_secret_and_errors_on_malformed_chunk() {
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 1;
+    let event =
+        serde_json::json!({"choices": [{"index": 0, "delta": {"content": "ok"}}]}).to_string();
+    mock.queue_sse_events(&[&event, "[DONE]"]);
+    let mut client = AiClient::new(&config).expect("client");
+    let mut deltas = Vec::new();
+    client
+        .stream_chat("s", "u", &mut |delta| deltas.push(delta.to_string()))
+        .expect("first stream within budget");
+    assert_eq!(deltas, vec!["ok"]);
+    let err = client
+        .stream_chat("s", "u", &mut |_| {})
+        .expect_err("second stream over budget");
+    assert!(err.to_string().contains("budget"), "{err}");
+    assert_eq!(mock.request_count(), 1, "budget blocks the HTTP call");
+
+    let secret = "sk-stream-secret-value";
+    let var = env_name("stream");
+    std::env::set_var(&var, secret);
+    let mock2 = MockAi::start();
+    let mut config2 = base_config(mock2.endpoint());
+    config2.api_key_ref = Some(format!("env:{var}"));
+    let bad = format!("not json at all {secret}");
+    mock2.queue_sse_events(&[&bad, "[DONE]"]);
+    let mut client2 = AiClient::new(&config2).expect("client2");
+    let err = client2
+        .stream_chat("s", "u", &mut |_| {})
+        .expect_err("malformed chunk JSON");
+    let text = err.to_string();
+    assert!(text.contains("not valid JSON"), "{text}");
+    assert!(!text.contains(secret), "secret leaked: {text}");
+    assert!(text.contains("<redacted>"), "{text}");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn answer_question_streaming_with_history_and_dry_run_preview() {
+    let mock = MockAi::start();
+    let config = base_config(mock.endpoint());
+    let history = vec![
+        AskHistoryTurn {
+            question: "first?".to_string(),
+            answer: "first answer".to_string(),
+        },
+        AskHistoryTurn {
+            question: "second?".to_string(),
+            answer: "second answer".to_string(),
+        },
+    ];
+    let options = AskOptions {
+        history: history.clone(),
+        tools: false,
+        stream: true,
+    };
+    let mut no_deltas = Vec::new();
+    let dry = answer_question_with_options(
+        &config,
+        "third?",
+        &AskContext::default(),
+        &options,
+        true,
+        &mut |delta| no_deltas.push(delta.to_string()),
+    )
+    .expect("dry ask");
+    assert!(dry.dry_run && !dry.sent && !dry.streamed);
+    assert_eq!(dry.history_turns, 2);
+    let preview = dry.preview.as_ref().expect("preview");
+    assert!(preview.stream);
+    assert!(!preview.tools);
+    assert_eq!(preview.history_turns, 2);
+    assert!(preview.history_chars > 0);
+    assert_eq!(preview.prompt_digest, dry.prompt_digest);
+    let baseline = preview_request_with_options(
+        &config,
+        "ask",
+        limnium_core::ai::ASK_SYSTEM_PROMPT,
+        "Question: third?",
+        false,
+        &[],
+        false,
+        false,
+    )
+    .expect("baseline");
+    assert!(
+        preview.request_bytes > baseline.request_bytes,
+        "history + stream reflected in the preview body size"
+    );
+    assert_eq!(mock.request_count(), 0, "dry run sends nothing");
+    assert!(no_deltas.is_empty(), "dry run delivers no deltas");
+
+    let events = [
+        serde_json::json!({
+            "model": "stream-model",
+            "choices": [{"index": 0, "delta": {"content": "third "}}]
+        })
+        .to_string(),
+        serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": "answer"}}]
+        })
+        .to_string(),
+        "[DONE]".to_string(),
+    ];
+    let refs: Vec<&str> = events.iter().map(String::as_str).collect();
+    mock.queue_sse_events(&refs);
+    let mut deltas = Vec::new();
+    let live = answer_question_with_options(
+        &config,
+        "third?",
+        &AskContext::default(),
+        &options,
+        false,
+        &mut |delta| deltas.push(delta.to_string()),
+    )
+    .expect("streaming ask");
+    assert!(live.sent && live.streamed);
+    assert_eq!(live.answer, "third answer");
+    assert_eq!(live.history_turns, 2);
+    assert_eq!(live.prompt_digest, preview.prompt_digest);
+    assert!(
+        live.tool_calls.is_empty(),
+        "no tool calls on a streamed ask"
+    );
+    assert_eq!(deltas, vec!["third ", "answer"]);
+    let request = mock.requests().remove(0);
+    assert_eq!(request.body["stream"], true);
+    let messages = request.body["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 6);
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[1]["content"], "Question: first?");
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[2]["content"], "first answer");
+    assert_eq!(messages[3]["role"], "user");
+    assert_eq!(messages[3]["content"], "Question: second?");
+    assert_eq!(messages[4]["role"], "assistant");
+    assert_eq!(messages[4]["content"], "second answer");
+    assert_eq!(messages[5]["role"], "user");
+    assert_eq!(messages[5]["content"], "Question: third?");
+
+    let combo = AskOptions {
+        history: Vec::new(),
+        tools: true,
+        stream: true,
+    };
+    let err = answer_question_with_options(
+        &config,
+        "q",
+        &AskContext::default(),
+        &combo,
+        false,
+        &mut |_| {},
+    )
+    .expect_err("stream + tools rejected");
+    assert!(err.to_string().contains("cannot be combined"), "{err}");
+}
+
+#[test]
+fn ask_history_bounds_trim_and_prompt_digest_compatibility() {
+    assert_eq!(
+        prompt_digest_with_history("sys", &[], "user"),
+        prompt_digest("sys", "user")
+    );
+    let history = vec![AskHistoryTurn {
+        question: "q1".to_string(),
+        answer: "a1".to_string(),
+    }];
+    assert_ne!(
+        prompt_digest_with_history("sys", &history, "user"),
+        prompt_digest("sys", "user")
+    );
+    let plain = build_ask_prompt("Q?", &AskContext::default()).expect("plain");
+    let with_empty =
+        build_ask_prompt_with_history("Q?", &AskContext::default(), &[]).expect("empty history");
+    assert_eq!(plain, with_empty, "empty history keeps today's prompt");
+    assert_eq!(with_empty.history_turns, 0);
+    let prompt =
+        build_ask_prompt_with_history("Q?", &AskContext::default(), &history).expect("history");
+    assert_eq!(prompt.history_turns, 1);
+    assert_eq!(prompt.user, plain.user);
+    assert_eq!(prompt.system, plain.system);
+
+    // Turn cap: 10 turns keep the newest 8 in chronological order.
+    let turns: Vec<AskHistoryTurn> = (0..10)
+        .map(|i| AskHistoryTurn {
+            question: format!("q{i}"),
+            answer: format!("a{i}"),
+        })
+        .collect();
+    let bounded = bound_ask_history(&turns).expect("bounded");
+    assert_eq!(bounded.len(), ASK_MAX_HISTORY_TURNS);
+    assert_eq!(bounded[0].question, "q2");
+    assert_eq!(bounded[7].question, "q9");
+
+    // Overlong answers truncate with an ellipsis.
+    let long_answer = "a".repeat(ASK_MAX_HISTORY_ANSWER_CHARS + 50);
+    let bounded = bound_ask_history(&[AskHistoryTurn {
+        question: "q".to_string(),
+        answer: long_answer,
+    }])
+    .expect("truncated");
+    assert_eq!(
+        bounded[0].answer.chars().count(),
+        ASK_MAX_HISTORY_ANSWER_CHARS + 1
+    );
+    assert!(bounded[0].answer.ends_with('…'));
+
+    // Empty and overlong questions are rejected.
+    let empty_err = bound_ask_history(&[AskHistoryTurn {
+        question: "  ".to_string(),
+        answer: "a".to_string(),
+    }])
+    .expect_err("empty question");
+    assert!(
+        empty_err.to_string().contains("empty question"),
+        "{empty_err}"
+    );
+    let huge_question = "q".repeat(ASK_MAX_QUESTION_CHARS + 1);
+    let too_long = bound_ask_history(&[AskHistoryTurn {
+        question: huge_question,
+        answer: "a".to_string(),
+    }])
+    .expect_err("overlong question");
+    assert!(too_long.to_string().contains("too long"), "{too_long}");
+
+    // Byte cap: oldest turns are dropped deterministically.
+    let big_answer = "b".repeat(4000);
+    let mut many = Vec::new();
+    for i in 0..8 {
+        many.push(AskHistoryTurn {
+            question: format!("question-{i}"),
+            answer: big_answer.clone(),
+        });
+    }
+    let bounded = bound_ask_history(&many).expect("byte capped");
+    let total: usize = bounded
+        .iter()
+        .map(|turn| turn.question.len() + turn.answer.len())
+        .sum();
+    assert!(total <= ASK_MAX_HISTORY_BYTES, "total {total}");
+    assert!(bounded.len() < 8, "dropped oldest turns");
+    assert_eq!(
+        bounded.last().map(|turn| turn.question.as_str()),
+        Some("question-7")
+    );
+    let again = bound_ask_history(&bounded).expect("idempotent");
+    assert_eq!(again, bounded, "bounding is idempotent");
+
+    // A single turn larger than the whole budget is rejected.
+    let giant_question = "€".repeat(ASK_MAX_QUESTION_CHARS);
+    let err = bound_ask_history(&[AskHistoryTurn {
+        question: giant_question,
+        answer: "a".to_string(),
+    }])
+    .expect_err("giant turn");
+    assert!(err.to_string().contains("too large"), "{err}");
+}
+
+#[test]
+fn answer_question_with_history_sends_messages_in_order_and_keeps_digest() {
+    let mock = MockAi::start();
+    let config = base_config(mock.endpoint());
+    let history = vec![AskHistoryTurn {
+        question: "old question".to_string(),
+        answer: "old answer".to_string(),
+    }];
+    let options = AskOptions {
+        history: history.clone(),
+        tools: false,
+        stream: false,
+    };
+    mock.set_content("new answer");
+    let report = answer_question_with_options(
+        &config,
+        "new question",
+        &AskContext::default(),
+        &options,
+        false,
+        &mut |_| {},
+    )
+    .expect("ask");
+    assert_eq!(report.answer, "new answer");
+    assert_eq!(report.history_turns, 1);
+    assert!(!report.streamed);
+    assert!(report.tool_calls.is_empty(), "no tool calls when tools off");
+    let expected_digest = prompt_digest_with_history(
+        limnium_core::ai::ASK_SYSTEM_PROMPT,
+        &history,
+        "Question: new question",
+    );
+    assert_eq!(report.prompt_digest, expected_digest);
+    let request = mock.requests().remove(0);
+    let messages = request.body["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[1]["content"], "Question: old question");
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[2]["content"], "old answer");
+    assert_eq!(messages[3]["content"], "Question: new question");
+
+    // Empty history keeps today's digest exactly.
+    let plain = answer_question(&config, "x", &AskContext::default(), true).expect("dry");
+    assert_eq!(
+        plain.prompt_digest,
+        prompt_digest(limnium_core::ai::ASK_SYSTEM_PROMPT, "Question: x")
+    );
+    assert_eq!(plain.history_turns, 0);
+    let value = serde_json::to_value(&plain).expect("json");
+    assert!(value.get("history_turns").is_none(), "zero omitted");
+    assert!(value.get("tool_calls").is_none(), "empty omitted");
+    assert_eq!(value["streamed"], false);
+
+    // Old JSON without the new fields still deserializes; new JSON round-trips.
+    let mut old = value.clone();
+    old.as_object_mut().expect("object").remove("streamed");
+    let parsed: AiAskReport = serde_json::from_value(old).expect("old json");
+    assert!(!parsed.streamed);
+    assert_eq!(parsed.history_turns, 0);
+    assert!(parsed.tool_calls.is_empty(), "default empty tool trace");
+    let report_value = serde_json::to_value(&report).expect("report json");
+    let reparsed: AiAskReport = serde_json::from_value(report_value).expect("roundtrip");
+    assert_eq!(reparsed, report);
+
+    // Preview with history: deterministic, bigger body, counts reflect history.
+    let base_preview = preview_request(&config, "ask", "sys", "user", false).expect("base");
+    let empty_again =
+        preview_request_with_options(&config, "ask", "sys", "user", false, &[], false, false)
+            .expect("empty options");
+    assert_eq!(base_preview.request_bytes, empty_again.request_bytes);
+    let hist_preview =
+        preview_request_with_options(&config, "ask", "sys", "user", false, &history, true, true)
+            .expect("hist preview");
+    assert!(hist_preview.request_bytes > base_preview.request_bytes);
+    assert_eq!(hist_preview.history_turns, 1);
+    assert!(hist_preview.history_chars > 0);
+    assert_eq!(
+        hist_preview.total_prompt_chars,
+        base_preview.total_prompt_chars + hist_preview.history_chars
+    );
+    assert!(hist_preview.stream && hist_preview.tools);
+    assert_eq!(
+        hist_preview,
+        preview_request_with_options(&config, "ask", "sys", "user", false, &history, true, true,)
+            .expect("deterministic")
+    );
+}
+
+fn tool_ctx() -> AskContext {
+    AskContext {
+        vault: Some(AskVaultContext {
+            dir: "/vault".to_string(),
+            snapshots: 3,
+            slabs: 4,
+            slab_bytes: 1000,
+            pending_reclaim_bytes: 10,
+            tombstones: 1,
+            hot_bytes: 500,
+            warm_bytes: 300,
+            cold_bytes: 200,
+            latest: Some(AskSnapshotRow {
+                seq: 3,
+                tag: "alpha".to_string(),
+                source: "/src/c".to_string(),
+                created_ms: 300,
+                logical_bytes: 3000,
+                regular_files: 3,
+            }),
+            snapshot_rows: vec![
+                AskSnapshotRow {
+                    seq: 3,
+                    tag: "alpha".to_string(),
+                    source: "/src/c".to_string(),
+                    created_ms: 300,
+                    logical_bytes: 3000,
+                    regular_files: 3,
+                },
+                AskSnapshotRow {
+                    seq: 1,
+                    tag: "alpha".to_string(),
+                    source: "/src/a".to_string(),
+                    created_ms: 100,
+                    logical_bytes: 10,
+                    regular_files: 1,
+                },
+                AskSnapshotRow {
+                    seq: 2,
+                    tag: "beta".to_string(),
+                    source: "/src/b".to_string(),
+                    created_ms: 200,
+                    logical_bytes: 200,
+                    regular_files: 2,
+                },
+            ],
+        }),
+        space: Some(AskSpaceContext {
+            root: "/space".to_string(),
+            logical_bytes: 5000,
+            unique_bytes: 4000,
+            allocated_bytes: 4500,
+            files: 10,
+            dirs: 3,
+            symlinks: 0,
+            hardlink_duplicates: 1,
+            hardlink_saved_bytes: 50,
+            truncated: false,
+            depth_limited: false,
+            top_directories: vec![
+                AskSpaceDirRow {
+                    path: "/space/docs".to_string(),
+                    logical_bytes: 1000,
+                    files: 4,
+                },
+                AskSpaceDirRow {
+                    path: "/space/media".to_string(),
+                    logical_bytes: 3000,
+                    files: 2,
+                },
+            ],
+            largest_files: vec![
+                AskSpaceFileRow {
+                    path: "/space/media/big.bin".to_string(),
+                    size: 2500,
+                },
+                AskSpaceFileRow {
+                    path: "/space/docs/readme.md".to_string(),
+                    size: 100,
+                },
+            ],
+        }),
+    }
+}
+
+fn tool_call(id: &str, name: &str, arguments: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "type": "function",
+        "function": {"name": name, "arguments": arguments}
+    })
+}
+
+fn tool_completion(calls: &[serde_json::Value], usage: Option<(u64, u64, u64)>) -> String {
+    let mut value = serde_json::json!({
+        "id": "chatcmpl-tool",
+        "object": "chat.completion",
+        "model": "tool-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": null, "tool_calls": calls},
+            "finish_reason": "tool_calls"
+        }]
+    });
+    if let Some((prompt, completion, total)) = usage {
+        value["usage"] = serde_json::json!({
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": total
+        });
+    }
+    value.to_string()
+}
+
+fn tool_results(request: &common::MockAiRequest) -> Vec<(String, String)> {
+    request.body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| {
+            (
+                message["tool_call_id"].as_str().unwrap_or("").to_string(),
+                message["content"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+fn four_tool_calls(prefix: &str) -> Vec<serde_json::Value> {
+    (0..4)
+        .map(|index| tool_call(&format!("{prefix}{index}"), "context_overview", "{}"))
+        .collect()
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tool_loop_executes_read_only_metadata_tools_then_final_answer() {
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    config.input_cost_per_million_usd = Some(1.0);
+    config.output_cost_per_million_usd = Some(2.0);
+    let calls = [
+        tool_call("call_1", "find_snapshots", r#"{"query":"alpha","limit":1}"#),
+        tool_call("call_2", "list_space_directories", r#"{"min_bytes":1500}"#),
+        tool_call("call_3", "list_largest_files", r#"{"query":"big"}"#),
+        tool_call("call_4", "context_overview", "{}"),
+    ];
+    mock.queue_raw(200, &tool_completion(&calls, Some((5, 2, 7))));
+    mock.queue_content("final answer");
+    let options = AskOptions {
+        history: Vec::new(),
+        tools: true,
+        stream: false,
+    };
+    let report = answer_question_with_options(
+        &config,
+        "what is large?",
+        &tool_ctx(),
+        &options,
+        false,
+        &mut |_| {},
+    )
+    .expect("tool ask");
+    assert_eq!(report.answer, "final answer");
+    assert!(report.sent && !report.streamed);
+    assert_eq!(report.tool_calls.len(), 4);
+    for call in &report.tool_calls {
+        assert!(call.error.is_none(), "{call:?}");
+        assert_eq!(call.arguments_digest.len(), 64);
+        assert!(call.result_bytes > 0);
+    }
+    assert_eq!(report.tool_calls[0].name, "find_snapshots");
+    assert_eq!(report.usage.prompt_tokens, Some(16));
+    assert_eq!(report.usage.completion_tokens, Some(9));
+    assert_eq!(report.usage.total_tokens, Some(25));
+    assert!(report.estimated_cost_usd.is_some());
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let first = &requests[0];
+    let tools = first.body["tools"].as_array().expect("tools");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|spec| spec["function"]["name"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "find_snapshots",
+            "list_space_directories",
+            "list_largest_files",
+            "context_overview"
+        ]
+    );
+    assert_eq!(tools[0]["type"], "function");
+    assert_eq!(
+        tools[0]["function"]["parameters"]["additionalProperties"],
+        false
+    );
+    assert_eq!(
+        tools[3]["function"]["parameters"]["properties"]
+            .as_object()
+            .expect("properties")
+            .len(),
+        0
+    );
+
+    let second = &requests[1];
+    let messages = second.body["messages"].as_array().expect("messages");
+    assert_eq!(
+        messages.len(),
+        7,
+        "system + user + assistant + 4 tool results"
+    );
+    let assistant = messages[2].as_object().expect("assistant message");
+    assert_eq!(messages[2]["role"], "assistant");
+    assert!(assistant.contains_key("content"), "content key present");
+    assert!(messages[2]["content"].is_null(), "content is null");
+    assert_eq!(messages[2]["tool_calls"][0]["id"], "call_1");
+    assert_eq!(
+        messages[2]["tool_calls"][0]["function"]["name"],
+        "find_snapshots"
+    );
+    let results = tool_results(second);
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0].0, "call_1");
+    let snapshots: serde_json::Value = serde_json::from_str(&results[0].1).expect("snapshot json");
+    assert_eq!(snapshots["total"], 2);
+    assert_eq!(snapshots["truncated"], true);
+    assert_eq!(snapshots["rows"].as_array().expect("rows").len(), 1);
+    assert_eq!(
+        snapshots["rows"][0]["seq"], 1,
+        "rows ordered by seq ascending"
+    );
+    let dirs: serde_json::Value = serde_json::from_str(&results[1].1).expect("dirs json");
+    assert_eq!(dirs["total"], 1);
+    assert_eq!(dirs["rows"][0]["path"], "/space/media");
+    let files: serde_json::Value = serde_json::from_str(&results[2].1).expect("files json");
+    assert_eq!(files["rows"][0]["path"], "/space/media/big.bin");
+    let overview: serde_json::Value = serde_json::from_str(&results[3].1).expect("overview json");
+    assert_eq!(overview["vault"]["snapshots"], 3);
+    assert_eq!(overview["vault"]["snapshot_rows"], 3);
+    assert_eq!(overview["vault"]["latest_seq"], 3);
+    assert_eq!(overview["space"]["logical_bytes"], 5000);
+    assert_eq!(overview["space"]["top_directories"], 2);
+
+    let value = serde_json::to_value(&report).expect("json");
+    assert_eq!(value["tool_calls"].as_array().expect("trace").len(), 4);
+}
+
+#[test]
+fn tool_loop_rejects_unknown_tools_and_invalid_arguments_without_execution() {
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    let calls = [
+        tool_call("c1", "delete_everything", r#"{"path":"/"}"#),
+        tool_call("c2", "find_snapshots", r#"{"bogus":true}"#),
+        tool_call("c3", "find_snapshots", r#"{"limit":0}"#),
+        tool_call("c4", "find_snapshots", r#"{"from_seq":"one"}"#),
+    ];
+    mock.queue_raw(200, &tool_completion(&calls, None));
+    mock.queue_content("recovered");
+    let options = AskOptions {
+        tools: true,
+        ..AskOptions::default()
+    };
+    let report =
+        answer_question_with_options(&config, "q", &tool_ctx(), &options, false, &mut |_| {})
+            .expect("ask");
+    assert_eq!(report.answer, "recovered");
+    assert_eq!(report.tool_calls.len(), 4);
+    for record in &report.tool_calls {
+        assert!(record.error.is_some(), "error recorded: {record:?}");
+    }
+    assert!(report.tool_calls[0]
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("unknown tool"));
+    assert!(report.tool_calls[1]
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("invalid arguments"));
+    assert!(report.tool_calls[2]
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("limit"));
+    assert!(report.tool_calls[3]
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("invalid arguments"));
+    assert!(
+        report.usage.prompt_tokens.is_none(),
+        "a response that omitted usage makes the total unknown (never guessed)"
+    );
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let results = tool_results(&requests[1]);
+    assert_eq!(results.len(), 4);
+    for (_, content) in &results {
+        let value: serde_json::Value = serde_json::from_str(content).expect("error json");
+        assert!(
+            value["error"].as_str().is_some_and(|text| !text.is_empty()),
+            "{content}"
+        );
+    }
+}
+
+#[test]
+fn tool_argument_validation_is_strict_about_fields_types_and_ranges() {
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    let calls = [
+        tool_call("c1", "context_overview", r#"{"extra":1}"#),
+        tool_call("c2", "list_space_directories", r#"{"min_bytes":"big"}"#),
+        tool_call("c3", "list_largest_files", r#"{"limit":51}"#),
+        tool_call("c4", "find_snapshots", "not json"),
+    ];
+    mock.queue_raw(200, &tool_completion(&calls, None));
+    mock.queue_content("ok");
+    let options = AskOptions {
+        tools: true,
+        ..AskOptions::default()
+    };
+    let report =
+        answer_question_with_options(&config, "q", &tool_ctx(), &options, false, &mut |_| {})
+            .expect("ask");
+    assert_eq!(report.answer, "ok");
+    for record in &report.tool_calls {
+        assert!(
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("invalid arguments")),
+            "{record:?}"
+        );
+    }
+    let errors: Vec<String> = tool_results(&mock.requests()[1])
+        .into_iter()
+        .map(|(_, content)| {
+            serde_json::from_str::<serde_json::Value>(&content).expect("json")["error"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    assert!(errors[0].contains("extra"), "{}", errors[0]);
+    assert!(errors[1].contains("invalid arguments"), "{}", errors[1]);
+    assert!(errors[2].contains("limit must be between"), "{}", errors[2]);
+    assert!(errors[3].contains("invalid arguments"), "{}", errors[3]);
+}
+
+#[test]
+fn tool_loop_rejects_structurally_malformed_tool_calls() {
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    let bad = serde_json::json!({
+        "id": "",
+        "type": "function",
+        "function": {"name": "context_overview", "arguments": "{}"}
+    });
+    mock.queue_raw(200, &tool_completion(&[bad], None));
+    let options = AskOptions {
+        tools: true,
+        ..AskOptions::default()
+    };
+    let err = answer_question_with_options(&config, "q", &tool_ctx(), &options, false, &mut |_| {})
+        .expect_err("empty tool call id");
+    assert!(err.to_string().contains("tool_calls[0].id"), "{err}");
+    assert_eq!(mock.request_count(), 1);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tool_loop_caps_per_response_and_total_calls() {
+    let options = AskOptions {
+        tools: true,
+        ..AskOptions::default()
+    };
+    // Per-response cap: 6 calls in one response -> last 2 rejected, still answered.
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    let calls: Vec<serde_json::Value> = (0..6)
+        .map(|index| tool_call(&format!("c{index}"), "context_overview", "{}"))
+        .collect();
+    mock.queue_raw(200, &tool_completion(&calls, None));
+    mock.queue_content("ok");
+    let report =
+        answer_question_with_options(&config, "q", &tool_ctx(), &options, false, &mut |_| {})
+            .expect("per-response capped ask");
+    assert_eq!(report.answer, "ok");
+    assert_eq!(report.tool_calls.len(), 6);
+    for record in &report.tool_calls[..ASK_MAX_TOOL_CALLS_PER_RESPONSE] {
+        assert!(record.error.is_none(), "{record:?}");
+    }
+    for record in &report.tool_calls[ASK_MAX_TOOL_CALLS_PER_RESPONSE..] {
+        assert!(
+            record
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("per response"),
+            "{record:?}"
+        );
+    }
+    assert_eq!(tool_results(&mock.requests()[1]).len(), 6);
+
+    // Total cap: 4 + 4 executed, next 2 rejected, final answer still arrives.
+    let mock2 = MockAi::start();
+    let mut config2 = base_config(mock2.endpoint());
+    config2.max_requests_per_call = 4;
+    mock2.queue_raw(200, &tool_completion(&four_tool_calls("a"), None));
+    mock2.queue_raw(200, &tool_completion(&four_tool_calls("b"), None));
+    let two = vec![
+        tool_call("c0", "context_overview", "{}"),
+        tool_call("c1", "context_overview", "{}"),
+    ];
+    mock2.queue_raw(200, &tool_completion(&two, None));
+    mock2.queue_content("done");
+    let report2 =
+        answer_question_with_options(&config2, "q", &tool_ctx(), &options, false, &mut |_| {})
+            .expect("total capped ask");
+    assert_eq!(mock2.request_count(), 4);
+    assert_eq!(report2.answer, "done");
+    assert_eq!(report2.tool_calls.len(), 10);
+    let executed = report2
+        .tool_calls
+        .iter()
+        .filter(|record| record.error.is_none())
+        .count();
+    assert_eq!(executed, ASK_MAX_TOOL_CALLS_TOTAL);
+    let limited = report2
+        .tool_calls
+        .iter()
+        .filter(|record| {
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("tool-call limit"))
+        })
+        .count();
+    assert_eq!(limited, 2);
+}
+
+#[test]
+fn tool_loop_budget_requires_two_requests_and_errors_when_exhausted() {
+    let options = AskOptions {
+        tools: true,
+        ..AskOptions::default()
+    };
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 1;
+    let err = answer_question_with_options(&config, "q", &tool_ctx(), &options, false, &mut |_| {})
+        .expect_err("budget below 2 refused for live tools");
+    let text = err.to_string();
+    assert!(text.contains("max-requests-per-call"), "{text}");
+    assert_eq!(mock.request_count(), 0, "no request sent");
+    // Dry-run preview still works with tools and a budget of 1.
+    let dry = answer_question_with_options(&config, "q", &tool_ctx(), &options, true, &mut |_| {})
+        .expect("dry run with tools");
+    assert!(dry.preview.as_ref().expect("preview").tools);
+    assert_eq!(mock.request_count(), 0);
+
+    let mock2 = MockAi::start();
+    let mut config2 = base_config(mock2.endpoint());
+    config2.max_requests_per_call = 2;
+    let calls = [tool_call("c1", "context_overview", "{}")];
+    mock2.queue_raw(200, &tool_completion(&calls, None));
+    mock2.queue_raw(200, &tool_completion(&calls, None));
+    let err =
+        answer_question_with_options(&config2, "q", &tool_ctx(), &options, false, &mut |_| {})
+            .expect_err("budget exhausted mid-loop");
+    let text = err.to_string();
+    assert!(text.contains("budget"), "{text}");
+    assert!(text.contains("max_requests_per_call is 2"), "{text}");
+    assert_eq!(mock2.request_count(), 2);
+}
+
+#[test]
+fn tools_combine_with_history_messages_and_preview_has_schema() {
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    let history = vec![AskHistoryTurn {
+        question: "prior q".to_string(),
+        answer: "prior a".to_string(),
+    }];
+    let options = AskOptions {
+        history: history.clone(),
+        tools: true,
+        stream: false,
+    };
+    let dry = answer_question_with_options(
+        &config,
+        "q",
+        &AskContext::default(),
+        &options,
+        true,
+        &mut |_| {},
+    )
+    .expect("dry");
+    let preview = dry.preview.as_ref().expect("preview");
+    assert!(preview.tools && !preview.stream);
+    assert_eq!(preview.history_turns, 1);
+    let base_preview = preview_request(
+        &config,
+        "ask",
+        limnium_core::ai::ASK_SYSTEM_PROMPT,
+        "Question: q",
+        false,
+    )
+    .expect("base");
+    assert!(preview.request_bytes > base_preview.request_bytes);
+    let bare_tools = preview_request_with_options(
+        &config,
+        "ask",
+        limnium_core::ai::ASK_SYSTEM_PROMPT,
+        "Question: q",
+        false,
+        &[],
+        false,
+        true,
+    )
+    .expect("tools only");
+    assert!(
+        preview.request_bytes > bare_tools.request_bytes,
+        "history adds bytes on top of the tool schema"
+    );
+    assert!(bare_tools.request_bytes > base_preview.request_bytes);
+
+    mock.queue_raw(
+        200,
+        &tool_completion(&[tool_call("t1", "context_overview", "{}")], None),
+    );
+    mock.queue_content("answer with tools and history");
+    let report = answer_question_with_options(
+        &config,
+        "q",
+        &AskContext::default(),
+        &options,
+        false,
+        &mut |_| {},
+    )
+    .expect("live");
+    assert_eq!(report.answer, "answer with tools and history");
+    assert_eq!(report.history_turns, 1);
+    assert_eq!(report.tool_calls.len(), 1);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let messages = requests[0].body["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[1]["content"], "Question: prior q");
+    assert_eq!(messages[2]["content"], "prior a");
+    assert_eq!(messages[3]["content"], "Question: q");
+    assert!(requests[0].body["tools"].is_array());
+    let second_messages = requests[1].body["messages"].as_array().expect("messages");
+    assert_eq!(second_messages.len(), 6);
+    assert_eq!(second_messages[4]["role"], "assistant");
+    assert_eq!(second_messages[5]["role"], "tool");
 }
