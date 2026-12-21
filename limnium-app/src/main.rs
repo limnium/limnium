@@ -70,7 +70,6 @@ fn main() {
             }
         }
         cx.activate(true);
-
     });
     app.on_open_urls(|urls| {
         for url in urls {
