@@ -230,6 +230,13 @@ pub struct ScheduleUpdate<'a> {
     /// Partial duplicates monitor update (#96, #111); `None` leaves it
     /// untouched.
     pub duplicates_monitor: Option<limnium_core::duplicates_monitor::DuplicatesMonitorPatch>,
+    /// Global exclusion rules replacement (#157); `None` leaves the
+    /// configured rules untouched.
+    pub exclusions: Option<limnium_core::exclusions::ExclusionRules>,
+    /// Per-source exclusion rules replacement (#157): replaces the
+    /// rules of the configured source at this path; `None` leaves them
+    /// untouched.
+    pub source_exclusions: Option<(&'a Path, limnium_core::exclusions::ExclusionRules)>,
 }
 
 /// Apply and persist a partial schedule update.
@@ -298,12 +305,32 @@ pub fn apply_schedule_update(
         let entry = Source {
             path: canonical,
             tag,
+            exclusions: limnium_core::exclusions::ExclusionRules::default(),
         };
         if let Some(existing) = config.sources.iter_mut().find(|s| s.path == entry.path) {
             existing.tag = entry.tag;
         } else {
             config.sources.push(entry);
         }
+    }
+    if let Some(rules) = &update.exclusions {
+        rules.validate()?;
+        config.set_exclusions(rules.clone());
+    }
+    if let Some((path, rules)) = &update.source_exclusions {
+        rules.validate()?;
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| (*path).to_path_buf());
+        let Some(source) = config
+            .sources
+            .iter_mut()
+            .find(|source| source.path == canonical || source.path == *path)
+        else {
+            return Err(VaultError::Corrupt(format!(
+                "source not configured: {}",
+                path.display()
+            )));
+        };
+        source.exclusions = rules.clone();
     }
     if had_remove && config.sources.is_empty() {
         return Err(VaultError::Corrupt(
@@ -422,6 +449,7 @@ pub fn apply_local_preset(
                 || "auto".to_string(),
                 |name| name.to_string_lossy().to_string(),
             ),
+            exclusions: limnium_core::exclusions::ExclusionRules::default(),
         })
         .collect();
     config.set_rpo(rpo_secs);
@@ -784,6 +812,84 @@ mod tests {
         )
         .expect_err("missing explicit source");
         assert!(err.to_string().contains("not a directory"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn schedule_update_applies_global_and_per_source_exclusions() {
+        use limnium_core::exclusions::ExclusionRules;
+
+        let root = temp_dir("exclusions");
+        let vault = root.join("vault");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).expect("src");
+        init_vault(&vault, &[]).expect("init");
+        apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                source: Some(&src),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect("add source");
+
+        let global = ExclusionRules {
+            patterns: vec!["*.iso".into()],
+            min_size: Some(10),
+            max_size: Some(100),
+        };
+        let cfg = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                exclusions: Some(global.clone()),
+                source_exclusions: Some((&src, ExclusionRules::from_patterns(["*.tmp"]))),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect("exclusions");
+        assert_eq!(cfg.exclusions, global);
+        assert_eq!(cfg.sources[0].exclusions.patterns, vec!["*.tmp"]);
+        let effective = cfg.exclusions_for(&cfg.sources[0]);
+        assert_eq!(effective.patterns, vec!["*.iso", "*.tmp"]);
+        assert_eq!(effective.min_size, Some(10));
+        let loaded = DaemonConfig::load(&vault).expect("reload");
+        assert_eq!(loaded.exclusions, global);
+        assert_eq!(loaded.sources[0].exclusions.patterns, vec!["*.tmp"]);
+
+        // Invalid rules and unknown sources are refused.
+        let err = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                exclusions: Some(ExclusionRules::from_patterns(["/"])),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect_err("root pattern");
+        assert!(err.to_string().contains("whole source"), "{err}");
+        let err = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                source_exclusions: Some((
+                    &root.join("missing"),
+                    ExclusionRules::from_patterns(["x"]),
+                )),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect_err("unconfigured source");
+        assert!(err.to_string().contains("source not configured"), "{err}");
+
+        // Clearing replaces both scopes with empty rules.
+        let cleared = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                exclusions: Some(ExclusionRules::default()),
+                source_exclusions: Some((&src, ExclusionRules::default())),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect("clear");
+        assert!(cleared.exclusions.is_empty());
+        assert!(cleared.sources[0].exclusions.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

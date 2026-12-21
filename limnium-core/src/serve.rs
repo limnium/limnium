@@ -958,6 +958,8 @@ fn local_catalog_entry(name: &str, manifest: &[u8], created_ms: u64) -> Option<S
         regular_files,
         duration_ms: 0,
         signature: None,
+        excluded_files: 0,
+        excluded_bytes: 0,
     })
 }
 

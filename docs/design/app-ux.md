@@ -489,8 +489,12 @@ Grouped, Disk-Utility-class, no hidden pref panes:
    resume on power — surfaced, not buried), "snapshot on wake".
 2. **Sources & exclusions** — add/remove paths (native **Choose Folder…**
    picker, with the manual path field kept as the fallback), per-source
-   tags, exclusion patterns with test-as-you-type ("these 143 files would
-   be excluded").
+   tags. The **Exclusions** card edits the global rules or one source's
+   rules: comma-separated path/glob patterns, optional min/max file size
+   bounds, Apply/Clear actions, inline validation errors, and active rule
+   counts per scope (CLI twin: `limnium schedule --exclude …`). Exclusions
+   only filter new snapshots; skipped counts appear on snapshot entries
+   and daemon telemetry (#157).
 3. **Retention** — plain-language tiers ("keep hourly 7 d, daily 30 d,
    weekly 1 y, monthly forever") **with the projected vault-size
    effect computed live**; prune preview → the same staged
@@ -971,6 +975,7 @@ workflow).
 | Costs & audit | `limnium vault cost`, `limnium audit history` |
 | Settings — schedule / RPO | `limnium --daemon schedule --list`, `limnium --daemon schedule --rpo 15m` |
 | Settings — sources | `limnium --daemon schedule --source <dir>`, `limnium --daemon schedule --remove-source <dir>` |
+| Settings — backup exclusions | `limnium schedule --exclude <glob> --exclude-file <file> --exclude-min-size <bytes> --exclude-max-size <bytes> [--exclude-source <dir>] [--clear-exclusions]` |
 | Settings — retention (read-only) | `limnium retention`, `limnium prune --dry-run` |
 | Settings — providers / costs | `limnium costs` |
 | Settings — vault / daemon | `limnium status`, `limnium daemon status` |

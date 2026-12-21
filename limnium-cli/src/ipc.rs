@@ -15,6 +15,18 @@ use serde_json::Value;
 /// Socket file name inside the vault directory (Unix).
 pub const SOCKET_FILE: &str = "limniumd.sock";
 
+/// Exclusion rules update (#157): `source: None` replaces the global
+/// rules applied to every source; `source: Some(path)` replaces the
+/// per-source rules for that configured source. The rules are replaced
+/// as a whole — an empty rule set clears them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExclusionUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(flatten)]
+    pub exclusions: limnium_core::exclusions::ExclusionRules,
+}
+
 /// One client request. Versioned by shape: unknown commands fail
 /// loudly as `unknown command`, never silently.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -22,7 +34,13 @@ pub const SOCKET_FILE: &str = "limniumd.sock";
 pub enum Request {
     Ping,
     Status,
-    Backup,
+    /// Request a manual snapshot pass now. Optional one-shot `exclusions`
+    /// (#157) apply to this pass only; omitted uses the daemon's
+    /// configured global + per-source rules.
+    Backup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exclusions: Option<limnium_core::exclusions::ExclusionRules>,
+    },
     /// Cancel the daemon's in-flight snapshot, if any (#57).
     CancelBackup,
     /// The daemon's schedule config (`<vault>/daemon.json`): sources,
@@ -50,6 +68,11 @@ pub enum Request {
         /// it untouched. Serde-defaulted for backward compatibility.
         #[serde(default)]
         duplicates_monitor: Option<limnium_core::duplicates_monitor::DuplicatesMonitorPatch>,
+        /// Exclusion rules replacement (#157): global rules when
+        /// `source` is `None`, per-source rules otherwise. Omitted
+        /// leaves the configured rules untouched.
+        #[serde(default)]
+        exclusions: Option<ExclusionUpdate>,
     },
     /// Pause or resume the daemon's scheduled snapshot cycles
     /// (`limnium schedule --pause` / `--resume`, menu-bar Pause/Resume).
@@ -1028,6 +1051,7 @@ mod tests {
                 limits,
                 continuous,
                 duplicates_monitor,
+                exclusions,
             } => {
                 assert_eq!(rpo_secs, Some(900));
                 assert!(add_source.is_none(), "add_source defaults to None");
@@ -1038,6 +1062,7 @@ mod tests {
                     duplicates_monitor.is_none(),
                     "duplicates_monitor defaults to None"
                 );
+                assert!(exclusions.is_none(), "exclusions defaults to None");
             }
             other => panic!("expected ScheduleSet, got {other:?}"),
         }
@@ -1062,6 +1087,14 @@ mod tests {
             }),
             continuous: Some(continuous.clone()),
             duplicates_monitor: Some(monitor_patch.clone()),
+            exclusions: Some(ExclusionUpdate {
+                source: Some("/data".to_string()),
+                exclusions: limnium_core::exclusions::ExclusionRules {
+                    patterns: vec!["*.iso".to_string(), "node_modules/".to_string()],
+                    min_size: Some(1024),
+                    max_size: Some(2_000_000),
+                },
+            }),
         };
         let line = serde_json::to_string(&full).expect("serialize");
         assert!(line.contains(r#""cmd":"schedule-set""#), "{line}");
@@ -1069,20 +1102,70 @@ mod tests {
         assert!(line.contains(r#""upload_bps":4096"#), "{line}");
         assert!(line.contains(r#""debounce_secs":45"#), "{line}");
         assert!(line.contains(r#""duplicates_monitor""#), "{line}");
+        assert!(
+            line.contains(r#""patterns":["*.iso","node_modules/"]"#),
+            "{line}"
+        );
+        assert!(line.contains(r#""source":"/data""#), "{line}");
         let back: Request = serde_json::from_str(&line).expect("roundtrip");
         match back {
             Request::ScheduleSet {
                 limits: Some(l),
                 continuous: Some(c),
                 duplicates_monitor: Some(m),
+                exclusions: Some(e),
                 ..
             } => {
                 assert_eq!(l.upload_bps, Some(4096));
                 assert_eq!(l.pause_windows.len(), 1);
                 assert_eq!(c, continuous);
                 assert_eq!(m, monitor_patch);
+                assert_eq!(e.source.as_deref(), Some("/data"));
+                assert_eq!(e.exclusions.patterns, vec!["*.iso", "node_modules/"]);
+                assert_eq!(e.exclusions.min_size, Some(1024));
+                assert_eq!(e.exclusions.max_size, Some(2_000_000));
             }
             other => panic!("expected ScheduleSet with limits, got {other:?}"),
+        }
+        // Exclusion updates with no source target the global rules.
+        let global: Request = serde_json::from_str(
+            r#"{"cmd":"schedule-set","exclusions":{"patterns":["*.tmp"],"max_size":99}}"#,
+        )
+        .expect("global exclusion update");
+        match global {
+            Request::ScheduleSet {
+                exclusions: Some(update),
+                ..
+            } => {
+                assert!(
+                    update.source.is_none(),
+                    "no source targets the global rules"
+                );
+                assert_eq!(update.exclusions.patterns, vec!["*.tmp"]);
+                assert_eq!(update.exclusions.max_size, Some(99));
+            }
+            other => panic!("expected ScheduleSet exclusions, got {other:?}"),
+        }
+        // Backup carries optional one-shot exclusions; legacy requests
+        // without the field still deserialize.
+        let backup: Request =
+            serde_json::from_str(r#"{"cmd":"backup"}"#).expect("legacy backup request");
+        match backup {
+            Request::Backup { exclusions } => assert!(exclusions.is_none()),
+            other => panic!("expected Backup, got {other:?}"),
+        }
+        let backup_with = serde_json::to_string(&Request::Backup {
+            exclusions: Some(limnium_core::exclusions::ExclusionRules::from_patterns([
+                "*.iso",
+            ])),
+        })
+        .expect("serialize backup with exclusions");
+        let back: Request = serde_json::from_str(&backup_with).expect("roundtrip backup");
+        match back {
+            Request::Backup {
+                exclusions: Some(rules),
+            } => assert_eq!(rules.patterns, vec!["*.iso"]),
+            other => panic!("expected Backup with exclusions, got {other:?}"),
         }
         let monitor_run: Request =
             serde_json::from_str(r#"{"cmd":"duplicates-monitor-run","force":true}"#)
