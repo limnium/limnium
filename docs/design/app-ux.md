@@ -485,6 +485,12 @@ Grouped, Disk-Utility-class, no hidden pref panes:
    KO, PT, RU, ZH-Hans, ZH-Hant) as a wrapped row of native-name pills;
    switching applies immediately and persists `locale` in
    `app-settings.json`. Missing translations fall back to English.
+9. **Appearance** — System (default) / Dark / Light pills (#156);
+   System follows the OS window appearance live (GPUI
+   `observe_window_appearance`) and re-renders on OS light/dark changes,
+   while Dark/Light override the OS. Switching applies immediately and
+   persists `appearance` in `app-settings.json`; both palettes meet the
+   WCAG AA contrast audit (§6.3).
 
 CLI parity: every setting is a `limnium` flag/config key; the pane
 prints the equivalent command on change ("this sets
@@ -510,27 +516,45 @@ appears only in accent color and empty states.
 
 ### Color tokens (dark primary / light parity)
 
+The active palette is resolved at render time from the user's
+**Settings → Appearance** preference (`System`, the default / `Dark` /
+`Light`) combined with the GPUI window appearance
+(`WindowAppearance`). `System` follows the OS appearance live via
+`observe_window_appearance` and re-renders when macOS/Windows/Linux
+switches light/dark; choosing `Dark` or `Light` overrides the OS
+immediately. Render code reads tokens through the active palette
+accessors (`theme::bg()`, `theme::fg()`, …); the palette values live in
+`theme::Palette::{DARK, LIGHT}` (`limnium-app/src/theme.rs`) and are the
+source of truth for this table.
+
 | Token | Dark | Light | Use |
 |---|---|---|---|
-| `bg` | `#0F172A` | `#F8FAFC` | window background |
-| `card` | `#1B2336` | `#FFFFFF` | cards, sheets |
-| `muted` | `#272F42` | `#E2E8F0` | wells, hover |
-| `fg` | `#F8FAFC` | `#0F172A` | primary text |
-| `fg-muted` | `#94A3B8` | `#475569` | secondary text |
-| `border` | `#475569` | `#CBD5E1` | hairlines |
-| `accent` (lake) | `#22D3EE` | `#0891B2` | selection, links, focus ring, interactive |
-| `ok` | `#22C55E` | `#16A34A` | protected / verified / success |
-| `warn` | `#F59E0B` | `#D97706` | delayed / stale |
-| `danger` | `#EF4444` | `#DC2626` | at-risk / error — **never** a primary button |
-| `similar` | `#F59E0B` | `#D97706` | the "needs review" tier (P5) |
-| `exact` | `#22C55E` | `#16A34A` | the auto-resolved tier |
+| `bg` | `#080F1E` | `#F8FAFC` | window background |
+| `card` | `#111B30` | `#FFFFFF` | cards, sheets |
+| `muted` | `#19253E` | `#E2E8F0` | wells, hover |
+| `fg` | `#F4F7FB` | `#0F172A` | primary text |
+| `fg-muted` | `#8A9BB6` | `#475569` | secondary text |
+| `fg-faint` | `#8294B0` | `#526075` | caption text |
+| `border` | `#1E2C47` | `#CBD5E1` | hairlines |
+| `accent` (lake) | `#22D3EE` | `#0C6A85` | selection, links, focus ring, interactive |
+| `ok` | `#34D399` | `#166534` | protected / verified / success |
+| `warn` | `#FBBF24` | `#92400E` | delayed / stale |
+| `danger` | `#F87171` | `#B91C1C` | at-risk / error — **never** a primary button |
+| `similar` | `#FBBF24` | `#92400E` | the "needs review" tier (P5) |
+| `exact` | `#34D399` | `#166534` | the auto-resolved tier |
+
+The light state colors (`accent`, `ok`, `warn`, `danger`, `similar`,
+`exact`) are darkened from the design's brighter light column to keep
+WCAG AA contrast (≥ 4.5:1) on the light `muted` surface (`#E2E8F0`).
 
 Sunburst category palette (color-blind-checked, ordered): aqua `#2DD4BF`,
 blue `#60A5FA`, violet `#A78BFA`, magenta `#F472B6`, amber `#FBBF24`,
-lime `#A3E635`, orange `#FB923C`; files `#94A3B8`; consolidated
-`50%` alpha; carried-forward = category color at `45%` alpha with a
-diagonal hatch in the legend. Never encode state by hue alone — the
-sidebar and legend always carry the label (a11y).
+lime `#A3E635`, orange `#FB923C` on dark, deepened to the same hue order
+on light (`#0D9488`, `#2563EB`, `#7C3AED`, `#DB2777`, `#D97706`,
+`#65A30D`, `#EA580C`); files `#8D9CB4` dark / `#94A3B8` light;
+consolidated `50%` alpha; carried-forward = category color at `45%`
+alpha with a diagonal hatch in the legend. Never encode state by hue
+alone — the sidebar and legend always carry the label (a11y).
 
 ### Typography & spacing
 
@@ -632,13 +656,22 @@ panel API. The app therefore:
 
 ### 6.3 Contrast (WCAG AA ≥ 4.5:1 for text)
 
-The token audit is enforced by `theme::tests::text_tokens_meet_wcag_aa_contrast`:
+The token audit is enforced by `theme::tests::text_tokens_meet_wcag_aa_contrast`,
+which checks **both** palettes (`Palette::DARK` and `Palette::LIGHT`):
 `fg`, `fg-soft`, `fg-muted`, `fg-faint`, `accent`, `ok`, `warn`, `danger`,
 `similar` and `exact` all clear 4.5:1 on `bg`, `sidebar`, `card`,
-`card-top`, `card-bottom` and `muted`; primary-button text (`bg`) clears
-both accent gradient stops. `fg-faint` was raised from `#5E708D`
-(3.0–3.8:1) to `#8294B0` (4.9:1 on `muted`, 5.6:1 on `card`) to clear
-the floor. Status colors never appear alone (sentence + dot/icon).
+`card-top`, `card-bottom` and `muted` (plus the backdrop/hero endpoints
+and `card-hi` for the primary text tokens); primary-button text (`bg`)
+clears both accent gradient stops and secondary button text clears
+`muted`/`muted-hi`. `fg-faint` was raised from `#5E708D` (3.0–3.8:1) to
+`#8294B0` (4.9:1 on dark `muted`, 5.6:1 on `card`) to clear the floor;
+the dark hero-wash top stop was darkened from `#12334A` to `#0F2E42`
+(4.6:1 for `fg-faint`) to clear the floor there too; the light palette
+darkens `accent`/`ok`/`warn`/`danger`/`similar`/`exact`
+so they clear 4.5:1 on light `muted` (`#E2E8F0`). The same audit guards
+the active palette after **Settings → Appearance** switches between
+System / Dark / Light. Status colors never appear alone (sentence +
+dot/icon).
 
 ### 6.4 Motion
 
@@ -675,7 +708,15 @@ and the sunburst centre control is 76 pt.
   interactive controls.
 - [x] VoiceOver/roles: GPUI 0.2.2 limitation documented; all controls are
   text-labelled, no icon-only controls, no color-only state.
-- [x] Contrast ≥ 4.5:1 audited by unit test (`fg-faint` token raised).
+- [x] Contrast ≥ 4.5:1 audited by unit test (`fg-faint` token raised;
+  dark and light palettes both audited by
+  `text_tokens_meet_wcag_aa_contrast`).
+- [x] Light mode / follow system appearance (#156): dynamic
+  `Palette::{DARK, LIGHT}` resolved from Settings → Appearance
+  (`System` default / `Dark` / `Light`, persisted in `app-settings.json`)
+  and the GPUI window appearance, live OS following via
+  `observe_window_appearance`, all screens/onboarding/scrims use palette
+  tokens, `AppearancePref::resolve` + persistence + palette-switch tests.
 - [x] Reduced motion honored by construction (no animations).
 - [x] Unit tests: shortcut mapping (`shortcuts`), restore
   conflict/destination resolution (`plan`), mock restore signature
