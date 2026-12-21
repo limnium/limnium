@@ -2,9 +2,10 @@
 
 Limnium serves any vault's snapshots as a **read-only WebDAV tree**
 through `limnium serve --webdav`, and enforces configurable bandwidth
-limits and UTC pause windows on `serve`, `agent`, provider and daemon
-transfers. Everything is pure Rust (std only, no new C dependencies, no
-subprocesses in product paths).
+limits, UTC pause windows, day-scoped limit windows, and per-window rate
+overrides on `serve`, `agent`, provider and daemon transfers. Everything
+is pure Rust (std only, no new C dependencies, no subprocesses in product
+paths).
 
 ## Why WebDAV by default, and the FUSE alternative
 
@@ -160,17 +161,17 @@ appear on the next request without restarting the server.
   boundary. Vault metadata (`serve.json`, `serve-stats.json`,
   `vault.idx`, `catalog.json`, …) is never exposed.
 
-## Bandwidth limits and pause windows
+## Bandwidth limits, pause windows, and overrides
 
 A shared token bucket enforces per-direction byte rates and UTC
-time-of-day pause windows. The pure-Rust module lives in
-`limnium-core::ratelimit`.
+time-of-day windows (pause or per-window rate overrides, optionally
+day-scoped). The pure-Rust module lives in `limnium-core::ratelimit`.
 
 ### Semantics
 
 - `upload_bps` / `download_bps`: bytes per second; absent = unlimited.
 - `burst_bytes`: token-bucket capacity; default = one second of the
-  configured rate (minimum 1 byte). Buckets start full.
+  effective rate (minimum 1 byte). Buckets start full.
 - **Concurrent streams** reserve against the same bucket; reservations
   may drive the bucket negative so later callers receive distinct,
   fair wait durations instead of stampeding after one sleep.
@@ -181,8 +182,26 @@ time-of-day pause windows. The pure-Rust module lives in
 - `pause_windows`: `HH:MM-HH:MM` ranges in **UTC**, start inclusive,
   end exclusive; `start > end` wraps past midnight (e.g.
   `22:00-06:00`); `24:00` is accepted as end-of-day.
+  - **Day scope** (`days`, optional): UTC weekdays `mon`…`sun`; absent
+    or empty means every day (the historical daily behavior). A wrapping
+    window belongs to its listed start day: the pre-midnight portion
+    applies on a listed day and the post-midnight portion belongs to the
+    following day, so a Friday `22:00-06:00` window covers Friday night
+    and Saturday 00:00-06:00 (not Friday morning).
+  - **Pause window**: a window with neither `upload_bps` nor
+    `download_bps` set. Transfers wait for it to close before
+    continuing.
+  - **Rate override window**: a window with `upload_bps` and/or
+    `download_bps` set. While active, the configured direction uses the
+    window rate instead of the global cap (its burst defaults to one
+    second of the effective rate, or `burst_bytes` when set); an unset
+    direction keeps the global rate (or unlimited). Pause windows always
+    win over overlapping override windows; among overlapping override
+    windows the first declared window that sets a direction wins for that
+    direction.
 - Zero rates/burst and empty/window-malformed literals are rejected at
-  config load, daemon IPC, and CLI parse time.
+  config load, daemon IPC, and CLI parse time; zero per-window rate
+  overrides are rejected too.
 
 ### CLI flags
 
@@ -202,20 +221,27 @@ limnium schedule --upload-bps 1048576 --download-bps 262144 \
 ```
 
 Flags override the corresponding config-file value; `--pause-window`
-(repeatable) replaces the configured window list.
+(repeatable) replaces the configured window list with daily pause windows
+(day scope and per-window rate overrides live in the config files and in
+`policy.json`).
 
 ### Config files
 
 - `serve.json` (`limnium serve`):
-  `{"webdav": true, "tls_cert": "/etc/limnium/server.pem", "tls_key": "/etc/limnium/server.key", "limits": {"upload_bps": 131072, "download_bps": 524288, "burst_bytes": 65536, "pause_windows": [{"start_minute": 1320, "end_minute": 360}]}}`
+  `{"webdav": true, "tls_cert": "/etc/limnium/server.pem", "tls_key": "/etc/limnium/server.key", "limits": {"upload_bps": 131072, "download_bps": 524288, "burst_bytes": 65536, "pause_windows": [{"start_minute": 1320, "end_minute": 360}, {"start_minute": 540, "end_minute": 1020, "days": ["mon", "tue", "wed", "thu", "fri"], "upload_bps": 50000}]}}`
   (`tls_cert`/`tls_key` are optional and must be set together; adding
   `tls_client_ca` enables mTLS client-certificate verification and
   `require_client_cert` states the requirement explicitly; the CLI
   `--tls-cert`/`--tls-key`/`--tls-client-ca` flags override them. TLS
   cert/key/client-CA changes are picked up on the next connection.
-  Pause windows are stored
-  as UTC `start_minute`/`end_minute`, minutes since midnight; the CLI
-  `--pause-window HH:MM-HH:MM` flag parses the clock form and converts).
+  Windows are stored as UTC `start_minute`/`end_minute`, minutes since
+  midnight; the optional `days` list (`mon`…`sun`, absent = every day)
+  scopes the window and the optional `upload_bps`/`download_bps` fields
+  override the global rate for that direction while the window is
+  active. A window with neither rate is a pause window; the legacy
+  `{"start_minute": 1320, "end_minute": 360}` shape loads unchanged as a
+  daily pause window. The CLI `--pause-window HH:MM-HH:MM` flag parses the
+  clock form and produces a daily pause window).
 - `daemon.json` (`limniumd`): top-level `limits` object with the same
   fields. Applied to the vault's provider router at daemon startup and
   live when updated via IPC.
@@ -223,6 +249,18 @@ Flags override the corresponding config-file value; `--pause-window`
   top-level `limits` object; `ProviderRouter::from_config` builds a
   shared limiter used by `write_object` (upload) and `fetch`
   (download).
+
+### Policy mapping
+
+`limnium policy apply` maps `policy.bandwidth` onto `daemon.json`
+`limits`: global `upload_kbps` / `download_kbps` become `upload_bps` /
+`download_bps` (×1000), and every `bandwidth.windows` entry becomes a
+limit window — UTC day scope from `days`, start/end minutes, and
+per-window `upload_kbps` / `download_kbps` → `upload_bps` /
+`download_bps` (×1000). A policy window with no rates is a pause window;
+a `daily` or all-seven-day window maps to the day-unscoped form so the
+written `daemon.json` keeps the legacy shape. `burst_bytes` already in
+`daemon.json` is preserved. See [`policy.md`](policy.md#bandwidth-windows).
 
 ### IPC
 
@@ -259,10 +297,13 @@ Evaluated setups and their status:
 ## Tests
 
 - `limnium-core` unit tests (`ratelimit.rs`, `webdav.rs`): pause window
-  parse/wrap, token-bucket reservation queues, concurrent stream
-  fairness, simulated-clock throttle/pause timing (no real sleeps),
-  path decoding/traversal rejection, href encoding, range parsing,
-  PROPFIND property parsing, HTTP/ISO date formatting.
+  parse/wrap, day-scoped weekday attribution (including wrap windows
+  spanning midnight into the next day), legacy window JSON
+  compatibility, per-window rate override throttling, pause precedence,
+  token-bucket reservation queues, concurrent stream fairness,
+  simulated-clock throttle/pause timing (no real sleeps), path
+  decoding/traversal rejection, href encoding, range parsing, PROPFIND
+  property parsing, HTTP/ISO date formatting.
 - `limnium-core/tests/webdav_provider.rs` and
   `limnium-cli/tests/webdav_provider.rs` (#105): the WebDAV *provider
   client* against the local mock server — Basic-auth credential refs +

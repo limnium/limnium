@@ -101,8 +101,11 @@ notifications match kinds by wire name).
   message/detail text passes the diagnostics redactor.
 * **low_space** — raised alongside `snapshot_failure` when the error
   text indicates an out-of-space condition (`No space left`, `ENOSPC`,
-  `disk full`, …). Scope is textual detection on snapshot failures; the
-  daemon has no free-space probe yet.
+  `disk full`, …), and raised by the pre-snapshot free-space guardrail
+  when `policy.json` `guardrails.min_free_space_bytes` is not met: the
+  daemon skips the snapshot (telemetry `snapshot-skipped`, reason
+  `min_free_space`) and raises a `low_space` alert with detail bytes
+  (`available_bytes`, `required_bytes`, `tag`, `source`, `reason`).
 * **at_risk** — `check_at_risk` in the schedule loop raises one alert
   per episode when the time since the last successful snapshot exceeds
   2× the configured RPO. A successful snapshot re-arms it.

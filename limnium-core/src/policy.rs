@@ -20,9 +20,10 @@
 //!   working unchanged until the owner migrates.
 //! * [`Policy::plan`] / [`Policy::explain`] — deterministic what-if
 //!   projection over N years using the shared [`crate::cost`] price
-//!   book: stored bytes per tier, monthly/annual cost, full-restore
-//!   cost and RTO, retention epochs from the real GFS keep-set, and
-//!   guardrail evaluation. `plan` never mutates the vault.
+//!   book: stored bytes per tier (with dedup-aware reclamation from the
+//!   retention simulation), monthly/annual cost, full-restore cost and
+//!   RTO, retention epochs from the real GFS keep-set, and guardrail
+//!   evaluation. `plan` never mutates the vault.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -98,6 +99,10 @@ fn default_scrub_percent() -> f64 {
 
 fn default_audit_days() -> u32 {
     30
+}
+
+fn default_anomaly_days() -> u32 {
+    default_audit_days()
 }
 
 fn default_restore_drill_days() -> u32 {
@@ -418,6 +423,14 @@ fn validate_secret_ref(name: &str, value: &str) -> Result<()> {
 }
 
 /// One bandwidth window (`HH:MM` UTC, days of week).
+///
+/// A window with neither `upload_kbps` nor `download_kbps` set is a
+/// **pause** window: transfers wait until it closes. A window with one or
+/// both rates set is a **rate override** window: while it is active the
+/// configured direction(s) use the window rate instead of the global
+/// `bandwidth` cap (an unset direction keeps the global cap). Wrapped
+/// windows (`start > end`) belong to their listed start day; the
+/// post-midnight portion belongs to the next day.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BandwidthWindow {
@@ -569,6 +582,10 @@ pub struct MaintenancePolicy {
     /// Days between `PoR` audit runs (`0` disables).
     #[serde(default = "default_audit_days")]
     pub audit_every_days: u32,
+    /// Days between anomaly scan runs (`0` disables). Independent of
+    /// [`Self::audit_every_days`]; defaults to the audit cadence.
+    #[serde(default = "default_anomaly_days")]
+    pub anomaly_every_days: u32,
     /// Days between restore drills (`0` disables).
     #[serde(default = "default_restore_drill_days")]
     pub restore_drill_every_days: u32,
@@ -584,6 +601,7 @@ impl Default for MaintenancePolicy {
             scrub_mode: default_scrub_mode(),
             scrub_percent: default_scrub_percent(),
             audit_every_days: default_audit_days(),
+            anomaly_every_days: default_anomaly_days(),
             restore_drill_every_days: default_restore_drill_days(),
             health_check_every_secs: default_health_check_secs(),
         }
@@ -911,6 +929,7 @@ impl Policy {
     }
 
     /// Dry-run what-if projection over `options.years` years.
+    #[allow(clippy::too_many_lines)] // one linear simulation pass over the horizon
     pub fn plan(&self, options: &PlanOptions) -> Result<PolicyProjection> {
         self.validate()?;
         options.validate()?;
@@ -919,19 +938,32 @@ impl Policy {
         let hot_days = u64::from(self.tiers.hot_days);
         let warm_days = u64::from(self.tiers.warm_days);
 
-        // Age cohorts: (age in days, bytes). Starting bytes are placed in
-        // their current tier with a representative age so they age out
-        // of the tier as the projection advances.
-        let mut cohorts: Vec<(u64, u64)> = Vec::new();
+        // Retention (and its dedup-aware reclamation) is simulated first:
+        // its yearly reclaimed bytes reduce the stored-byte trajectory.
+        let retention = self.project_retention(options)?;
+        let yearly_reclaimed: Vec<u64> = retention
+            .years
+            .iter()
+            .map(|year| year.reclaimed_bytes)
+            .collect();
+        let mut reclaimed_applied = 0u64;
+
+        // Starting bytes persist in their current tier with a
+        // representative age so they age out of the tier as the projection
+        // advances. Synthetic growth cohorts hold the unique bytes
+        // introduced by the simulated snapshots; dedup-aware reclamation
+        // reduces these (newest/hot first) and never the starting bytes.
+        let mut starting_cohorts: Vec<(u64, u64)> = Vec::new();
         if options.current.hot > 0 {
-            cohorts.push((0, options.current.hot));
+            starting_cohorts.push((0, options.current.hot));
         }
         if options.current.warm > 0 {
-            cohorts.push((hot_days, options.current.warm));
+            starting_cohorts.push((hot_days, options.current.warm));
         }
         if options.current.cold > 0 {
-            cohorts.push((warm_days.saturating_add(30), options.current.cold));
+            starting_cohorts.push((warm_days.saturating_add(30), options.current.cold));
         }
+        let mut growth_cohorts: Vec<(u64, u64)> = Vec::new();
 
         let total_months = options.years.checked_mul(12).ok_or_else(|| {
             VaultError::Corrupt("plan: years overflows the month counter".to_string())
@@ -948,9 +980,20 @@ impl Policy {
         for month in 0..total_months {
             let growth = growth_base + u64::from(((month % 12) as u64) < growth_rem);
             if growth > 0 {
-                cohorts.push((0, growth));
+                growth_cohorts.push((0, growth));
             }
-            let tier_bytes = tier_bytes_for(&cohorts, hot_days, warm_days);
+            // Apply the cumulative dedup-aware reclaimed bytes (linearly
+            // interpolated between year-end retention results) to the
+            // synthetic growth cohorts, newest (hot) first.
+            let target_reclaimed = reclaimed_bytes_at_month(&yearly_reclaimed, month);
+            let reclaim_delta = target_reclaimed.saturating_sub(reclaimed_applied);
+            if reclaim_delta > 0 {
+                let deducted = deduct_from_cohorts(&mut growth_cohorts, reclaim_delta);
+                growth_cohorts.retain(|cohort| cohort.1 > 0);
+                reclaimed_applied = reclaimed_applied.saturating_add(deducted);
+            }
+            let tier_bytes =
+                combined_tier_bytes(&starting_cohorts, &growth_cohorts, hot_days, warm_days);
             let monthly = monthly_cost_usd(
                 &self.placement,
                 &book,
@@ -964,7 +1007,10 @@ impl Policy {
                 peak_monthly = monthly;
             }
             // Age every cohort by one 30-day month for the next iteration.
-            for cohort in &mut cohorts {
+            for cohort in &mut starting_cohorts {
+                cohort.0 = cohort.0.saturating_add(30);
+            }
+            for cohort in &mut growth_cohorts {
                 cohort.0 = cohort.0.saturating_add(30);
             }
             final_tier_bytes = tier_bytes;
@@ -979,6 +1025,7 @@ impl Policy {
                     cold_bytes: tier_bytes.cold,
                     monthly_cost_usd: round6(monthly),
                     annual_cost_usd: round6(year_cost),
+                    reclaimed_bytes: reclaimed_applied,
                 });
                 year_cost = 0.0;
             }
@@ -986,7 +1033,6 @@ impl Policy {
 
         let final_stored_bytes = final_tier_bytes.total();
         let restore = self.project_restore(&book, &final_tier_bytes, factor, options)?;
-        let retention = self.project_retention(options)?;
         let guardrails = self.evaluate_guardrails(&restore, peak_monthly, final_monthly);
         let mut warnings = Vec::new();
         if options.annual_growth_bytes == 0 {
@@ -1153,12 +1199,13 @@ impl Policy {
             SectionExplanation {
                 section: "maintenance".to_string(),
                 summary: format!(
-                    "scrub every {}d ({} {:.2}%) · audit every {}d · restore drill every {}d · \
-                     health check every {}s",
+                    "scrub every {}d ({} {:.2}%) · audit every {}d · anomaly every {}d · \
+                     restore drill every {}d · health check every {}s",
                     self.maintenance.scrub_every_days,
                     self.maintenance.scrub_mode.as_str(),
                     self.maintenance.scrub_percent,
                     self.maintenance.audit_every_days,
+                    self.maintenance.anomaly_every_days,
                     self.maintenance.restore_drill_every_days,
                     self.maintenance.health_check_every_secs,
                 ),
@@ -1294,6 +1341,7 @@ impl Policy {
         })
     }
 
+    #[allow(clippy::too_many_lines)] // synthetic snapshot model + dedup reclamation pass
     fn project_retention(&self, options: &PlanOptions) -> Result<RetentionProjection> {
         let start_ms = options.now_ms;
         let horizon_ms = u64::from(options.years)
@@ -1360,20 +1408,96 @@ impl Policy {
                 });
             }
         }
-        let mut years = Vec::new();
-        let mut final_keep_count = 0u64;
-        let mut final_oldest: Option<u64> = None;
+        // Dedup model: `annual_growth_bytes` is the unique byte volume
+        // introduced by the synthetic snapshots per year. It is spread
+        // evenly over that year's (tick, source) slots (the remainder goes
+        // to the earliest slots) so the introduced totals match the
+        // existing simulation's growth input.
+        let source_count = sources.len();
+        let mut slot_unique: Vec<u64> = vec![0u64; entries.len()];
+        let mut year_counts: Vec<usize> = Vec::with_capacity(options.years as usize);
+        let mut previous_count = 0usize;
         for year in 1..=options.years {
             let year_end =
                 start_ms.saturating_add(u64::from(year).saturating_mul(365).saturating_mul(DAY_MS));
             let count = entries.partition_point(|entry| entry.created_ms <= year_end);
+            let slots = count - previous_count;
+            if slots > 0 {
+                let slots_u64 = slots as u64;
+                let base = options.annual_growth_bytes / slots_u64;
+                let rem = options.annual_growth_bytes % slots_u64;
+                for (offset, slot) in slot_unique[previous_count..count].iter_mut().enumerate() {
+                    *slot = base + u64::from(u64::try_from(offset).unwrap_or(u64::MAX) < rem);
+                }
+            }
+            previous_count = count;
+            year_counts.push(count);
+        }
+        // Per-source unique bytes per tick: content-defined chunk dedup is
+        // modelled per source — the snapshot at tick `t` references the
+        // cumulative unique bytes of its source introduced up to and
+        // including `t` (carry-forward), so pruning reclaims only unique
+        // bytes no kept snapshot of that source still references.
+        let mut per_source_unique: Vec<Vec<u64>> = vec![Vec::new(); source_count];
+        for (index, bytes) in slot_unique.iter().enumerate() {
+            per_source_unique[index % source_count].push(*bytes);
+        }
+        let mut years = Vec::new();
+        let mut final_keep_count = 0u64;
+        let mut final_oldest: Option<u64> = None;
+        let mut final_reclaimed = 0u64;
+        let mut final_live = 0u64;
+        let mut final_introduced = 0u64;
+        let mut reclaimed_high_water = 0u64;
+        for (year_index, &count) in year_counts.iter().enumerate() {
+            let year = u32::try_from(year_index + 1).unwrap_or(u32::MAX);
+            let year_end =
+                start_ms.saturating_add(u64::from(year).saturating_mul(365).saturating_mul(DAY_MS));
             let slice = &entries[..count];
             let keep = simulated_keep(slice, &self.retention, year_end);
             let (kept, oldest) = kept_stats(slice, &keep, year_end);
             let pruned = count as u64 - kept;
+            let mut kept_ticks: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); source_count];
+            for seq in &keep {
+                let Some(index) = seq
+                    .checked_sub(1)
+                    .and_then(|value| usize::try_from(value).ok())
+                else {
+                    continue;
+                };
+                if index >= count {
+                    continue; // legal hold outside this year's slice
+                }
+                let source_index = index % source_count;
+                let tick = u64::try_from(index / source_count).unwrap_or(u64::MAX);
+                kept_ticks[source_index].insert(tick);
+            }
+            let ticks_included = count / source_count;
+            let mut introduced_year = 0u64;
+            let mut raw_reclaimed = 0u64;
+            for (source_index, unique) in per_source_unique.iter().enumerate() {
+                let unique = &unique[..ticks_included.min(unique.len())];
+                introduced_year = introduced_year.saturating_add(
+                    unique
+                        .iter()
+                        .fold(0u64, |sum, bytes| sum.saturating_add(*bytes)),
+                );
+                raw_reclaimed = raw_reclaimed
+                    .saturating_add(dedup_reclaimed_bytes(unique, &kept_ticks[source_index]));
+            }
+            // Bytes reclaimed in an earlier year stay reclaimed: the
+            // cumulative figure is a running maximum of the year-end keep
+            // set result (recomputing the keep set over a larger slice can
+            // only move the keep boundary forward, never un-prune bytes).
+            let reclaimed_year = raw_reclaimed.max(reclaimed_high_water);
+            reclaimed_high_water = reclaimed_year;
+            let live_year = introduced_year.saturating_sub(reclaimed_year);
             if year == options.years {
                 final_keep_count = kept;
                 final_oldest = oldest;
+                final_reclaimed = reclaimed_year;
+                final_live = live_year;
+                final_introduced = introduced_year;
             }
             years.push(RetentionYear {
                 year,
@@ -1381,6 +1505,8 @@ impl Policy {
                 kept_snapshots: kept,
                 pruned_snapshots: pruned,
                 oldest_kept_age_days: oldest,
+                reclaimed_bytes: reclaimed_year,
+                live_unique_bytes: live_year,
             });
         }
         Ok(RetentionProjection {
@@ -1389,6 +1515,9 @@ impl Policy {
             snapshots_kept: final_keep_count,
             snapshots_pruned: entries.len() as u64 - final_keep_count,
             oldest_kept_age_days: final_oldest,
+            reclaimed_bytes: final_reclaimed,
+            live_unique_bytes: final_live,
+            unique_bytes_introduced: final_introduced,
             years,
         })
     }
@@ -1434,7 +1563,8 @@ impl Policy {
         }
         if self.guardrails.min_free_space_bytes.is_some() {
             warnings.push(
-                "min_free_space_bytes is enforced by the daemon, not by the cost projection"
+                "min_free_space_bytes is enforced as a pre-snapshot volume check on the vault \
+                 volume, not by the cost projection"
                     .to_string(),
             );
         }
@@ -1533,6 +1663,58 @@ fn retrieval_tier_for(class: StorageClass) -> RetrievalTier {
     }
 }
 
+/// Compare the free space available on the vault volume against the
+/// required floor.
+///
+/// # Errors
+///
+/// Returns [`VaultError::PolicyRefused`] naming both the available and
+/// required bytes when `available_bytes < required_bytes`.
+pub fn check_min_free_space(required_bytes: u64, available_bytes: u64) -> Result<()> {
+    if available_bytes < required_bytes {
+        return Err(VaultError::PolicyRefused(format!(
+            "min_free_space_bytes: {available_bytes} bytes available on the vault volume, \
+             below the required floor of {required_bytes} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Free space in bytes on the volume that contains `path`.
+///
+/// # Errors
+///
+/// Returns [`VaultError::Corrupt`] with the path context when the
+/// platform free-space query fails.
+pub fn available_space_bytes(path: &Path) -> Result<u64> {
+    fs2::available_space(path).map_err(|error| {
+        VaultError::Corrupt(format!(
+            "min_free_space_bytes: cannot measure free space at {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+/// Enforce `guardrails.min_free_space_bytes` against the volume that
+/// contains `vault_dir`.
+///
+/// Returns `Ok(())` when the floor is unset or the volume has at least
+/// the required free bytes; this is the pre-snapshot volume check used
+/// by the daemon and `limnium backup`.
+///
+/// # Errors
+///
+/// Returns [`VaultError::PolicyRefused`] when the available space is
+/// below the configured floor, or a measurement error from
+/// [`available_space_bytes`].
+pub fn enforce_min_free_space(policy: &Policy, vault_dir: &Path) -> Result<()> {
+    let Some(required_bytes) = policy.guardrails.min_free_space_bytes else {
+        return Ok(());
+    };
+    let available_bytes = available_space_bytes(vault_dir)?;
+    check_min_free_space(required_bytes, available_bytes)
+}
+
 fn simulated_keep(
     entries: &[SnapshotEntry],
     policy: &RetentionPolicy,
@@ -1560,6 +1742,86 @@ fn kept_stats(entries: &[SnapshotEntry], keep: &BTreeSet<u64>, now_ms: u64) -> (
     }
     let oldest_age = oldest_ms.map(|oldest| now_ms.saturating_sub(oldest) / DAY_MS);
     (kept, oldest_age)
+}
+
+/// Dedup-aware reclaimed bytes for one source.
+///
+/// `unique_per_tick[t]` is the unique byte volume introduced by the
+/// synthetic snapshot at tick `t` of a single source; `kept_ticks` holds
+/// the ticks whose snapshots survive the retention keep-set. Under
+/// content-defined chunk deduplication a snapshot references the
+/// cumulative unique bytes of its source introduced up to and including
+/// its tick (carry-forward), so a kept snapshot at tick `k` keeps every
+/// byte introduced at ticks `<= k` alive. The reclaimed volume is
+/// therefore the unique bytes introduced after the newest kept tick, or
+/// every unique byte of the source when no snapshot of it is kept.
+#[must_use]
+pub fn dedup_reclaimed_bytes(unique_per_tick: &[u64], kept_ticks: &BTreeSet<u64>) -> u64 {
+    let newest_kept = kept_ticks.iter().next_back().copied();
+    unique_per_tick
+        .iter()
+        .enumerate()
+        .filter(|(tick, _)| {
+            newest_kept.is_none_or(|kept| u64::try_from(*tick).unwrap_or(u64::MAX) > kept)
+        })
+        .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes))
+}
+
+/// Cumulative reclaimed bytes applied to the stored-byte trajectory at a
+/// 0-based projection month.
+///
+/// Reclamation is simulated per retention year; the trajectory applies it
+/// linearly between year-end results (`month` 11 of year 1 applies year
+/// 1's cumulative reclaimed bytes exactly).
+fn reclaimed_bytes_at_month(yearly_reclaimed: &[u64], month_0based: u32) -> u64 {
+    if yearly_reclaimed.is_empty() {
+        return 0;
+    }
+    let last = yearly_reclaimed.len() - 1;
+    let year_index = usize::try_from(month_0based / 12).unwrap_or(usize::MAX);
+    let months_into_year = u64::from(month_0based % 12) + 1;
+    let current = yearly_reclaimed[year_index.min(last)];
+    let previous = if year_index == 0 {
+        0
+    } else {
+        yearly_reclaimed[(year_index - 1).min(last)]
+    };
+    let span = u128::from(current.saturating_sub(previous));
+    let step = span * u128::from(months_into_year) / 12;
+    previous.saturating_add(u64::try_from(step).unwrap_or(u64::MAX))
+}
+
+/// Deduct `bytes` from the synthetic growth cohorts, newest (hot/current)
+/// cohort first and then older cohorts; returns the amount actually
+/// deducted (floors at zero when less than `bytes` remain).
+fn deduct_from_cohorts(cohorts: &mut [(u64, u64)], bytes: u64) -> u64 {
+    let mut remaining = bytes;
+    for cohort in cohorts.iter_mut().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let take = cohort.1.min(remaining);
+        cohort.1 -= take;
+        remaining -= take;
+    }
+    bytes - remaining
+}
+
+/// Tier bytes for the persistent starting cohorts plus the synthetic
+/// growth cohorts.
+fn combined_tier_bytes(
+    starting: &[(u64, u64)],
+    growth: &[(u64, u64)],
+    hot_days: u64,
+    warm_days: u64,
+) -> TierBytes {
+    let start = tier_bytes_for(starting, hot_days, warm_days);
+    let added = tier_bytes_for(growth, hot_days, warm_days);
+    TierBytes {
+        hot: start.hot.saturating_add(added.hot),
+        warm: start.warm.saturating_add(added.warm),
+        cold: start.cold.saturating_add(added.cold),
+    }
 }
 
 fn tier_bytes_for(cohorts: &[(u64, u64)], hot_days: u64, warm_days: u64) -> TierBytes {
@@ -1816,6 +2078,10 @@ pub struct YearProjection {
     pub monthly_cost_usd: f64,
     /// Sum of the 12 monthly costs in the year.
     pub annual_cost_usd: f64,
+    /// Cumulative dedup-aware unique bytes reclaimed by retention as of
+    /// the end of this year (already subtracted from `stored_bytes`).
+    #[serde(default)]
+    pub reclaimed_bytes: u64,
 }
 
 /// Projected restore cost and RTO.
@@ -1842,6 +2108,14 @@ pub struct RetentionYear {
     pub kept_snapshots: u64,
     pub pruned_snapshots: u64,
     pub oldest_kept_age_days: Option<u64>,
+    /// Cumulative dedup-aware unique bytes reclaimable at year end (not
+    /// referenced by any kept snapshot of their source).
+    #[serde(default)]
+    pub reclaimed_bytes: u64,
+    /// Cumulative unique bytes still referenced by kept snapshots at year
+    /// end.
+    #[serde(default)]
+    pub live_unique_bytes: u64,
 }
 
 /// Projected retention effects from the real GFS keep-set.
@@ -1852,6 +2126,18 @@ pub struct RetentionProjection {
     pub snapshots_kept: u64,
     pub snapshots_pruned: u64,
     pub oldest_kept_age_days: Option<u64>,
+    /// Cumulative dedup-aware unique bytes reclaimed by the end of the
+    /// horizon (final year).
+    #[serde(default)]
+    pub reclaimed_bytes: u64,
+    /// Cumulative unique bytes still referenced by kept snapshots at the
+    /// end of the horizon.
+    #[serde(default)]
+    pub live_unique_bytes: u64,
+    /// Cumulative unique bytes introduced by the synthetic snapshots
+    /// (the modelled growth input, spread over ticks and sources).
+    #[serde(default)]
+    pub unique_bytes_introduced: u64,
     pub years: Vec<RetentionYear>,
 }
 
@@ -2107,13 +2393,36 @@ pub fn migrate_from_vault(vault_dir: &Path) -> Result<PolicyMigration> {
                         bps_to_kbps("download_bps", download, &mut report.warnings)
                             .or(policy.bandwidth.download_kbps);
                 }
-                for window in &limits.pause_windows {
+                for (index, window) in limits.pause_windows.iter().enumerate() {
+                    let days = if window.days.is_empty() {
+                        vec!["daily".to_string()]
+                    } else {
+                        window
+                            .days
+                            .iter()
+                            .map(|day| day.as_str().to_string())
+                            .collect()
+                    };
+                    let upload_kbps = window.upload_bps.and_then(|bps| {
+                        bps_to_kbps(
+                            &format!("pause_windows[{index}].upload_bps"),
+                            bps,
+                            &mut report.warnings,
+                        )
+                    });
+                    let download_kbps = window.download_bps.and_then(|bps| {
+                        bps_to_kbps(
+                            &format!("pause_windows[{index}].download_bps"),
+                            bps,
+                            &mut report.warnings,
+                        )
+                    });
                     policy.bandwidth.windows.push(BandwidthWindow {
-                        days: vec!["daily".to_string()],
+                        days,
                         start: minutes_to_hhmm(window.start_minute),
                         end: minutes_to_hhmm(window.end_minute),
-                        upload_kbps: None,
-                        download_kbps: None,
+                        upload_kbps,
+                        download_kbps,
                     });
                 }
                 if limits.burst_bytes.is_some() {
@@ -2536,5 +2845,246 @@ mod tests {
             .collect();
         assert!(codes.contains(&"monthly-cost-cap"));
         assert!(policy.enforce_guardrails(&projection).is_err());
+    }
+
+    #[test]
+    fn check_min_free_space_enforces_floor() {
+        check_min_free_space(100, 100).expect("exactly at the floor is allowed");
+        check_min_free_space(100, 101).expect("above the floor");
+        let error = check_min_free_space(100, 99).expect_err("below the floor");
+        assert!(matches!(error, VaultError::PolicyRefused(_)), "{error}");
+        let text = error.to_string();
+        assert!(text.contains("99") && text.contains("100"), "{text}");
+
+        let dir = std::env::temp_dir().join(format!("limnium-policy-space-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut policy = Policy::default();
+        enforce_min_free_space(&policy, &dir).expect("unset floor never refuses");
+        let measured = available_space_bytes(&dir).expect("measure free space");
+        policy.guardrails.min_free_space_bytes = Some(1);
+        if measured >= 1 {
+            enforce_min_free_space(&policy, &dir).expect("tiny floor met");
+        }
+        policy.guardrails.min_free_space_bytes = Some(u64::MAX);
+        let error = enforce_min_free_space(&policy, &dir).expect_err("absurd floor refused");
+        assert!(matches!(error, VaultError::PolicyRefused(_)), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedup_reclaimed_bytes_uses_newest_kept_tick() {
+        let unique = [10u64, 20, 30, 40];
+        // No kept snapshots: every unique byte of the source is reclaimed.
+        assert_eq!(dedup_reclaimed_bytes(&unique, &BTreeSet::new()), 100);
+        // The newest snapshot kept carries every earlier byte forward.
+        let newest: BTreeSet<u64> = [3].into_iter().collect();
+        assert_eq!(dedup_reclaimed_bytes(&unique, &newest), 0);
+        // Keeping only older snapshots reclaims the bytes introduced after
+        // the newest kept tick.
+        let older: BTreeSet<u64> = [0, 1].into_iter().collect();
+        assert_eq!(dedup_reclaimed_bytes(&unique, &older), 70);
+        let middle: BTreeSet<u64> = [1, 2].into_iter().collect();
+        assert_eq!(dedup_reclaimed_bytes(&unique, &middle), 40);
+        // Empty source slice totals zero.
+        assert_eq!(dedup_reclaimed_bytes(&[], &BTreeSet::new()), 0);
+    }
+
+    #[test]
+    fn reclaimed_interpolation_hits_year_ends_exactly() {
+        let yearly = [1_200u64, 2_400];
+        assert_eq!(reclaimed_bytes_at_month(&yearly, 0), 100);
+        assert_eq!(reclaimed_bytes_at_month(&yearly, 11), 1_200);
+        assert_eq!(reclaimed_bytes_at_month(&yearly, 12), 1_300);
+        assert_eq!(reclaimed_bytes_at_month(&yearly, 23), 2_400);
+        assert_eq!(reclaimed_bytes_at_month(&[], 5), 0);
+    }
+
+    #[test]
+    fn plan_gfs_retention_reclaims_nothing_while_newer_snapshots_stay_kept() {
+        let mut policy = Policy {
+            retention: RetentionPolicy {
+                daily: Some(7),
+                weekly: Some(4),
+                monthly: Some(12),
+                keep_latest: Some(3),
+                ..RetentionPolicy::default()
+            },
+            ..Policy::default()
+        };
+        policy.sources.push(PolicySource {
+            path: PathBuf::from("/data"),
+            tag: "data".to_string(),
+            enabled: true,
+        });
+        let options = PlanOptions {
+            years: 2,
+            now_ms: 1_797_422_400_000,
+            current: TierBytes {
+                hot: 50_000,
+                warm: 10_000,
+                cold: 5_000,
+            },
+            annual_growth_bytes: 1_000_000_000,
+            ..PlanOptions::default()
+        };
+        let projection = policy.plan(&options).expect("plan");
+        assert!(projection.retention.snapshots_pruned > 0);
+        assert!(projection.retention.snapshots_kept > 0);
+        // Steady-state GFS keeps the newest snapshot, which carries every
+        // earlier unique byte forward: nothing is reclaimed.
+        assert_eq!(projection.retention.reclaimed_bytes, 0);
+        assert_eq!(projection.retention.unique_bytes_introduced, 2_000_000_000);
+        for year in &projection.retention.years {
+            assert_eq!(year.reclaimed_bytes, 0, "{year:?}");
+            assert_eq!(
+                year.live_unique_bytes,
+                u64::from(year.year) * 1_000_000_000,
+                "{year:?}"
+            );
+        }
+        // No reclamation: stored bytes equal starting bytes + cumulative
+        // growth in both the retention and cost trajectories.
+        assert_eq!(projection.final_stored_bytes, 65_000 + 2 * 1_000_000_000);
+        for year in &projection.yearly {
+            assert_eq!(year.reclaimed_bytes, 0, "{year:?}");
+            assert_eq!(
+                year.stored_bytes,
+                65_000 + u64::from(year.year) * 1_000_000_000,
+                "{year:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_dedup_reclamation_reduces_stored_bytes_and_cost() {
+        // `hourly: 1` evaluated at year 1 keeps the snapshot created
+        // exactly at the year boundary (tick 365); at year 2 the newest
+        // snapshot is a day old, so the single hourly bucket is empty and
+        // no snapshot is kept — every synthetic byte is reclaimed.
+        let mut policy = Policy {
+            retention: RetentionPolicy {
+                hourly: Some(1),
+                ..RetentionPolicy::default()
+            },
+            ..Policy::default()
+        };
+        policy.sources.push(PolicySource {
+            path: PathBuf::from("/data"),
+            tag: "data".to_string(),
+            enabled: true,
+        });
+        policy
+            .placement
+            .tier_providers
+            .insert("hot".to_string(), "b2".to_string());
+        policy
+            .placement
+            .tier_providers
+            .insert("cold".to_string(), "glacier-deep".to_string());
+        let options = PlanOptions {
+            years: 2,
+            now_ms: 1_797_422_400_000,
+            current: TierBytes {
+                hot: 10_000_000,
+                warm: 0,
+                cold: 0,
+            },
+            annual_growth_bytes: 1_000_000_000,
+            ..PlanOptions::default()
+        };
+        let projection = policy.plan(&options).expect("plan");
+        assert_eq!(projection.retention.snapshots_kept, 0);
+        assert_eq!(projection.retention.reclaimed_bytes, 2_000_000_000);
+        assert_eq!(projection.retention.live_unique_bytes, 0);
+        assert_eq!(projection.retention.unique_bytes_introduced, 2_000_000_000);
+        assert_eq!(projection.retention.years[0].reclaimed_bytes, 0);
+        assert_eq!(projection.retention.years[1].reclaimed_bytes, 2_000_000_000);
+        assert_eq!(projection.yearly[0].reclaimed_bytes, 0);
+        assert_eq!(
+            projection.yearly[0].stored_bytes,
+            10_000_000 + 1_000_000_000
+        );
+        assert_eq!(projection.yearly[1].reclaimed_bytes, 2_000_000_000);
+        // Existing starting bytes persist; every synthetic growth byte is
+        // reclaimed by the end of the horizon.
+        assert_eq!(projection.final_stored_bytes, 10_000_000);
+        assert_eq!(projection.yearly[1].stored_bytes, 10_000_000);
+        assert_eq!(projection.final_tier_bytes.total(), 10_000_000);
+
+        // Same policy that keeps everything (empty retention): no
+        // reclamation, full growth trajectory, higher cost.
+        let mut keep_all = policy.clone();
+        keep_all.retention = RetentionPolicy::default();
+        let baseline = keep_all.plan(&options).expect("baseline");
+        assert_eq!(baseline.retention.reclaimed_bytes, 0);
+        assert_eq!(baseline.final_stored_bytes, 10_000_000 + 2_000_000_000);
+        assert!(
+            projection.total_horizon_cost_usd < baseline.total_horizon_cost_usd,
+            "projection {} baseline {}",
+            projection.total_horizon_cost_usd,
+            baseline.total_horizon_cost_usd
+        );
+        assert!(projection.final_monthly_cost_usd < baseline.final_monthly_cost_usd);
+    }
+
+    #[test]
+    fn migrate_maps_day_scoped_and_override_daemon_windows() {
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-policy-migrate-windows-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let daemon = serde_json::json!({
+            "limits": {
+                "pause_windows": [{
+                    "start_minute": 540,
+                    "end_minute": 1020,
+                    "days": ["mon", "tue"],
+                    "upload_bps": 50_000,
+                    "download_bps": 20_000
+                }]
+            }
+        });
+        std::fs::write(
+            dir.join(crate::anomaly::DAEMON_CONFIG_FILE),
+            serde_json::to_string_pretty(&daemon).expect("json"),
+        )
+        .expect("write daemon.json");
+        let migration = migrate_from_vault(&dir).expect("migrate");
+        let window = &migration.policy.bandwidth.windows[0];
+        assert_eq!(window.days, vec!["mon".to_string(), "tue".to_string()]);
+        assert_eq!(window.start, "09:00");
+        assert_eq!(window.end, "17:00");
+        assert_eq!(window.upload_kbps, Some(50));
+        assert_eq!(window.download_kbps, Some(20));
+        migration.policy.validate().expect("migrated policy valid");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anomaly_every_days_defaults_and_round_trips() {
+        let legacy = Policy::parse(r#"{"version":1,"maintenance":{"audit_every_days":7}}"#)
+            .expect("legacy policy without anomaly_every_days");
+        assert_eq!(legacy.maintenance.audit_every_days, 7);
+        assert_eq!(legacy.maintenance.anomaly_every_days, 30);
+
+        let mut policy = Policy::default();
+        policy.maintenance.anomaly_every_days = 0;
+        policy.validate().expect("zero disables anomaly scans");
+        let json = policy.to_json().expect("json");
+        assert!(json.contains("\"anomaly_every_days\": 0"), "{json}");
+        let parsed = Policy::parse(&json).expect("parse");
+        assert_eq!(parsed.maintenance.anomaly_every_days, 0);
+        let sections = policy.explain_sections();
+        let maintenance = sections
+            .iter()
+            .find(|section| section.section == "maintenance")
+            .expect("maintenance section");
+        assert!(
+            maintenance.summary.contains("anomaly every 0d"),
+            "{}",
+            maintenance.summary
+        );
     }
 }

@@ -109,6 +109,7 @@ fn base_policy_json(src: &Path, name: &str) -> serde_json::Value {
             "scrub_mode": "sample",
             "scrub_percent": 50.0,
             "audit_every_days": 1,
+            "anomaly_every_days": 1,
             "restore_drill_every_days": 1,
             "health_check_every_secs": 1
         },
@@ -555,6 +556,7 @@ fn daemon_policy_ipc_and_scheduled_maintenance() {
         "scrub_mode": "sample",
         "scrub_percent": 50.0,
         "audit_every_days": 1,
+        "anomaly_every_days": 1,
         "restore_drill_every_days": 1,
         "health_check_every_secs": 1
     });
@@ -948,4 +950,225 @@ fn daemon_policy_ipc_and_scheduled_maintenance() {
     assert_eq!(schedule.result.expect("schedule")["rpo_secs"], 900);
 
     shutdown_daemon(&vault, &socket, child);
+}
+
+#[test]
+fn backup_refuses_below_min_free_space_floor_and_runs_when_met() {
+    let work = workdir("min-free-backup");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("data.bin"), noise(20_000, 5)).expect("write");
+    run_bin(&["init"], &vault);
+    write_json(
+        &vault.join("policy.json"),
+        &serde_json::json!({
+            "version": 1,
+            "guardrails": { "min_free_space_bytes": u64::MAX / 2 }
+        }),
+    );
+
+    let out = run_bin_raw(
+        &[
+            "backup",
+            src.to_str().expect("utf8"),
+            "--tag",
+            "x",
+            "--json",
+        ],
+        &vault,
+    );
+    assert!(
+        !out.status.success(),
+        "backup below the free-space floor must be refused"
+    );
+    let error = json(&out);
+    assert_eq!(error["ok"], false, "{error}");
+    let message = error["error"].as_str().unwrap_or("");
+    assert!(message.contains("policy refused"), "{message}");
+    assert!(message.contains("min_free_space_bytes"), "{message}");
+    let snapshots = json(&run_bin(&["snapshots", "--json"], &vault));
+    assert_eq!(
+        snapshots.as_array().map(Vec::len),
+        Some(0),
+        "refused backup must not create a snapshot: {snapshots}"
+    );
+
+    // A tiny floor is met: the backup proceeds.
+    write_json(
+        &vault.join("policy.json"),
+        &serde_json::json!({ "version": 1, "guardrails": { "min_free_space_bytes": 1 } }),
+    );
+    run_bin(
+        &["backup", src.to_str().expect("utf8"), "--tag", "x"],
+        &vault,
+    );
+    let snapshots = json(&run_bin(&["snapshots", "--json"], &vault));
+    assert_eq!(snapshots.as_array().map(Vec::len), Some(1), "{snapshots}");
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)] // spawn + stream parse + IPC shutdown sequence
+fn daemon_once_skips_snapshot_below_min_free_space_with_alert_and_telemetry() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    let work = workdir("min-free-daemon");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("data.bin"), noise(50_000, 9)).expect("write");
+    run_bin(&["init"], &vault);
+    let canonical_src = std::fs::canonicalize(&src).expect("canonical src");
+    write_json(
+        &vault.join("policy.json"),
+        &serde_json::json!({
+            "version": 1,
+            "guardrails": { "min_free_space_bytes": u64::MAX / 2 }
+        }),
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_limniumd"))
+        .args([
+            "--vault",
+            vault.to_str().expect("utf8"),
+            "--source",
+            src.to_str().expect("utf8"),
+            "--once",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn limniumd");
+    let stdout = child.stdout.take().expect("stdout");
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                if tx.send(value).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut skipped: Option<serde_json::Value> = None;
+    let mut low_space: Option<serde_json::Value> = None;
+    while skipped.is_none() || low_space.is_none() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "daemon never emitted snapshot-skipped telemetry + low-space alert"
+        );
+        let event = rx.recv_timeout(remaining).expect("daemon telemetry event");
+        match event["event"].as_str().unwrap_or("") {
+            "snapshot-skipped" => skipped = Some(event),
+            "alert" if event["kind"] == "low_space" => low_space = Some(event),
+            _ => {}
+        }
+    }
+    let skipped = skipped.expect("snapshot-skipped event");
+    assert_eq!(skipped["tag"], "src");
+    assert_eq!(skipped["source"], canonical_src.display().to_string());
+    assert_eq!(skipped["reason"], "min_free_space");
+    assert_eq!(skipped["required_bytes"], u64::MAX / 2);
+    let available = skipped["available_bytes"]
+        .as_u64()
+        .expect("available bytes");
+    assert!(available < u64::MAX / 2);
+    let low_space = low_space.expect("low-space alert event");
+    assert_eq!(low_space["kind"], "low_space");
+    assert!(
+        low_space["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("min_free_space_bytes"),
+        "{low_space}"
+    );
+
+    // Stop the idle daemon through IPC (a skipped `--once` cycle only
+    // exits after a successful snapshot).
+    let socket = limnium_cli::ipc::socket_path(&vault);
+    while !socket.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon never opened its socket"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
+    loop {
+        if child.try_wait().expect("try_wait").is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("daemon did not stop after Shutdown");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = reader.join();
+
+    // No snapshot was created; the LowSpace alert was persisted.
+    let snapshots = json(&run_bin(&["snapshots", "--json"], &vault));
+    assert_eq!(snapshots.as_array().map(Vec::len), Some(0), "{snapshots}");
+    let alerts = limnium_core::notify::load_alerts(&vault);
+    assert!(
+        alerts
+            .iter()
+            .any(|alert| alert.kind == limnium_core::notify::AlertKind::LowSpace),
+        "low-space alert persisted: {alerts:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_once_snapshots_when_min_free_space_floor_is_met() {
+    let work = workdir("min-free-daemon-ok");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("data.bin"), noise(30_000, 13)).expect("write");
+    run_bin(&["init"], &vault);
+    write_json(
+        &vault.join("policy.json"),
+        &serde_json::json!({ "version": 1, "guardrails": { "min_free_space_bytes": 1 } }),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_limniumd"))
+        .args([
+            "--vault",
+            vault.to_str().expect("utf8"),
+            "--source",
+            src.to_str().expect("utf8"),
+            "--once",
+        ])
+        .output()
+        .expect("spawn limniumd");
+    assert!(
+        out.status.success(),
+        "limniumd --once failed: {}",
+        String::from_utf8_lossy(out.stderr.as_slice())
+    );
+    let stdout = String::from_utf8_lossy(out.stdout.as_slice());
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .collect();
+    assert!(
+        events.iter().any(|event| event["event"] == "snapshot"),
+        "{stdout}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["event"] == "snapshot-skipped"),
+        "{stdout}"
+    );
+    let snapshots = json(&run_bin(&["snapshots", "--json"], &vault));
+    assert_eq!(snapshots.as_array().map(Vec::len), Some(1), "{snapshots}");
 }

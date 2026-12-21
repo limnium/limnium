@@ -185,6 +185,7 @@ pub use photos::{
 };
 pub use pit::{DiffChange, DiffEntry, DiffReport, LsReport, SyncReport};
 pub use policy::{
+    available_space_bytes, check_min_free_space, dedup_reclaimed_bytes, enforce_min_free_space,
     migrate_from_vault, resolve_policy, GuardrailEvaluation, PlanOptions, Policy,
     PolicyExplanation, PolicyOrigin, PolicyProjection, ResolvedPolicy, TierBytes,
 };
@@ -194,7 +195,8 @@ pub use provider_route::{
     ProviderObject, ProviderPlacementReport, ProviderRouter, ProviderTransport, ProviderUsage,
 };
 pub use ratelimit::{
-    parse_pause_window, PauseWindow, RateLimitConfig, RateLimiter, TokenBucket, TransferDirection,
+    parse_pause_window, LimitDay, PauseWindow, RateLimitConfig, RateLimiter, TokenBucket,
+    TransferDirection,
 };
 pub use redundancy::{
     audit as redundancy_audit, plan_placements, restore_plan, RedundancyAuditReport,

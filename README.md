@@ -476,7 +476,7 @@ pre-filter.
 
 One versioned `<vault>/policy.json` defines sources, RPO schedule, GFS
 retention/legal holds, tier horizons, provider placement/redundancy,
-cloud-sync settings, bandwidth limits, scrub/audit/drill cadences,
+cloud-sync settings, bandwidth limits, scrub/audit/anomaly/drill cadences,
 alerting, anomaly thresholds, WORM, and hard guardrails. `limnium policy
 show|validate|explain|plan|apply|reload|run` (and their `--daemon` IPC
 twins) drive it:
@@ -495,7 +495,12 @@ ceiling vs tier providers, manifests hot-only, WORM/provider eligibility)
 and refuses clearly without touching files on a violation. It maps the
 policy onto `daemon.json`, `vault.toml`, `tier.json`, `cost.json`, and
 `redundancy.json` atomically while preserving legal holds, existing
-sources, and webhook config that the policy does not describe.
+sources, and webhook config that the policy does not describe. The
+daemon and `limnium backup` enforce `guardrails.min_free_space_bytes` as
+a pre-snapshot volume check (a snapshot below the floor is skipped with a
+`snapshot-skipped` telemetry event and a low-space alert; `limnium
+backup` refuses with a policy-refused error). The what-if projection
+models dedup-aware retention reclamation alongside the GFS keep-set.
 
 When `policy.json` exists, the daemon's maintenance cycle automatically
 executes due actions — tier transitions, cloud sync, retention/prune,
@@ -731,7 +736,7 @@ contents). Library clients use `HttpClient::new_with_tls` /
 dev-cert recipe:
 [`docs/providers.md`](docs/providers.md#serve-tls-in-process-https-30).
 
-Bandwidth limits and UTC pause windows apply to `serve` (request bodies
+Bandwidth limits and UTC windows apply to `serve` (request bodies
 and response bodies, including WebDAV GETs), `agent` pushes, routed
 provider transfers, and the daemon config (`schedule --upload-bps …
 --download-bps … --burst-bytes … --pause-window HH:MM-HH:MM`, persisted
@@ -746,8 +751,11 @@ limnium --vault http://lake:7878 agent --source ~/Documents --token tok \
 ```
 
 The limiter is a shared token bucket: concurrent streams reserve fair
-waits, burst capacity defaults to one second of the rate, and pause
-windows (UTC, wrapping past midnight) pause between transfer chunks.
+waits, burst capacity defaults to one second of the rate, and UTC
+windows (wrapping past midnight) can pause transfers or, scoped to
+`days` (`mon`…`sun`), override the upload/download rate while active
+(`policy.json` `bandwidth.windows` maps every window — day scope and
+per-window rate overrides included — onto `daemon.json` `limits`).
 Details, security boundary, the macOS File Provider extension and the
 NAS/SMB/WebDAV pairing evaluation: [`docs/webdav-bandwidth.md`](docs/webdav-bandwidth.md).
 

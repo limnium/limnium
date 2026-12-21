@@ -13,8 +13,9 @@
 //! * **drill** — restore fire drill at `maintenance.restore_drill_every_days`,
 //! * **health** — provider endpoint connectivity checks at
 //!   `maintenance.health_check_every_secs`,
-//! * **anomaly** — anomaly scan with the policy thresholds and legal-hold
-//!   pinning for pre-incident snapshots.
+//! * **anomaly** — anomaly scan at `maintenance.anomaly_every_days`
+//!   with the policy thresholds and legal-hold pinning for pre-incident
+//!   snapshots.
 //!
 //! Cadence and last outcomes persist in `<vault>/maintenance.json` so a
 //! restarted daemon does not repeat already-run actions. Every action
@@ -632,18 +633,18 @@ pub fn run_maintenance(
     }
 
     // 8. Anomaly scan + legal-hold pinning -------------------------------
-    if policy.maintenance.audit_every_days == 0 {
+    if policy.maintenance.anomaly_every_days == 0 {
         record_action(
             state,
             &mut actions,
             ACTION_ANOMALY,
             false,
-            ActionResult::skipped("disabled (audit_every_days = 0)"),
+            ActionResult::skipped("disabled (anomaly_every_days = 0)"),
             now,
             preview,
         );
     } else {
-        let interval = days_ms(policy.maintenance.audit_every_days);
+        let interval = days_ms(policy.maintenance.anomaly_every_days);
         let due = options.force || action_due(state, ACTION_ANOMALY, now, interval);
         if !due {
             record_action(
@@ -1799,6 +1800,103 @@ mod tests {
                 .any(|alert| alert.kind == AlertKind::AuditAnomaly),
             "anomaly should raise an alert"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anomaly_cadence_is_independent_of_audit_cadence() {
+        let (dir, mut vault, vault_dir, created_ms) = snapshot_vault("anomaly-cadence");
+        let mut policy = Policy::default();
+        policy.maintenance.scrub_every_days = 0;
+        policy.maintenance.restore_drill_every_days = 0;
+        policy.maintenance.health_check_every_secs = 0;
+        policy.maintenance.audit_every_days = 1;
+        policy.maintenance.anomaly_every_days = 0;
+        let mut daemon = DaemonConfig::default();
+        let mut state = MaintenanceState::default();
+        let t0 = created_ms + 2 * DAY_MS;
+        let forced = MaintenanceOptions {
+            dry_run: false,
+            force: true,
+            confirm_destructive: false,
+            now_ms: Some(t0),
+        };
+        let outcome = run_maintenance(
+            &mut vault,
+            &vault_dir,
+            &policy,
+            &mut daemon,
+            &mut state,
+            &forced,
+        );
+        let anomaly = action(&outcome.report, ACTION_ANOMALY);
+        assert!(!anomaly.due && !anomaly.ran, "{anomaly:?}");
+        assert_eq!(
+            anomaly.skipped_reason.as_deref(),
+            Some("disabled (anomaly_every_days = 0)")
+        );
+        let audit = action(&outcome.report, ACTION_AUDIT);
+        assert!(audit.due && audit.ran && audit.ok, "{audit:?}");
+
+        // Independent interval: anomaly every 2 days, audit every day.
+        policy.maintenance.anomaly_every_days = 2;
+        let mut state = MaintenanceState::default();
+        let outcome = run_maintenance(
+            &mut vault,
+            &vault_dir,
+            &policy,
+            &mut daemon,
+            &mut state,
+            &forced,
+        );
+        assert!(
+            action(&outcome.report, ACTION_ANOMALY).ran,
+            "{:?}",
+            outcome.report
+        );
+        assert!(action(&outcome.report, ACTION_AUDIT).ran);
+
+        // One day later: audit is due again, the 2-day anomaly scan is not.
+        let next_day = MaintenanceOptions {
+            dry_run: false,
+            force: false,
+            confirm_destructive: false,
+            now_ms: Some(t0 + DAY_MS + 1_000),
+        };
+        let outcome = run_maintenance(
+            &mut vault,
+            &vault_dir,
+            &policy,
+            &mut daemon,
+            &mut state,
+            &next_day,
+        );
+        assert!(
+            action(&outcome.report, ACTION_AUDIT).ran,
+            "{:?}",
+            outcome.report
+        );
+        let anomaly = action(&outcome.report, ACTION_ANOMALY);
+        assert!(!anomaly.due, "{anomaly:?}");
+        assert_eq!(anomaly.skipped_reason.as_deref(), Some("not due"));
+
+        // Two days after the last anomaly run it is due again.
+        let two_days = MaintenanceOptions {
+            dry_run: false,
+            force: false,
+            confirm_destructive: false,
+            now_ms: Some(t0 + 2 * DAY_MS + 1_000),
+        };
+        let outcome = run_maintenance(
+            &mut vault,
+            &vault_dir,
+            &policy,
+            &mut daemon,
+            &mut state,
+            &two_days,
+        );
+        let anomaly = action(&outcome.report, ACTION_ANOMALY);
+        assert!(anomaly.due && anomaly.ran && anomaly.ok, "{anomaly:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

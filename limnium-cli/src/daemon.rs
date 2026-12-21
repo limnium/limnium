@@ -3446,6 +3446,68 @@ where
         &mut dyn FnMut(SnapshotProgress) -> bool,
     ) -> limnium_core::Result<SnapshotEntry>,
 {
+    // Pre-snapshot volume guardrail (#114): when the resolved policy sets
+    // `guardrails.min_free_space_bytes`, measure free space on the vault
+    // volume before starting the snapshot. Below the floor the snapshot is
+    // skipped (no in-progress state, snapshot call never invoked), a
+    // deterministic `snapshot-skipped` telemetry event is emitted and a
+    // `LowSpace` alert is raised. A measurement failure is telemetry-only
+    // and fails open (like the APFS hook) so a statfs error never halts
+    // backups.
+    let (vault_dir, min_free_space) = match shared.lock() {
+        Ok(state) => (
+            state.vault_dir.clone(),
+            state.resolved_policy.policy.guardrails.min_free_space_bytes,
+        ),
+        Err(_) => return false,
+    };
+    if let Some(required_bytes) = min_free_space {
+        match limnium_core::policy::available_space_bytes(&vault_dir) {
+            Ok(available_bytes) => {
+                if limnium_core::policy::check_min_free_space(required_bytes, available_bytes)
+                    .is_err()
+                {
+                    telemetry(
+                        "snapshot-skipped",
+                        serde_json::json!({
+                            "tag": source.tag,
+                            "source": source.path.display().to_string(),
+                            "reason": "min_free_space",
+                            "available_bytes": available_bytes,
+                            "required_bytes": required_bytes,
+                        }),
+                    );
+                    raise_alert(
+                        shared,
+                        &AlertEvent::new(
+                            AlertKind::LowSpace,
+                            format!(
+                                "Snapshot of {} skipped: {available_bytes} bytes free on the \
+                                 vault volume, below the min_free_space_bytes floor of \
+                                 {required_bytes} bytes",
+                                source.tag
+                            ),
+                        )
+                        .with_detail("tag", source.tag.clone())
+                        .with_detail("source", source.path.display().to_string())
+                        .with_detail("reason", "min_free_space")
+                        .with_detail("available_bytes", available_bytes)
+                        .with_detail("required_bytes", required_bytes),
+                    );
+                    return false;
+                }
+            }
+            Err(error) => telemetry(
+                "error",
+                serde_json::json!({
+                    "message": format!(
+                        "min_free_space check for {} failed: {error}",
+                        source.path.display()
+                    ),
+                }),
+            ),
+        }
+    }
     // Opt-in macOS APFS local-snapshot consistency hook (#93): runs
     // before the snapshot so the backup reads a consistent filesystem
     // point-in-time. Never fails the snapshot; the outcome (including
@@ -6059,6 +6121,83 @@ mod tests {
             !root.join("docs").exists(),
             "empty created directory is removed on undo"
         );
+
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn min_free_space_guardrail_skips_snapshot_and_raises_low_space_alert() {
+        let dir = temp_dir("min-free-space");
+        let vault_dir = dir.join("vault");
+        std::fs::create_dir_all(&vault_dir).expect("vault dir");
+        let mut policy = limnium_core::policy::Policy::default();
+        policy.guardrails.min_free_space_bytes = Some(u64::MAX / 2);
+        policy.save(&vault_dir).expect("policy.json");
+        let shared = test_shared(&vault_dir);
+        let source = Source {
+            path: dir.join("src"),
+            tag: "data".to_string(),
+            exclusions: limnium_core::exclusions::ExclusionRules::default(),
+        };
+        let mut called = false;
+        let ok = run_source_snapshot_with(&shared, &source, |_vault, _progress| {
+            called = true;
+            Err(VaultError::Cancelled)
+        });
+        assert!(!ok, "snapshot below the free-space floor is skipped");
+        assert!(!called, "snapshot closure must not be invoked");
+        {
+            let state = shared.lock().expect("state");
+            assert!(state.in_progress.is_none(), "no in-progress state left");
+            let low_space = state
+                .alerts
+                .iter()
+                .find(|alert| alert.kind == AlertKind::LowSpace)
+                .expect("low-space alert");
+            assert_eq!(
+                low_space.details.get("reason").and_then(|v| v.as_str()),
+                Some("min_free_space")
+            );
+            let available = low_space
+                .details
+                .get("available_bytes")
+                .and_then(serde_json::Value::as_u64)
+                .expect("available bytes detail");
+            assert!(available < u64::MAX / 2);
+            assert_eq!(
+                low_space
+                    .details
+                    .get("required_bytes")
+                    .and_then(serde_json::Value::as_u64),
+                Some(u64::MAX / 2)
+            );
+            assert_eq!(
+                low_space.details.get("tag").and_then(|v| v.as_str()),
+                Some("data")
+            );
+        }
+        // Alert persisted through the alert center.
+        let persisted = load_alerts(&vault_dir);
+        assert!(persisted
+            .iter()
+            .any(|alert| alert.kind == AlertKind::LowSpace));
+
+        // A tiny floor is met and the snapshot closure runs normally.
+        policy.guardrails.min_free_space_bytes = Some(1);
+        policy.save(&vault_dir).expect("policy.json");
+        {
+            let mut state = shared.lock().expect("state");
+            state.resolved_policy =
+                limnium_core::policy::resolve_policy(&vault_dir).expect("resolve policy");
+        }
+        let mut ran = false;
+        let ok = run_source_snapshot_with(&shared, &source, |_vault, _progress| {
+            ran = true;
+            Err(VaultError::Cancelled)
+        });
+        assert!(!ok, "closure returns Cancelled");
+        assert!(ran, "tiny floor lets the snapshot closure run");
 
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);

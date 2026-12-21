@@ -176,6 +176,23 @@ fn policy_validate_explain_plan_and_migrate() {
     assert_eq!(projection["years"], 2);
     assert_eq!(projection["yearly"].as_array().map(Vec::len), Some(2));
     assert!(projection["final_monthly_cost_usd"].as_f64().unwrap_or(0.0) >= 0.0);
+    // Dedup-aware projection fields are additive JSON.
+    assert!(
+        projection["retention"]["reclaimed_bytes"].is_u64(),
+        "{projection}"
+    );
+    assert!(projection["retention"]["live_unique_bytes"].is_u64());
+    assert!(projection["retention"]["unique_bytes_introduced"].is_u64());
+    assert!(projection["yearly"][0]["reclaimed_bytes"].is_u64());
+    assert!(projection["retention"]["years"][0]["reclaimed_bytes"].is_u64());
+    assert!(projection["retention"]["years"][0]["live_unique_bytes"].is_u64());
+    // Human output renders the reclaimed/live-unique retention summary and
+    // the independent anomaly cadence in the maintenance section.
+    let shown = run_bin(&["policy", "show"], &vault);
+    let text = String::from_utf8_lossy(shown.stdout.as_slice()).to_string();
+    assert!(text.contains("reclaimed"), "{text}");
+    assert!(text.contains("live unique"), "{text}");
+    assert!(text.contains("anomaly every"), "{text}");
 
     // plan is a dry-run projection using the real cost model.
     let plan = json(&run_bin(
