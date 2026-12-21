@@ -396,7 +396,7 @@ pub fn map_daemon_config(
         next.identity_key = Some(identity_key.clone());
     }
 
-    next.set_limits(map_limits(policy, existing, warnings)?);
+    next.set_limits(map_limits(policy, existing)?);
     next.cloud_sync = map_cloud_sync(policy, existing, vault_dir, warnings);
     next.notifications = map_notifications(policy, existing, warnings)?;
     Ok(next)
@@ -410,33 +410,23 @@ fn map_vault_config(vault_dir: &Path, policy: &Policy) -> limnium_core::Result<V
     Ok(config)
 }
 
-fn map_limits(
-    policy: &Policy,
-    existing: &DaemonConfig,
-    warnings: &mut Vec<String>,
-) -> limnium_core::Result<RateLimitConfig> {
-    let mut pause_windows = Vec::new();
+/// Map the policy's bandwidth section onto `daemon.json` `limits`:
+/// global caps plus every `bandwidth.windows` entry — UTC day scope and
+/// per-window rate overrides included (window kbps → bytes/s ×1000,
+/// matching the global caps). A window with no rates maps to a pause
+/// window; a daily (or all-seven-days) window maps to the day-unscoped
+/// form so legacy-shaped `daemon.json` windows stay unchanged.
+fn map_limits(policy: &Policy, existing: &DaemonConfig) -> limnium_core::Result<RateLimitConfig> {
+    let mut pause_windows = Vec::with_capacity(policy.bandwidth.windows.len());
     for (index, window) in policy.bandwidth.windows.iter().enumerate() {
-        if window.upload_kbps.is_some() || window.download_kbps.is_some() {
-            warnings.push(format!(
-                "bandwidth.windows[{index}] per-window rate overrides are not mapped to daemon \
-                 limits (daemon limits are global)"
-            ));
-        }
-        if bandwidth_window_is_daily(&window.days) {
-            let parsed =
-                limnium_core::parse_pause_window(&format!("{}-{}", window.start, window.end))
-                    .map_err(|error| {
-                        VaultError::Corrupt(format!("bandwidth.windows[{index}]: {error}"))
-                    })?;
-            pause_windows.push(parsed);
-        } else {
-            warnings.push(format!(
-                "bandwidth.windows[{index}] is day-scoped ({}); daemon limits use daily UTC \
-                 windows — this window was not mapped",
-                window.days.join(",")
-            ));
-        }
+        let mut parsed =
+            limnium_core::parse_pause_window(&format!("{}-{}", window.start, window.end)).map_err(
+                |error| VaultError::Corrupt(format!("bandwidth.windows[{index}]: {error}")),
+            )?;
+        parsed.days = map_bandwidth_days(&window.days, index)?;
+        parsed.upload_bps = window.upload_kbps.map(|kbps| kbps.saturating_mul(1_000));
+        parsed.download_bps = window.download_kbps.map(|kbps| kbps.saturating_mul(1_000));
+        pause_windows.push(parsed);
     }
     let limits = RateLimitConfig {
         upload_bps: policy
@@ -454,18 +444,33 @@ fn map_limits(
     Ok(limits)
 }
 
-fn bandwidth_window_is_daily(days: &[String]) -> bool {
-    let normalized: Vec<String> = days
-        .iter()
-        .map(|day| day.trim().to_ascii_lowercase())
-        .collect();
-    if normalized.iter().any(|day| day == "daily") {
-        return true;
+/// Map policy day names onto daemon window days: `daily` (or all seven
+/// days) becomes an empty list (every day); otherwise the days are
+/// sorted and deduplicated deterministically.
+fn map_bandwidth_days(
+    days: &[String],
+    index: usize,
+) -> limnium_core::Result<Vec<limnium_core::LimitDay>> {
+    let mut mapped: Vec<limnium_core::LimitDay> = Vec::new();
+    for day in days {
+        let normalized = day.trim().to_ascii_lowercase();
+        if normalized == "daily" {
+            return Ok(Vec::new());
+        }
+        let Some(weekday) = limnium_core::LimitDay::parse(&normalized) else {
+            return Err(VaultError::Corrupt(format!(
+                "bandwidth.windows[{index}]: unknown day `{day}`"
+            )));
+        };
+        if !mapped.contains(&weekday) {
+            mapped.push(weekday);
+        }
     }
-    let required = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
-    required
-        .iter()
-        .all(|day| normalized.iter().any(|value| value == day))
+    mapped.sort_unstable();
+    if mapped.len() == 7 {
+        return Ok(Vec::new());
+    }
+    Ok(mapped)
 }
 
 fn map_cloud_sync(
@@ -749,8 +754,8 @@ mod tests {
                 days: vec!["mon".to_string()],
                 start: "09:00".to_string(),
                 end: "17:00".to_string(),
-                upload_kbps: None,
-                download_kbps: None,
+                upload_kbps: Some(5),
+                download_kbps: Some(2),
             },
         ];
         policy.guardrails.monthly_cost_cap_usd = Some(100.0);
@@ -815,7 +820,26 @@ mod tests {
         let limits = &plan.daemon.limits;
         assert_eq!(limits.upload_bps, Some(64_000));
         assert_eq!(limits.download_bps, Some(32_000));
-        assert_eq!(limits.pause_windows.len(), 1);
+        assert_eq!(limits.pause_windows.len(), 2, "all windows mapped");
+        let daily = &limits.pause_windows[0];
+        assert!(daily.days.is_empty(), "daily window stays unscoped");
+        assert!(daily.is_pause());
+        assert_eq!(daily.start_minute, 22 * 60);
+        assert_eq!(daily.end_minute, 6 * 60);
+        let monday = &limits.pause_windows[1];
+        assert_eq!(monday.days, vec![limnium_core::LimitDay::Mon]);
+        assert_eq!(monday.start_minute, 9 * 60);
+        assert_eq!(monday.end_minute, 17 * 60);
+        assert_eq!(monday.upload_bps, Some(5_000), "window kbps → bps ×1000");
+        assert_eq!(monday.download_bps, Some(2_000));
+        assert!(
+            !plan
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("bandwidth") || warning.contains("day-scoped")),
+            "{:?}",
+            plan.warnings
+        );
         let cloud = plan.daemon.cloud_sync.as_ref().expect("cloud sync");
         assert_eq!(cloud.providers, vec!["b2".to_string()]);
         assert_eq!(cloud.every_secs, Some(120));
@@ -844,13 +868,6 @@ mod tests {
         let redundancy = plan.redundancy.as_ref().expect("redundancy");
         assert_eq!(redundancy.object_lock.mode, ObjectLockMode::Compliance);
         assert_eq!(redundancy.providers.len(), 2);
-        assert!(
-            plan.warnings
-                .iter()
-                .any(|warning| warning.contains("day-scoped")),
-            "{:?}",
-            plan.warnings
-        );
         let report = plan.report(true);
         assert!(!report.applied);
         assert!(report.dry_run);
@@ -997,5 +1014,79 @@ mod tests {
             .to_string();
         assert!(error.contains("alerting.webhook_ref"), "{error}");
         assert!(error.contains("keychain:limnium-test/missing"), "{error}");
+    }
+
+    #[test]
+    fn map_limits_keeps_all_policy_windows_days_and_rate_overrides() {
+        let mut policy = Policy::default();
+        policy.bandwidth.upload_kbps = Some(100);
+        policy.bandwidth.download_kbps = Some(50);
+        policy.bandwidth.windows = vec![
+            BandwidthWindow {
+                days: vec!["daily".to_string()],
+                start: "22:00".to_string(),
+                end: "06:00".to_string(),
+                upload_kbps: None,
+                download_kbps: None,
+            },
+            BandwidthWindow {
+                days: vec!["Fri".to_string(), "mon".to_string(), "mon".to_string()],
+                start: "09:00".to_string(),
+                end: "17:00".to_string(),
+                upload_kbps: Some(5),
+                download_kbps: Some(2),
+            },
+            BandwidthWindow {
+                days: vec![
+                    "sun".to_string(),
+                    "sat".to_string(),
+                    "fri".to_string(),
+                    "thu".to_string(),
+                    "wed".to_string(),
+                    "tue".to_string(),
+                    "mon".to_string(),
+                ],
+                start: "12:00".to_string(),
+                end: "13:00".to_string(),
+                upload_kbps: Some(1),
+                download_kbps: None,
+            },
+        ];
+        policy.validate().expect("policy valid");
+        let existing = DaemonConfig {
+            limits: RateLimitConfig {
+                burst_bytes: Some(4_096),
+                ..RateLimitConfig::default()
+            },
+            ..DaemonConfig::default()
+        };
+        let limits = map_limits(&policy, &existing).expect("mapped limits");
+        assert_eq!(limits.upload_bps, Some(100_000));
+        assert_eq!(limits.download_bps, Some(50_000));
+        assert_eq!(limits.burst_bytes, Some(4_096), "burst preserved");
+        assert_eq!(limits.pause_windows.len(), 3);
+        let daily = &limits.pause_windows[0];
+        assert!(daily.days.is_empty(), "daily maps to the unscoped form");
+        assert!(daily.is_pause());
+        assert_eq!(daily.start_minute, 22 * 60);
+        assert_eq!(daily.end_minute, 6 * 60);
+        let scoped = &limits.pause_windows[1];
+        assert_eq!(
+            scoped.days,
+            vec![limnium_core::LimitDay::Mon, limnium_core::LimitDay::Fri],
+            "days sorted and deduplicated"
+        );
+        assert_eq!(scoped.upload_bps, Some(5_000));
+        assert_eq!(scoped.download_bps, Some(2_000));
+        assert!(!scoped.is_pause());
+        let all_week = &limits.pause_windows[2];
+        assert!(all_week.days.is_empty(), "all seven days collapse to daily");
+        assert_eq!(all_week.upload_bps, Some(1_000));
+        assert!(all_week.download_bps.is_none());
+        limits.validate().expect("mapped limits validate");
+        // Deterministic JSON round-trip.
+        let json = serde_json::to_string(&limits).expect("json");
+        let back: RateLimitConfig = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(back, limits);
     }
 }

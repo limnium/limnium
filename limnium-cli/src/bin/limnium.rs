@@ -3228,6 +3228,12 @@ fn backup_cmd(
     apfs_snapshot: bool,
     exclusions: limnium_core::exclusions::ExclusionRules,
 ) -> CmdResult {
+    // Guardrail (#114): a `policy.json` free-space floor is a pre-snapshot
+    // volume check — refuse before snapshotting when the vault volume is
+    // below it. Legacy-migrated policies never set the floor.
+    if let Some(policy) = limnium_core::policy::Policy::load(vault_dir)? {
+        limnium_core::policy::enforce_min_free_space(&policy, vault_dir)?;
+    }
     let signing = signing_key.map(SigningIdentity::load).transpose()?;
     let opts = SnapshotOptions {
         avg_chunk_size: chunk_kb.map(|kb| kb * 1_024),
@@ -11975,12 +11981,14 @@ fn print_policy_projection(value: &serde_json::Value) {
         rto = value["restore"]["rto_worst_case"].as_str().unwrap_or("?"),
     );
     println!(
-        "retention: {} of {} simulated snapshot(s) kept · {} pruned · oldest kept {}d (interval {}s)",
+        "retention: {} of {} simulated snapshot(s) kept · {} pruned · oldest kept {}d (interval {}s) · reclaimed {} · live unique {}",
         value["retention"]["snapshots_kept"],
         value["retention"]["simulated_snapshots"],
         value["retention"]["snapshots_pruned"],
         value["retention"]["oldest_kept_age_days"],
         value["retention"]["snapshot_interval_secs"],
+        fmt_bytes(value["retention"]["reclaimed_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["retention"]["live_unique_bytes"].as_u64().unwrap_or(0)),
     );
     if value["guardrails"]["ok"].as_bool() == Some(true) {
         println!(

@@ -39,8 +39,8 @@ refuses).
 | `tiers` | `hot_days`, `warm_days`, `hot_slabs`, `cold_class`, `billable_horizons` | hot → warm → cold age schedule + billable horizons |
 | `placement` | `providers`, `topology`, `tier_providers`, `price_overrides` | provider placement/replication/redundancy + price book |
 | `cloud_sync` | `enabled`, `endpoint`, `token_ref`, `every_secs` | sync intent; `token_ref` is `env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT` |
-| `bandwidth` | `upload_kbps`, `download_kbps`, `windows[]` | caps and `HH:MM` UTC windows (`daily` / `mon`…`sun`) |
-| `maintenance` | `scrub_every_days`, `scrub_mode`, `scrub_percent`, `audit_every_days`, `restore_drill_every_days`, `health_check_every_secs` | audit/scrub/drill cadence |
+| `bandwidth` | `upload_kbps`, `download_kbps`, `windows[]` | caps and `HH:MM` UTC windows (`daily` / `mon`…`sun`); windows without rates pause, windows with `upload_kbps`/`download_kbps` override the rate while active (see [Bandwidth windows](#bandwidth-windows)) |
+| `maintenance` | `scrub_every_days`, `scrub_mode`, `scrub_percent`, `audit_every_days`, `anomaly_every_days`, `restore_drill_every_days`, `health_check_every_secs` | audit/scrub/anomaly/drill cadence |
 | `alerting` | `on_snapshot_failure`, `on_anomaly`, `on_cost_cap`, `on_scrub_failure`, `min_severity`, `webhook_ref` | alerts; `webhook_ref` is a reference |
 | `guardrails` | `monthly_cost_cap_usd`, `restore_cost_approval_usd`, `max_retrieval_tier`, `min_free_space_bytes`, `dry_run_destructive`, `manifests_hot_only` | hard ceilings and safety defaults |
 | `worm` | `mode`, `retention_days`, `lock_manifests`, `lock_slabs`, `providers`, `local_append_only` | Object Lock / WORM policy (see [ransomware.md](ransomware.md)) |
@@ -67,12 +67,53 @@ sorted lists — the same policy produces byte-identical output.
   existing vault/cost law keeps manifests and the vault index off
   retrieval tiers.
 * **Dry-run default.** `dry_run_destructive` defaults to `true`.
-* **Free-space floor.** `min_free_space_bytes` is carried for the daemon
-  (the projection notes it is not a cost-model input).
+* **Free-space floor.** `guardrails.min_free_space_bytes` is a
+  pre-snapshot volume check (`check_min_free_space`,
+  `available_space_bytes`, and `enforce_min_free_space` in
+  `limnium-core::policy`). The daemon measures free space on the vault
+  volume before starting any snapshot (scheduled, manual, or `--once`);
+  when available bytes are below the floor it skips the snapshot, leaves
+  no in-progress state, emits a deterministic `snapshot-skipped`
+  telemetry event (`tag`, `source`, `reason: "min_free_space"`,
+  `available_bytes`, `required_bytes`), and raises an
+  `AlertKind::LowSpace` alert through the alert center with the byte
+  details. `limnium backup` refuses with `VaultError::PolicyRefused`
+  before snapshotting when `<vault>/policy.json` sets a floor that is not
+  met. Legacy-migrated policies leave the floor unset, so existing
+  behavior is unchanged; a measurement failure is an `error` telemetry
+  event and fails open (the snapshot proceeds). The floor is not a
+  cost-model input (the projection notes this as a warning).
 * **Secrets never live in the policy.** Key fields are paths; recipients
   are validated public keys; cloud/alerting tokens are `env:` / `file:`
   references. Inline PEM material, `user:pass@` URLs, and non-reference
   token strings are rejected.
+
+## Bandwidth windows
+
+`bandwidth.windows[]` entries are UTC `HH:MM` ranges (start inclusive,
+end exclusive; `start > end` wraps past midnight) scoped to `days`
+(`daily`, or any subset of `mon`…`sun`):
+
+* A window with neither `upload_kbps` nor `download_kbps` set is a
+  **pause** window: transfers wait for it to close (the daemon's
+  `limits` vector historically held only these).
+* A window with `upload_kbps` and/or `download_kbps` set is a **rate
+  override** window: while active, the configured direction(s) use the
+  window rate instead of the global `bandwidth` cap; an unset direction
+  keeps the global cap. Pause windows take precedence over overlapping
+  override windows; among overlapping override windows the first declared
+  window that sets a direction wins for that direction.
+* A wrapping window belongs to its listed start day: the pre-midnight
+  portion applies on a listed day and the post-midnight portion applies
+  on the following day (a Friday `22:00-06:00` window covers Friday
+  night and Saturday 00:00-06:00, not Friday morning).
+
+`limnium policy apply` maps every window — day scope and per-window
+rates included (kbps → bytes/s ×1000, matching the global caps) — onto
+`daemon.json` `limits`; the limiter (`limnium_core::ratelimit`) enforces
+the same semantics for daemon/provider transfers, `serve`, and `agent`.
+Old `daemon.json` windows (`{"start_minute", "end_minute"}` only) load
+unchanged as daily pause windows.
 
 ## What-if projection
 
@@ -82,7 +123,8 @@ plus `placement.price_overrides`:
 
 * **Stored bytes per tier** — starts from the vault's current
   `hot_bytes` / `warm_bytes` / `cold_bytes` (`limnium status`), adds
-  `--growth` evenly per month, and ages cohorts through
+  `--growth` evenly per month as synthetic growth cohorts, subtracts
+  dedup-aware reclaimed bytes (see below), and ages cohorts through
   `hot_days` / `warm_days`. Redundancy multiplies billed bytes
   (`mirror xN`, `stripe-parity k+m`, `tiered` = 2×, `three-two-one` = 3×).
 * **Monthly/annual cost** — `ProviderPricing::line` per tier (storage +
@@ -95,8 +137,38 @@ plus `placement.price_overrides`:
 * **Retention effects** — synthetic snapshots are generated at
   `snapshot_interval_secs` (default daily) per enabled source and run
   through the real `retention::keep_set` GFS logic; each year reports
-  created / kept / pruned snapshots and the oldest kept snapshot age.
-  An empty retention policy keeps everything (safe default).
+  created / kept / pruned snapshots and the oldest kept snapshot age, plus
+  `reclaimed_bytes` (cumulative dedup-aware unique bytes reclaimable at
+  year end) and `live_unique_bytes` (unique bytes still referenced by
+  kept snapshots). `RetentionProjection` totals the final year as
+  `reclaimed_bytes` / `live_unique_bytes` and reports
+  `unique_bytes_introduced`; each `YearProjection` also carries
+  `reclaimed_bytes` (the cumulative reclaimed bytes reflected in its
+  `stored_bytes`). An empty retention policy keeps everything (safe
+  default). All new fields are additive (`#[serde(default)]`) so older
+  JSON consumers keep loading.
+* **Dedup-aware reclamation** — the growth input is modelled as unique
+  bytes introduced by the synthetic snapshots: `annual_growth_bytes` is
+  spread evenly across each retention year's `(tick, source)` snapshots
+  (default daily cadence; one slot per enabled source per tick, or one
+  simulated source when none are enabled; remainder bytes go to the
+  earliest snapshots). Under content-defined chunk deduplication each
+  snapshot references the cumulative unique bytes of its source
+  introduced up to and including its tick (carry-forward), so pruning
+  reclaims only unique bytes that no kept snapshot of that source still
+  references: the bytes introduced after the newest kept snapshot's tick,
+  or all of a source's bytes when no snapshot of it is kept. In
+  steady-state GFS retention (where the newest snapshot is kept) this is
+  zero — newer snapshots carry old bytes forward — and bytes are
+  reclaimed when a source has no kept snapshots (for example a bucket no
+  snapshot falls into). Reclaimed bytes are cumulative and monotone (a
+  running maximum of the year-end keep-set result, so bytes pruned in one
+  year stay reclaimed) and are subtracted from the stored
+  bytes trajectory — from the synthetic growth cohorts, newest/hot
+  cohort first and floored at zero; the starting `hot_bytes` /
+  `warm_bytes` / `cold_bytes` persist unchanged — linearly interpolated
+  between the year-end retention results so each year-end equals its
+  `RetentionYear::reclaimed_bytes`.
 * **Guardrails** — evaluated against the projection (see above).
 * `--restore` sets the representative annual restore volume used for
   `annual_restore_usd`.
@@ -148,7 +220,7 @@ legacy files unchanged; nothing in this change rewrites them.
     "upload_kbps": 50000,
     "windows": [{ "days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:00", "end": "17:00", "upload_kbps": 5000 }]
   },
-  "maintenance": { "scrub_every_days": 7, "scrub_mode": "sample", "scrub_percent": 1.0, "audit_every_days": 30 },
+  "maintenance": { "scrub_every_days": 7, "scrub_mode": "sample", "scrub_percent": 1.0, "audit_every_days": 30, "anomaly_every_days": 30 },
   "alerting": { "on_anomaly": true, "on_cost_cap": true, "min_severity": "medium", "webhook_ref": "env:ALERT_WEBHOOK" },
   "guardrails": { "monthly_cost_cap_usd": 25.0, "max_retrieval_tier": "cold", "dry_run_destructive": true },
   "worm": { "mode": "governance", "retention_days": 14, "lock_manifests": true, "lock_slabs": true }
@@ -179,7 +251,7 @@ replication is required.)
     "tier_providers": { "hot": "b2", "warm": "b2", "cold": "glacier-deep" }
   },
   "worm": { "mode": "compliance", "retention_days": 30, "providers": ["b2", "glacier-deep"] },
-  "maintenance": { "scrub_every_days": 14, "scrub_mode": "sample", "scrub_percent": 2.0, "audit_every_days": 30, "restore_drill_every_days": 90 },
+  "maintenance": { "scrub_every_days": 14, "scrub_mode": "sample", "scrub_percent": 2.0, "audit_every_days": 30, "anomaly_every_days": 30, "restore_drill_every_days": 90 },
   "guardrails": { "monthly_cost_cap_usd": 150.0, "restore_cost_approval_usd": 200.0, "max_retrieval_tier": "cold", "manifests_hot_only": true }
 }
 ```
@@ -241,7 +313,7 @@ atomically (temp + fsync + rename) with best-effort rollback on failure:
 | Target | Mapping |
 |---|---|
 | `policy.json` | canonical policy document (`Policy::to_json`) |
-| `daemon.json` | `sources` (enabled policy sources; existing sources kept when the policy lists none), `rpo_secs`, `power_policy`, `retention` (existing legal holds are unioned, never dropped), `cloud_sync` (`endpoint` → provider id(s), `every_secs` → schedule cadence), `limits` (`bandwidth.upload_kbps` / `download_kbps` → bytes/s `*_bps`, daily windows → UTC pause windows), `notifications` (`alerting.webhook_ref` resolved from `env:` / `file:` / `keychain:` into a webhook; existing webhooks kept when the reference is unset), `encryption.signing_key` / `identity_key` (when set) |
+| `daemon.json` | `sources` (enabled policy sources; existing sources kept when the policy lists none), `rpo_secs`, `power_policy`, `retention` (existing legal holds are unioned, never dropped), `cloud_sync` (`endpoint` → provider id(s), `every_secs` → schedule cadence), `limits` (`bandwidth.upload_kbps` / `download_kbps` → bytes/s `*_bps`; every `bandwidth.windows` entry → UTC limit window with its day scope and per-window `upload_kbps` / `download_kbps` → `upload_bps` / `download_bps` ×1000; no rates = pause window; daily/all-seven-day windows serialize to the unscoped legacy form; existing `burst_bytes` preserved), `notifications` (`alerting.webhook_ref` resolved from `env:` / `file:` / `keychain:` into a webhook; existing webhooks kept when the reference is unset), `encryption.signing_key` / `identity_key` (when set) |
 | `vault.toml` | `[tiers] hot_days`, `warm_days` (other vault fields preserved) |
 | `tier.json` | `hot_slabs`, `cold_class`, `billable_horizons`, `max_retrieval_tier` |
 | `cost.json` | `placement.tier_providers`, `placement.price_overrides` |
@@ -251,10 +323,13 @@ Scrub/anomaly thresholds and maintenance cadences live in `policy.json`
 itself; the daemon reads them directly. Existing `daemon.json` behavior
 is backward compatible: a legacy-only vault never has its configs
 rewritten until the owner runs `policy apply` or writes `policy.json`.
-`cloud_sync` and `bandwidth` fields that cannot be represented by the
-legacy config (per-window rate overrides, day-scoped bandwidth windows,
-`limits.burst_bytes`, multi-provider cloud sync lists) are reported as
-deterministic warnings in the apply report.
+The legacy config has no place for a multi-provider cloud-sync list
+(`cloud_sync.endpoint` records one provider id and apply preserves the
+existing provider set) or for `limits.burst_bytes` (preserved across
+applies, never reset by the policy); those remain legacy-config state.
+Every `bandwidth.windows` attribute — day scope and per-window rate
+overrides — maps onto `daemon.json` `limits` with no dropped-window
+warning.
 
 ## Daemon IPC
 
@@ -297,7 +372,7 @@ injected `now_ms` makes cadence tests instant.
 | `audit` | `maintenance.audit_every_days` (`0` disables) | PoR-lite frame audit over a fresh commitment manifest with persisted history |
 | `drill` | `maintenance.restore_drill_every_days` (`0` disables) | restore fire drill with the policy RPO target; failures alert |
 | `health` | `maintenance.health_check_every_secs` (`0` disables) | provider endpoint connectivity checks for every entry in `providers.json`; per-provider results are reported |
-| `anomaly` | `maintenance.audit_every_days` (`0` disables) | anomaly scan with `policy.anomaly` thresholds; pre-incident snapshots are pinned as legal holds in `daemon.json` (and merged into the live daemon config); alerts honour `alerting.on_anomaly` / `min_severity` |
+| `anomaly` | `maintenance.anomaly_every_days` (`0` disables; defaults to 30, the audit cadence) | anomaly scan with `policy.anomaly` thresholds; pre-incident snapshots are pinned as legal holds in `daemon.json` (and merged into the live daemon config); alerts honour `alerting.on_anomaly` / `min_severity` |
 
 Each action reports `due`, `ran`, `dry_run`, `ok`, `summary`, `detail`,
 `error`, `skipped_reason`; failures also emit `error` telemetry, raise
@@ -321,17 +396,17 @@ The GPUI app adds a **Policy** screen (`Screen::Policy`, sidebar key
 * **Apply policy…** (with an explicit confirmation step before
   `Request::PolicyApply`) and **Reload** (`Request::PolicyReload`).
 
-## Scope notes / residual work
+## Scope notes
 
-* `limnium-core`'s policy simulation starts from current tier bytes and
-  a net growth input; deduplication-aware reclamation is not modelled
-  (prune effects are reported as snapshot counts).
-* `guardrails.min_free_space_bytes` is carried in the policy and shown in
-  the projection warnings, but is not yet enforced as a pre-snapshot
-  volume check.
-* Day-scoped `bandwidth.windows` entries and per-window rate overrides
-  are validated in the policy but the legacy daemon `limits` only
-  supports daily UTC pause windows; apply reports a warning instead of
-  silently dropping them.
-* The anomaly maintenance cadence reuses `maintenance.audit_every_days`
-  (there is no separate anomaly interval field yet).
+* The what-if dedup model is a simulation, not a slab-index read: unique
+  bytes are spread evenly over the synthetic snapshots' ticks and sources
+  (per-source dedup domains; no cross-source shared chunks) and
+  reclamation is applied to the growth cohorts (newest/hot first) with
+  year-end interpolation. Starting tier bytes from `limnium status`
+  persist untouched.
+* `min_free_space_bytes` is measured on the volume holding the vault
+  directory at snapshot time; it is not a cost-model input and does not
+  forecast disk fill.
+* `daemon.json` `limits.burst_bytes` remains legacy-config state: the
+  policy bandwidth section does not describe a burst size, and apply
+  preserves the existing value.
