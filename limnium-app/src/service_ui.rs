@@ -1,6 +1,6 @@
 //! In-app background-service setup for `limniumd` (#25): lets the
 //! desktop app install, start, and remove the per-user daemon service
-//! (launchd LaunchAgent on macOS, systemd user unit on Linux, Windows
+//! (launchd `LaunchAgent` on macOS, systemd user unit on Linux, Windows
 //! Service Control Manager service) without asking the user to open a
 //! terminal.
 //!
