@@ -136,10 +136,23 @@ pub fn tooltip_text(display: &StatusDisplay) -> String {
 /// are dropped and trailing separators are trimmed.
 #[must_use]
 pub fn visible_menu_entries(display: &StatusDisplay) -> Vec<MenuEntry> {
-    let mut entries: Vec<MenuEntry> = menu_entries(display)
+    let visible: Vec<MenuEntry> = menu_entries(display)
         .into_iter()
         .filter(|entry| entry.visible)
         .collect();
+    // Collapse consecutive separators (the idle progress line leaves the
+    // separator before it and the one after it adjacent).
+    let mut entries: Vec<MenuEntry> = Vec::with_capacity(visible.len());
+    for entry in visible {
+        if entry.kind == MenuEntryKind::Separator
+            && entries
+                .last()
+                .is_some_and(|last| last.kind == MenuEntryKind::Separator)
+        {
+            continue;
+        }
+        entries.push(entry);
+    }
     while entries
         .last()
         .is_some_and(|entry| entry.kind == MenuEntryKind::Separator)
@@ -814,9 +827,13 @@ mod tests {
                 MENU_ID_STATUS,
                 MENU_ID_OPEN,
                 MENU_ID_BACKUP_NOW,
-                MENU_ID_TOGGLE_PAUSE
+                MENU_ID_TOGGLE_PAUSE,
+                crate::tray::MENU_ID_PAUSE_ONE_HOUR,
+                crate::tray::MENU_ID_PAUSE_UNTIL_TOMORROW,
+                crate::tray::MENU_ID_SEPARATOR,
+                crate::tray::MENU_ID_QUIT
             ],
-            "idle menu hides progress and trims the trailing separator"
+            "idle menu hides progress and collapses adjacent separators"
         );
 
         let mut backing_up = display(FLAG_BACKING_UP | FLAG_PAUSED);
@@ -830,12 +847,19 @@ mod tests {
                 MENU_ID_OPEN,
                 MENU_ID_BACKUP_NOW,
                 MENU_ID_TOGGLE_PAUSE,
+                crate::tray::MENU_ID_PAUSE_ONE_HOUR,
+                crate::tray::MENU_ID_PAUSE_UNTIL_TOMORROW,
                 crate::tray::MENU_ID_SEPARATOR,
-                MENU_ID_PROGRESS
+                MENU_ID_PROGRESS,
+                crate::tray::MENU_ID_SEPARATOR_QUIT,
+                crate::tray::MENU_ID_QUIT
             ],
-            "backing up shows the separator and progress line"
+            "backing up shows the separator, progress line, and Quit"
         );
-        let progress = entries.last().expect("progress entry");
+        let progress = entries
+            .iter()
+            .find(|entry| entry.id == MENU_ID_PROGRESS)
+            .expect("progress entry");
         assert_eq!(progress.label, "Backing up · 4 / 10 files");
         assert!(!progress.enabled, "progress line is disabled");
     }

@@ -32,6 +32,9 @@ enum {
     LMLStatusActionOpen = 1,
     LMLStatusActionBackupNow = 2,
     LMLStatusActionTogglePause = 3,
+    LMLStatusActionPauseOneHour = 4,
+    LMLStatusActionPauseUntilTomorrow = 5,
+    LMLStatusActionQuit = 6,
 };
 
 enum {
@@ -75,7 +78,10 @@ static NSMenuItem *gStatusLineItem = nil;
 static NSMenuItem *gOpenItem = nil;
 static NSMenuItem *gBackupItem = nil;
 static NSMenuItem *gPauseItem = nil;
+static NSMenuItem *gPauseOneHourItem = nil;
+static NSMenuItem *gPauseUntilTomorrowItem = nil;
 static NSMenuItem *gProgressItem = nil;
+static NSMenuItem *gQuitItem = nil;
 static id gController = nil;
 
 static void LMLSetError(NSString *message) {
@@ -142,6 +148,9 @@ static void LMLClearActions(void) {
 - (void)onOpen:(id)sender;
 - (void)onBackupNow:(id)sender;
 - (void)onTogglePause:(id)sender;
+- (void)onPauseOneHour:(id)sender;
+- (void)onPauseUntilTomorrow:(id)sender;
+- (void)onQuit:(id)sender;
 @end
 
 @implementation LMLStatusController
@@ -167,6 +176,21 @@ static void LMLClearActions(void) {
 - (void)onTogglePause:(id)sender {
     (void)sender;
     LMLPushAction(LMLStatusActionTogglePause);
+}
+
+- (void)onPauseOneHour:(id)sender {
+    (void)sender;
+    LMLPushAction(LMLStatusActionPauseOneHour);
+}
+
+- (void)onPauseUntilTomorrow:(id)sender {
+    (void)sender;
+    LMLPushAction(LMLStatusActionPauseUntilTomorrow);
+}
+
+- (void)onQuit:(id)sender {
+    (void)sender;
+    LMLPushAction(LMLStatusActionQuit);
 }
 
 @end
@@ -221,16 +245,35 @@ static int LMLCreateOnMain(void) {
                                          keyEquivalent:@""];
         gPauseItem.target = gController;
 
+        gPauseOneHourItem = [[NSMenuItem alloc] initWithTitle:@"Pause for 1 hour"
+                                                       action:@selector(onPauseOneHour:)
+                                                keyEquivalent:@""];
+        gPauseOneHourItem.target = gController;
+
+        gPauseUntilTomorrowItem = [[NSMenuItem alloc] initWithTitle:@"Pause until tomorrow"
+                                                            action:@selector(onPauseUntilTomorrow:)
+                                                     keyEquivalent:@""];
+        gPauseUntilTomorrowItem.target = gController;
+
         gProgressItem = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
         gProgressItem.enabled = NO;
         gProgressItem.hidden = YES;
+
+        gQuitItem = [[NSMenuItem alloc] initWithTitle:@"Quit Limnium"
+                                               action:@selector(onQuit:)
+                                        keyEquivalent:@""];
+        gQuitItem.target = gController;
 
         [menu addItem:gStatusLineItem];
         [menu addItem:gOpenItem];
         [menu addItem:gBackupItem];
         [menu addItem:gPauseItem];
+        [menu addItem:gPauseOneHourItem];
+        [menu addItem:gPauseUntilTomorrowItem];
         [menu addItem:[NSMenuItem separatorItem]];
         [menu addItem:gProgressItem];
+        [menu addItem:[NSMenuItem separatorItem]];
+        [menu addItem:gQuitItem];
         item.menu = menu;
         gStatusItem = item;
         LMLClearError();
@@ -252,7 +295,10 @@ static int LMLDestroyOnMain(void) {
         gOpenItem = nil;
         gBackupItem = nil;
         gPauseItem = nil;
+        gPauseOneHourItem = nil;
+        gPauseUntilTomorrowItem = nil;
         gProgressItem = nil;
+        gQuitItem = nil;
         LMLClearActions();
         LMLClearError();
         return 0;
@@ -372,6 +418,31 @@ int limnium_status_update(const char *title, const char *status_line, const char
 
 int limnium_status_take_action(void) {
     return LMLPopAction();
+}
+
+int limnium_status_set_dock_visible(int visible) {
+    return LMLRunOnMainSync(^int(void) {
+        @try {
+            NSApplication *app = [NSApplication sharedApplication];
+            if (app == nil) {
+                LMLSetError(@"NSApplication is unavailable");
+                return -1;
+            }
+            NSApplicationActivationPolicy policy =
+                visible ? NSApplicationActivationPolicyRegular
+                        : NSApplicationActivationPolicyAccessory;
+            if (![app setActivationPolicy:policy]) {
+                LMLSetError(@"setActivationPolicy failed");
+                return -2;
+            }
+            LMLClearError();
+            return 0;
+        } @catch (NSException *exception) {
+            LMLSetErrorWithFormat(@"setActivationPolicy raised %@: %@", exception.name,
+                                  exception.reason);
+            return -2;
+        }
+    });
 }
 
 const char *limnium_status_last_error(void) {

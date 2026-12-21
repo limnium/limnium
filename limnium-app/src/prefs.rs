@@ -39,6 +39,10 @@ pub struct AppPrefs {
     /// its runtime is available. Default on; the Settings → Alerts toggle
     /// persists it.
     pub menu_bar_status: bool,
+    /// Launch the app at login (macOS `LaunchAgent`; #159).
+    pub launch_at_login: bool,
+    /// Hide the Dock icon and run from the menu bar only (#159; macOS).
+    pub menu_bar_only: bool,
 }
 
 impl Default for AppPrefs {
@@ -51,6 +55,8 @@ impl Default for AppPrefs {
             locale: None,
             native_notifications: true,
             menu_bar_status: true,
+            launch_at_login: false,
+            menu_bar_only: false,
         }
     }
 }
@@ -159,6 +165,8 @@ mod tests {
             locale: Some("de".to_string()),
             native_notifications: false,
             menu_bar_status: false,
+            launch_at_login: true,
+            menu_bar_only: true,
         };
         prefs.save_to(&path).expect("save");
         assert_eq!(AppPrefs::load_from(&path), prefs);

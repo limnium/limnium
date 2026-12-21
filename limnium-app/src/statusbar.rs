@@ -70,6 +70,12 @@ pub enum StatusAction {
     BackupNow,
     /// Pause or resume the daemon's scheduled snapshots.
     TogglePause,
+    /// Pause scheduled snapshots for one hour (#159).
+    PauseOneHour,
+    /// Pause scheduled snapshots until the next UTC midnight (#159).
+    PauseUntilTomorrow,
+    /// Quit the app process (#159).
+    Quit,
 }
 
 impl StatusAction {
@@ -80,6 +86,9 @@ impl StatusAction {
             Self::Open => 1,
             Self::BackupNow => 2,
             Self::TogglePause => 3,
+            Self::PauseOneHour => 4,
+            Self::PauseUntilTomorrow => 5,
+            Self::Quit => 6,
         }
     }
 
@@ -91,6 +100,9 @@ impl StatusAction {
             1 => Some(Self::Open),
             2 => Some(Self::BackupNow),
             3 => Some(Self::TogglePause),
+            4 => Some(Self::PauseOneHour),
+            5 => Some(Self::PauseUntilTomorrow),
+            6 => Some(Self::Quit),
             _ => None,
         }
     }
@@ -441,6 +453,22 @@ pub fn runtime_status() -> RuntimeStatus {
     }
 }
 
+/// Show or hide the Dock icon (menu-bar-only mode; #159). macOS only:
+/// sets `NSApplicationActivationPolicyAccessory` (hidden) or `Regular`
+/// (shown) through the menu-bar shim.
+///
+/// # Errors
+///
+/// Returns a human-readable error when the runtime is inactive, the
+/// platform is not macOS, or the shim has no support for it.
+pub fn set_dock_visible(visible: bool) -> Result<(), String> {
+    match STATE.get() {
+        Some(State::Active(runtime)) => runtime.set_dock_visible(visible),
+        Some(State::Failed(error)) => Err(failed_error(error)),
+        Some(State::Unavailable) | None => Err(unavailable_error()),
+    }
+}
+
 /// Create or destroy the real status item (idempotent). Called at
 /// startup from the persisted `menu_bar_status` preference and from the
 /// Settings → Alerts toggle.
@@ -509,7 +537,7 @@ pub fn notify(title: &str, body: &str, level: crate::notify::NotifyLevel) -> Res
 #[cfg(target_os = "linux")]
 // The shared runtime API returns `Result` for every backend; the Linux
 // queue has no error path for `take_action`.
-#[allow(clippy::unnecessary_wraps)]
+#[allow(clippy::unnecessary_wraps, clippy::unused_self)]
 mod imp {
     use super::{StatusAction, StatusDisplay};
 
@@ -538,13 +566,17 @@ mod imp {
         pub(crate) fn take_action(&self) -> Result<Option<StatusAction>, String> {
             Ok(self.runtime.take_action())
         }
+
+        pub(crate) fn set_dock_visible(&self, _visible: bool) -> Result<(), String> {
+            Err("menu-bar-only mode is supported on macOS only".to_string())
+        }
     }
 }
 
 #[cfg(target_os = "windows")]
 // The shared runtime API returns `Result` for every backend; the Windows
 // queue has no error path for `take_action`.
-#[allow(clippy::unnecessary_wraps)]
+#[allow(clippy::unnecessary_wraps, clippy::unused_self)]
 mod imp {
     use super::{StatusAction, StatusDisplay};
 
@@ -572,6 +604,10 @@ mod imp {
 
         pub(crate) fn take_action(&self) -> Result<Option<StatusAction>, String> {
             Ok(self.runtime.take_action())
+        }
+
+        pub(crate) fn set_dock_visible(&self, _visible: bool) -> Result<(), String> {
+            Err("menu-bar-only mode is supported on macOS only".to_string())
         }
 
         pub(crate) fn notify(
@@ -619,6 +655,10 @@ mod imp {
 
         pub(crate) fn take_action(&self) -> Result<Option<StatusAction>, String> {
             Ok(None)
+        }
+
+        pub(crate) fn set_dock_visible(&self, _visible: bool) -> Result<(), String> {
+            Err("menu-bar-only mode is supported on macOS only".to_string())
         }
 
         pub(crate) fn last_error(&self) -> String {
@@ -715,6 +755,20 @@ mod imp {
             Ok(StatusAction::from_code(code))
         }
 
+        pub(crate) fn set_dock_visible(&self, visible: bool) -> Result<(), String> {
+            let Some(function) = self.symbols.set_dock_visible else {
+                return Err(
+                    "the bundled menu-bar shim does not support menu-bar-only mode".to_string(),
+                );
+            };
+            let code = function(i32::from(visible));
+            if code == 0 {
+                Ok(())
+            } else {
+                Err(self.error_for("dock visibility update failed", code))
+            }
+        }
+
         pub(crate) fn last_error(&self) -> String {
             ffi::c_string((self.symbols.last_error)())
         }
@@ -756,6 +810,7 @@ mod ffi {
         extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char, c_int) -> c_int;
     type FnTakeAction = extern "C" fn() -> c_int;
     type FnLastError = extern "C" fn() -> *const c_char;
+    type FnSetDockVisible = extern "C" fn(c_int) -> c_int;
 
     extern "C" {
         fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
@@ -770,6 +825,8 @@ mod ffi {
         pub(super) update: FnUpdate,
         pub(super) take_action: FnTakeAction,
         pub(super) last_error: FnLastError,
+        /// Optional (ABI 1 shims without it fall back to text-only mode).
+        pub(super) set_dock_visible: Option<FnSetDockVisible>,
     }
 
     /// Load the shim and resolve its C entry points. The `dlopen` handle is
@@ -802,7 +859,20 @@ mod ffi {
             update: resolve(handle, "limnium_status_update")?,
             take_action: resolve(handle, "limnium_status_take_action")?,
             last_error: resolve(handle, "limnium_status_last_error")?,
+            set_dock_visible: resolve_optional(handle, "limnium_status_set_dock_visible"),
         })
+    }
+
+    fn resolve_optional<T: Copy>(handle: *mut c_void, name: &str) -> Option<T> {
+        let c_name = CString::new(name).ok()?;
+        // SAFETY: `handle` is a live handle returned by `dlopen`; `c_name`
+        // is NUL-terminated. `dlsym` returns the symbol address or null.
+        let pointer = unsafe { dlsym(handle, c_name.as_ptr()) };
+        if pointer.is_null() {
+            return None;
+        }
+        // SAFETY: same ABI contract as `resolve` above (fixed shim C ABI).
+        Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&pointer) })
     }
 
     fn resolve<T: Copy>(handle: *mut c_void, name: &str) -> Result<T, String> {
@@ -997,12 +1067,18 @@ mod tests {
             StatusAction::Open,
             StatusAction::BackupNow,
             StatusAction::TogglePause,
+            StatusAction::PauseOneHour,
+            StatusAction::PauseUntilTomorrow,
+            StatusAction::Quit,
         ] {
             assert_eq!(StatusAction::from_code(action.code()), Some(action));
         }
         assert_eq!(StatusAction::Open.code(), 1);
         assert_eq!(StatusAction::BackupNow.code(), 2);
         assert_eq!(StatusAction::TogglePause.code(), 3);
+        assert_eq!(StatusAction::PauseOneHour.code(), 4);
+        assert_eq!(StatusAction::PauseUntilTomorrow.code(), 5);
+        assert_eq!(StatusAction::Quit.code(), 6);
         assert_eq!(StatusAction::from_code(0), None, "0 is no action");
         assert_eq!(StatusAction::from_code(99), None, "unknown future code");
         assert_eq!(StatusAction::from_code(-1), None, "negative code");

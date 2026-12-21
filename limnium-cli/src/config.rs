@@ -131,6 +131,12 @@ pub struct DaemonConfig {
     /// still run while paused.
     #[serde(default)]
     pub paused: bool,
+    /// Timed pause deadline in unix milliseconds (`limnium schedule
+    /// --pause-for`): while `now < paused_until_ms` scheduled cycles are
+    /// skipped and the pause expires automatically. The indefinite
+    /// `paused` flag stays separate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_until_ms: Option<u64>,
 }
 
 fn default_rpo() -> u64 {
@@ -157,6 +163,7 @@ impl Default for DaemonConfig {
             apfs_snapshot: false,
             duplicates_monitor: DuplicatesMonitorConfig::default(),
             paused: false,
+            paused_until_ms: None,
         }
     }
 }
@@ -240,9 +247,35 @@ impl DaemonConfig {
     }
 
     /// Pause or resume scheduled snapshot cycles, returning the previous
-    /// value.
+    /// value. Also clears any timed pause.
     pub fn set_paused(&mut self, paused: bool) -> bool {
-        std::mem::replace(&mut self.paused, paused)
+        let previous = std::mem::replace(&mut self.paused, paused);
+        self.paused_until_ms = None;
+        previous
+    }
+
+    /// True when scheduled cycles are paused now: the indefinite
+    /// `paused` flag or an unexpired timed pause (`paused_until_ms`).
+    #[must_use]
+    pub fn is_schedule_paused(&self, now_ms: u64) -> bool {
+        self.paused || self.paused_until_ms.is_some_and(|until| now_ms < until)
+    }
+
+    /// Pause scheduled cycles until `until_ms` (unix milliseconds) or
+    /// resume when `None` / a past deadline. Returns the resulting
+    /// paused state.
+    pub fn set_paused_until(&mut self, until_ms: Option<u64>, now_ms: u64) -> bool {
+        match until_ms {
+            Some(until) if until > now_ms => {
+                self.paused = false;
+                self.paused_until_ms = Some(until);
+            }
+            _ => {
+                self.paused = false;
+                self.paused_until_ms = None;
+            }
+        }
+        self.is_schedule_paused(now_ms)
     }
 }
 
@@ -415,6 +448,40 @@ mod tests {
         assert!(back.paused);
         assert!(cfg.set_paused(false), "previous value was paused");
         assert!(!cfg.paused);
+    }
+
+    #[test]
+    fn timed_pause_expires_and_roundtrips() {
+        let mut cfg = DaemonConfig::default();
+        let now = 1_000u64;
+        assert!(!cfg.is_schedule_paused(now));
+        assert!(cfg.set_paused_until(Some(now + 600_000), now));
+        assert!(!cfg.paused);
+        assert!(cfg.is_schedule_paused(now + 599_999));
+        assert!(
+            !cfg.is_schedule_paused(now + 600_000),
+            "timed pause expires at its deadline"
+        );
+        cfg.set_paused(false);
+        assert_eq!(cfg.paused_until_ms, None, "resume clears the timed pause");
+        cfg.set_paused(true);
+        assert!(cfg.is_schedule_paused(now + 10_000_000));
+        assert_eq!(
+            cfg.paused_until_ms, None,
+            "indefinite pause supersedes timed"
+        );
+        assert!(
+            !cfg.set_paused_until(Some(now), now),
+            "past deadline resumes"
+        );
+        let mut cfg = DaemonConfig::default();
+        cfg.set_paused_until(Some(42_000), 1_000);
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("paused_until_ms"), "{json}");
+        let back: DaemonConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.paused_until_ms, Some(42_000));
+        let legacy: DaemonConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.paused_until_ms, None);
     }
 
     #[test]

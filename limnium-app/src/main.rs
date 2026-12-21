@@ -71,6 +71,11 @@ fn main() {
         }
         cx.activate(true);
     });
+    app.on_open_urls(|urls| {
+        for url in urls {
+            limnium_app::deeplink::queue(&url);
+        }
+    });
     app.run(move |cx: &mut App| {
         // Windows notification balloons ride the tray runtime, so the tray
         // runtime must be probed before the notification runtime.

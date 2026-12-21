@@ -20,6 +20,7 @@ use crate::ai_ui::{
 use crate::drill_ui::ReportFormat;
 use crate::duplicates_ui::{self, DuplicatesField, DuplicatesForm};
 use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout, truncate_to_width};
+use crate::junk_ui::{self, JunkField, JunkForm};
 use crate::model::{
     expand_home, rpo_literal, AiConfigView, CleanupFlow, CloudSyncScheduleUpdate, Decisions,
     DrillRequest, Health, NodeKind, Outcome, Policy, PolicyInfo, Provenance, ProviderField,
@@ -51,6 +52,7 @@ use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
 
 const PICK_SPACE_PROMPT: &str = "Choose Folder or Volume to Scan";
 const PICK_DUPLICATES_PROMPT: &str = "Choose Folders to Scan";
+const PICK_JUNK_PROMPT: &str = "Choose Folder or Volume to Scan for Junk";
 /// How often the app polls daemon alert history for new native notifications.
 const ALERT_POLL_INTERVAL_SECS: u64 = 15;
 /// How often the app drains menu-bar actions and refreshes the status item.
@@ -233,6 +235,12 @@ pub struct LimniumApp {
     duplicates_preview_policy: limnium_core::duplicates::DuplicatePolicy,
     /// Duplicates exact-only safe-cleanup flow.
     duplicates_cleanup: CleanupFlow,
+    /// Review → smart junk scan state (#158).
+    junk_form: JunkForm,
+    junk_focus: [FocusHandle; 5],
+    junk_report: Option<limnium_core::junk::JunkReport>,
+    junk_error: Option<String>,
+    junk_cleanup: CleanupFlow,
     /// Advisory AI duplicate review state (read-only; never mutates).
     ai_dup_report: Option<limnium_core::ai::AiDuplicateReviewReport>,
     ai_dup_error: Option<String>,
@@ -260,6 +268,10 @@ pub struct LimniumApp {
     /// Policy screen: confirmation step before applying the resolved policy.
     policy_confirm: bool,
     toast: Option<SharedString>,
+    /// ⌘K command palette overlay state (#163).
+    palette_open: bool,
+    palette_query: String,
+    palette_selected: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -274,6 +286,7 @@ enum ModePane {
 enum CleanupWhich {
     Space,
     Duplicates,
+    Junk,
 }
 
 impl CleanupWhich {
@@ -281,6 +294,7 @@ impl CleanupWhich {
         match self {
             Self::Space => "space",
             Self::Duplicates => "dups",
+            Self::Junk => "junk",
         }
     }
 }
@@ -405,6 +419,11 @@ impl LimniumApp {
             duplicates_keeps: BTreeMap::new(),
             duplicates_preview_policy: limnium_core::duplicates::DuplicatePolicy::NewestWins,
             duplicates_cleanup: CleanupFlow::default(),
+            junk_form: JunkForm::default(),
+            junk_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            junk_report: None,
+            junk_error: None,
+            junk_cleanup: CleanupFlow::default(),
             ai_dup_report: None,
             ai_dup_error: None,
             ai_config_view: None,
@@ -426,6 +445,9 @@ impl LimniumApp {
             decisions: BTreeMap::new(),
             policy_confirm: false,
             toast: None,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
             window_handle: None,
         };
         if !app.client.offline() && crate::notify::runtime_status().is_active() {
@@ -438,19 +460,29 @@ impl LimniumApp {
             }
             Self::spawn_status_poll(cx);
         }
+        if app.prefs.menu_bar_only && crate::statusbar::runtime_status().is_active() {
+            let _ = crate::statusbar::set_dock_visible(false);
+        }
+        if app.prefs.launch_at_login {
+            let _ = crate::login_item::set_launch_at_login(true);
+        }
         Self::spawn_activation_poll(cx);
         app
     }
 
-    /// Poll for a show request forwarded by a second launch (#164).
+    /// Poll for a show request from a second launch (#164) and for
+    /// OS-delivered `limnium://` deep links (#163).
     fn spawn_activation_poll(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             Timer::after(Duration::from_millis(ACTIVATION_POLL_MILLIS)).await;
-            if !crate::single_instance::take_show_request() {
+            let show = crate::single_instance::take_show_request();
+            let links = crate::deeplink::take_pending();
+            if !show && links.is_empty() {
                 continue;
             }
             let updated = this.update(cx, |this, cx| {
                 this.show_main_window(cx);
+                this.apply_deep_links(&links);
                 cx.notify();
             });
             if updated.is_err() {
@@ -458,6 +490,259 @@ impl LimniumApp {
             }
         })
         .detach();
+    }
+
+    /// Apply queued `limnium://` deep links (#163).
+    fn apply_deep_links(&mut self, links: &[String]) {
+        for url in links {
+            match crate::deeplink::parse(url) {
+                crate::deeplink::DeepLink::Screen(screen) => {
+                    self.screen = screen;
+                    self.restore_sheet = false;
+                    self.palette_open = false;
+                }
+                crate::deeplink::DeepLink::Backup => {
+                    let outcome = self.client.trigger_backup();
+                    let offline = i18n::tr(self.locale, i18n_keys::MESSAGE_CONNECT_BACKUP);
+                    self.toast = Some(outcome_message(outcome, offline).into());
+                }
+                crate::deeplink::DeepLink::Pause => {
+                    let outcome = self.client.set_schedule_paused(true);
+                    self.toast = Some(
+                        outcome_message(
+                            outcome,
+                            "Connect to limniumd to pause scheduled snapshots",
+                        )
+                        .into(),
+                    );
+                }
+                crate::deeplink::DeepLink::Resume => {
+                    let outcome = self.client.set_schedule_paused(false);
+                    self.toast = Some(
+                        outcome_message(
+                            outcome,
+                            "Connect to limniumd to resume scheduled snapshots",
+                        )
+                        .into(),
+                    );
+                }
+                crate::deeplink::DeepLink::Unknown(raw) => {
+                    self.toast = Some(format!("Unsupported Limnium link: {raw}").into());
+                }
+            }
+        }
+    }
+
+    /// Keyboard handling while the ⌘K command palette is open (#163).
+    fn on_palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = &keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        match keystroke.key.as_str() {
+            "escape" => {
+                self.palette_open = false;
+                cx.notify();
+            }
+            "enter" => {
+                self.execute_palette_selected(cx);
+            }
+            "up" => {
+                let len = self.palette_matches().len();
+                self.palette_selected =
+                    crate::palette::move_selection(self.palette_selected, len, -1);
+                cx.notify();
+            }
+            "down" => {
+                let len = self.palette_matches().len();
+                self.palette_selected =
+                    crate::palette::move_selection(self.palette_selected, len, 1);
+                cx.notify();
+            }
+            "backspace" if !modified => {
+                self.palette_query.pop();
+                self.palette_selected = 0;
+                cx.notify();
+            }
+            _ if !modified => {
+                if let Some(ch) = keystroke.key_char.as_deref() {
+                    if ch.chars().count() == 1 && !ch.chars().any(char::is_control) {
+                        self.palette_query.push_str(ch);
+                        self.palette_selected = 0;
+                        cx.notify();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Indices into the palette command list matching the current query.
+    fn palette_matches(&self) -> Vec<usize> {
+        let commands = crate::palette::commands(self.client.status().schedule_paused);
+        crate::palette::filter(&commands, &self.palette_query)
+    }
+
+    fn execute_palette_selected(&mut self, cx: &mut Context<Self>) {
+        let commands = crate::palette::commands(self.client.status().schedule_paused);
+        let matches = crate::palette::filter(&commands, &self.palette_query);
+        if matches.is_empty() {
+            return;
+        }
+        let row = self.palette_selected.min(matches.len() - 1);
+        let action = commands[matches[row]].action.clone();
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.run_palette_action(&action, cx);
+        cx.notify();
+    }
+
+    fn run_palette_action(
+        &mut self,
+        action: &crate::palette::PaletteAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            crate::palette::PaletteAction::Screen(screen) => {
+                self.screen = *screen;
+                self.restore_sheet = false;
+            }
+            crate::palette::PaletteAction::Backup => {
+                let outcome = self.client.trigger_backup();
+                let offline = i18n::tr(self.locale, i18n_keys::MESSAGE_CONNECT_BACKUP);
+                self.toast = Some(outcome_message(outcome, offline).into());
+            }
+            crate::palette::PaletteAction::SetPaused(paused) => {
+                let outcome = self.client.set_schedule_paused(*paused);
+                let offline = if *paused {
+                    "Connect to limniumd to pause scheduled snapshots"
+                } else {
+                    "Connect to limniumd to resume scheduled snapshots"
+                };
+                self.toast = Some(outcome_message(outcome, offline).into());
+            }
+            crate::palette::PaletteAction::CheckUpdates => {
+                self.screen = Screen::Settings;
+                crate::updater::check_now(cx);
+                self.toast = Some("Checking for updates…".into());
+            }
+        }
+    }
+
+    /// ⌘K command palette overlay (#163).
+    #[allow(clippy::too_many_lines)]
+    fn render_palette(&mut self, cx: &mut Context<Self>) -> Div {
+        if !self.palette_open {
+            return div();
+        }
+        let commands = crate::palette::commands(self.client.status().schedule_paused);
+        let matches = crate::palette::filter(&commands, &self.palette_query);
+        let selected = crate::palette::move_selection(self.palette_selected, matches.len(), 0);
+        let mut list = div().flex().flex_col().gap_1();
+        for (row, &index) in matches.iter().enumerate() {
+            let command = &commands[index];
+            let label = command.label.clone();
+            let action = command.action.clone();
+            let active = row == selected;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("palette-item-{index}")))
+                    .focusable()
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .rounded_lg()
+                    .px_3()
+                    .py(px(7.))
+                    .min_h(px(MIN_HIT))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.5))
+                    .bg(if active { dim(ACCENT, 0.16) } else { CARD })
+                    .border_1()
+                    .border_color(if active { dim(ACCENT, 0.55) } else { BORDER })
+                    .text_color(if active { FG } else { FG_SOFT })
+                    .hover(|style| style.bg(dim(ACCENT, 0.2)))
+                    .focus(|style| style.border_color(ACCENT).text_color(FG))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.palette_open = false;
+                        this.palette_query.clear();
+                        this.palette_selected = 0;
+                        this.run_palette_action(&action, cx);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        if matches.is_empty() {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_size(px(12.))
+                    .text_color(FG_FAINT)
+                    .child("No matching commands"),
+            );
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x04_08_12_E6))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .mt(px(90.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .w(px(560.))
+                    .h(px(420.))
+                    .rounded_2xl()
+                    .p_4()
+                    .bg(card_bg())
+                    .border_1()
+                    .border_color(dim(ACCENT, 0.35))
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_lg()
+                            .px_3()
+                            .py(px(8.))
+                            .bg(BG)
+                            .border_1()
+                            .border_color(BORDER_HI)
+                            .text_size(px(13.))
+                            .text_color(if self.palette_query.is_empty() {
+                                FG_FAINT
+                            } else {
+                                FG
+                            })
+                            .child(if self.palette_query.is_empty() {
+                                "Type a command…".to_string()
+                            } else {
+                                self.palette_query.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("palette-list")
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(FG_FAINT)
+                            .child("↑↓ move · Enter run · Esc close · ⌘K"),
+                    ),
+            )
     }
 
     /// Show the main window: reopen it when it was closed, otherwise
@@ -589,6 +874,29 @@ impl LimniumApp {
                 };
                 self.toast = Some(message.into());
                 true
+            }
+            StatusAction::PauseOneHour => {
+                let until = limnium_core::now_ms().saturating_add(3_600_000);
+                let message = match self.client.set_schedule_paused_until(until) {
+                    Some(outcome) => outcome.message,
+                    None => "Connect to limniumd to pause scheduled snapshots".to_string(),
+                };
+                self.toast = Some(message.into());
+                true
+            }
+            StatusAction::PauseUntilTomorrow => {
+                let now = limnium_core::now_ms();
+                let until = (now / 86_400_000 + 1) * 86_400_000;
+                let message = match self.client.set_schedule_paused_until(until) {
+                    Some(outcome) => outcome.message,
+                    None => "Connect to limniumd to pause scheduled snapshots".to_string(),
+                };
+                self.toast = Some(message.into());
+                true
+            }
+            StatusAction::Quit => {
+                cx.quit();
+                false
             }
         }
     }
@@ -896,6 +1204,10 @@ impl LimniumApp {
     /// a toast, then the search form/results (#113). Returns `true` when
     /// something was dismissed.
     fn dismiss_top_layer(&mut self) -> bool {
+        if self.palette_open {
+            self.palette_open = false;
+            return true;
+        }
         if self.restore_sheet {
             self.restore_sheet = false;
             return true;
@@ -928,6 +1240,11 @@ impl LimniumApp {
         if self.onboarding.is_some() {
             return;
         }
+        if self.palette_open {
+            self.on_palette_key(event, cx);
+            cx.stop_propagation();
+            return;
+        }
         let m = &event.keystroke.modifiers;
         let chord = KeyChord {
             platform: m.platform,
@@ -945,6 +1262,13 @@ impl LimniumApp {
             Some(Shortcut::FocusSearch) => {
                 self.navigate(Screen::Timeline, window);
                 window.focus(&self.search_focus);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            Some(Shortcut::CommandPalette) => {
+                self.palette_open = true;
+                self.palette_query.clear();
+                self.palette_selected = 0;
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -1497,6 +1821,7 @@ impl LimniumApp {
         match which {
             CleanupWhich::Space => &self.space_cleanup,
             CleanupWhich::Duplicates => &self.duplicates_cleanup,
+            CleanupWhich::Junk => &self.junk_cleanup,
         }
     }
 
@@ -1504,6 +1829,7 @@ impl LimniumApp {
         match which {
             CleanupWhich::Space => &mut self.space_cleanup,
             CleanupWhich::Duplicates => &mut self.duplicates_cleanup,
+            CleanupWhich::Junk => &mut self.junk_cleanup,
         }
     }
 
@@ -1812,6 +2138,317 @@ impl LimniumApp {
             }
         }
         block
+    }
+
+    // ----- Review: smart junk scan & safe cleanup (#158) ----------------
+
+    fn pick_junk_folder(cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(PICK_JUNK_PROMPT.into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.junk_form.path = path.display().to_string();
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.toast = Some(format!("Folder picker failed: {error}").into());
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) | Err(_) => {}
+        })
+        .detach();
+    }
+
+    fn on_junk_field_key(
+        &mut self,
+        field: JunkField,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        let current = field.value(&self.junk_form).to_string();
+        match edit_path_input(
+            &current,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                *field.value_mut(&mut self.junk_form) = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                self.submit_junk_scan();
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
+        }
+    }
+
+    fn junk_input_field(&self, cx: &mut Context<Self>, field: JunkField, width: f32) -> Div {
+        let focus = self.junk_focus[field.index()].clone();
+        let focus_click = focus.clone();
+        let raw = field.value(&self.junk_form);
+        let empty = raw.trim().is_empty();
+        let text = if empty {
+            field.placeholder().to_string()
+        } else {
+            raw.to_string()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(FG_MUTED)
+                    .child(field.label().to_string()),
+            )
+            .child(
+                div()
+                    .id(field.id())
+                    .track_focus(&focus)
+                    .cursor(CursorStyle::IBeam)
+                    .w(px(width))
+                    .min_h(px(MIN_HIT))
+                    .rounded_lg()
+                    .px_3()
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .bg(BG)
+                    .border_1()
+                    .border_color(BORDER_HI)
+                    .text_color(if empty { FG_FAINT } else { FG })
+                    .focus(|style| style.border_color(ACCENT))
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.focus(&focus_click);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.on_junk_field_key(field, event, window, cx);
+                    }))
+                    .child(text),
+            )
+    }
+
+    fn submit_junk_scan(&mut self) {
+        let home = crate::model::home_dir();
+        let request = match self.junk_form.build_request(home.as_deref()) {
+            Ok(request) => request,
+            Err(error) => {
+                self.junk_error = Some(error);
+                self.junk_report = None;
+                self.junk_cleanup = CleanupFlow::default();
+                return;
+            }
+        };
+        match self.client.space_junk(&request) {
+            Some(Ok(outcome)) => {
+                self.junk_error = None;
+                self.junk_report = Some(outcome.report);
+                self.junk_cleanup.set_plan(outcome.plan);
+            }
+            Some(Err(error)) => {
+                self.junk_error = Some(error);
+                self.junk_report = None;
+                self.junk_cleanup = CleanupFlow::default();
+            }
+            None => {
+                self.junk_error = Some(space_ui::unavailable_message(
+                    self.client.offline(),
+                    "junk scans",
+                ));
+                self.junk_report = None;
+                self.junk_cleanup = CleanupFlow::default();
+            }
+        }
+    }
+
+    /// Review → smart junk & old large files (#158): read-only scan plus
+    /// the confirmed safe cleanup flow (plan id, Trash, vault undo).
+    #[allow(clippy::too_many_lines)]
+    fn render_junk_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut panel = Self::panel("Smart junk & old large files").child(Self::hint(
+            "Read-only scan for cache/temp/log directories, stale installers, old large files, and empty items. Nothing moves until you confirm a cleanup plan."
+                .to_string(),
+        ));
+        let mut row = div().flex().flex_wrap().items_end().gap_3();
+        row = row.child(self.junk_input_field(cx, JunkField::Path, 360.0));
+        row = row.child(Self::button(
+            cx,
+            "junk-pick",
+            "Choose Folder…",
+            MUTED,
+            FG,
+            |_, _, _, cx| Self::pick_junk_folder(cx),
+        ));
+        row = row.child(Self::button(
+            cx,
+            "junk-scan",
+            "Scan & plan",
+            ACCENT,
+            BG,
+            |this, _, _, cx| {
+                this.submit_junk_scan();
+                cx.notify();
+            },
+        ));
+        panel = panel.child(row);
+        let mut numbers = div().flex().flex_wrap().items_end().gap_3();
+        for field in [
+            JunkField::MinAgeDays,
+            JunkField::LargeFileBytes,
+            JunkField::MaxEntries,
+            JunkField::MaxDepth,
+        ] {
+            numbers = numbers.child(self.junk_input_field(cx, field, 150.0));
+        }
+        panel = panel.child(numbers);
+        let mut categories = div().flex().flex_wrap().items_center().gap_2();
+        for (index, category) in limnium_core::junk::JunkCategory::ALL.iter().enumerate() {
+            let enabled = self.junk_form.categories[index];
+            let label = junk_ui::category_label(*category);
+            categories = categories.child(Self::toggle_pill(
+                cx,
+                format!("junk-cat-{}", category.as_str()),
+                label,
+                enabled,
+                move |this, _, _, cx| {
+                    this.junk_form.categories[index] = !this.junk_form.categories[index];
+                    cx.notify();
+                },
+            ));
+        }
+        panel = panel
+            .child(Self::section_label("CATEGORIES"))
+            .child(categories);
+        let mut toggles = div().flex().flex_wrap().items_center().gap_2();
+        toggles = toggles.child(Self::toggle_pill(
+            cx,
+            "junk-include-hidden",
+            "Include hidden items",
+            self.junk_form.include_hidden,
+            |this, _, _, cx| {
+                this.junk_form.include_hidden = !this.junk_form.include_hidden;
+                cx.notify();
+            },
+        ));
+        toggles = toggles.child(Self::toggle_pill(
+            cx,
+            "junk-backup",
+            "Snapshot source before cleanup",
+            self.junk_form.backup,
+            |this, _, _, cx| {
+                this.junk_form.backup = !this.junk_form.backup;
+                cx.notify();
+            },
+        ));
+        panel = panel.child(toggles);
+        if let Some(error) = self.junk_error.clone() {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(DANGER)
+                    .child(format!("Junk scan failed: {error}")),
+            );
+        }
+        if let Some(report) = self.junk_report.clone() {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(FG_SOFT)
+                    .child(junk_ui::headline(&report)),
+            );
+            panel = panel.child(Self::render_text_lines(
+                "JUNK BY CATEGORY",
+                &junk_ui::category_lines(&report),
+            ));
+            let warnings = junk_ui::warning_lines(&report);
+            if !warnings.is_empty() {
+                panel = panel.child(Self::render_text_lines("SCAN NOTES", &warnings));
+            }
+            if report.entries.is_empty() {
+                panel = panel.child(Self::hint(
+                    "No junk candidates found under this root with the current filters."
+                        .to_string(),
+                ));
+            } else {
+                panel = panel.child(Self::section_label("CANDIDATES"));
+                for (index, entry) in report.entries.iter().take(12).enumerate() {
+                    let line = junk_ui::entry_line(entry);
+                    let root = entry.root.clone();
+                    let path = entry.path.clone();
+                    let ql_root = root.clone();
+                    let ql_path = path.clone();
+                    let entry_row = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(BORDER)
+                        .px_3()
+                        .py_2()
+                        .child(div().text_size(px(12.)).text_color(FG_SOFT).child(line))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Self::button(
+                                    cx,
+                                    SharedString::from(format!("junk-ql-{index}")),
+                                    "Quick Look",
+                                    MUTED,
+                                    FG,
+                                    move |this, _, _, cx| {
+                                        this.live_disk_quicklook(&ql_root, &ql_path);
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(Self::button(
+                                    cx,
+                                    SharedString::from(format!("junk-reveal-{index}")),
+                                    reveal_label(),
+                                    MUTED,
+                                    FG,
+                                    move |this, _, _, cx| {
+                                        this.live_disk_action(
+                                            PreviewAction::Reveal,
+                                            &root,
+                                            &path,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
+                        );
+                    panel = panel.child(entry_row);
+                }
+                if report.entries.len() > 12 {
+                    panel = panel.child(Self::hint(format!(
+                        "Showing 12 of {} candidates — the cleanup plan covers every candidate.",
+                        report.entries.len()
+                    )));
+                }
+            }
+        }
+        panel.child(self.cleanup_flow_panel(CleanupWhich::Junk, cx))
     }
 
     fn on_space_field_key(
@@ -8537,6 +9174,7 @@ impl LimniumApp {
 
     // ----- review ------------------------------------------------------
 
+    #[allow(clippy::too_many_lines)]
     fn render_review(&mut self, cx: &mut Context<Self>) -> Div {
         let summary = self.client.review_summary();
         let clusters = self.client.review_clusters();
@@ -8642,6 +9280,7 @@ impl LimniumApp {
                     )),
             )
             .child(self.render_duplicates_panel(cx))
+            .child(self.render_junk_panel(cx))
     }
 
     fn merge_staging_dir(&self) -> std::path::PathBuf {
@@ -9555,6 +10194,7 @@ impl LimniumApp {
                 .child(Self::settings_daemon_card(&settings, offline, self.locale)),
         )
         .child(self.settings_service_card(cx))
+        .child(self.settings_startup_card(cx))
         .child(
             div()
                 .flex()
@@ -9572,6 +10212,7 @@ impl LimniumApp {
         .child(Self::settings_updates_card(cx))
         .child(self.settings_keys_card())
         .child(self.settings_diagnostics_card(cx))
+        .child(Self::settings_about_card(cx))
     }
 
     /// Interface-language selector in Settings: switches the whole app at
@@ -11086,6 +11727,133 @@ impl LimniumApp {
              limnium schedule --cloud-sync-providers …"
                 .to_string(),
         ))
+    }
+
+    /// Settings → Startup & window (#159): launch at login and
+    /// menu-bar-only mode (macOS).
+    fn settings_startup_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let launch = self.prefs.launch_at_login;
+        let only = self.prefs.menu_bar_only;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded_xl()
+            .px_5()
+            .py_4()
+            .bg(card_bg())
+            .border_1()
+            .border_color(BORDER)
+            .shadow_sm()
+            .child(Self::section_label("STARTUP & WINDOW"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::toggle_pill(
+                        cx,
+                        "startup-launch-at-login",
+                        "Launch Limnium at login",
+                        launch,
+                        |this, _, _, cx| {
+                            let next = !this.prefs.launch_at_login;
+                            match crate::login_item::set_launch_at_login(next) {
+                                Ok(()) => {
+                                    this.prefs.launch_at_login = next;
+                                    let _ = this.prefs.save();
+                                    this.toast = Some(if next {
+                                        "Limnium will launch at login".into()
+                                    } else {
+                                        "Launch at login disabled".into()
+                                    });
+                                }
+                                Err(error) => {
+                                    this.toast =
+                                        Some(format!("Launch at login failed: {error}").into());
+                                }
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .child(Self::toggle_pill(
+                        cx,
+                        "startup-menu-bar-only",
+                        "Menu-bar only (hide Dock icon)",
+                        only,
+                        |this, _, _, cx| {
+                            let next = !this.prefs.menu_bar_only;
+                            match crate::statusbar::set_dock_visible(!next) {
+                                Ok(()) => {
+                                    this.prefs.menu_bar_only = next;
+                                    let _ = this.prefs.save();
+                                    this.toast = Some(if next {
+                                        "Menu-bar only — Dock icon hidden".into()
+                                    } else {
+                                        "Dock icon shown".into()
+                                    });
+                                }
+                                Err(error) => {
+                                    this.toast =
+                                        Some(format!("Menu-bar only failed: {error}").into());
+                                }
+                            }
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(Self::hint(
+                "Launch at login writes a per-user LaunchAgent plist; menu-bar only hides the Dock icon and keeps the menu-bar extra (macOS packaged app). Preferences persist in app-settings.json."
+                    .to_string(),
+            ))
+    }
+
+    /// Settings → About Limnium (#163): version, license, and links.
+    fn settings_about_card(cx: &mut Context<Self>) -> Div {
+        let version = env!("CARGO_PKG_VERSION");
+        Self::panel("About Limnium")
+            .child(Self::kv_row("Version", format!("Limnium {version}")))
+            .child(Self::kv_row("License", "Apache License 2.0".to_string()))
+            .child(Self::kv_row(
+                "Website",
+                "https://www.limnium.org".to_string(),
+            ))
+            .child(Self::kv_row(
+                "Source",
+                "https://github.com/limnium/limnium".to_string(),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::button(
+                        cx,
+                        "about-website",
+                        "Open website",
+                        MUTED,
+                        FG,
+                        |_, _, _, cx| cx.open_url("https://www.limnium.org"),
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "about-docs",
+                        "Documentation",
+                        MUTED,
+                        FG,
+                        |_, _, _, cx| cx.open_url("https://www.limnium.org/docs/"),
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "about-releases",
+                        "Releases",
+                        MUTED,
+                        FG,
+                        |_, _, _, cx| cx.open_url("https://github.com/limnium/limnium/releases"),
+                    )),
+            )
     }
 
     fn settings_daemon_card(settings: &Settings, offline: bool, locale: Locale) -> Div {
@@ -12621,6 +13389,7 @@ impl Render for LimniumApp {
                     .child(self.render_status_bar()),
             )
             .child(self.render_toast())
+            .child(self.render_palette(cx))
             .into_any_element()
     }
 }
