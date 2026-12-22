@@ -580,6 +580,7 @@ jobs:
           test -f "${APP}/Contents/Frameworks/LimniumTrash.dylib"
           test -f "${APP}/Contents/Frameworks/LimniumKeychain.dylib"
           test -f "${APP}/Contents/Frameworks/LimniumPrivilege.dylib"
+          test -f "${APP}/Contents/Frameworks/LimniumFileProviderDomain.dylib"
           SIGN_INFO="$(codesign -dv "${APP}" 2>&1 || true)"
           case "${SIGN_INFO}" in
             *"Authority=Developer ID Application"*)

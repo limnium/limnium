@@ -2337,8 +2337,10 @@ impl Default for AiDuplicatesRequest {
 /// Read-only Q&A request (`Request::AiAsk`). Context is deterministic
 /// vault/space metadata only; file contents are never sent and nothing
 /// is mutated. Prior conversation `history` is bounded by the core
-/// limits; `tools` enables the bounded read-only metadata tool loop.
+/// limits; `tools` enables the bounded read-only metadata tool loop;
+/// `stream` asks the daemon to stream the reply as delta frames.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AiAskRequest {
     pub question: String,
     pub include_vault: bool,
@@ -2346,6 +2348,19 @@ pub struct AiAskRequest {
     pub dry_run: bool,
     pub history: Vec<limnium_core::ai::AskHistoryTurn>,
     pub tools: bool,
+    pub stream: bool,
+}
+
+/// One event from a streaming Q&A ask (background IPC thread → UI
+/// task): partial answer deltas as they arrive, then exactly one
+/// `Done` with the final report or a clear error.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum AiAskStreamEvent {
+    /// One partial answer delta exactly as streamed by the daemon.
+    Delta(String),
+    /// Final report (or error) — always the last event.
+    Done(Result<AiAskReport, String>),
 }
 
 /// Organize plan request (`Request::AiOrganizePlan`). Read-only: never
@@ -2694,6 +2709,19 @@ pub trait VaultClient {
     /// Read-only Q&A over deterministic vault/space metadata context
     /// (`Request::AiAsk`). Never sends file contents and never mutates.
     fn ai_ask(&self, request: &AiAskRequest) -> Option<Result<AiAskReport, String>> {
+        let _ = request;
+        None
+    }
+    /// Streaming read-only Q&A over daemon IPC (`Request::AiAsk` with
+    /// `stream: true`): the blocking IPC call runs on a background
+    /// thread and sends `AiAskStreamEvent::Delta` events followed by
+    /// one `AiAskStreamEvent::Done`. Returns `None` when this client
+    /// cannot stream (offline/sample data never fabricates streamed
+    /// output).
+    fn ai_ask_streaming(
+        &self,
+        request: &AiAskRequest,
+    ) -> Option<std::sync::mpsc::Receiver<AiAskStreamEvent>> {
         let _ = request;
         None
     }

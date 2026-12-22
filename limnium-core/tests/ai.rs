@@ -1616,16 +1616,20 @@ fn answer_question_streaming_with_history_and_dry_run_preview() {
         tools: true,
         stream: true,
     };
-    let err = answer_question_with_options(
+    let before_combo = mock.request_count();
+    let combo_dry = answer_question_with_options(
         &config,
         "q",
         &AskContext::default(),
         &combo,
-        false,
+        true,
         &mut |_| {},
     )
-    .expect_err("stream + tools rejected");
-    assert!(err.to_string().contains("cannot be combined"), "{err}");
+    .expect("stream + tools dry run previews both options");
+    let combo_preview = combo_dry.preview.as_ref().expect("combo preview");
+    assert!(combo_preview.stream, "preview reflects stream");
+    assert!(combo_preview.tools, "preview reflects tools");
+    assert_eq!(mock.request_count(), before_combo, "dry run sends nothing");
 }
 
 #[test]
@@ -2386,4 +2390,510 @@ fn tools_combine_with_history_messages_and_preview_has_schema() {
     assert_eq!(second_messages.len(), 6);
     assert_eq!(second_messages[4]["role"], "assistant");
     assert_eq!(second_messages[5]["role"], "tool");
+}
+
+fn streamed_tool_delta(
+    index: u64,
+    id: Option<&str>,
+    name: Option<&str>,
+    arguments: Option<&str>,
+) -> String {
+    let mut call = serde_json::json!({"index": index});
+    if let Some(id) = id {
+        call["id"] = serde_json::json!(id);
+        call["type"] = serde_json::json!("function");
+    }
+    let mut function = serde_json::Map::new();
+    if let Some(name) = name {
+        function.insert("name".to_string(), serde_json::json!(name));
+    }
+    if let Some(arguments) = arguments {
+        function.insert("arguments".to_string(), serde_json::json!(arguments));
+    }
+    call["function"] = serde_json::Value::Object(function);
+    serde_json::json!({"choices": [{"index": 0, "delta": {"tool_calls": [call]}}]}).to_string()
+}
+
+fn streamed_content_event(content: &str) -> String {
+    serde_json::json!({"choices": [{"index": 0, "delta": {"content": content}}]}).to_string()
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn streamed_tool_loop_executes_split_tool_call_then_final_streamed_answer() {
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    config.input_cost_per_million_usd = Some(1.0);
+    config.output_cost_per_million_usd = Some(2.0);
+    let round_one = [
+        serde_json::json!({
+            "model": "stream-tool-model",
+            "choices": [{"index": 0, "delta": {
+                "role": "assistant",
+                "content": "thinking ",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_a",
+                    "type": "function",
+                    "function": {"name": "find_snapshots", "arguments": ""}
+                }]
+            }}]
+        })
+        .to_string(),
+        streamed_tool_delta(
+            0,
+            None,
+            None,
+            Some("{\"query\":\"al"),
+        ),
+        serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "pha\",\"limit\":1}"}}]},
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+        })
+        .to_string(),
+        "[DONE]".to_string(),
+    ];
+    let round_two = [
+        serde_json::json!({
+            "model": "stream-tool-model",
+            "choices": [{"index": 0, "delta": {"content": "The "}}]
+        })
+        .to_string(),
+        streamed_content_event("answer"),
+        serde_json::json!({
+            "choices": [{"index": 0, "delta": {}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
+        })
+        .to_string(),
+        "[DONE]".to_string(),
+    ];
+    let refs_one: Vec<&str> = round_one.iter().map(String::as_str).collect();
+    let refs_two: Vec<&str> = round_two.iter().map(String::as_str).collect();
+    mock.queue_sse_events(&refs_one);
+    mock.queue_sse_events(&refs_two);
+    let options = AskOptions {
+        history: Vec::new(),
+        tools: true,
+        stream: true,
+    };
+    let mut deltas: Vec<String> = Vec::new();
+    let report = answer_question_with_options(
+        &config,
+        "what is large?",
+        &tool_ctx(),
+        &options,
+        false,
+        &mut |delta| deltas.push(delta.to_string()),
+    )
+    .expect("streamed tool ask");
+    assert_eq!(report.answer, "The answer");
+    assert!(report.sent && report.streamed);
+    assert_eq!(
+        deltas,
+        vec!["thinking ", "The ", "answer"],
+        "deltas from the tool round and the final round are forwarded"
+    );
+    assert_eq!(report.tool_calls.len(), 1);
+    assert_eq!(report.tool_calls[0].name, "find_snapshots");
+    assert!(
+        report.tool_calls[0].error.is_none(),
+        "{:?}",
+        report.tool_calls[0]
+    );
+    assert_eq!(report.tool_calls[0].arguments_digest.len(), 64);
+    assert!(report.tool_calls[0].result_bytes > 0);
+    assert_eq!(report.usage.prompt_tokens, Some(15));
+    assert_eq!(report.usage.completion_tokens, Some(6));
+    assert_eq!(report.usage.total_tokens, Some(21));
+    let expected_cost = 15.0 / 1_000_000.0 + 6.0 * 2.0 / 1_000_000.0;
+    let cost = report.estimated_cost_usd.expect("cost from summed usage");
+    assert!(
+        (cost - expected_cost).abs() < 1e-15,
+        "cost {cost} vs {expected_cost}"
+    );
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.body["stream"], true);
+        assert_eq!(request.body["tools"].as_array().map(Vec::len), Some(4));
+        assert!(request
+            .accept
+            .as_deref()
+            .unwrap_or("")
+            .contains("text/event-stream"));
+    }
+    let second = &requests[1];
+    let messages = second.body["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 4, "system + user + assistant + tool result");
+    assert_eq!(messages[2]["role"], "assistant");
+    assert!(messages[2]["content"].is_null());
+    assert_eq!(messages[2]["tool_calls"][0]["id"], "call_a");
+    assert_eq!(
+        messages[2]["tool_calls"][0]["function"]["name"],
+        "find_snapshots"
+    );
+    assert_eq!(
+        messages[2]["tool_calls"][0]["function"]["arguments"],
+        r#"{"query":"alpha","limit":1}"#
+    );
+    let results = tool_results(second);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].0, "call_a");
+    let snapshots: serde_json::Value = serde_json::from_str(&results[0].1).expect("snapshot json");
+    assert_eq!(snapshots["total"], 2);
+    assert_eq!(snapshots["truncated"], true);
+}
+
+#[test]
+fn streamed_tool_loop_accumulates_multiple_interleaved_tool_calls() {
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    let round_one = [
+        streamed_tool_delta(0, Some("c0"), Some("find_snapshots"), Some("{\"tag\":")),
+        streamed_tool_delta(1, Some("c1"), Some("context_overview"), Some("{")),
+        streamed_tool_delta(0, None, None, Some("\"alpha\"}")),
+        streamed_tool_delta(1, None, None, Some("}")),
+        "[DONE]".to_string(),
+    ];
+    let round_two = [
+        streamed_content_event("both tools done"),
+        "[DONE]".to_string(),
+    ];
+    let refs_one: Vec<&str> = round_one.iter().map(String::as_str).collect();
+    let refs_two: Vec<&str> = round_two.iter().map(String::as_str).collect();
+    mock.queue_sse_events(&refs_one);
+    mock.queue_sse_events(&refs_two);
+    let options = AskOptions {
+        history: Vec::new(),
+        tools: true,
+        stream: true,
+    };
+    let report =
+        answer_question_with_options(&config, "q", &tool_ctx(), &options, false, &mut |_| {})
+            .expect("streamed multi-tool ask");
+    assert_eq!(report.answer, "both tools done");
+    assert!(report.streamed);
+    assert_eq!(report.tool_calls.len(), 2);
+    assert_eq!(report.tool_calls[0].name, "find_snapshots");
+    assert_eq!(report.tool_calls[1].name, "context_overview");
+    for record in &report.tool_calls {
+        assert!(record.error.is_none(), "{record:?}");
+    }
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let results = tool_results(&requests[1]);
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].0, "c0");
+    assert_eq!(results[1].0, "c1");
+    let snapshots: serde_json::Value = serde_json::from_str(&results[0].1).expect("snapshot json");
+    assert_eq!(snapshots["total"], 2);
+    let overview: serde_json::Value = serde_json::from_str(&results[1].1).expect("overview json");
+    assert_eq!(overview["vault"]["snapshots"], 3);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn streamed_tool_loop_enforces_caps_and_request_budget() {
+    let options = AskOptions {
+        history: Vec::new(),
+        tools: true,
+        stream: true,
+    };
+    // Per-response cap: 6 streamed calls in one response -> last 2 rejected.
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    let mut events: Vec<String> = (0..6)
+        .map(|index| {
+            streamed_tool_delta(
+                index,
+                Some(&format!("c{index}")),
+                Some("context_overview"),
+                Some("{}"),
+            )
+        })
+        .collect();
+    events.push("[DONE]".to_string());
+    let refs: Vec<&str> = events.iter().map(String::as_str).collect();
+    mock.queue_sse_events(&refs);
+    let final_round = [streamed_content_event("capped ok"), "[DONE]".to_string()];
+    let final_refs: Vec<&str> = final_round.iter().map(String::as_str).collect();
+    mock.queue_sse_events(&final_refs);
+    let report =
+        answer_question_with_options(&config, "q", &tool_ctx(), &options, false, &mut |_| {})
+            .expect("per-response capped streamed ask");
+    assert_eq!(report.answer, "capped ok");
+    assert_eq!(report.tool_calls.len(), 6);
+    for record in &report.tool_calls[..ASK_MAX_TOOL_CALLS_PER_RESPONSE] {
+        assert!(record.error.is_none(), "{record:?}");
+    }
+    for record in &report.tool_calls[ASK_MAX_TOOL_CALLS_PER_RESPONSE..] {
+        assert!(
+            record
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("per response"),
+            "{record:?}"
+        );
+    }
+    assert_eq!(tool_results(&mock.requests()[1]).len(), 6);
+
+    // Total cap across streamed rounds: 4 + 4 executed, next 2 rejected,
+    // final streamed answer still arrives.
+    let mock_total = MockAi::start();
+    let mut config_total = base_config(mock_total.endpoint());
+    config_total.max_requests_per_call = 4;
+    let four = |prefix: &str| -> Vec<String> {
+        let mut out: Vec<String> = (0..4)
+            .map(|index| {
+                streamed_tool_delta(
+                    index,
+                    Some(&format!("{prefix}{index}")),
+                    Some("context_overview"),
+                    Some("{}"),
+                )
+            })
+            .collect();
+        out.push("[DONE]".to_string());
+        out
+    };
+    let total_round_one = four("a");
+    let total_round_two = four("b");
+    let total_round_three = vec![
+        streamed_tool_delta(0, Some("c0"), Some("context_overview"), Some("{}")),
+        streamed_tool_delta(1, Some("c1"), Some("context_overview"), Some("{}")),
+        "[DONE]".to_string(),
+    ];
+    let total_round_final = vec![streamed_content_event("total capped"), "[DONE]".to_string()];
+    for round in [
+        &total_round_one,
+        &total_round_two,
+        &total_round_three,
+        &total_round_final,
+    ] {
+        let refs: Vec<&str> = round.iter().map(String::as_str).collect();
+        mock_total.queue_sse_events(&refs);
+    }
+    let report_total = answer_question_with_options(
+        &config_total,
+        "q",
+        &tool_ctx(),
+        &options,
+        false,
+        &mut |_| {},
+    )
+    .expect("total capped streamed ask");
+    assert_eq!(report_total.answer, "total capped");
+    assert_eq!(report_total.tool_calls.len(), 10);
+    let executed = report_total
+        .tool_calls
+        .iter()
+        .filter(|record| record.error.is_none())
+        .count();
+    assert_eq!(executed, ASK_MAX_TOOL_CALLS_TOTAL);
+    let limited = report_total
+        .tool_calls
+        .iter()
+        .filter(|record| {
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("tool-call limit"))
+        })
+        .count();
+    assert_eq!(limited, 2);
+    assert_eq!(mock_total.request_count(), 4);
+
+    // Budget exhausted mid-loop (2 requests max, both streamed tool rounds).
+    let mock2 = MockAi::start();
+    let mut config2 = base_config(mock2.endpoint());
+    config2.max_requests_per_call = 2;
+    let tool_round = [
+        streamed_tool_delta(0, Some("c1"), Some("context_overview"), Some("{}")),
+        "[DONE]".to_string(),
+    ];
+    let tool_refs: Vec<&str> = tool_round.iter().map(String::as_str).collect();
+    mock2.queue_sse_events(&tool_refs);
+    mock2.queue_sse_events(&tool_refs);
+    let err =
+        answer_question_with_options(&config2, "q", &tool_ctx(), &options, false, &mut |_| {})
+            .expect_err("budget exhausted mid-loop");
+    let text = err.to_string();
+    assert!(text.contains("budget"), "{text}");
+    assert!(text.contains("max_requests_per_call is 2"), "{text}");
+    assert_eq!(mock2.request_count(), 2);
+
+    // Live streamed tools still need a budget of at least 2.
+    let mut config3 = base_config("http://127.0.0.1:1/v1/chat/completions");
+    config3.max_requests_per_call = 1;
+    let err =
+        answer_question_with_options(&config3, "q", &tool_ctx(), &options, false, &mut |_| {})
+            .expect_err("budget below 2 refused for live streamed tools");
+    assert!(err.to_string().contains("max-requests-per-call"), "{err}");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn streamed_tool_loop_rejects_malformed_tool_call_deltas_with_clear_errors() {
+    let options = AskOptions {
+        history: Vec::new(),
+        tools: true,
+        stream: true,
+    };
+    let cases: [(&str, &str); 7] = [
+        (
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":"nope"}}]}"#,
+            "tool_calls` must be an array",
+        ),
+        (
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"c","function":{"name":"x","arguments":"{}"}}]}}]}"#,
+            "index must be a non-negative integer",
+        ),
+        (
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":5}]}}]}"#,
+            "id must be a string",
+        ),
+        (
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"other"}]}}]}"#,
+            "type must be `function`",
+        ),
+        (
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":"nope"}]}}]}"#,
+            "function must be an object",
+        ),
+        (
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":7}}]}}]}"#,
+            "function.name must be a string",
+        ),
+        (
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"x","arguments":7}}]}}]}"#,
+            "function.arguments must be a string",
+        ),
+    ];
+    for (event, expected) in cases {
+        let mock = MockAi::start();
+        let mut config = base_config(mock.endpoint());
+        config.max_requests_per_call = 2;
+        mock.queue_sse_events(&[event, "[DONE]"]);
+        let err =
+            answer_question_with_options(&config, "q", &tool_ctx(), &options, false, &mut |_| {})
+                .expect_err("malformed streamed tool-call delta");
+        let text = err.to_string();
+        assert!(text.contains(expected), "expected `{expected}` in: {text}");
+        assert_eq!(mock.request_count(), 1);
+    }
+
+    // A well-formed chunk sequence that never supplies an id or name
+    // still fails clearly after the stream finishes.
+    let missing_id = serde_json::json!({
+        "choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 0,
+            "type": "function",
+            "function": {"name": "context_overview", "arguments": "{}"}
+        }]}}]
+    })
+    .to_string();
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    mock.queue_sse_events(&[&missing_id, "[DONE]"]);
+    let err = answer_question_with_options(&config, "q", &tool_ctx(), &options, false, &mut |_| {})
+        .expect_err("missing streamed tool call id");
+    assert!(err.to_string().contains("has no `id`"), "{err}");
+
+    let missing_name = serde_json::json!({
+        "choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 0,
+            "id": "c1",
+            "type": "function",
+            "function": {"arguments": "{}"}
+        }]}}]
+    })
+    .to_string();
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    mock.queue_sse_events(&[&missing_name, "[DONE]"]);
+    let err = answer_question_with_options(&config, "q", &tool_ctx(), &options, false, &mut |_| {})
+        .expect_err("missing streamed tool call name");
+    assert!(err.to_string().contains("has no `function.name`"), "{err}");
+}
+
+#[test]
+fn streamed_tool_loop_usage_is_honest_when_omitted() {
+    let options = AskOptions {
+        history: Vec::new(),
+        tools: true,
+        stream: true,
+    };
+    let call = serde_json::json!({
+        "choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 0,
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "context_overview", "arguments": "{}"}
+        }]}}]
+    })
+    .to_string();
+    let answer = streamed_content_event("done");
+
+    // Both rounds omit usage -> usage stays unset and cost stays None.
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    config.input_cost_per_million_usd = Some(1.0);
+    config.output_cost_per_million_usd = Some(2.0);
+    mock.queue_sse_events(&[&call, "[DONE]"]);
+    mock.queue_sse_events(&[&answer, "[DONE]"]);
+    let report =
+        answer_question_with_options(&config, "q", &tool_ctx(), &options, false, &mut |_| {})
+            .expect("streamed ask without usage");
+    assert_eq!(report.answer, "done");
+    assert!(report.streamed);
+    assert_eq!(report.usage, limnium_core::ai::AiUsage::default());
+    assert!(
+        report.estimated_cost_usd.is_none(),
+        "no usage -> no cost (never guessed)"
+    );
+
+    // Usage on one round but omitted on the other -> summed usage and
+    // cost stay unset (never guessed).
+    let mock2 = MockAi::start();
+    let mut config2 = base_config(mock2.endpoint());
+    config2.max_requests_per_call = 2;
+    config2.input_cost_per_million_usd = Some(1.0);
+    config2.output_cost_per_million_usd = Some(2.0);
+    let call_with_usage = serde_json::json!({
+        "choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 0,
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "context_overview", "arguments": "{}"}
+        }]}}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+    })
+    .to_string();
+    mock2.queue_sse_events(&[&call_with_usage, "[DONE]"]);
+    mock2.queue_sse_events(&[&answer, "[DONE]"]);
+    let report2 =
+        answer_question_with_options(&config2, "q", &tool_ctx(), &options, false, &mut |_| {})
+            .expect("streamed ask with partial usage");
+    assert_eq!(report2.answer, "done");
+    assert!(
+        report2.usage.prompt_tokens.is_none(),
+        "partial usage is never summed: {:?}",
+        report2.usage
+    );
+    assert!(
+        report2.estimated_cost_usd.is_none(),
+        "partial usage -> no cost"
+    );
 }

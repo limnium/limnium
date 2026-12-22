@@ -8,6 +8,7 @@ pub mod diagnostics_ui;
 pub mod drill_ui;
 pub mod duplicates_ui;
 pub mod exclusions_ui;
+pub mod file_provider_domain;
 pub mod geometry;
 pub mod holds_ui;
 pub mod junk_ui;
