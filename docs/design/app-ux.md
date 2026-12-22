@@ -562,6 +562,36 @@ prints the equivalent command on change ("this sets
 `--rpo 15m` in `~/.limnium/config.toml`") — teach the CLI from the
 GUI.
 
+### 3.8 Policy
+
+The **Policy** screen (`Screen::Policy`, sidebar key `policy`, `⌘7` /
+`Ctrl+7`) reads the daemon's `Request::Policy` view-model over IPC and
+shows:
+
+- the resolved policy (source, whether `policy.json` is present, name,
+  every section summary),
+- guardrail status (pass/refusal chip, peak monthly cost, violations),
+- the three-year what-if projection (stored bytes, final/average monthly
+  cost, full restore cost, worst RTO, retention kept/pruned),
+- the last maintenance report's actions and status,
+- **Apply policy…** (explicit confirmation before `Request::PolicyApply`)
+  and **Reload** (`Request::PolicyReload`).
+
+The **Legal holds** panel (ransomware residual, #115) lists the current
+legal holds as sorted snapshot sequence numbers (`Request::Holds`;
+held snapshots are exempt from retention and prune and are the anomaly
+recovery points), shows the latest anomaly summary from the daemon
+`status` reply (`Anomaly detected` with severity/incident count,
+recommended recovery snapshot, quarantined snapshots, hold candidates —
+or "No anomaly scan recorded yet" when absent), and pins/releases
+comma- or whitespace-separated sequence numbers through
+`Request::HoldsSet` with a **Dry run** preview toggle and **Refresh**
+(`limnium-app/src/holds_ui.rs` holds the pure parsing and summary
+helpers). Holds reload when the screen opens, after every action, and on
+Refresh; errors surface inline; when `limniumd` is offline the panel
+shows unavailable and hides the action controls — it never fabricates
+holds. CLI parity: `limnium hold list|add|remove [--dry-run]`.
+
 ## 4. Global states
 
 | State | Treatment |
@@ -1123,6 +1153,7 @@ workflow).
 | Settings — Help & diagnostics export / log view | `limnium diagnostics [--out <file\|dir>] [--json] [--log-lines N]` |
 | Settings — Language (app) | `limnium --locale <tag> …`, `$LIMNIUM_LOCALE` (shared locale list: EN, DE, ES, FR, IT, JA, KO, PT, RU, ZH-Hans, ZH-Hant) |
 | Settings — AI assistant Q&A / history / tools / streaming | `limnium ai ask … [--context] [--path DIR] [--history-file FILE] [--tools] [--stream] [--dry-run] --json`, `limnium ai chat … [--include-vault] [--path DIR] [--tools] [--stream] [--dry-run] [--json]` (`Request::AiAsk` carries `history`, `tools`, `stream`; `--daemon ai ask/chat --stream` uses newline-delimited delta frames and live GUI asks stream the partial answer the same way) |
+| Policy — legal holds | `limnium hold list` / `limnium hold add <seq>… [--dry-run]` / `limnium hold remove <seq>… [--dry-run]` (`Request::Holds` / `Request::HoldsSet`; the GUI dry-run toggle sends `dry_run: true` and shows the same report summary) |
 
 Every GUI action goes through a daemon request that the CLI also
 issues: `Backup`, `CancelBackup`, `Restore`, `Schedule` /

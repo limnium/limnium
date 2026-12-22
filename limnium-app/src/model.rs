@@ -2433,6 +2433,20 @@ pub trait VaultClient {
     fn reload_policy(&self) -> Option<Outcome> {
         None
     }
+    /// Legal holds (`daemon.json` `retention.hold`) plus the latest
+    /// anomaly scan summary (`Request::Holds` / `Request::Status`).
+    /// `None` when this client cannot reach the daemon (offline sample
+    /// data); the Policy screen never fabricates holds.
+    fn holds(&self) -> Option<crate::holds_ui::HoldsView> {
+        None
+    }
+    /// Add/remove legal holds through the daemon (`Request::HoldsSet`);
+    /// `dry_run` previews the change without writing. `None` when this
+    /// client cannot reach the daemon.
+    fn holds_set(&self, add: &[u64], remove: &[u64], dry_run: bool) -> Option<Outcome> {
+        let _ = (add, remove, dry_run);
+        None
+    }
     /// Ask the daemon to snapshot now (`Request::Backup`); `None` when
     /// this client cannot trigger backups.
     fn trigger_backup(&self) -> Option<Outcome> {

@@ -411,11 +411,14 @@ fn map_vault_config(vault_dir: &Path, policy: &Policy) -> limnium_core::Result<V
 }
 
 /// Map the policy's bandwidth section onto `daemon.json` `limits`:
-/// global caps plus every `bandwidth.windows` entry — UTC day scope and
-/// per-window rate overrides included (window kbps → bytes/s ×1000,
-/// matching the global caps). A window with no rates maps to a pause
-/// window; a daily (or all-seven-days) window maps to the day-unscoped
-/// form so legacy-shaped `daemon.json` windows stay unchanged.
+/// global caps, optional token-bucket `burst_bytes`, and every
+/// `bandwidth.windows` entry — UTC day scope and per-window rate
+/// overrides included (window kbps → bytes/s ×1000, matching the global
+/// caps). `burst_bytes` is bytes already, so it maps verbatim when the
+/// policy sets it and preserves the existing `daemon.json` value when
+/// unset. A window with no rates maps to a pause window; a daily (or
+/// all-seven-days) window maps to the day-unscoped form so legacy-shaped
+/// `daemon.json` windows stay unchanged.
 fn map_limits(policy: &Policy, existing: &DaemonConfig) -> limnium_core::Result<RateLimitConfig> {
     let mut pause_windows = Vec::with_capacity(policy.bandwidth.windows.len());
     for (index, window) in policy.bandwidth.windows.iter().enumerate() {
@@ -437,7 +440,7 @@ fn map_limits(policy: &Policy, existing: &DaemonConfig) -> limnium_core::Result<
             .bandwidth
             .download_kbps
             .map(|kbps| kbps.saturating_mul(1_000)),
-        burst_bytes: existing.limits.burst_bytes,
+        burst_bytes: policy.bandwidth.burst_bytes.or(existing.limits.burst_bytes),
         pause_windows,
     };
     limits.validate()?;
@@ -786,6 +789,7 @@ mod tests {
         });
         existing.limits = RateLimitConfig {
             upload_bps: Some(10_000),
+            burst_bytes: Some(4_096),
             ..RateLimitConfig::default()
         };
         existing.cloud_sync = Some(CloudSyncSchedule {
@@ -820,6 +824,11 @@ mod tests {
         let limits = &plan.daemon.limits;
         assert_eq!(limits.upload_bps, Some(64_000));
         assert_eq!(limits.download_bps, Some(32_000));
+        assert_eq!(
+            limits.burst_bytes,
+            Some(4_096),
+            "existing burst preserved when policy leaves it unset"
+        );
         assert_eq!(limits.pause_windows.len(), 2, "all windows mapped");
         let daily = &limits.pause_windows[0];
         assert!(daily.days.is_empty(), "daily window stays unscoped");
@@ -889,6 +898,7 @@ mod tests {
                 .expect("daemon json");
         assert_eq!(daemon_on_disk.rpo_secs, 900);
         assert_eq!(daemon_on_disk.limits.upload_bps, Some(64_000));
+        assert_eq!(daemon_on_disk.limits.burst_bytes, Some(4_096));
         let tier_on_disk: limnium_core::tier::TierConfig =
             serde_json::from_str(&std::fs::read_to_string(dir.join("tier.json")).unwrap())
                 .expect("tier json");
@@ -1063,7 +1073,11 @@ mod tests {
         let limits = map_limits(&policy, &existing).expect("mapped limits");
         assert_eq!(limits.upload_bps, Some(100_000));
         assert_eq!(limits.download_bps, Some(50_000));
-        assert_eq!(limits.burst_bytes, Some(4_096), "burst preserved");
+        assert_eq!(
+            limits.burst_bytes,
+            Some(4_096),
+            "burst preserved when policy leaves it unset"
+        );
         assert_eq!(limits.pause_windows.len(), 3);
         let daily = &limits.pause_windows[0];
         assert!(daily.days.is_empty(), "daily maps to the unscoped form");
@@ -1088,5 +1102,56 @@ mod tests {
         let json = serde_json::to_string(&limits).expect("json");
         let back: RateLimitConfig = serde_json::from_str(&json).expect("round trip");
         assert_eq!(back, limits);
+    }
+
+    #[test]
+    fn map_limits_uses_policy_burst_bytes_and_preserves_when_unset() {
+        let existing = DaemonConfig {
+            limits: RateLimitConfig {
+                burst_bytes: Some(4_096),
+                ..RateLimitConfig::default()
+            },
+            ..DaemonConfig::default()
+        };
+
+        let mut policy = Policy::default();
+        policy.bandwidth.burst_bytes = Some(8_192);
+        policy.validate().expect("policy valid");
+        let limits = map_limits(&policy, &existing).expect("mapped limits");
+        assert_eq!(limits.burst_bytes, Some(8_192), "policy burst wins");
+
+        let unset = Policy::default();
+        let limits = map_limits(&unset, &existing).expect("mapped limits");
+        assert_eq!(
+            limits.burst_bytes,
+            Some(4_096),
+            "existing burst preserved when policy leaves it unset"
+        );
+
+        let limits = map_limits(&unset, &DaemonConfig::default()).expect("mapped limits");
+        assert_eq!(limits.burst_bytes, None, "no burst configured anywhere");
+    }
+
+    #[test]
+    fn apply_round_trips_policy_burst_bytes_to_daemon_json() {
+        let dir = temp_dir("burst");
+        let mut policy = Policy::default();
+        policy.bandwidth.burst_bytes = Some(65_536);
+        policy.validate().expect("policy valid");
+        let plan = prepare_policy_apply(
+            &dir,
+            &policy,
+            &DaemonConfig::default(),
+            &TierBytes::default(),
+            0,
+        )
+        .expect("prepare plan");
+        assert_eq!(plan.daemon.limits.burst_bytes, Some(65_536));
+        persist_policy_apply(&dir, &plan).expect("persist");
+        let daemon_on_disk: DaemonConfig =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("daemon.json")).unwrap())
+                .expect("daemon json");
+        assert_eq!(daemon_on_disk.limits.burst_bytes, Some(65_536));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
