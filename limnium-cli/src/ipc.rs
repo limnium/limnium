@@ -631,9 +631,13 @@ pub enum Request {
     },
     /// Read-only Q&A over deterministic vault/space metadata context
     /// (`limnium ai ask`). Never sends file contents. Optional bounded
-    /// conversation `history` and the read-only metadata `tools` toggle
-    /// are serde-defaulted so older requests without them still parse;
-    /// streaming is direct-mode only (not over the single-reply IPC).
+    /// conversation `history`, the read-only metadata `tools` toggle,
+    /// and `stream` are serde-defaulted so older requests without them
+    /// still parse. With `stream: true` the daemon replies with
+    /// newline-delimited JSON frames on the same connection: zero or
+    /// more `{"ok":true,"delta":"<text>"}` frames followed by one final
+    /// `{"ok":true,"result":<AiAskReport>}` (or `{"ok":false,"error":...}`)
+    /// frame; the connection then continues normally.
     AiAsk {
         #[serde(default)]
         question: String,
@@ -647,6 +651,8 @@ pub enum Request {
         history: Vec<limnium_core::ai::AskHistoryTurn>,
         #[serde(default)]
         tools: bool,
+        #[serde(default)]
+        stream: bool,
     },
     /// Advisory duplicate-cluster review over a live and/or vault
     /// snapshot scan (`limnium ai duplicates`). Read-only: never deletes
@@ -970,6 +976,88 @@ pub fn call(vault_dir: &Path, request: &Request) -> std::io::Result<Reply> {
 
 #[cfg(not(any(unix, windows)))]
 pub fn call(vault_dir: &Path, _request: &Request) -> std::io::Result<Reply> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "daemon IPC is not available on this platform (socket would be {})",
+            socket_path(vault_dir).display()
+        ),
+    ))
+}
+
+/// Read newline-delimited streaming reply frames: each
+/// `{"ok":true,"delta":"<text>"}` frame is forwarded to `on_delta` as it
+/// arrives; the first frame without a string `delta` is parsed as the
+/// final [`Reply`] (`{"ok":true,"result":...}` or `{"ok":false,"error":...}`).
+#[cfg(any(unix, windows))]
+fn read_streaming_reply(
+    reader: &mut impl BufRead,
+    on_delta: &mut dyn FnMut(&str),
+) -> std::io::Result<Reply> {
+    loop {
+        let mut response = String::new();
+        if reader.read_line(&mut response)? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "daemon closed the connection without a reply",
+            ));
+        }
+        if response.trim().is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(&response)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+            on_delta(delta);
+            continue;
+        }
+        return serde_json::from_value::<Reply>(value)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()));
+    }
+}
+
+/// Client side: send one request and read newline-delimited reply frames
+/// (Unix socket). `{"ok":true,"delta":"<text>"}` frames are forwarded to
+/// `on_delta` as they arrive; the final frame is returned as a [`Reply`].
+/// Used for `Request::AiAsk { stream: true, .. }`.
+#[cfg(unix)]
+pub fn call_streaming(
+    vault_dir: &Path,
+    request: &Request,
+    on_delta: &mut dyn FnMut(&str),
+) -> std::io::Result<Reply> {
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(socket_path(vault_dir))?;
+    stream.set_read_timeout(Some(Duration::from_secs(600)))?;
+    let line = request_line(request)?;
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    read_streaming_reply(&mut reader, on_delta)
+}
+
+/// Client side: send one request and read newline-delimited reply frames
+/// (named pipe, #55). See the Unix variant for the frame protocol.
+#[cfg(windows)]
+pub fn call_streaming(
+    vault_dir: &Path,
+    request: &Request,
+    on_delta: &mut dyn FnMut(&str),
+) -> std::io::Result<Reply> {
+    let mut stream = crate::pipe::connect(&pipe_name(vault_dir))?;
+    let line = request_line(request)?;
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    read_streaming_reply(&mut reader, on_delta)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn call_streaming(
+    vault_dir: &Path,
+    _request: &Request,
+    _on_delta: &mut dyn FnMut(&str),
+) -> std::io::Result<Reply> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         format!(
@@ -1969,6 +2057,7 @@ mod tests {
                 dry_run,
                 history,
                 tools,
+                stream,
             } => {
                 assert_eq!(question, "hi");
                 assert!(!include_vault);
@@ -1976,11 +2065,12 @@ mod tests {
                 assert!(!dry_run);
                 assert!(history.is_empty(), "old JSON has empty history");
                 assert!(!tools, "old JSON defaults tools to false");
+                assert!(!stream, "old JSON defaults stream to false");
             }
             other => panic!("expected AiAsk, got {other:?}"),
         }
         let ask_new: Request = serde_json::from_str(
-            r#"{"cmd":"ai-ask","question":"follow up","include_vault":true,"path":"/tmp","dry_run":false,"history":[{"question":"first","answer":"answer one"}],"tools":true}"#,
+            r#"{"cmd":"ai-ask","question":"follow up","include_vault":true,"path":"/tmp","dry_run":false,"history":[{"question":"first","answer":"answer one"}],"tools":true,"stream":true}"#,
         )
         .expect("new ai ask fields");
         match &ask_new {
@@ -1990,6 +2080,7 @@ mod tests {
                 path,
                 history,
                 tools,
+                stream,
                 ..
             } => {
                 assert_eq!(question, "follow up");
@@ -2003,6 +2094,7 @@ mod tests {
                     }]
                 );
                 assert!(*tools);
+                assert!(*stream);
             }
             other => panic!("expected AiAsk, got {other:?}"),
         }
@@ -2010,6 +2102,7 @@ mod tests {
         assert_eq!(roundtrip_value["cmd"], "ai-ask");
         assert_eq!(roundtrip_value["history"][0]["question"], "first");
         assert_eq!(roundtrip_value["tools"], true);
+        assert_eq!(roundtrip_value["stream"], true);
         let roundtrip: Request =
             serde_json::from_value(roundtrip_value).expect("round-trip ai ask");
         match roundtrip {
@@ -2017,12 +2110,14 @@ mod tests {
                 question,
                 history,
                 tools,
+                stream,
                 ..
             } => {
                 assert_eq!(question, "follow up");
                 assert_eq!(history.len(), 1);
                 assert_eq!(history[0].answer, "answer one");
                 assert!(tools);
+                assert!(stream);
             }
             other => panic!("expected AiAsk, got {other:?}"),
         }
@@ -2121,6 +2216,97 @@ mod tests {
             Request::AiOrganizeUndo { plan } => assert_eq!(plan.plan_id, organize_plan.plan_id),
             other => panic!("expected AiOrganizeUndo, got {other:?}"),
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn read_streaming_reply_forwards_deltas_and_returns_final_reply() {
+        let frames = concat!(
+            "{\"ok\":true,\"delta\":\"Hel\"}\n",
+            "{\"ok\":true,\"delta\":\"lo\"}\n",
+            "{\"ok\":true,\"result\":{\"answer\":\"Hello\"}}\n"
+        );
+        let mut reader = std::io::Cursor::new(frames.as_bytes().to_vec());
+        let mut deltas: Vec<String> = Vec::new();
+        let reply = read_streaming_reply(&mut reader, &mut |delta| deltas.push(delta.to_string()))
+            .expect("streaming reply");
+        assert_eq!(deltas, vec!["Hel".to_string(), "lo".to_string()]);
+        assert!(reply.ok);
+        assert_eq!(reply.result.expect("result")["answer"], "Hello");
+
+        // Error frames come back as `Reply::err` with no deltas.
+        let mut reader =
+            std::io::Cursor::new(b"{\"ok\":false,\"error\":\"model failed\"}\n".to_vec());
+        let mut deltas: Vec<String> = Vec::new();
+        let reply = read_streaming_reply(&mut reader, &mut |delta| deltas.push(delta.to_string()))
+            .expect("error frame parses as Reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.error.as_deref(), Some("model failed"));
+        assert!(
+            deltas.is_empty(),
+            "error frames carry no deltas: {deltas:?}"
+        );
+
+        // Closing after deltas without a final frame is an EOF error.
+        let mut reader = std::io::Cursor::new(b"{\"ok\":true,\"delta\":\"partial\"}\n".to_vec());
+        let mut deltas: Vec<String> = Vec::new();
+        let err = read_streaming_reply(&mut reader, &mut |delta| deltas.push(delta.to_string()))
+            .expect_err("missing final frame");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(deltas, vec!["partial".to_string()]);
+
+        // Non-JSON frames fail with InvalidData.
+        let mut reader = std::io::Cursor::new(b"not json\n".to_vec());
+        let err = read_streaming_reply(&mut reader, &mut |_| {}).expect_err("bad frame");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn call_streaming_reads_frames_from_a_unix_socket_listener() {
+        use std::os::unix::net::UnixListener;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = PathBuf::from("/tmp").join(format!("limni-ipc-s-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let socket = socket_path(&dir);
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("read request");
+            let request: Value = serde_json::from_str(line.trim()).expect("request json");
+            assert_eq!(request["cmd"], "ai-ask");
+            assert_eq!(request["stream"], true);
+            stream
+                .write_all(
+                    b"{\"ok\":true,\"delta\":\"one\"}\n\
+                      {\"ok\":true,\"delta\":\"two\"}\n\
+                      {\"ok\":true,\"result\":{\"answer\":\"onetwo\"}}\n",
+                )
+                .expect("write frames");
+            stream.flush().expect("flush");
+        });
+        let request = Request::AiAsk {
+            question: "q".to_string(),
+            include_vault: false,
+            path: None,
+            dry_run: false,
+            history: Vec::new(),
+            tools: false,
+            stream: true,
+        };
+        let mut deltas: Vec<String> = Vec::new();
+        let reply = call_streaming(&dir, &request, &mut |delta| deltas.push(delta.to_string()))
+            .expect("call_streaming");
+        server.join().expect("server thread");
+        assert_eq!(deltas, vec!["one".to_string(), "two".to_string()]);
+        assert!(reply.ok);
+        assert_eq!(reply.result.expect("result")["answer"], "onetwo");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

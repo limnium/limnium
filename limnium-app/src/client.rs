@@ -12,13 +12,14 @@ use limnium_core::{AnalyzeReport, FileNode, FileVersion, SnapshotEntry};
 
 use crate::model::{
     policy_info_from_value, providers_view_from_value, schedule_info, AiAskRequest,
-    AiConfigSetRequest, AiConfigView, AiDuplicatesRequest, AiOrganizeApplyRequest,
-    AiOrganizePlanRequest, CleanupUndoReport, CloudSyncScheduleUpdate, Costs, DrillRequest,
-    DuplicatesCleanupOutcome, DuplicatesCleanupPlanRequest, DuplicatesScanRequest, Evidence,
-    JunkOutcome, JunkScanRequest, MockClient, NotificationView, Outcome, Policy, PolicyInfo,
-    Provenance, ProvidersView, ReclaimRequest, RestoreListing, ReviewCluster, ReviewSummary,
-    ScheduleInfo, Settings, SpaceCleanupExecuteRequest, SpaceCleanupPlanRequest,
-    SpaceCleanupUndoRequest, SpaceScanRequest, SpendRow, Variant, VaultClient, VaultStatus,
+    AiAskStreamEvent, AiConfigSetRequest, AiConfigView, AiDuplicatesRequest,
+    AiOrganizeApplyRequest, AiOrganizePlanRequest, CleanupUndoReport, CloudSyncScheduleUpdate,
+    Costs, DrillRequest, DuplicatesCleanupOutcome, DuplicatesCleanupPlanRequest,
+    DuplicatesScanRequest, Evidence, JunkOutcome, JunkScanRequest, MockClient, NotificationView,
+    Outcome, Policy, PolicyInfo, Provenance, ProvidersView, ReclaimRequest, RestoreListing,
+    ReviewCluster, ReviewSummary, ScheduleInfo, Settings, SpaceCleanupExecuteRequest,
+    SpaceCleanupPlanRequest, SpaceCleanupUndoRequest, SpaceScanRequest, SpendRow, Variant,
+    VaultClient, VaultStatus,
 };
 
 /// Client backed by a running `limniumd`. Every screen is served over
@@ -138,6 +139,20 @@ impl DaemonClient {
                 .unwrap_or_else(|| "unknown daemon error".to_string())));
         }
         Some(Ok(reply.result.unwrap_or_default()))
+    }
+
+    /// Build the `ai-ask` IPC request shared by the synchronous and
+    /// streaming Q&A paths.
+    fn ai_ask_request(request: &AiAskRequest) -> Request {
+        Request::AiAsk {
+            question: request.question.clone(),
+            include_vault: request.include_vault,
+            path: request.path.clone(),
+            dry_run: request.dry_run,
+            history: request.history.clone(),
+            tools: request.tools,
+            stream: request.stream,
+        }
     }
 }
 
@@ -1395,18 +1410,49 @@ impl VaultClient for DaemonClient {
         &self,
         request: &AiAskRequest,
     ) -> Option<Result<limnium_core::ai::AiAskReport, String>> {
-        let value = self.request_value(&Request::AiAsk {
-            question: request.question.clone(),
-            include_vault: request.include_vault,
-            path: request.path.clone(),
-            dry_run: request.dry_run,
-            history: request.history.clone(),
-            tools: request.tools,
-        })?;
-        Some(value.and_then(|value| {
-            serde_json::from_value::<limnium_core::ai::AiAskReport>(value)
-                .map_err(|error| format!("malformed AI ask reply: {error}"))
-        }))
+        let ipc_request = Self::ai_ask_request(request);
+        let reply = if request.stream {
+            ipc::call_streaming(&self.vault, &ipc_request, &mut |_| {}).ok()?
+        } else {
+            ipc::call(&self.vault, &ipc_request).ok()?
+        };
+        if !reply.ok {
+            return Some(Err(reply
+                .error
+                .unwrap_or_else(|| "unknown daemon error".to_string())));
+        }
+        Some(
+            serde_json::from_value::<limnium_core::ai::AiAskReport>(
+                reply.result.unwrap_or_default(),
+            )
+            .map_err(|error| format!("malformed AI ask reply: {error}")),
+        )
+    }
+
+    fn ai_ask_streaming(
+        &self,
+        request: &AiAskRequest,
+    ) -> Option<std::sync::mpsc::Receiver<AiAskStreamEvent>> {
+        let vault = self.vault.clone();
+        let ipc_request = Self::ai_ask_request(request);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut on_delta = |delta: &str| {
+                let _ = sender.send(AiAskStreamEvent::Delta(delta.to_string()));
+            };
+            let outcome = match ipc::call_streaming(&vault, &ipc_request, &mut on_delta) {
+                Ok(reply) if reply.ok => serde_json::from_value::<limnium_core::ai::AiAskReport>(
+                    reply.result.unwrap_or_default(),
+                )
+                .map_err(|error| format!("malformed AI ask reply: {error}")),
+                Ok(reply) => Err(reply
+                    .error
+                    .unwrap_or_else(|| "unknown daemon error".to_string())),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = sender.send(AiAskStreamEvent::Done(outcome));
+        });
+        Some(receiver)
     }
 
     fn ai_review_duplicates(
@@ -1608,6 +1654,10 @@ mod tests {
         assert!(
             client.ai_ask(&AiAskRequest::default()).is_none(),
             "sample data cannot ask AI"
+        );
+        assert!(
+            client.ai_ask_streaming(&AiAskRequest::default()).is_none(),
+            "sample data cannot stream AI asks"
         );
         assert!(
             client

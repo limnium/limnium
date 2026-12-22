@@ -1398,7 +1398,7 @@ enum AiAction {
         /// Include a space-scan summary of this directory (metadata only).
         #[arg(long)]
         path: Option<PathBuf>,
-        /// Stream response deltas as they arrive (direct mode only; not with --daemon).
+        /// Stream response deltas as they arrive (direct mode or over daemon IPC).
         #[arg(long)]
         stream: bool,
         /// Allow the bounded read-only metadata tools (live calls need `max_requests_per_call` >= 2).
@@ -1420,7 +1420,7 @@ enum AiAction {
         /// Print the redacted request preview for each turn without sending anything.
         #[arg(long)]
         dry_run: bool,
-        /// Stream response deltas as they arrive (direct mode only; not with --daemon).
+        /// Stream response deltas as they arrive (direct mode or over daemon IPC).
         #[arg(long)]
         stream: bool,
         /// Allow the bounded read-only metadata tools (live calls need `max_requests_per_call` >= 2).
@@ -4697,11 +4697,6 @@ fn ai_daemon_request(action: &AiAction) -> Result<Request, String> {
             tools,
             history_file,
         } => {
-            if *stream {
-                return Err(error_line(
-                    "--stream works only in direct mode (daemon IPC returns one reply per request; rerun without --daemon)",
-                ));
-            }
             let history = match history_file {
                 Some(path) => load_ai_history_file(path).map_err(|message| error_line(&message))?,
                 None => Vec::new(),
@@ -4713,6 +4708,7 @@ fn ai_daemon_request(action: &AiAction) -> Result<Request, String> {
                 dry_run: *dry_run,
                 history,
                 tools: *tools,
+                stream: *stream,
             })
         }
         AiAction::Chat { .. } => Err(error_line(
@@ -5058,7 +5054,15 @@ fn run_via_daemon(
             return std::process::ExitCode::FAILURE;
         }
     };
-    match ipc::call(vault_dir, &request) {
+    let streaming = matches!(&request, Request::AiAsk { stream: true, .. });
+    let mut printer = StreamPrinter::new(json, streaming);
+    let reply_result = if streaming {
+        ipc::call_streaming(vault_dir, &request, &mut |delta| printer.emit(delta))
+    } else {
+        ipc::call(vault_dir, &request)
+    };
+    printer.finish();
+    match reply_result {
         Ok(reply) if reply.ok => {
             let value = reply
                 .result
@@ -8797,15 +8801,6 @@ fn run_ai_chat(
     daemon: bool,
     chat: &AiChatCliOptions,
 ) -> ExitCode {
-    if chat.stream && daemon {
-        let message = "--stream works only in direct mode (daemon IPC returns one reply per request; rerun without --daemon)";
-        if json {
-            println!("{}", serde_json::json!({"ok": false, "error": message}));
-        } else {
-            eprintln!("{}", error_line(message));
-        }
-        return ExitCode::FAILURE;
-    }
     let direct = if daemon {
         None
     } else {
@@ -8888,8 +8883,19 @@ fn run_ai_chat(
                 dry_run: chat.dry_run,
                 history: ask_options.history.clone(),
                 tools: chat.tools,
+                stream: chat.stream,
             };
-            match ipc::call(vault_dir, &request) {
+            let reply = if chat.stream {
+                let mut printer = StreamPrinter::new(json, !chat.dry_run);
+                let result = ipc::call_streaming(vault_dir, &request, &mut |delta| {
+                    printer.emit(delta);
+                });
+                printer.finish();
+                result
+            } else {
+                ipc::call(vault_dir, &request)
+            };
+            match reply {
                 Ok(reply) if reply.ok => Ok(reply.result.unwrap_or_else(|| serde_json::json!({}))),
                 Ok(reply) => Err(reply.error.unwrap_or_default()),
                 Err(error) => Err(daemon_not_reachable_line(&error.to_string())),
