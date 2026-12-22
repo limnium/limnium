@@ -20,6 +20,7 @@ pub mod plan;
 pub mod prefs;
 pub mod privilege;
 pub mod quicklook;
+pub mod recovery_media_ui;
 pub mod screens;
 pub mod search_ui;
 pub mod self_test;

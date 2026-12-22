@@ -38,6 +38,7 @@ use crate::plan::{
     safe_restore_destination, PathInputEdit, RestoreConflict, RestoreSelection,
 };
 use crate::prefs::AppPrefs;
+use crate::recovery_media_ui::{self, RecoveryMediaField, RecoveryMediaFlow};
 use crate::search_ui::{SearchField, SearchForm};
 use crate::shortcuts::{shortcut_for, KeyChord, Shortcut};
 use crate::space_ui::{self, SpaceField, SpaceForm, SpaceSubmit};
@@ -280,6 +281,10 @@ pub struct LimniumApp {
     /// AI folder organizer flow (plan → exact-id confirm → apply → undo).
     ai_organize: AiOrganizeFlow,
     ai_organize_focus: [FocusHandle; 2],
+    /// Settings → Bootable recovery media flow (plan → exact-id confirm →
+    /// write → verify). Nothing is written until the plan id is typed.
+    recovery_media: RecoveryMediaFlow,
+    recovery_media_focus: [FocusHandle; 4],
     /// Last restore-drill report (app-local store) + export format (#112).
     drill_report: Option<limnium_core::DrillReport>,
     drill_error: Option<String>,
@@ -365,6 +370,8 @@ impl LimniumApp {
         let ai_ask_focus: [FocusHandle; 2] =
             std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let ai_organize_focus: [FocusHandle; 2] =
+            std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let recovery_media_focus: [FocusHandle; 4] =
             std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let drill_report = crate::drill_ui::load_last_drill(&vault_dir);
         let onboarding = show_onboarding.then(|| OnboardingUi::new(&vault_dir));
@@ -470,6 +477,8 @@ impl LimniumApp {
             ai_ask_conversation: AiConversation::default(),
             ai_organize: AiOrganizeFlow::default(),
             ai_organize_focus,
+            recovery_media: RecoveryMediaFlow::default(),
+            recovery_media_focus,
             drill_report,
             drill_error: None,
             drill_format: ReportFormat::Json,
@@ -11059,6 +11068,7 @@ impl LimniumApp {
         )
         .child(self.settings_sources_card(&settings, cx))
         .child(self.settings_exclusions_card(&settings, cx))
+        .child(self.settings_recovery_media_card(cx))
         .child(Self::settings_providers_card(&settings, self.locale))
         .child(self.settings_language_card(cx))
         .child(self.settings_appearance_card(cx))
@@ -11622,6 +11632,308 @@ impl LimniumApp {
              CLI: limnium schedule --exclude <glob> --exclude-max-size 1GB"
                 .to_string(),
         ))
+    }
+
+    /// Settings → Bootable recovery media: write a user-supplied OS
+    /// installer image to a block device (Unix) or regular image file,
+    /// optionally followed by the self-contained Limnium recovery kit.
+    /// Planning is read-only; writing requires typing the exact plan id
+    /// shown in the plan summary (same gating as the AI organizer).
+    #[allow(clippy::too_many_lines)]
+    fn settings_recovery_media_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let offline = self.client.offline();
+        let mut card = Self::panel("Bootable recovery media");
+        card = card.child(Self::hint(
+            "Write a user-supplied OS installer image to a USB stick/disk or an image file, then optionally place the self-contained Limnium recovery kit on the same volume under limnium-recovery/. Plan media is read-only; writing requires typing the exact plan id, overwrites the target, and reads the bytes back to verify (Unix block devices are opened exclusively after unmounting; Windows supports regular image files only)."
+                .to_string(),
+        ));
+        card = card.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(theme::danger())
+                .child(
+                    "DESTRUCTIVE: writing replaces the target device/file and any filesystem on it — existing contents are lost. Double-check the target path before confirming."
+                        .to_string(),
+                ),
+        );
+        if offline {
+            card = card.child(Self::hint(
+                "Sample data — connect limniumd to plan and write recovery media. Nothing is written offline."
+                    .to_string(),
+            ));
+        }
+        card = card
+            .child(self.recovery_media_input_field(
+                cx,
+                "recovery-media-image",
+                RecoveryMediaField::Image,
+                420.0,
+            ))
+            .child(self.recovery_media_input_field(
+                cx,
+                "recovery-media-device",
+                RecoveryMediaField::Device,
+                420.0,
+            ))
+            .child(self.recovery_media_input_field(
+                cx,
+                "recovery-media-kit",
+                RecoveryMediaField::KitTo,
+                360.0,
+            ));
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Self::button(
+                cx,
+                "recovery-media-plan",
+                "Plan media",
+                theme::accent(),
+                theme::bg(),
+                |this, _, _, cx| {
+                    this.submit_recovery_media_plan();
+                    cx.notify();
+                },
+            ));
+        if self.recovery_media.plan.is_some() {
+            actions = actions
+                .child(Self::toggle_pill(
+                    cx,
+                    "recovery-media-verify",
+                    "Verify written bytes (SHA-256 read-back)",
+                    self.recovery_media.verify,
+                    |this, _, _, cx| {
+                        this.recovery_media.verify = !this.recovery_media.verify;
+                        cx.notify();
+                    },
+                ))
+                .child(Self::button(
+                    cx,
+                    "recovery-media-clear",
+                    "Clear plan",
+                    theme::muted(),
+                    theme::fg(),
+                    |this, _, _, cx| {
+                        this.recovery_media.reset_plan_state();
+                        cx.notify();
+                    },
+                ));
+        }
+        card = card.child(actions);
+        if let Some(error) = self.recovery_media.plan_error.clone() {
+            card = card.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(theme::danger())
+                    .child(format!("Recovery media plan failed: {error}")),
+            );
+        }
+        if let Some(plan) = self.recovery_media.plan.clone() {
+            card = card.child(Self::render_text_lines(
+                "RECOVERY MEDIA PLAN",
+                &recovery_media_ui::plan_lines(&plan),
+            ));
+            card = card.child(self.recovery_media_input_field(
+                cx,
+                "recovery-media-confirm",
+                RecoveryMediaField::Confirm,
+                360.0,
+            ));
+            if self.recovery_media.confirm_matches() {
+                let label = if plan.kit_to.is_some() {
+                    "Write media + recovery kit (confirmed)".to_string()
+                } else {
+                    "Write media (confirmed)".to_string()
+                };
+                let verify = self.recovery_media.verify;
+                let has_kit = plan.kit_to.is_some();
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(Self::button(
+                            cx,
+                            "recovery-media-write",
+                            label,
+                            theme::danger(),
+                            theme::danger(),
+                            move |this, _, _, cx| {
+                                this.submit_recovery_media_write(verify);
+                                cx.notify();
+                            },
+                        ))
+                        .child(Self::hint(if has_kit {
+                            "Confirmed: writes the image to the target, reads it back to verify, then writes and verifies the recovery kit (or reports that the kit write failed after the image was written)."
+                                .to_string()
+                        } else {
+                            "Confirmed: writes the image to the target and reads it back to verify."
+                                .to_string()
+                        })),
+                );
+            } else {
+                card = card.child(Self::hint(
+                    "Type the exact plan id above to enable Write media.".to_string(),
+                ));
+            }
+        }
+        if let Some(error) = self.recovery_media.write_error.clone() {
+            card = card.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(theme::danger())
+                    .child(format!("Recovery media write failed: {error}")),
+            );
+        }
+        if let Some(report) = self.recovery_media.report.clone() {
+            card = card.child(Self::render_text_lines(
+                "RECOVERY MEDIA WRITE",
+                &recovery_media_ui::report_lines(&report),
+            ));
+        }
+        card.child(Self::hint(
+            "CLI twin: limnium recovery media --image <installer> --device <disk-or-file> [--kit-to <dir>] [--confirm <plan_id>] [--no-verify] [--bin-dir <dir>] (also over --daemon). Planning never writes; OS installer images are user-supplied."
+                .to_string(),
+        ))
+    }
+
+    fn recovery_media_input_field(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        field: RecoveryMediaField,
+        width: f32,
+    ) -> Div {
+        let focus = self.recovery_media_focus[field.index()].clone();
+        let focus_click = focus.clone();
+        let raw = field.get(&self.recovery_media);
+        let empty = raw.trim().is_empty();
+        let text = if empty {
+            field.placeholder().to_string()
+        } else {
+            raw.to_string()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::fg_muted())
+                    .child(field.label().to_string()),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .track_focus(&focus)
+                    .cursor(CursorStyle::IBeam)
+                    .w(px(width))
+                    .min_h(px(MIN_HIT))
+                    .rounded_lg()
+                    .px_3()
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .bg(theme::bg())
+                    .border_1()
+                    .border_color(theme::border_hi())
+                    .text_color(if empty {
+                        theme::fg_faint()
+                    } else {
+                        theme::fg()
+                    })
+                    .focus(|s| s.border_color(theme::accent()))
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.focus(&focus_click);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.on_recovery_media_field_key(field, event, window, cx);
+                    }))
+                    .child(text),
+            )
+    }
+
+    fn on_recovery_media_field_key(
+        &mut self,
+        field: RecoveryMediaField,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        let current = field.get(&self.recovery_media).to_string();
+        match edit_path_input(
+            &current,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                *field.get_mut(&mut self.recovery_media) = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit | PathInputEdit::Ignore => {}
+        }
+    }
+
+    fn submit_recovery_media_plan(&mut self) {
+        let request = match recovery_media_ui::plan_request(
+            &self.recovery_media.image,
+            &self.recovery_media.device,
+            &self.recovery_media.kit_to,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                self.recovery_media.set_plan_error(error);
+                return;
+            }
+        };
+        let offline = self.client.offline();
+        match self.client.recovery_media_plan(&request) {
+            Some(Ok(plan)) => self.recovery_media.set_plan(plan),
+            Some(Err(error)) => self.recovery_media.set_plan_error(error),
+            None => self
+                .recovery_media
+                .set_plan_error(recovery_media_ui::unavailable_message(
+                    offline,
+                    "plan recovery media",
+                )),
+        }
+    }
+
+    fn submit_recovery_media_write(&mut self, verify: bool) {
+        let Some(plan) = self.recovery_media.plan.clone() else {
+            return;
+        };
+        let request = match recovery_media_ui::write_request(
+            &plan,
+            &self.recovery_media.confirm_input,
+            verify,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                self.recovery_media.set_write_error(error);
+                return;
+            }
+        };
+        let offline = self.client.offline();
+        match self.client.recovery_media_write(&request) {
+            Some(Ok(report)) => self.recovery_media.set_report(report),
+            Some(Err(error)) => self.recovery_media.set_write_error(error),
+            None => self
+                .recovery_media
+                .set_write_error(recovery_media_ui::unavailable_message(
+                    offline,
+                    "write recovery media",
+                )),
+        }
     }
 
     fn exclusion_input_field(

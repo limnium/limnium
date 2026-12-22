@@ -16,9 +16,10 @@ use crate::model::{
     AiOrganizePlanRequest, CleanupUndoReport, CloudSyncScheduleUpdate, Costs, DrillRequest,
     DuplicatesCleanupOutcome, DuplicatesCleanupPlanRequest, DuplicatesScanRequest, Evidence,
     JunkOutcome, JunkScanRequest, MockClient, NotificationView, Outcome, Policy, PolicyInfo,
-    Provenance, ProvidersView, ReclaimRequest, RestoreListing, ReviewCluster, ReviewSummary,
-    ScheduleInfo, Settings, SpaceCleanupExecuteRequest, SpaceCleanupPlanRequest,
-    SpaceCleanupUndoRequest, SpaceScanRequest, SpendRow, Variant, VaultClient, VaultStatus,
+    Provenance, ProvidersView, ReclaimRequest, RecoveryMediaPlanRequest, RecoveryMediaWriteRequest,
+    RestoreListing, ReviewCluster, ReviewSummary, ScheduleInfo, Settings,
+    SpaceCleanupExecuteRequest, SpaceCleanupPlanRequest, SpaceCleanupUndoRequest, SpaceScanRequest,
+    SpendRow, Variant, VaultClient, VaultStatus,
 };
 
 /// Client backed by a running `limniumd`. Every screen is served over
@@ -1477,6 +1478,39 @@ impl VaultClient for DaemonClient {
         Some(value.and_then(|value| {
             serde_json::from_value::<limnium_core::organize::OrganizeUndoReport>(value)
                 .map_err(|error| format!("malformed AI organize undo reply: {error}"))
+        }))
+    }
+
+    fn recovery_media_plan(
+        &self,
+        request: &RecoveryMediaPlanRequest,
+    ) -> Option<Result<limnium_core::recovery_media::RecoveryMediaPlan, String>> {
+        let value = self.request_value(&Request::RecoveryMediaPlan {
+            image: request.image.clone(),
+            device: request.device.clone(),
+            kit_to: request.kit_to.clone(),
+        })?;
+        Some(value.and_then(|value| {
+            serde_json::from_value::<limnium_core::recovery_media::RecoveryMediaPlan>(value)
+                .map_err(|error| format!("malformed recovery media plan reply: {error}"))
+        }))
+    }
+
+    fn recovery_media_write(
+        &self,
+        request: &RecoveryMediaWriteRequest,
+    ) -> Option<Result<limnium_core::recovery_media::RecoveryMediaReport, String>> {
+        let value = self.request_value(&Request::RecoveryMediaWrite {
+            image: request.image.clone(),
+            device: request.device.clone(),
+            kit_to: request.kit_to.clone(),
+            confirm: request.confirm.clone(),
+            verify: request.verify,
+            bin_dir: request.bin_dir.clone(),
+        })?;
+        Some(value.and_then(|value| {
+            serde_json::from_value::<limnium_core::recovery_media::RecoveryMediaReport>(value)
+                .map_err(|error| format!("malformed recovery media write reply: {error}"))
         }))
     }
 }

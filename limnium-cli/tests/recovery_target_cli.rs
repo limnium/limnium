@@ -599,3 +599,347 @@ fn cli_target_local_and_serve_pairing_and_setup_preset() {
     let snaps = json(&run_ok(&["snapshots", "--json"], &preset_vault));
     assert_eq!(snaps.as_array().map(Vec::len), Some(1));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_recovery_media_plans_confirms_writes_and_verifies_synthetic_files() {
+    let work = workdir("media");
+    let _guard = DirGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("a.txt"), b"recovery media CLI fixture").expect("source file");
+    run_ok(&["init"], &vault);
+    run_ok(
+        &["backup", src.to_str().expect("utf8"), "--tag", "day1"],
+        &vault,
+    );
+
+    // Synthetic image and regular-file target only (never a real device).
+    let image = work.join("installer.img");
+    let image_bytes: Vec<u8> = (0..6000_u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&image, &image_bytes).expect("image");
+    let target = work.join("target.img");
+    let kit = work.join("kit-volume");
+    std::fs::create_dir_all(&kit).expect("kit volume");
+    let bin = fake_bin_dir(&work);
+
+    // Plan only (no --confirm): nothing is written; output is deterministic.
+    let plan_args = [
+        "recovery",
+        "media",
+        "--image",
+        image.to_str().expect("utf8"),
+        "--device",
+        target.to_str().expect("utf8"),
+        "--kit-to",
+        kit.to_str().expect("utf8"),
+        "--json",
+    ];
+    let plan = json(&run_ok(&plan_args, &vault));
+    let repeat = json(&run_ok(&plan_args, &vault));
+    assert_eq!(plan, repeat, "plan output is deterministic");
+    let plan_id = plan["plan_id"].as_str().expect("plan id").to_string();
+    assert_eq!(plan_id.len(), 64, "full SHA-256 hex plan id");
+    assert_eq!(plan["image_bytes"], image_bytes.len() as u64);
+    assert_eq!(plan["image_sha256"].as_str().map(str::len), Some(64));
+    assert_eq!(plan["target_kind"], "file");
+    assert!(plan["target_capacity_bytes"].is_null());
+    assert!(plan["kit_to"].as_str().unwrap_or("").contains("kit-volume"));
+    assert!(
+        !target.exists(),
+        "planning must never create or touch the target"
+    );
+    let human = String::from_utf8_lossy(
+        &run_ok(
+            &[
+                "recovery",
+                "media",
+                "--image",
+                image.to_str().expect("utf8"),
+                "--device",
+                target.to_str().expect("utf8"),
+                "--kit-to",
+                kit.to_str().expect("utf8"),
+            ],
+            &vault,
+        )
+        .stdout,
+    )
+    .into_owned();
+    assert!(human.contains("recovery media plan"), "{human}");
+    assert!(human.contains(&plan_id), "{human}");
+    assert!(human.contains(&format!("--confirm {plan_id}")), "{human}");
+    assert!(human.contains("warning:"), "{human}");
+
+    // A wrong plan id is refused and never touches the target.
+    let refused = run_raw(
+        &[
+            "recovery",
+            "media",
+            "--image",
+            image.to_str().expect("utf8"),
+            "--device",
+            target.to_str().expect("utf8"),
+            "--confirm",
+            "0000000000000000",
+            "--json",
+        ],
+        &vault,
+    );
+    assert!(!refused.status.success(), "wrong confirmation must fail");
+    assert!(
+        !target.exists(),
+        "a refused confirmation must never create the target"
+    );
+
+    // The exact plan id writes, verifies, and writes the recovery kit.
+    let report = json(&run_ok(
+        &[
+            "recovery",
+            "media",
+            "--image",
+            image.to_str().expect("utf8"),
+            "--device",
+            target.to_str().expect("utf8"),
+            "--kit-to",
+            kit.to_str().expect("utf8"),
+            "--confirm",
+            &plan_id,
+            "--bin-dir",
+            bin.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+    ));
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["verified"], true, "{report}");
+    assert_eq!(report["bytes_written"], image_bytes.len() as u64);
+    assert_eq!(report["sha256"], plan["image_sha256"]);
+    assert_eq!(report["verified_sha256"], plan["image_sha256"]);
+    assert_eq!(report["plan"]["plan_id"], plan_id.as_str());
+    assert_eq!(report["kit"]["latest_seq"], 1, "{report}");
+    assert_eq!(std::fs::read(&target).expect("target"), image_bytes);
+    let kit_dir = std::fs::canonicalize(&kit)
+        .expect("canonical kit")
+        .join("limnium-recovery");
+    assert!(kit_dir.join("SHA256SUMS").is_file());
+    let verified = json(&run_ok(
+        &[
+            "recovery",
+            "verify",
+            kit_dir.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+    ));
+    assert_eq!(verified["ok"], true, "{verified}");
+    let human = String::from_utf8_lossy(
+        &run_ok(
+            &[
+                "recovery",
+                "media",
+                "--image",
+                image.to_str().expect("utf8"),
+                "--device",
+                target.to_str().expect("utf8"),
+                "--kit-to",
+                kit.to_str().expect("utf8"),
+                "--confirm",
+                &plan_id,
+            ],
+            &vault,
+        )
+        .stdout,
+    )
+    .into_owned();
+    assert!(human.contains("recovery media write: OK"), "{human}");
+    assert!(human.contains("verified: yes"), "{human}");
+
+    // Overwriting an existing larger target truncates it to the image.
+    let second = work.join("second.img");
+    std::fs::write(&second, vec![0xAA_u8; image_bytes.len() * 2]).expect("existing target");
+    let plan = json(&run_ok(
+        &[
+            "recovery",
+            "media",
+            "--image",
+            image.to_str().expect("utf8"),
+            "--device",
+            second.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+    ));
+    assert_eq!(
+        plan["target_capacity_bytes"],
+        (image_bytes.len() * 2) as u64
+    );
+    let plan_id = plan["plan_id"].as_str().expect("plan id");
+    let report = json(&run_ok(
+        &[
+            "recovery",
+            "media",
+            "--image",
+            image.to_str().expect("utf8"),
+            "--device",
+            second.to_str().expect("utf8"),
+            "--confirm",
+            plan_id,
+            "--no-verify",
+            "--json",
+        ],
+        &vault,
+    ));
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["verified"], false, "{report}");
+    assert!(report["verified_sha256"].is_null(), "{report}");
+    assert_eq!(std::fs::read(&second).expect("target"), image_bytes);
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_recovery_media_over_daemon_ipc_plan_and_write() {
+    use limnium_cli::ipc::{self, Request};
+
+    let work = workdir("media-daemon");
+    let _guard = DirGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("a.txt"), b"daemon recovery media fixture").expect("source");
+    run_ok(&["init"], &vault);
+    run_ok(
+        &["backup", src.to_str().expect("utf8"), "--tag", "day1"],
+        &vault,
+    );
+    let child = Command::new(env!("CARGO_BIN_EXE_limniumd"))
+        .args([
+            "--vault",
+            vault.to_str().expect("utf8"),
+            "--source",
+            src.to_str().expect("utf8"),
+            "--rpo",
+            "3600",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn limniumd");
+    let mut daemon = ChildGuard(Some(child));
+    let socket = limnium_cli::ipc::socket_path(&vault);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon never accepted IPC"
+        );
+        if ipc::call(&vault, &Request::Ping).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let image = work.join("installer.img");
+    let image_bytes: Vec<u8> = (0..3000_u32).map(|i| (i % 233) as u8).collect();
+    std::fs::write(&image, &image_bytes).expect("image");
+    let target = work.join("target.img");
+    let kit = work.join("kit-volume");
+    std::fs::create_dir_all(&kit).expect("kit volume");
+    let bin = fake_bin_dir(&work);
+
+    // Daemon and direct plans agree byte-for-byte (deterministic plan id).
+    let direct_plan = json(&run_ok(
+        &[
+            "recovery",
+            "media",
+            "--image",
+            image.to_str().expect("utf8"),
+            "--device",
+            target.to_str().expect("utf8"),
+            "--kit-to",
+            kit.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+    ));
+    let daemon_plan = json(&run_ok(
+        &[
+            "--daemon",
+            "recovery",
+            "media",
+            "--image",
+            image.to_str().expect("utf8"),
+            "--device",
+            target.to_str().expect("utf8"),
+            "--kit-to",
+            kit.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+    ));
+    assert_eq!(direct_plan, daemon_plan);
+    let plan_id = daemon_plan["plan_id"].as_str().expect("plan id");
+
+    let refused = run_raw(
+        &[
+            "--daemon",
+            "recovery",
+            "media",
+            "--image",
+            image.to_str().expect("utf8"),
+            "--device",
+            target.to_str().expect("utf8"),
+            "--confirm",
+            "deadbeef",
+            "--json",
+        ],
+        &vault,
+    );
+    assert!(!refused.status.success(), "wrong confirmation must fail");
+    assert!(!target.exists());
+
+    let report = json(&run_ok(
+        &[
+            "--daemon",
+            "recovery",
+            "media",
+            "--image",
+            image.to_str().expect("utf8"),
+            "--device",
+            target.to_str().expect("utf8"),
+            "--kit-to",
+            kit.to_str().expect("utf8"),
+            "--confirm",
+            plan_id,
+            "--bin-dir",
+            bin.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+    ));
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["verified"], true, "{report}");
+    assert_eq!(report["bytes_written"], image_bytes.len() as u64);
+    assert!(
+        report["kit"]["latest_seq"]
+            .as_u64()
+            .is_some_and(|seq| seq >= 1),
+        "{report}"
+    );
+    assert_eq!(std::fs::read(&target).expect("target"), image_bytes);
+    let kit_dir = std::fs::canonicalize(&kit)
+        .expect("canonical kit")
+        .join("limnium-recovery");
+    assert!(kit_dir.join("SHA256SUMS").is_file());
+
+    let _ = ipc::call(&vault, &Request::Shutdown);
+    if let Some(mut child) = daemon.take() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while socket.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = child.wait();
+    }
+}

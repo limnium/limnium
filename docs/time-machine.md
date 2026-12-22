@@ -17,7 +17,7 @@ it. The actionable parity checklist is at the end.
 | Compare versions / preview | Time Machine per-file preview | `limnium diff`, `limnium versions --history`, `limnium space diff`, content search with `--content` |
 | Backup exclusions | Options → Exclude from backup (path patterns) | global + per-source path/glob patterns and inclusive min/max file sizes (`limnium schedule --exclude*`, `limnium backup --exclude*`, daemon IPC, Settings → Exclusions); skipped files reported per snapshot |
 | Verification | not user-visible; relies on filesystem checks | BLAKE3 drop/frame audits (`limnium verify`, `--frames`, scrub modes), restore fire drills (`limnium drill`), Reed-Solomon parity repair (`limnium parity`, `limnium repair`) |
-| Bootable recovery / Migration Assistant | macOS Recovery + Migration Assistant | `limnium recovery plan`, `limnium recovery bundle --to <dir>` (self-contained kit: binaries, runbook, plan, `SHA256SUMS`, `restore.sh`, `restore.ps1`), `limnium recovery verify <kit>` |
+| Bootable recovery / Migration Assistant | macOS Recovery + Migration Assistant | `limnium recovery plan`, `limnium recovery bundle --to <dir>` (self-contained kit: binaries, runbook, plan, `SHA256SUMS`, `restore.sh`, `restore.ps1`), `limnium recovery verify <kit>`, `limnium recovery media --image <installer> --device <disk\|file> [--kit-to <dir>]` (plan → exact-id confirm → write → SHA-256 read-back verify of a user-supplied OS installer image to a Unix block device or regular image file, optional kit under `<kit-to>/limnium-recovery`; CLI, daemon IPC, Settings card) |
 | Default "set and forget" setup | settings toggle for disks and schedule | `limnium setup --local` preset: local vault, common sources (Documents/Desktop/Pictures when present, or `--source`), 1-hour RPO, GFS retention defaults, health notifications |
 | Encryption | FileVault / encrypted backup disk | client-side vault encryption (X25519 envelopes, X25519/Ed25519 identities) with offline identity recovery; encrypted kit runbook never ships key material |
 | Deduplication across machines | per-disk hard links | flat content-addressed vault with cross-host dedup (#7), consolidation (#28), and tiering to object storage |
@@ -212,6 +212,8 @@ and GPUI app:
 limnium recovery plan [--json]
 limnium recovery bundle --to /Volumes/RECOVERY-KIT [--bin-dir DIR] [--force] [--json]
 limnium recovery verify /Volumes/RECOVERY-KIT
+limnium recovery media --image os-installer.img --device /dev/rdiskN \
+  [--kit-to /Volumes/RECOVERY-KIT] [--confirm <plan_id>] [--no-verify] [--bin-dir DIR] [--json]
 ```
 
 - `recovery plan` derives from vault state (read-only, no vault writer
@@ -234,6 +236,46 @@ limnium recovery verify /Volumes/RECOVERY-KIT
   brings it up to latest without re-copying unchanged files.
 - `recovery verify` checks required files, every `SHA256SUMS` digest,
   and `recovery.json`, exiting non-zero on tamper or missing files.
+- `recovery media` writes a bootable recovery medium from a
+  **user-supplied OS installer image** (Limnium does not ship an OS;
+  the image must be a non-empty regular file). It is a safe
+  plan → confirm → write → verify flow shared by the CLI, daemon IPC
+  (`RecoveryMediaPlan` / `RecoveryMediaWrite`) and the desktop app's
+  Settings → **Bootable recovery media** card:
+  - **Plan** (no `--confirm`): read-only. Hashes the image (streamed
+    SHA-256 + byte length), canonicalizes the target, classifies it as
+    a regular `file` or a Unix `block-device`, checks capacity
+    (existing file size / seek-to-end; refused when the image does not
+    fit), validates the optional kit directory's writability, and
+    derives a deterministic `plan_id` (SHA-256 over the canonical
+    target path, canonical image path, image bytes, image SHA-256, and
+    optional canonical kit directory). It prints the plan (text or
+    `--json`), warnings (overwrite notice, kit destination), and the
+    hint `re-run with --confirm <plan_id> to write`. Nothing is
+    written.
+  - **Write** (`--confirm <plan_id>`): the plan is recomputed; a
+    missing or mismatched plan id is refused before the target is
+    opened. Regular-file targets are created/truncated. Unix block
+    devices (e.g. `/dev/rdiskN` on macOS, `/dev/sdX` on Linux) are
+    opened read+write with `O_EXCL` — fails `EBUSY` with an
+    unmount-first message when mounted or in use. The target's existing
+    contents are overwritten. The image streams in bounded chunks,
+    `sync_all` runs, and the written bytes are read back from offset 0
+    and compared against the image SHA-256 (`--no-verify` skips the
+    read-back with an explicit warning). Verification or optional-kit
+    failures after the write report `ok: false` with a warning stating
+    the image bytes were already written.
+  - **Optional kit** (`--kit-to <mounted-volume-dir>`): after the image
+    write, the deterministic recovery kit is written to
+    `<kit-to>/limnium-recovery` (safe-refresh semantics; `--bin-dir`
+    supplies `limnium`/`limniumd`) and verified with the same checks as
+    `recovery verify`. Vault and kit-binary prerequisites are validated
+    before the destructive image write.
+  - **Platforms:** regular-file image targets work everywhere. Raw
+    block-device writing is Unix-only; on Windows write an image file
+    or use the OS's own imaging media. OS installer images are
+    user-supplied. `limnium --daemon recovery media …` drives the same
+    plan/write over daemon IPC.
 
 ## Local-only default setup
 
@@ -265,6 +307,15 @@ limnium setup --local [--source DIR ...] [--home DIR] [--rpo 1h] [--webhook http
       CLI `find`/`versions`/`ls`/`diff`, and the read-only WebDAV bridge.
 - [x] Bootable recovery plan, self-contained bundle, checksum
       verification, and cross-platform restore scripts.
+- [x] Bootable recovery media writer: `limnium recovery media` (also
+      over `--daemon`), daemon IPC (`RecoveryMediaPlan` /
+      `RecoveryMediaWrite`), and the Settings → **Bootable recovery
+      media** card plan a user-supplied OS installer image (read-only,
+      deterministic plan id), require typing that exact plan id, write
+      to a Unix block device (exclusive `O_EXCL` open after unmount) or
+      a regular image file, read the bytes back to verify the SHA-256,
+      and optionally write + verify the recovery kit under
+      `<kit-to>/limnium-recovery`.
 - [x] Local-only default setup preset with RPO/retention defaults and
       health notifications.
 - [x] Backup exclusions (paths, globs, inclusive size bounds) applied to
@@ -282,6 +333,4 @@ limnium setup --local [--source DIR ...] [--home DIR] [--rpo 1h] [--webhook http
       WebDAV bridge stays the fallback.
 - [ ] Residual: signed/notarized Finder verification and app-side
       `NSFileProviderDomain` registration remain owner-secret-gated
-      (the Spotlight import extension ships metadata-only); no in-app
-      bootable media writer
-      (recovery kit + OS installer media is the documented flow).
+      (the Spotlight import extension ships metadata-only).

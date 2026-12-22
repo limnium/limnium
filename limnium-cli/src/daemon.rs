@@ -1745,6 +1745,65 @@ fn handle_ai_organize_undo_request(shared: &Arc<Mutex<Shared>>, request: &Reques
     }
 }
 
+fn handle_recovery_media_plan_request(request: &Request) -> Reply {
+    let Request::RecoveryMediaPlan {
+        image,
+        device,
+        kit_to,
+    } = request
+    else {
+        return Reply::err("internal: not a recovery media plan request");
+    };
+    match limnium_core::recovery_media::recovery_media_plan(
+        Path::new(image),
+        Path::new(device),
+        kit_to.as_deref().map(Path::new),
+    ) {
+        Ok(plan) => match serde_json::to_value(&plan) {
+            Ok(value) => Reply::ok(value),
+            Err(error) => Reply::err(error.to_string()),
+        },
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
+fn handle_recovery_media_write_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
+    let Request::RecoveryMediaWrite {
+        image,
+        device,
+        kit_to,
+        confirm,
+        verify,
+        bin_dir,
+    } = request
+    else {
+        return Reply::err("internal: not a recovery media write request");
+    };
+    let vault_dir = match shared_vault_dir(shared) {
+        Ok(dir) => dir,
+        Err(reply) => return reply,
+    };
+    let options = limnium_core::recovery_media::RecoveryMediaWriteOptions {
+        verify: *verify,
+        bin_dir: bin_dir.as_ref().map(PathBuf::from),
+        vault_dir: Some(vault_dir),
+    };
+    match limnium_core::recovery_media::recovery_media_write(
+        Path::new(image),
+        Path::new(device),
+        kit_to.as_deref().map(Path::new),
+        confirm,
+        &options,
+        None,
+    ) {
+        Ok(report) => match serde_json::to_value(&report) {
+            Ok(value) => Reply::ok(value),
+            Err(error) => Reply::err(error.to_string()),
+        },
+        Err(error) => Reply::err(error.to_string()),
+    }
+}
+
 #[allow(clippy::too_many_lines)] // single IPC dispatcher over every Request
 fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
     match request {
@@ -2067,6 +2126,8 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
         Request::AiOrganizePlan { .. } => handle_ai_organize_plan_request(shared, request),
         Request::AiOrganizeApply { .. } => handle_ai_organize_apply_request(shared, request),
         Request::AiOrganizeUndo { .. } => handle_ai_organize_undo_request(shared, request),
+        Request::RecoveryMediaPlan { .. } => handle_recovery_media_plan_request(request),
+        Request::RecoveryMediaWrite { .. } => handle_recovery_media_write_request(shared, request),
         Request::Shutdown => handle_shutdown_request(shared),
     }
 }
@@ -6320,6 +6381,70 @@ mod tests {
         });
         assert!(!ok, "closure returns Cancelled");
         assert!(ran, "tiny floor lets the snapshot closure run");
+
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_media_plan_and_write_handlers_roundtrip() {
+        let dir = temp_dir("recovery-media");
+        let vault_dir = dir.join("vault");
+        std::fs::create_dir_all(&vault_dir).expect("vault dir");
+        let shared = test_shared(&vault_dir);
+        let image = dir.join("installer.img");
+        let bytes = b"ipc recovery media bytes".repeat(32);
+        std::fs::write(&image, &bytes).expect("image");
+        let target = dir.join("target.img");
+        let plan_reply = handle_request(
+            &Request::RecoveryMediaPlan {
+                image: image.display().to_string(),
+                device: target.display().to_string(),
+                kit_to: None,
+            },
+            &shared,
+        );
+        assert!(plan_reply.ok, "{plan_reply:?}");
+        let plan = plan_reply.result.expect("plan result");
+        let plan_id = plan["plan_id"].as_str().expect("plan id").to_string();
+        assert_eq!(plan["image_bytes"], bytes.len() as u64);
+        assert!(
+            !target.exists(),
+            "planning must never create or touch the target"
+        );
+
+        let wrong = handle_request(
+            &Request::RecoveryMediaWrite {
+                image: image.display().to_string(),
+                device: target.display().to_string(),
+                kit_to: None,
+                confirm: "0000".to_string(),
+                verify: true,
+                bin_dir: None,
+            },
+            &shared,
+        );
+        assert!(!wrong.ok, "wrong plan id must be refused: {wrong:?}");
+        assert!(!target.exists());
+
+        let write_reply = handle_request(
+            &Request::RecoveryMediaWrite {
+                image: image.display().to_string(),
+                device: target.display().to_string(),
+                kit_to: None,
+                confirm: plan_id.clone(),
+                verify: true,
+                bin_dir: None,
+            },
+            &shared,
+        );
+        assert!(write_reply.ok, "{write_reply:?}");
+        let report = write_reply.result.expect("report result");
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["verified"], true, "{report}");
+        assert_eq!(report["bytes_written"], bytes.len() as u64);
+        assert_eq!(report["plan"]["plan_id"], plan_id.as_str());
+        assert_eq!(std::fs::read(&target).expect("target"), bytes);
 
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);
