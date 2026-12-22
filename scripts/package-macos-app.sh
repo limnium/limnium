@@ -26,6 +26,11 @@
 #                                               packaging/macos/keychain/LimniumKeychain.m
 #   Contents/Frameworks/LimniumPrivilege.dylib  Authorization Services shim compiled from
 #                                               packaging/macos/privilege/LimniumPrivilege.m
+#   Contents/Frameworks/LimniumFileProviderDomain.dylib
+#                                               File Provider domain registration shim
+#                                               (NSFileProviderManager addDomain/removeDomain/
+#                                               getDomains) compiled from
+#                                               packaging/macos/fileprovider/LimniumFileProviderDomain.m
 #   Contents/PlugIns/LimniumFileProvider.appex  read-only Finder File Provider
 #                                               extension (NSFileProviderReplicatedExtension)
 #                                               compiled from
@@ -192,6 +197,7 @@ FILEPROVIDER_SOURCES=(
     "${FILEPROVIDER_DIR}/LimniumFileProviderIPC.m"
     "${FILEPROVIDER_DIR}/LimniumFileProviderItem.m"
 )
+FILE_PROVIDER_DOMAIN_SHIM="${FILEPROVIDER_DIR}/LimniumFileProviderDomain.m"
 SPOTLIGHT_DIR="${REPO_ROOT}/packaging/macos/spotlight"
 SPOTLIGHT_PLIST_TEMPLATE="${SPOTLIGHT_DIR}/Info.plist.in"
 SPOTLIGHT_ENTITLEMENTS="${SPOTLIGHT_DIR}/LimniumSpotlight.entitlements"
@@ -202,7 +208,7 @@ SPOTLIGHT_SOURCES=(
 
 for required in "${TEMPLATE}" "${ICON}" "${PRIVACY}" "${ENTITLEMENTS}" \
     "${FILEPROVIDER_PLIST_TEMPLATE}" "${FILEPROVIDER_ENTITLEMENTS}" \
-    "${FILEPROVIDER_SOURCES[@]}" \
+    "${FILEPROVIDER_SOURCES[@]}" "${FILE_PROVIDER_DOMAIN_SHIM}" \
     "${SPOTLIGHT_PLIST_TEMPLATE}" "${SPOTLIGHT_ENTITLEMENTS}" \
     "${SPOTLIGHT_SOURCES[@]}"; do
     if [[ ! -f "${required}" ]]; then
@@ -635,6 +641,41 @@ build_privilege_shim() {
 }
 
 build_privilege_shim "${APP}"
+
+# Compile the File Provider domain registration shim (NSFileProviderManager
+# addDomain/removeDomain/getDomains) and embed it in Contents/Frameworks.
+# Loaded at runtime with dlopen() by limnium-app/src/file_provider_domain.rs;
+# dev builds keep working without it (Settings → Finder integration reports
+# unavailable).
+build_file_provider_domain_shim() {
+    local app="$1"
+    app="$(cd "${app}" && pwd)"
+    local src="${FILE_PROVIDER_DOMAIN_SHIM}"
+    local dest="${app}/Contents/Frameworks/LimniumFileProviderDomain.dylib"
+    if [[ ! -f "${src}" ]]; then
+        echo "error: missing File Provider domain shim source: ${src}" >&2
+        exit 1
+    fi
+    if ! command -v "${XCODE_BIN:-xcrun}" >/dev/null 2>&1; then
+        echo "error: ${XCODE_BIN:-xcrun} is required to compile the File Provider domain shim (${src}); install the Xcode command line tools" >&2
+        exit 1
+    fi
+    mkdir -p "${app}/Contents/Frameworks"
+    echo "=== Compiling File Provider domain shim (${SHIM_ARCH_FLAGS[*]}) ==="
+    "${XCODE_BIN:-xcrun}" --sdk macosx clang -fobjc-arc -dynamiclib -Wall \
+        "${SHIM_ARCH_FLAGS[@]}" \
+        -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET}" \
+        -framework Foundation -framework FileProvider \
+        -install_name "@rpath/LimniumFileProviderDomain.dylib" \
+        "-Wl,-rpath,@loader_path" \
+        "-Wl,-rpath,@executable_path/../Frameworks" \
+        -o "${dest}" "${src}"
+    chmod 0755 "${dest}"
+    echo "  $(lipo -archs "${dest}")  Frameworks/LimniumFileProviderDomain.dylib"
+}
+
+build_file_provider_domain_shim "${APP}"
+
 # Compile the read-only Finder File Provider extension
 # (NSFileProviderReplicatedExtension) as a non-UI appex under
 # Contents/PlugIns. No Xcode project is needed: clang links the
@@ -819,7 +860,7 @@ elif [[ -n "${SIGN_IDENTITY}" ]]; then
 else
     echo "=== Ad-hoc codesigning (Hardened Runtime; no Developer ID identity) ==="
     SIGN_ENTITLEMENTS="${ENTITLEMENTS}"
-    if [[ -n "${SPARKLE_FRAMEWORK}" || -f "${APP}/Contents/Frameworks/LimniumNotify.dylib" || -f "${APP}/Contents/Frameworks/LimniumStatus.dylib" || -f "${APP}/Contents/Frameworks/LimniumQuickLook.dylib" || -f "${APP}/Contents/Frameworks/LimniumTrash.dylib" || -f "${APP}/Contents/Frameworks/LimniumKeychain.dylib" || -f "${APP}/Contents/Frameworks/LimniumPrivilege.dylib" ]]; then
+    if [[ -n "${SPARKLE_FRAMEWORK}" || -f "${APP}/Contents/Frameworks/LimniumNotify.dylib" || -f "${APP}/Contents/Frameworks/LimniumStatus.dylib" || -f "${APP}/Contents/Frameworks/LimniumQuickLook.dylib" || -f "${APP}/Contents/Frameworks/LimniumTrash.dylib" || -f "${APP}/Contents/Frameworks/LimniumKeychain.dylib" || -f "${APP}/Contents/Frameworks/LimniumPrivilege.dylib" || -f "${APP}/Contents/Frameworks/LimniumFileProviderDomain.dylib" ]]; then
         # Ad-hoc signatures carry no Team ID, so dyld's library validation
         # rejects loading the in-bundle shims/framework into the hardened
         # process ("mapping process and mapped file have different Team

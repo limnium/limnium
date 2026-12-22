@@ -70,6 +70,14 @@ jobs:
             packaging/macos/fileprovider/LimniumFileProviderItem.m
           plutil -lint packaging/macos/fileprovider/Info.plist.in
           plutil -lint packaging/macos/fileprovider/LimniumFileProvider.entitlements
+      - name: Compile File Provider domain shim (unsigned check)
+        run: |
+          xcrun --sdk macosx clang -fobjc-arc -dynamiclib -Wall \
+            -mmacosx-version-min=14.0 \
+            -framework Foundation -framework FileProvider \
+            -install_name @rpath/LimniumFileProviderDomain.dylib \
+            -o "${RUNNER_TEMP}/LimniumFileProviderDomain.dylib" \
+            packaging/macos/fileprovider/LimniumFileProviderDomain.m
       - name: Compile Spotlight import extension (unsigned check)
         run: |
           xcrun --sdk macosx clang -fobjc-arc -Wall \

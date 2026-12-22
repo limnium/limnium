@@ -210,6 +210,8 @@ pub struct LimniumApp {
     diag_attempted: bool,
     /// Settings → Background protection: cached daemon service state.
     service_status: Option<crate::service_ui::ServiceStatus>,
+    /// Settings → Finder integration: cached File Provider domain status.
+    finder_status: Option<crate::file_provider_domain::DomainStatus>,
     /// Shell-level focus fallback so app shortcuts keep working even
     /// when the previously focused control disappears on navigation.
     root_focus: FocusHandle,
@@ -307,6 +309,14 @@ enum CleanupWhich {
     Space,
     Duplicates,
     Junk,
+}
+
+/// Tone class for the Settings → Finder integration status line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinderStatusTone {
+    Ok,
+    Muted,
+    Warn,
 }
 
 impl CleanupWhich {
@@ -415,6 +425,7 @@ impl LimniumApp {
             diag_panel: None,
             diag_attempted: false,
             service_status: None,
+            finder_status: None,
             root_focus,
             nav_focus,
             search_form: SearchForm::default(),
@@ -534,6 +545,9 @@ impl LimniumApp {
                     self.screen = screen;
                     self.restore_sheet = false;
                     self.palette_open = false;
+                    if screen == Screen::Settings {
+                        self.refresh_finder_status();
+                    }
                 }
                 crate::deeplink::DeepLink::Backup => {
                     let outcome = self.client.trigger_backup();
@@ -641,6 +655,9 @@ impl LimniumApp {
             crate::palette::PaletteAction::Screen(screen) => {
                 self.screen = *screen;
                 self.restore_sheet = false;
+                if *screen == Screen::Settings {
+                    self.refresh_finder_status();
+                }
             }
             crate::palette::PaletteAction::Backup => {
                 let outcome = self.client.trigger_backup();
@@ -1300,6 +1317,9 @@ impl LimniumApp {
         if self.screen != screen {
             self.screen = screen;
             self.restore_sheet = false;
+            if screen == Screen::Settings {
+                self.refresh_finder_status();
+            }
             let nav_has_focus = self
                 .nav_focus
                 .iter()
@@ -11007,6 +11027,7 @@ impl LimniumApp {
         self.ensure_diagnostics_loaded();
         self.ensure_ai_config_loaded();
         self.ensure_service_status_loaded();
+        self.ensure_finder_status_loaded();
         let settings = self.client.settings();
         if !self.exclusions_loaded {
             self.exclusions_form = ExclusionsForm::from_schedule(
@@ -11049,6 +11070,7 @@ impl LimniumApp {
         )
         .child(self.settings_service_card(cx))
         .child(self.settings_startup_card(cx))
+        .child(self.settings_finder_card(cx))
         .child(
             div()
                 .flex()
@@ -13011,6 +13033,138 @@ impl LimniumApp {
             ))
     }
 
+    // ----- Settings: Finder integration (File Provider domain) ---------
+
+    /// Re-read the File Provider domain registration status.
+    fn refresh_finder_status(&mut self) {
+        self.finder_status = Some(crate::file_provider_domain::status());
+    }
+
+    /// Load the cached Finder integration status once per Settings open.
+    fn ensure_finder_status_loaded(&mut self) {
+        if self.finder_status.is_none() {
+            self.refresh_finder_status();
+        }
+    }
+
+    /// Pure presentation helper for Settings → Finder integration: the
+    /// status line's tone class (mapped to a theme color in the card) and
+    /// one-line text.
+    fn finder_status_presentation(
+        status: &crate::file_provider_domain::DomainStatus,
+    ) -> (FinderStatusTone, String) {
+        use crate::file_provider_domain::DomainStatus;
+        let tone = match status {
+            DomainStatus::Registered => FinderStatusTone::Ok,
+            DomainStatus::NotRegistered => FinderStatusTone::Muted,
+            DomainStatus::Unavailable(_) | DomainStatus::Failed(_) => FinderStatusTone::Warn,
+        };
+        (tone, status.summary())
+    }
+
+    /// Register the `com.limnium.Limnium.FileProvider` domain so Finder can
+    /// show Limnium snapshots through the embedded File Provider extension.
+    fn enable_finder_browsing(&mut self, cx: &mut Context<Self>) {
+        match crate::file_provider_domain::add_domain() {
+            Ok(()) => {
+                self.toast = Some(
+                    "Finder browsing enabled — the Limnium snapshots File Provider domain is registered"
+                        .into(),
+                );
+            }
+            Err(error) => {
+                self.toast = Some(format!("Enable Finder browsing failed: {error}").into());
+            }
+        }
+        self.refresh_finder_status();
+        cx.notify();
+    }
+
+    /// Unregister the Limnium File Provider domain (the `WebDAV` fallback and
+    /// the embedded extension stay in place).
+    fn disable_finder_browsing(&mut self, cx: &mut Context<Self>) {
+        match crate::file_provider_domain::remove_domain() {
+            Ok(()) => {
+                self.toast = Some("Finder browsing disabled — domain removed".into());
+            }
+            Err(error) => {
+                self.toast = Some(format!("Disable Finder browsing failed: {error}").into());
+            }
+        }
+        self.refresh_finder_status();
+        cx.notify();
+    }
+
+    /// Settings → Finder integration: register/unregister the read-only
+    /// File Provider domain and show its current registration status.
+    fn settings_finder_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let status = self
+            .finder_status
+            .clone()
+            .unwrap_or_else(crate::file_provider_domain::status);
+        let (tone, state_line) = Self::finder_status_presentation(&status);
+        let tone = match tone {
+            FinderStatusTone::Ok => theme::ok(),
+            FinderStatusTone::Muted => theme::fg_muted(),
+            FinderStatusTone::Warn => theme::warn(),
+        };
+        let card = Self::panel("Finder integration")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(dot(tone, 8.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::fg())
+                            .child(state_line),
+                    ),
+            )
+            .child(Self::hint(
+                "The read-only File Provider extension ships in the app bundle. Enabling \
+                 registers the com.limnium.Limnium.FileProvider domain so Finder can show \
+                 Limnium snapshots; Finder visibility requires a signed, notarized build. \
+                 The WebDAV fallback (limnium serve --webdav) stays available."
+                    .to_string(),
+            ));
+        let row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Self::button(
+                cx,
+                "finder-enable",
+                "Enable Finder browsing",
+                theme::accent(),
+                theme::bg(),
+                |this, _, _, cx| this.enable_finder_browsing(cx),
+            ))
+            .child(Self::button(
+                cx,
+                "finder-disable",
+                "Disable Finder browsing",
+                theme::muted(),
+                theme::fg(),
+                |this, _, _, cx| this.disable_finder_browsing(cx),
+            ))
+            .child(Self::button(
+                cx,
+                "finder-refresh",
+                "Refresh",
+                theme::muted(),
+                theme::fg(),
+                |this, _, _, cx| {
+                    this.refresh_finder_status();
+                    cx.notify();
+                },
+            ));
+        card.child(row)
+    }
+
     /// Settings → About Limnium (#163): version, license, and links.
     fn settings_about_card(cx: &mut Context<Self>) -> Div {
         let version = env!("CARGO_PKG_VERSION");
@@ -14936,6 +15090,26 @@ mod tests {
             .collect();
         assert_eq!(glyphs.len(), Screen::ALL.len());
         assert!(glyphs.contains(&"shield"));
+    }
+
+    #[test]
+    fn finder_status_presentation_maps_each_state() {
+        use crate::file_provider_domain::DomainStatus;
+        let (tone, line) = LimniumApp::finder_status_presentation(&DomainStatus::Registered);
+        assert_eq!(tone, FinderStatusTone::Ok);
+        assert!(line.contains("Finder browsing enabled"));
+        let (tone, line) = LimniumApp::finder_status_presentation(&DomainStatus::NotRegistered);
+        assert_eq!(tone, FinderStatusTone::Muted);
+        assert!(line.contains("not enabled"));
+        let (tone, line) = LimniumApp::finder_status_presentation(&DomainStatus::Unavailable(
+            "no shim".to_string(),
+        ));
+        assert_eq!(tone, FinderStatusTone::Warn);
+        assert!(line.contains("no shim"));
+        let (tone, line) =
+            LimniumApp::finder_status_presentation(&DomainStatus::Failed("boom".to_string()));
+        assert_eq!(tone, FinderStatusTone::Warn);
+        assert!(line.contains("boom"));
     }
 }
 
