@@ -49,10 +49,14 @@ Windows has no FUSE build — use `serve --webdav`. See
   compiled by `scripts/package-macos-app.sh` from the Objective-C sources
   under `packaging/macos/fileprovider/` (Apple SDK + clang, no Xcode
   project). It exposes the read-only `snapshots/<seq>/`, `latest/` and
-  `versions/` containers backed by local daemon IPC. The WebDAV bridge
-  remains the required non-extension deliverable and fallback; signed/
-  notarized Finder verification and app-side `NSFileProviderDomain`
-  registration are owner-secret-gated follow-ups (see
+  `versions/` containers backed by local daemon IPC. App-side
+  `NSFileProviderDomain` registration ships in the app via Settings →
+  Finder integration (`Contents/Frameworks/LimniumFileProviderDomain.dylib`,
+  compiled from
+  `packaging/macos/fileprovider/LimniumFileProviderDomain.m`). The WebDAV
+  bridge remains the required non-extension deliverable and fallback;
+  signed/notarized Finder verification remains the owner-secret-gated
+  follow-up (see
   [design/app-ux.md](design/app-ux.md) §6.7).
 
 ## Quickstart
@@ -292,7 +296,7 @@ Evaluated setups and their status:
 | NAS/local share mounted as a filesystem | **Supported via OS mount** | Put the vault directory on the mounted share; slab/snapshot files are ordinary immutable files and `file:` locators read them. Advisory single-writer locking (`limnium.lock` / `vault.lock`) depends on the share honoring POSIX/Windows advisory locks; SMB/NFS lock semantics vary, so run one writer (daemon) per share and avoid concurrent writers across hosts. Not covered by an automated SMB/NFS test harness in this repo. |
 | SMB provider transport | **Supported + tested** | Pure-Rust SMB2/3 client over the `smb2` crate (named-account NTLM, signed sessions by default, optional SMB3 encryption, no C/FFI, no subprocess `smbclient`, no OS mount, MSRV 1.85); see [`providers.md`](providers.md#smb-provider-wave-19). |
 | SFTP/SSH target | **Supported + tested** | Shipped pure-Rust SSH-2 + SFTP v3 provider client (no subprocess `ssh`/`sftp` shim, no C/asm, MSRV 1.85); see [`providers.md`](providers.md#sftp-provider-105). |
-| macOS File Provider native extension | **Shipped (unsigned validation)** | Embedded read-only `NSFileProviderReplicatedExtension` appex (#161), compiled by `scripts/package-macos-app.sh`, validated by `release-preflight.sh` and `Limnium --self-test`; see the File Provider section above. Signed/notarized Finder verification and app-side `NSFileProviderDomain` registration are owner-secret-gated follow-ups. |
+| macOS File Provider native extension | **Shipped (unsigned validation)** | Embedded read-only `NSFileProviderReplicatedExtension` appex (#161), compiled by `scripts/package-macos-app.sh`, validated by `release-preflight.sh` and `Limnium --self-test`; app-side `NSFileProviderDomain` registration ships via Settings → Finder integration (`Contents/Frameworks/LimniumFileProviderDomain.dylib`); see the File Provider section above. Signed/notarized Finder verification remains the owner-secret-gated follow-up. |
 
 ## Tests
 

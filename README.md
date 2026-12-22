@@ -136,7 +136,8 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
   **Quick Look** preview on live-disk rows and live duplicate members
   through the embedded `LimniumQuickLook.dylib` shim (dev builds and
   non-macOS builds toast `Quick Look unavailable`; Finder time-travel
-  browsing for snapshots ships as the read-only File Provider appex, and
+  browsing for snapshots ships as the read-only File Provider appex with
+  app-side domain registration via Settings → Finder integration, and
   `.lim` snapshot manifests get metadata-only Spotlight indexing — the
   read-only WebDAV bridge remains the fallback). Safe-cleanup moves use the OS-native
   Trash when available:

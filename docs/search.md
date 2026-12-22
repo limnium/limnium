@@ -261,6 +261,7 @@ LaunchServices-registered. (Live-disk and live duplicate rows
 in the app do get macOS Quick Look preview through the audited
 `LimniumQuickLook.dylib` `QLPreviewView` shim — see
 [design/app-ux.md](design/app-ux.md) §6.7 — which previews live files, not
-snapshot paths.) Signed/notarized Finder and Spotlight verification and
-app-side `NSFileProviderDomain` registration remain owner-secret-gated
-follow-ups.
+snapshot paths.) App-side `NSFileProviderDomain` registration ships in
+the app via Settings → Finder integration
+(`LimniumFileProviderDomain.dylib`); signed/notarized Finder and
+Spotlight verification remain owner-secret-gated follow-ups.

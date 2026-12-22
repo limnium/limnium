@@ -4,13 +4,16 @@
 //!
 //! The macOS build audits the `Limnium.app` bundle (Info.plist,
 //! resources, Sparkle, notification, menu-bar, Quick Look, Trash,
-//! keychain shims, the privilege shim, and the embedded File
-//! Provider and Spotlight import extensions). Other platforms check
-//! the `limnium` and `limniumd` helpers next to the executable.
+//! keychain shims, the privilege shim, the File Provider domain shim,
+//! and the embedded File Provider and Spotlight import extensions). Other
+//! platforms check the `limnium` and `limniumd` helpers next to the
+//! executable.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "macos")]
+use crate::file_provider_domain::SHIM_FILE as FILE_PROVIDER_DOMAIN_SHIM_FILE;
 #[cfg(target_os = "macos")]
 use crate::notify::NOTIFY_SHIM_FILE;
 #[cfg(target_os = "macos")]
@@ -127,6 +130,7 @@ fn check_bundle(contents: &Path, failures: &mut Vec<String>) {
     check_trash_shim(contents, failures);
     check_keychain_shim(contents, failures);
     check_privilege_shim(contents, failures);
+    check_file_provider_domain_shim(contents, failures);
     check_file_provider(contents, failures);
     check_spotlight(contents, failures);
 }
@@ -212,6 +216,22 @@ fn check_privilege_shim(contents: &Path, failures: &mut Vec<String>) {
     } else {
         failures.push(format!(
             "missing or empty Contents/Frameworks/{PRIVILEGE_SHIM_FILE}"
+        ));
+    }
+}
+
+/// The packaged app always embeds the File Provider domain registration
+/// shim used by Settings → Finder integration (#161).
+#[cfg(target_os = "macos")]
+fn check_file_provider_domain_shim(contents: &Path, failures: &mut Vec<String>) {
+    let shim = contents
+        .join("Frameworks")
+        .join(FILE_PROVIDER_DOMAIN_SHIM_FILE);
+    if shim.is_file() && std::fs::metadata(&shim).is_ok_and(|meta| meta.len() > 0) {
+        println!("ok: Frameworks/{FILE_PROVIDER_DOMAIN_SHIM_FILE}");
+    } else {
+        failures.push(format!(
+            "missing or empty Contents/Frameworks/{FILE_PROVIDER_DOMAIN_SHIM_FILE}"
         ));
     }
 }
@@ -675,6 +695,38 @@ mod tests {
         super::check_keychain_shim(&dir, &mut failures);
         assert!(failures.is_empty(), "non-empty shim passes: {failures:?}");
         std::fs::remove_dir_all(&dir).expect("cleanup test dir");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn file_provider_domain_shim_check_requires_a_nonempty_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-selftest-fileprovider-domain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        let frameworks = dir.join("Frameworks");
+        std::fs::create_dir_all(&frameworks).expect("test frameworks dir");
+
+        let mut failures = Vec::new();
+        super::check_file_provider_domain_shim(&dir, &mut failures);
+        assert_eq!(failures.len(), 1, "missing shim fails: {failures:?}");
+        assert!(
+            failures[0].contains("LimniumFileProviderDomain.dylib"),
+            "missing shim is named: {failures:?}"
+        );
+
+        std::fs::write(
+            frameworks.join(super::FILE_PROVIDER_DOMAIN_SHIM_FILE),
+            b"stub",
+        )
+        .expect("stub shim");
+        let mut failures = Vec::new();
+        super::check_file_provider_domain_shim(&dir, &mut failures);
+        assert!(failures.is_empty(), "non-empty shim passes: {failures:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "macos")]
