@@ -26,6 +26,7 @@
 //!   evaluation. `plan` never mutates the vault.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -454,6 +455,10 @@ pub struct BandwidthPolicy {
     pub upload_kbps: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_kbps: Option<u64>,
+    /// Token-bucket capacity in bytes (`None` = one second of the
+    /// effective rate, matching `daemon.json` `limits.burst_bytes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_bytes: Option<u64>,
     #[serde(default)]
     pub windows: Vec<BandwidthWindow>,
 }
@@ -483,6 +488,7 @@ impl BandwidthPolicy {
         for (label, value) in [
             ("upload_kbps", self.upload_kbps),
             ("download_kbps", self.download_kbps),
+            ("burst_bytes", self.burst_bytes),
         ] {
             if value == Some(0) {
                 return Err(VaultError::Corrupt(format!(
@@ -1185,16 +1191,22 @@ impl Policy {
             },
             SectionExplanation {
                 section: "bandwidth".to_string(),
-                summary: format!(
-                    "upload_kbps={} · download_kbps={} · windows={}",
-                    self.bandwidth
-                        .upload_kbps
-                        .map_or_else(|| "unlimited".to_string(), |v| v.to_string()),
-                    self.bandwidth
-                        .download_kbps
-                        .map_or_else(|| "unlimited".to_string(), |v| v.to_string()),
-                    self.bandwidth.windows.len(),
-                ),
+                summary: {
+                    let mut summary = format!(
+                        "upload_kbps={} · download_kbps={}",
+                        self.bandwidth
+                            .upload_kbps
+                            .map_or_else(|| "unlimited".to_string(), |v| v.to_string()),
+                        self.bandwidth
+                            .download_kbps
+                            .map_or_else(|| "unlimited".to_string(), |v| v.to_string()),
+                    );
+                    if let Some(burst) = self.bandwidth.burst_bytes {
+                        let _ = write!(summary, " · burst_bytes={burst}");
+                    }
+                    let _ = write!(summary, " · windows={}", self.bandwidth.windows.len());
+                    summary
+                },
             },
             SectionExplanation {
                 section: "maintenance".to_string(),
@@ -2382,6 +2394,17 @@ pub fn migrate_from_vault(vault_dir: &Path) -> Result<PolicyMigration> {
             }
         }
         if let Some(limits) = daemon.limits {
+            if let Some(burst) = limits.burst_bytes {
+                if burst == 0 {
+                    report.warnings.push(
+                        "daemon.json: limits.burst_bytes is 0; ignored in migrated bandwidth \
+                         policy"
+                            .to_string(),
+                    );
+                } else {
+                    policy.bandwidth.burst_bytes = Some(burst);
+                }
+            }
             if !limits.is_unlimited() {
                 if let Some(upload) = limits.upload_bps {
                     policy.bandwidth.upload_kbps =
@@ -2424,13 +2447,6 @@ pub fn migrate_from_vault(vault_dir: &Path) -> Result<PolicyMigration> {
                         upload_kbps,
                         download_kbps,
                     });
-                }
-                if limits.burst_bytes.is_some() {
-                    report.warnings.push(
-                        "daemon.json: limits.burst_bytes is not represented in the policy \
-                         bandwidth section"
-                            .to_string(),
-                    );
                 }
             }
         }
@@ -2656,8 +2672,69 @@ mod tests {
         assert!(policy.validate().is_err());
 
         let mut policy = Policy::default();
+        policy.bandwidth.burst_bytes = Some(65_536);
+        policy.validate().expect("positive burst");
+        policy.bandwidth.burst_bytes = Some(0);
+        let error = policy.validate().expect_err("zero burst is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("bandwidth: burst_bytes must be > 0"),
+            "{error}"
+        );
+
+        let mut policy = Policy::default();
         policy.schedule.rpo_secs = 0;
         assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn bandwidth_burst_bytes_round_trips_and_explains() {
+        // Older policy JSON without the field still loads (burst unset).
+        let legacy = Policy::parse(r#"{"version":1,"bandwidth":{"upload_kbps":100}}"#)
+            .expect("legacy policy without burst_bytes");
+        assert_eq!(legacy.bandwidth.burst_bytes, None);
+
+        // Unset burst is omitted from the serialized document.
+        let default_json = Policy::default().to_json().expect("default json");
+        assert!(!default_json.contains("burst_bytes"), "{default_json}");
+
+        let mut policy = Policy::default();
+        policy.bandwidth.burst_bytes = Some(65_536);
+        policy.validate().expect("burst policy valid");
+        let json = policy.to_json().expect("json");
+        assert!(json.contains("\"burst_bytes\": 65536"), "{json}");
+        let parsed = Policy::parse(&json).expect("round trip");
+        assert_eq!(parsed.bandwidth.burst_bytes, Some(65_536));
+        assert_eq!(parsed, policy);
+
+        let sections = policy.explain_sections();
+        let bandwidth = sections
+            .iter()
+            .find(|section| section.section == "bandwidth")
+            .expect("bandwidth section");
+        assert!(
+            bandwidth.summary.contains("burst_bytes=65536"),
+            "{}",
+            bandwidth.summary
+        );
+
+        // Unset burst keeps the summary free of the burst field.
+        let sections = Policy::default().explain_sections();
+        let bandwidth = sections
+            .iter()
+            .find(|section| section.section == "bandwidth")
+            .expect("bandwidth section");
+        assert!(
+            !bandwidth.summary.contains("burst_bytes"),
+            "{}",
+            bandwidth.summary
+        );
+        assert!(
+            bandwidth.summary.contains("windows=0"),
+            "{}",
+            bandwidth.summary
+        );
     }
 
     #[test]
@@ -2732,6 +2809,7 @@ mod tests {
             "limits": {
                 "upload_bps": 500_000,
                 "download_bps": 250_000,
+                "burst_bytes": 65_536,
                 "pause_windows": [
                     { "start_minute": 1320, "end_minute": 360 }
                 ]
@@ -2747,11 +2825,60 @@ mod tests {
         assert_eq!(migration.policy.cloud_sync.endpoint.as_deref(), Some("b2"));
         assert_eq!(migration.policy.bandwidth.upload_kbps, Some(500));
         assert_eq!(migration.policy.bandwidth.download_kbps, Some(250));
+        assert_eq!(migration.policy.bandwidth.burst_bytes, Some(65_536));
+        assert!(
+            !migration
+                .report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("burst_bytes")),
+            "{:?}",
+            migration.report.warnings
+        );
         assert_eq!(migration.policy.bandwidth.windows.len(), 1);
         assert_eq!(migration.policy.bandwidth.windows[0].days, vec!["daily"]);
         assert_eq!(migration.policy.bandwidth.windows[0].start, "22:00");
         assert_eq!(migration.policy.bandwidth.windows[0].end, "06:00");
         migration.policy.validate().expect("migrated policy valid");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_maps_burst_bytes_even_without_rates_and_ignores_zero() {
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-policy-migrate-burst-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let daemon = serde_json::json!({ "limits": { "burst_bytes": 12_345 } });
+        std::fs::write(
+            dir.join(crate::anomaly::DAEMON_CONFIG_FILE),
+            serde_json::to_string_pretty(&daemon).expect("json"),
+        )
+        .expect("write daemon.json");
+        let migration = migrate_from_vault(&dir).expect("migrate");
+        assert_eq!(migration.policy.bandwidth.burst_bytes, Some(12_345));
+        assert_eq!(migration.policy.bandwidth.windows.len(), 0);
+        migration.policy.validate().expect("migrated policy valid");
+
+        let zero = serde_json::json!({ "limits": { "burst_bytes": 0 } });
+        std::fs::write(
+            dir.join(crate::anomaly::DAEMON_CONFIG_FILE),
+            serde_json::to_string_pretty(&zero).expect("json"),
+        )
+        .expect("write daemon.json");
+        let migration = migrate_from_vault(&dir).expect("migrate zero burst");
+        assert_eq!(migration.policy.bandwidth.burst_bytes, None);
+        assert!(
+            migration
+                .report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("limits.burst_bytes is 0")),
+            "{:?}",
+            migration.report.warnings
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

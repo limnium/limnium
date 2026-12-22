@@ -9,6 +9,7 @@ pub mod drill_ui;
 pub mod duplicates_ui;
 pub mod exclusions_ui;
 pub mod geometry;
+pub mod holds_ui;
 pub mod junk_ui;
 pub mod linux_notify;
 pub mod login_item;

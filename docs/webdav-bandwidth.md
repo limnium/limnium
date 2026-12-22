@@ -254,13 +254,17 @@ Flags override the corresponding config-file value; `--pause-window`
 
 `limnium policy apply` maps `policy.bandwidth` onto `daemon.json`
 `limits`: global `upload_kbps` / `download_kbps` become `upload_bps` /
-`download_bps` (×1000), and every `bandwidth.windows` entry becomes a
-limit window — UTC day scope from `days`, start/end minutes, and
+`download_bps` (×1000), `bandwidth.burst_bytes` maps verbatim to
+`burst_bytes` (bytes; an existing `daemon.json` value is preserved when
+the policy leaves it unset), and every `bandwidth.windows` entry becomes
+a limit window — UTC day scope from `days`, start/end minutes, and
 per-window `upload_kbps` / `download_kbps` → `upload_bps` /
 `download_bps` (×1000). A policy window with no rates is a pause window;
 a `daily` or all-seven-day window maps to the day-unscoped form so the
-written `daemon.json` keeps the legacy shape. `burst_bytes` already in
-`daemon.json` is preserved. See [`policy.md`](policy.md#bandwidth-windows).
+written `daemon.json` keeps the legacy shape. Legacy migration copies
+`daemon.json` `limits.burst_bytes` into `bandwidth.burst_bytes` (a `0`
+value is ignored with a warning). See
+[`policy.md`](policy.md#bandwidth-windows).
 
 ### IPC
 

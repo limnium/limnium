@@ -39,7 +39,7 @@ refuses).
 | `tiers` | `hot_days`, `warm_days`, `hot_slabs`, `cold_class`, `billable_horizons` | hot → warm → cold age schedule + billable horizons |
 | `placement` | `providers`, `topology`, `tier_providers`, `price_overrides` | provider placement/replication/redundancy + price book |
 | `cloud_sync` | `enabled`, `endpoint`, `token_ref`, `every_secs` | sync intent; `token_ref` is `env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT` |
-| `bandwidth` | `upload_kbps`, `download_kbps`, `windows[]` | caps and `HH:MM` UTC windows (`daily` / `mon`…`sun`); windows without rates pause, windows with `upload_kbps`/`download_kbps` override the rate while active (see [Bandwidth windows](#bandwidth-windows)) |
+| `bandwidth` | `upload_kbps`, `download_kbps`, `burst_bytes`, `windows[]` | caps, token-bucket `burst_bytes` (bytes; unset = one second of the rate), and `HH:MM` UTC windows (`daily` / `mon`…`sun`); windows without rates pause, windows with `upload_kbps`/`download_kbps` override the rate while active (see [Bandwidth windows](#bandwidth-windows)) |
 | `maintenance` | `scrub_every_days`, `scrub_mode`, `scrub_percent`, `audit_every_days`, `anomaly_every_days`, `restore_drill_every_days`, `health_check_every_secs` | audit/scrub/anomaly/drill cadence |
 | `alerting` | `on_snapshot_failure`, `on_anomaly`, `on_cost_cap`, `on_scrub_failure`, `min_severity`, `webhook_ref` | alerts; `webhook_ref` is a reference |
 | `guardrails` | `monthly_cost_cap_usd`, `restore_cost_approval_usd`, `max_retrieval_tier`, `min_free_space_bytes`, `dry_run_destructive`, `manifests_hot_only` | hard ceilings and safety defaults |
@@ -115,6 +115,13 @@ the same semantics for daemon/provider transfers, `serve`, and `agent`.
 Old `daemon.json` windows (`{"start_minute", "end_minute"}` only) load
 unchanged as daily pause windows.
 
+`bandwidth.burst_bytes` is the optional token-bucket capacity in bytes
+(validated `> 0`; `limnium policy explain` shows `burst_bytes=<n>` when
+set). Apply maps it verbatim onto `daemon.json` `limits.burst_bytes`;
+when the policy leaves it unset, an existing `limits.burst_bytes` value
+is preserved. Unset burst means one second of the effective rate
+(`RateLimitConfig::burst_for`).
+
 ## What-if projection
 
 `policy plan` / `policy explain` run a pure, deterministic simulation over
@@ -182,7 +189,7 @@ with a message to raise `--snapshot-interval`.
 
 | Legacy file | Policy fields |
 |---|---|
-| `daemon.json` | `sources`, `schedule.rpo_secs`, `schedule.power_policy`, `retention`, `encryption.signing_key` / `identity_key` (sets `encrypt` when an identity is present) |
+| `daemon.json` | `sources`, `schedule.rpo_secs`, `schedule.power_policy`, `retention`, `encryption.signing_key` / `identity_key` (sets `encrypt` when an identity is present), `bandwidth` (`limits.upload_bps` / `download_bps` → kbps, `limits.burst_bytes`, pause/override windows → UTC `bandwidth.windows` with day scope) |
 | `vault.toml` | `tiers.hot_days` / `warm_days` |
 | `tier.json` | `tiers.hot_slabs`, `tiers.cold_class`, `tiers.billable_horizons`, `guardrails.max_retrieval_tier` |
 | `cost.json` | `placement.price_overrides`, `placement.tier_providers` |
@@ -313,7 +320,7 @@ atomically (temp + fsync + rename) with best-effort rollback on failure:
 | Target | Mapping |
 |---|---|
 | `policy.json` | canonical policy document (`Policy::to_json`) |
-| `daemon.json` | `sources` (enabled policy sources; existing sources kept when the policy lists none), `rpo_secs`, `power_policy`, `retention` (existing legal holds are unioned, never dropped), `cloud_sync` (`endpoint` → provider id(s), `every_secs` → schedule cadence), `limits` (`bandwidth.upload_kbps` / `download_kbps` → bytes/s `*_bps`; every `bandwidth.windows` entry → UTC limit window with its day scope and per-window `upload_kbps` / `download_kbps` → `upload_bps` / `download_bps` ×1000; no rates = pause window; daily/all-seven-day windows serialize to the unscoped legacy form; existing `burst_bytes` preserved), `notifications` (`alerting.webhook_ref` resolved from `env:` / `file:` / `keychain:` into a webhook; existing webhooks kept when the reference is unset), `encryption.signing_key` / `identity_key` (when set) |
+| `daemon.json` | `sources` (enabled policy sources; existing sources kept when the policy lists none), `rpo_secs`, `power_policy`, `retention` (existing legal holds are unioned, never dropped), `cloud_sync` (`endpoint` → provider id(s), `every_secs` → schedule cadence), `limits` (`bandwidth.upload_kbps` / `download_kbps` → bytes/s `*_bps`; `bandwidth.burst_bytes` → `burst_bytes` when set, existing value preserved when unset; every `bandwidth.windows` entry → UTC limit window with its day scope and per-window `upload_kbps` / `download_kbps` → `upload_bps` / `download_bps` ×1000; no rates = pause window; daily/all-seven-day windows serialize to the unscoped legacy form), `notifications` (`alerting.webhook_ref` resolved from `env:` / `file:` / `keychain:` into a webhook; existing webhooks kept when the reference is unset), `encryption.signing_key` / `identity_key` (when set) |
 | `vault.toml` | `[tiers] hot_days`, `warm_days` (other vault fields preserved) |
 | `tier.json` | `hot_slabs`, `cold_class`, `billable_horizons`, `max_retrieval_tier` |
 | `cost.json` | `placement.tier_providers`, `placement.price_overrides` |
@@ -325,11 +332,10 @@ is backward compatible: a legacy-only vault never has its configs
 rewritten until the owner runs `policy apply` or writes `policy.json`.
 The legacy config has no place for a multi-provider cloud-sync list
 (`cloud_sync.endpoint` records one provider id and apply preserves the
-existing provider set) or for `limits.burst_bytes` (preserved across
-applies, never reset by the policy); those remain legacy-config state.
+existing provider set); that remains legacy-config state.
 Every `bandwidth.windows` attribute — day scope and per-window rate
-overrides — maps onto `daemon.json` `limits` with no dropped-window
-warning.
+overrides — and `bandwidth.burst_bytes` map onto `daemon.json` `limits`
+with no dropped-field warning.
 
 ## Daemon IPC
 
@@ -393,6 +399,10 @@ The GPUI app adds a **Policy** screen (`Screen::Policy`, sidebar key
 * the three-year what-if projection (stored bytes, final/average monthly
   cost, full restore cost, worst RTO, retention kept/pruned),
 * the last maintenance report's actions and status,
+* a **Legal holds** panel: current holds (`Request::Holds`), the latest
+  anomaly summary from the daemon status reply (`status.anomaly`), and
+  Pin/Release actions (`Request::HoldsSet`) with a dry-run preview
+  toggle; offline it shows unavailable and never fabricates holds,
 * **Apply policy…** (with an explicit confirmation step before
   `Request::PolicyApply`) and **Reload** (`Request::PolicyReload`).
 
@@ -407,6 +417,3 @@ The GPUI app adds a **Policy** screen (`Screen::Policy`, sidebar key
 * `min_free_space_bytes` is measured on the volume holding the vault
   directory at snapshot time; it is not a cost-model input and does not
   forecast disk fill.
-* `daemon.json` `limits.burst_bytes` remains legacy-config state: the
-  policy bandwidth section does not describe a burst size, and apply
-  preserves the existing value.

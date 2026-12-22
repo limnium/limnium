@@ -527,7 +527,9 @@ scanning with legal-hold pinning — with cadence state in
 on destructive actions, cost-cap enforcement, status/telemetry, and alert
 reporting (IPC `PolicyRun`, CLI `limnium --daemon policy run`). The GPUI
 app's **Policy** screen shows the resolved policy, guardrails, forecast,
-and maintenance results, with reload and confirmed apply actions. Details
+maintenance results, and a **Legal holds** panel (current holds, latest
+anomaly summary, pin/release with a dry-run toggle over `holds` /
+`holds-set`), with reload and confirmed apply actions. Details
 and policy examples (personal, 3-2-1, cold archive):
 [`docs/policy.md`](docs/policy.md).
 
@@ -771,8 +773,9 @@ The limiter is a shared token bucket: concurrent streams reserve fair
 waits, burst capacity defaults to one second of the rate, and UTC
 windows (wrapping past midnight) can pause transfers or, scoped to
 `days` (`mon`…`sun`), override the upload/download rate while active
-(`policy.json` `bandwidth.windows` maps every window — day scope and
-per-window rate overrides included — onto `daemon.json` `limits`).
+(`policy.json` `bandwidth.burst_bytes` and every `bandwidth.windows`
+entry — day scope and per-window rate overrides included — map onto
+`daemon.json` `limits`).
 Details, security boundary, the macOS File Provider extension and the
 NAS/SMB/WebDAV pairing evaluation: [`docs/webdav-bandwidth.md`](docs/webdav-bandwidth.md).
 

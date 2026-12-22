@@ -21,6 +21,7 @@ use crate::drill_ui::ReportFormat;
 use crate::duplicates_ui::{self, DuplicatesField, DuplicatesForm};
 use crate::exclusions_ui::{ExclusionField, ExclusionsForm};
 use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout, truncate_to_width};
+use crate::holds_ui;
 use crate::junk_ui::{self, JunkField, JunkForm};
 use crate::model::{
     expand_home, rpo_literal, AiConfigView, CleanupFlow, CloudSyncScheduleUpdate, Decisions,
@@ -287,6 +288,13 @@ pub struct LimniumApp {
     decisions: Decisions,
     /// Policy screen: confirmation step before applying the resolved policy.
     policy_confirm: bool,
+    /// Policy screen: legal holds panel state (#115).
+    holds_input: String,
+    holds_dry_run: bool,
+    holds_focus: FocusHandle,
+    holds_view: Option<holds_ui::HoldsView>,
+    holds_error: Option<String>,
+    holds_loaded: bool,
     toast: Option<SharedString>,
     /// ⌘K command palette overlay state (#163).
     palette_open: bool,
@@ -351,6 +359,7 @@ impl LimniumApp {
             std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let webhook_focus = cx.focus_handle().tab_stop(true);
         let provider_focus = cx.focus_handle().tab_stop(true);
+        let holds_focus = cx.focus_handle().tab_stop(true);
         let wizard_focus = cx.focus_handle().tab_stop(true);
         let restore_dest_focus = cx.focus_handle().tab_stop(true);
         let search_focus = cx.focus_handle().tab_stop(true);
@@ -475,6 +484,12 @@ impl LimniumApp {
             drill_format: ReportFormat::Json,
             decisions: BTreeMap::new(),
             policy_confirm: false,
+            holds_input: String::new(),
+            holds_dry_run: false,
+            holds_focus,
+            holds_view: None,
+            holds_error: None,
+            holds_loaded: false,
             toast: None,
             palette_open: false,
             palette_query: String::new(),
@@ -10959,7 +10974,306 @@ impl LimniumApp {
         ))
     }
 
+    /// Policy screen: refresh the legal-holds view from the daemon.
+    fn refresh_holds(&mut self) {
+        self.holds_loaded = true;
+        if self.client.offline() {
+            self.holds_view = None;
+            self.holds_error = None;
+            return;
+        }
+        if let Some(view) = self.client.holds() {
+            self.holds_view = Some(view);
+            self.holds_error = None;
+        } else {
+            self.holds_view = None;
+            self.holds_error = Some("daemon did not return the holds list".to_string());
+        }
+    }
+
+    /// Policy screen: load legal holds on screen entry (cached while the
+    /// screen stays open; actions and Refresh reload explicitly).
+    fn ensure_holds_loaded(&mut self) {
+        if !self.holds_loaded {
+            self.refresh_holds();
+        }
+    }
+
+    /// Policy screen: pin (`pin == true`) or release the entered snapshot
+    /// sequence numbers via `Request::HoldsSet` (dry run previews without
+    /// writing).
+    fn submit_holds(&mut self, pin: bool) {
+        let offline = "Sample data — connect limniumd to manage legal holds";
+        match holds_ui::parse_seq_list(&self.holds_input) {
+            Ok(seqs) => {
+                let dry_run = self.holds_dry_run;
+                let outcome = if pin {
+                    self.client.holds_set(&seqs, &[], dry_run)
+                } else {
+                    self.client.holds_set(&[], &seqs, dry_run)
+                };
+                let ok = outcome.as_ref().is_some_and(|outcome| outcome.ok);
+                if ok {
+                    self.holds_error = None;
+                    if !dry_run {
+                        self.holds_input.clear();
+                    }
+                    self.refresh_holds();
+                } else {
+                    self.holds_error = Some(outcome_message(outcome.clone(), offline));
+                }
+                self.toast = Some(outcome_message(outcome, offline).into());
+            }
+            Err(message) => {
+                self.holds_error = Some(message.clone());
+                self.toast = Some(format!("Invalid holds: {message}").into());
+            }
+        }
+    }
+
+    fn on_holds_input_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let modifiers = &event.keystroke.modifiers;
+        let modified =
+            modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        match edit_path_input(
+            &self.holds_input,
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modified,
+        ) {
+            PathInputEdit::Text(next) => {
+                self.holds_input = next;
+                cx.notify();
+            }
+            PathInputEdit::Submit => {
+                self.submit_holds(true);
+                cx.notify();
+            }
+            PathInputEdit::Ignore => {}
+        }
+    }
+
+    fn holds_input_field(&self, cx: &mut Context<Self>) -> Div {
+        let focus = self.holds_focus.clone();
+        let focus_click = focus.clone();
+        let empty = self.holds_input.trim().is_empty();
+        let text = if empty {
+            "e.g. 1, 4, 12".to_string()
+        } else {
+            self.holds_input.clone()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::fg_muted())
+                    .child("Snapshot sequence numbers"),
+            )
+            .child(
+                div()
+                    .id("holds-seq-input")
+                    .track_focus(&focus)
+                    .cursor(CursorStyle::IBeam)
+                    .w(px(260.))
+                    .min_h(px(MIN_HIT))
+                    .rounded_lg()
+                    .px_3()
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .bg(theme::bg())
+                    .border_1()
+                    .border_color(theme::border_hi())
+                    .text_color(if empty {
+                        theme::fg_faint()
+                    } else {
+                        theme::fg()
+                    })
+                    .focus(|s| s.border_color(theme::accent()))
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.focus(&focus_click);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, event, _window, cx| {
+                        this.on_holds_input_key(event, cx);
+                    }))
+                    .child(text),
+            )
+    }
+
+    #[allow(clippy::too_many_lines)] // one card: holds list, anomaly summary, editor
+    fn policy_holds_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let offline = self.client.offline();
+        let mut card = Self::panel("Legal holds").child(Self::hint(
+            "Held snapshots are exempt from retention and prune; anomaly scans pin \
+             pre-incident recovery points here as ransomware recovery anchors."
+                .to_string(),
+        ));
+        if offline {
+            return card.child(Self::hint(
+                "Sample data — connect limniumd to list and manage legal holds.".to_string(),
+            ));
+        }
+        let view = self.holds_view.clone();
+        match &view {
+            Some(view) => {
+                if view.holds.is_empty() {
+                    card = card.child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme::fg_muted())
+                            .child("No legal holds pinned."),
+                    );
+                } else {
+                    let mut chips = div().flex().flex_wrap().items_center().gap_2();
+                    for seq in &view.holds {
+                        chips = chips.child(Self::chip(&format!("#{seq}"), theme::accent()));
+                    }
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::fg_faint())
+                                    .child(format!("Held snapshots ({})", view.holds.len())),
+                            )
+                            .child(chips),
+                    );
+                }
+                let lines = holds_ui::anomaly_summary_lines(view.anomaly.as_ref());
+                let tone = match view.anomaly.as_ref() {
+                    Some(summary) if summary.anomalous => theme::danger(),
+                    Some(_) => theme::ok(),
+                    None => theme::fg_muted(),
+                };
+                let mut anomaly = div().flex().flex_col().gap_1().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(dot(tone, 7.))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::fg_faint())
+                                .child("Latest anomaly scan"),
+                        ),
+                );
+                for line in lines {
+                    anomaly = anomaly.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme::fg_soft())
+                            .child(line),
+                    );
+                }
+                card = card.child(anomaly);
+            }
+            None => {
+                card =
+                    card.child(div().text_size(px(12.5)).text_color(theme::warn()).child(
+                        "Legal holds unavailable — the daemon did not return the holds list.",
+                    ));
+            }
+        }
+        if let Some(error) = &self.holds_error {
+            card = card.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::danger())
+                    .child(format!("Legal holds: {error}")),
+            );
+        }
+        let dry_run = self.holds_dry_run;
+        if view.is_some() {
+            card = card.child(self.holds_input_field(cx));
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::button(
+                        cx,
+                        "holds-pin",
+                        if dry_run {
+                            "Preview pin (dry run)"
+                        } else {
+                            "Pin holds"
+                        },
+                        theme::accent(),
+                        theme::bg(),
+                        |this, _, _, cx| {
+                            this.submit_holds(true);
+                            cx.notify();
+                        },
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "holds-release",
+                        if dry_run {
+                            "Preview release (dry run)"
+                        } else {
+                            "Release holds"
+                        },
+                        theme::danger(),
+                        theme::danger(),
+                        |this, _, _, cx| {
+                            this.submit_holds(false);
+                            cx.notify();
+                        },
+                    ))
+                    .child(Self::toggle_pill(
+                        cx,
+                        "holds-dry-run",
+                        "Dry run (preview only)",
+                        dry_run,
+                        |this, _, _, cx| {
+                            this.holds_dry_run = !this.holds_dry_run;
+                            cx.notify();
+                        },
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "holds-refresh",
+                        "Refresh",
+                        theme::muted(),
+                        theme::fg(),
+                        |this, _, _, cx| {
+                            this.refresh_holds();
+                            cx.notify();
+                        },
+                    )),
+            );
+        } else {
+            card = card.child(Self::button(
+                cx,
+                "holds-refresh",
+                "Refresh",
+                theme::muted(),
+                theme::fg(),
+                |this, _, _, cx| {
+                    this.refresh_holds();
+                    cx.notify();
+                },
+            ));
+        }
+        card.child(Self::hint(
+            "CLI: limnium hold list · limnium hold add <seq> · limnium hold remove <seq>"
+                .to_string(),
+        ))
+    }
+
     fn render_policy(&mut self, cx: &mut Context<Self>) -> Div {
+        self.ensure_holds_loaded();
         let info = self.client.policy();
         let offline = self.client.offline();
         let mut root = div().flex().flex_col().gap_4();
@@ -11000,6 +11314,7 @@ impl LimniumApp {
                 .child(Self::policy_projection_card(&info))
                 .child(Self::policy_maintenance_card(&info)),
         )
+        .child(self.policy_holds_card(cx))
         .child(self.policy_actions_card(cx))
     }
 
@@ -14592,6 +14907,10 @@ impl LimniumApp {
         let subtitle = self.screen.subtitle_localized(self.locale);
         let status = self.client.status();
         let (state_label, dot_color, _) = Self::status_sentence(&status, self.locale);
+        if self.screen != Screen::Policy {
+            // Re-entering the Policy screen reloads the legal-holds view.
+            self.holds_loaded = false;
+        }
         let body = match self.screen {
             Screen::Overview => self.render_overview(cx),
             Screen::Timeline => self.render_timeline(cx),

@@ -120,6 +120,12 @@ the WORM ledger audit chain (below). The same operations are available
 over daemon IPC as `holds` and `holds-set`, and the daemon's `status`
 reply carries `holds` plus the last anomaly summary (`anomaly`, including
 `quarantined_snapshots` and `recommended_seq`) for GUI/status clients.
+The desktop app's **Policy** screen carries a **Legal holds** panel
+(`limnium-app/src/holds_ui.rs`) that lists the current holds, shows the
+latest anomaly summary from `status`, and pins/releases sequence numbers
+through `holds`/`holds-set` with a dry-run preview toggle — the GUI never
+fabricates holds and shows the panel unavailable when `limniumd` is
+offline.
 
 ## WORM / Object Lock
 
@@ -279,9 +285,13 @@ After each successful snapshot the daemon runs
    RustCrypto provider + OS native trust store); private/enterprise CA
    roots are not configurable yet — use `http://` to a local TLS proxy
    when a private CA is required.
-6. GUI hold-management screens are not added; the daemon `status` JSON
-   (`holds`, `anomaly`) and IPC `holds`/`holds-set` give the GUI the
-   full data surface.
+6. GUI hold management ships on the desktop app's **Policy** screen:
+   the **Legal holds** panel lists current holds (sorted snapshot
+   sequence numbers), shows the latest anomaly summary from the daemon
+   `status` reply (`anomaly`), and pins/releases holds — with a dry-run
+   preview toggle — over the `holds` / `holds-set` IPC. Offline it shows
+   the panel unavailable and disables actions; it never fabricates
+   holds.
 
 Retention interactions: the write-once window is independent of the
 tier **billable horizon**. A cold slab can be past its billable
@@ -330,9 +340,9 @@ window and cannot be reclaimed early. Scan a restored target and the
 
 ## Residual scope
 
-* Provider-side manifest sync and GUI hold-management screens remain
-  follow-on UI/work; manifests are protected by the local ledger guard
-  and the Object Lock APIs support manifest retention when uploaded.
+* Provider-side manifest sync remains follow-on work; manifests are
+  protected by the local ledger guard and the Object Lock APIs support
+  manifest retention when uploaded.
 * Legal-hold HTTP calls are implemented in the S3 client/store and
   tested, but no CLI flow maps snapshot holds onto provider-side legal
   holds yet (snapshot holds live in `daemon.json` and the local ledger

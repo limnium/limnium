@@ -1126,6 +1126,34 @@ impl VaultClient for DaemonClient {
         }
     }
 
+    fn holds(&self) -> Option<crate::holds_ui::HoldsView> {
+        let holds_reply = self.call(&Request::Holds)?;
+        let status_reply = self
+            .call(&Request::Status)
+            .unwrap_or(serde_json::Value::Null);
+        Some(crate::holds_ui::holds_view_from_replies(
+            &holds_reply,
+            &status_reply,
+        ))
+    }
+
+    fn holds_set(&self, add: &[u64], remove: &[u64], dry_run: bool) -> Option<Outcome> {
+        let request = Request::HoldsSet {
+            add: add.to_vec(),
+            remove: remove.to_vec(),
+            dry_run,
+        };
+        match self.request_value(&request)? {
+            Ok(value) => Some(match crate::holds_ui::hold_set_outcome(&value) {
+                Ok(message) => Outcome::done(message),
+                Err(error) => Outcome::failed(error),
+            }),
+            Err(error) => Some(Outcome::failed(format!(
+                "legal hold update failed: {error}"
+            ))),
+        }
+    }
+
     fn providers_view(&self) -> ProvidersView {
         if let Some(value) = self.call(&Request::ProviderList) {
             return providers_view_from_value(&value);
@@ -1644,6 +1672,27 @@ mod tests {
         assert!(
             client.ai_organize_undo(&plan).is_none(),
             "sample data cannot undo organize"
+        );
+    }
+
+    #[test]
+    fn offline_sample_client_reports_holds_unavailable() {
+        let client = MockClient;
+        assert!(
+            client.holds().is_none(),
+            "sample data never fabricates legal holds"
+        );
+        assert!(
+            client.holds_set(&[1], &[], true).is_none(),
+            "sample data cannot preview legal holds"
+        );
+        assert!(
+            client.holds_set(&[1], &[], false).is_none(),
+            "sample data cannot pin legal holds"
+        );
+        assert!(
+            client.holds_set(&[], &[1], false).is_none(),
+            "sample data cannot release legal holds"
         );
     }
 }
