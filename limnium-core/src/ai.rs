@@ -1140,8 +1140,20 @@ impl AiClient {
         messages: Vec<WireMessage>,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<AiCompletion> {
-        self.ensure_budget()?;
         let body = build_chat_body(&self.config, messages, false, true, None)?;
+        let acc = self.post_stream_body(&body, on_delta)?;
+        Ok(acc.finish(&self.config))
+    }
+
+    /// POST a prepared streaming body, enforcing the request budget,
+    /// resolving the credential at call time, redacting the secret from
+    /// every error, and returning the accumulated stream state.
+    fn post_stream_body(
+        &mut self,
+        body: &[u8],
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<StreamAccumulator> {
+        self.ensure_budget()?;
         let token = self.config.resolve_api_key()?;
         let endpoint_label = redact_endpoint(&self.config.endpoint);
         let client = crate::http::HttpClient::new(&self.config.endpoint, token.clone())
@@ -1151,7 +1163,7 @@ impl AiClient {
             .with_timeout(std::time::Duration::from_secs(self.config.timeout_secs));
         self.requests_made += 1;
         let mut acc = StreamAccumulator::default();
-        let stream_result = client.post_json_sse("", &body, &mut |payload| {
+        let stream_result = client.post_json_sse("", body, &mut |payload| {
             if acc.error.is_some() {
                 return;
             }
@@ -1164,7 +1176,7 @@ impl AiClient {
                 if let Some(error) = acc.error.take() {
                     return Err(error);
                 }
-                Ok(acc.finish(&self.config))
+                Ok(acc)
             }
             Err(error) => {
                 let message = redact_optional_secret(&error.to_string(), token.as_deref());
@@ -1174,6 +1186,35 @@ impl AiClient {
             }
         }
     }
+
+    /// One round of the read-only tool loop, streamed or not. Streaming
+    /// forwards content deltas to `on_delta` and accumulates streamed
+    /// `choices[0].delta.tool_calls` chunks per call `index`; the
+    /// non-streaming path parses `choices[0].message.tool_calls`.
+    fn tool_loop_round(
+        &mut self,
+        messages: Vec<WireMessage>,
+        tools: Vec<ToolSpec>,
+        stream: bool,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<ToolLoopResponse> {
+        if stream {
+            let body = build_chat_body(&self.config, messages, false, true, Some(tools))?;
+            let acc = self.post_stream_body(&body, on_delta)?;
+            acc.into_tool_loop_response()
+        } else {
+            let body = build_chat_body(&self.config, messages, false, false, Some(tools))?;
+            let (body_text, token) = self.post_body(&body)?;
+            parse_tool_loop_response(&body_text, token.as_deref())
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct StreamToolCallAcc {
+    id: Option<String>,
+    name: String,
+    arguments: String,
 }
 
 #[derive(Default)]
@@ -1182,6 +1223,18 @@ struct StreamAccumulator {
     model: Option<String>,
     usage: AiUsage,
     error: Option<VaultError>,
+    /// Streamed tool-call chunks accumulated per `index` (`BTreeMap` keeps
+    /// the final order deterministic by call index).
+    tool_calls: BTreeMap<u64, StreamToolCallAcc>,
+}
+
+fn finalize_usage(mut usage: AiUsage) -> AiUsage {
+    if usage.total_tokens.is_none() {
+        if let (Some(prompt), Some(completion)) = (usage.prompt_tokens, usage.completion_tokens) {
+            usage.total_tokens = Some(prompt.saturating_add(completion));
+        }
+    }
+    usage
 }
 
 impl StreamAccumulator {
@@ -1241,7 +1294,13 @@ impl StreamAccumulator {
         let Some(first) = choices.first() else {
             return Ok(());
         };
-        let content = first.get("delta").and_then(|delta| delta.get("content"));
+        let Some(delta) = first.get("delta") else {
+            return Ok(());
+        };
+        if delta.is_null() {
+            return Ok(());
+        }
+        let content = delta.get("content");
         let text = match content {
             None | Some(serde_json::Value::Null) => String::new(),
             Some(serde_json::Value::String(text)) => text.clone(),
@@ -1256,18 +1315,117 @@ impl StreamAccumulator {
             self.content.push_str(&text);
             on_delta(&text);
         }
+        self.consume_tool_calls(delta)?;
+        Ok(())
+    }
+
+    /// Accumulate streamed `choices[0].delta.tool_calls` chunks: an
+    /// array of `{index, id?, type?, function:{name?, arguments?}}`
+    /// items. `id` is taken from the first non-empty value, `name` and
+    /// `arguments` fragments are concatenated in arrival order, and
+    /// chunks sharing an `index` merge into one call. Malformed shapes
+    /// produce a clear error naming the field.
+    fn consume_tool_calls(&mut self, delta: &serde_json::Value) -> Result<()> {
+        let Some(value) = delta.get("tool_calls") else {
+            return Ok(());
+        };
+        if value.is_null() {
+            return Ok(());
+        }
+        let calls = value.as_array().ok_or_else(|| {
+            VaultError::Unavailable(
+                "AI streaming chunk `choices[0].delta.tool_calls` must be an array".to_string(),
+            )
+        })?;
+        for (position, item) in calls.iter().enumerate() {
+            let object = item.as_object().ok_or_else(|| {
+                VaultError::Unavailable(format!(
+                    "AI streaming tool_calls[{position}] must be an object"
+                ))
+            })?;
+            let index = object
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    VaultError::Unavailable(format!(
+                        "AI streaming tool_calls[{position}].index must be a non-negative integer"
+                    ))
+                })?;
+            if let Some(id_value) = object.get("id") {
+                if !id_value.is_null() {
+                    let id = id_value.as_str().ok_or_else(|| {
+                        VaultError::Unavailable(format!(
+                            "AI streaming tool_calls[{position}].id must be a string"
+                        ))
+                    })?;
+                    let entry = self.tool_calls.entry(index).or_default();
+                    if entry.id.is_none() && !id.is_empty() {
+                        entry.id = Some(id.to_string());
+                    }
+                }
+            }
+            if let Some(kind_value) = object.get("type") {
+                if !kind_value.is_null() {
+                    let kind = kind_value.as_str().ok_or_else(|| {
+                        VaultError::Unavailable(format!(
+                            "AI streaming tool_calls[{position}].type must be a string"
+                        ))
+                    })?;
+                    if !kind.is_empty() && kind != "function" {
+                        return Err(VaultError::Unavailable(format!(
+                            "AI streaming tool_calls[{position}].type must be `function` (got `{}`)",
+                            snippet(kind, 32)
+                        )));
+                    }
+                }
+            }
+            if let Some(function_value) = object.get("function") {
+                if !function_value.is_null() {
+                    let function = function_value.as_object().ok_or_else(|| {
+                        VaultError::Unavailable(format!(
+                            "AI streaming tool_calls[{position}].function must be an object"
+                        ))
+                    })?;
+                    let entry = self.tool_calls.entry(index).or_default();
+                    if let Some(name_value) = function.get("name") {
+                        if !name_value.is_null() {
+                            let name = name_value.as_str().ok_or_else(|| {
+                                VaultError::Unavailable(format!(
+                                    "AI streaming tool_calls[{position}].function.name must be a string"
+                                ))
+                            })?;
+                            entry.name.push_str(name);
+                        }
+                    }
+                    if let Some(args_value) = function.get("arguments") {
+                        if !args_value.is_null() {
+                            match args_value {
+                                serde_json::Value::String(text) => {
+                                    entry.arguments.push_str(text);
+                                }
+                                value @ (serde_json::Value::Object(_)
+                                | serde_json::Value::Array(_)) => {
+                                    if let Ok(text) = serde_json::to_string(value) {
+                                        entry.arguments.push_str(&text);
+                                    }
+                                }
+                                _ => {
+                                    return Err(VaultError::Unavailable(format!(
+                                        "AI streaming tool_calls[{position}].function.arguments must be a string"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
     fn finish(self, config: &AiConfig) -> AiCompletion {
         let model = self.model.unwrap_or_else(|| config.model.clone());
-        let mut usage = self.usage;
-        if usage.total_tokens.is_none() {
-            if let (Some(prompt), Some(completion)) = (usage.prompt_tokens, usage.completion_tokens)
-            {
-                usage.total_tokens = Some(prompt.saturating_add(completion));
-            }
-        }
+        let usage = finalize_usage(self.usage);
         let estimated_cost_usd = estimate_cost(config, &usage);
         AiCompletion {
             model,
@@ -1276,6 +1434,47 @@ impl StreamAccumulator {
             usage,
             estimated_cost_usd,
         }
+    }
+
+    /// Convert a finished stream into a tool-loop round response. When
+    /// the stream carried tool calls the round is a tool round: any
+    /// accumulated content is cleared (matching the non-stream parser,
+    /// which ignores assistant content on tool-call responses) and the
+    /// calls are validated like the non-stream shape (non-empty `id`
+    /// and `function.name`).
+    fn into_tool_loop_response(self) -> Result<ToolLoopResponse> {
+        let mut tool_calls = Vec::with_capacity(self.tool_calls.len());
+        for (index, entry) in self.tool_calls {
+            let id = match entry.id {
+                Some(id) if !id.is_empty() => id,
+                _ => {
+                    return Err(VaultError::Unavailable(format!(
+                        "AI streaming tool call {index} has no `id`"
+                    )));
+                }
+            };
+            if entry.name.is_empty() {
+                return Err(VaultError::Unavailable(format!(
+                    "AI streaming tool call {index} has no `function.name`"
+                )));
+            }
+            tool_calls.push(ParsedModelToolCall {
+                id,
+                name: entry.name,
+                arguments: entry.arguments,
+            });
+        }
+        let content = if tool_calls.is_empty() {
+            self.content
+        } else {
+            String::new()
+        };
+        Ok(ToolLoopResponse {
+            model: self.model,
+            content,
+            tool_calls,
+            usage: finalize_usage(self.usage),
+        })
     }
 }
 
@@ -2322,7 +2521,9 @@ pub struct AskOptions {
     /// requires `max_requests_per_call >= 2`.
     pub tools: bool,
     /// Request a streamed SSE response and forward deltas to the
-    /// callback. Direct mode only; cannot be combined with `tools`.
+    /// callback. Combines with `tools`: each tool-loop round is streamed
+    /// and streamed `tool_calls` chunks are accumulated into the shared
+    /// bounded read-only tool loop.
     pub stream: bool,
 }
 
@@ -2904,6 +3105,7 @@ fn sum_usage(left: &AiUsage, right: &AiUsage) -> AiUsage {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_ask_tool_loop(
     client: &mut AiClient,
     config: &AiConfig,
@@ -2911,6 +3113,8 @@ fn run_ask_tool_loop(
     history: &[AskHistoryTurn],
     user: &str,
     context: &AskContext,
+    stream: bool,
+    on_delta: &mut dyn FnMut(&str),
 ) -> Result<(AiCompletion, Vec<AiToolCallRecord>)> {
     let mut messages = build_messages(system, history, user);
     let tools = ask_tool_specs();
@@ -2926,9 +3130,7 @@ fn run_ask_tool_loop(
                 config.max_requests_per_call
             )));
         }
-        let body = build_chat_body(config, messages.clone(), false, false, Some(tools.clone()))?;
-        let (body_text, token) = client.post_body(&body)?;
-        let response = parse_tool_loop_response(&body_text, token.as_deref())?;
+        let response = client.tool_loop_round(messages.clone(), tools.clone(), stream, on_delta)?;
         if let Some(name) = response.model {
             model = Some(name);
         }
@@ -3008,16 +3210,24 @@ pub fn answer_question(
 
 /// Answer a read-only question with optional bounded conversation
 /// history, a streamed SSE reply (deltas forwarded to `on_delta`), or
-/// the bounded read-only metadata tool loop. Context is deterministic
-/// metadata only; file contents are never included. The Trust law still
-/// applies: the tool loop is strictly local and read-only and never
-/// mutates anything.
+/// the bounded read-only metadata tool loop. `stream` and `tools`
+/// combine: every tool-loop round is requested with `"stream": true`,
+/// content deltas are forwarded as they arrive, and streamed
+/// `choices[0].delta.tool_calls` chunks are accumulated per call
+/// `index` into the same shared loop (identical validation, per-response
+/// and total caps, error payloads, trace records, and request budget).
+/// A streamed round that ends with both content and tool calls is
+/// treated as a tool round: its deltas were already forwarded, but its
+/// content is not the answer. Context is deterministic metadata only;
+/// file contents are never included. The Trust law still applies: the
+/// tool loop is strictly local and read-only and never mutates anything.
 ///
 /// # Errors
 ///
-/// Invalid question/history, invalid config, unsupported option
-/// combinations (`stream` with `tools`), a missing request budget for
-/// tools, HTTP/streaming failures, or empty model answers.
+/// Invalid question/history, invalid config, a missing request budget
+/// for live tools, HTTP/streaming failures, malformed streaming
+/// tool-call chunks, or empty model answers.
+#[allow(clippy::too_many_lines)]
 pub fn answer_question_with_options(
     config: &AiConfig,
     question: &str,
@@ -3027,12 +3237,6 @@ pub fn answer_question_with_options(
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<AiAskReport> {
     let (prompt, kept_history) = build_ask_prompt_inner(question, context, &options.history)?;
-    if options.stream && options.tools {
-        return Err(VaultError::InvalidInput(
-            "AI ask: --stream cannot be combined with --tools (streamed tool-call loops are not supported); rerun with one of them"
-                .to_string(),
-        ));
-    }
     let preview = preview_request_inner(
         config,
         AI_PURPOSE_ASK,
@@ -3092,6 +3296,8 @@ pub fn answer_question_with_options(
             &kept_history,
             &prompt.user,
             context,
+            options.stream,
+            on_delta,
         )?;
         report.tool_calls = tool_calls;
         completion

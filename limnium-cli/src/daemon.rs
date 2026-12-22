@@ -415,14 +415,42 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => handle_request(&request, shared),
-            Err(e) => Reply::err(format!("bad request: {e}")),
-        };
-        let mut out = serde_json::to_string(&reply).unwrap_or_default();
-        out.push('\n');
-        if reader.get_mut().write_all(out.as_bytes()).is_err() {
-            break;
+        match serde_json::from_str::<Request>(&line) {
+            Ok(Request::AiAsk {
+                question,
+                include_vault,
+                path,
+                dry_run,
+                history,
+                tools,
+                stream: true,
+            }) => {
+                let written = handle_ai_ask_streaming(
+                    reader.get_mut(),
+                    shared,
+                    &question,
+                    include_vault,
+                    path.as_deref(),
+                    dry_run,
+                    &history,
+                    tools,
+                );
+                if written.is_err() {
+                    break;
+                }
+            }
+            Ok(request) => {
+                let reply = handle_request(&request, shared);
+                if write_reply_frame(reader.get_mut(), &reply).is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                let reply = Reply::err(format!("bad request: {e}"));
+                if write_reply_frame(reader.get_mut(), &reply).is_err() {
+                    break;
+                }
+            }
         }
         let shutdown = shared.lock().map_or(true, |s| s.shutdown);
         if shutdown {
@@ -1484,36 +1512,29 @@ fn handle_ai_test_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Rep
     }
 }
 
-fn handle_ai_ask_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
-    let Request::AiAsk {
-        question,
-        include_vault,
-        path,
-        dry_run,
-        history,
-        tools,
-    } = request
-    else {
-        return Reply::err("internal: not an ai ask request");
-    };
-    let vault_dir = match shared_vault_dir(shared) {
-        Ok(dir) => dir,
-        Err(reply) => return reply,
-    };
-    let config = match limnium_core::ai::AiConfig::load(&vault_dir) {
-        Ok(config) => config,
-        Err(error) => return Reply::err(error.to_string()),
-    };
+/// Config + metadata context for an `ai-ask` request, built with all
+/// daemon/vault locks released before any model call starts.
+struct PreparedAiAsk {
+    config: limnium_core::ai::AiConfig,
+    context: limnium_core::ai::AskContext,
+}
+
+fn prepare_ai_ask(
+    shared: &Arc<Mutex<Shared>>,
+    include_vault: bool,
+    path: Option<&str>,
+) -> Result<PreparedAiAsk, Reply> {
+    let vault_dir = shared_vault_dir(shared)?;
+    let config = limnium_core::ai::AiConfig::load(&vault_dir)
+        .map_err(|error| Reply::err(error.to_string()))?;
     let mut context = limnium_core::ai::AskContext::default();
-    if *include_vault {
-        match with_vault(shared, |vault| {
+    if include_vault {
+        let vault_context = with_vault(shared, |vault| {
             let status = vault.status().map_err(|error| error.to_string())?;
             let snapshots = vault.snapshots().to_vec();
             Ok(limnium_core::ai::ask_vault_context(&status, &snapshots))
-        }) {
-            Ok(vault_context) => context.vault = Some(vault_context),
-            Err(reply) => return reply,
-        }
+        })?;
+        context.vault = Some(vault_context);
     }
     if let Some(dir) = path {
         let scan_opts = limnium_core::space::ScanOptions {
@@ -1522,16 +1543,35 @@ fn handle_ai_ask_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Repl
             top: 5,
             ..limnium_core::space::ScanOptions::default()
         };
-        let scan = match limnium_core::space::scan_directory(Path::new(dir), &scan_opts) {
-            Ok(scan) => scan,
-            Err(error) => return Reply::err(error.to_string()),
-        };
+        let scan = limnium_core::space::scan_directory(Path::new(dir), &scan_opts)
+            .map_err(|error| Reply::err(error.to_string()))?;
         context.space = Some(limnium_core::ai::ask_space_context(&scan));
     }
+    Ok(PreparedAiAsk { config, context })
+}
+
+fn handle_ai_ask_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
+    let Request::AiAsk {
+        question,
+        include_vault,
+        path,
+        dry_run,
+        history,
+        tools,
+        stream,
+    } = request
+    else {
+        return Reply::err("internal: not an ai ask request");
+    };
+    let PreparedAiAsk { config, context } =
+        match prepare_ai_ask(shared, *include_vault, path.as_deref()) {
+            Ok(prepared) => prepared,
+            Err(reply) => return reply,
+        };
     let options = limnium_core::ai::AskOptions {
         history: history.clone(),
         tools: *tools,
-        stream: false,
+        stream: *stream,
     };
     match limnium_core::ai::answer_question_with_options(
         &config,
@@ -1547,6 +1587,83 @@ fn handle_ai_ask_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Repl
         },
         Err(error) => Reply::err(error.to_string()),
     }
+}
+
+/// One newline-terminated JSON frame on the IPC connection.
+fn write_ipc_frame<S: std::io::Write, T: serde::Serialize>(
+    stream: &mut S,
+    value: &T,
+) -> std::io::Result<()> {
+    let mut out = serde_json::to_string(value).unwrap_or_default();
+    out.push('\n');
+    stream.write_all(out.as_bytes())
+}
+
+/// One newline-terminated [`Reply`] frame on the IPC connection.
+fn write_reply_frame<S: std::io::Write>(stream: &mut S, reply: &Reply) -> std::io::Result<()> {
+    write_ipc_frame(stream, reply)
+}
+
+#[derive(serde::Serialize)]
+struct AiAskDeltaFrame<'a> {
+    ok: bool,
+    delta: &'a str,
+}
+
+/// Streaming `ai-ask` over a live IPC connection: zero or more
+/// `{"ok":true,"delta":"<text>"}` frames as deltas arrive, then one
+/// final [`Reply`] frame (`{"ok":true,"result":...}` or
+/// `{"ok":false,"error":...}`). All daemon/vault locks are released
+/// while the model call streams; a write failure is returned so the
+/// connection loop can close.
+#[allow(clippy::too_many_arguments)]
+fn handle_ai_ask_streaming<S: std::io::Write>(
+    stream: &mut S,
+    shared: &Arc<Mutex<Shared>>,
+    question: &str,
+    include_vault: bool,
+    path: Option<&str>,
+    dry_run: bool,
+    history: &[limnium_core::ai::AskHistoryTurn],
+    tools: bool,
+) -> std::io::Result<()> {
+    let prepared = match prepare_ai_ask(shared, include_vault, path) {
+        Ok(prepared) => prepared,
+        Err(reply) => return write_reply_frame(stream, &reply),
+    };
+    let options = limnium_core::ai::AskOptions {
+        history: history.to_vec(),
+        tools,
+        stream: true,
+    };
+    let mut write_error: Option<std::io::Error> = None;
+    let outcome = limnium_core::ai::answer_question_with_options(
+        &prepared.config,
+        question,
+        &prepared.context,
+        &options,
+        dry_run,
+        &mut |delta| {
+            if write_error.is_some() || delta.is_empty() {
+                return;
+            }
+            let frame = AiAskDeltaFrame { ok: true, delta };
+            if let Err(error) = write_ipc_frame(stream, &frame) {
+                write_error = Some(error);
+            }
+        },
+    );
+    if let Some(error) = write_error {
+        return Err(error);
+    }
+    let reply = match outcome {
+        Ok(report) => match serde_json::to_value(&report) {
+            Ok(value) => Reply::ok(value),
+            Err(error) => Reply::err(error.to_string()),
+        },
+        Err(error) => Reply::err(error.to_string()),
+    };
+    write_reply_frame(stream, &reply)
 }
 
 /// Advisory duplicate review over a live and/or vault snapshot scan
@@ -5303,6 +5420,8 @@ mod tests {
         status: u16,
         content: String,
         bodies: Vec<serde_json::Value>,
+        /// Queued SSE replies (each a list of raw `data: ...` chunks).
+        sse_queue: std::collections::VecDeque<Vec<String>>,
     }
 
     struct MockAi {
@@ -5320,6 +5439,7 @@ mod tests {
                 status: 200,
                 content: "{\"ok\":true}".to_string(),
                 bodies: Vec::new(),
+                sse_queue: std::collections::VecDeque::new(),
             }));
             let thread_state = Arc::clone(&state);
             std::thread::spawn(move || {
@@ -5344,6 +5464,21 @@ mod tests {
             let mut state = self.state.lock().expect("mock ai state");
             state.status = 200;
             state.content = content.to_string();
+        }
+
+        /// Queue an SSE reply for the next request built from payload
+        /// events (each becomes `data: <payload>\n\n`; pass `"[DONE]"`
+        /// for the terminal sentinel).
+        fn queue_sse_events(&self, events: &[&str]) {
+            let chunks: Vec<String> = events
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect();
+            self.state
+                .lock()
+                .expect("mock ai state")
+                .sse_queue
+                .push_back(chunks);
         }
 
         fn request_count(&self) -> usize {
@@ -5386,10 +5521,27 @@ mod tests {
             reader.read_exact(&mut body)?;
         }
         let body_json = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
-        let (status, response_body) = {
+        let sse_chunks = {
             let mut guard = state.lock().expect("mock ai state");
             guard.requests += 1;
             guard.bodies.push(body_json);
+            guard.sse_queue.pop_front()
+        };
+        let stream = reader.get_mut();
+        if let Some(chunks) = sse_chunks {
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )?;
+            stream.flush()?;
+            for text in chunks {
+                stream.write_all(format!("{:x}\r\n{}\r\n", text.len(), text).as_bytes())?;
+                stream.flush()?;
+            }
+            stream.write_all(b"0\r\n\r\n")?;
+            return stream.flush();
+        }
+        let (status, response_body) = {
+            let guard = state.lock().expect("mock ai state");
             let completion = serde_json::json!({
                 "id": "chatcmpl-daemon-mock",
                 "object": "chat.completion",
@@ -5407,7 +5559,6 @@ mod tests {
             "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             response_body.len()
         );
-        let stream = reader.get_mut();
         stream.write_all(head.as_bytes())?;
         stream.write_all(response_body.as_bytes())?;
         stream.flush()
@@ -5593,6 +5744,7 @@ mod tests {
                 dry_run: false,
                 history: Vec::new(),
                 tools: false,
+                stream: false,
             },
             &shared,
         );
@@ -5622,6 +5774,7 @@ mod tests {
                 dry_run: true,
                 history: Vec::new(),
                 tools: false,
+                stream: false,
             },
             &shared,
         );
@@ -5655,6 +5808,7 @@ mod tests {
                 dry_run: false,
                 history,
                 tools: false,
+                stream: false,
             },
             &shared,
         );
@@ -5699,6 +5853,7 @@ mod tests {
                 dry_run: false,
                 history: Vec::new(),
                 tools: true,
+                stream: false,
             },
             &shared,
         );
@@ -5719,6 +5874,7 @@ mod tests {
                 dry_run: true,
                 history: Vec::new(),
                 tools: true,
+                stream: false,
             },
             &shared,
         );
@@ -5726,6 +5882,197 @@ mod tests {
         let value = dry.result.expect("dry");
         assert_eq!(value["preview"]["tools"], true);
         assert_eq!(mock.request_count(), before);
+
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// In-memory stream for driving `handle_connection` directly: reads
+    /// from `input`, appends every write to `output`.
+    struct MemoryStream {
+        input: std::io::Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl std::io::Read for MemoryStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.input, buf)
+        }
+    }
+
+    impl std::io::Write for MemoryStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output
+                .lock()
+                .expect("output buffer")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn drive_connection(shared: &Arc<Mutex<Shared>>, input: &str) -> Vec<serde_json::Value> {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemoryStream {
+            input: std::io::Cursor::new(input.as_bytes().to_vec()),
+            output: Arc::clone(&output),
+        };
+        handle_connection(stream, shared);
+        let text =
+            String::from_utf8(output.lock().expect("output buffer").clone()).expect("utf8 frames");
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("frame json"))
+            .collect()
+    }
+
+    #[test]
+    fn ai_ask_streaming_over_connection_writes_delta_then_result_frames_and_continues() {
+        let dir = temp_dir("ai-ask-stream-ipc");
+        let vault_dir = dir.join("vault");
+        let shared = test_shared(&vault_dir);
+        let mock = MockAi::start();
+        configure_mock_ai(&vault_dir, &shared, mock.endpoint());
+        let delta_one = serde_json::json!({
+            "model": "mock-model",
+            "choices": [{"index": 0, "delta": {"content": "streamed "}}]
+        })
+        .to_string();
+        let delta_two = serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": "answer"}}]
+        })
+        .to_string();
+        mock.queue_sse_events(&[&delta_one, &delta_two, "[DONE]"]);
+        let ask = serde_json::json!({
+            "cmd": "ai-ask",
+            "question": "stream?",
+            "include_vault": false,
+            "dry_run": false,
+            "history": [],
+            "tools": false,
+            "stream": true
+        });
+        let frames = drive_connection(&shared, &format!("{ask}\n{{\"cmd\":\"ping\"}}\n"));
+        assert_eq!(
+            frames.len(),
+            4,
+            "2 deltas + result + ping reply: {frames:?}"
+        );
+        assert_eq!(frames[0]["ok"], true);
+        assert_eq!(frames[0]["delta"], "streamed ");
+        assert_eq!(frames[1]["delta"], "answer");
+        assert_eq!(frames[2]["ok"], true);
+        assert!(
+            frames[2].get("delta").is_none(),
+            "final frame has no delta: {}",
+            frames[2]
+        );
+        assert_eq!(frames[2]["result"]["answer"], "streamed answer");
+        assert_eq!(frames[2]["result"]["streamed"], true);
+        assert_eq!(frames[3]["ok"], true);
+        assert_eq!(frames[3]["result"]["pong"], true, "connection continues");
+        let bodies = mock.bodies();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["stream"], true);
+
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ai_ask_streaming_error_frame_and_streamed_tool_loop_over_connection() {
+        // Unconfigured endpoint -> one error frame, then the connection
+        // keeps serving later requests.
+        let dir = temp_dir("ai-ask-stream-error-ipc");
+        let vault_dir = dir.join("vault");
+        let shared = test_shared(&vault_dir);
+        let ask = serde_json::json!({
+            "cmd": "ai-ask",
+            "question": "q",
+            "stream": true
+        });
+        let frames = drive_connection(&shared, &format!("{ask}\n{{\"cmd\":\"ping\"}}\n"));
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(frames[0]["ok"], false);
+        assert!(
+            frames[0]["error"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{:?}",
+            frames[0]
+        );
+        assert_eq!(frames[1]["result"]["pong"], true, "connection continues");
+
+        // Streamed tool loop over the connection: two streamed model
+        // rounds (tool call then final answer), shared caps/trace.
+        let mock = MockAi::start();
+        configure_mock_ai(&vault_dir, &shared, mock.endpoint());
+        let raised = handle_request(
+            &Request::AiConfigSet {
+                endpoint: None,
+                model: None,
+                api_key_ref: None,
+                clear_api_key_ref: false,
+                max_output_tokens: None,
+                timeout_secs: None,
+                input_cost_per_million_usd: None,
+                output_cost_per_million_usd: None,
+                allow_insecure_http: None,
+                json_mode: None,
+                max_requests_per_call: Some(2),
+                temperature: None,
+            },
+            &shared,
+        );
+        assert!(raised.ok, "{raised:?}");
+        let tool_chunk = serde_json::json!({
+            "model": "mock-model",
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call_ipc",
+                "type": "function",
+                "function": {"name": "context_overview", "arguments": "{}"}
+            }]}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+        })
+        .to_string();
+        let answer_chunk = serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": "tool done"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
+        })
+        .to_string();
+        mock.queue_sse_events(&[&tool_chunk, "[DONE]"]);
+        mock.queue_sse_events(&[&answer_chunk, "[DONE]"]);
+        let tool_ask = serde_json::json!({
+            "cmd": "ai-ask",
+            "question": "tool q",
+            "include_vault": true,
+            "dry_run": false,
+            "history": [],
+            "tools": true,
+            "stream": true
+        });
+        let frames = drive_connection(&shared, &format!("{tool_ask}\n"));
+        assert_eq!(frames.len(), 2, "1 delta + final result: {frames:?}");
+        assert_eq!(frames[0]["delta"], "tool done");
+        assert_eq!(frames[1]["ok"], true);
+        let result = &frames[1]["result"];
+        assert_eq!(result["answer"], "tool done");
+        assert_eq!(result["streamed"], true);
+        assert_eq!(result["tool_calls"][0]["name"], "context_overview");
+        assert!(result["tool_calls"][0].get("error").is_none(), "{result}");
+        assert_eq!(result["usage"]["total_tokens"], 21);
+        assert!(result["context_included"].as_bool().unwrap_or(false));
+        let bodies = mock.bodies();
+        assert_eq!(bodies.len(), 2);
+        for body in &bodies {
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["tools"].as_array().map(Vec::len), Some(4));
+        }
 
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);

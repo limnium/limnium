@@ -2368,31 +2368,170 @@ fn ai_ask_tools_require_budget_prints_trace_and_previews() {
     assert_eq!(mock.count(), before);
 }
 
+#[cfg(unix)]
 #[test]
-fn ai_stream_with_daemon_fails_clearly_for_ask_and_chat() {
-    let work = Work::new("stream-daemon");
+#[allow(clippy::too_many_lines)]
+fn ai_stream_over_daemon_ask_chat_and_tools() {
+    let short =
+        std::path::PathBuf::from("/tmp").join(format!("limai-stream-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&short);
+    fs::create_dir_all(&short).expect("short workdir");
+    let work = Work { path: short };
     let vault = work.join("vault");
-    let out = run_in(&vault, &["--daemon", "ai", "ask", "q", "--stream"]);
-    assert!(!out.status.success(), "daemon ask --stream fails");
-    assert!(
-        stderr(&out).contains("--stream works only in direct mode"),
-        "{}",
-        stderr(&out)
+    let src = work.join("src");
+    write(&src.join("keep.txt"), b"keep me");
+    assert_ok(&run_in(&vault, &["--json", "init"]), "init");
+    assert_ok(
+        &run_in(&vault, &["--json", "backup", path_str(&src)]),
+        "backup",
     );
+    let _daemon = start_ai_daemon(&vault, &src);
+    let mock = Mock::start();
+    let configured = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "config",
+            "--endpoint",
+            mock.endpoint(),
+            "--model",
+            "mock-model",
+        ],
+        "daemon ai config",
+    );
+    assert_eq!(configured["valid"], true, "{configured}");
+
+    let chunk_one = serde_json::json!({
+        "model": "mock-model",
+        "choices": [{"index": 0, "delta": {"content": "daemon "}}]
+    })
+    .to_string();
+    let chunk_two = serde_json::json!({
+        "choices": [{"index": 0, "delta": {"content": "stream"}}]
+    })
+    .to_string();
+
+    // Ask --stream over daemon IPC: deltas on stderr under --json, one
+    // valid JSON report on stdout, request carries "stream": true.
+    mock.queue_sse_events(&[&chunk_one, &chunk_two, "[DONE]"]);
+    let out = run_in(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "ask",
+            "stream over ipc?",
+            "--stream",
+        ],
+    );
+    assert_ok(&out, "daemon stream ask json");
+    let value: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout stays one valid JSON report");
+    assert_eq!(value["answer"], "daemon stream");
+    assert_eq!(value["sent"], true);
+    assert_eq!(value["streamed"], true);
+    assert!(stderr(&out).contains("daemon "), "{}", stderr(&out));
+    assert!(stderr(&out).contains("stream"), "{}", stderr(&out));
+    let request = mock.requests().remove(0);
+    assert_eq!(request.body["stream"], true);
+
+    // Dry run with --stream over daemon IPC sends nothing and returns the
+    // preview (no delta frames, `streamed: false`).
+    let before = mock.count();
+    let dry = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "ask",
+            "q",
+            "--stream",
+            "--dry-run",
+        ],
+        "daemon stream dry run",
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["sent"], false);
+    assert_eq!(dry["streamed"], false);
+    assert_eq!(dry["preview"]["stream"], true);
+    assert_eq!(mock.count(), before, "dry run sends nothing");
+
+    // Human output: deltas stream to stdout, final report lines follow
+    // without duplicating the full answer text.
+    mock.queue_sse_events(&[&chunk_one, &chunk_two, "[DONE]"]);
+    let out = run_in(&vault, &["--daemon", "ai", "ask", "human?", "--stream"]);
+    assert_ok(&out, "daemon stream ask human");
+    let text = stdout(&out);
+    assert_eq!(
+        text.matches("daemon stream").count(),
+        1,
+        "answer text is not duplicated: {text}"
+    );
+    assert!(text.contains("ai ask · model mock-model"), "{text}");
+
+    // Chat --stream over daemon IPC: deltas on stderr, NDJSON on stdout.
+    mock.queue_sse_events(&[&chunk_one, &chunk_two, "[DONE]"]);
     let out = run_in_with_stdin(
         &vault,
         &["--daemon", "--json", "ai", "chat", "--stream"],
-        "q\n",
+        "chat q\n",
     );
-    assert!(!out.status.success(), "daemon chat --stream fails");
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json error");
-    assert!(
-        value["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("--stream works only in direct mode"),
-        "{value}"
+    assert_ok(&out, "daemon stream chat");
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one json report");
+    assert_eq!(value["answer"], "daemon stream");
+    assert_eq!(value["streamed"], true);
+    assert!(stderr(&out).contains("daemon "), "{}", stderr(&out));
+
+    // Streaming works with --tools over daemon IPC too (streamed tool
+    // call round then a streamed final answer).
+    let raised = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "config",
+            "--max-requests-per-call",
+            "2",
+        ],
+        "raise max requests",
     );
+    assert_eq!(raised["valid"], true, "{raised}");
+    let tool_chunk = serde_json::json!({
+        "model": "mock-model",
+        "choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 0,
+            "id": "call_cli",
+            "type": "function",
+            "function": {"name": "context_overview", "arguments": "{}"}
+        }]}}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+    })
+    .to_string();
+    let answer_chunk = serde_json::json!({
+        "choices": [{"index": 0, "delta": {"content": "tool streamed"}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
+    })
+    .to_string();
+    mock.queue_sse_events(&[&tool_chunk, "[DONE]"]);
+    mock.queue_sse_events(&[&answer_chunk, "[DONE]"]);
+    let out = run_in(
+        &vault,
+        &[
+            "--daemon", "--json", "ai", "ask", "tool q", "--stream", "--tools",
+        ],
+    );
+    assert_ok(&out, "daemon stream tools ask");
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json report");
+    assert_eq!(value["answer"], "tool streamed");
+    assert_eq!(value["streamed"], true);
+    assert_eq!(value["tool_calls"][0]["name"], "context_overview");
+    assert_eq!(value["usage"]["total_tokens"], 21);
+    assert!(stderr(&out).contains("tool streamed"), "{}", stderr(&out));
 }
 
 #[test]

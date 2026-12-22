@@ -532,9 +532,12 @@ is also cleared on vault switch). **Allow read-only tools** sends
 `tools: true` for the bounded metadata-only tool loop and the answer
 shows the compact tool-call trace (`tool: <name> -> N bytes` / error);
 dry run previews send nothing. The panel renders the offline/unavailable
-state honestly and never fabricates sample history. Streaming is not
-available in the GUI (request/reply over daemon IPC); `limnium ai
-ask/chat --stream` is direct-mode only.
+state honestly and never fabricates sample history. Live asks stream
+over daemon IPC (`stream: true`): a `Streaming…` status shows the
+partial answer as deltas arrive (bounded to 4000 characters on screen),
+the final report replaces it with the full answer/trace/usage state,
+and a new ask supersedes an in-flight stream (stale generations are
+ignored).
 
 CLI parity: every setting is a `limnium` flag/config key; the pane
 prints the equivalent command on change ("this sets
@@ -1100,7 +1103,7 @@ workflow).
 | Settings — Native notifications toggle / test | app-local (`native_notifications` in `~/.limnium/app-settings.json`, `$LIMNIUM_APP_PREFS` override); daemon-side alerting remains `limnium notify …` |
 | Settings — Help & diagnostics export / log view | `limnium diagnostics [--out <file\|dir>] [--json] [--log-lines N]` |
 | Settings — Language (app) | `limnium --locale <tag> …`, `$LIMNIUM_LOCALE` (shared locale list: EN, DE, ES, FR, IT, JA, KO, PT, RU, ZH-Hans, ZH-Hant) |
-| Settings — AI assistant Q&A / history / tools | `limnium ai ask … [--context] [--path DIR] [--history-file FILE] [--tools] [--dry-run] --json`, `limnium ai chat … [--include-vault] [--path DIR] [--tools] [--dry-run] [--json]` (`Request::AiAsk` carries `history` + `tools`; streaming `--stream` is direct-mode only and not available in the GUI) |
+| Settings — AI assistant Q&A / history / tools / streaming | `limnium ai ask … [--context] [--path DIR] [--history-file FILE] [--tools] [--stream] [--dry-run] --json`, `limnium ai chat … [--include-vault] [--path DIR] [--tools] [--stream] [--dry-run] [--json]` (`Request::AiAsk` carries `history`, `tools`, `stream`; `--daemon ai ask/chat --stream` uses newline-delimited delta frames and live GUI asks stream the partial answer the same way) |
 
 Every GUI action goes through a daemon request that the CLI also
 issues: `Backup`, `CancelBackup`, `Restore`, `Schedule` /

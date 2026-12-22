@@ -427,7 +427,7 @@ limnium ai config --endpoint http://127.0.0.1:11434/v1/chat/completions \
 limnium ai test --dry-run               # redacted preview only; zero network
 limnium ai ask "how are my snapshots growing?" --context --json
 limnium ai ask "what changed?" --context --tools --json     # bounded read-only metadata tools
-limnium ai ask "and which is newest?" --stream              # streamed SSE deltas (direct mode)
+limnium ai ask "and which is newest?" --stream              # streamed SSE deltas (direct or --daemon)
 limnium ai chat --include-vault --json                      # multi-turn REPL (NDJSON), bounded history
 limnium ai duplicates --path ~/Pictures --dry-run --json
 limnium ai duplicates --path ~/Pictures --review-out ~/ai-review.json --json
@@ -448,8 +448,10 @@ the bounded metadata context only (no file contents, no vault access,
 no mutation), with strict argument validation, caps (4 per response,
 8 per call), verbatim error tool messages, and a metadata-only trace;
 live tools need `max_requests_per_call >= 2`. `--stream` decodes SSE
-incrementally in direct mode only (never over the single-reply daemon
-IPC; usage/cost stay unset when the stream omits usage). Duplicate review is
+incrementally in direct mode and over daemon IPC (newline-delimited
+delta frames then the final reply), combines with `--tools` (streamed
+tool-call loops), and keeps usage/cost unset when the stream omits
+usage. Duplicate review is
 advisory under the Trust law (exact clusters get `trust: "exact"`,
 similar clusters `review_required`; this command never deletes).
 Organize plans are strictly validated (relative paths only, no
@@ -460,12 +462,13 @@ Full reference, privacy model, local-model examples, cost/token honesty
 and residual gaps: [`docs/ai.md`](docs/ai.md).
 
 Every AI command also runs through the resident daemon with `--daemon`
-(streaming is direct-mode only), and the desktop app exposes the same
-daemon IPC flows: **Settings → AI
+(including `--daemon ai ask/chat --stream`), and the desktop app exposes
+the same daemon IPC flows: **Settings → AI
 assistant** (config, status, dry-run and live test, plus a read-only Q&A
 panel with a bounded in-memory conversation transcript, Clear
-conversation, an Allow read-only tools toggle with its trace, and
-honest offline/sample states), the duplicates
+conversation, an Allow read-only tools toggle with its trace, live
+streaming answers in a `Streaming…` state, and honest offline/sample
+states), the duplicates
 panel's **Ask AI for review (advisory)** (Trust-law badges, never
 mutates), and **Explorer → Live disk → AI folder organizer** (advisory
 plan summary, typed exact plan-id confirmation, Apply with a

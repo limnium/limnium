@@ -486,6 +486,7 @@ impl AiAskForm {
             dry_run,
             history: bounded,
             tools: self.tools,
+            stream: !dry_run,
         })
     }
 }
@@ -624,6 +625,136 @@ pub fn bounded_answer(answer: &str, max: usize) -> String {
     let mut out: String = answer.chars().take(max).collect();
     let _ = write!(out, "… (truncated, {total} chars total)");
     out
+}
+
+/// Maximum partial-answer characters kept while a live Q&A reply is
+/// streaming (same screen bound as the final answer rendering).
+pub const MAX_STREAM_CHARS: usize = MAX_ANSWER_CHARS;
+
+/// Pure streaming state for the Q&A panel's live asks: a monotonic
+/// generation counter that gates stale deltas/results from superseded
+/// asks, plus the partial answer accumulated for display — bounded to
+/// [`MAX_STREAM_CHARS`] characters on screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AiStreamBuffer {
+    generation: u64,
+    question: String,
+    text: String,
+    truncated: bool,
+    active: bool,
+}
+
+impl AiStreamBuffer {
+    /// Monotonic generation id of the current (or last) stream.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether a stream is currently in flight.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Whether `generation` is this buffer's current generation id
+    /// (in-flight or finished; stale generations from a superseded ask
+    /// return false).
+    #[must_use]
+    pub fn owns_generation(&self, generation: u64) -> bool {
+        generation == self.generation
+    }
+
+    /// Question belonging to the current (or last) stream.
+    #[must_use]
+    pub fn question(&self) -> &str {
+        &self.question
+    }
+
+    /// Accumulated partial answer (at most [`MAX_STREAM_CHARS`] chars).
+    #[must_use]
+    pub fn partial(&self) -> &str {
+        &self.text
+    }
+
+    /// Begin a new stream generation (supersedes any in-flight stream;
+    /// stale events from the old one are ignored), clearing the partial
+    /// answer. Returns the new generation id.
+    pub fn begin(&mut self, question: &str) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.question = question.to_string();
+        self.text.clear();
+        self.truncated = false;
+        self.active = true;
+        self.generation
+    }
+
+    /// Apply one delta for `generation`. Stale generations are ignored
+    /// (returns false). Text past [`MAX_STREAM_CHARS`] is dropped and
+    /// flagged for the display ellipsis. Returns true when the delta
+    /// was applied.
+    pub fn apply_delta(&mut self, generation: u64, delta: &str) -> bool {
+        if !self.active || generation != self.generation {
+            return false;
+        }
+        let room = MAX_STREAM_CHARS.saturating_sub(self.text.chars().count());
+        if delta.chars().count() > room {
+            self.truncated = true;
+            if room > 0 {
+                let piece: String = delta.chars().take(room).collect();
+                self.text.push_str(&piece);
+            }
+        } else {
+            self.text.push_str(delta);
+        }
+        true
+    }
+
+    /// Finish the stream for `generation` (ignored when stale).
+    /// Returns true when the generation was the current active stream.
+    pub fn finish(&mut self, generation: u64) -> bool {
+        if !self.active || generation != self.generation {
+            return false;
+        }
+        self.active = false;
+        true
+    }
+
+    /// Invalidate any in-flight stream (its events are ignored) and
+    /// clear the buffer (Clear conversation / vault switch).
+    pub fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.question.clear();
+        self.text.clear();
+        self.truncated = false;
+        self.active = false;
+    }
+
+    /// Partial answer text for display, bounded to
+    /// [`MAX_STREAM_CHARS`] (with a trailing ellipsis when further
+    /// streamed text was not kept).
+    #[must_use]
+    pub fn display_text(&self) -> String {
+        if self.truncated {
+            let mut out = self.text.clone();
+            out.push('…');
+            out
+        } else {
+            self.text.clone()
+        }
+    }
+}
+
+/// Lines for an in-flight streaming Q&A answer: a "Streaming…" status
+/// line plus the bounded partial answer once any text has arrived.
+#[must_use]
+pub fn stream_lines(buffer: &AiStreamBuffer) -> Vec<String> {
+    let mut lines = vec!["Streaming…".to_string()];
+    let text = buffer.display_text();
+    if !text.is_empty() {
+        lines.push(format!("answer: {text}"));
+    }
+    lines
 }
 
 /// Honest state sentence for a Q&A reply.
@@ -1553,11 +1684,13 @@ mod tests {
         assert!(request.include_vault);
         assert_eq!(request.path.as_deref(), Some("/tmp/space"));
         assert!(request.dry_run);
+        assert!(!request.stream, "dry run previews without streaming");
 
         form.path = "   ".to_string();
         let no_path = form.build_request(false).expect("blank path omitted");
         assert!(no_path.path.is_none(), "blank path is omitted");
         assert!(!no_path.dry_run);
+        assert!(no_path.stream, "live asks stream the answer");
 
         form.question = "x".repeat(limnium_core::ai::ASK_MAX_QUESTION_CHARS + 1);
         let too_long = form
@@ -1699,6 +1832,82 @@ mod tests {
         assert_eq!(single.turns().len(), 1);
         single.clear();
         assert!(single.is_empty());
+    }
+
+    #[test]
+    fn stream_buffer_accumulates_caps_and_gates_stale_generations() {
+        let mut buffer = AiStreamBuffer::default();
+        assert!(!buffer.is_active());
+        assert_eq!(buffer.generation(), 0);
+        assert!(!buffer.owns_generation(5));
+        assert!(!buffer.apply_delta(0, "ignored when idle"));
+        assert_eq!(buffer.partial(), "");
+
+        let first = buffer.begin("first question");
+        assert_eq!(first, 1);
+        assert!(buffer.is_active());
+        assert_eq!(buffer.question(), "first question");
+        assert!(buffer.owns_generation(first));
+        assert!(buffer.apply_delta(first, "Hel"));
+        assert!(buffer.apply_delta(first, "lo"));
+        assert_eq!(buffer.partial(), "Hello");
+        assert_eq!(
+            stream_lines(&buffer),
+            vec!["Streaming…".to_string(), "answer: Hello".to_string()]
+        );
+        assert!(buffer.finish(first));
+        assert!(!buffer.is_active(), "finish ends the stream");
+        assert!(
+            !buffer.apply_delta(first, "late"),
+            "finished rejects deltas"
+        );
+        assert!(!buffer.finish(first), "second finish is ignored");
+
+        // A new ask supersedes the previous generation; stale deltas and
+        // stale finishes are ignored.
+        let second = buffer.begin("second question");
+        assert_eq!(second, 2);
+        assert!(buffer.partial().is_empty(), "begin clears the buffer");
+        assert!(buffer.is_active());
+        assert!(!buffer.apply_delta(first, "stale"));
+        assert!(!buffer.finish(first), "stale finish ignored");
+        assert!(
+            buffer.is_active(),
+            "stale finish does not end the new stream"
+        );
+        assert!(!buffer.owns_generation(first));
+        assert!(buffer.apply_delta(second, "fresh"));
+        assert_eq!(buffer.partial(), "fresh");
+        assert!(stream_lines(&buffer).join("\n").contains("fresh"));
+
+        // Reset invalidates the in-flight generation and clears state.
+        buffer.reset();
+        assert!(!buffer.is_active());
+        assert_eq!(buffer.partial(), "");
+        assert_eq!(buffer.question(), "");
+        assert!(!buffer.owns_generation(second));
+        assert!(!buffer.apply_delta(second, "after reset"));
+
+        // The partial answer is capped at MAX_STREAM_CHARS on screen.
+        let third = buffer.begin("long");
+        let chunk = "x".repeat(MAX_STREAM_CHARS / 2 + 10);
+        assert!(buffer.apply_delta(third, &chunk));
+        assert!(buffer.apply_delta(third, &chunk));
+        assert_eq!(buffer.partial().chars().count(), MAX_STREAM_CHARS);
+        assert!(
+            buffer.display_text().ends_with('…'),
+            "overflow is flagged with an ellipsis"
+        );
+        assert_eq!(buffer.display_text().chars().count(), MAX_STREAM_CHARS + 1);
+        // A multi-byte delta is truncated on a character boundary.
+        let fourth = buffer.begin("unicode");
+        let wide = "é".repeat(MAX_STREAM_CHARS + 5);
+        assert!(buffer.apply_delta(fourth, &wide));
+        assert_eq!(buffer.partial().chars().count(), MAX_STREAM_CHARS);
+        assert!(buffer.display_text().ends_with('…'));
+        let lines = stream_lines(&buffer);
+        assert_eq!(lines[0], "Streaming…");
+        assert!(lines[1].starts_with("answer: é"));
     }
 
     #[test]
