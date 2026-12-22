@@ -524,8 +524,9 @@ icon (a native toast carries the level through its presentation).
     `Contents/Frameworks/LimniumStatus.dylib`,
     `Contents/Frameworks/LimniumQuickLook.dylib`,
     `Contents/Frameworks/LimniumTrash.dylib`,
-    `Contents/Frameworks/LimniumKeychain.dylib`, and
-    `Contents/Frameworks/LimniumPrivilege.dylib` and passes in a bundle.
+    `Contents/Frameworks/LimniumKeychain.dylib`,
+    `Contents/Frameworks/LimniumPrivilege.dylib`, and
+    `Contents/Frameworks/LimniumFileProviderDomain.dylib` and passes in a bundle.
 14. Quick Look (#137): in the packaged app, scan a live folder and click
     **Quick Look** on a largest-file or top-directory row (the panel
     opens and updates on a second click; Esc/close hides it), then click

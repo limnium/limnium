@@ -330,7 +330,9 @@ limnium setup --local [--source DIR ...] [--home DIR] [--rpo 1h] [--webhook http
 - [x] Finder integration: the read-only Finder File Provider extension
       (#161) plus **Restore to original location** (#162), with Finder
       drag-out of restored files via the File Provider extension; the
-      WebDAV bridge stays the fallback.
-- [ ] Residual: signed/notarized Finder verification and app-side
-      `NSFileProviderDomain` registration remain owner-secret-gated
-      (the Spotlight import extension ships metadata-only).
+      WebDAV bridge stays the fallback. App-side `NSFileProviderDomain`
+      registration ships through Settings → Finder integration
+      (`LimniumFileProviderDomain.dylib`).
+- [ ] Residual: signed/notarized Finder verification remains
+      owner-secret-gated (the Spotlight import extension ships
+      metadata-only).

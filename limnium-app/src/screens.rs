@@ -15,7 +15,7 @@ use gpui::{
 
 use crate::ai_ui::{
     self, AiAskField, AiAskForm, AiConfigField, AiConfigForm, AiConfigStatus, AiConversation,
-    AiOrganizeField, AiOrganizeFlow,
+    AiOrganizeField, AiOrganizeFlow, AiStreamBuffer,
 };
 use crate::drill_ui::ReportFormat;
 use crate::duplicates_ui::{self, DuplicatesField, DuplicatesForm};
@@ -23,10 +23,10 @@ use crate::exclusions_ui::{ExclusionField, ExclusionsForm};
 use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout, truncate_to_width};
 use crate::junk_ui::{self, JunkField, JunkForm};
 use crate::model::{
-    expand_home, rpo_literal, AiConfigView, CleanupFlow, CloudSyncScheduleUpdate, Decisions,
-    DrillRequest, Health, NodeKind, Outcome, Policy, PolicyInfo, Provenance, ProviderField,
-    ProviderForm, ProviderKind, RestoreListing, ReviewCluster, ReviewSummary, Screen, Settings,
-    SnapshotInfo, TreeNode, Variant, VaultClient, VaultStatus, RPO_CHOICES,
+    expand_home, rpo_literal, AiAskStreamEvent, AiConfigView, CleanupFlow, CloudSyncScheduleUpdate,
+    Decisions, DrillRequest, Health, NodeKind, Outcome, Policy, PolicyInfo, Provenance,
+    ProviderField, ProviderForm, ProviderKind, RestoreListing, ReviewCluster, ReviewSummary,
+    Screen, Settings, SnapshotInfo, TreeNode, Variant, VaultClient, VaultStatus, RPO_CHOICES,
 };
 use crate::onboarding::{
     finish_onboarding, probe_vault, reopen_onboarding, should_show_onboarding, skip_onboarding,
@@ -61,6 +61,9 @@ const STATUS_POLL_INTERVAL_SECS: u64 = 1;
 /// How often the app checks for an activation request from a second
 /// launch (#164).
 const ACTIVATION_POLL_MILLIS: u64 = 500;
+/// How often the UI task drains streamed Q&A deltas from the
+/// background IPC thread.
+const AI_ASK_STREAM_POLL_MILLIS: u64 = 25;
 
 /// Open the main application window with `entity` as its root view.
 /// Used at startup and to reopen the window after it was closed (Dock
@@ -211,6 +214,8 @@ pub struct LimniumApp {
     diag_attempted: bool,
     /// Settings → Background protection: cached daemon service state.
     service_status: Option<crate::service_ui::ServiceStatus>,
+    /// Settings → Finder integration: cached File Provider domain status.
+    finder_status: Option<crate::file_provider_domain::DomainStatus>,
     /// Shell-level focus fallback so app shortcuts keep working even
     /// when the previously focused control disappears on navigation.
     root_focus: FocusHandle,
@@ -278,6 +283,8 @@ pub struct LimniumApp {
     ai_ask_error: Option<String>,
     /// Bounded in-memory Q&A transcript (prior turns sent with each ask).
     ai_ask_conversation: AiConversation,
+    /// In-flight streamed Q&A answer state (generation-gated buffer).
+    ai_ask_stream: AiStreamBuffer,
     /// AI folder organizer flow (plan → exact-id confirm → apply → undo).
     ai_organize: AiOrganizeFlow,
     ai_organize_focus: [FocusHandle; 2],
@@ -312,6 +319,14 @@ enum CleanupWhich {
     Space,
     Duplicates,
     Junk,
+}
+
+/// Tone class for the Settings → Finder integration status line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinderStatusTone {
+    Ok,
+    Muted,
+    Warn,
 }
 
 impl CleanupWhich {
@@ -422,6 +437,7 @@ impl LimniumApp {
             diag_panel: None,
             diag_attempted: false,
             service_status: None,
+            finder_status: None,
             root_focus,
             nav_focus,
             search_form: SearchForm::default(),
@@ -475,6 +491,7 @@ impl LimniumApp {
             ai_ask_report: None,
             ai_ask_error: None,
             ai_ask_conversation: AiConversation::default(),
+            ai_ask_stream: AiStreamBuffer::default(),
             ai_organize: AiOrganizeFlow::default(),
             ai_organize_focus,
             recovery_media: RecoveryMediaFlow::default(),
@@ -543,6 +560,9 @@ impl LimniumApp {
                     self.screen = screen;
                     self.restore_sheet = false;
                     self.palette_open = false;
+                    if screen == Screen::Settings {
+                        self.refresh_finder_status();
+                    }
                 }
                 crate::deeplink::DeepLink::Backup => {
                     let outcome = self.client.trigger_backup();
@@ -650,6 +670,9 @@ impl LimniumApp {
             crate::palette::PaletteAction::Screen(screen) => {
                 self.screen = *screen;
                 self.restore_sheet = false;
+                if *screen == Screen::Settings {
+                    self.refresh_finder_status();
+                }
             }
             crate::palette::PaletteAction::Backup => {
                 let outcome = self.client.trigger_backup();
@@ -1309,6 +1332,9 @@ impl LimniumApp {
         if self.screen != screen {
             self.screen = screen;
             self.restore_sheet = false;
+            if screen == Screen::Settings {
+                self.refresh_finder_status();
+            }
             let nav_has_focus = self
                 .nav_focus
                 .iter()
@@ -4003,7 +4029,7 @@ impl LimniumApp {
                 cx.notify();
             }
             PathInputEdit::Submit => {
-                self.submit_ai_ask(false);
+                self.submit_ai_ask(false, cx);
                 cx.notify();
             }
             PathInputEdit::Ignore => {}
@@ -4068,7 +4094,7 @@ impl LimniumApp {
             )
     }
 
-    fn submit_ai_ask(&mut self, dry_run: bool) {
+    fn submit_ai_ask(&mut self, dry_run: bool, cx: &mut Context<Self>) {
         let mut form = self.ai_ask_form.clone();
         let home = crate::model::home_dir();
         form.path = crate::model::expand_home(&form.path, home.as_deref());
@@ -4076,20 +4102,129 @@ impl LimniumApp {
             match form.build_request_with_history(dry_run, self.ai_ask_conversation.turns()) {
                 Ok(request) => request,
                 Err(error) => {
+                    self.ai_ask_stream.reset();
                     self.ai_ask_report = None;
                     self.ai_ask_error = Some(error);
                     return;
                 }
             };
         let offline = self.client.offline();
-        match self.client.ai_ask(&request) {
-            Some(Ok(report)) => {
+        if dry_run {
+            // Dry-run previews are non-streaming (nothing is sent).
+            self.ai_ask_stream.reset();
+            match self.client.ai_ask(&request) {
+                Some(Ok(report)) => {
+                    self.ai_ask_report = Some(report);
+                    self.ai_ask_error = None;
+                }
+                Some(Err(error)) => {
+                    self.ai_ask_report = None;
+                    self.ai_ask_error = Some(error);
+                }
+                None => {
+                    self.ai_ask_report = None;
+                    self.ai_ask_error =
+                        Some(ai_ui::unavailable_message(offline, "ask the AI assistant"));
+                }
+            }
+            return;
+        }
+        // Live asks stream over daemon IPC. Beginning a new generation
+        // supersedes any in-flight stream (its events are ignored); the
+        // background thread sends deltas + Done over an mpsc channel that
+        // a UI task drains with bounded polling.
+        let generation = self.ai_ask_stream.begin(&request.question);
+        self.ai_ask_report = None;
+        self.ai_ask_error = None;
+        if let Some(receiver) = self.client.ai_ask_streaming(&request) {
+            Self::spawn_ai_ask_stream(generation, receiver, cx);
+        } else {
+            self.ai_ask_stream.reset();
+            self.ai_ask_error = Some(ai_ui::unavailable_message(offline, "ask the AI assistant"));
+        }
+    }
+
+    /// Poll the background streaming channel from a UI task, applying
+    /// drained deltas and the final result for `generation` and
+    /// notifying the UI. Stale generations (superseded asks or reset)
+    /// stop polling.
+    fn spawn_ai_ask_stream(
+        generation: u64,
+        receiver: std::sync::mpsc::Receiver<AiAskStreamEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| loop {
+            let mut deltas: Vec<String> = Vec::new();
+            let mut done: Option<Result<limnium_core::ai::AiAskReport, String>> = None;
+            loop {
+                match receiver.try_recv() {
+                    Ok(AiAskStreamEvent::Delta(delta)) => deltas.push(delta),
+                    Ok(AiAskStreamEvent::Done(result)) => {
+                        done = Some(result);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        done = Some(Err(
+                            "AI ask stream ended unexpectedly without a result".to_string()
+                        ));
+                        break;
+                    }
+                }
+            }
+            let mut finished = false;
+            if !deltas.is_empty() || done.is_some() {
+                let updated = this.update(cx, |this, cx| {
+                    let finished = this.apply_ai_ask_stream(generation, &deltas, done);
+                    cx.notify();
+                    finished
+                });
+                match updated {
+                    Ok(value) => finished = value,
+                    Err(_) => break,
+                }
+            }
+            if finished {
+                break;
+            }
+            let stale = this
+                .update(cx, |this, _| {
+                    !this.ai_ask_stream.owns_generation(generation)
+                })
+                .unwrap_or(true);
+            if stale {
+                break;
+            }
+            Timer::after(Duration::from_millis(AI_ASK_STREAM_POLL_MILLIS)).await;
+        })
+        .detach();
+    }
+
+    /// Apply drained stream events for `generation`; returns true when
+    /// this generation's stream is finished (or stale) so polling can
+    /// stop.
+    fn apply_ai_ask_stream(
+        &mut self,
+        generation: u64,
+        deltas: &[String],
+        done: Option<Result<limnium_core::ai::AiAskReport, String>>,
+    ) -> bool {
+        if !self.ai_ask_stream.owns_generation(generation) {
+            return true;
+        }
+        for delta in deltas {
+            self.ai_ask_stream.apply_delta(generation, delta);
+        }
+        let Some(result) = done else {
+            return false;
+        };
+        self.ai_ask_stream.finish(generation);
+        match result {
+            Ok(report) => {
+                let question = self.ai_ask_stream.question().to_string();
                 let mut history_error = None;
                 if report.sent && !report.dry_run && !report.answer.trim().is_empty() {
-                    if let Err(error) = self
-                        .ai_ask_conversation
-                        .record(&request.question, &report.answer)
-                    {
+                    if let Err(error) = self.ai_ask_conversation.record(&question, &report.answer) {
                         history_error = Some(format!(
                             "answer received but conversation history could not be updated: {error}"
                         ));
@@ -4098,16 +4233,12 @@ impl LimniumApp {
                 self.ai_ask_report = Some(report);
                 self.ai_ask_error = history_error;
             }
-            Some(Err(error)) => {
+            Err(error) => {
                 self.ai_ask_report = None;
                 self.ai_ask_error = Some(error);
             }
-            None => {
-                self.ai_ask_report = None;
-                self.ai_ask_error =
-                    Some(ai_ui::unavailable_message(offline, "ask the AI assistant"));
-            }
         }
+        true
     }
 
     fn submit_ai_duplicate_review(&mut self, dry_run: bool) {
@@ -4944,6 +5075,7 @@ impl LimniumApp {
         self.reset_search();
         // A conversation belongs to the vault it was asked about.
         self.ai_ask_conversation.clear();
+        self.ai_ask_stream.reset();
         self.ai_ask_report = None;
         self.ai_ask_error = None;
     }
@@ -11016,6 +11148,7 @@ impl LimniumApp {
         self.ensure_diagnostics_loaded();
         self.ensure_ai_config_loaded();
         self.ensure_service_status_loaded();
+        self.ensure_finder_status_loaded();
         let settings = self.client.settings();
         if !self.exclusions_loaded {
             self.exclusions_form = ExclusionsForm::from_schedule(
@@ -11058,6 +11191,7 @@ impl LimniumApp {
         )
         .child(self.settings_service_card(cx))
         .child(self.settings_startup_card(cx))
+        .child(self.settings_finder_card(cx))
         .child(
             div()
                 .flex()
@@ -13323,6 +13457,138 @@ impl LimniumApp {
             ))
     }
 
+    // ----- Settings: Finder integration (File Provider domain) ---------
+
+    /// Re-read the File Provider domain registration status.
+    fn refresh_finder_status(&mut self) {
+        self.finder_status = Some(crate::file_provider_domain::status());
+    }
+
+    /// Load the cached Finder integration status once per Settings open.
+    fn ensure_finder_status_loaded(&mut self) {
+        if self.finder_status.is_none() {
+            self.refresh_finder_status();
+        }
+    }
+
+    /// Pure presentation helper for Settings → Finder integration: the
+    /// status line's tone class (mapped to a theme color in the card) and
+    /// one-line text.
+    fn finder_status_presentation(
+        status: &crate::file_provider_domain::DomainStatus,
+    ) -> (FinderStatusTone, String) {
+        use crate::file_provider_domain::DomainStatus;
+        let tone = match status {
+            DomainStatus::Registered => FinderStatusTone::Ok,
+            DomainStatus::NotRegistered => FinderStatusTone::Muted,
+            DomainStatus::Unavailable(_) | DomainStatus::Failed(_) => FinderStatusTone::Warn,
+        };
+        (tone, status.summary())
+    }
+
+    /// Register the `com.limnium.Limnium.FileProvider` domain so Finder can
+    /// show Limnium snapshots through the embedded File Provider extension.
+    fn enable_finder_browsing(&mut self, cx: &mut Context<Self>) {
+        match crate::file_provider_domain::add_domain() {
+            Ok(()) => {
+                self.toast = Some(
+                    "Finder browsing enabled — the Limnium snapshots File Provider domain is registered"
+                        .into(),
+                );
+            }
+            Err(error) => {
+                self.toast = Some(format!("Enable Finder browsing failed: {error}").into());
+            }
+        }
+        self.refresh_finder_status();
+        cx.notify();
+    }
+
+    /// Unregister the Limnium File Provider domain (the `WebDAV` fallback and
+    /// the embedded extension stay in place).
+    fn disable_finder_browsing(&mut self, cx: &mut Context<Self>) {
+        match crate::file_provider_domain::remove_domain() {
+            Ok(()) => {
+                self.toast = Some("Finder browsing disabled — domain removed".into());
+            }
+            Err(error) => {
+                self.toast = Some(format!("Disable Finder browsing failed: {error}").into());
+            }
+        }
+        self.refresh_finder_status();
+        cx.notify();
+    }
+
+    /// Settings → Finder integration: register/unregister the read-only
+    /// File Provider domain and show its current registration status.
+    fn settings_finder_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let status = self
+            .finder_status
+            .clone()
+            .unwrap_or_else(crate::file_provider_domain::status);
+        let (tone, state_line) = Self::finder_status_presentation(&status);
+        let tone = match tone {
+            FinderStatusTone::Ok => theme::ok(),
+            FinderStatusTone::Muted => theme::fg_muted(),
+            FinderStatusTone::Warn => theme::warn(),
+        };
+        let card = Self::panel("Finder integration")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(dot(tone, 8.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::fg())
+                            .child(state_line),
+                    ),
+            )
+            .child(Self::hint(
+                "The read-only File Provider extension ships in the app bundle. Enabling \
+                 registers the com.limnium.Limnium.FileProvider domain so Finder can show \
+                 Limnium snapshots; Finder visibility requires a signed, notarized build. \
+                 The WebDAV fallback (limnium serve --webdav) stays available."
+                    .to_string(),
+            ));
+        let row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Self::button(
+                cx,
+                "finder-enable",
+                "Enable Finder browsing",
+                theme::accent(),
+                theme::bg(),
+                |this, _, _, cx| this.enable_finder_browsing(cx),
+            ))
+            .child(Self::button(
+                cx,
+                "finder-disable",
+                "Disable Finder browsing",
+                theme::muted(),
+                theme::fg(),
+                |this, _, _, cx| this.disable_finder_browsing(cx),
+            ))
+            .child(Self::button(
+                cx,
+                "finder-refresh",
+                "Refresh",
+                theme::muted(),
+                theme::fg(),
+                |this, _, _, cx| {
+                    this.refresh_finder_status();
+                    cx.notify();
+                },
+            ));
+        card.child(row)
+    }
+
     /// Settings → About Limnium (#163): version, license, and links.
     fn settings_about_card(cx: &mut Context<Self>) -> Div {
         let version = env!("CARGO_PKG_VERSION");
@@ -14150,7 +14416,7 @@ impl LimniumApp {
             .border_color(theme::border());
         section = section.child(Self::section_label("ASK AI — READ-ONLY Q&A"));
         section = section.child(Self::hint(
-            "Ask a question about your vault or a folder. Only deterministic metadata summaries (vault status, latest snapshot rows, bounded space-scan summary) are sent — never file contents. Prior Q/A turns are kept in a bounded in-memory conversation (same limits as the CLI history: at most 8 turns / 16 KiB, long answers truncated) and sent with each ask; Clear conversation forgets them. Allow read-only tools lets the model call four bounded metadata-only tools over that same context (no file contents, no vault access, no mutation; needs max_requests_per_call >= 2 in the daemon's ai.json). The answer is advisory and read-only: nothing is deleted, moved, or changed. Answers are bounded on screen; remember the model can be wrong. Streaming is CLI/direct-mode only and not available in this panel."
+            "Ask a question about your vault or a folder. Only deterministic metadata summaries (vault status, latest snapshot rows, bounded space-scan summary) are sent — never file contents. Prior Q/A turns are kept in a bounded in-memory conversation (same limits as the CLI history: at most 8 turns / 16 KiB, long answers truncated) and sent with each ask; Clear conversation forgets them. Allow read-only tools lets the model call four bounded metadata-only tools over that same context (no file contents, no vault access, no mutation; needs max_requests_per_call >= 2 in the daemon's ai.json). The answer is advisory and read-only: nothing is deleted, moved, or changed. Answers are bounded on screen; remember the model can be wrong. Live asks stream over daemon IPC: Streaming… shows the partial answer as deltas arrive (bounded to 4000 characters on screen), and a new ask supersedes an in-flight one."
                 .to_string(),
         ));
         if offline {
@@ -14201,6 +14467,7 @@ impl LimniumApp {
                     theme::fg(),
                     |this, _, _, cx| {
                         this.ai_ask_conversation.clear();
+                        this.ai_ask_stream.reset();
                         this.ai_ask_report = None;
                         this.ai_ask_error = None;
                         cx.notify();
@@ -14213,7 +14480,7 @@ impl LimniumApp {
                     theme::muted(),
                     theme::fg(),
                     |this, _, _, cx| {
-                        this.submit_ai_ask(true);
+                        this.submit_ai_ask(true, cx);
                         cx.notify();
                     },
                 ))
@@ -14224,7 +14491,7 @@ impl LimniumApp {
                     theme::accent(),
                     theme::bg(),
                     |this, _, _, cx| {
-                        this.submit_ai_ask(false);
+                        this.submit_ai_ask(false, cx);
                         cx.notify();
                     },
                 )),
@@ -14236,6 +14503,12 @@ impl LimniumApp {
                     .text_color(theme::danger())
                     .child(format!("AI ask failed: {error}")),
             );
+        }
+        if self.ai_ask_stream.is_active() {
+            section = section.child(Self::render_text_lines(
+                "AI ASK — STREAMING",
+                &ai_ui::stream_lines(&self.ai_ask_stream),
+            ));
         }
         if !self.ai_ask_conversation.is_empty() {
             section = section.child(Self::render_text_lines(
@@ -14250,7 +14523,7 @@ impl LimniumApp {
             ));
         }
         section.child(Self::hint(
-            "Dry run sends nothing (redacted preview only). Enter in the question field runs a live ask. CLI twin: limnium ai ask <question> [--context] [--path DIR] [--stream] [--tools] [--history-file FILE] [--dry-run] --json and limnium ai chat (also over --daemon; streaming is direct-mode only).".to_string(),
+            "Dry run sends nothing (redacted preview only). Enter in the question field runs a live ask. CLI twin: limnium ai ask <question> [--context] [--path DIR] [--stream] [--tools] [--history-file FILE] [--dry-run] --json and limnium ai chat (also over --daemon; live asks stream their partial answer as it arrives).".to_string(),
         ))
     }
 
@@ -15248,6 +15521,26 @@ mod tests {
             .collect();
         assert_eq!(glyphs.len(), Screen::ALL.len());
         assert!(glyphs.contains(&"shield"));
+    }
+
+    #[test]
+    fn finder_status_presentation_maps_each_state() {
+        use crate::file_provider_domain::DomainStatus;
+        let (tone, line) = LimniumApp::finder_status_presentation(&DomainStatus::Registered);
+        assert_eq!(tone, FinderStatusTone::Ok);
+        assert!(line.contains("Finder browsing enabled"));
+        let (tone, line) = LimniumApp::finder_status_presentation(&DomainStatus::NotRegistered);
+        assert_eq!(tone, FinderStatusTone::Muted);
+        assert!(line.contains("not enabled"));
+        let (tone, line) = LimniumApp::finder_status_presentation(&DomainStatus::Unavailable(
+            "no shim".to_string(),
+        ));
+        assert_eq!(tone, FinderStatusTone::Warn);
+        assert!(line.contains("no shim"));
+        let (tone, line) =
+            LimniumApp::finder_status_presentation(&DomainStatus::Failed("boom".to_string()));
+        assert_eq!(tone, FinderStatusTone::Warn);
+        assert!(line.contains("boom"));
     }
 }
 

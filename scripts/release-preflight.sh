@@ -16,8 +16,8 @@
 #      present; --require-sparkle makes their absence a failure), and
 #      LimniumNotify.dylib / LimniumStatus.dylib / LimniumQuickLook.dylib /
 #      LimniumTrash.dylib / LimniumKeychain.dylib /
-#      LimniumPrivilege.dylib embedded (always built by
-#      package-macos-app.sh).
+#      LimniumPrivilege.dylib / LimniumFileProviderDomain.dylib embedded
+#      (always built by package-macos-app.sh).
 #   8. Finder File Provider extension embedded at
 #      Contents/PlugIns/LimniumFileProvider.appex with a well-formed
 #      Info.plist (NSExtension point com.apple.fileprovider-nonui, principal
@@ -184,6 +184,18 @@ if [[ "${ALLOW_UNSIGNED}" -eq 0 ]]; then
         fail "app signature carries no entitlements"
     fi
 fi
+
+# ------------------------------------------------------------------
+section "Packaging sources"
+# ------------------------------------------------------------------
+for f in "${REPO_ROOT}/packaging/macos/fileprovider/LimniumFileProviderDomain.m" \
+    "${REPO_ROOT}/packaging/macos/fileprovider/LimniumFileProviderDomain.h"; do
+    if [[ -f "${f}" ]]; then
+        pass "${f#${REPO_ROOT}/} present"
+    else
+        fail "missing ${f#${REPO_ROOT}/}"
+    fi
+done
 
 # ------------------------------------------------------------------
 section "Icon and resources"
@@ -496,6 +508,7 @@ QUICKLOOK_SHIM="${APP_PATH}/Contents/Frameworks/LimniumQuickLook.dylib"
 TRASH_SHIM="${APP_PATH}/Contents/Frameworks/LimniumTrash.dylib"
 KEYCHAIN_SHIM="${APP_PATH}/Contents/Frameworks/LimniumKeychain.dylib"
 PRIVILEGE_SHIM="${APP_PATH}/Contents/Frameworks/LimniumPrivilege.dylib"
+FILE_PROVIDER_DOMAIN_SHIM="${APP_PATH}/Contents/Frameworks/LimniumFileProviderDomain.dylib"
 if [[ -f "${NOTIFY_SHIM}" ]]; then
     pass "LimniumNotify.dylib embedded"
     if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
@@ -583,6 +596,24 @@ if [[ -f "${PRIVILEGE_SHIM}" ]]; then
     fi
 else
     fail "LimniumPrivilege.dylib missing (Contents/Frameworks)"
+fi
+if [[ -f "${FILE_PROVIDER_DOMAIN_SHIM}" && -s "${FILE_PROVIDER_DOMAIN_SHIM}" ]]; then
+    pass "LimniumFileProviderDomain.dylib embedded"
+    if otool -L "${FILE_PROVIDER_DOMAIN_SHIM}" 2>/dev/null | grep -F "FileProvider.framework" >/dev/null; then
+        pass "LimniumFileProviderDomain.dylib links FileProvider.framework"
+    else
+        fail "LimniumFileProviderDomain.dylib does not link FileProvider.framework"
+    fi
+    if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
+        fp_domain_archs="$(lipo -archs "${FILE_PROVIDER_DOMAIN_SHIM}" 2>/dev/null || true)"
+        if [[ "${fp_domain_archs}" == *arm64* && "${fp_domain_archs}" == *x86_64* ]]; then
+            pass "LimniumFileProviderDomain.dylib universal (${fp_domain_archs})"
+        else
+            fail "LimniumFileProviderDomain.dylib is not universal: ${fp_domain_archs}"
+        fi
+    fi
+else
+    fail "LimniumFileProviderDomain.dylib missing or empty (Contents/Frameworks)"
 fi
 if [[ -d "${SPARKLE_FW}" ]]; then
     if [[ -f "${SPARKLE_FW}/Versions/Current/Sparkle" || -f "${SPARKLE_FW}/Sparkle" || -f "${SPARKLE_FW}/Versions/B/Sparkle" ]]; then

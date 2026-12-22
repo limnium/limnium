@@ -532,9 +532,12 @@ is also cleared on vault switch). **Allow read-only tools** sends
 `tools: true` for the bounded metadata-only tool loop and the answer
 shows the compact tool-call trace (`tool: <name> -> N bytes` / error);
 dry run previews send nothing. The panel renders the offline/unavailable
-state honestly and never fabricates sample history. Streaming is not
-available in the GUI (request/reply over daemon IPC); `limnium ai
-ask/chat --stream` is direct-mode only.
+state honestly and never fabricates sample history. Live asks stream
+over daemon IPC (`stream: true`): a `Streaming…` status shows the
+partial answer as deltas arrive (bounded to 4000 characters on screen),
+the final report replaces it with the full answer/trace/usage state,
+and a new ask supersedes an in-flight stream (stale generations are
+ignored).
 
 **Bootable recovery media (Settings).** The **Bootable recovery media**
 card writes a user-supplied OS installer image to a Unix block device
@@ -755,14 +758,24 @@ panel API. The app therefore:
   `packaging/macos/fileprovider/LimniumFileProvider.entitlements`
   (`com.apple.security.app-sandbox = false`, matching the non-sandboxed
   host). Unsigned/CI builds compile the extension and validate the embedded
-  appex in `scripts/release-preflight.sh` and `Limnium --self-test`;
-  registering an `NSFileProviderDomain` from the app
-  (`NSFileProviderManager addDomain:`), enabling it in System Settings →
-  General → Login Items & Extensions → File Provider/Finder, and verifying
-  browsing/copying in Finder require a signed, notarized build with the
-  owner's Developer ID/notarization secrets, and remain the honest
-  signed-build follow-up. Fallbacks (`limnium serve --webdav`, `limnium
-  mount`, Quick Look, preview restores) are unchanged.
+  appex in `scripts/release-preflight.sh` and `Limnium --self-test`.
+  The app-side domain registration ships through the audited Objective-C
+  shim `packaging/macos/fileprovider/LimniumFileProviderDomain.m`
+  (`NSFileProviderManager addDomain:` / `removeDomain:` /
+  `getDomainsWithCompletionHandler:` with bounded 5-second completion
+  waits), compiled into
+  `Contents/Frameworks/LimniumFileProviderDomain.dylib` and `dlopen()`ed by
+  `limnium-app/src/file_provider_domain.rs`. **Settings → Finder
+  integration** shows the registration status of the
+  `com.limnium.Limnium.FileProvider` domain and offers **Enable Finder
+  browsing** / **Disable Finder browsing** buttons (toasts on result;
+  dev builds without the shim toast unavailable). Enabling the domain in
+  System Settings → General → Login Items & Extensions → File
+  Provider/Finder and verifying browsing/copying in Finder require a
+  signed, notarized build with the owner's Developer ID/notarization
+  secrets and remain the honest owner-secret-gated follow-up. Fallbacks
+  (`limnium serve --webdav`, `limnium mount`, Quick Look, preview
+  restores) are unchanged.
 - ships a **read-only Spotlight import extension** (#137) — a
   metadata-only `CSImportExtension` subclass
   (`LimniumSpotlightImportExtension`) appex at
@@ -951,9 +964,13 @@ and the sunburst centre control is 76 pt.
   `LimniumFileProvider.appex` embedded in `Contents/PlugIns`, compiled by
   `scripts/package-macos-app.sh`, validated by `release-preflight.sh` and
   `Limnium --self-test`; exposes `snapshots/<seq>/`, `latest/`, and
-  `versions/` over daemon IPC and refuses mutations. Signed/notarized
-  Finder visibility and app-side domain registration remain
-  owner-secret-gated residuals (§6.7).
+  `versions/` over daemon IPC and refuses mutations. App-side
+  `NSFileProviderDomain` registration ships through
+  `Contents/Frameworks/LimniumFileProviderDomain.dylib` (compiled from
+  `packaging/macos/fileprovider/LimniumFileProviderDomain.m`) with
+  **Settings → Finder integration** status + **Enable Finder browsing** /
+  **Disable Finder browsing** actions. Signed/notarized Finder
+  verification remains the owner-secret-gated residual (§6.7).
 - [x] Spotlight import extension (#137): metadata-only
   `LimniumSpotlight.appex` (`CSImportExtension`) embedded in
   `Contents/PlugIns`, compiled by `scripts/package-macos-app.sh`,
@@ -963,8 +980,9 @@ and the sunburst centre control is 76 pt.
   `restore-listing` (3-second IPC timeout, catalog-only fallback) and
   never opens slab files or payload bytes. Signed/notarized Spotlight
   verification remains owner-secret-gated (§6.7).
-- [ ] Remaining #137 gaps: Finder File Provider domain registration +
-  signed/notarized Finder verification (§6.7); the
+- [ ] Remaining #137 gaps: signed/notarized Finder verification (§6.7)
+  (app-side `NSFileProviderDomain` registration ships via Settings →
+  Finder integration); the
   Windows tray needs an Explorer shell taskbar (native Windows
   notifications ship as WinRT toasts with a notification-area balloon
   fallback on that tray, and Linux notifications via
@@ -1104,7 +1122,7 @@ workflow).
 | Settings — Native notifications toggle / test | app-local (`native_notifications` in `~/.limnium/app-settings.json`, `$LIMNIUM_APP_PREFS` override); daemon-side alerting remains `limnium notify …` |
 | Settings — Help & diagnostics export / log view | `limnium diagnostics [--out <file\|dir>] [--json] [--log-lines N]` |
 | Settings — Language (app) | `limnium --locale <tag> …`, `$LIMNIUM_LOCALE` (shared locale list: EN, DE, ES, FR, IT, JA, KO, PT, RU, ZH-Hans, ZH-Hant) |
-| Settings — AI assistant Q&A / history / tools | `limnium ai ask … [--context] [--path DIR] [--history-file FILE] [--tools] [--dry-run] --json`, `limnium ai chat … [--include-vault] [--path DIR] [--tools] [--dry-run] [--json]` (`Request::AiAsk` carries `history` + `tools`; streaming `--stream` is direct-mode only and not available in the GUI) |
+| Settings — AI assistant Q&A / history / tools / streaming | `limnium ai ask … [--context] [--path DIR] [--history-file FILE] [--tools] [--stream] [--dry-run] --json`, `limnium ai chat … [--include-vault] [--path DIR] [--tools] [--stream] [--dry-run] [--json]` (`Request::AiAsk` carries `history`, `tools`, `stream`; `--daemon ai ask/chat --stream` uses newline-delimited delta frames and live GUI asks stream the partial answer the same way) |
 
 Every GUI action goes through a daemon request that the CLI also
 issues: `Backup`, `CancelBackup`, `Restore`, `Schedule` /
@@ -1168,9 +1186,11 @@ tiled and 1/2/4/8-bit palette TIFFs including JPEG-in-TIFF and packed
 mapping, and VP9-in-ISOBMFF are covered; other AIFF-C compression types
 and VP9 transfer metadata remain documented gaps).
 Finder browsing of snapshots ships as the read-only File Provider appex
-outside GPUI and snapshot manifests get metadata-only Spotlight indexing
-through the Spotlight import extension (§6.7); signed/notarized Finder
-verification remains a platform residual; macOS Quick Look preview for
+outside GPUI with app-side domain registration through Settings → Finder
+integration (`LimniumFileProviderDomain.dylib`) and snapshot manifests
+get metadata-only Spotlight indexing through the Spotlight import
+extension (§6.7); signed/notarized Finder verification remains the
+owner-secret-gated platform residual; macOS Quick Look preview for
 live-disk and live duplicate rows is delivered through the audited
 `LimniumQuickLook.dylib` shim. Human
 visual/pixel
@@ -1257,6 +1277,16 @@ macOS **Launch Limnium at login** toggle (writes/removes
 executable) and **Menu-bar only (hide Dock icon)** (switches the
 activation policy to Accessory/Regular through the menu-bar shim).
 Preferences persist in `app-settings.json` and are re-applied at launch.
+
+**Finder integration (#161)**: Settings → **Finder integration** shows the
+registration status of the `com.limnium.Limnium.FileProvider` File Provider
+domain and offers **Enable Finder browsing** / **Disable Finder browsing**
+(idempotent add/remove through the audited `LimniumFileProviderDomain.dylib`
+shim, `dlopen()`ed by `limnium-app/src/file_provider_domain.rs`, with
+bounded 5-second completion waits; status refreshes when Settings opens and
+after each action). Dev builds without the shim (and non-macOS builds) show
+`unavailable` and toast it on action. Finder visibility requires a signed,
+notarized build (see §6.7).
 
 **In-app daemon service setup**: Settings → **Background protection**
 (and the onboarding Finish step when `limniumd` is offline) installs,

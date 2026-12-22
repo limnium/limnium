@@ -166,8 +166,8 @@ contents**:
   `max_requests_per_call >= 2`, otherwise it fails with guidance naming
   `limnium ai config --max-requests-per-call`.
 * `--stream` requests an SSE response and prints deltas as they arrive
-  (see **Streaming** below). Works only in direct mode (not with
-  `--daemon`) and cannot be combined with `--tools`.
+  (see **Streaming** below). Works in direct mode and over daemon IPC,
+  and combines with `--tools` (streamed tool-call loops).
 * `--dry-run` prints the deterministic, secret-free request preview and
   sends nothing (with `--stream`/`--tools` the preview body still
   reflects `"stream": true` and the tool schema, including
@@ -195,8 +195,9 @@ is sent with later turns). Flags:
 * `--tools` enables the read-only tool loop per turn; `--stream`
   streams each turn's deltas (human output: deltas to stdout, final
   report lines follow without repeating the answer; `--json`: deltas as
-  progress on stderr so stdout stays NDJSON). `--stream` works only in
-  direct mode (not with `--daemon`) and not with `--tools`.
+  progress on stderr so stdout stays NDJSON). `--stream` works in direct
+  mode and over daemon IPC, and combines with `--tools` (streamed
+  tool-call loops).
 * `--dry-run` previews every turn, sends nothing, and appends no
   history. Failed turns print an error (or a `{"ok":false,"error":...}`
   JSON line under `--json`), continue reading, and make the final exit
@@ -204,15 +205,15 @@ is sent with later turns). Flags:
 * `--json` prints one JSON `AiAskReport` per line (NDJSON, in input
   order).
 * With `--daemon`, each turn is one `ai-ask` IPC call carrying the
-  accumulated history (works; streaming is not available over the
-  single-reply IPC).
+  accumulated history; with `--stream` the turn uses the daemon's
+  newline-delimited delta-frame protocol (see **Streaming** below).
 
 ```sh
 printf 'how many snapshots?\nwhat is newest?\n' | limnium ai chat --include-vault --json
 limnium ai chat --path ~/Downloads --tools
 ```
 
-### Streaming (direct mode)
+### Streaming
 
 `limnium ai ask --stream` and `limnium ai chat --stream` send
 `Accept: text/event-stream` and decode the SSE body incrementally
@@ -225,23 +226,44 @@ chunk's `choices[0].delta.content` (string or array of text parts) is
 accumulated and forwarded.
 
 * Human output: deltas go to stdout as they arrive; the final report
-  lines (model, history count, usage) follow without duplicating the
-  full answer text.
+  lines (model, history count, tool trace, usage) follow without
+  duplicating the full answer text.
 * `--json` output: deltas go to **stderr** as progress; stdout stays one
   valid JSON report (or one NDJSON line per turn in `ai chat`).
+* **Daemon IPC:** `--daemon ai ask --stream` and `--daemon ai chat
+  --stream` use a newline-delimited frame protocol on the same IPC
+  connection. Each delta is one frame
+  `{"ok":true,"delta":"<text>"}\n`; the final frame is
+  `{"ok":true,"result":<AiAskReport JSON>}\n`, or on error
+  `{"ok":false,"error":"<message>"}\n`. The connection continues serving
+  later requests after the final frame, and non-streaming `ai-ask`
+  requests keep the single-reply behavior. `limnium_cli::ipc::call_streaming`
+  reads the frames and forwards deltas to the same output sink (stderr
+  under `--json`, stdout otherwise). The daemon builds config/context
+  with all vault and shared locks released before streaming the model
+  call. `Request::AiAsk` carries a serde-defaulted `stream: false` so
+  older clients still parse.
+* **Streamed tool-call loops:** `--stream` combines with `--tools`.
+  Every tool-loop round is requested with `"stream": true`; content
+  deltas are forwarded as they arrive, and streamed
+  `choices[0].delta.tool_calls` chunks are accumulated per call
+  `index` (`id` from the first non-empty value, `name` and `arguments`
+  fragments concatenated in order). When the stream ends with tool
+  calls, the assistant tool-call message and `role:"tool"` results are
+  appended and the loop continues with the same validation, caps, error
+  payloads, trace records, and request budget as the non-streaming
+  loop. A streamed round that ends with both content and tool calls is
+  treated as a tool round: its deltas were forwarded, but its content
+  is not the answer. Malformed tool-call chunks (wrong types, missing
+  `index`/`id`/`function.name`) fail with a clear error.
+  `AiAskReport` carries `"streamed": true` when a live streamed reply
+  was consumed.
 * **Cost honesty when streaming:** OpenAI-compatible servers often omit
   `usage` on streaming responses. Usage is captured only when a chunk
   carries a `usage` object; otherwise the usage fields stay unset and
-  `estimated_cost_usd` stays unset (never guessed). `AiAskReport`
-  carries `"streamed": true` when a live streamed reply was consumed.
+  `estimated_cost_usd` stays unset (never guessed). Multi-round
+  streamed tool-loop usage is summed only when every round reports it.
 * `--dry-run --stream` sends nothing and prints the preview.
-* **Daemon limit:** the daemon IPC is one JSON reply per request, so
-  streaming cannot cross it. `--daemon ai ask --stream` and
-  `--daemon ai chat --stream` fail with a clear error telling you
-  `--stream` works only in direct mode. Non-streaming `--daemon ai ask`
-  and `--daemon ai chat` keep working.
-* Streaming cannot be combined with `--tools` (streamed tool-call loops
-  are not supported); the combination fails with a clear error.
 
 ### Conversation history
 
@@ -333,6 +355,10 @@ Loop mechanics:
   nothing.
 * History and tools combine: the history messages precede the tool loop
   messages.
+* **Streaming:** `--stream --tools` streams each round and accumulates
+  `choices[0].delta.tool_calls` chunks per call `index` into the same
+  loop (same validation, caps, error payloads, trace, and budget — see
+  **Streaming** above).
 
 ### `limnium ai duplicates [--path DIR]... [--from-snapshots] [--include-snapshots] [--seq N]... [--min-size S] [--no-perceptual] [--max-clusters N] [--dry-run] [--json] [--review-out FILE]`
 
@@ -485,7 +511,7 @@ endpoint, credential references only, no secret values in errors).
 | `ai-config-get` | Current `<vault>/ai.json` config with the endpoint redacted and `api_key_ref` shown as the reference only; `configured` / `valid` / `validation_error` fields mirror `limnium ai config` |
 | `ai-config-set` | Partial config patch (endpoint, model, `api_key_ref`, `clear_api_key_ref`, max output tokens, timeout, prices, insecure-http flag, JSON mode, request budget, temperature). Only `env:NAME` / `file:PATH` references are accepted; raw secrets are refused before saving; validation uses the core `AiConfig` rules |
 | `ai-test` | `AiTest { dry_run }` — connectivity check or redacted preview; dry run sends nothing and resolves no credential |
-| `ai-ask` | `AiAsk { question, include_vault, path, dry_run, history, tools }` — read-only Q&A over deterministic vault/space metadata (never file contents); `history` (`Vec<AskHistoryTurn>`) and `tools` are serde-defaulted so older requests without them still parse; supports the bounded history (multi-turn `ai chat` sends each turn over IPC) and the bounded read-only metadata tool loop; streaming is direct-mode only (not over the single-reply IPC) |
+| `ai-ask` | `AiAsk { question, include_vault, path, dry_run, history, tools, stream }` — read-only Q&A over deterministic vault/space metadata (never file contents); `history` (`Vec<AskHistoryTurn>`), `tools`, and `stream` are serde-defaulted so older requests without them still parse; supports the bounded history (multi-turn `ai chat` sends each turn over IPC), the bounded read-only metadata tool loop, and streaming: with `stream: true` the daemon writes newline-delimited `{"ok":true,"delta":"<text>"}` frames then one final `{"ok":true,"result":<AiAskReport>}` (or `{"ok":false,"error":"..."}`) frame on the connection, which continues serving later requests |
 | `ai-duplicates` | `AiDuplicates { paths, from_snapshots, include_snapshots, seqs, filters/options, max_clusters, max_members_per_cluster, max_prompt_bytes, dry_run }` — live and/or vault snapshot scan (same flags as `duplicates scan`) + advisory model review; returns the validated review report, never deletes or moves files; snapshot members stay immutable |
 | `ai-organize-plan` | `AiOrganizePlan { root, max_files, dry_run }` — bounded metadata inventory + model call; returns the validated plan report (`plan` is nested and stateless JSON) and touches no files |
 | `ai-organize-apply` | `AiOrganizeApply { plan, confirm, no_backup, tag, plan_file }` — core revalidates the plan digest and filesystem, requires `confirm == plan.plan_id`, takes a pre-organize vault snapshot by default, journals every move, and returns the apply report |
@@ -520,8 +546,17 @@ The GPUI app is a client of the same daemon IPC:
   estimated cost, preview/context digest lines, and an
   offline/unavailable message. Each `Request::AiAsk` carries the bounded
   history (completed live turns only — dry runs, errors, and offline
-  replies never fabricate history). Streaming is not available in the
-  GUI (request/reply over daemon IPC). It never mutates anything and
+  replies never fabricate history). **Live asks stream:** they send
+  `stream: true` over daemon IPC, run the blocking
+  `ipc::call_streaming` on a background thread feeding an `mpsc`
+  channel (`Delta(String)` / `Done(Result<AiAskReport, String>)`), and a
+  UI task drains it while rendering a `Streaming…` status with the
+  partial answer bounded to 4000 characters on screen; the final report
+  replaces it with the same state (answer, usage/cost, trace, history
+  append) as before. A new ask supersedes an in-flight stream (stale
+  generations are ignored via a generation counter). Dry-run previews
+  stay non-streaming, and the offline/sample client returns unavailable
+  rather than fabricating streamed data. It never mutates anything and
   uses the same `Request::AiAsk` IPC as `limnium ai ask`.
 * **Review → duplicates** — after a scan, **Ask AI for review
   (advisory)** (or dry run) sends `ai-duplicates` over the same scan
@@ -565,18 +600,21 @@ The GPUI app is a client of the same daemon IPC:
   send `"stream": true` and no `response_format`.
 * Streaming usage/cost: streaming endpoints often omit usage; usage is
   captured only when a stream chunk carries a `usage` object, and
-  `estimated_cost_usd` stays unset otherwise (never guessed). Multi-request
-  tool-loop usage is summed only when every response reports it;
-  otherwise usage/cost stays unset.
+  `estimated_cost_usd` stays unset otherwise (never guessed).
+  Multi-request tool-loop usage — streamed or not — is summed only when
+  every response reports it; otherwise usage/cost stays unset.
 
 ## Residual gaps (honest)
 
-* **Streaming is direct-mode only.** The daemon IPC is one JSON reply
-  per request, so `--daemon ai ask --stream` and `--daemon ai chat
-  --stream` fail with a clear error, and the GUI Q&A panel is
-  request/reply (no streaming in the GUI). `--stream` cannot be combined
-  with `--tools` (streamed tool-call loops are not supported). Usage and
-  cost stay unset when a streaming endpoint omits usage — never guessed.
+* **Streaming works everywhere, with honest usage.** `--stream` works
+  in direct mode, over daemon IPC (newline-delimited
+  `{"ok":true,"delta":"..."}` frames then a final
+  `{"ok":true,"result":...}` frame), and in the GUI Q&A panel (live
+  asks stream the partial answer as it arrives). `--stream` combines
+  with `--tools` (streamed tool-call loops with the same validation,
+  caps, budget, error payloads, and trace). Usage and cost stay unset
+  when a streaming endpoint omits usage — never guessed; multi-round
+  streamed tool-loop usage is summed only when every round reports it.
 * **Conversation history is bounded and in-memory.** At most 8 turns /
   16 KiB (oldest dropped first, answers truncated at 4000 chars with an
   ellipsis, over-long questions rejected). The CLI `ai chat` session and
@@ -594,8 +632,10 @@ The GPUI app is a client of the same daemon IPC:
   A live tools call needs `max_requests_per_call >= 2`; exhausting the
   request budget mid-loop is a clear error.
 * The GUI Q&A panel shows the bounded transcript (prior turns) plus one
-  bounded answer (4000 characters on screen) with its tool trace; it
-  never fabricates sample history offline.
+  bounded answer (4000 characters on screen) with its tool trace; live
+  asks stream the partial answer (also bounded to 4000 characters on
+  screen) under a `Streaming…` status, and a new ask supersedes an
+  in-flight stream. It never fabricates sample history offline.
 * Duplicate review is single-shot over at most `--max-clusters` and
   `max_members_per_cluster`; clusters dropped by budget/limits are
   flagged (`clusters_truncated`, `members_truncated`), and suggestions
@@ -628,6 +668,8 @@ Core: `limnium-core/tests/ai.rs` and
 fenced-JSON parsing, usage/cost math, request budget,
 duplicate-response rejection matrix, context bounds, inventory bounds,
 streaming SSE deltas/model/usage-or-omitted honesty/budget/redaction,
+streamed tool-call loops (split and interleaved calls, caps, budget,
+malformed deltas, usage honesty),
 history bounds/trim/truncation/digest compatibility/preview,
 tool loop execution + strict argument validation + caps + budget +
 history+tools combination, plan tamper/drift refusal, source content
@@ -640,22 +682,26 @@ tests (chunked split writes with incremental delivery, content-length,
 (config, test dry-run/live, ask context determinism, `--stream`
 JSON/human output contract, `--history-file` validation, `--tools`
 budget/trace/dry-run, `ai chat` NDJSON/history/`/clear`/dry-run/stream
-and daemon history turns, `--daemon --stream` clear errors, duplicate review
+and daemon history turns, `--daemon --stream` ask/chat/tools frame
+streaming, duplicate review
 over live and snapshot scans + `--review-out` + flag validation, organize
 plan/apply/undo + modified-source refusal + conflict + `--no-backup`,
 localized help, `--daemon` parity including snapshot review). Daemon IPC:
 unit tests in `limnium-cli/src/daemon.rs` cover config get/set
 (redaction, raw-secret refusal), test/ask against a local mock HTTP
 server (including history and tools pass-through and old/new request JSON),
-duplicate review (live and snapshot-only, advisory only), and
+streaming `ai-ask` frames over a live connection (delta frames, final
+result frame, error frame, connection continuation, streamed tool
+loop), duplicate review (live and snapshot-only, advisory only), and
 organize plan→apply→undo over the IPC handlers including wrong/missing
 confirmation, tampered-plan refusal, and journal re-apply refusal. GUI:
 `limnium-app/src/ai_ui.rs` pure helper tests (config form/secret
-validation, status, Q&A form/report formatting and bounded answers, trust
-badges, live/snapshot review request pass-through, bounded plan summary,
-exact plan-id confirmation gating, apply/undo/usage formatting) plus
-offline `MockClient` unavailable tests for config, ask, review, and
-organize.
+validation, status, Q&A form/report formatting and bounded answers,
+stream buffer accumulation/4000-char cap/generation gating, trust
+badges, live/snapshot review request pass-through, bounded plan
+summary, exact plan-id confirmation gating, apply/undo/usage
+formatting) plus offline `MockClient` unavailable tests for config,
+ask, streaming ask, review, and organize.
 All model traffic goes to an in-process local mock HTTP server
 (`MockAi` in `limnium-core/tests/common/mod.rs`, inline mocks in the CLI
 tests and daemon IPC tests); no test touches the real network.
