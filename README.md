@@ -213,11 +213,14 @@ limnium target add serve --serve-url http://nas.local:7878 --token-env NAS_TOKEN
 limnium recovery plan                          # derived runbook + commands (redacted)
 limnium recovery bundle --to /Volumes/RECOVERY-KIT   # bootable recovery kit (#93)
 limnium recovery verify /Volumes/RECOVERY-KIT        # checksum/tamper verification
+limnium recovery media --image os-installer.img --device /Volumes/usb.img \
+  --kit-to /Volumes/RECOVERY-KIT               # plan only; re-run with --confirm <plan_id> to write + verify
+                                               # (Unix block devices like /dev/rdiskN or /dev/sdX also work; unmount first)
 ```
 
 Time Machine parity and exceed checklist (APFS local snapshot hook,
 guided network targets, Finder/Quick Look time-travel browsing, bootable
-recovery, local-only setup): [`docs/time-machine.md`](docs/time-machine.md).
+recovery kit + media writer, local-only setup): [`docs/time-machine.md`](docs/time-machine.md).
 
 ### Sparse container & sync (#4)
 

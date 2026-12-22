@@ -727,6 +727,32 @@ pub enum Request {
     AiOrganizeUndo {
         plan: limnium_core::organize::OrganizePlan,
     },
+    /// Read-only recovery-media plan (`limnium recovery media` without
+    /// `--confirm`): hashes the installer image, classifies the target
+    /// device/file, checks capacity and the optional kit directory, and
+    /// derives the deterministic `plan_id`. Never writes anything.
+    RecoveryMediaPlan {
+        image: String,
+        device: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kit_to: Option<String>,
+    },
+    /// Confirmed recovery-media write (`limnium recovery media --confirm
+    /// <plan_id>`): recomputes the plan, requires `confirm` to equal
+    /// `plan_id`, writes the image to the target, reads it back to
+    /// verify (unless `verify` is false), and optionally writes the
+    /// recovery kit under `<kit_to>/limnium-recovery`.
+    RecoveryMediaWrite {
+        image: String,
+        device: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kit_to: Option<String>,
+        confirm: String,
+        #[serde(default = "default_true")]
+        verify: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bin_dir: Option<String>,
+    },
     Shutdown,
 }
 
@@ -2215,6 +2241,95 @@ mod tests {
         match undo {
             Request::AiOrganizeUndo { plan } => assert_eq!(plan.plan_id, organize_plan.plan_id),
             other => panic!("expected AiOrganizeUndo, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recovery_media_requests_roundtrip_kebab_case() {
+        let plan = Request::RecoveryMediaPlan {
+            image: "/tmp/installer.img".to_string(),
+            device: "/tmp/target.img".to_string(),
+            kit_to: Some("/tmp/kit".to_string()),
+        };
+        let encoded = serde_json::to_string(&plan).expect("serialize plan");
+        assert!(
+            encoded.contains(r#""cmd":"recovery-media-plan""#),
+            "{encoded}"
+        );
+        let decoded: Request = serde_json::from_str(&encoded).expect("decode plan");
+        match decoded {
+            Request::RecoveryMediaPlan {
+                image,
+                device,
+                kit_to,
+            } => {
+                assert_eq!(image, "/tmp/installer.img");
+                assert_eq!(device, "/tmp/target.img");
+                assert_eq!(kit_to.as_deref(), Some("/tmp/kit"));
+            }
+            other => panic!("expected RecoveryMediaPlan, got {other:?}"),
+        }
+        // Minimal plan JSON (no kit_to) defaults to None.
+        let minimal: Request =
+            serde_json::from_str(r#"{"cmd":"recovery-media-plan","image":"/a","device":"/b"}"#)
+                .expect("minimal plan");
+        assert!(matches!(
+            minimal,
+            Request::RecoveryMediaPlan { kit_to: None, .. }
+        ));
+
+        let write = Request::RecoveryMediaWrite {
+            image: "/tmp/installer.img".to_string(),
+            device: "/tmp/target.img".to_string(),
+            kit_to: None,
+            confirm: "abc123".to_string(),
+            verify: false,
+            bin_dir: Some("/tmp/bin".to_string()),
+        };
+        let encoded = serde_json::to_string(&write).expect("serialize write");
+        assert!(
+            encoded.contains(r#""cmd":"recovery-media-write""#),
+            "{encoded}"
+        );
+        assert!(encoded.contains(r#""confirm":"abc123""#), "{encoded}");
+        let decoded: Request = serde_json::from_str(&encoded).expect("decode write");
+        match decoded {
+            Request::RecoveryMediaWrite {
+                image,
+                device,
+                kit_to,
+                confirm,
+                verify,
+                bin_dir,
+            } => {
+                assert_eq!(image, "/tmp/installer.img");
+                assert_eq!(device, "/tmp/target.img");
+                assert!(kit_to.is_none());
+                assert_eq!(confirm, "abc123");
+                assert!(!verify);
+                assert_eq!(bin_dir.as_deref(), Some("/tmp/bin"));
+            }
+            other => panic!("expected RecoveryMediaWrite, got {other:?}"),
+        }
+        // Minimal write JSON defaults verify to true and options to None.
+        let minimal: Request = serde_json::from_str(
+            r#"{"cmd":"recovery-media-write","image":"/a","device":"/b","confirm":"id"}"#,
+        )
+        .expect("minimal write");
+        match minimal {
+            Request::RecoveryMediaWrite {
+                kit_to,
+                verify,
+                bin_dir,
+                confirm,
+                ..
+            } => {
+                assert!(kit_to.is_none());
+                assert!(verify, "verify defaults to true");
+                assert!(bin_dir.is_none());
+                assert_eq!(confirm, "id");
+            }
+            other => panic!("expected RecoveryMediaWrite, got {other:?}"),
         }
     }
 

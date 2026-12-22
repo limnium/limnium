@@ -2274,6 +2274,39 @@ enum RecoveryAction {
         /// Recovery kit directory to verify.
         bundle_dir: PathBuf,
     },
+    /// Plan, then write, a bootable recovery medium: a user-supplied OS
+    /// installer image written to a block device (Unix) or an image file,
+    /// optionally followed by the self-contained Limnium recovery kit on
+    /// the same volume. Planning is read-only; writing requires the exact
+    /// plan id (`--confirm <plan_id>`), overwrites the target's existing
+    /// contents, and reads the bytes back to verify.
+    Media {
+        /// OS installer image (source; must be a non-empty regular file).
+        #[arg(long)]
+        image: PathBuf,
+        /// Target block device (e.g. `/dev/rdiskN` on macOS or `/dev/sdX`
+        /// on Linux) or regular file to write the image to. DESTRUCTIVE:
+        /// the target's existing contents are overwritten.
+        #[arg(long)]
+        device: PathBuf,
+        /// Mounted volume directory that receives the recovery kit under
+        /// `limnium-recovery/` after the image write.
+        #[arg(long = "kit-to")]
+        kit_to: Option<PathBuf>,
+        /// Plan id from the plan output. Without it the plan is printed
+        /// and nothing is written; with the exact id the image is written
+        /// and verified.
+        #[arg(long)]
+        confirm: Option<String>,
+        /// Skip reading the target back to verify the written SHA-256.
+        #[arg(long = "no-verify")]
+        no_verify: bool,
+        /// Directory containing the `limnium` and `limniumd` binaries for
+        /// the optional recovery kit (default: the current executable's
+        /// directory).
+        #[arg(long = "bin-dir")]
+        bin_dir: Option<PathBuf>,
+    },
     /// macOS APFS local snapshot hook (#93): explicitly create or list
     /// local snapshots via `tmutil` (macOS only; opt-in).
     Apfs {
@@ -2667,7 +2700,14 @@ fn run_cli() -> ExitCode {
     }
 
     // Daemon-first commands: when the daemon is running, drive it.
+    // `recovery media` has daemon IPC endpoints (plan/write); the other
+    // recovery actions stay direct-only.
+    let recovery_stays_direct = matches!(
+        &cli.cmd,
+        Cmd::Recovery { action } if !matches!(action, RecoveryAction::Media { .. })
+    );
     if cli.daemon
+        && !recovery_stays_direct
         && !matches!(
             &cli.cmd,
             Cmd::Init { .. }
@@ -2684,7 +2724,6 @@ fn run_cli() -> ExitCode {
                 | Cmd::Worm { .. }
                 | Cmd::Device { .. }
                 | Cmd::Photos { .. }
-                | Cmd::Recovery { .. }
                 | Cmd::Target { .. }
                 | Cmd::Secret { .. }
                 | Cmd::Setup { .. }
@@ -3375,6 +3414,40 @@ fn recovery_cmd(vault_dir: &Path, action: RecoveryAction) -> CmdResult {
             let verification = limnium_core::recovery::verify_recovery_bundle(&bundle_dir)?;
             to_json(verification)
         }
+        RecoveryAction::Media {
+            image,
+            device,
+            kit_to,
+            confirm,
+            no_verify,
+            bin_dir,
+        } => match confirm {
+            None => {
+                // Plan only: read-only, nothing is written.
+                let plan = limnium_core::recovery_media::recovery_media_plan(
+                    &image,
+                    &device,
+                    kit_to.as_deref(),
+                )?;
+                to_json(plan)
+            }
+            Some(confirm) => {
+                let options = limnium_core::recovery_media::RecoveryMediaWriteOptions {
+                    verify: !no_verify,
+                    bin_dir,
+                    vault_dir: Some(vault_dir.to_path_buf()),
+                };
+                let report = limnium_core::recovery_media::recovery_media_write(
+                    &image,
+                    &device,
+                    kit_to.as_deref(),
+                    &confirm,
+                    &options,
+                    None,
+                )?;
+                to_json(report)
+            }
+        },
         RecoveryAction::Apfs { create, list } => {
             if create == list {
                 return Err(limnium_core::VaultError::InvalidInput(
@@ -4581,6 +4654,38 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             hold_daemon_request(action.as_ref()).map_err(|message| error_line(&message))
         }
         Cmd::Worm { .. } => Err(error_text(i18n_keys::CLI_ERROR_WORM_DAEMON)),
+        Cmd::Recovery {
+            action:
+                RecoveryAction::Media {
+                    image,
+                    device,
+                    kit_to,
+                    confirm,
+                    no_verify,
+                    bin_dir,
+                },
+        } => {
+            let image = image.to_string_lossy().to_string();
+            let device = device.to_string_lossy().to_string();
+            let kit_to = kit_to.as_ref().map(|dir| dir.to_string_lossy().to_string());
+            match confirm {
+                None => Ok(Request::RecoveryMediaPlan {
+                    image,
+                    device,
+                    kit_to,
+                }),
+                Some(confirm) => Ok(Request::RecoveryMediaWrite {
+                    image,
+                    device,
+                    kit_to,
+                    confirm: confirm.clone(),
+                    verify: !no_verify,
+                    bin_dir: bin_dir
+                        .as_ref()
+                        .map(|dir| dir.to_string_lossy().to_string()),
+                }),
+            }
+        }
         _ => Err(error_text(i18n_keys::CLI_ERROR_NO_DAEMON_ENDPOINT)),
     }
 }
@@ -9170,6 +9275,14 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
 }
 
 fn print_recovery(value: &serde_json::Value) {
+    if value.get("bytes_written").is_some() && value.get("plan").is_some() {
+        print_recovery_media_report(value);
+        return;
+    }
+    if value.get("image_sha256").is_some() && value.get("plan_id").is_some() {
+        print_recovery_media_plan(value);
+        return;
+    }
     if value.get("vault_path").is_some() {
         println!(
             "recovery plan · vault {} · {} snapshot(s) · latest {}",
@@ -9242,6 +9355,76 @@ fn print_recovery(value: &serde_json::Value) {
                 if let Some(name) = name.as_str() {
                     println!("  {name}");
                 }
+            }
+        }
+    }
+}
+
+fn print_recovery_media_plan(value: &serde_json::Value) {
+    let plan_id = value["plan_id"].as_str().unwrap_or("?");
+    println!("recovery media plan · {plan_id}");
+    println!(
+        "  image: {} ({} byte(s) · sha256 {})",
+        value["image"].as_str().unwrap_or("?"),
+        value["image_bytes"],
+        value["image_sha256"].as_str().unwrap_or("?"),
+    );
+    let capacity = value["target_capacity_bytes"]
+        .as_u64()
+        .map_or_else(|| "unknown".to_string(), |bytes| format!("{bytes} byte(s)"));
+    println!(
+        "  target: {} ({} · capacity {capacity})",
+        value["target"].as_str().unwrap_or("?"),
+        value["target_kind"].as_str().unwrap_or("?"),
+    );
+    println!(
+        "  kit: {}",
+        value["kit_to"]
+            .as_str()
+            .map_or_else(|| "none".to_string(), ToString::to_string)
+    );
+    if let Some(warnings) = value["warnings"].as_array() {
+        for warning in warnings {
+            if let Some(text) = warning.as_str() {
+                println!("  warning: {text}");
+            }
+        }
+    }
+    println!("  re-run with --confirm {plan_id} to write");
+}
+
+fn print_recovery_media_report(value: &serde_json::Value) {
+    let ok = value["ok"].as_bool().unwrap_or(false);
+    println!(
+        "recovery media write: {} · {} byte(s) written · sha256 {}",
+        if ok { "OK" } else { "FAILED" },
+        value["bytes_written"],
+        value["sha256"].as_str().unwrap_or("?"),
+    );
+    if value["verified"].as_bool().unwrap_or(false) {
+        println!(
+            "  verified: yes · read back {}",
+            value["verified_sha256"].as_str().unwrap_or("?")
+        );
+    } else if let Some(actual) = value["verified_sha256"].as_str() {
+        println!("  verified: NO · read back {actual}");
+    } else {
+        println!("  verified: skipped");
+    }
+    if let Some(kit) = value.get("kit").filter(|kit| !kit.is_null()) {
+        println!(
+            "  recovery kit: {} · {} file(s) · latest snapshot {}",
+            kit["bundle"].as_str().unwrap_or("?"),
+            kit["files"].as_array().map_or(0, Vec::len),
+            kit["latest_seq"]
+                .as_u64()
+                .map_or_else(|| "none".to_string(), |seq| format!("#{seq}")),
+        );
+    }
+    if let Some(warnings) = value["warnings"].as_array() {
+        for warning in warnings {
+            if let Some(text) = warning.as_str() {
+                println!("  warning: {text}");
             }
         }
     }

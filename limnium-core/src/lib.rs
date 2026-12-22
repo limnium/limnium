@@ -47,6 +47,7 @@ pub mod por;
 pub mod provider_route;
 pub mod ratelimit;
 pub mod recovery;
+pub mod recovery_media;
 pub mod redundancy;
 pub mod remote;
 pub mod restore;

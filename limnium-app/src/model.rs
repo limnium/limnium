@@ -2384,6 +2384,29 @@ pub struct AiOrganizeApplyRequest {
     pub plan_file: Option<String>,
 }
 
+/// Read-only recovery-media plan request (`Request::RecoveryMediaPlan`).
+/// Never writes anything.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryMediaPlanRequest {
+    pub image: String,
+    pub device: String,
+    pub kit_to: Option<String>,
+}
+
+/// Confirmed recovery-media write request
+/// (`Request::RecoveryMediaWrite`). `confirm` must equal the plan id
+/// from the matching plan reply; the daemon recomputes the plan, writes
+/// the image to the target, and verifies the read-back digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryMediaWriteRequest {
+    pub image: String,
+    pub device: String,
+    pub kit_to: Option<String>,
+    pub confirm: String,
+    pub verify: bool,
+    pub bin_dir: Option<String>,
+}
+
 /// The client seam: live daemon IPC or the labelled offline sample.
 pub trait VaultClient {
     fn status(&self) -> VaultStatus;
@@ -2743,6 +2766,26 @@ pub trait VaultClient {
     /// (`Request::AiOrganizeUndo`).
     fn ai_organize_undo(&self, plan: &OrganizePlan) -> Option<Result<OrganizeUndoReport, String>> {
         let _ = plan;
+        None
+    }
+    /// Read-only recovery-media plan (`Request::RecoveryMediaPlan`):
+    /// image hash, target classification/capacity, optional kit target,
+    /// and the deterministic plan id. Never writes anything.
+    fn recovery_media_plan(
+        &self,
+        request: &RecoveryMediaPlanRequest,
+    ) -> Option<Result<limnium_core::recovery_media::RecoveryMediaPlan, String>> {
+        let _ = request;
+        None
+    }
+    /// Confirmed recovery-media write (`Request::RecoveryMediaWrite`):
+    /// writes the image, verifies the read-back SHA-256, and optionally
+    /// writes the recovery kit. Requires the exact plan id.
+    fn recovery_media_write(
+        &self,
+        request: &RecoveryMediaWriteRequest,
+    ) -> Option<Result<limnium_core::recovery_media::RecoveryMediaReport, String>> {
+        let _ = request;
         None
     }
     /// True when this client serves sample data (daemon unreachable).
@@ -3188,6 +3231,22 @@ impl VaultClient for MockClient {
 
     fn ai_organize_undo(&self, plan: &OrganizePlan) -> Option<Result<OrganizeUndoReport, String>> {
         let _ = plan;
+        None
+    }
+
+    fn recovery_media_plan(
+        &self,
+        request: &RecoveryMediaPlanRequest,
+    ) -> Option<Result<limnium_core::recovery_media::RecoveryMediaPlan, String>> {
+        let _ = request;
+        None
+    }
+
+    fn recovery_media_write(
+        &self,
+        request: &RecoveryMediaWriteRequest,
+    ) -> Option<Result<limnium_core::recovery_media::RecoveryMediaReport, String>> {
+        let _ = request;
         None
     }
 

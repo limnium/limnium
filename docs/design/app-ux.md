@@ -539,6 +539,24 @@ the final report replaces it with the full answer/trace/usage state,
 and a new ask supersedes an in-flight stream (stale generations are
 ignored).
 
+**Bootable recovery media (Settings).** The **Bootable recovery media**
+card writes a user-supplied OS installer image to a Unix block device
+or regular image file, optionally followed by the Limnium recovery kit
+under `<kit-to>/limnium-recovery`. Fields: installer image path, target
+device/file path, optional kit volume directory. **Plan media** sends
+`Request::RecoveryMediaPlan` (read-only; nothing is written) and
+renders the image byte length/SHA-256, target kind/capacity, kit
+destination, warnings, and the deterministic plan id. **Write media**
+stays disabled until the user types that exact plan id, then sends
+`Request::RecoveryMediaWrite` (with a SHA-256 read-back verification
+toggle, on by default) and renders the write report: bytes written,
+verified/unverified state, and the kit result. A persistent destructive
+warning states that the target's existing contents are overwritten.
+Raw block-device writing is Unix-only (Windows writes image files).
+Offline sample data says `limniumd` is needed and never plans or
+writes anything (both client methods return `None`). CLI twin:
+`limnium recovery media …` (also over `--daemon`).
+
 CLI parity: every setting is a `limnium` flag/config key; the pane
 prints the equivalent command on change ("this sets
 `--rpo 15m` in `~/.limnium/config.toml`") — teach the CLI from the
@@ -1085,6 +1103,7 @@ workflow).
 | Settings — schedule / RPO | `limnium --daemon schedule --list`, `limnium --daemon schedule --rpo 15m` |
 | Settings — sources | `limnium --daemon schedule --source <dir>`, `limnium --daemon schedule --remove-source <dir>` |
 | Settings — backup exclusions | `limnium schedule --exclude <glob> --exclude-file <file> --exclude-min-size <bytes> --exclude-max-size <bytes> [--exclude-source <dir>] [--clear-exclusions]` |
+| Settings — bootable recovery media | `limnium recovery media --image <installer> --device <disk-or-file> [--kit-to <dir>] [--confirm <plan_id>] [--no-verify] [--bin-dir <dir>]` (`Request::RecoveryMediaPlan` / `Request::RecoveryMediaWrite`; also `--daemon recovery media …`; planning is read-only and writing requires the exact plan id) |
 | Settings — retention (read-only) | `limnium retention`, `limnium prune --dry-run` |
 | Settings — providers / costs | `limnium costs` |
 | Settings — vault / daemon | `limnium status`, `limnium daemon status` |
@@ -1177,7 +1196,12 @@ live-disk and live duplicate rows is delivered through the audited
 visual/pixel
 review is issue #60; GPUI Windows/Linux visual maturity remains a
 platform follow-up, with the Windows app built and tested on CI
-(`app.yml` `windows` job) and the same IPC path as the CLI.
+(`app.yml` `windows` job) and the same IPC path as the CLI. Bootable
+recovery media planning/writing ships through
+`Request::RecoveryMediaPlan` / `Request::RecoveryMediaWrite` with the
+same exact-plan-id confirmation gating as the cleanup/organizer flows
+(Settings → **Bootable recovery media**; CLI twin `limnium recovery
+media …`, also over `--daemon`).
 
 **Onboarding, alerting, diagnostics wiring** (#91, #107): the GPUI app
 opens a first-run **onboarding wizard** (vault init/open → sources →
