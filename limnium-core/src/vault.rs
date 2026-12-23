@@ -789,6 +789,22 @@ impl Vault {
         self.store.index.slab_ids()
     }
 
+    /// Slab ids referenced by snapshot `seq`'s manifest, ascending and
+    /// deduplicated. Unmapped drops (no slab owner in the index) are
+    /// skipped; a missing or corrupt manifest is an error.
+    pub fn snapshot_slab_ids(&mut self, seq: u64) -> Result<Vec<SlabId>> {
+        let manifest = self.manifest_bytes(seq)?;
+        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let drops = crate::restore::drop_universe(&blob, root_inode)?;
+        let mut slabs: std::collections::BTreeSet<SlabId> = std::collections::BTreeSet::new();
+        for drop in drops {
+            if let Some(slab_id) = self.store.index.slab_of(drop.as_bytes()) {
+                slabs.insert(slab_id);
+            }
+        }
+        Ok(slabs.into_iter().collect())
+    }
+
     /// A slab's recorded storage class (`None` = unhinted/hot).
     #[must_use]
     pub fn slab_storage_class(&self, slab_id: &SlabId) -> Option<u8> {
