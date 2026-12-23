@@ -1168,7 +1168,10 @@ pub struct CloudSyncReport {
     pub warnings: Vec<String>,
 }
 
-fn storage_class_of(endpoint: &ProviderEndpoint, book: &PriceBook) -> Result<StorageClass> {
+pub(crate) fn storage_class_of(
+    endpoint: &ProviderEndpoint,
+    book: &PriceBook,
+) -> Result<StorageClass> {
     let pricing = book.provider(&endpoint.id).ok_or_else(|| {
         VaultError::Corrupt(format!(
             "provider `{}` has no price row in cost.json / the default table",

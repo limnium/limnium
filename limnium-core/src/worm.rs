@@ -38,10 +38,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cost::{CostConfig, PriceBook, StorageClass};
 use crate::error::{Result, VaultError};
-use crate::provider_route::ProviderTransport;
+use crate::provider_route::{ProviderConfig, ProviderEndpoint, ProviderTransport};
 use crate::redundancy::{ObjectLockMode, Provider};
 use crate::s3::{S3Client, S3Error, S3ObjectLockConfiguration, S3ObjectRetention, S3Transport};
+use crate::vault::Vault;
 use crate::vaultkeys::SigningIdentity;
 
 /// File under the vault directory mirroring provider Object Lock state.
@@ -1624,6 +1626,12 @@ impl WormUploadContext {
         self.eligible.iter().any(|id| id == provider_id)
     }
 
+    /// Sorted Object Lock-eligible provider ids from the resolved policy.
+    #[must_use]
+    pub fn eligible_providers(&self) -> &[String] {
+        &self.eligible
+    }
+
     /// Validate / prepare the provider before the first upload: S3
     /// buckets get `GetObjectLockConfiguration` (and
     /// `PutObjectLockConfiguration` when disabled).
@@ -1645,6 +1653,14 @@ impl WormUploadContext {
         }
         self.prepared.insert(provider_id.to_string());
         Ok(())
+    }
+
+    /// The prepared S3 Object Lock store for `provider_id` after
+    /// [`Self::prepare_provider`], when the provider uses the S3
+    /// transport.
+    #[must_use]
+    pub fn s3_store(&self, provider_id: &str) -> Option<&S3WormStore> {
+        self.stores.get(provider_id)
     }
 
     /// Apply the policy lock for an object that was just uploaded (or
@@ -1781,6 +1797,807 @@ impl WormUploadContext {
             self.dirty = false;
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Provider-side manifest sync (`limnium worm sync-manifests`)
+// ---------------------------------------------------------------------------
+
+/// Options for [`sync_manifests`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestSyncOptions {
+    /// Provider ids to sync manifests to (empty = every Object
+    /// Lock-eligible S3 provider from `providers.json`).
+    #[serde(default)]
+    pub providers: Vec<String>,
+    /// Plan only: zero network calls, no uploads, no ledger writes.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Projected upload cost for one provider's planned manifest uploads.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManifestSyncCostPreview {
+    pub provider: String,
+    pub name: String,
+    pub tier: StorageClass,
+    pub objects: u64,
+    pub bytes: u64,
+    pub storage_usd: f64,
+    pub request_usd: f64,
+    pub total_usd: f64,
+}
+
+/// One failed manifest upload or lock (`provider` is `local` when the
+/// vault-side manifest file itself was unreadable).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestSyncFailure {
+    pub manifest: String,
+    pub provider: String,
+    pub error: String,
+}
+
+/// Deterministic result of [`sync_manifests`] (or its dry-run plan).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManifestSyncReport {
+    pub dry_run: bool,
+    pub providers: Vec<String>,
+    /// Catalog manifests considered (sorted, unique).
+    pub manifests_total: usize,
+    /// Planned `(manifest, provider)` uploads (not skipped by the ledger).
+    pub planned_uploads: u64,
+    pub uploaded: u64,
+    pub skipped: u64,
+    pub bytes_planned: u64,
+    pub bytes_uploaded: u64,
+    pub cost_preview: Vec<ManifestSyncCostPreview>,
+    pub cost_preview_total_usd: f64,
+    pub failures: Vec<ManifestSyncFailure>,
+    pub warnings: Vec<String>,
+    pub complete: bool,
+}
+
+struct ObjectLockTarget {
+    endpoint: ProviderEndpoint,
+    class: StorageClass,
+}
+
+fn require_active_worm_policy(worm_ctx: &WormUploadContext, operation: &str) -> Result<()> {
+    if !worm_ctx.policy().active() {
+        return Err(VaultError::PolicyRefused(format!(
+            "{operation} requires an active WORM Object Lock policy: set `worm.mode` to \
+             `governance` or `compliance` and `worm.retention_days` > 0 in policy.json \
+             (see `limnium policy` and `limnium worm audit`)"
+        )));
+    }
+    if !worm_ctx.active() {
+        return Err(VaultError::PolicyRefused(format!(
+            "{operation} requires at least one Object Lock-eligible provider: flag a provider \
+             `object_lock: true` in policy.placement.providers and configure it in \
+             providers.json (see `limnium worm audit`)"
+        )));
+    }
+    Ok(())
+}
+
+fn object_lock_target(
+    endpoint: &ProviderEndpoint,
+    book: &PriceBook,
+    operation: &str,
+) -> Result<ObjectLockTarget> {
+    let class = crate::cloud::storage_class_of(endpoint, book)?;
+    let needs_restore = matches!(
+        &endpoint.transport,
+        ProviderTransport::S3(transport) if transport.needs_restore()
+    );
+    if class == StorageClass::Cold || needs_restore {
+        return Err(VaultError::PolicyRefused(format!(
+            "provider `{}` is a retrieval-class ({class}) tier: {operation} refuses \
+             retrieval-class providers (snapshot manifests and legal-hold objects must stay \
+             on a hot or warm object tier)",
+            endpoint.id
+        )));
+    }
+    Ok(ObjectLockTarget {
+        endpoint: endpoint.clone(),
+        class,
+    })
+}
+
+/// Resolve target providers for provider-side object flows: explicit
+/// providers must be configured, Object Lock-eligible, S3 transport,
+/// and not retrieval-class; defaults are every configured provider that
+/// is Object Lock-eligible over S3 (non-eligible defaults are reported
+/// as warnings).
+fn resolve_object_lock_targets(
+    config: &ProviderConfig,
+    book: &PriceBook,
+    worm_ctx: &WormUploadContext,
+    requested: &[String],
+    operation: &str,
+) -> Result<(Vec<ObjectLockTarget>, Vec<String>)> {
+    let mut warnings = Vec::new();
+    let mut targets = Vec::new();
+    if requested.is_empty() {
+        let mut endpoints: Vec<&ProviderEndpoint> = config.providers.iter().collect();
+        endpoints.sort_by(|a, b| a.id.cmp(&b.id));
+        for endpoint in endpoints {
+            if !worm_ctx.provider_eligible(&endpoint.id) {
+                warnings.push(format!(
+                    "provider `{}` is not eligible for Object Lock; skipped",
+                    endpoint.id
+                ));
+                continue;
+            }
+            if !matches!(endpoint.transport, ProviderTransport::S3(_)) {
+                warnings.push(format!(
+                    "provider `{}` does not use the S3 Object Lock transport; skipped",
+                    endpoint.id
+                ));
+                continue;
+            }
+            targets.push(object_lock_target(endpoint, book, operation)?);
+        }
+        if targets.is_empty() {
+            return Err(VaultError::PolicyRefused(format!(
+                "no Object Lock-eligible S3 provider configured for {operation}: configure a \
+                 provider in providers.json and flag it `object_lock: true` in \
+                 policy.placement.providers with an active worm.mode"
+            )));
+        }
+    } else {
+        let mut ids: Vec<String> = requested.to_vec();
+        ids.sort();
+        ids.dedup();
+        for id in ids {
+            let endpoint = config.endpoint(&id).ok_or_else(|| {
+                VaultError::Corrupt(format!(
+                    "provider `{id}` is not configured in providers.json"
+                ))
+            })?;
+            if !worm_ctx.provider_eligible(&id) {
+                return Err(VaultError::PolicyRefused(format!(
+                    "provider `{id}` is not eligible for Object Lock: flag it `object_lock: true` \
+                     in policy.placement.providers (and list it in worm.providers when that \
+                     list is set)"
+                )));
+            }
+            if !matches!(endpoint.transport, ProviderTransport::S3(_)) {
+                return Err(VaultError::PolicyRefused(format!(
+                    "provider `{id}` does not use the S3 Object Lock transport; {operation} \
+                     requires an S3-compatible Object Lock bucket"
+                )));
+            }
+            targets.push(object_lock_target(endpoint, book, operation)?);
+        }
+    }
+    Ok((targets, warnings))
+}
+
+/// Upload snapshot manifests (`snapshots/*.lim` referenced by the vault
+/// catalog) to Object Lock-eligible S3 providers and lock them with the
+/// WORM policy retention (`WormObjectKind::Manifest`; requires an
+/// active policy with `lock_manifests: true`).
+///
+/// Remote object names are `snapshots/<manifest>` (classified as
+/// metadata, so the regular slab-only `cloud_sync` never uploads them).
+/// The WORM ledger record is keyed by the manifest file name
+/// (`manifest:<manifest>`) so the local prune refusal path matches.
+///
+/// `dry_run` performs zero network calls and writes nothing. Reruns
+/// skip a manifest/provider pair when the ledger already holds an
+/// active manifest lock and the provider object still exists
+/// (overwriting an actively locked object is refused by S3).
+#[allow(clippy::too_many_lines)]
+pub fn sync_manifests(
+    vault: &Vault,
+    options: &ManifestSyncOptions,
+    now_ms: u64,
+) -> Result<ManifestSyncReport> {
+    let vault_dir = vault.dir();
+    let config = ProviderConfig::load(vault_dir)?;
+    config.validate()?;
+    let book = CostConfig::load(vault_dir)?.price_book();
+    let mut worm_ctx = WormUploadContext::for_vault(vault_dir, now_ms)?;
+    require_active_worm_policy(&worm_ctx, "provider-side manifest sync")?;
+    if !worm_ctx.policy().lock_manifests {
+        return Err(VaultError::PolicyRefused(
+            "provider-side manifest sync requires `worm.lock_manifests: true` in policy.json \
+             (with an active worm.mode and retention_days > 0)"
+                .to_string(),
+        ));
+    }
+    let (targets, warnings) = resolve_object_lock_targets(
+        &config,
+        &book,
+        &worm_ctx,
+        &options.providers,
+        "provider-side manifest sync",
+    )?;
+    let provider_ids: Vec<String> = targets.iter().map(|t| t.endpoint.id.clone()).collect();
+
+    // Prepare every target's bucket Object Lock and build upload clients
+    // before any upload so an unenforceable policy fails cleanly up front.
+    let mut clients: BTreeMap<String, S3Client> = BTreeMap::new();
+    if !options.dry_run {
+        for target in &targets {
+            let endpoint = &target.endpoint;
+            worm_ctx.prepare_provider(&endpoint.id, &endpoint.transport)?;
+            if let ProviderTransport::S3(transport) = &endpoint.transport {
+                let client = S3Client::from_transport(transport).map_err(map_s3_worm_error)?;
+                clients.insert(endpoint.id.clone(), client);
+            }
+        }
+    }
+
+    // Catalog manifests in deterministic order (sorted by file name).
+    let mut manifests: Vec<String> = Vec::new();
+    for entry in vault.snapshots() {
+        if !manifests.contains(&entry.manifest) {
+            manifests.push(entry.manifest.clone());
+        }
+    }
+    manifests.sort();
+    let manifests_total = manifests.len();
+
+    let mut failures: Vec<ManifestSyncFailure> = Vec::new();
+    let mut uploaded: u64 = 0;
+    let mut skipped: u64 = 0;
+    let mut bytes_uploaded: u64 = 0;
+    let mut per_provider_objects: BTreeMap<String, u64> = BTreeMap::new();
+    let mut per_provider_bytes: BTreeMap<String, u64> = BTreeMap::new();
+
+    for manifest in &manifests {
+        let path = vault_dir
+            .join(crate::multihost::SNAPSHOTS_DIR)
+            .join(manifest);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                failures.push(ManifestSyncFailure {
+                    manifest: manifest.clone(),
+                    provider: "local".to_string(),
+                    error: format!("read snapshots/{manifest}: {error}"),
+                });
+                continue;
+            }
+        };
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let object_name = format!("snapshots/{manifest}");
+        let ledger_active = worm_ctx
+            .ledger()
+            .active_lock(WormObjectKind::Manifest, manifest, now_ms)
+            .is_some();
+
+        for target in &targets {
+            let provider = target.endpoint.id.clone();
+            let mut counted = false;
+            if ledger_active {
+                if options.dry_run {
+                    skipped += 1;
+                    continue;
+                }
+                // Ledger says locked: skip when the provider object still
+                // exists, re-upload when it is gone.
+                let Some(client) = clients.get(&provider) else {
+                    let error = format!("internal: provider `{provider}` was not prepared");
+                    failures.push(ManifestSyncFailure {
+                        manifest: manifest.clone(),
+                        provider,
+                        error,
+                    });
+                    continue;
+                };
+                match client.head_object(&object_name) {
+                    Ok(Some(_)) => {
+                        skipped += 1;
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        failures.push(ManifestSyncFailure {
+                            manifest: manifest.clone(),
+                            provider,
+                            error: map_s3_worm_error(error).to_string(),
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                *per_provider_objects.entry(provider.clone()).or_insert(0) += 1;
+                *per_provider_bytes.entry(provider.clone()).or_insert(0) += len;
+                counted = true;
+            }
+            if options.dry_run {
+                continue;
+            }
+            if !counted {
+                *per_provider_objects.entry(provider.clone()).or_insert(0) += 1;
+                *per_provider_bytes.entry(provider.clone()).or_insert(0) += len;
+            }
+            let Some(client) = clients.get(&provider) else {
+                let error = format!("internal: provider `{provider}` was not prepared");
+                failures.push(ManifestSyncFailure {
+                    manifest: manifest.clone(),
+                    provider,
+                    error,
+                });
+                continue;
+            };
+            if let Err(error) = client.put_object(&object_name, &bytes) {
+                failures.push(ManifestSyncFailure {
+                    manifest: manifest.clone(),
+                    provider,
+                    error: map_s3_worm_error(error).to_string(),
+                });
+                continue;
+            }
+            match worm_ctx.lock_uploaded_as(
+                &provider,
+                &target.endpoint.transport,
+                WormObjectKind::Manifest,
+                &object_name,
+                manifest,
+                now_ms,
+            ) {
+                Ok(_) => {
+                    uploaded += 1;
+                    bytes_uploaded += len;
+                }
+                Err(error) => failures.push(ManifestSyncFailure {
+                    manifest: manifest.clone(),
+                    provider,
+                    error: error.to_string(),
+                }),
+            }
+        }
+    }
+    worm_ctx.finish()?;
+
+    let mut cost_preview = Vec::new();
+    let mut cost_preview_total_usd = 0.0;
+    for target in &targets {
+        let id = &target.endpoint.id;
+        let objects = per_provider_objects.get(id).copied().unwrap_or(0);
+        let bytes = per_provider_bytes.get(id).copied().unwrap_or(0);
+        let pricing = book
+            .provider(id)
+            .ok_or_else(|| VaultError::Corrupt(format!("provider `{id}` has no price row")))?;
+        let line = pricing.line(bytes, 0, 0, objects);
+        cost_preview_total_usd += line.total_usd;
+        cost_preview.push(ManifestSyncCostPreview {
+            provider: id.clone(),
+            name: pricing.name.clone(),
+            tier: target.class,
+            objects,
+            bytes,
+            storage_usd: line.storage_usd,
+            request_usd: line.request_usd,
+            total_usd: line.total_usd,
+        });
+    }
+    let planned_uploads: u64 = per_provider_objects.values().sum();
+    let bytes_planned: u64 = per_provider_bytes.values().sum();
+    Ok(ManifestSyncReport {
+        dry_run: options.dry_run,
+        providers: provider_ids,
+        manifests_total,
+        planned_uploads,
+        uploaded,
+        skipped,
+        bytes_planned,
+        bytes_uploaded,
+        cost_preview,
+        cost_preview_total_usd,
+        complete: failures.is_empty(),
+        failures,
+        warnings,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Provider-side legal-hold sync (`limnium hold sync-providers`)
+// ---------------------------------------------------------------------------
+
+/// File under the vault directory recording provider-side legal holds
+/// applied by [`sync_provider_holds`].
+pub const PROVIDER_HOLDS_FILE: &str = "worm-provider-holds.json";
+/// Layout version of the provider legal-hold state file.
+pub const PROVIDER_HOLDS_VERSION: u32 = 1;
+/// Bound on object lists carried in a [`ProviderHoldSyncReport`].
+const HOLD_REPORT_LIST_LIMIT: usize = 100;
+
+fn default_provider_holds_version() -> u32 {
+    PROVIDER_HOLDS_VERSION
+}
+
+/// Options for [`sync_provider_holds`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHoldSyncOptions {
+    /// Provider ids to reconcile (empty = every Object Lock-eligible S3
+    /// provider from `providers.json`).
+    #[serde(default)]
+    pub providers: Vec<String>,
+    /// Plan only: zero network calls, no state writes.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// One object whose provider-side legal hold is managed by
+/// [`sync_provider_holds`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHoldRecord {
+    /// Snapshot sequence numbers whose legal hold covers this object,
+    /// ascending and unique.
+    #[serde(default)]
+    pub snapshots: Vec<u64>,
+}
+
+/// Local state file (`<vault>/worm-provider-holds.json`) recording
+/// which provider objects this flow placed a legal hold on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHoldsState {
+    #[serde(default = "default_provider_holds_version")]
+    pub version: u32,
+    /// provider id -> object name -> owning snapshot holds.
+    #[serde(default)]
+    pub providers: BTreeMap<String, BTreeMap<String, ProviderHoldRecord>>,
+}
+
+impl Default for ProviderHoldsState {
+    fn default() -> Self {
+        Self {
+            version: PROVIDER_HOLDS_VERSION,
+            providers: BTreeMap::new(),
+        }
+    }
+}
+
+impl ProviderHoldsState {
+    /// State file path inside the vault directory.
+    #[must_use]
+    pub fn path(vault_dir: &Path) -> PathBuf {
+        vault_dir.join(PROVIDER_HOLDS_FILE)
+    }
+
+    /// Load the state; a missing file is an empty state.
+    pub fn load(vault_dir: &Path) -> Result<Self> {
+        let path = Self::path(vault_dir);
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path)?;
+        let mut state: Self = serde_json::from_str(&text)?;
+        if state.version != PROVIDER_HOLDS_VERSION {
+            return Err(VaultError::Corrupt(format!(
+                "provider hold state version {} (supported: {PROVIDER_HOLDS_VERSION})",
+                state.version
+            )));
+        }
+        state.version = PROVIDER_HOLDS_VERSION;
+        Ok(state)
+    }
+
+    /// Persist the state atomically in deterministic key order.
+    pub fn save(&self, vault_dir: &Path) -> Result<()> {
+        let normalized = Self {
+            version: PROVIDER_HOLDS_VERSION,
+            providers: self.providers.clone(),
+        };
+        let text = serde_json::to_string_pretty(&normalized)?;
+        crate::vault::atomic_write(&Self::path(vault_dir), text.as_bytes())
+    }
+}
+
+/// Reference to one provider object in a hold-sync report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHoldObject {
+    pub provider: String,
+    pub object: String,
+}
+
+/// One failed legal-hold change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHoldFailure {
+    pub provider: String,
+    pub object: String,
+    pub error: String,
+}
+
+/// Deterministic result of [`sync_provider_holds`] (or its dry-run plan).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHoldSyncReport {
+    pub dry_run: bool,
+    /// Current snapshot legal holds (`daemon.json` `retention.hold`).
+    pub holds: Vec<u64>,
+    pub providers: Vec<String>,
+    /// Unique provider objects desired across the held snapshots
+    /// (manifests + slab objects).
+    pub objects_desired: u64,
+    pub adds: u64,
+    pub removes: u64,
+    pub unchanged: u64,
+    /// Objects skipped because they are absent on a provider (not yet
+    /// synced); counted as incomplete, not failures.
+    pub missing: u64,
+    pub add_objects: Vec<ProviderHoldObject>,
+    pub remove_objects: Vec<ProviderHoldObject>,
+    pub missing_objects: Vec<ProviderHoldObject>,
+    pub failures: Vec<ProviderHoldFailure>,
+    pub warnings: Vec<String>,
+    pub state_file: String,
+    pub written: bool,
+    pub complete: bool,
+}
+
+/// Apply or clear a provider-side legal hold through the prepared S3
+/// Object Lock store. Returns `Ok(false)` when the object is absent
+/// (404 `NoSuchKey`), `Ok(true)` when the call succeeded.
+fn set_provider_legal_hold(
+    worm_ctx: &WormUploadContext,
+    provider: &str,
+    object: &str,
+    hold: bool,
+) -> std::result::Result<bool, String> {
+    let Some(store) = worm_ctx.s3_store(provider) else {
+        return Err(format!(
+            "provider `{provider}` was not prepared for Object Lock"
+        ));
+    };
+    match store.client().put_object_legal_hold(object, hold) {
+        Ok(()) => Ok(true),
+        Err(error) if error.is_not_found() => Ok(false),
+        Err(error) => Err(map_s3_worm_error(error).to_string()),
+    }
+}
+
+/// Reconcile provider-side S3 Object Lock legal holds with the current
+/// snapshot legal holds (`<vault>/daemon.json` `retention.hold`).
+///
+/// For every held snapshot the desired object set is its manifest
+/// (`snapshots/<manifest>`) plus every slab object the snapshot
+/// references (named exactly as `cloud_sync` names slabs). For each
+/// target provider:
+///
+/// * ADD — desired object not recorded in `<vault>/worm-provider-holds.json`
+///   → `PutObjectLegalHold ON` + record;
+/// * REMOVE — recorded object no longer referenced by any held snapshot
+///   → `PutObjectLegalHold OFF` + drop record;
+/// * UNCHANGED — recorded and still desired → no API call (owning
+///   snapshot list refreshed);
+/// * MISSING — `NoSuchKey`/404 from the provider (object not synced
+///   there yet) → skipped and counted, never an abort.
+///
+/// State for providers outside the target set is left untouched.
+/// `dry_run` performs zero network calls and writes nothing. The state
+/// file is written atomically after non-dry-run reconciliation.
+#[allow(clippy::too_many_lines)]
+pub fn sync_provider_holds(
+    vault: &mut Vault,
+    options: &ProviderHoldSyncOptions,
+    now_ms: u64,
+) -> Result<ProviderHoldSyncReport> {
+    let vault_dir = vault.dir().to_path_buf();
+    let config = ProviderConfig::load(&vault_dir)?;
+    config.validate()?;
+    let book = CostConfig::load(&vault_dir)?.price_book();
+    let mut worm_ctx = WormUploadContext::for_vault(&vault_dir, now_ms)?;
+    require_active_worm_policy(&worm_ctx, "provider-side legal-hold sync")?;
+    let (targets, mut warnings) = resolve_object_lock_targets(
+        &config,
+        &book,
+        &worm_ctx,
+        &options.providers,
+        "provider-side legal-hold sync",
+    )?;
+    let provider_ids: Vec<String> = targets.iter().map(|t| t.endpoint.id.clone()).collect();
+
+    let holds = crate::anomaly::list_holds(&vault_dir)?;
+
+    // Desired objects with their owning held snapshot sequence numbers.
+    let slab_names: BTreeMap<limnifs_format::SlabId, String> = vault
+        .slab_locators()
+        .into_iter()
+        .map(|(slab_id, locators, _)| {
+            let name = crate::provider_route::slab_object_name(&slab_id, &locators);
+            (slab_id, name)
+        })
+        .collect();
+    let mut desired: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for seq in &holds {
+        let entry = vault
+            .snapshots()
+            .iter()
+            .find(|entry| entry.seq == *seq)
+            .cloned();
+        let Some(entry) = entry else {
+            warnings.push(format!(
+                "hold on snapshot #{seq}: snapshot not in the vault catalog; skipped"
+            ));
+            continue;
+        };
+        desired
+            .entry(format!("snapshots/{}", entry.manifest))
+            .or_default()
+            .insert(*seq);
+        for slab_id in vault.snapshot_slab_ids(*seq)? {
+            let Some(name) = slab_names.get(&slab_id) else {
+                warnings.push(format!(
+                    "hold on snapshot #{seq}: slab {} has no locator record; skipped",
+                    crate::tierpolicy::slab_key(&slab_id)
+                ));
+                continue;
+            };
+            desired.entry(name.clone()).or_default().insert(*seq);
+        }
+    }
+
+    let mut state = ProviderHoldsState::load(&vault_dir)?;
+    let state_file = ProviderHoldsState::path(&vault_dir)
+        .to_string_lossy()
+        .to_string();
+    for provider in state.providers.keys() {
+        if !provider_ids.contains(provider) {
+            warnings.push(format!(
+                "provider `{provider}` has recorded provider-side legal holds but is not in \
+                 this run's target set; left untouched"
+            ));
+        }
+    }
+
+    if !options.dry_run {
+        for target in &targets {
+            worm_ctx.prepare_provider(&target.endpoint.id, &target.endpoint.transport)?;
+        }
+    }
+
+    let mut report = ProviderHoldSyncReport {
+        dry_run: options.dry_run,
+        holds,
+        providers: provider_ids,
+        objects_desired: u64::try_from(desired.len()).unwrap_or(u64::MAX),
+        adds: 0,
+        removes: 0,
+        unchanged: 0,
+        missing: 0,
+        add_objects: Vec::new(),
+        remove_objects: Vec::new(),
+        missing_objects: Vec::new(),
+        failures: Vec::new(),
+        warnings,
+        state_file,
+        written: false,
+        complete: true,
+    };
+
+    for target in &targets {
+        let provider = target.endpoint.id.clone();
+        let current: BTreeMap<String, ProviderHoldRecord> =
+            state.providers.get(&provider).cloned().unwrap_or_default();
+
+        for (object, seqs) in &desired {
+            let desired_seqs: Vec<u64> = seqs.iter().copied().collect();
+            if current.contains_key(object) {
+                report.unchanged += 1;
+                if let Some(record) = state
+                    .providers
+                    .get_mut(&provider)
+                    .and_then(|map| map.get_mut(object))
+                {
+                    record.snapshots.clone_from(&desired_seqs);
+                }
+                continue;
+            }
+            if options.dry_run {
+                report.adds += 1;
+                if report.add_objects.len() < HOLD_REPORT_LIST_LIMIT {
+                    report.add_objects.push(ProviderHoldObject {
+                        provider: provider.clone(),
+                        object: object.clone(),
+                    });
+                }
+                continue;
+            }
+            match set_provider_legal_hold(&worm_ctx, &provider, object, true) {
+                Ok(true) => {
+                    report.adds += 1;
+                    if report.add_objects.len() < HOLD_REPORT_LIST_LIMIT {
+                        report.add_objects.push(ProviderHoldObject {
+                            provider: provider.clone(),
+                            object: object.clone(),
+                        });
+                    }
+                    state.providers.entry(provider.clone()).or_default().insert(
+                        object.clone(),
+                        ProviderHoldRecord {
+                            snapshots: desired_seqs,
+                        },
+                    );
+                }
+                Ok(false) => {
+                    record_missing(&mut report, &provider, object);
+                }
+                Err(error) => report.failures.push(ProviderHoldFailure {
+                    provider: provider.clone(),
+                    object: object.clone(),
+                    error,
+                }),
+            }
+        }
+
+        for object in current.keys() {
+            if desired.contains_key(object) {
+                continue;
+            }
+            if options.dry_run {
+                report.removes += 1;
+                if report.remove_objects.len() < HOLD_REPORT_LIST_LIMIT {
+                    report.remove_objects.push(ProviderHoldObject {
+                        provider: provider.clone(),
+                        object: object.clone(),
+                    });
+                }
+                continue;
+            }
+            match set_provider_legal_hold(&worm_ctx, &provider, object, false) {
+                Ok(true) => {
+                    report.removes += 1;
+                    if report.remove_objects.len() < HOLD_REPORT_LIST_LIMIT {
+                        report.remove_objects.push(ProviderHoldObject {
+                            provider: provider.clone(),
+                            object: object.clone(),
+                        });
+                    }
+                    if let Some(map) = state.providers.get_mut(&provider) {
+                        map.remove(object);
+                    }
+                }
+                Ok(false) => {
+                    // The object no longer exists: nothing to release;
+                    // drop the stale tracking record.
+                    record_missing(&mut report, &provider, object);
+                    if let Some(map) = state.providers.get_mut(&provider) {
+                        map.remove(object);
+                    }
+                }
+                Err(error) => report.failures.push(ProviderHoldFailure {
+                    provider: provider.clone(),
+                    object: object.clone(),
+                    error,
+                }),
+            }
+        }
+
+        if state
+            .providers
+            .get(&provider)
+            .is_some_and(BTreeMap::is_empty)
+        {
+            state.providers.remove(&provider);
+        }
+    }
+
+    if !options.dry_run {
+        state.save(&vault_dir)?;
+        report.written = true;
+    }
+    report.complete = report.failures.is_empty() && report.missing == 0;
+    Ok(report)
+}
+
+fn record_missing(report: &mut ProviderHoldSyncReport, provider: &str, object: &str) {
+    report.missing += 1;
+    if report.missing_objects.len() < HOLD_REPORT_LIST_LIMIT {
+        report.missing_objects.push(ProviderHoldObject {
+            provider: provider.to_string(),
+            object: object.to_string(),
+        });
+    }
+    if report.warnings.len() < HOLD_REPORT_LIST_LIMIT {
+        report.warnings.push(format!(
+            "object `{object}` is missing on provider `{provider}`; skipped"
+        ));
     }
 }
 

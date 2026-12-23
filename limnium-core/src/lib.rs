@@ -257,7 +257,11 @@ pub use webdav_client::{
     WebDavTransport,
 };
 pub use worm::{
-    audit_vault as worm_audit, verify_vault_chain, ChainVerification, ChainVerifyOptions,
-    LockedObject, MockWormStore, S3WormStore, WormAuditEntry, WormAuditReport, WormLedger,
-    WormObjectKind, WormPolicy, WormStore, WormUploadContext, WORM_LEDGER_FILE,
+    audit_vault as worm_audit, sync_manifests, sync_provider_holds, verify_vault_chain,
+    ChainVerification, ChainVerifyOptions, LockedObject, ManifestSyncCostPreview,
+    ManifestSyncFailure, ManifestSyncOptions, ManifestSyncReport, MockWormStore,
+    ProviderHoldFailure, ProviderHoldObject, ProviderHoldRecord, ProviderHoldSyncOptions,
+    ProviderHoldSyncReport, ProviderHoldsState, S3WormStore, WormAuditEntry, WormAuditReport,
+    WormLedger, WormObjectKind, WormPolicy, WormStore, WormUploadContext, PROVIDER_HOLDS_FILE,
+    WORM_LEDGER_FILE,
 };

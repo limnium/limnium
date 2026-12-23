@@ -898,6 +898,17 @@ enum HoldAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Reconcile provider-side S3 Object Lock legal holds with the current
+    /// snapshot legal holds (direct-only vault admin operation).
+    SyncProviders {
+        /// Provider ids to reconcile (repeatable; default: every Object
+        /// Lock-eligible S3 provider).
+        #[arg(long = "provider")]
+        providers: Vec<String>,
+        /// Plan only: zero network calls, no state writes.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -913,6 +924,17 @@ enum WormAction {
     },
     /// Audit the resolved WORM policy, ledger records, and audit chain.
     Audit,
+    /// Upload snapshot manifests (`snapshots/<manifest>`) to Object
+    /// Lock-eligible S3 providers and lock them with the WORM policy.
+    SyncManifests {
+        /// Provider ids to sync manifests to (repeatable; default: every
+        /// Object Lock-eligible S3 provider).
+        #[arg(long = "provider")]
+        providers: Vec<String>,
+        /// Plan only: zero network calls, no uploads.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -2492,6 +2514,12 @@ fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
     (cmd_kind == "drill" && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "worm"
             && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "worm"
+            && value.get("manifests_total").is_some()
+            && value.get("complete").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "hold"
+            && value.get("objects_desired").is_some()
+            && value.get("complete").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "recovery"
             && (value.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
                 || matches!(
@@ -4014,8 +4042,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Daemon { action } => daemon_service(vault_dir, action),
         Cmd::Policy { action } => policy_cmd(vault_dir, identity, &action),
         Cmd::Anomalies(args) => anomalies_cmd(vault_dir, identity, &args),
-        Cmd::Hold { action } => hold_cmd(vault_dir, action.as_ref()),
-        Cmd::Worm { action } => worm_cmd(vault_dir, &action),
+        Cmd::Hold { action } => hold_cmd(vault_dir, identity, action.as_ref()),
+        Cmd::Worm { action } => worm_cmd(vault_dir, identity, &action),
         Cmd::Device { action } => device_cmd(vault_dir, identity, &action),
         Cmd::Photos { action } => photos_cmd(vault_dir, identity, &action),
         Cmd::Recovery { action } => recovery_cmd(vault_dir, action),
@@ -12183,10 +12211,14 @@ fn hold_daemon_request(action: Option<&HoldAction>) -> Result<Request, String> {
                 dry_run: *dry_run,
             })
         }
+        Some(HoldAction::SyncProviders { .. }) => Err(
+            "hold sync-providers is a direct-only vault admin operation; run it without --daemon"
+                .to_string(),
+        ),
     }
 }
 
-fn hold_cmd(vault_dir: &Path, action: Option<&HoldAction>) -> CmdResult {
+fn hold_cmd(vault_dir: &Path, identity: Option<&Path>, action: Option<&HoldAction>) -> CmdResult {
     match action {
         None | Some(HoldAction::List) => {
             let holds = anomaly::list_holds(vault_dir)?;
@@ -12227,6 +12259,17 @@ fn hold_cmd(vault_dir: &Path, action: Option<&HoldAction>) -> CmdResult {
             serde_json::to_value(report)
                 .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
         }
+        Some(HoldAction::SyncProviders { providers, dry_run }) => {
+            with_existing_vault(vault_dir, false, identity, |vault| {
+                let options = worm::ProviderHoldSyncOptions {
+                    providers: providers.clone(),
+                    dry_run: *dry_run,
+                };
+                let report = worm::sync_provider_holds(vault, &options, limnium_core::now_ms())?;
+                serde_json::to_value(report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            })
+        }
     }
 }
 
@@ -12244,7 +12287,7 @@ fn vault_signing_key_path(vault_dir: &Path) -> Option<PathBuf> {
         .and_then(|policy| policy.encryption.signing_key)
 }
 
-fn worm_cmd(vault_dir: &Path, action: &WormAction) -> CmdResult {
+fn worm_cmd(vault_dir: &Path, identity: Option<&Path>, action: &WormAction) -> CmdResult {
     match action {
         WormAction::Verify {
             require_signature,
@@ -12287,6 +12330,17 @@ fn worm_cmd(vault_dir: &Path, action: &WormAction) -> CmdResult {
             value["source"] = serde_json::to_value(resolved.source)
                 .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
             Ok(value)
+        }
+        WormAction::SyncManifests { providers, dry_run } => {
+            with_existing_vault(vault_dir, false, identity, |vault| {
+                let options = worm::ManifestSyncOptions {
+                    providers: providers.clone(),
+                    dry_run: *dry_run,
+                };
+                let report = worm::sync_manifests(vault, &options, limnium_core::now_ms())?;
+                serde_json::to_value(report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            })
         }
     }
 }
@@ -12507,6 +12561,35 @@ fn print_photos_export(value: &serde_json::Value) {
 }
 
 fn print_hold(value: &serde_json::Value) {
+    if value.get("objects_desired").is_some() {
+        println!(
+            "provider legal holds{}: holds {:?} · {} object(s) desired · adds {} · removes {} · unchanged {} · missing {} · complete={}",
+            if value["dry_run"].as_bool().unwrap_or(false) {
+                " (dry-run)"
+            } else {
+                ""
+            },
+            value["holds"],
+            value["objects_desired"],
+            value["adds"],
+            value["removes"],
+            value["unchanged"],
+            value["missing"],
+            value["complete"],
+        );
+        for warning in value["warnings"].as_array().into_iter().flatten() {
+            println!("  ! {}", warning.as_str().unwrap_or("?"));
+        }
+        for failure in value["failures"].as_array().into_iter().flatten() {
+            println!(
+                "  ! {} on {}: {}",
+                failure["object"].as_str().unwrap_or("?"),
+                failure["provider"].as_str().unwrap_or("?"),
+                failure["error"].as_str().unwrap_or("?"),
+            );
+        }
+        return;
+    }
     println!("holds: {:?}", value["holds"]);
     if value.get("added").is_some() {
         println!(
@@ -12522,6 +12605,44 @@ fn print_hold(value: &serde_json::Value) {
 }
 
 fn print_worm(value: &serde_json::Value) {
+    if value.get("manifests_total").is_some() {
+        println!(
+            "worm manifest sync{}: {} manifest(s) · {} planned upload(s) ({}) · {} uploaded ({}) · {} skipped · complete={}",
+            if value["dry_run"].as_bool().unwrap_or(false) {
+                " (dry-run)"
+            } else {
+                ""
+            },
+            value["manifests_total"],
+            value["planned_uploads"],
+            fmt_bytes(value["bytes_planned"].as_u64().unwrap_or(0)),
+            value["uploaded"],
+            fmt_bytes(value["bytes_uploaded"].as_u64().unwrap_or(0)),
+            value["skipped"],
+            value["complete"],
+        );
+        for line in value["cost_preview"].as_array().into_iter().flatten() {
+            println!(
+                "  provider {}: {} object(s) ({}) · ${:.4}",
+                line["provider"].as_str().unwrap_or("?"),
+                line["objects"],
+                fmt_bytes(line["bytes"].as_u64().unwrap_or(0)),
+                line["total_usd"].as_f64().unwrap_or(0.0),
+            );
+        }
+        for warning in value["warnings"].as_array().into_iter().flatten() {
+            println!("  ! {}", warning.as_str().unwrap_or("?"));
+        }
+        for failure in value["failures"].as_array().into_iter().flatten() {
+            println!(
+                "  ! {} on {}: {}",
+                failure["manifest"].as_str().unwrap_or("?"),
+                failure["provider"].as_str().unwrap_or("?"),
+                failure["error"].as_str().unwrap_or("?"),
+            );
+        }
+        return;
+    }
     if value.get("valid").is_some() {
         println!(
             "worm audit chain: {} entry(ies), {} signed · valid={} legacy={} · head {}",

@@ -669,15 +669,23 @@ Object Lock is enforced on S3-compatible providers: `provider sync` and
 `Get/PutObjectLockConfiguration`, apply `PutObjectRetention` for every
 locked slab, and mirror the lock into a tamper-evident, optionally
 Ed25519-signed BLAKE3 audit chain in `worm-lock.json`; prune and GC
-refuse locked objects before mutation.
+refuse locked objects before mutation. `limnium worm sync-manifests`
+explicitly uploads snapshot manifests to Object Lock-eligible S3
+providers (`snapshots/<manifest>`) and locks them with the policy
+window; `limnium hold sync-providers` reconciles provider-side S3
+Object Lock legal holds with the snapshot legal holds (recording state
+in `worm-provider-holds.json`). Both support `--dry-run` (zero network
+calls) and `--json`.
 
 ```sh
 limnium anomalies --json                 # scan + pin + WORM audit
 limnium hold list                        # daemon.json legal holds
 limnium hold add 1 2 --dry-run --json    # show what would be held
 limnium hold remove 2 --json             # release a hold
+limnium hold sync-providers --dry-run --json  # plan provider-side legal holds
 limnium worm audit --json                # policy + locks + chain summary
 limnium worm verify --require-signature --json
+limnium worm sync-manifests --dry-run --json  # plan manifest upload + lock
 ```
 
 Details and prerequisites: [`docs/ransomware.md`](docs/ransomware.md).

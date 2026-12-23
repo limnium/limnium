@@ -193,13 +193,14 @@ via `map_s3_worm_error`.
   attempts `PutObjectLockConfiguration` with the policy's default
   retention (a provider that cannot enable it fails with an actionable
   `PolicyRefused`).
-* Each covered upload (slabs today; manifests when an upload path is
-  added) gets `PutObjectRetention` with the policy mode and window, and
-  the mirror record is written to `WormLedger` under the canonical prune
-  key (`slab:<ordinal>-<hash>`) with the provider-side key held in the
-  request. Provider retention is applied before the ledger is marked
-  dirty, so a failed lock is reported as a sync failure and the locator
-  is not recorded.
+* Each covered upload (slabs via `cloud_sync` / `place_replicas`;
+  manifests via `limnium worm sync-manifests`) gets `PutObjectRetention`
+  with the policy mode and window, and the mirror record is written to
+  `WormLedger` under the canonical prune key (`slab:<ordinal>-<hash>` /
+  `manifest:<file>`) with the provider-side key held in the request.
+  Provider retention is applied before the ledger is marked dirty, so a
+  failed lock is reported as a sync failure and the locator is not
+  recorded.
 * `prune`/`gc` already consult the ledger before deleting; provider
   deletes that slip past the ledger are refused by the provider's
   Object Lock (`AccessDenied`), and `S3WormStore::delete_object` surfaces
@@ -271,13 +272,25 @@ After each successful snapshot the daemon runs
    `object_lock: true`; without Object Lock the provider rejects
    retention/legal-hold calls and the upload path surfaces the refusal.
 2. `cloud_sync` uploads slabs only (cost-honesty law: manifests stay
-   hot/local). Manifest locks are enforced locally by the ledger refusal
-   path, and the `WormStore`/`WormUploadContext` APIs support manifest
-   retention for any future manifest upload path; provider-side manifest
-   sync is not implemented here.
+   hot/local during routine sync). Provider-side manifest sync is an
+   explicit operator step: `limnium worm sync-manifests` uploads the
+   catalog's snapshot manifests (`<vault>/snapshots/*.lim`) to Object
+   Lock-eligible S3 providers as `snapshots/<manifest>` and locks them
+   with the policy retention (`WormObjectKind::Manifest`, requires an
+   active policy with `lock_manifests: true`); the ledger record stays
+   keyed by the manifest file name (`manifest:<file>`), so the local
+   prune refusal path matches. Reruns skip manifest/provider pairs with
+   an active ledger lock whose provider object still exists (S3 refuses
+   overwriting an actively locked key). `snapshots/` is classified as
+   metadata so regular `cloud_sync` never uploads manifests.
 3. `PutObjectLegalHold`/`GetObjectLegalHold` are implemented and tested
    on the store; the automatic upload path uses retention (legal hold is
    indefinite and not part of the configurable write-once window).
+   `limnium hold sync-providers` maps the current snapshot legal holds
+   (`daemon.json` `retention.hold`) onto provider-side S3 Object Lock
+   legal holds for the held snapshots' manifests and slab objects,
+   reconciling on reruns and recording what it set in
+   `<vault>/worm-provider-holds.json`.
 4. Local-dir providers have no remote Object Lock API: eligible local
    providers fall back to the ledger refusal guard. `http` providers are
    refused (`PolicyRefused`) when a WORM policy requires enforcement.
@@ -292,6 +305,77 @@ After each successful snapshot the daemon runs
    preview toggle — over the `holds` / `holds-set` IPC. Offline it shows
    the panel unavailable and disables actions; it never fabricates
    holds.
+
+### Provider-side object sync CLI
+
+```sh
+limnium worm sync-manifests [--provider ID]... [--dry-run] [--json]
+limnium hold sync-providers [--provider ID]... [--dry-run] [--json]
+```
+
+Both flows require an active WORM Object Lock policy (`worm.mode`
+`governance` or `compliance` with `retention_days > 0`) and at least one
+Object Lock-eligible S3 provider (`object_lock: true` in
+`policy.placement.providers`, endpoint in `providers.json`). Default
+targets are every configured eligible S3 provider; non-eligible
+configured providers are reported as deterministic warnings. Explicit
+`--provider` ids must be configured, Object Lock-eligible, use the S3
+transport, and not be retrieval-class (`StorageClass::Cold` or a
+`GLACIER`/`DEEP_ARCHIVE` object class); otherwise the command refuses
+with `PolicyRefused`/`Corrupt`. Local-dir and other non-S3 providers are
+not supported by these flows (they keep the local ledger guard).
+`--dry-run` makes **zero network calls** and writes nothing.
+
+`limnium_core::worm::sync_manifests(vault, &ManifestSyncOptions, now_ms)`
+requires `worm.lock_manifests: true`. Catalog manifests are processed
+sorted by file name. Each target is prepared first
+(`WormUploadContext::prepare_provider`), the manifest bytes are uploaded
+to the provider-side key `snapshots/<manifest>`, then locked with
+`lock_uploaded_as(provider, transport, WormObjectKind::Manifest,
+"snapshots/<manifest>", <manifest file name>, now_ms)` (provider
+retention before the ledger record). A manifest/provider pair with an
+active ledger lock is skipped when the provider object still exists
+(checked with `HeadObject`); if the object is gone it is re-uploaded. An
+unreadable local manifest is reported as a failure (`provider: "local"`)
+and the run continues. The report carries `dry_run`, `providers`,
+`manifests_total`, `planned_uploads`, `uploaded`, `skipped`,
+`bytes_planned`, `bytes_uploaded`, per-provider `cost_preview` lines
+(price-book `ProviderPricing::line`: storage + PUT requests),
+`cost_preview_total_usd`, `failures`, `warnings`, and `complete`.
+
+`limnium_core::worm::sync_provider_holds(vault,
+&ProviderHoldSyncOptions, now_ms)` reconciles provider-side S3 Object
+Lock legal holds with the current snapshot holds. For every held
+snapshot sequence number the desired object set is its manifest
+(`snapshots/<manifest>`) plus every slab object the snapshot references
+(`Vault::snapshot_slab_ids` mapped through `slab_object_name`, exactly
+the names `cloud_sync` uploads). The local state file
+`<vault>/worm-provider-holds.json` (schema version 1, atomic writes,
+sorted `BTreeMap`s) records `providers -> provider id -> object name ->
+{ "snapshots": [seq...] }`. Reconciliation per target provider:
+
+* **ADD** — desired object not recorded → `PutObjectLegalHold ON` and
+  record it with its owning snapshot sequence numbers;
+* **REMOVE** — recorded object no longer referenced by any held snapshot
+  → `PutObjectLegalHold OFF` and drop the record;
+* **UNCHANGED** — recorded and still desired → no API call (the owning
+  snapshot list is refreshed);
+* **MISSING** — the provider answers `NoSuchKey`/404 (object not synced
+  to that provider yet) → skipped, counted in `missing`, reported in
+  `missing_objects` plus a warning, never an abort. Records for missing
+  removals are dropped (the object no longer exists).
+
+Objects outside the desired set are never touched. State entries for
+providers outside the target set are left untouched (with a warning).
+With zero snapshot holds the command reconciles all previously applied
+provider holds away without error. Failed adds/removes are reported in
+`failures` and are not recorded as applied. The report carries `dry_run`,
+`holds`, `providers`, `objects_desired` (unique desired objects),
+`adds`, `removes`, `unchanged`, `missing`, bounded `add_objects` /
+`remove_objects` / `missing_objects` lists (first 100), `failures`,
+`warnings`, `state_file`, `written`, and `complete` (`failures` empty
+and `missing` zero). `limnium hold sync-providers` is direct-only:
+`--daemon` rejects it with an error.
 
 Retention interactions: the write-once window is independent of the
 tier **billable horizon**. A cold slab can be past its billable
@@ -321,6 +405,16 @@ window and cannot be reclaimed early. Scan a restored target and the
   chain, tamper detection for entries/prev_hash/sequence/signature/
   objects map, expired delete/purge entries, legacy v1 ledger
   compatibility, and hold pin/unpin/list/dry-run + signed hold audit.
+* `limnium-core/tests/worm_sync.rs` — provider-side manifest sync
+  (`sync_manifests`: uploads `snapshots/<manifest>` with COMPLIANCE
+  retention, ledger `manifest:<file>` mirror + chain, rerun skip with no
+  PUTs, dry-run zero requests, policy/`lock_manifests`/eligibility/
+  retrieval-class refusals, unreadable local manifest failure) and
+  provider-side legal-hold sync (`sync_provider_holds`: ADD/UNCHANGED/
+  REMOVE reconciliation to zero holds, state file contents, dry-run zero
+  requests and no state writes, missing remote object skip + retry,
+  policy/eligibility/retrieval-class refusals) against the local mock S3
+  server.
 * `limnium-core/tests/policy_engine.rs` — policy validation/guardrails,
   secret hygiene, migration, hand-computed cost-model projections,
   retention epochs, determinism, and guardrail refusal.
@@ -333,6 +427,11 @@ window and cannot be reclaimed early. Scan a restored target and the
 * `limnium-cli/tests/worm_s3_cli.rs` — CLI `provider sync` against the
   mock S3 server with compliance WORM policy, retention calls, ledger
   chain audit, and prune refusal.
+* `limnium-cli/tests/worm_sync_cli.rs` — CLI `worm sync-manifests` and
+  `hold sync-providers` text/JSON/dry-run output, provider-side
+  manifest retention + ledger audit, provider legal-hold application,
+  idempotent rerun, release-to-zero reconciliation, state file,
+  refusals, and the direct-only `--daemon` error.
 * `limnium-cli/tests/daemon_anomaly.rs` — live daemon detects an
   in-place encryption snapshot, records the `audit_anomaly` alert,
   delivers the webhook, pins the pre-incident hold, exposes status
@@ -340,10 +439,17 @@ window and cannot be reclaimed early. Scan a restored target and the
 
 ## Residual scope
 
-* Provider-side manifest sync remains follow-on work; manifests are
-  protected by the local ledger guard and the Object Lock APIs support
-  manifest retention when uploaded.
-* Legal-hold HTTP calls are implemented in the S3 client/store and
-  tested, but no CLI flow maps snapshot holds onto provider-side legal
-  holds yet (snapshot holds live in `daemon.json` and the local ledger
-  audit chain).
+* Provider-side manifest sync and provider-side legal-hold mapping
+  apply to S3-compatible Object Lock providers only. Local-dir
+  providers have no remote Object Lock API and stay protected by the
+  local ledger refusal guard; `http` and other non-S3 transports are
+  refused (`PolicyRefused`). Retrieval-class tiers (cold storage class
+  or `GLACIER`/`DEEP_ARCHIVE` object class) are refused by both flows
+  (manifests stay hot/local; legal-hold objects target hot/warm object
+  tiers).
+* Provider-side legal holds are reconciled only when `limnium hold
+  sync-providers` runs (the daemon does not call it automatically);
+  snapshot holds themselves remain in `daemon.json` and are audited in
+  the local WORM ledger chain.
+* `limnium worm sync-manifests` is an explicit operator command; the
+  routine `cloud_sync` path stays slabs-only per the cost-honesty law.
