@@ -14,8 +14,15 @@ name: release
 #     limniumd.exe, limnium-app.exe, README, SHA256SUMS), optional
 #     limnium-X.Y.Z-x86_64.msi (when WiX is available), SHA256SUMS-windows
 #
-# Linux/Windows artifacts are unsigned today: integrity is the SHA-256
-# checksum plus the GitHub Actions build provenance of this workflow.
+# Linux/Windows artifacts are unsigned by a platform certificate today:
+# integrity is the SHA-256 checksum plus Sigstore build-provenance
+# attestations (`actions/attest-build-provenance`; verify with
+# `gh attestation verify <file> --repo limnium/limnium`).
+#
+# Every action is pinned to a commit SHA; the release toolchain is pinned
+# to Rust 1.100.1. The `resolve` job validates the version/tag, `deny`
+# runs cargo-deny on the release commit, and the packaging jobs attest
+# build provenance before attaching artifacts to the GitHub Release.
 #
 # Triggers:
 #   * workflow_dispatch with an explicit version (x.y.z, optional leading v)
@@ -51,7 +58,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.event_name }}-${{ inputs.version || github.ref_name }}
@@ -61,16 +68,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-and-release:
-    name: Build, sign, notarize, publish
-    runs-on: macos-15
-    timeout-minutes: 120
-    env:
-      # Pinned Sparkle 2 distribution; scripts/fetch-sparkle.sh verifies
-      # its SHA-256 and caches it so packaging and appcast signing share
-      # one download.
-      SPARKLE_VERSION: "2.11.0"
-      SPARKLE_CACHE_DIR: ${{ github.workspace }}/build/sparkle
+  resolve:
+    name: Resolve release version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       tag: ${{ steps.ver.outputs.tag }}
       version: ${{ steps.ver.outputs.version }}
@@ -108,19 +109,51 @@ jobs:
             exit 1
           fi
 
+  deny:
+    name: Advisory + license scan (cargo-deny)
+    runs-on: ubuntu-latest
+    needs: resolve
+    timeout-minutes: 10
+    steps:
       - name: Checkout release tag
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ steps.ver.outputs.tag }}
+          ref: ${{ needs.resolve.outputs.tag }}
+          persist-credentials: false
+      # Advisory + license gate on the release commit (same deny.toml
+      # as cli.yml's license scan).
+      - name: cargo-deny (advisories + licenses)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+
+  build-and-release:
+    name: Build, sign, notarize, publish
+    needs: [resolve, deny]
+    runs-on: macos-15
+    timeout-minutes: 120
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      # Pinned Sparkle 2 distribution; scripts/fetch-sparkle.sh verifies
+      # its SHA-256 and caches it so packaging and appcast signing share
+      # one download.
+      SPARKLE_VERSION: "2.11.0"
+      SPARKLE_CACHE_DIR: ${{ github.workspace }}/build/sparkle
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
           persist-credentials: false
 
       - name: Install Rust toolchain (universal targets)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
 
       - name: Cache Cargo builds
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-macos
 
@@ -159,7 +192,7 @@ jobs:
 
       - name: Import Developer ID certificate
         if: steps.secrets.outputs.has_cert == 'true'
-        uses: Apple-Actions/import-codesign-certs@v7
+        uses: Apple-Actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7
         with:
           p12-file-base64: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           p12-password: ${{ secrets.APPLE_CERTIFICATE_P12_PASSWORD }}
@@ -181,7 +214,7 @@ jobs:
 
       - name: Build, sign, notarize, package
         env:
-          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID }}
           SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           REQUIRE_SIGNING: ${{ steps.secrets.outputs.has_cert == 'true' && '1' || '' }}
@@ -204,9 +237,14 @@ jobs:
           "${RUNNER_TEMP}/bin/syft" dir:. -o cyclonedx-json > dist/sbom.cyclonedx.json
           echo "::notice::SBOM written to dist/sbom.cyclonedx.json"
 
+      - name: Append SBOM checksum to SHA256SUMS
+        run: |
+          set -euo pipefail
+          ( cd dist && shasum -a 256 sbom.cyclonedx.json >> SHA256SUMS )
+
       - name: Render Homebrew cask/formula templates
         env:
-          VERSION: ${{ steps.ver.outputs.version }}
+          VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
           SHA256="$(awk '{print $1}' dist/SHA256SUMS | head -n 1)"
@@ -215,11 +253,19 @@ jobs:
             --version "${VERSION}" --sha256 "${SHA256}" \
             --revision "${REVISION}" --output-dir dist
 
+      - name: Attest build provenance (macOS DMG, SBOM, checksums)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            dist/Limnium-*.dmg
+            dist/SHA256SUMS
+            dist/sbom.cyclonedx.json
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.ver.outputs.tag }}
-          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
           FILES=(
@@ -242,8 +288,8 @@ jobs:
       - name: Sign DMG with Sparkle and update appcast entry
         env:
           SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
-          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
-          VERSION: ${{ steps.ver.outputs.version }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -303,17 +349,21 @@ jobs:
 
   linux-package:
     name: Package Linux (CLI, daemon, app)
-    needs: build-and-release
+    needs: [resolve, build-and-release]
     runs-on: ubuntu-22.04
     timeout-minutes: 90
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     env:
-      RELEASE_TAG: ${{ needs.build-and-release.outputs.tag }}
-      VERSION: ${{ needs.build-and-release.outputs.version }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.build-and-release.outputs.tag }}
+          ref: ${{ needs.resolve.outputs.tag }}
           persist-credentials: false
 
       - name: Install Linux build dependencies (GPUI 0.2.2)
@@ -331,10 +381,10 @@ jobs:
             libvulkan1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
 
       - name: Cache Cargo builds
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-linux
 
@@ -411,6 +461,16 @@ jobs:
             "${APPSMOKE}/squashfs-root/AppRun" --self-test
           fi
 
+      - name: Attest build provenance (Linux artifacts)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            dist/limnium-*-linux.tar.gz
+            dist/*.AppImage
+            dist/*.deb
+            dist/*.rpm
+            dist/SHA256SUMS-linux
+
       - name: Attach Linux artifacts to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -431,7 +491,7 @@ jobs:
           echo "::notice::attached Linux artifacts to ${RELEASE_TAG}: ${FILES[*]}"
 
       - name: Upload Linux workflow artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: limnium-linux
           path: |
@@ -444,24 +504,28 @@ jobs:
 
   windows-package:
     name: Package Windows (CLI, daemon, app)
-    needs: build-and-release
+    needs: [resolve, build-and-release]
     runs-on: windows-latest
     timeout-minutes: 90
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     env:
-      RELEASE_TAG: ${{ needs.build-and-release.outputs.tag }}
-      VERSION: ${{ needs.build-and-release.outputs.version }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.build-and-release.outputs.tag }}
+          ref: ${{ needs.resolve.outputs.tag }}
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
 
       - name: Cache Cargo builds
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-windows
 
@@ -512,6 +576,14 @@ jobs:
             Pop-Location
           }
 
+      - name: Attest build provenance (Windows artifacts)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            dist/limnium-*-windows.zip
+            dist/*.msi
+            dist/SHA256SUMS-windows
+
       - name: Attach Windows artifacts to GitHub Release
         shell: pwsh
         env:
@@ -532,7 +604,7 @@ jobs:
           Write-Host "::notice::attached Windows artifacts to $($env:RELEASE_TAG)"
 
       - name: Upload Windows workflow artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: limnium-windows
           path: |
@@ -543,21 +615,21 @@ jobs:
 
   smoke-test:
     name: Smoke-test published DMG
-    needs: build-and-release
+    needs: [resolve, build-and-release]
     runs-on: macos-15
     timeout-minutes: 30
     env:
-      RELEASE_TAG: ${{ needs.build-and-release.outputs.tag }}
-      VERSION: ${{ needs.build-and-release.outputs.version }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
     steps:
-      - name: Download published DMG and checksums
+      - name: Download published DMG, SBOM, and checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/dist"
           gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
-            -p "Limnium-${VERSION}.dmg" -p "SHA256SUMS" -D "${RUNNER_TEMP}/dist"
+            -p "Limnium-${VERSION}.dmg" -p "SHA256SUMS" -p "sbom.cyclonedx.json" -D "${RUNNER_TEMP}/dist"
           cd "${RUNNER_TEMP}/dist"
           shasum -a 256 -c SHA256SUMS
 

@@ -483,12 +483,26 @@ Secrets in process memory are not locked or zeroized by the product.
 - The engine is format-only and air-gapped; product paths invoke no
   subprocesses; deterministic output honors `SOURCE_DATE_EPOCH` in
   image-producing code.
+- The owner-gated release workflow (`.github/workflows/release.yml`)
+  implements the mechanical release gates below: a `resolve` job
+  validates the version and existing `vX.Y.Z` tag, a `deny` job runs
+  `cargo-deny` on the release commit, packaging builds use Rust pinned
+  to 1.100.1 and `Cargo.lock` (`--locked`) honoring `SOURCE_DATE_EPOCH`,
+  the CycloneDX SBOM (`syft`) is attached to the release and checksummed
+  in `SHA256SUMS`, and every packaging job attests Sigstore
+  build-provenance (`actions/attest-build-provenance`) before attaching
+  artifacts (macOS is Developer ID signed and notarized; verification
+  instructions live in `docs/release.md`). Every workflow action is
+  pinned to a commit SHA, and workflows declare minimal `permissions`
+  (`contents: read` by default; write scopes only in the release
+  packaging jobs).
 
-### Required release-pipeline gates before 1.0
+### Release-pipeline gates before 1.0
 
-There is **no release workflow in this repository yet**, so signed
-releases, SBOMs, and reproducible-build verification do not exist
-today. Before 1.0 the release pipeline must:
+The mechanical gates below are now implemented by the release workflow;
+remaining before 1.0: signed release tags (owner-side), platform
+signing for Linux/Windows, reproducible-build verification recorded per
+release, and the independent review (§11).
 
 1. **SBOM**: generate and publish a CycloneDX SBOM for the workspace
    crates, binaries, and the resolved dependency graph (including the
@@ -668,7 +682,7 @@ escalates implicitly. The only elevated path is an explicit user action:
 | Rollback | Catalog and vault index unsigned; old state replay possible | Signed catalog anchor (`catalog.anchor.json` + `limnium anchor verify`; verify an offsite copy with `--file`); signed manifests; immutable/offsite copies |
 | Process memory | No mlock/zeroize guarantee for secrets | Accepted pre-1.0; review item |
 | Privileged scan helper | Opt-in macOS elevation uses deprecated `AuthorizationExecuteWithPrivileges` and runs the bundled `limnium` helper (read-only `space scan` args only) as root | Explicit user click → standard Authorization dialog, no shell, bundled helper only, temp report `0700` + deleted, no persisted credentials; migrate to `SMJobBless`/launchd helper before 1.0 review |
-| Supply chain | No release workflow, SBOM, signed artifacts, or reproducible-build verification yet | Required before 1.0 (§11) |
+| Supply chain | Release workflow + SBOM + checksums + Sigstore build-provenance attestations + SHA-pinned actions + pinned release toolchain; signed release tags, Linux/Windows platform signing, and per-release reproducible-build verification remain follow-ups | Mechanical gates in §11; independent review still required before 1.0 (§11) |
 | Independent review | Not yet performed | Required before 1.0 (§11) |
 
 ## 11. Pre-1.0 security review and release-integrity gates
@@ -715,20 +729,23 @@ release pipeline must produce signed releases and an SBOM.
 
 ### Release pipeline gates (required before 1.0)
 
-- [ ] Release workflow builds from a clean tagged tree with the pinned
+- [x] Release workflow builds from a clean tagged tree with the pinned
       toolchain and `Cargo.lock`, honoring `SOURCE_DATE_EPOCH`.
-- [ ] CycloneDX SBOM generated for workspace crates, binaries, and the
+- [x] CycloneDX SBOM generated for workspace crates, binaries, and the
       full resolved dependency graph, published with the release and
       checksummed.
-- [ ] Release artifacts and tags are signed with verifiable provenance
-      (Sigstore keyless attestations or platform signing) and checksums
-      are published with verification instructions.
+- [x] Release artifacts carry verifiable provenance (Sigstore build
+      attestations via `actions/attest-build-provenance`; macOS is
+      Developer ID signed and notarized) and checksums are published
+      with verification instructions (`docs/release.md`).
+- [ ] Release tags are signed (owner-side signed tag / verified tag
+      protection).
 - [ ] Reproducible-build verification (independent rebuild hash
       comparison) recorded per release where feasible.
-- [ ] `cargo-deny` advisory + license scan run on the release commit;
+- [x] `cargo-deny` advisory + license scan run on the release commit;
       ignored-advisory list re-derived (currently GPUI-pin-only), not
       extended.
-- [ ] CI workflow permissions minimized and actions pinned; no
+- [x] CI workflow permissions minimized and actions pinned; no
       long-lived publish credentials in PR-triggered contexts.
-- [ ] Release checklist includes updating this threat model and
+- [x] Release checklist includes updating this threat model and
       SECURITY.md supported-versions table.

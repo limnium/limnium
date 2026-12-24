@@ -218,9 +218,17 @@ shasum -a 256 -c SHA256SUMS
   pushes tags. `release-macos.sh` additionally refuses a tag that does not
   match the workspace version in `Cargo.toml` — bump the version on a PR
   first, then the owner pushes the tag.
-- Runner: `macos-15` with the stable Rust toolchain + both Apple targets,
-  Cargo cache, and (when present) a selected `Xcode_16.4.app`; falls back
-  to the runner default with a notice.
+- Jobs: `resolve` validates the version and that the `vX.Y.Z` tag exists;
+  `deny` runs `cargo-deny` (advisory + license scan) on the release
+  commit; `build-and-release`, `linux-package`, and `windows-package`
+  build packages and attest build provenance; `smoke-test` re-downloads
+  and checks the published DMG. All actions are pinned to commit SHAs and
+  workflow permissions are minimal (`contents: read` by default;
+  `contents: write`, `id-token: write`, `attestations: write` only in the
+  packaging jobs).
+- Runner: `macos-15` with the release Rust toolchain pinned to **1.100.1**
+  + both Apple targets, Cargo cache, and (when present) a selected
+  `Xcode_16.4.app`; falls back to the runner default with a notice.
 - Job `build-and-release`:
   1. detects signing/notary secrets (missing => `::warning::`, ad-hoc build,
      no notarization — safe fork/no-secret path),
@@ -230,22 +238,25 @@ shasum -a 256 -c SHA256SUMS
      and runs `scripts/release-macos.sh` (which fetches/embeds Sparkle
      2.11.0 + compiles the shim, and passes `--require-sparkle` to
      packaging and preflight),
-  4. generates a CycloneDX SBOM (`syft dir:. -o cyclonedx-json`),
+  4. generates a CycloneDX SBOM (`syft dir:. -o cyclonedx-json`) and
+     appends its hash to `SHA256SUMS`,
   5. renders the Homebrew templates from `SHA256SUMS` + tag commit SHA,
-  6. creates or updates the GitHub Release with `Limnium-X.Y.Z.dmg`,
+  6. attests build provenance (`actions/attest-build-provenance`) for the
+     DMG, `SHA256SUMS`, and the SBOM,
+  7. creates or updates the GitHub Release with `Limnium-X.Y.Z.dmg`,
      `SHA256SUMS`, `sbom.cyclonedx.json`, and the rendered Homebrew files
      (`gh release create --generate-notes --verify-tag` or `gh release
      upload --clobber`),
-  7. signs the DMG with Sparkle's `sign_update` (from the same pinned
+  8. signs the DMG with Sparkle's `sign_update` (from the same pinned
      `scripts/fetch-sparkle.sh` cache used by packaging) and uploads the
      updated `appcast.xml` as a release asset (skipped with a warning when
      `SPARKLE_EDDSA_PRIVATE_KEY` is unset).
-- Job `smoke-test` (`needs: build-and-release`): downloads only
-  `Limnium-X.Y.Z.dmg` + `SHA256SUMS` via `gh release download`, verifies
-  `shasum -a 256 -c SHA256SUMS`, mounts the DMG with `hdiutil attach`,
-  asserts `spctl -a -t exec -vv` when the app carries a Developer ID
-  signature (ad-hoc fork builds warn and skip), runs
-  `Limnium.app/Contents/MacOS/Limnium --self-test`, verifies
+- Job `smoke-test` (`needs: [resolve, build-and-release]`): downloads
+  `Limnium-X.Y.Z.dmg` + `SHA256SUMS` + `sbom.cyclonedx.json` via
+  `gh release download`, verifies `shasum -a 256 -c SHA256SUMS`, mounts
+  the DMG with `hdiutil attach`, asserts `spctl -a -t exec -vv` when the
+  app carries a Developer ID signature (ad-hoc fork builds warn and
+  skip), runs `Limnium.app/Contents/MacOS/Limnium --self-test`, verifies
   `Contents/Frameworks/Sparkle.framework` and `LimniumSparkle.dylib` are
   present, checks `Contents/Helpers/limnium --version`,
   `Contents/Helpers/limniumd --version`, `Contents/Helpers/limnium
@@ -254,6 +265,23 @@ shasum -a 256 -c SHA256SUMS
   PRs never trigger it. After `build-and-release` creates the release,
   the `linux-package` and `windows-package` jobs attach their artifacts
   to it (see "Cross-platform distribution" below).
+
+### Release checklist
+
+1. Bump the workspace version in `Cargo.toml` on a PR with green CI.
+2. Update `docs/security/threat-model.md` and the `SECURITY.md`
+   supported-versions table for the release.
+3. Owner pushes the `vX.Y.Z` tag from the merged commit.
+4. Run (or observe) the `release` workflow with `version: X.Y.Z`.
+5. Verify the attached assets:
+   - `shasum -a 256 -c SHA256SUMS` (macOS: DMG + SBOM),
+     `sha256sum -c SHA256SUMS-linux`, and the Windows checksum file;
+   - `gh attestation verify <artifact> --repo limnium/limnium` for the
+     DMG, Linux/Windows archives, checksum files, and
+     `sbom.cyclonedx.json`;
+   - `scripts/reproduce-release.sh vX.Y.Z` for a reproducible-build
+     comparison where feasible.
+6. Update the site / Homebrew templates / appcast as described below.
 
 ### PR dry-run (`.github/workflows/release-dry-run.yml`)
 
@@ -632,17 +660,31 @@ The Windows README (`packaging/windows/README.md.in`) documents:
 
 - **macOS**: Developer ID signed, notarized, stapled, and Gatekeeper
   checked; Sparkle 2 appcast signed with the owner's EdDSA key.
-- **Linux and Windows**: currently unsigned. Integrity is the SHA-256
-  checksum (`SHA256SUMS-linux` / `SHA256SUMS-windows` for the archive
-  and the inner `SHA256SUMS` for extracted files) plus GitHub Actions
-  build provenance (the source tag and workflow run that built the
-  asset). Platform signing (Linux repository/checksum signing such as
+- **Build provenance attestations**: every packaging job
+  (`build-and-release`, `linux-package`, `windows-package`) attests its
+  artifacts with `actions/attest-build-provenance` (pinned commit SHA)
+  before attaching them to the release. This produces Sigstore-backed
+  build-provenance attestations bound to this repository, workflow,
+  commit, and run. Verify any attached asset with:
+
+  ```sh
+  gh attestation verify Limnium-X.Y.Z.dmg --repo limnium/limnium
+  gh attestation verify limnium-X.Y.Z-x86_64-linux.tar.gz --repo limnium/limnium
+  gh attestation verify limnium-X.Y.Z-x86_64-windows.zip --repo limnium/limnium
+  gh attestation verify sbom.cyclonedx.json --repo limnium/limnium
+  ```
+
+- **Linux and Windows**: currently unsigned by a platform certificate.
+  Integrity is the SHA-256 checksum (`SHA256SUMS-linux` /
+  `SHA256SUMS-windows` for the archive and the inner `SHA256SUMS` for
+  extracted files) plus the build-provenance attestations above.
+  Platform signing (Linux repository/checksum signing such as
   GPG/minisign or a package repo; Windows Authenticode) is a follow-up
   and should verify signatures in the same smoke jobs; the layout keeps
   the archive + checksum pair ready for it.
 - The CycloneDX SBOM generated in `build-and-release` (`syft dir:.`)
   covers the Cargo workspace and therefore the shared Linux/Windows
-  dependency graph too.
+  dependency graph too; its SHA-256 is appended to `SHA256SUMS`.
 
 ### GPUI 0.2.2 tray / desktop limitations
 
@@ -1224,9 +1266,10 @@ Use these instructions when updating it:
   revision; submission to Homebrew is intentionally left to the owner.
 - The site repository is not touched here; the instructions above are for
   the owner/site deploy.
-- Linux and Windows artifacts are unsigned (SHA-256 checksums + GitHub
-  Actions build provenance only); platform signing (Linux repo/checksum
-  signing, Windows Authenticode) is a follow-up. The Linux release
+- Linux and Windows artifacts are unsigned by a platform certificate
+  (SHA-256 checksums + Sigstore build-provenance attestations only);
+  platform signing (Linux repo/checksum signing, Windows Authenticode)
+  is a follow-up; release tags remain owner-signed. The Linux release
   packaging, the GPUI Linux app build, the Windows packaging, and the
   Windows app build were authored without a local Linux/Windows host
   (checked locally by inspection, shell/YAML lint, a macOS `--skip-build`
