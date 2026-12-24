@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Install GPUI 0.2.2 Linux dependencies
@@ -58,10 +58,10 @@ jobs:
             libxkbcommon0 libxkbcommon-x11-0 libxcb1 libfreetype6 \
             libfontconfig1 libwayland-client0 libwayland-cursor0 \
             libvulkan1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: app-linux
       - name: cargo clippy
