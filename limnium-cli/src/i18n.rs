@@ -883,6 +883,7 @@ pub mod keys {
         "anomalies",
         "hold",
         "worm",
+        "anchor",
         "device",
         "photos",
         "recovery",

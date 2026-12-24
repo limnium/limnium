@@ -219,6 +219,7 @@
     "cli.cmd.anomalies.about": "快照增量的勒索軟體/異常掃描、事件前快照固定、安全還原以及還原來源掃描（#115）",
     "cli.cmd.hold.about": "管理快照的法律保留（`daemon.json` `retention.hold`）",
     "cli.cmd.worm.about": "WORM / Object Lock 稽核與簽章稽核鏈驗證（#115）",
+    "cli.cmd.anchor.about": "已簽署目錄錨點：顯示、簽署或驗證目錄頭（對 `catalog.json` 的回滾偵測）",
     "cli.cmd.device.about": "iPhone/iPad 裝置備份：檢查或匯入本機備份；驗證裝置快照 (#94)",
     "cli.cmd.photos.about": "檢查、備份並匯出照片圖庫（`.photoslibrary`）(#94)",
     "cli.cmd.recovery.about": "Bootable recovery orchestration (#93): recovery plan, self-contained recovery kit (binaries, runbook, checksums, restore scripts), kit verification, and the explicit macOS APFS local-snapshot hook",

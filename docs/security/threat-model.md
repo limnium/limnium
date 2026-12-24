@@ -125,12 +125,20 @@ Secrets in process memory are not locked or zeroized by the product.
   pinning signatures is an operator policy: an attacker with vault
   write access can substitute an unsigned snapshot unless signatures
   are enforced by the operator's verification workflow.
-- **Catalog/index are not themselves signed.** `catalog.json`, the
-  vault index, and `serve-stats.json` are plaintext mutable state. An
-  attacker with write access can delete or roll back snapshot listings
-  (denial of service / rollback), even if the manifest bytes they point
-  at are signed. Offsite/immutable copies and signed manifests limit
-  the impact; a signed catalog/root anchor is future work.
+- **Catalog anchor.** With a signing identity, every signed snapshot
+  also writes `<vault>/catalog.anchor.json`: a canonical anchor payload
+  (BLAKE3 of the `catalog.json` bytes, snapshot count, highest sequence
+  number, signing time) signed with Ed25519 (the same `.limsig` bundle
+  format as manifest signatures; the signer is pinned in
+  `keys/signers.json`). `limnium anchor verify` checks the signature
+  against the pinned signers and classifies the live catalog as
+  `fresh`, `ahead`, `rollback` (catalog behind the anchor), or
+  `modified`; `limnium anchor sign` re-signs after other catalog
+  changes (prune re-anchors automatically when a signing key is
+  configured). The vault index and `serve-stats.json` remain plaintext
+  mutable state, and a rollback of the catalog *and* the local anchor
+  together is only detected against an anchor copy stored offsite
+  (`limnium anchor verify --file <offsite-anchor.json>`).
 - **Restore path safety.** Snapshot entry names are validated before
   joining a destination path (engine `validate_tree_name` rejects
   empty/`.`/`..`/separators; `serve` rejects unsafe and reserved names),
@@ -549,9 +557,15 @@ CI runners.
   Object Lock-protected buckets), and periodic offline copies.
 - **Rollback**: an attacker with write access can restore an older
   catalog/vault state or replay old manifests. Signed manifests prevent
-  content forgery but do not prove freshness; Object Lock + versioned
-  storage and an external audit anchor are the mitigations. A signed
-  catalog/freshness anchor is future work.
+  content forgery but do not prove freshness. The signed catalog anchor
+  (`catalog.anchor.json`, refreshed by every signed snapshot and by
+  `limnium anchor sign`) records the signed catalog digest, snapshot
+  count, and highest sequence, and `limnium anchor verify` reports
+  `rollback`/`modified` when the live catalog is behind or diverges;
+  rolling back the catalog and the local anchor together is detected
+  against an anchor copy kept offsite (`limnium anchor verify --file`).
+  Object Lock + versioned storage and offsite anchor copies remain the
+  freshness anchors for the vault state itself.
 - **Object Lock is policy + provider-side, not enforced by Limnium's
   local filesystem.** There is no local WORM/immutable file mode;
   `prune` is a legitimate owner action. The upload integration must
@@ -651,7 +665,7 @@ escalates implicitly. The only elevated path is an explicit user action:
 | `serve` authz | Token grants whole served vault within quota; no per-host ACL | Trusted-device model; per-host tokens + quotas; rotate |
 | Provider credentials | References only: `env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT` (and/or a credentials-file path; never values), redacted `Debug`/errors; OS keychain backends on macOS/Linux/Windows with no plaintext fallback; HTTP range has no auth | Out-of-band env/file/keychain with least privilege; never put secrets in `providers.json`; fallback error if the OS keychain is unavailable |
 | Ransomware / local tampering | Local vault mutable; no local WORM | Offsite append-only `serve`, multi-provider redundancy, Object Lock (operator/provider-enforced) |
-| Rollback | Catalog/index unsigned; old state replay possible | Immutable/offsite copies; signed manifests; future signed catalog |
+| Rollback | Catalog and vault index unsigned; old state replay possible | Signed catalog anchor (`catalog.anchor.json` + `limnium anchor verify`; verify an offsite copy with `--file`); signed manifests; immutable/offsite copies |
 | Process memory | No mlock/zeroize guarantee for secrets | Accepted pre-1.0; review item |
 | Privileged scan helper | Opt-in macOS elevation uses deprecated `AuthorizationExecuteWithPrivileges` and runs the bundled `limnium` helper (read-only `space scan` args only) as root | Explicit user click → standard Authorization dialog, no shell, bundled helper only, temp report `0700` + deleted, no persisted credentials; migrate to `SMJobBless`/launchd helper before 1.0 review |
 | Supply chain | No release workflow, SBOM, signed artifacts, or reproducible-build verification yet | Required before 1.0 (§11) |

@@ -219,6 +219,7 @@
     "cli.cmd.anomalies.about": "Сканирование дельт снимков на программы-вымогатели/аномалии, фиксация снимка до инцидента, безопасное восстановление и сканирование целей восстановления (#115)",
     "cli.cmd.hold.about": "Управляет юридическими удержаниями снимков (`daemon.json` `retention.hold`)",
     "cli.cmd.worm.about": "Аудит WORM/Object Lock и подписанная проверка цепочки аудита (#115)",
+    "cli.cmd.anchor.about": "Подписанный якорь каталога: показать, подписать или проверить заголовок каталога (обнаружение отката для `catalog.json`)",
     "cli.cmd.device.about": "Резервное копирование устройств iPhone/iPad: проверка или импорт локальной копии; проверка снимков устройства (#94)",
     "cli.cmd.photos.about": "Проверка, резервное копирование и экспорт библиотеки «Фото» (`.photoslibrary`) (#94)",
     "cli.cmd.recovery.about": "Bootable recovery orchestration (#93): recovery plan, self-contained recovery kit (binaries, runbook, checksums, restore scripts), kit verification, and the explicit macOS APFS local-snapshot hook",
