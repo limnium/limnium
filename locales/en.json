@@ -219,6 +219,7 @@
     "cli.cmd.anomalies.about": "Ransomware / anomaly scan of snapshot deltas, pre-incident snapshot pinning, safe restore, and restore-target scanning (#115)",
     "cli.cmd.hold.about": "Manage legal holds on snapshots (`daemon.json` `retention.hold`)",
     "cli.cmd.worm.about": "WORM / Object Lock audit and signed audit-chain verification (#115)",
+    "cli.cmd.anchor.about": "Signed catalog anchor: show, sign, or verify the catalog head (rollback detection for `catalog.json`)",
     "cli.cmd.device.about": "iPhone/iPad device backup: inspect or import a local backup; verify device snapshots (#94)",
     "cli.cmd.photos.about": "Inspect, snapshot, and export a Photos library (`.photoslibrary`) (#94)",
     "cli.cmd.recovery.about": "Bootable recovery orchestration (#93): recovery plan, self-contained recovery kit (binaries, runbook, checksums, restore scripts), kit verification, and the explicit macOS APFS local-snapshot hook",

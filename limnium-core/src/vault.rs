@@ -1145,6 +1145,9 @@ impl Vault {
             .snapshots
             .sort_by(|a, b| (a.seq, a.manifest.as_str()).cmp(&(b.seq, b.manifest.as_str())));
         multihost::save_catalog(&self.dir, &catalog)?;
+        if let Some(identity) = &opts.signing {
+            crate::catalog_anchor::sign_catalog_anchor(&self.dir, identity, self.clock_ms())?;
+        }
         self.catalog = catalog;
         Ok(entry)
     }
@@ -2758,8 +2761,13 @@ impl Vault {
         }
         self.catalog.snapshots.retain(|e| keep.contains(&e.seq));
         self.write_catalog()?;
-        self.store.checkpoint()?;
         let signer = crate::worm::vault_audit_signer(&self.dir);
+        if let Some(identity) = signer.as_ref() {
+            if crate::catalog_anchor::load_catalog_anchor(&self.dir)?.is_some() {
+                crate::catalog_anchor::sign_catalog_anchor(&self.dir, identity, now)?;
+            }
+        }
+        self.store.checkpoint()?;
         if worm_ledger.purge_expired_with_signer(now, signer.as_ref())? > 0 {
             worm_ledger.save(&self.dir)?;
         }

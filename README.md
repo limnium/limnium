@@ -688,6 +688,21 @@ limnium worm verify --require-signature --json
 limnium worm sync-manifests --dry-run --json  # plan manifest upload + lock
 ```
 
+Signed snapshots (`--signing-key`) also write a signed **catalog
+anchor** (`catalog.anchor.json`): the BLAKE3 digest of `catalog.json`,
+snapshot count, and highest sequence, Ed25519-signed over its canonical
+payload and pinned in `keys/signers.json`. `limnium anchor verify`
+checks the signature and reports `fresh`, `ahead`, `rollback`, or
+`modified` for the live catalog; keep a copy offsite (`limnium anchor
+sign --out <file>`) and verify it with `limnium anchor verify --file
+<file>` to detect a rolled-back catalog and anchor together.
+
+```sh
+limnium anchor sign --signing-key signer.pem --out offsite-anchor.json --json
+limnium anchor show --json               # local anchor document
+limnium anchor verify --file offsite-anchor.json --json
+```
+
 Details and prerequisites: [`docs/ransomware.md`](docs/ransomware.md).
 
 ### Read-only WebDAV snapshot mount and transfer limits (#97)

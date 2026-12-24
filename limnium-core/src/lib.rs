@@ -9,6 +9,7 @@ pub mod agent;
 pub mod ai;
 pub mod anomaly;
 pub mod apfs;
+pub mod catalog_anchor;
 pub mod cloud;
 pub mod coldbudget;
 pub mod consolidate;
@@ -95,6 +96,11 @@ pub use ai::{
 pub use anomaly::{
     analyze_vault as analyze_anomalies, AnomalyKind, AnomalyReport, AnomalyThresholds,
     DeltaAssessment, Evidence as AnomalyEvidence, Severity as AnomalySeverity,
+};
+pub use catalog_anchor::{
+    load_catalog_anchor, parse_catalog_anchor, sign_catalog_anchor, verify_catalog_anchor,
+    CatalogAnchor, CatalogAnchorStatus, CatalogAnchorVerification, CATALOG_ANCHOR_FILE,
+    CATALOG_ANCHOR_VERSION,
 };
 pub use coldbudget::ColdRestoreBudgetRow;
 pub use consolidate::{

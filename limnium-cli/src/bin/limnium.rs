@@ -938,6 +938,31 @@ enum WormAction {
 }
 
 #[derive(Clone, Debug, Subcommand)]
+enum AnchorAction {
+    /// Show the local catalog anchor (`<vault>/catalog.anchor.json`).
+    Show,
+    /// Sign the current catalog head with the Ed25519 signing identity
+    /// and refresh the local anchor.
+    Sign {
+        /// Ed25519 signing identity (PKCS#8 PEM); defaults to the vault's
+        /// configured signing key (daemon.json / policy).
+        #[arg(long, env = "LIMNIUM_SIGNING_KEY")]
+        signing_key: Option<PathBuf>,
+        /// Also write a copy of the signed anchor here for offsite storage.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify a catalog anchor signature against the pinned signers and
+    /// compare it with the live catalog (rollback detection).
+    Verify {
+        /// Verify this anchor file instead of the local
+        /// `<vault>/catalog.anchor.json` (e.g. an offsite copy).
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
 enum DeviceAction {
     /// Inspect a local iOS/iPadOS backup directory (no vault needed).
     Inspect {
@@ -2214,6 +2239,12 @@ enum Cmd {
         #[command(subcommand)]
         action: WormAction,
     },
+    /// Signed catalog anchor: show, sign, or verify the catalog head
+    /// (rollback detection for `catalog.json`).
+    Anchor {
+        #[command(subcommand)]
+        action: AnchorAction,
+    },
     /// iPhone/iPad device backup: inspect or import a local backup; verify device snapshots (#94).
     Device {
         #[command(subcommand)]
@@ -2528,6 +2559,8 @@ fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
                 )))
         || (cmd_kind == "target"
             && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "anchor-verify"
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "device-verify"
             && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "device-import"
@@ -2750,6 +2783,7 @@ fn run_cli() -> ExitCode {
                 | Cmd::Diagnostics { .. }
                 | Cmd::Anomalies(_)
                 | Cmd::Worm { .. }
+                | Cmd::Anchor { .. }
                 | Cmd::Device { .. }
                 | Cmd::Photos { .. }
                 | Cmd::Target { .. }
@@ -4044,6 +4078,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Anomalies(args) => anomalies_cmd(vault_dir, identity, &args),
         Cmd::Hold { action } => hold_cmd(vault_dir, identity, action.as_ref()),
         Cmd::Worm { action } => worm_cmd(vault_dir, identity, &action),
+        Cmd::Anchor { action } => anchor_cmd(vault_dir, &action),
         Cmd::Device { action } => device_cmd(vault_dir, identity, &action),
         Cmd::Photos { action } => photos_cmd(vault_dir, identity, &action),
         Cmd::Recovery { action } => recovery_cmd(vault_dir, action),
@@ -10995,6 +11030,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "anomalies" => print_anomalies(value),
         "hold" => print_hold(value),
         "worm" => print_worm(value),
+        "anchor-show" | "anchor-sign" | "anchor-verify" => print_anchor(value),
         "device-inspect" => print_ios_info(value),
         "device-import" => print_ios_import(value),
         "photos-inspect" => print_photos_info(value),
@@ -12345,6 +12381,68 @@ fn worm_cmd(vault_dir: &Path, identity: Option<&Path>, action: &WormAction) -> C
     }
 }
 
+fn anchor_cmd(vault_dir: &Path, action: &AnchorAction) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    match action {
+        AnchorAction::Show => {
+            let anchor = limnium_core::load_catalog_anchor(vault_dir)?.ok_or_else(|| {
+                limnium_core::VaultError::Corrupt(
+                    "no catalog anchor found; run `limnium anchor sign`".to_string(),
+                )
+            })?;
+            to_json(anchor)
+        }
+        AnchorAction::Sign { signing_key, out } => {
+            let key_path = signing_key
+                .clone()
+                .or_else(|| vault_signing_key_path(vault_dir))
+                .ok_or_else(|| {
+                    limnium_core::VaultError::InvalidInput(
+                        "no signing identity: pass --signing-key <PEM> or configure signing_key"
+                            .to_string(),
+                    )
+                })?;
+            let identity = SigningIdentity::load(&key_path)?;
+            let anchor =
+                limnium_core::sign_catalog_anchor(vault_dir, &identity, limnium_core::now_ms())?;
+            if let Some(out_path) = out {
+                let text = serde_json::to_string_pretty(&anchor)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+                limnium_core::vault::atomic_write(out_path, text.as_bytes())?;
+            }
+            let mut value = to_json(anchor)?;
+            if let Some(out_path) = out {
+                value["out"] = serde_json::Value::String(out_path.to_string_lossy().to_string());
+            }
+            Ok(value)
+        }
+        AnchorAction::Verify { file } => {
+            let (anchor, source) = if let Some(path) = file {
+                let bytes = std::fs::read(path)?;
+                let anchor = limnium_core::parse_catalog_anchor(&bytes)?;
+                (anchor, path.to_string_lossy().to_string())
+            } else {
+                let anchor = limnium_core::load_catalog_anchor(vault_dir)?.ok_or_else(|| {
+                    limnium_core::VaultError::Corrupt(
+                        "no catalog anchor found; run `limnium anchor sign`".to_string(),
+                    )
+                })?;
+                (
+                    anchor,
+                    vault_dir
+                        .join(limnium_core::CATALOG_ANCHOR_FILE)
+                        .to_string_lossy()
+                        .to_string(),
+                )
+            };
+            let verification = limnium_core::verify_catalog_anchor(vault_dir, &anchor)?;
+            let mut value = to_json(verification)?;
+            value["source"] = serde_json::Value::String(source);
+            Ok(value)
+        }
+    }
+}
+
 fn parse_verify_mode(
     text: &str,
     sample: usize,
@@ -12668,6 +12766,50 @@ fn print_worm(value: &serde_json::Value) {
         for warning in value["warnings"].as_array().into_iter().flatten() {
             println!("  ! {}", warning.as_str().unwrap_or("?"));
         }
+    }
+}
+
+fn print_anchor(value: &serde_json::Value) {
+    if value.get("status").is_some() {
+        println!(
+            "catalog anchor: {} ({}) · signature_valid={} · signer {}",
+            value["status"].as_str().unwrap_or("?"),
+            if value["ok"].as_bool().unwrap_or(false) {
+                "ok"
+            } else {
+                "FAILED"
+            },
+            value["signature_valid"],
+            value["signer"].as_str().unwrap_or("none"),
+        );
+        println!(
+            "  catalog: {} snapshot(s) · max seq {} · digest {}",
+            value["snapshots"],
+            value["max_seq"],
+            value["catalog_digest"].as_str().unwrap_or("?"),
+        );
+        println!(
+            "  anchor:  {} snapshot(s) · max seq {} · digest {} · created {} ms",
+            value["anchor_snapshots"],
+            value["anchor_max_seq"],
+            value["anchor_digest"].as_str().unwrap_or("?"),
+            value["anchor_created_ms"],
+        );
+        for error in value["errors"].as_array().into_iter().flatten() {
+            println!("  ! {}", error.as_str().unwrap_or("?"));
+        }
+        return;
+    }
+    println!(
+        "catalog anchor: {} snapshot(s) · max seq {} · digest {} · created {} ms · signed={}",
+        value["snapshots"],
+        value["max_seq"],
+        value["catalog_digest"].as_str().unwrap_or("?"),
+        value["created_ms"],
+        value["signature"].as_str().is_some(),
+    );
+    if let Some(out) = value["out"].as_str() {
+        println!("written: {out}");
     }
 }
 
@@ -13009,6 +13151,11 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Anomalies(_) => "anomalies",
         Cmd::Hold { .. } => "hold",
         Cmd::Worm { .. } => "worm",
+        Cmd::Anchor { action } => match action {
+            AnchorAction::Show => "anchor-show",
+            AnchorAction::Sign { .. } => "anchor-sign",
+            AnchorAction::Verify { .. } => "anchor-verify",
+        },
         Cmd::Device { action } => match action {
             DeviceAction::Inspect { .. } => "device-inspect",
             DeviceAction::Import { .. } => "device-import",

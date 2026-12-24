@@ -63,7 +63,7 @@ zero-knowledge claims):
 | Slab bytes | slab files (`.bin`/`.slab`) | **Plaintext** until engine sealing (#369); must become AEAD-sealed with HKDF(master, slab_id). |
 | Thin manifests | `snapshots/*.lim` | **Plaintext**: file paths, sizes, mtimes, modes, drop ids, Merkle root. Integrity via Ed25519 signature; confidentiality (optional manifest encryption) is future work. |
 | Vault index | `vault.idx`, `vault.wal` | **Plaintext**: slab ids, drop ids (BLAKE3 of plaintext — leaks content equality), locators, storage class. Plan: encrypt slab-index entries (or store only opaque ids) once the engine supports sealed slabs and encrypted metadata. |
-| Catalog | `catalog.json` | **Plaintext**: snapshot seq/root, timestamps, tag, source path, counts, sizes, signature sidecar name. |
+| Catalog | `catalog.json` | **Plaintext**: snapshot seq/root, timestamps, tag, source path, counts, sizes, signature sidecar name. Integrity via the Ed25519-signed catalog anchor (`catalog.anchor.json`) when signing is configured. |
 | Key metadata | `keys/state.json`, keys/`<recipient>.json`, keys/`signers.json` | **Plaintext by design**: algorithm names, generation, timestamps, recipient public keys/ids, ephemeral public key, wrapped-key ciphertext, pinned signer public keys. No secret key material. |
 | Journal / lock / daemon config | `journal.log`, `limnium.lock`, `vault.lock`, `catalog.lock`, `daemon.json` | Operational metadata; keep free of file contents. |
 
