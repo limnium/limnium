@@ -15,16 +15,22 @@
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramFiles64Folder">
         <Directory Id="INSTALLFOLDER" Name="Limnium">
-          <Component Id="CliComponent" Guid="*" Win64="yes">
+          <!-- One component per binary: WiX auto-generates the component
+               GUID (Guid="*") only for single-file components whose
+               keypath is unversioned (LGHT0367 otherwise). -->
+          <Component Id="LimniumExeComponent" Guid="*" Win64="yes">
             <File Id="LimniumExe" Source="$(var.SourceDir)\limnium.exe" KeyPath="yes" />
-            <File Id="LimniumdExe" Source="$(var.SourceDir)\limniumd.exe" />
+          </Component>
+          <Component Id="LimniumdExeComponent" Guid="*" Win64="yes">
+            <File Id="LimniumdExe" Source="$(var.SourceDir)\limniumd.exe" KeyPath="yes" />
           </Component>
 @APP_COMPONENT@
         </Directory>
       </Directory>
     </Directory>
     <Feature Id="MainFeature" Title="Limnium" Level="1">
-      <ComponentRef Id="CliComponent" />
+      <ComponentRef Id="LimniumExeComponent" />
+      <ComponentRef Id="LimniumdExeComponent" />
 @APP_COMPONENT_REF@
     </Feature>
   </Product>

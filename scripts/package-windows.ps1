@@ -433,3 +433,8 @@ $contents = if ($appIncluded) {
     "limnium.exe,limniumd.exe,README.md,SHA256SUMS"
 }
 Write-Host "  contents:  $rootName/{$contents}"
+
+# A graceful MSI skip must not leak light.exe's non-zero exit code
+# through $LASTEXITCODE into the Actions pwsh wrapper; every real
+# failure above throws.
+exit 0

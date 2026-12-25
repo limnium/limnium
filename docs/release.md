@@ -563,9 +563,12 @@ the script renders `packaging/windows/limnium.wxs` (substituting the
 version, optional `limnium-app.exe` component, and staged source
 directory), runs `candle.exe -arch x64` + `light.exe`, and writes
 `limnium-X.Y.Z-x86_64.msi` (same binaries under `Program Files\Limnium`;
-`MajorUpgrade` enabled). Without WiX — or if candle/light fail — the
-script warns and skips the MSI; the zip is complete either way, and
-`-NoMsi` forces the skip.
+`MajorUpgrade` enabled). The WiX source declares one component per
+binary (`Guid="*"` auto-generation is only valid for single-file
+components with an unversioned keypath — LGHT0367 otherwise). Without
+WiX — or if candle/light fail — the script warns, skips the MSI, and
+exits 0 so the complete zip still attaches (the Actions pwsh wrapper
+otherwise propagates `light.exe`'s exit code); `-NoMsi` forces the skip.
 
 The Windows README (`packaging/windows/README.md.in`) documents:
 
