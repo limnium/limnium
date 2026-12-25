@@ -227,8 +227,10 @@ shasum -a 256 -c SHA256SUMS
   `contents: write`, `id-token: write`, `attestations: write` only in the
   packaging jobs).
 - Runner: `macos-15` with the release Rust toolchain pinned to **1.100.1**
-  + both Apple targets, Cargo cache, and (when present) a selected
-  `Xcode_16.4.app`; falls back to the runner default with a notice.
+  (set via `RUSTUP_TOOLCHAIN`, which overrides the repo's
+  `rust-toolchain.toml` `stable` channel) + both Apple targets, Cargo
+  cache, and (when present) a selected `Xcode_16.4.app`; falls back to the
+  runner default with a notice.
 - Job `build-and-release`:
   1. detects signing/notary secrets (missing => `::warning::`, ad-hoc build,
      no notarization — safe fork/no-secret path),
@@ -240,13 +242,15 @@ shasum -a 256 -c SHA256SUMS
      packaging and preflight),
   4. generates a CycloneDX SBOM (`syft dir:. -o cyclonedx-json`) and
      appends its hash to `SHA256SUMS`,
-  5. renders the Homebrew templates from `SHA256SUMS` + tag commit SHA,
+  5. renders the Homebrew templates from `SHA256SUMS` + tag commit SHA and
+     stages uniquely named release copies (`limnium-cask.rb`,
+     `limnium-formula.rb`; GitHub release asset names must be unique),
   6. attests build provenance (`actions/attest-build-provenance`) for the
-     DMG, `SHA256SUMS`, and the SBOM,
+     DMG, `SHA256SUMS`, the SBOM, and the staged Homebrew files,
   7. creates or updates the GitHub Release with `Limnium-X.Y.Z.dmg`,
-     `SHA256SUMS`, `sbom.cyclonedx.json`, and the rendered Homebrew files
-     (`gh release create --generate-notes --verify-tag` or `gh release
-     upload --clobber`),
+     `SHA256SUMS`, `sbom.cyclonedx.json`, `limnium-cask.rb`, and
+     `limnium-formula.rb` (`gh release create --generate-notes
+     --verify-tag` or `gh release upload --clobber`),
   8. signs the DMG with Sparkle's `sign_update` (from the same pinned
      `scripts/fetch-sparkle.sh` cache used by packaging) and uploads the
      updated `appcast.xml` as a release asset (skipped with a warning when
@@ -306,7 +310,7 @@ through the same `ipc::call` path as macOS/Linux (no Unix-only gating).
 | Platform | Artifact | Contents | Signing |
 |---|---|---|---|
 | macOS 14+ | `Limnium-X.Y.Z.dmg` | signed `Limnium.app` (GPUI app + `Contents/Helpers/{limnium,limniumd}` + Sparkle) | Developer ID + notarized/stapled; Sparkle EdDSA appcast |
-| macOS | `SHA256SUMS`, `sbom.cyclonedx.json`, rendered Homebrew files, `appcast.xml` | DMG hash, SBOM, cask/formula, update feed | checksum |
+| macOS | `SHA256SUMS`, `sbom.cyclonedx.json`, `limnium-cask.rb`, `limnium-formula.rb`, `appcast.xml` | DMG + SBOM hashes, SBOM, cask/formula, update feed | checksum |
 | Linux `<arch>` | `limnium-X.Y.Z-<arch>-linux.tar.gz` | `bin/limnium`, `bin/limniumd`, `bin/limnium-app` (when built), `share/doc/limnium/README.md`, `share/systemd/user/limniumd.service`, inner `SHA256SUMS` | unsigned; SHA-256 + build provenance |
 | Linux `<deb-arch>` | `limnium_X.Y.Z_<deb-arch>.deb` (optional; only when `dpkg-deb` is available) | same binaries + sample systemd user unit in `/usr/lib/systemd/user` | unsigned |
 | Linux `<arch>` | `limnium-X.Y.Z-1.<arch>.rpm` (optional; only when `rpmbuild` is available) | same binaries + sample systemd user unit + README | unsigned |
@@ -1204,8 +1208,10 @@ by `scripts/update-homebrew-templates.py`):
 
 Each release renders release-ready copies to
 `dist/homebrew-cask/limnium.rb` and `dist/homebrew-formula/limnium.rb`
-(uploaded as release assets) with the DMG SHA-256 (from `SHA256SUMS`)
-and the tag commit SHA.
+with the DMG SHA-256 (from `SHA256SUMS`) and the tag commit SHA, and
+attaches them to the GitHub Release as `limnium-cask.rb` and
+`limnium-formula.rb` (release asset names must be unique — rename back to
+`limnium.rb` when copying into a tap).
 
 **Owner submission only**: copy the rendered files into PRs against
 `Homebrew/homebrew-cask` / `Homebrew/homebrew-core` yourself.
