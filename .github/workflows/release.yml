@@ -257,13 +257,25 @@ jobs:
             --version "${VERSION}" --sha256 "${SHA256}" \
             --revision "${REVISION}" --output-dir dist
 
-      - name: Attest build provenance (macOS DMG, SBOM, checksums)
+      - name: Stage uniquely named Homebrew release assets
+        # GitHub release asset names must be unique; both rendered
+        # templates are named limnium.rb in their tap directories, so the
+        # release attaches distinct copies (rename to limnium.rb when
+        # installing from the release).
+        run: |
+          set -euo pipefail
+          cp dist/homebrew-cask/limnium.rb dist/limnium-cask.rb
+          cp dist/homebrew-formula/limnium.rb dist/limnium-formula.rb
+
+      - name: Attest build provenance (macOS DMG, SBOM, checksums, Homebrew)
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             dist/Limnium-*.dmg
             dist/SHA256SUMS
             dist/sbom.cyclonedx.json
+            dist/limnium-cask.rb
+            dist/limnium-formula.rb
 
       - name: Create or update GitHub Release
         env:
@@ -276,8 +288,8 @@ jobs:
             "dist/Limnium-${VERSION}.dmg"
             "dist/SHA256SUMS"
             "dist/sbom.cyclonedx.json"
-            "dist/homebrew-cask/limnium.rb"
-            "dist/homebrew-formula/limnium.rb"
+            "dist/limnium-cask.rb"
+            "dist/limnium-formula.rb"
           )
           for f in "${FILES[@]}"; do
             [[ -f "$f" ]] || { echo "::error::missing release artifact: $f" >&2; exit 1; }
