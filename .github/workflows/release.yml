@@ -135,6 +135,10 @@ jobs:
       id-token: write
       attestations: write
     env:
+      # RUSTUP_TOOLCHAIN overrides the repo's rust-toolchain.toml (channel
+      # "stable") so cargo/rustup use the pinned 1.100.1 toolchain (and its
+      # installed universal targets), not the runner's default stable.
+      RUSTUP_TOOLCHAIN: "1.100.1"
       # Pinned Sparkle 2 distribution; scripts/fetch-sparkle.sh verifies
       # its SHA-256 and caches it so packaging and appcast signing share
       # one download.
@@ -357,6 +361,7 @@ jobs:
       id-token: write
       attestations: write
     env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
       RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
       VERSION: ${{ needs.resolve.outputs.version }}
     steps:
@@ -512,6 +517,7 @@ jobs:
       id-token: write
       attestations: write
     env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
       RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
       VERSION: ${{ needs.resolve.outputs.version }}
     steps:

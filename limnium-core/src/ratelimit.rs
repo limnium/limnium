@@ -267,12 +267,11 @@ impl PauseWindow {
         }
         if minute_of_day >= self.start_minute {
             self.matches_day(weekday)
-        } else if minute_of_day < self.end_minute {
-            self.matches_day(LimitDay::from_monday_index(
-                weekday.monday_index().wrapping_add(6),
-            ))
         } else {
-            false
+            minute_of_day < self.end_minute
+                && self.matches_day(LimitDay::from_monday_index(
+                    weekday.monday_index().wrapping_add(6),
+                ))
         }
     }
 

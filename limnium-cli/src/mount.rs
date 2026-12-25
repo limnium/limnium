@@ -214,7 +214,7 @@ mod imp {
         use futures_util::future::{select, Either};
 
         let ctrl_c = tokio::signal::ctrl_c();
-        let mut ctrl_c = Box::pin(ctrl_c);
+        let mut ctrl_c = std::pin::pin!(ctrl_c);
         match select(handle, ctrl_c.as_mut()).await {
             Either::Left((result, _ctrl_c)) => result.map_err(|error| {
                 VaultError::Unavailable(format!("FUSE session ended with an error: {error}"))
