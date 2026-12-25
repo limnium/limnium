@@ -3150,6 +3150,11 @@ fn snapshot_config(opts: &SnapshotOptions) -> Result<WriteConfig> {
             .ok_or_else(|| VaultError::Corrupt(format!("unknown profile: {name}")))?,
         None => WriteConfig::default_v0_1(),
     };
+    // LMSK v2 frame commitments are opt-in in limnifs-write 0.4 (#457):
+    // the built-in profiles emit LMSK v1; vault snapshots stay v2 so
+    // PoR-lite frame audits have per-frame commitments (the same choice
+    // as the engine's own vault snapshot writer).
+    config.defaults.seekable_v2 = true;
     config.carry_forward = opts.carry_forward;
     config.capture_extended_metadata = opts.capture_extended_metadata;
     if let Some(avg) = opts.avg_chunk_size {

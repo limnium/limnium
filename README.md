@@ -47,7 +47,12 @@ the two-Mac recovery workflow (`consolidate analyze` / `reconstruct` /
 applies the configured retention policy after each one, and serves the
 CLI and GUI over local IPC — the GUI's timeline, explorer, restore
 browser, duplicate-review, and policy screens are live over IPC. Builds on
-engine v0.3.86 (crates.io), whose 0.3.70–0.3.86 releases add platform
+engine v0.4.0 (crates.io) — the 2027-roadmap release adding HTTPS
+network-first manifest reads (`http-tls`), verifiable storage (per-drop
+key envelopes, erase/verify-erasure, PoR, selective disclosure, anchor
+timestamp proofs, opt-in ML-DSA manifest signatures, `verify --deep
+--repair`), and the web/archive/embedded/max-ratio-seekable profiles —
+plus the 0.3.70–0.3.86 releases that add platform
 metadata capture (macOS ACLs, Linux POSIX ACLs + capabilities + inode
 flags, Windows ADS + security descriptors), the max-ratio archive create
 budget (deferred solid-group compression + xz preset 1 metadata),

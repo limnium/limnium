@@ -27,6 +27,11 @@ allow = [
     "Zlib",       # foldhash
     "MPL-2.0",    # dwrote, cbindgen (gpui 0.3.x build-dep), symphonia (core audio)
     "NCSA",       # LLVM-style permissive, via gpui 0.2.2
+    # limnifs-core's opt-in `http-tls` feature (#515): `webpki-roots` is
+    # Mozilla's root CA data under the permissive Community Data License
+    # Agreement. Same exception the engine repo grants for the same
+    # feature; permissive data license, no copyleft.
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.93
 exceptions = []
