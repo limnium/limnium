@@ -76,17 +76,32 @@ limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 # seq/lit hot loop, small-file worker cap 8), 0.3.85 adds the seventh
 # extract pass (CXF2 decode, seekable-drop streaming), and 0.3.86 adds
 # the eighth extract pass (zstd scratch reuse, worker dir stamping,
-# hash task grouping) (#380-#386).
+# hash task grouping) (#380-#386). 0.4.0 is the 2027-roadmap release
+# (#192): network-first reads (ImageReader::open_manifest_only over
+# http/https behind `http-tls`, RemoteFetchBudget, remote writer
+# locators, per-frame remote fetch), verifiable storage (per-drop key
+# envelopes + erase/verify-erasure, PoR challenge/respond/verify, prove
+# / prove-verify selective disclosure, anchor / anchor-verify timestamp
+# proofs, ML-DSA signed manifests behind `signing-mldsa`, verify
+# --deep --repair), the web/archive/embedded/max-ratio-seekable
+# profiles, the wire-format freeze (docs/api-stability.md, semver-checks
+# CI, 230 conformance vectors). No breaking API change vs 0.3.93;
+# default writer output byte-identical.
 # `http` enables the engine's range-streaming HttpLocator (#2 tiered
-# locator); it is pure std TCP, no new dependency.
+# locator); it is pure std TCP, no new dependency. `http-tls` adds the
+# engine's HTTPS reads (`ImageReader::open_manifest_only` over https,
+# rustls + webpki-roots + ring) for network-first manifest reads.
 # `key-wrap` + `signing` are the product-side vault encryption
 # primitives for issue #5 (HPKE X25519 envelopes, Ed25519 manifests).
-limnifs-core = { version = "0.3.86", features = ["http", "key-wrap", "signing"] }
+# `signing-mldsa` (ML-DSA-65/87 manifest signatures) stays opt-in per
+# the owner's policy until the product exposes a post-quantum signing
+# path; it is deliberately not enabled here.
+limnifs-core = { version = "0.4", features = ["http", "http-tls", "key-wrap", "signing"] }
 # `xattr` turns on host extended-attribute capture (macOS com.apple.*
 # resource forks/FinderInfo, user.* xattrs) during snapshot surveys
 # (#19, #23). The crate is MIT/Apache-2.0 and pure Rust.
-limnifs-write = { version = "0.3.86", features = ["xattr"] }
-limnifs-format = "0.3.86"
+limnifs-write = { version = "0.4", features = ["xattr"] }
+limnifs-format = "0.4"
 clap = { version = "4.5", features = ["derive", "string", "env"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
