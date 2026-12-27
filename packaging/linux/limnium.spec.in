@@ -19,6 +19,7 @@ install -D -m 0755 %{_sourcedir}/limniumd %{buildroot}/usr/bin/limniumd
 @APP_INSTALL@
 install -D -m 0644 %{_sourcedir}/limniumd.service %{buildroot}/usr/lib/systemd/user/limniumd.service
 install -D -m 0644 %{_sourcedir}/README.md %{buildroot}/usr/share/doc/limnium/README.md
+@SHELL_INSTALL@
 
 %files
 /usr/bin/limnium
@@ -26,3 +27,4 @@ install -D -m 0644 %{_sourcedir}/README.md %{buildroot}/usr/share/doc/limnium/RE
 @APP_FILES@
 /usr/lib/systemd/user/limniumd.service
 /usr/share/doc/limnium/README.md
+@SHELL_FILES@

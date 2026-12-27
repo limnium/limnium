@@ -226,6 +226,8 @@
     "cli.cmd.target.about": "Guided network / Time-Capsule-class target pairing (#93): local mounted volumes (registered as `local-dir` provider endpoints) and `limnium serve` endpoints (credential references only)",
     "cli.cmd.secret.about": "Store or delete OS-keychain credential entries (`keychain:SERVICE/ACCOUNT`)",
     "cli.cmd.setup.about": "Local-only \"set and forget\" onboarding preset (#93): initialize a vault, add common sources, set RPO/retention defaults, and configure health notification hooks",
+    "cli.cmd.completions.about": "Print a shell completion script for `limnium` and `limniumd` (bash, zsh, fish, PowerShell, elvish)",
+    "cli.cmd.man.about": "Render roff man pages for `limnium` and every subcommand plus `limniumd` into a directory (`limnium.1`, `limnium-<cmd>.1`, `limniumd.1`)",
     "cli.cmd.ai.about": "Opt-in AI assistant: OpenAI-compatible model endpoint for read-only Q&A, duplicate review, and folder organization plans (advisory only)"
   }
 }

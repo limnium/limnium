@@ -195,6 +195,8 @@ limnium snapshots                              # list
 limnium status                                 # "5.2 TB logical → 1.8 TB stored (2.9×)"
 limnium restore 1 --to /tmp/restored            # whole snapshot, or --path sub/tree
 limnium mount latest /mnt/snap                  # read-only FUSE mount (build with --features fuse)
+limnium completions --shell zsh                 # bash/zsh/fish/powershell/elvish completions (#213)
+limnium man --out ~/.local/share/man/man1       # roff man pages: limnium, every subcommand, limniumd (#213)
 limnium verify                                 # BLAKE3-verify every drop
 limnium verify --frames --sample 64            # sub-drop LMSK v2 frame audit (#58)
 limnium prune --keep-latest 30                 # refcount prune, dead slabs reclaimed

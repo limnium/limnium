@@ -1,0 +1,8 @@
+# winget version manifest template (#213). Submission to
+# microsoft/winget-pkgs is a third-party repository action and stays with
+# the owner (docs/release.md); `__VERSION__` is filled per release.
+PackageIdentifier: limnium.limnium
+PackageVersion: __VERSION__
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.9.0

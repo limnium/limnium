@@ -1,0 +1,21 @@
+# winget locale manifest template (#213); `__VERSION__` is filled per release.
+PackageIdentifier: limnium.limnium
+PackageVersion: __VERSION__
+PackageLocale: en-US
+Publisher: Limnium
+PublisherUrl: https://limnium.org/
+PackageName: Limnium
+PackageUrl: https://limnium.org/
+License: Apache-2.0
+LicenseUrl: https://github.com/limnium/limnium/blob/main/LICENSE
+ShortDescription: Backup and multi-tier access — CLI, daemon, and desktop app
+Description: Limnium is a backup and multi-tier access system with content-addressed deduplication, verified integrity, client-side encryption, and random-access restore of any file from any snapshot on macOS, Windows, and Linux.
+Moniker: limnium
+Tags:
+  - backup
+  - deduplication
+  - snapshot
+  - restore
+ReleaseNotesUrl: https://github.com/limnium/limnium/releases/tag/v__VERSION__
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

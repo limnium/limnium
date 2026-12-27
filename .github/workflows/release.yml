@@ -594,6 +594,28 @@ jobs:
             Pop-Location
           }
 
+      - name: Render distribution manifests (Scoop, Chocolatey, winget)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Fills __VERSION__/__SHA256__ in the packaging/{scoop,chocolatey,winget}
+          # templates (#213). Every destination is a third-party repository, so
+          # submission stays with the owner (docs/release.md).
+          $render = @(
+            "scripts/update-distribution-manifests.py",
+            "--version", $env:VERSION,
+            "--zip", "dist/limnium-$env:VERSION-x86_64-windows.zip",
+            "--output-dir", "dist/distribution-manifests"
+          )
+          $msi = Get-ChildItem -Path "dist" -Filter "*.msi" -File | Select-Object -First 1
+          if ($msi) { $render += @("--msi", $msi.FullName) }
+          python @render
+          if ($LASTEXITCODE -ne 0) { throw "distribution manifest rendering failed" }
+          $manifestZip = "dist/limnium-$env:VERSION-distribution-manifests.zip"
+          Compress-Archive -Path "dist/distribution-manifests" -DestinationPath $manifestZip -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $manifestZip).Hash.ToLowerInvariant()
+          Add-Content -Path "dist/SHA256SUMS-windows" -Value "$hash  limnium-$env:VERSION-distribution-manifests.zip"
+
       - name: Attest build provenance (Windows artifacts)
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
@@ -601,6 +623,7 @@ jobs:
             dist/limnium-*-windows.zip
             dist/*.msi
             dist/SHA256SUMS-windows
+            dist/limnium-*-distribution-manifests.zip
 
       - name: Attach Windows artifacts to GitHub Release
         shell: pwsh
@@ -610,6 +633,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $files = @(
             "dist/limnium-$env:VERSION-x86_64-windows.zip",
+            "dist/limnium-$env:VERSION-distribution-manifests.zip",
             "dist/SHA256SUMS-windows"
           )
           $msi = Get-ChildItem -Path "dist" -Filter "*.msi" -File

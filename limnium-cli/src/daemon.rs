@@ -37,6 +37,59 @@ use limnium_core::{
 
 use crate::maintenance::{MaintenanceOptions, MaintenanceState};
 
+/// `limniumd` command-line arguments. Lives in the library so `limnium man`
+/// can render the daemon's man page from the same clap definition the
+/// binary parses (#213).
+#[derive(clap::Parser)]
+#[allow(clippy::struct_excessive_bools)] // independent CLI flags
+#[command(
+    name = "limniumd",
+    version,
+    about = "Limnium resident daemon — schedules, event journals, local IPC"
+)]
+pub struct CliArgs {
+    /// Vault directory (default: `~/.limnium/vault`, or `$LIMNIUM_VAULT`).
+    #[arg(long, env = "LIMNIUM_VAULT")]
+    pub vault: Option<PathBuf>,
+
+    /// RPO override, e.g. `5m`, `15m`, `1h` (default: daemon.json).
+    #[arg(long)]
+    pub rpo: Option<String>,
+
+    /// Protected source (repeatable; merged into daemon.json).
+    #[arg(long)]
+    pub source: Vec<PathBuf>,
+
+    /// Record the OS event journal between snapshots (`watch` build).
+    #[arg(long)]
+    pub watch: bool,
+
+    /// Snapshot every source once, then exit (cron/launchd mode).
+    #[arg(long)]
+    pub once: bool,
+
+    /// X25519 recipient identity for an encrypted vault (overrides
+    /// `daemon.json`'s `identity_key`, or `$LIMNIUM_IDENTITY`).
+    #[arg(long, env = "LIMNIUM_IDENTITY")]
+    pub identity: Option<PathBuf>,
+
+    /// Launched by the Windows service control manager (the registered
+    /// binPath carries this flag, #55). On Windows this runs the SCM
+    /// dispatcher handshake (`StartServiceCtrlDispatcher`, #165) so
+    /// `sc query` reports RUNNING; when the process was not started by
+    /// the SCM (for example run by hand from a terminal) the flag is a
+    /// no-op and the ordinary foreground daemon loop runs. Ignored on
+    /// other platforms.
+    #[arg(long)]
+    pub service_run: bool,
+
+    /// Shared multi-host vault mode (#7): coordinate snapshots with
+    /// other hosts writing into the same vault via the engine CAS.
+    /// The daemon still owns this host's schedule and local IPC.
+    #[arg(long)]
+    pub multi_host: bool,
+}
+
 /// Daemon runtime options.
 #[derive(Clone, Debug)]
 pub struct Options {

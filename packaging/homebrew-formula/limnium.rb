@@ -37,6 +37,12 @@ class Limnium < Formula
     system "cargo", "build", "--release", "--locked", "-p", "limnium-cli", "--bins"
     bin.install "target/release/limnium"
     bin.install "target/release/limniumd"
+
+    # Completions and man pages come from the binary's own clap tree (#213).
+    generate_completions_from_executable(bin/"limnium", "completions", "--shell")
+    (buildpath/"man1").mkpath
+    system bin/"limnium", "man", "--out", buildpath/"man1"
+    man1.install Dir[buildpath/"man1/*.1"]
   end
 
   test do
