@@ -12278,6 +12278,18 @@ fn print_schedule(value: &serde_json::Value) {
     if let Some(policy) = value["power_policy"].as_str() {
         println!("power policy: {policy}");
     }
+    if let Some(mode) = value["throttle"]["mode"].as_str() {
+        let applied = value["throttle"]["applied"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        println!("throttle: {mode} · applied: {applied}");
+    }
 }
 
 fn print_cancel(value: &serde_json::Value) {

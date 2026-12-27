@@ -192,6 +192,12 @@ struct Shared {
     /// Latest power/thermal reading (#56). Seeded by `try_run` before
     /// the socket appears; refreshed by the schedule when due.
     power: crate::power::PowerState,
+    /// Resource class applied at startup (#215); served in `Status` and
+    /// the diagnostics bundle.
+    throttle: crate::throttle::ThrottleReport,
+    /// Consecutive cycles maintenance was deferred for an active user
+    /// (#215); reset whenever maintenance runs.
+    maintenance_deferrals: u32,
     /// Last known vault status, served by Status while a snapshot holds
     /// the vault lock.
     last_status: Option<limnium_core::VaultStatusReport>,
@@ -308,6 +314,19 @@ fn try_run(
     let resolved_policy =
         limnium_core::policy::resolve_policy(&vault_dir).map_err(|e| format!("policy: {e}"))?;
     let maintenance = MaintenanceState::load(&vault_dir);
+    // Move to the configured OS resource class before any snapshot work
+    // (#215); every platform call outcome is kept for Status/diagnostics.
+    let throttle = crate::throttle::apply(config.throttle);
+    if !throttle.applied.is_empty() || !throttle.failed.is_empty() {
+        telemetry(
+            "throttle",
+            serde_json::json!({
+                "mode": throttle.mode.as_str(),
+                "applied": throttle.applied,
+                "failed": throttle.failed,
+            }),
+        );
+    }
     // Probe power before the socket appears (#56): the schedule's
     // first pass reuses this reading, so clients that connect the
     // instant the socket opens see the startup snapshot, not a poll.
@@ -337,6 +356,8 @@ fn try_run(
         reschedule_ms: None,
         paused: None,
         power,
+        throttle,
+        maintenance_deferrals: 0,
         last_status: Some(initial_status),
         signer,
         alerts,
@@ -2389,6 +2410,7 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
         policy_file,
         last_anomaly,
         duplicates_monitor,
+        throttle,
     ) = {
         let Ok(state) = shared.lock() else {
             return Reply::err("daemon state poisoned");
@@ -2410,6 +2432,7 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
             policy_file,
             state.last_anomaly.clone(),
             state.config.duplicates_monitor.clone(),
+            state.throttle.clone(),
         )
     };
     let status = match vault.try_lock() {
@@ -2467,6 +2490,9 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
                         "policy_file": policy_file,
                     }),
                 );
+                // Effective resource class (#215) for the app and the
+                // diagnostics bundle.
+                obj.insert("throttle".to_string(), serde_json::json!(throttle));
                 if let Some(reason) = if schedule_paused {
                     Some("user")
                 } else {
@@ -4670,13 +4696,54 @@ fn run_scheduled_duplicates_monitor(shared: &Arc<Mutex<Shared>>) {
 /// exists so legacy `daemon.json`-only vaults keep their existing
 /// behaviour until the owner opts in by writing or applying a policy.
 fn run_scheduled_maintenance(shared: &Arc<Mutex<Shared>>) {
-    let enabled = shared
-        .lock()
-        .is_ok_and(|state| Policy::path(&state.vault_dir).exists());
+    let (enabled, mode, deferrals) = shared.lock().map_or(
+        (false, crate::throttle::ThrottleMode::Background, 0),
+        |state| {
+            (
+                Policy::path(&state.vault_dir).exists(),
+                state.config.throttle,
+                state.maintenance_deferrals,
+            )
+        },
+    );
     if !enabled {
         return;
     }
-    if let Err(error) = run_policy_maintenance(shared, &MaintenanceOptions::default()) {
+    // Background resource class (#215): scrub/drill/audit work waits for an
+    // idle stretch, bounded so a permanently busy machine still runs it.
+    let activity = if mode == crate::throttle::ThrottleMode::Background {
+        crate::throttle::user_active(crate::throttle::DEFAULT_IDLE_SECS)
+    } else {
+        None
+    };
+    match crate::throttle::maintenance_decision(mode, activity, deferrals) {
+        crate::throttle::MaintenanceDecision::DeferUserActive => {
+            if let Ok(mut state) = shared.lock() {
+                state.maintenance_deferrals = deferrals.saturating_add(1);
+            }
+            telemetry(
+                "maintenance-deferred",
+                serde_json::json!({
+                    "reason": "user_active",
+                    "consecutive": deferrals.saturating_add(1),
+                    "limit": crate::throttle::MAX_MAINTENANCE_DEFERRALS,
+                }),
+            );
+            return;
+        }
+        crate::throttle::MaintenanceDecision::RunDeferredBudgetExhausted => {
+            telemetry(
+                "maintenance-deferral-exhausted",
+                serde_json::json!({"consecutive": deferrals}),
+            );
+        }
+        crate::throttle::MaintenanceDecision::Run => {}
+    }
+    let result = run_policy_maintenance(shared, &MaintenanceOptions::default());
+    if let Ok(mut state) = shared.lock() {
+        state.maintenance_deferrals = 0;
+    }
+    if let Err(error) = result {
         telemetry(
             "error",
             serde_json::json!({
@@ -5037,6 +5104,8 @@ mod tests {
             reschedule_ms: None,
             paused: None,
             power: crate::power::PowerState::default(),
+            throttle: crate::throttle::ThrottleReport::default(),
+            maintenance_deferrals: 0,
             last_status: Some(status),
             signer: None,
             alerts: Vec::new(),

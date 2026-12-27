@@ -94,9 +94,10 @@ release pipeline details: [`docs/release.md`](docs/release.md)):
 | Linux (`x86_64`, `aarch64`) | `limnium-X.Y.Z-<arch>-linux.tar.gz` (CLI, `limniumd`, GPUI app when built — with the StatusNotifierItem tray and native freedesktop notifications when a desktop host is present — README, sample systemd user unit, inner `SHA256SUMS`), optional `limnium_X.Y.Z_<deb-arch>.deb`, optional `limnium-X.Y.Z-1.<arch>.rpm`, optional `limnium-X.Y.Z-<arch>.AppImage` (when `appimagetool` is available on the release runner) | `tar -xzf ...` then install `bin/limnium`, `bin/limniumd` (and `bin/limnium-app` when present) into `~/.local/bin` or `/usr/local/bin`, or `chmod +x limnium-X.Y.Z-<arch>.AppImage && ./limnium-X.Y.Z-<arch>.AppImage`; `limnium daemon install` installs the systemd **user** service (`~/.config/systemd/user/limniumd.service`). Verify with `sha256sum -c SHA256SUMS-linux` and the inner `SHA256SUMS`. |
 | Windows (`x86_64`) | `limnium-X.Y.Z-x86_64-windows.zip` (`limnium.exe`, `limniumd.exe`, `limnium-app.exe`, README, inner `SHA256SUMS`), optional `limnium-X.Y.Z-x86_64.msi` (WiX, when available on the release runner) | Unpack to a directory on `PATH`; from an elevated prompt `limnium.exe daemon install` registers `limniumd` with the Windows Service Control Manager (`sc.exe`). Verify with `Get-FileHash`/`certutil` against `SHA256SUMS-windows`. |
 
-- **Signing status**: macOS is Developer ID signed, notarized, and
-  distributed with Sparkle 2 updates. Linux and Windows artifacts are
-  currently unsigned; integrity is the per-platform SHA-256 checksums
+- **Signing status**: macOS releases are ad-hoc signed until Developer
+  ID / notarization secrets are configured in the repository (#198), so
+  Gatekeeper needs right-click → Open on first launch; Linux and Windows
+  artifacts are currently unsigned. Integrity is the per-platform SHA-256 checksums
   (`SHA256SUMS` for macOS, `SHA256SUMS-linux`, `SHA256SUMS-windows`)
   plus the GitHub Actions build provenance of the release workflow.
 - **Desktop app availability**: the GPUI app ships on macOS, Linux
@@ -525,6 +526,16 @@ limnium schedule --hook-source photos --clear-hooks
 per-command timeouts, run in a minimal environment, and their redacted
 output feeds `hook_failure` alerts and `hooks` telemetry. Details:
 [`docs/command-hooks.md`](docs/command-hooks.md).
+
+The daemon runs in the OS background resource class by default (#215):
+`"throttle": "background"` in `daemon.json` applies macOS
+`PRIO_DARWIN_BG` + throttled disk I/O policy, Windows
+`PROCESS_MODE_BACKGROUND_BEGIN`, or Linux idle I/O priority + nice 5 at
+startup, and defers scheduled scrub/drill/audit maintenance while the
+user is actively using the machine (snapshots keep their RPO; the
+deferral is bounded to 6 cycles). `"throttle": "normal"` opts out.
+`limnium status --daemon` reports the effective class and the platform
+calls that applied.
 
 ### Declarative policy engine and scheduled orchestration (#114)
 

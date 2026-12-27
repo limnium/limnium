@@ -107,6 +107,12 @@ pub struct DaemonConfig {
     /// unconditionally. Unknown values act as `"always"`.
     #[serde(default = "default_power_policy")]
     pub power_policy: String,
+    /// Resource class for the daemon (#215): `background` (the default)
+    /// moves the process to the OS background priority class at startup
+    /// and defers scheduled maintenance while the user is active;
+    /// `normal` changes nothing. Serde-defaulted so older configs load.
+    #[serde(default)]
+    pub throttle: crate::throttle::ThrottleMode,
     /// Ed25519 PKCS#8 PEM identity used to sign snapshot manifests
     /// (#5); `None` leaves daemon snapshots unsigned.
     #[serde(default)]
@@ -176,6 +182,7 @@ impl Default for DaemonConfig {
             retention: None,
             metrics_listen: None,
             power_policy: default_power_policy(),
+            throttle: crate::throttle::ThrottleMode::Background,
             signing_key: None,
             identity_key: None,
             cloud_sync: None,
@@ -223,6 +230,15 @@ impl DaemonConfig {
 
     /// Set or replace the power policy (`"ac-only"` | `"always"`,
     /// #56), returning the previous value.
+    /// Set or replace the daemon's resource class (#215), returning the
+    /// previous mode.
+    pub fn set_throttle(
+        &mut self,
+        mode: crate::throttle::ThrottleMode,
+    ) -> crate::throttle::ThrottleMode {
+        std::mem::replace(&mut self.throttle, mode)
+    }
+
     pub fn set_power_policy(&mut self, policy: impl Into<String>) -> String {
         std::mem::replace(&mut self.power_policy, policy.into())
     }
@@ -489,6 +505,8 @@ mod tests {
         let mut cfg = DaemonConfig::default();
         assert_eq!(cfg.set_power_policy("always"), "ac-only");
         assert_eq!(cfg.power_policy, "always");
+        assert_eq!(cfg.throttle, crate::throttle::ThrottleMode::Background);
+        assert_eq!(cfg.power_policy, "always");
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"power_policy\":\"always\""));
         let back: DaemonConfig = serde_json::from_str(&json).unwrap();
@@ -678,5 +696,22 @@ mod tests {
         let disabled = parse_continuous("off").expect("off");
         assert_eq!(cfg.set_continuous(disabled.clone()), enabled);
         assert_eq!(cfg.continuous, disabled);
+    }
+
+    #[test]
+    fn throttle_defaults_to_background_and_roundtrips() {
+        let cfg = DaemonConfig::default();
+        assert_eq!(cfg.throttle, crate::throttle::ThrottleMode::Background);
+        let legacy: DaemonConfig = serde_json::from_str("{}").expect("legacy config");
+        assert_eq!(legacy.throttle, crate::throttle::ThrottleMode::Background);
+        let mut cfg = cfg;
+        assert_eq!(
+            cfg.set_throttle(crate::throttle::ThrottleMode::Normal),
+            crate::throttle::ThrottleMode::Background
+        );
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        assert!(json.contains("\"throttle\":\"normal\""), "{json}");
+        let back: DaemonConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.throttle, crate::throttle::ThrottleMode::Normal);
     }
 }
