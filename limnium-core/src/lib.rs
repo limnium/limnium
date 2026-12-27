@@ -98,9 +98,9 @@ pub use anomaly::{
     DeltaAssessment, Evidence as AnomalyEvidence, Severity as AnomalySeverity,
 };
 pub use catalog_anchor::{
-    load_catalog_anchor, parse_catalog_anchor, sign_catalog_anchor, verify_catalog_anchor,
-    CatalogAnchor, CatalogAnchorStatus, CatalogAnchorVerification, CATALOG_ANCHOR_FILE,
-    CATALOG_ANCHOR_VERSION,
+    load_catalog_anchor, parse_catalog_anchor, read_catalog_head, sign_catalog_anchor,
+    verify_catalog_anchor, CatalogAnchor, CatalogAnchorStatus, CatalogAnchorVerification,
+    CatalogHead, CATALOG_ANCHOR_FILE, CATALOG_ANCHOR_VERSION,
 };
 pub use coldbudget::ColdRestoreBudgetRow;
 pub use consolidate::{

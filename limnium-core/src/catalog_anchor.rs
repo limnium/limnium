@@ -116,6 +116,41 @@ impl CatalogAnchorVerification {
     }
 }
 
+/// Read-only view of `<vault>/catalog.json` taken without opening (or
+/// locking) the vault: the raw-file digest plus the listed snapshots.
+/// Offline evidence gathering such as the compliance report (#210) uses
+/// this; a missing catalog is reported as `digest: None` with no
+/// snapshots rather than an error.
+#[derive(Clone, Debug)]
+pub struct CatalogHead {
+    /// BLAKE3 digest (hex) of the catalog bytes; `None` when the file
+    /// does not exist yet.
+    pub digest: Option<String>,
+    /// Snapshots listed in the catalog, in sequence order.
+    pub snapshots: Vec<crate::vault::SnapshotEntry>,
+}
+
+/// Load the catalog head without taking the vault lock.
+///
+/// # Errors
+///
+/// Returns an error when `catalog.json` exists but is malformed.
+pub fn read_catalog_head(vault_dir: &Path) -> Result<CatalogHead> {
+    let path = vault_dir.join(crate::multihost::CATALOG_FILE);
+    if !path.exists() {
+        return Ok(CatalogHead {
+            digest: None,
+            snapshots: Vec::new(),
+        });
+    }
+    let bytes = fs::read(&path)?;
+    let catalog = crate::multihost::load_catalog(vault_dir)?;
+    Ok(CatalogHead {
+        digest: Some(vaultkeys::blake3_hex(&bytes)),
+        snapshots: catalog.snapshots,
+    })
+}
+
 /// Read the live catalog: `(digest hex, snapshots, max_seq)`.
 fn catalog_state(vault_dir: &Path) -> Result<(String, u64, u64)> {
     let path = vault_dir.join(crate::multihost::CATALOG_FILE);

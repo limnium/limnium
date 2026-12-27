@@ -884,6 +884,7 @@ pub mod keys {
         "hold",
         "worm",
         "anchor",
+        "compliance",
         "device",
         "photos",
         "recovery",
