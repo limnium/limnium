@@ -92,6 +92,11 @@ pub struct DaemonConfig {
     /// Retention applied automatically after each snapshot (#18).
     #[serde(default)]
     pub retention: Option<RetentionPolicy>,
+    /// Loopback `ip:port` for the Prometheus `/metrics` endpoint (#202).
+    /// `None` (the default) serves nothing; `limniumd --metrics-listen`
+    /// overrides it. Only literal loopback addresses are accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_listen: Option<String>,
     /// Power policy for the RPO schedule (#56): `"ac-only"` (the
     /// default) defers scheduled snapshots while the host is on
     /// battery or seriously thermally throttled; `"always"` snapshots
@@ -165,6 +170,7 @@ impl Default for DaemonConfig {
             sources: Vec::new(),
             rpo_secs: default_rpo(),
             retention: None,
+            metrics_listen: None,
             power_policy: default_power_policy(),
             signing_key: None,
             identity_key: None,

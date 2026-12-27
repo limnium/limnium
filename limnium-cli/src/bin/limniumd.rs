@@ -21,6 +21,16 @@ fn main() -> ExitCode {
                 std::process::exit(2);
             }
         });
+    let metrics_listen = match args.metrics_listen.as_deref() {
+        Some(spec) => match limnium_cli::metrics::parse_listen(spec) {
+            Ok(addr) => Some(addr),
+            Err(error) => {
+                eprintln!("limniumd: {error}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
     let options = Options {
         vault: vault_dir,
         rpo_override: rpo,
@@ -29,6 +39,8 @@ fn main() -> ExitCode {
         once: args.once,
         multi_host: args.multi_host,
         identity: args.identity,
+        metrics_listen,
+        metrics_token: args.metrics_token,
     };
     // Windows service launches (#165): `--service-run` enters the SCM
     // dispatcher handshake. `run_service` returns `None` when the

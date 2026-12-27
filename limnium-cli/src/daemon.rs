@@ -8,7 +8,7 @@
 //! leaves at most an orphaned slab or an unreferenced manifest —
 //! never a torn snapshot.
 
-use std::io::Write;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -88,6 +88,17 @@ pub struct CliArgs {
     /// The daemon still owns this host's schedule and local IPC.
     #[arg(long)]
     pub multi_host: bool,
+
+    /// Serve Prometheus `/metrics` on this loopback `ip:port` (#202), e.g.
+    /// `127.0.0.1:9100`. Off by default; overrides `daemon.json`'s
+    /// `metrics_listen`. Only `127.0.0.1` / `[::1]` are accepted.
+    #[arg(long)]
+    pub metrics_listen: Option<String>,
+
+    /// Bearer token required by `/metrics` (default: `$LIMNIUM_METRICS_TOKEN`;
+    /// unset = no authentication on the loopback endpoint).
+    #[arg(long, env = "LIMNIUM_METRICS_TOKEN")]
+    pub metrics_token: Option<String>,
 }
 
 /// Daemon runtime options.
@@ -106,6 +117,13 @@ pub struct Options {
     /// Optional recipient identity override for encrypted vaults
     /// (`vault.key` unlock); falls back to `daemon.json`'s `identity_key`.
     pub identity: Option<PathBuf>,
+    /// Loopback address for the Prometheus `/metrics` endpoint (#202);
+    /// overrides `daemon.json`'s `metrics_listen`. `None` = use the
+    /// config, or serve nothing when that is unset too.
+    pub metrics_listen: Option<std::net::SocketAddr>,
+    /// Optional bearer token for `/metrics` (`--metrics-token` /
+    /// `$LIMNIUM_METRICS_TOKEN`); never stored in `daemon.json`.
+    pub metrics_token: Option<String>,
 }
 
 /// Files sampled by the daemon's periodic restore fire drill (#112).
@@ -357,6 +375,15 @@ fn try_run(
         );
     }
 
+    // Prometheus `/metrics` (#202): the CLI flag wins over daemon.json;
+    // an invalid configured address is telemetry, never fatal.
+    let metrics_listen = opts.metrics_listen.or_else(|| {
+        config.metrics_listen.as_deref().and_then(|spec| {
+            crate::metrics::parse_listen(spec)
+                .map_err(|error| telemetry("metrics-error", serde_json::json!({"error": error})))
+                .ok()
+        })
+    });
     telemetry(
         "daemon-start",
         serde_json::json!({
@@ -366,8 +393,12 @@ fn try_run(
             "watch": opts.watch,
             "continuous": config.continuous.enabled,
             "once": opts.once,
+            "metrics_listen": metrics_listen.map(|addr| addr.to_string()),
         }),
     );
+    if let Some(addr) = metrics_listen {
+        start_metrics_server(Arc::clone(&shared), addr, opts.metrics_token.clone());
+    }
 
     // The local IPC endpoint is live from here on: tell an external
     // service host (Windows SCM, #165) the daemon is RUNNING before the
@@ -3443,6 +3474,155 @@ fn raise_alert(shared: &Arc<Mutex<Shared>>, event: &AlertEvent) {
                     "webhook-error",
                     serde_json::json!({"failed": failed, "results": outcomes}),
                 );
+            }
+        });
+}
+
+/// Build one scrape's [`crate::metrics::MetricsSnapshot`] from the shared
+/// state plus the on-disk verify-coverage ledger (#202). Vault figures
+/// come from a fresh status when the vault lock is free, otherwise from
+/// the cached status a running snapshot leaves behind.
+fn metrics_snapshot(shared: &Arc<Mutex<Shared>>) -> crate::metrics::MetricsSnapshot {
+    let (
+        vault_dir,
+        rpo,
+        last_ms,
+        paused,
+        schedule_paused,
+        in_progress,
+        cached_status,
+        alerts,
+        maintenance,
+        vault,
+    ) = shared.lock().map_or_else(
+        |_| {
+            (
+                PathBuf::new(),
+                0,
+                0,
+                None,
+                false,
+                false,
+                None,
+                Vec::new(),
+                MaintenanceState::default(),
+                None,
+            )
+        },
+        |state| {
+            (
+                state.vault_dir.clone(),
+                state.config.rpo_secs,
+                state.last_snapshot_ms,
+                state.paused,
+                state.config.is_schedule_paused(now_ms()),
+                state.in_progress.is_some(),
+                state.last_status.clone(),
+                state.alerts.clone(),
+                state.maintenance.clone(),
+                Some(Arc::clone(&state.vault)),
+            )
+        },
+    );
+    let status = vault
+        .and_then(|vault| vault.try_lock().ok().and_then(|guard| guard.status().ok()))
+        .or(cached_status);
+    let mut alerts_by_kind = std::collections::BTreeMap::new();
+    for alert in &alerts {
+        *alerts_by_kind
+            .entry(alert.kind.as_str().to_string())
+            .or_insert(0usize) += 1;
+    }
+    let coverage = (!vault_dir.as_os_str().is_empty())
+        .then(|| crate::health::load_coverage(&vault_dir))
+        .flatten();
+    let paused_reason = paused
+        .or(schedule_paused.then_some("user"))
+        .map(str::to_string);
+    crate::metrics::MetricsSnapshot {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        now_ms: now_ms(),
+        last_success_ms: (last_ms > 0).then_some(last_ms),
+        rpo_target_secs: rpo,
+        snapshots: status.as_ref().map(|s| s.snapshots),
+        slabs: status.as_ref().map(|s| s.slabs),
+        slab_bytes: status.as_ref().map(|s| s.slab_bytes),
+        pending_reclaim_bytes: status.as_ref().map(|s| s.pending_reclaim_bytes),
+        tombstones: status.as_ref().map(|s| s.tombstones),
+        hot_bytes: status.as_ref().map(|s| s.hot_bytes),
+        warm_bytes: status.as_ref().map(|s| s.warm_bytes),
+        cold_bytes: status.as_ref().map(|s| s.cold_bytes),
+        latest_seq: status
+            .as_ref()
+            .and_then(|s| s.latest.as_ref())
+            .map(|entry| entry.seq),
+        latest_logical_bytes: status
+            .as_ref()
+            .and_then(|s| s.latest.as_ref())
+            .map(|entry| entry.logical_bytes),
+        latest_duration_ms: status
+            .as_ref()
+            .and_then(|s| s.latest.as_ref())
+            .map(|entry| entry.duration_ms),
+        verify_coverage: coverage.as_ref().map(|ledger| ledger.coverage),
+        verify_universe: coverage.as_ref().map(|ledger| ledger.universe),
+        maintenance_last_run_ms: maintenance.last_run_ms,
+        maintenance_cycle: maintenance.cycle,
+        paused_reason,
+        snapshot_in_progress: in_progress,
+        alerts_by_kind,
+    }
+}
+
+/// Serve `/metrics` on `addr` from a dedicated thread (#202). Each scrape
+/// renders from the shared state and never takes the vault lock; bind
+/// failures are telemetry, never fatal.
+fn start_metrics_server(
+    shared: Arc<Mutex<Shared>>,
+    addr: std::net::SocketAddr,
+    token: Option<String>,
+) {
+    let listener = match std::net::TcpListener::bind(addr) {
+        Ok(listener) => listener,
+        Err(error) => {
+            telemetry(
+                "metrics-error",
+                serde_json::json!({"address": addr.to_string(), "error": error.to_string()}),
+            );
+            return;
+        }
+    };
+    let _ = std::thread::Builder::new()
+        .name("limnium-metrics".to_string())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16 * 1024 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_string();
+                let body = crate::metrics::render(&metrics_snapshot(&shared));
+                let response = crate::metrics::handle_request(&head, token.as_deref(), &body);
+                let _ = stream.write_all(&response.to_wire());
+                let _ = stream.flush();
+                if response.status != 200 {
+                    telemetry(
+                        "metrics-request",
+                        serde_json::json!({"status": response.status}),
+                    );
+                }
             }
         });
 }

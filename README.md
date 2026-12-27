@@ -503,6 +503,15 @@ journal (FSEvents / inotify / USN) between snapshots. A lost journal
 only costs speed — every snapshot stays correct through the stat
 pre-filter.
 
+`limniumd --metrics-listen 127.0.0.1:9100` (or `metrics_listen` in
+`daemon.json`) serves a loopback-only Prometheus `/metrics` endpoint
+(#202; off by default): RPO target and lag, last-success timestamp,
+snapshot/slab/byte counts, per-class bytes, verify-coverage ratio,
+maintenance cycle, pause reason, in-progress flag, and alert counts by
+kind — counts and fixed-label enums only, never paths or secrets. An
+optional bearer token (`--metrics-token` / `$LIMNIUM_METRICS_TOKEN`) is
+checked in constant time; non-loopback addresses are refused.
+
 ### Declarative policy engine and scheduled orchestration (#114)
 
 One versioned `<vault>/policy.json` defines sources, RPO schedule, GFS
