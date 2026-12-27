@@ -1561,7 +1561,7 @@ mod tests {
             up.url,
             "http://kuma.local/api/push/tok?foo=1&status=up&msg=ok%20ok&ping=0"
         );
-        assert!(up.body.is_empty());
+        assert_eq!(up.body.len(), 0);
         let down = heartbeat_request(&kuma, HeartbeatPhase::Failure, None, 0).expect("down");
         assert!(down
             .url
