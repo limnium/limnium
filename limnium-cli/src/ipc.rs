@@ -27,6 +27,17 @@ pub struct ExclusionUpdate {
     pub exclusions: limnium_core::exclusions::ExclusionRules,
 }
 
+/// Per-source command-hook replacement (#196): replaces the hooks of the
+/// configured source named by path or tag. Hooks are replaced as a
+/// whole — an empty `SourceHooks` clears them. Hooks execute with the
+/// daemon user's privileges; the IPC socket is user-only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HooksUpdate {
+    /// Configured source path (canonicalized) or tag.
+    pub source: String,
+    pub hooks: crate::hooks::SourceHooks,
+}
+
 /// One client request. Versioned by shape: unknown commands fail
 /// loudly as `unknown command`, never silently.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,6 +84,10 @@ pub enum Request {
         /// leaves the configured rules untouched.
         #[serde(default)]
         exclusions: Option<ExclusionUpdate>,
+        /// Per-source command hooks replacement (#196): omitted leaves
+        /// the configured hooks untouched.
+        #[serde(default)]
+        hooks: Option<Box<HooksUpdate>>,
     },
     /// Pause or resume the daemon's scheduled snapshot cycles
     /// (`limnium schedule --pause` / `--resume`, menu-bar Pause/Resume).
@@ -1173,6 +1188,7 @@ mod tests {
                 continuous,
                 duplicates_monitor,
                 exclusions,
+                hooks,
             } => {
                 assert_eq!(rpo_secs, Some(900));
                 assert!(add_source.is_none(), "add_source defaults to None");
@@ -1184,6 +1200,7 @@ mod tests {
                     "duplicates_monitor defaults to None"
                 );
                 assert!(exclusions.is_none(), "exclusions defaults to None");
+                assert!(hooks.is_none(), "hooks defaults to None");
             }
             other => panic!("expected ScheduleSet, got {other:?}"),
         }
@@ -1208,6 +1225,7 @@ mod tests {
             }),
             continuous: Some(continuous.clone()),
             duplicates_monitor: Some(monitor_patch.clone()),
+            hooks: None,
             exclusions: Some(ExclusionUpdate {
                 source: Some("/data".to_string()),
                 exclusions: limnium_core::exclusions::ExclusionRules {

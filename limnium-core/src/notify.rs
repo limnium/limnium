@@ -59,12 +59,15 @@ pub enum AlertKind {
     HoldChange,
     /// An air-gap export is waiting for its marked removable volume (#211).
     WaitingForMedia,
+    /// A user-configured pre/post-snapshot command hook failed or timed
+    /// out (#196).
+    HookFailure,
     Test,
 }
 
 impl AlertKind {
     /// Every kind in display order.
-    pub const ALL: [AlertKind; 12] = [
+    pub const ALL: [AlertKind; 13] = [
         AlertKind::SnapshotSuccess,
         AlertKind::SnapshotFailure,
         AlertKind::AtRisk,
@@ -76,6 +79,7 @@ impl AlertKind {
         AlertKind::AnchorRollback,
         AlertKind::HoldChange,
         AlertKind::WaitingForMedia,
+        AlertKind::HookFailure,
         AlertKind::Test,
     ];
 
@@ -94,6 +98,7 @@ impl AlertKind {
             AlertKind::AnchorRollback => "anchor_rollback",
             AlertKind::HoldChange => "hold_change",
             AlertKind::WaitingForMedia => "waiting_for_media",
+            AlertKind::HookFailure => "hook_failure",
             AlertKind::Test => "test",
         }
     }
@@ -113,6 +118,7 @@ impl AlertKind {
             AlertKind::AnchorRollback => "Catalog anchor rollback detected",
             AlertKind::HoldChange => "Legal hold changed",
             AlertKind::WaitingForMedia => "Waiting for media",
+            AlertKind::HookFailure => "Snapshot hook failed",
             AlertKind::Test => "Test alert",
         }
     }
@@ -139,6 +145,7 @@ impl AlertKind {
             "anchor_rollback" | "anchor" | "rollback" => Some(AlertKind::AnchorRollback),
             "hold_change" | "hold" | "holds" => Some(AlertKind::HoldChange),
             "waiting_for_media" | "waiting" | "media" => Some(AlertKind::WaitingForMedia),
+            "hook_failure" | "hook" | "hooks" | "hook_failed" => Some(AlertKind::HookFailure),
             "test" => Some(AlertKind::Test),
             _ => None,
         }

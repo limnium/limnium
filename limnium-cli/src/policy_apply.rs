@@ -346,27 +346,24 @@ pub fn map_daemon_config(
             .iter()
             .filter(|source| source.enabled)
             .map(|source| {
-                // Preserve per-source exclusions (#157) across policy
-                // applications for sources that survive unchanged.
-                let exclusions = existing
-                    .sources
-                    .iter()
-                    .find(|current| {
-                        current.path == source.path
-                            || match (
-                                std::fs::canonicalize(&current.path),
-                                std::fs::canonicalize(&source.path),
-                            ) {
-                                (Ok(a), Ok(b)) => a == b,
-                                _ => false,
-                            }
-                    })
-                    .map(|current| current.exclusions.clone())
-                    .unwrap_or_default();
+                // Preserve per-source exclusions (#157) and command
+                // hooks (#196) across policy applications for sources
+                // that survive unchanged; policy JSON stays data-only.
+                let current = existing.sources.iter().find(|current| {
+                    current.path == source.path
+                        || match (
+                            std::fs::canonicalize(&current.path),
+                            std::fs::canonicalize(&source.path),
+                        ) {
+                            (Ok(a), Ok(b)) => a == b,
+                            _ => false,
+                        }
+                });
                 Source {
                     path: source.path.clone(),
                     tag: source.tag.clone(),
-                    exclusions,
+                    exclusions: current.map_or_else(Default::default, |s| s.exclusions.clone()),
+                    hooks: current.map_or_else(Default::default, |s| s.hooks.clone()),
                 }
             })
             .collect();
@@ -781,6 +778,7 @@ mod tests {
             path: std::path::PathBuf::from("/old/src"),
             tag: "old".to_string(),
             exclusions: limnium_core::exclusions::ExclusionRules::default(),
+            hooks: crate::hooks::SourceHooks::default(),
         });
         existing.retention = Some(RetentionPolicy {
             daily: Some(1),
@@ -1153,5 +1151,40 @@ mod tests {
                 .expect("daemon json");
         assert_eq!(daemon_on_disk.limits.burst_bytes, Some(65_536));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_daemon_config_preserves_per_source_hooks_and_exclusions() {
+        let mut existing = DaemonConfig::default();
+        existing.sources.push(Source {
+            path: std::path::PathBuf::from("/data/docs"),
+            tag: "docs".to_string(),
+            exclusions: limnium_core::exclusions::ExclusionRules::from_patterns(["*.iso"]),
+            hooks: crate::hooks::SourceHooks {
+                pre: vec!["systemctl stop docs".to_string()],
+                post: vec!["systemctl start docs".to_string()],
+                ..crate::hooks::SourceHooks::default()
+            },
+        });
+        let policy = sample_policy();
+        let mut warnings = Vec::new();
+        let mapped = map_daemon_config(
+            &policy,
+            &existing,
+            std::path::Path::new("/vault"),
+            &mut warnings,
+        )
+        .expect("mapped config");
+        let docs = mapped
+            .sources
+            .iter()
+            .find(|source| source.tag == "docs")
+            .expect("docs source");
+        assert_eq!(docs.hooks.pre, vec!["systemctl stop docs".to_string()]);
+        assert_eq!(docs.hooks.post, vec!["systemctl start docs".to_string()]);
+        assert_eq!(docs.exclusions.patterns, vec!["*.iso".to_string()]);
+        // Sources the policy adds start with no hooks.
+        let old = mapped.sources.iter().find(|source| source.tag == "old");
+        assert!(old.is_none(), "disabled policy sources are omitted");
     }
 }

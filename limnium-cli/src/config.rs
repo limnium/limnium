@@ -76,6 +76,10 @@ pub struct Source {
     /// configs load with no per-source exclusions.
     #[serde(default, skip_serializing_if = "ExclusionRules::is_empty")]
     pub exclusions: ExclusionRules,
+    /// Pre/post-snapshot command hooks (#196). Serde-defaulted so older
+    /// configs load with no hooks; omitted from `daemon.json` when empty.
+    #[serde(default, skip_serializing_if = "crate::hooks::SourceHooks::is_empty")]
+    pub hooks: crate::hooks::SourceHooks,
 }
 
 fn default_tag() -> String {
@@ -271,6 +275,28 @@ impl DaemonConfig {
         std::mem::replace(&mut self.exclusions, exclusions)
     }
 
+    /// Command hooks configured for the source at `path` (or with this
+    /// `tag`); empty when the source has none configured (#196).
+    #[must_use]
+    pub fn hooks_for(&self, path: &Path, tag: &str) -> crate::hooks::SourceHooks {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.sources
+            .iter()
+            .find(|source| source.path == canonical || source.path == path || source.tag == tag)
+            .map_or_else(Default::default, |source| source.hooks.clone())
+    }
+
+    /// Locate a configured source by path (canonicalized when it exists
+    /// on disk) or by tag, for per-source settings such as hooks (#196).
+    pub fn source_mut_by_path_or_tag(&mut self, key: &str) -> Option<&mut Source> {
+        let trimmed = key.trim();
+        let canonical = std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+        let raw = PathBuf::from(trimmed);
+        self.sources
+            .iter_mut()
+            .find(|source| source.path == canonical || source.path == raw || source.tag == trimmed)
+    }
+
     /// Effective exclusion rules for `source`: the global rules combined
     /// with that source's own rules (union of patterns, tightest size
     /// bounds).
@@ -444,6 +470,7 @@ mod tests {
             path: dir.clone(),
             tag: "laptop".to_string(),
             exclusions: ExclusionRules::default(),
+            hooks: crate::hooks::SourceHooks::default(),
         });
         cfg.set_rpo(900);
         cfg.save(&dir).unwrap();
@@ -537,6 +564,7 @@ mod tests {
             path: PathBuf::from("/data/docs"),
             tag: "docs".to_string(),
             exclusions: ExclusionRules::from_patterns(["*.tmp"]),
+            hooks: crate::hooks::SourceHooks::default(),
         });
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(

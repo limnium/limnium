@@ -6716,6 +6716,7 @@ impl LimniumApp {
                     | limnium_core::AlertKind::VerifyFailure
                     | limnium_core::AlertKind::PorFailure
                     | limnium_core::AlertKind::AnchorRollback => theme::similar(),
+                    limnium_core::AlertKind::HookFailure => theme::danger(),
                     limnium_core::AlertKind::Test => theme::accent(),
                 };
                 panel = panel.child(
@@ -15060,6 +15061,7 @@ impl LimniumApp {
                     | limnium_core::notify::AlertKind::VerifyFailure
                     | limnium_core::notify::AlertKind::PorFailure
                     | limnium_core::notify::AlertKind::AnchorRollback => theme::similar(),
+                    limnium_core::notify::AlertKind::HookFailure => theme::danger(),
                     limnium_core::notify::AlertKind::Test => theme::accent(),
                 };
                 card = card.child(

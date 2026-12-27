@@ -1790,6 +1790,7 @@ fn assert_schedule_validation_errors(vault: &Path, last_source: &Path) {
             continuous: None,
             duplicates_monitor: None,
             exclusions: None,
+            hooks: None,
         },
     )
     .expect("zero rpo request");
@@ -1804,6 +1805,7 @@ fn assert_schedule_validation_errors(vault: &Path, last_source: &Path) {
             continuous: None,
             duplicates_monitor: None,
             exclusions: None,
+            hooks: None,
         },
     )
     .expect("missing source request");
@@ -2109,6 +2111,7 @@ fn daemon_schedule_add_source_drives_scheduler() {
             continuous: None,
             duplicates_monitor: None,
             exclusions: None,
+            hooks: None,
         },
     )
     .expect("add source request");
@@ -2166,6 +2169,7 @@ fn daemon_limits_roundtrip_over_ipc() {
             continuous: None,
             duplicates_monitor: None,
             exclusions: None,
+            hooks: None,
         },
     )
     .expect("set limits");
@@ -2203,6 +2207,7 @@ fn daemon_limits_roundtrip_over_ipc() {
             continuous: None,
             duplicates_monitor: None,
             exclusions: None,
+            hooks: None,
         },
     )
     .expect("bad limits request");

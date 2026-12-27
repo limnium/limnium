@@ -237,6 +237,10 @@ pub struct ScheduleUpdate<'a> {
     /// rules of the configured source at this path; `None` leaves them
     /// untouched.
     pub source_exclusions: Option<(&'a Path, limnium_core::exclusions::ExclusionRules)>,
+    /// Per-source command hooks replacement (#196): replaces the hooks of
+    /// the configured source named by path or tag (first element);
+    /// `None` leaves them untouched.
+    pub hooks_update: Option<(String, crate::hooks::SourceHooks)>,
 }
 
 /// Apply and persist a partial schedule update.
@@ -306,6 +310,7 @@ pub fn apply_schedule_update(
             path: canonical,
             tag,
             exclusions: limnium_core::exclusions::ExclusionRules::default(),
+            hooks: crate::hooks::SourceHooks::default(),
         };
         if let Some(existing) = config.sources.iter_mut().find(|s| s.path == entry.path) {
             existing.tag = entry.tag;
@@ -316,6 +321,13 @@ pub fn apply_schedule_update(
     if let Some(rules) = &update.exclusions {
         rules.validate()?;
         config.set_exclusions(rules.clone());
+    }
+    if let Some((key, hooks)) = &update.hooks_update {
+        hooks.validate().map_err(VaultError::Corrupt)?;
+        let Some(source) = config.source_mut_by_path_or_tag(key) else {
+            return Err(VaultError::Corrupt(format!("source not configured: {key}")));
+        };
+        source.hooks = hooks.clone();
     }
     if let Some((path, rules)) = &update.source_exclusions {
         rules.validate()?;
@@ -450,6 +462,7 @@ pub fn apply_local_preset(
                 |name| name.to_string_lossy().to_string(),
             ),
             exclusions: limnium_core::exclusions::ExclusionRules::default(),
+            hooks: crate::hooks::SourceHooks::default(),
         })
         .collect();
     config.set_rpo(rpo_secs);
@@ -890,6 +903,92 @@ mod tests {
         .expect("clear");
         assert!(cleared.exclusions.is_empty());
         assert!(cleared.sources[0].exclusions.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn schedule_update_sets_and_clears_source_hooks() {
+        let root = temp_dir("hooks");
+        let vault = root.join("vault");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).expect("src");
+        init_vault(&vault, &[]).expect("init");
+        apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                source: Some(&src),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect("add source");
+
+        let hooks = crate::hooks::SourceHooks {
+            pre: vec!["echo pre".to_string()],
+            post: vec!["echo post".to_string()],
+            post_on_failure: vec!["echo pof".to_string()],
+            timeout_secs: Some(10),
+            on_pre_failure: crate::hooks::PreFailurePolicy::Continue,
+        };
+        let cfg = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                hooks_update: Some(("src".to_string(), hooks.clone())),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect("set hooks");
+        assert_eq!(cfg.sources[0].hooks, hooks);
+        let loaded = DaemonConfig::load(&vault).expect("reload");
+        assert_eq!(loaded.sources[0].hooks, hooks);
+        assert_eq!(loaded.hooks_for(&src, "other"), hooks);
+
+        // Re-adding the source keeps its hooks.
+        let cfg = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                source: Some(&src),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect("re-add source");
+        assert_eq!(cfg.sources[0].hooks, hooks);
+
+        // Unknown sources and invalid hooks are refused.
+        let err = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                hooks_update: Some(("missing".to_string(), hooks.clone())),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect_err("unknown source");
+        assert!(err.to_string().contains("source not configured"), "{err}");
+        let err = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                hooks_update: Some((
+                    "src".to_string(),
+                    crate::hooks::SourceHooks {
+                        timeout_secs: Some(0),
+                        ..crate::hooks::SourceHooks::default()
+                    },
+                )),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect_err("zero timeout");
+        assert!(err.to_string().contains("at least 1"), "{err}");
+
+        // Clearing stores empty hooks.
+        let cfg = apply_schedule_update(
+            &vault,
+            &ScheduleUpdate {
+                hooks_update: Some(("src".to_string(), crate::hooks::SourceHooks::default())),
+                ..ScheduleUpdate::default()
+            },
+        )
+        .expect("clear hooks");
+        assert!(cfg.sources[0].hooks.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

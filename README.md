@@ -512,6 +512,20 @@ kind — counts and fixed-label enums only, never paths or secrets. An
 optional bearer token (`--metrics-token` / `$LIMNIUM_METRICS_TOKEN`) is
 checked in constant time; non-loopback addresses are refused.
 
+Per-source pre/post-snapshot command hooks (`#196`) quiesce a database,
+container, or VM around every snapshot:
+
+```sh
+limnium schedule --source ~/photos --hook-pre "docker stop photos" --hook-post "docker start photos"
+limnium schedule --hook-source photos --on-pre-failure continue --hook-timeout 180
+limnium schedule --hook-source photos --clear-hooks
+```
+
+`post` always runs (even after a failed or aborted snapshot), hooks have
+per-command timeouts, run in a minimal environment, and their redacted
+output feeds `hook_failure` alerts and `hooks` telemetry. Details:
+[`docs/command-hooks.md`](docs/command-hooks.md).
+
 ### Declarative policy engine and scheduled orchestration (#114)
 
 One versioned `<vault>/policy.json` defines sources, RPO schedule, GFS
