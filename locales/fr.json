@@ -228,6 +228,7 @@
     "cli.cmd.setup.about": "Local-only \"set and forget\" onboarding preset (#93): initialize a vault, add common sources, set RPO/retention defaults, and configure health notification hooks",
     "cli.cmd.completions.about": "Affiche un script de complétion shell pour `limnium` et `limniumd` (bash, zsh, fish, PowerShell, elvish)",
     "cli.cmd.man.about": "Génère des pages de manuel roff pour `limnium` et chaque sous-commande ainsi que `limniumd` dans un répertoire (`limnium.1`, `limnium-<cmd>.1`, `limniumd.1`)",
+    "cli.cmd.alerts.about": "Alertes : battements dead-man's switch et alertes de test (#211) ; les webhooks se configurent avec `limnium notify`",
     "cli.cmd.ai.about": "Assistant IA en option : point de terminaison de modèle compatible OpenAI pour questions-réponses en lecture seule, revue des doublons et plans d'organisation de dossiers (consultatif uniquement)"
   }
 }

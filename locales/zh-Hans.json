@@ -228,6 +228,7 @@
     "cli.cmd.setup.about": "Local-only \"set and forget\" onboarding preset (#93): initialize a vault, add common sources, set RPO/retention defaults, and configure health notification hooks",
     "cli.cmd.completions.about": "输出 `limnium` 与 `limniumd` 的 shell 补全脚本（bash、zsh、fish、PowerShell、elvish）",
     "cli.cmd.man.about": "将 `limnium` 及其所有子命令与 `limniumd` 的 roff man 手册页生成到目录中（`limnium.1`、`limnium-<cmd>.1`、`limniumd.1`）",
+    "cli.cmd.alerts.about": "告警：直通式心跳与测试告警 (#211)；Webhook 通过 `limnium notify` 配置",
     "cli.cmd.ai.about": "可选 AI 助手：兼容 OpenAI 的模型端点，用于只读问答、重复项审阅和文件夹整理方案（仅作建议）"
   }
 }

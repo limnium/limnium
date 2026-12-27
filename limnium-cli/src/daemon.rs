@@ -26,8 +26,8 @@ use limnium_core::duplicates_monitor::{
     DuplicatesMonitorOutcome, DuplicatesMonitorPatch, DuplicatesMonitorState,
 };
 use limnium_core::notify::{
-    deliver_record, is_low_space_error, load_alerts, push_alert, save_alerts, AlertEvent,
-    AlertKind, AlertRecord, HttpWebhookTransport, WebhookConfig,
+    deliver_heartbeat, deliver_record, is_low_space_error, load_alerts, push_alert, save_alerts,
+    AlertEvent, AlertKind, AlertRecord, HeartbeatPhase, HttpWebhookTransport, WebhookConfig,
 };
 use limnium_core::policy::{Policy, PolicyOrigin, ResolvedPolicy, TierBytes};
 use limnium_core::{
@@ -3627,6 +3627,41 @@ fn start_metrics_server(
         });
 }
 
+/// Ping the dead-man's-switch heartbeat for `phase` (#211) on a background
+/// thread so a slow monitor never stalls the RPO schedule. A vault with
+/// no configured heartbeat sends nothing over the network.
+fn send_heartbeat(shared: &Arc<Mutex<Shared>>, phase: HeartbeatPhase, message: Option<String>) {
+    let config = match shared.lock() {
+        Ok(state) => state.config.notifications.clone(),
+        Err(_) => return,
+    };
+    if config.heartbeat.is_none() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("limnium-heartbeat".to_string())
+        .spawn(move || {
+            let outcome = deliver_heartbeat(
+                &config,
+                phase,
+                message.as_deref(),
+                now_ms(),
+                &HttpWebhookTransport,
+            );
+            match outcome {
+                Some(outcome) if outcome.ok => telemetry(
+                    "heartbeat",
+                    serde_json::json!({"phase": phase.as_str(), "status": outcome.status}),
+                ),
+                Some(outcome) => telemetry(
+                    "heartbeat-error",
+                    serde_json::json!({"phase": phase.as_str(), "error": outcome.error}),
+                ),
+                None => {}
+            }
+        });
+}
+
 /// Raise one `at_risk` alert when the time since the last successful
 /// snapshot exceeds twice the configured RPO; re-arms after the next
 /// successful snapshot.
@@ -3871,6 +3906,13 @@ where
         &mut dyn FnMut(SnapshotProgress) -> bool,
     ) -> limnium_core::Result<SnapshotEntry>,
 {
+    // Dead-man's-switch heartbeat (#211): the monitor learns the cycle
+    // started; success and failure pings follow below.
+    send_heartbeat(
+        shared,
+        HeartbeatPhase::Start,
+        Some(format!("snapshot {} started", source.tag)),
+    );
     // Pre-snapshot volume guardrail (#114): when the resolved policy sets
     // `guardrails.min_free_space_bytes`, measure free space on the vault
     // volume before starting the snapshot. Below the floor the snapshot is
@@ -4083,6 +4125,14 @@ where
                 event = event.with_detail("apfs_snapshot", name.clone());
             }
             raise_alert(shared, &event);
+            send_heartbeat(
+                shared,
+                HeartbeatPhase::Success,
+                Some(format!(
+                    "snapshot #{} ({}) ok: {} new drop(s) in {} ms",
+                    entry.seq, entry.tag, entry.new_drops, entry.duration_ms
+                )),
+            );
             true
         }
         Err(VaultError::Cancelled) => {
@@ -4111,6 +4161,11 @@ where
                 )
                 .with_detail("tag", source.tag.clone())
                 .with_detail("error", error_text.clone()),
+            );
+            send_heartbeat(
+                shared,
+                HeartbeatPhase::Failure,
+                Some(format!("snapshot {} failed: {error_text}", source.tag)),
             );
             if is_low_space_error(&error_text) {
                 raise_alert(
