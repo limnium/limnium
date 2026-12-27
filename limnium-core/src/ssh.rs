@@ -2235,7 +2235,7 @@ impl PacketCodec {
     }
 }
 
-fn read_version_line<S: Read + ?Sized>(stream: &mut S) -> Result<String, SshError> {
+pub(crate) fn read_version_line<S: Read + ?Sized>(stream: &mut S) -> Result<String, SshError> {
     let mut bytes = Vec::new();
     loop {
         let mut byte = [0u8; 1];
@@ -2285,7 +2285,7 @@ fn exchange_versions<S: Read + Write + ?Sized>(
     ))
 }
 
-struct KexInit {
+pub(crate) struct KexInit {
     kex: Vec<String>,
     host_key: Vec<String>,
     cipher_client_to_server: Vec<String>,
@@ -2295,6 +2295,20 @@ struct KexInit {
     compression_client_to_server: Vec<String>,
     compression_server_to_client: Vec<String>,
     first_kex_packet_follows: bool,
+}
+
+impl KexInit {
+    /// Total number of algorithm names across all eight name-lists.
+    pub(crate) fn algorithm_count(&self) -> usize {
+        self.kex.len()
+            + self.host_key.len()
+            + self.cipher_client_to_server.len()
+            + self.cipher_server_to_client.len()
+            + self.mac_client_to_server.len()
+            + self.mac_server_to_client.len()
+            + self.compression_client_to_server.len()
+            + self.compression_server_to_client.len()
+    }
 }
 
 fn split_name_list(value: &str) -> Vec<String> {
@@ -2331,7 +2345,7 @@ fn build_client_kexinit(host_key_algorithms: &[&str]) -> Result<Vec<u8>, SshErro
     Ok(writer.into_vec())
 }
 
-fn parse_kexinit(payload: &[u8]) -> Result<KexInit, SshError> {
+pub(crate) fn parse_kexinit(payload: &[u8]) -> Result<KexInit, SshError> {
     if payload.first() != Some(&MSG_KEXINIT) {
         return Err(SshError::Protocol("expected SSH_MSG_KEXINIT".to_string()));
     }

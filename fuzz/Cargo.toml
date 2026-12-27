@@ -1,0 +1,125 @@
+# cargo-fuzz crate for Limnium's untrusted-input parsers (#200).
+# Not a workspace member: it needs nightly + libFuzzer and is driven by
+# `cargo +nightly fuzz run <target>` (nightly `.github/workflows/fuzz.yml`).
+[package]
+name = "limnium-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+# cargo-fuzz targets are named after their fuzz_targets/*.rs files (snake_case).
+[lints.cargo]
+non_kebab_case_bins = "allow"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.limnium-core]
+path = "../limnium-core"
+
+[[bin]]
+name = "webdav_xml"
+path = "fuzz_targets/webdav_xml.rs"
+test = false
+doc = false
+bench = false
+
+
+[[bin]]
+name = "webdav_propfind"
+path = "fuzz_targets/webdav_propfind.rs"
+test = false
+doc = false
+bench = false
+
+
+[[bin]]
+name = "ssh_handshake"
+path = "fuzz_targets/ssh_handshake.rs"
+test = false
+doc = false
+bench = false
+
+
+[[bin]]
+name = "sftp"
+path = "fuzz_targets/sftp.rs"
+test = false
+doc = false
+bench = false
+
+
+[[bin]]
+name = "ssh_config"
+path = "fuzz_targets/ssh_config.rs"
+test = false
+doc = false
+bench = false
+
+
+[[bin]]
+name = "http_headers"
+path = "fuzz_targets/http_headers.rs"
+test = false
+doc = false
+bench = false
+
+
+[[bin]]
+name = "ratelimit_window"
+path = "fuzz_targets/ratelimit_window.rs"
+test = false
+doc = false
+bench = false
+
+
+[[bin]]
+name = "mkv_ebml"
+path = "fuzz_targets/mkv_ebml.rs"
+test = false
+doc = false
+bench = false
+
+
+[[bin]]
+name = "isobmff"
+path = "fuzz_targets/isobmff.rs"
+test = false
+doc = false
+bench = false
+
+
+[[bin]]
+name = "tiff_sniff"
+path = "fuzz_targets/tiff_sniff.rs"
+test = false
+doc = false
+bench = false
+
+
+[[bin]]
+name = "audio_sniff"
+path = "fuzz_targets/audio_sniff.rs"
+test = false
+doc = false
+bench = false
+
+
+[[bin]]
+name = "policy_file"
+path = "fuzz_targets/policy_file.rs"
+test = false
+doc = false
+bench = false
+
+
+[[bin]]
+name = "anchor_json"
+path = "fuzz_targets/anchor_json.rs"
+test = false
+doc = false
+bench = false
+

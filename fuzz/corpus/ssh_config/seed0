@@ -1,0 +1,6 @@
+Host nas
+  HostName example.net
+  User alice
+
+Host *
+  Port 22

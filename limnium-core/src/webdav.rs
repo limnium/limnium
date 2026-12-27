@@ -1106,7 +1106,7 @@ const KNOWN_PROPS: [&str; 8] = [
 ];
 
 /// `None` means `allprop` (or an empty body).
-fn requested_props(body: &[u8]) -> Option<Vec<String>> {
+pub(crate) fn requested_props(body: &[u8]) -> Option<Vec<String>> {
     let text = String::from_utf8_lossy(body);
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.contains("allprop") {

@@ -1,0 +1,68 @@
+name: Fuzz
+
+# Nightly bounded fuzzing of every untrusted-input parser (#200), plus a
+# manual trigger. A crash fails the job and the libFuzzer artifact is
+# attached for triage per SECURITY.md. Each target gets a short budget so
+# the whole matrix finishes in one run; long campaigns are run by hand
+# with `cargo +nightly fuzz run <target>` (fuzz/README.md).
+on:
+  schedule:
+    # 03:00 UTC daily
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Seconds of libFuzzer time per target per runner.
+  FUZZ_SECONDS: "120"
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz every target (bounded)
+        shell: bash
+        run: |
+          set -u
+          failures=0
+          for target in fuzz/fuzz_targets/*.rs; do
+            name="$(basename "$target" .rs)"
+            echo "::group::fuzz $name"
+            if ! cargo +nightly fuzz run "$name" -- \
+                 -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=4096 -timeout=10 \
+                 -artifact-dir=fuzz/artifacts/"$name"; then
+              echo "::error title=fuzz $name::libFuzzer reported a failure for $name"
+              failures=$((failures + 1))
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failures"
+      - name: Upload crash artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-artifacts-${{ matrix.os }}
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 30

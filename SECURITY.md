@@ -148,6 +148,21 @@ vulnerability or is out of scope, we will explain why.
   `limnium serve`, or an Object Lock bucket for snapshot manifests) and
   do not let the backup client's credentials delete objects.
 
+## Fuzzing
+
+Every parser that consumes bytes Limnium does not control — WebDAV
+`PROPFIND` requests and multistatus replies, HTTP status lines, headers
+and chunked bodies, SSH identification lines and `KEXINIT` payloads, SFTP
+packets, `ssh_config`, bandwidth pause windows, the Matroska/ISOBMFF/TIFF
+and audio headers behind perceptual hashing, `policy.json`, and catalog
+anchors — is reachable through `limnium_core::untrusted` and fuzzed
+nightly on Linux and macOS by [`.github/workflows/fuzz.yml`](.github/workflows/fuzz.yml)
+(`fuzz/`, see [`fuzz/README.md`](fuzz/README.md)). A failing run attaches
+the libFuzzer artifact; reproduce it with
+`cargo +nightly fuzz run <target> fuzz/artifacts/<file>` and triage it
+like any other vulnerability under this policy. Fuzz targets use no
+`unsafe`; the workspace keeps `unsafe_code = "deny"`.
+
 ## Pre-1.0 security gates
 
 Before the 1.0 release:

@@ -1,4 +1,11 @@
 /target
+# cargo-fuzz build output, crash artifacts, and coverage (#200)
+/fuzz/target
+/fuzz/artifacts
+/fuzz/coverage
+# Only seed corpora are tracked; libFuzzer writes new units next to them.
+/fuzz/corpus/*/*
+!/fuzz/corpus/*/seed*
 /dist
 /build
 /packaging/macos/Sparkle.framework
