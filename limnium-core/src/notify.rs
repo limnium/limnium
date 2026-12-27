@@ -49,18 +49,33 @@ pub enum AlertKind {
     /// The recurring duplicates monitor found new duplicate clusters
     /// (#96, #111).
     DuplicatesFound,
+    /// A ``verify``/``scrub`` run found corrupt or missing data (#211).
+    VerifyFailure,
+    /// A proof-of-retrievability challenge failed (#211).
+    PorFailure,
+    /// The signed catalog anchor detected a rollback or modification (#211).
+    AnchorRollback,
+    /// A legal hold was applied or released (#211).
+    HoldChange,
+    /// An air-gap export is waiting for its marked removable volume (#211).
+    WaitingForMedia,
     Test,
 }
 
 impl AlertKind {
     /// Every kind in display order.
-    pub const ALL: [AlertKind; 7] = [
+    pub const ALL: [AlertKind; 12] = [
         AlertKind::SnapshotSuccess,
         AlertKind::SnapshotFailure,
         AlertKind::AtRisk,
         AlertKind::LowSpace,
         AlertKind::AuditAnomaly,
         AlertKind::DuplicatesFound,
+        AlertKind::VerifyFailure,
+        AlertKind::PorFailure,
+        AlertKind::AnchorRollback,
+        AlertKind::HoldChange,
+        AlertKind::WaitingForMedia,
         AlertKind::Test,
     ];
 
@@ -74,6 +89,11 @@ impl AlertKind {
             AlertKind::LowSpace => "low_space",
             AlertKind::AuditAnomaly => "audit_anomaly",
             AlertKind::DuplicatesFound => "duplicates_found",
+            AlertKind::VerifyFailure => "verify_failure",
+            AlertKind::PorFailure => "por_failure",
+            AlertKind::AnchorRollback => "anchor_rollback",
+            AlertKind::HoldChange => "hold_change",
+            AlertKind::WaitingForMedia => "waiting_for_media",
             AlertKind::Test => "test",
         }
     }
@@ -88,6 +108,11 @@ impl AlertKind {
             AlertKind::LowSpace => "Low disk space",
             AlertKind::AuditAnomaly => "Audit anomaly",
             AlertKind::DuplicatesFound => "New duplicates found",
+            AlertKind::VerifyFailure => "Verification failed",
+            AlertKind::PorFailure => "Proof-of-retrievability failed",
+            AlertKind::AnchorRollback => "Catalog anchor rollback detected",
+            AlertKind::HoldChange => "Legal hold changed",
+            AlertKind::WaitingForMedia => "Waiting for media",
             AlertKind::Test => "Test alert",
         }
     }
@@ -109,6 +134,11 @@ impl AlertKind {
             "duplicates_found" | "duplicates" | "duplicate" | "duplicates_monitor" => {
                 Some(AlertKind::DuplicatesFound)
             }
+            "verify_failure" | "verify" | "scrub_failure" => Some(AlertKind::VerifyFailure),
+            "por_failure" | "por" | "por_failed" => Some(AlertKind::PorFailure),
+            "anchor_rollback" | "anchor" | "rollback" => Some(AlertKind::AnchorRollback),
+            "hold_change" | "hold" | "holds" => Some(AlertKind::HoldChange),
+            "waiting_for_media" | "waiting" | "media" => Some(AlertKind::WaitingForMedia),
             "test" => Some(AlertKind::Test),
             _ => None,
         }
@@ -149,6 +179,56 @@ impl AlertKind {
     }
 }
 
+/// Delivery payload shape for a webhook (#211): Limnium's own JSON
+/// document, or a native Slack / Microsoft Teams / Discord message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookFormat {
+    /// Limnium's own JSON payload ([`webhook_payload`]).
+    #[default]
+    Generic,
+    /// Slack incoming webhook (Block Kit blocks plus a `text` fallback).
+    Slack,
+    /// Microsoft Teams incoming webhook (`MessageCard`).
+    Teams,
+    /// Discord webhook (rich embed).
+    Discord,
+}
+
+impl WebhookFormat {
+    /// Every format in display order.
+    pub const ALL: [WebhookFormat; 4] = [
+        WebhookFormat::Generic,
+        WebhookFormat::Slack,
+        WebhookFormat::Teams,
+        WebhookFormat::Discord,
+    ];
+
+    /// Canonical wire name (`generic`, `slack`, `teams`, `discord`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WebhookFormat::Generic => "generic",
+            WebhookFormat::Slack => "slack",
+            WebhookFormat::Teams => "teams",
+            WebhookFormat::Discord => "discord",
+        }
+    }
+
+    /// Parse a wire name (case-insensitive; `json` is an alias for
+    /// `generic`, `msteams` for `teams`).
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "generic" | "json" => Some(WebhookFormat::Generic),
+            "slack" => Some(WebhookFormat::Slack),
+            "teams" | "msteams" | "microsoft_teams" => Some(WebhookFormat::Teams),
+            "discord" => Some(WebhookFormat::Discord),
+            _ => None,
+        }
+    }
+}
+
 /// One configured webhook. `events` empty means "every alert event";
 /// [`AlertKind::Test`] test deliveries always reach every enabled
 /// webhook so the test button exercises the whole list.
@@ -159,6 +239,9 @@ pub struct WebhookConfig {
     pub events: Vec<AlertKind>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Payload shape; absent in older `daemon.json` files = `generic`.
+    #[serde(default)]
+    pub format: WebhookFormat,
 }
 
 fn default_enabled() -> bool {
@@ -174,7 +257,15 @@ impl WebhookConfig {
             url: url.into(),
             events,
             enabled: true,
+            format: WebhookFormat::Generic,
         }
+    }
+
+    /// Set the delivery payload format (#211).
+    #[must_use]
+    pub fn with_format(mut self, format: WebhookFormat) -> Self {
+        self.format = format;
+        self
     }
 
     /// True when this webhook wants an alert of `kind`.
@@ -192,6 +283,9 @@ impl WebhookConfig {
 pub struct NotificationConfig {
     #[serde(default)]
     pub webhooks: Vec<WebhookConfig>,
+    /// Dead-man's-switch heartbeat (#211); absent = no heartbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<HeartbeatConfig>,
 }
 
 impl NotificationConfig {
@@ -225,6 +319,25 @@ impl NotificationConfig {
     /// Remove every configured webhook.
     pub fn clear_webhooks(&mut self) {
         self.webhooks.clear();
+    }
+
+    /// Install or replace the dead-man's-switch heartbeat (#211). The URL
+    /// must be `http://` or `https://`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Corrupt`] for an invalid URL.
+    pub fn set_heartbeat(&mut self, mut heartbeat: HeartbeatConfig) -> Result<()> {
+        let url = heartbeat.url.trim().to_string();
+        validate_webhook_url(&url)?;
+        heartbeat.url = url;
+        self.heartbeat = Some(heartbeat);
+        Ok(())
+    }
+
+    /// Remove the configured heartbeat, if any.
+    pub fn clear_heartbeat(&mut self) {
+        self.heartbeat = None;
     }
 
     /// Enabled webhooks that want `kind`, in configuration order.
@@ -297,6 +410,8 @@ pub struct WebhookSummary {
     pub events: Vec<String>,
     pub all_events: bool,
     pub enabled: bool,
+    /// Delivery payload format (`generic`, `slack`, `teams`, `discord`).
+    pub format: String,
 }
 
 /// Summaries of every configured webhook, in configuration order.
@@ -314,6 +429,7 @@ pub fn summarize_webhooks(config: &NotificationConfig) -> Vec<WebhookSummary> {
                 .collect(),
             all_events: webhook.events.is_empty(),
             enabled: webhook.enabled,
+            format: webhook.format.as_str().to_string(),
         })
         .collect()
 }
@@ -409,10 +525,134 @@ pub fn webhook_payload(record: &AlertRecord) -> Value {
     })
 }
 
-/// Compact JSON request body for a webhook delivery.
+/// Compact JSON request body for a generic webhook delivery.
 #[must_use]
 pub fn webhook_body(record: &AlertRecord) -> Vec<u8> {
     serde_json::to_vec(&webhook_payload(record)).unwrap_or_default()
+}
+
+/// Request body for delivering `record` in `format` (#211).
+#[must_use]
+pub fn webhook_body_for(record: &AlertRecord, format: WebhookFormat) -> Vec<u8> {
+    let payload = match format {
+        WebhookFormat::Generic => webhook_payload(record),
+        WebhookFormat::Slack => slack_payload(record),
+        WebhookFormat::Teams => teams_payload(record),
+        WebhookFormat::Discord => discord_payload(record),
+    };
+    serde_json::to_vec(&payload).unwrap_or_default()
+}
+
+/// True for kinds that report a failure (red on chat transports).
+const fn is_failure_kind(kind: AlertKind) -> bool {
+    matches!(
+        kind,
+        AlertKind::SnapshotFailure
+            | AlertKind::LowSpace
+            | AlertKind::AuditAnomaly
+            | AlertKind::VerifyFailure
+            | AlertKind::PorFailure
+            | AlertKind::AnchorRollback
+    )
+}
+
+const fn is_success_kind(kind: AlertKind) -> bool {
+    matches!(kind, AlertKind::SnapshotSuccess | AlertKind::Test)
+}
+
+/// Discord embed colour: green for success, red for failure, amber otherwise.
+const fn alert_color(kind: AlertKind) -> u32 {
+    if is_success_kind(kind) {
+        0x002E_7D32
+    } else if is_failure_kind(kind) {
+        0x00C6_2828
+    } else {
+        0x00F9_A825
+    }
+}
+
+/// Teams `MessageCard` theme colour.
+const fn alert_theme_color(kind: AlertKind) -> &'static str {
+    if is_success_kind(kind) {
+        "2E7D32"
+    } else if is_failure_kind(kind) {
+        "C62828"
+    } else {
+        "F9A825"
+    }
+}
+
+/// Format `ts_ms` as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+#[must_use]
+pub fn iso8601_utc(ts_ms: u64) -> String {
+    let secs = ts_ms / 1_000;
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let (hour, minute, second) = (sod / 3_600, (sod % 3_600) / 60, sod % 60);
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Slack incoming-webhook payload (Block Kit with a plain `text` fallback).
+fn slack_payload(record: &AlertRecord) -> Value {
+    let fallback = format!("{}: {}", record.title, record.message);
+    let context = format!(
+        "limnium · {} · {}",
+        record.kind.as_str(),
+        iso8601_utc(record.ts_ms)
+    );
+    serde_json::json!({
+        "text": fallback,
+        "blocks": [
+            { "type": "header", "text": { "type": "plain_text", "text": record.title } },
+            { "type": "section", "text": { "type": "mrkdwn", "text": record.message } },
+            { "type": "context", "elements": [ { "type": "mrkdwn", "text": context } ] }
+        ]
+    })
+}
+
+/// Microsoft Teams incoming-webhook payload (`MessageCard`).
+fn teams_payload(record: &AlertRecord) -> Value {
+    serde_json::json!({
+        "@type": "MessageCard",
+        "@context": "https://schema.org/extensions",
+        "summary": record.title,
+        "themeColor": alert_theme_color(record.kind),
+        "title": record.title,
+        "sections": [{
+            "text": record.message,
+            "facts": [
+                { "name": "Event", "value": record.kind.as_str() },
+                { "name": "Source", "value": "limnium" },
+                { "name": "Time (UTC)", "value": iso8601_utc(record.ts_ms) }
+            ]
+        }]
+    })
+}
+
+/// Discord webhook payload (one rich embed).
+fn discord_payload(record: &AlertRecord) -> Value {
+    serde_json::json!({
+        "embeds": [{
+            "title": record.title,
+            "description": record.message,
+            "color": alert_color(record.kind),
+            "timestamp": iso8601_utc(record.ts_ms),
+            "footer": { "text": format!("limnium {} · {}", record.kind.as_str(), env!("CARGO_PKG_VERSION")) }
+        }]
+    })
 }
 
 /// Transport seam for webhook delivery (tests inject a recording
@@ -475,26 +715,244 @@ pub fn deliver_record<T: WebhookTransport + ?Sized>(
     record: &AlertRecord,
     transport: &T,
 ) -> Vec<DeliveryOutcome> {
-    let body = webhook_body(record);
     config
         .webhooks
         .iter()
         .filter(|webhook| webhook.matches(record.kind))
-        .map(|webhook| match transport.post_json(&webhook.url, &body) {
-            Ok(status) => DeliveryOutcome {
-                webhook: redact_webhook_url(&webhook.url),
-                ok: true,
-                status: Some(status),
-                error: None,
-            },
-            Err(error) => DeliveryOutcome {
-                webhook: redact_webhook_url(&webhook.url),
-                ok: false,
-                status: None,
-                error: Some(sanitize_transport_error(&error, &webhook.url)),
-            },
+        .map(|webhook| {
+            let body = webhook_body_for(record, webhook.format);
+            match transport.post_json(&webhook.url, &body) {
+                Ok(status) => DeliveryOutcome {
+                    webhook: redact_webhook_url(&webhook.url),
+                    ok: true,
+                    status: Some(status),
+                    error: None,
+                },
+                Err(error) => DeliveryOutcome {
+                    webhook: redact_webhook_url(&webhook.url),
+                    ok: false,
+                    status: None,
+                    error: Some(sanitize_transport_error(&error, &webhook.url)),
+                },
+            }
         })
         .collect()
+}
+
+/// Dead-man's-switch heartbeat protocol (#211).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeartbeatStyle {
+    /// healthchecks.io-style ping URL: `/start` at the beginning of a
+    /// snapshot cycle, the base URL on success, `/fail` on failure.
+    #[default]
+    Hc,
+    /// Uptime Kuma push URL: `?status=up|down&msg=…&ping=0` (success or
+    /// failure; the start phase sends nothing).
+    Kuma,
+    /// POST the JSON event document to the URL unchanged (any receiver).
+    Json,
+}
+
+impl HeartbeatStyle {
+    /// Every style in display order.
+    pub const ALL: [HeartbeatStyle; 3] = [
+        HeartbeatStyle::Hc,
+        HeartbeatStyle::Kuma,
+        HeartbeatStyle::Json,
+    ];
+
+    /// Canonical wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HeartbeatStyle::Hc => "hc",
+            HeartbeatStyle::Kuma => "kuma",
+            HeartbeatStyle::Json => "json",
+        }
+    }
+
+    /// Parse a wire name (`hc`/`healthchecks`, `kuma`/`uptime_kuma`, `json`).
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "hc" | "healthchecks" | "healthchecks.io" => Some(HeartbeatStyle::Hc),
+            "kuma" | "uptime_kuma" | "uptime-kuma" => Some(HeartbeatStyle::Kuma),
+            "json" => Some(HeartbeatStyle::Json),
+            _ => None,
+        }
+    }
+}
+
+/// One phase of a snapshot cycle that the heartbeat reports (#211).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeartbeatPhase {
+    Start,
+    Success,
+    Failure,
+}
+
+impl HeartbeatPhase {
+    /// Canonical wire name (`start`, `success`, `failure`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HeartbeatPhase::Start => "start",
+            HeartbeatPhase::Success => "success",
+            HeartbeatPhase::Failure => "failure",
+        }
+    }
+
+    /// Parse `start`, `success`, or `failure` (case-insensitive).
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "start" | "started" => Some(HeartbeatPhase::Start),
+            "success" | "ok" | "up" => Some(HeartbeatPhase::Success),
+            "failure" | "fail" | "failed" | "down" => Some(HeartbeatPhase::Failure),
+            _ => None,
+        }
+    }
+}
+
+/// Dead-man's-switch heartbeat configuration (#211), persisted in
+/// `daemon.json` under `notifications.heartbeat`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatConfig {
+    pub url: String,
+    #[serde(default)]
+    pub style: HeartbeatStyle,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+impl HeartbeatConfig {
+    /// A new enabled heartbeat for `url` in `style`.
+    #[must_use]
+    pub fn new(url: impl Into<String>, style: HeartbeatStyle) -> Self {
+        Self {
+            url: url.into(),
+            style,
+            enabled: true,
+        }
+    }
+}
+
+/// One heartbeat HTTP request (POST; delivered through the same
+/// [`WebhookTransport`] seam as alerts).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeartbeatRequest {
+    pub url: String,
+    pub body: Vec<u8>,
+}
+
+/// Percent-encode a query value (RFC 3986 unreserved characters kept).
+fn urlencode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Build the heartbeat request for `phase`, or `None` when no heartbeat
+/// is enabled or the style sends nothing for that phase (Kuma has no
+/// start ping).
+#[must_use]
+pub fn heartbeat_request(
+    config: &HeartbeatConfig,
+    phase: HeartbeatPhase,
+    message: Option<&str>,
+    ts_ms: u64,
+) -> Option<HeartbeatRequest> {
+    if !config.enabled {
+        return None;
+    }
+    let note = message.map(sanitize_text);
+    let base = config.url.trim().trim_end_matches('/').to_string();
+    match config.style {
+        HeartbeatStyle::Hc => {
+            let url = match phase {
+                HeartbeatPhase::Start => format!("{base}/start"),
+                HeartbeatPhase::Success => base,
+                HeartbeatPhase::Failure => format!("{base}/fail"),
+            };
+            let text = match &note {
+                Some(text) => format!("limnium {}: {text}", phase.as_str()),
+                None => format!("limnium snapshot {}", phase.as_str()),
+            };
+            Some(HeartbeatRequest {
+                url,
+                body: text.into_bytes(),
+            })
+        }
+        HeartbeatStyle::Kuma => {
+            if phase == HeartbeatPhase::Start {
+                return None;
+            }
+            let (status, default_message) = if phase == HeartbeatPhase::Success {
+                ("up", "snapshot ok")
+            } else {
+                ("down", "snapshot failed")
+            };
+            let msg = note.as_deref().unwrap_or(default_message);
+            let separator = if base.contains('?') { '&' } else { '?' };
+            Some(HeartbeatRequest {
+                url: format!(
+                    "{base}{separator}status={status}&msg={}&ping=0",
+                    urlencode(msg)
+                ),
+                body: Vec::new(),
+            })
+        }
+        HeartbeatStyle::Json => {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "schema": WEBHOOK_SCHEMA,
+                "event": phase.as_str(),
+                "phase": phase.as_str(),
+                "message": note,
+                "timestamp_ms": ts_ms,
+                "source": "limnium",
+                "app_version": env!("CARGO_PKG_VERSION"),
+            }))
+            .unwrap_or_default();
+            Some(HeartbeatRequest { url: base, body })
+        }
+    }
+}
+
+/// Deliver the heartbeat for `phase` to the configured URL, if any.
+/// Returns the redacted outcome, or `None` when no heartbeat applies.
+pub fn deliver_heartbeat<T: WebhookTransport + ?Sized>(
+    config: &NotificationConfig,
+    phase: HeartbeatPhase,
+    message: Option<&str>,
+    ts_ms: u64,
+    transport: &T,
+) -> Option<DeliveryOutcome> {
+    let heartbeat = config.heartbeat.as_ref()?;
+    let request = heartbeat_request(heartbeat, phase, message, ts_ms)?;
+    let label = redact_webhook_url(&heartbeat.url);
+    Some(match transport.post_json(&request.url, &request.body) {
+        Ok(status) => DeliveryOutcome {
+            webhook: label,
+            ok: true,
+            status: Some(status),
+            error: None,
+        },
+        Err(error) => DeliveryOutcome {
+            webhook: label,
+            ok: false,
+            status: None,
+            error: Some(sanitize_transport_error(&error, &heartbeat.url)),
+        },
+    })
 }
 
 /// True when a snapshot error message indicates the storage is full.
@@ -973,5 +1431,193 @@ mod tests {
         // A BTreeMap keeps deterministic key order in the JSON body.
         let map: BTreeMap<String, Value> = serde_json::from_str(body).expect("map");
         assert!(map.contains_key("timestamp_ms"));
+    }
+
+    #[test]
+    fn new_alert_kinds_parse_and_roundtrip() {
+        for kind in [
+            AlertKind::VerifyFailure,
+            AlertKind::PorFailure,
+            AlertKind::AnchorRollback,
+            AlertKind::HoldChange,
+            AlertKind::WaitingForMedia,
+        ] {
+            assert_eq!(AlertKind::parse(kind.as_str()), Some(kind));
+            let json = serde_json::to_string(&kind).expect("serialize kind");
+            assert_eq!(json, format!("\"{}\"", kind.as_str()));
+            assert!(AlertKind::ALL.contains(&kind));
+        }
+        assert_eq!(AlertKind::parse("verify"), Some(AlertKind::VerifyFailure));
+        assert_eq!(
+            AlertKind::parse("rollback"),
+            Some(AlertKind::AnchorRollback)
+        );
+        assert_eq!(AlertKind::parse("hold"), Some(AlertKind::HoldChange));
+        assert_eq!(
+            AlertKind::parse("waiting_for_media"),
+            Some(AlertKind::WaitingForMedia)
+        );
+        let listed = AlertKind::parse_list("verify_failure,anchor_rollback").expect("list");
+        assert_eq!(
+            listed,
+            vec![AlertKind::VerifyFailure, AlertKind::AnchorRollback]
+        );
+    }
+
+    fn sample_record(kind: AlertKind) -> AlertRecord {
+        AlertEvent::new(kind, "snapshot #7 failed: disk full")
+            .with_detail("seq", 7_u64)
+            .to_record(1_700_000_000_000)
+    }
+
+    #[test]
+    fn webhook_formats_render_native_payloads() {
+        let record = sample_record(AlertKind::SnapshotFailure);
+        let slack: Value = serde_json::from_slice(&webhook_body_for(&record, WebhookFormat::Slack))
+            .expect("slack");
+        assert_eq!(slack["blocks"][0]["type"], "header");
+        assert_eq!(slack["blocks"][0]["text"]["text"], "Snapshot failed");
+        assert_eq!(slack["blocks"][1]["text"]["type"], "mrkdwn");
+        assert!(slack["text"]
+            .as_str()
+            .expect("fallback")
+            .contains("disk full"));
+
+        let teams: Value = serde_json::from_slice(&webhook_body_for(&record, WebhookFormat::Teams))
+            .expect("teams");
+        assert_eq!(teams["@type"], "MessageCard");
+        assert_eq!(teams["title"], "Snapshot failed");
+        assert_eq!(teams["themeColor"], "C62828");
+        assert_eq!(teams["sections"][0]["facts"][0]["name"], "Event");
+
+        let discord: Value =
+            serde_json::from_slice(&webhook_body_for(&record, WebhookFormat::Discord))
+                .expect("discord");
+        assert_eq!(discord["embeds"][0]["title"], "Snapshot failed");
+        assert_eq!(discord["embeds"][0]["timestamp"], "2023-11-14T22:13:20Z");
+        assert_eq!(discord["embeds"][0]["color"], 0x00C6_2828);
+
+        let generic: Value =
+            serde_json::from_slice(&webhook_body_for(&record, WebhookFormat::Generic))
+                .expect("generic");
+        assert_eq!(generic["event"], "snapshot_failure");
+        assert_eq!(generic["schema"], WEBHOOK_SCHEMA);
+
+        assert_eq!(WebhookFormat::parse("Slack"), Some(WebhookFormat::Slack));
+        assert_eq!(WebhookFormat::parse("json"), Some(WebhookFormat::Generic));
+        assert_eq!(WebhookFormat::parse("msteams"), Some(WebhookFormat::Teams));
+        assert_eq!(WebhookFormat::parse("nope"), None);
+    }
+
+    #[test]
+    fn iso8601_formats_known_instants() {
+        assert_eq!(iso8601_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso8601_utc(1_700_000_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(iso8601_utc(951_782_400_000), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn deliver_record_uses_the_configured_format() {
+        let mut config = NotificationConfig::default();
+        config
+            .add_webhook(
+                WebhookConfig::new("http://127.0.0.1:9/slack", Vec::new())
+                    .with_format(WebhookFormat::Slack),
+            )
+            .expect("add slack");
+        config
+            .add_webhook(WebhookConfig::new("http://127.0.0.1:9/generic", Vec::new()))
+            .expect("add generic");
+        let transport = RecordingTransport::default();
+        let record = sample_record(AlertKind::SnapshotFailure);
+        let outcomes = deliver_record(&config, &record, &transport);
+        assert_eq!(outcomes.len(), 2);
+        let calls = transport.calls.borrow();
+        let slack_body: Value = serde_json::from_slice(&calls[0].1).expect("slack body");
+        assert!(slack_body["blocks"].is_array());
+        let generic_body: Value = serde_json::from_slice(&calls[1].1).expect("generic body");
+        assert_eq!(generic_body["event"], "snapshot_failure");
+    }
+
+    #[test]
+    fn heartbeat_requests_follow_the_style() {
+        let hc = HeartbeatConfig::new("https://hc-ping.com/uuid/", HeartbeatStyle::Hc);
+        let start = heartbeat_request(&hc, HeartbeatPhase::Start, Some("go"), 0).expect("start");
+        assert_eq!(start.url, "https://hc-ping.com/uuid/start");
+        assert_eq!(
+            String::from_utf8(start.body).expect("utf8"),
+            "limnium start: go"
+        );
+        let success = heartbeat_request(&hc, HeartbeatPhase::Success, None, 0).expect("success");
+        assert_eq!(success.url, "https://hc-ping.com/uuid");
+        let failure = heartbeat_request(&hc, HeartbeatPhase::Failure, None, 0).expect("failure");
+        assert_eq!(failure.url, "https://hc-ping.com/uuid/fail");
+
+        let kuma =
+            HeartbeatConfig::new("http://kuma.local/api/push/tok?foo=1", HeartbeatStyle::Kuma);
+        assert!(heartbeat_request(&kuma, HeartbeatPhase::Start, None, 0).is_none());
+        let up = heartbeat_request(&kuma, HeartbeatPhase::Success, Some("ok ok"), 0).expect("up");
+        assert_eq!(
+            up.url,
+            "http://kuma.local/api/push/tok?foo=1&status=up&msg=ok%20ok&ping=0"
+        );
+        assert_eq!(up.body.len(), 0);
+        let down = heartbeat_request(&kuma, HeartbeatPhase::Failure, None, 0).expect("down");
+        assert!(down
+            .url
+            .ends_with("&status=down&msg=snapshot%20failed&ping=0"));
+
+        let json = HeartbeatConfig::new("http://127.0.0.1:9/hb", HeartbeatStyle::Json);
+        let req =
+            heartbeat_request(&json, HeartbeatPhase::Failure, Some("boom"), 42).expect("json");
+        assert_eq!(req.url, "http://127.0.0.1:9/hb");
+        let body: Value = serde_json::from_slice(&req.body).expect("json body");
+        assert_eq!(body["event"], "failure");
+        assert_eq!(body["message"], "boom");
+        assert_eq!(body["timestamp_ms"], 42);
+
+        let mut disabled = HeartbeatConfig::new("http://127.0.0.1:9/hb", HeartbeatStyle::Json);
+        disabled.enabled = false;
+        assert!(heartbeat_request(&disabled, HeartbeatPhase::Success, None, 0).is_none());
+        assert_eq!(HeartbeatStyle::parse("hc"), Some(HeartbeatStyle::Hc));
+        assert_eq!(
+            HeartbeatStyle::parse("uptime-kuma"),
+            Some(HeartbeatStyle::Kuma)
+        );
+        assert_eq!(
+            HeartbeatPhase::parse("FAILED"),
+            Some(HeartbeatPhase::Failure)
+        );
+    }
+
+    #[test]
+    fn deliver_heartbeat_posts_to_the_configured_url() {
+        let mut config = NotificationConfig::default();
+        config
+            .set_heartbeat(HeartbeatConfig::new(
+                "https://hc-ping.com/token-value",
+                HeartbeatStyle::Hc,
+            ))
+            .expect("set heartbeat");
+        let transport = RecordingTransport::default();
+        let outcome = deliver_heartbeat(
+            &config,
+            HeartbeatPhase::Success,
+            Some("done"),
+            1,
+            &transport,
+        )
+        .expect("outcome");
+        assert!(outcome.ok);
+        assert_eq!(outcome.webhook, "https://hc-ping.com/…");
+        let calls = transport.calls.borrow();
+        assert_eq!(calls[0].0, "https://hc-ping.com/token-value");
+        assert_eq!(
+            String::from_utf8(calls[0].1.clone()).expect("utf8"),
+            "limnium success: done"
+        );
+        assert!(NotificationConfig::default()
+            .set_heartbeat(HeartbeatConfig::new("ftp://nope", HeartbeatStyle::Hc))
+            .is_err());
     }
 }

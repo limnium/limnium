@@ -1563,6 +1563,53 @@ enum CompletionShell {
     Elvish,
 }
 
+/// Heartbeat protocol selector for `limnium alerts heartbeat` (#211).
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum HeartbeatStyleArg {
+    /// healthchecks.io-style ping URL (`/start`, success, `/fail`).
+    Hc,
+    /// Uptime Kuma push URL (`status=up|down`).
+    Kuma,
+    /// POST the JSON event document to the URL as-is.
+    Json,
+}
+
+#[derive(Clone, Subcommand)]
+enum AlertsAction {
+    /// Show configured webhooks, the heartbeat, and recent alerts.
+    List,
+    /// Configure the dead-man's-switch heartbeat pinged around every
+    /// scheduled snapshot cycle (#211).
+    Heartbeat {
+        /// Heartbeat URL (healthchecks.io ping URL, Uptime Kuma push URL,
+        /// or any JSON endpoint). Omit to show the saved heartbeat.
+        #[arg(long)]
+        url: Option<String>,
+        /// Protocol: `hc` (healthchecks.io), `kuma` (Uptime Kuma), `json`.
+        #[arg(long, value_enum, default_value_t = HeartbeatStyleArg::Hc)]
+        style: HeartbeatStyleArg,
+        /// Remove the configured heartbeat.
+        #[arg(long)]
+        clear: bool,
+        /// Send one heartbeat ping now (uses --url when given, else the
+        /// saved heartbeat) without changing the configuration.
+        #[arg(long)]
+        test: bool,
+        /// Phase for --test: `start`, `success`, or `failure`.
+        #[arg(long, default_value = "success")]
+        on: String,
+        /// Optional message for the --test ping.
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// Send a test alert through the configured webhooks.
+    Test {
+        /// Alert event kind to simulate (default: test).
+        #[arg(long)]
+        event: Option<String>,
+    },
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
@@ -2121,6 +2168,16 @@ enum Cmd {
         /// Alert event kind to simulate with --test (default: test).
         #[arg(long)]
         event: Option<String>,
+        /// Delivery payload format for --webhook: `generic`, `slack`,
+        /// `teams`, or `discord` (default: generic).
+        #[arg(long)]
+        format: Option<String>,
+    },
+    /// Alerting: dead-man's-switch heartbeats and test alerts (#211);
+    /// webhooks are configured with `limnium notify`.
+    Alerts {
+        #[command(subcommand)]
+        action: AlertsAction,
     },
     /// Install, remove, or inspect the daemon's system service.
     Daemon {
@@ -2825,6 +2882,7 @@ fn run_cli() -> ExitCode {
                 | Cmd::Target { .. }
                 | Cmd::Secret { .. }
                 | Cmd::Setup { .. }
+                | Cmd::Alerts { .. }
                 | Cmd::Restore { from: Some(_), .. }
         )
     {
@@ -3982,6 +4040,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         cmd @ Cmd::Drill { .. } => drill_cmd_args(vault_dir, identity, &cmd),
         cmd @ Cmd::Diagnostics { .. } => diagnostics_cmd_args(vault_dir, identity, &cmd),
         cmd @ Cmd::Notify { .. } => notify_cmd(vault_dir, &cmd),
+        Cmd::Alerts { action } => alerts_cmd(vault_dir, &action),
         Cmd::Schedule {
             source,
             remove_source,
@@ -4741,9 +4800,11 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             clear,
             test,
             event,
+            format,
         } => notify_daemon_request(
             webhook.as_deref(),
             events.as_deref(),
+            format.as_deref(),
             remove_webhook.as_deref(),
             *clear,
             *test,
@@ -5699,6 +5760,7 @@ fn rewrap_cmd(vault_dir: &Path, identity: Option<&Path>) -> CmdResult {
 fn notify_daemon_request(
     webhook: Option<&str>,
     events: Option<&str>,
+    format: Option<&str>,
     remove_webhook: Option<&str>,
     clear: bool,
     test: bool,
@@ -5714,9 +5776,14 @@ fn notify_daemon_request(
         );
     }
     if test {
-        if webhook.is_some() || remove_webhook.is_some() || clear || events.is_some() {
+        if webhook.is_some()
+            || remove_webhook.is_some()
+            || clear
+            || events.is_some()
+            || format.is_some()
+        {
             return Err(
-                "--test cannot be combined with webhook edits or --events (use --event)"
+                "--test cannot be combined with webhook edits, --events, or --format (use --event)"
                     .to_string(),
             );
         }
@@ -5730,6 +5797,9 @@ fn notify_daemon_request(
     if events.is_some() && webhook.is_none() {
         return Err("--events requires --webhook".to_string());
     }
+    if format.is_some() && webhook.is_none() {
+        return Err("--format requires --webhook".to_string());
+    }
     if actions == 0 {
         return Ok(Request::Notifications);
     }
@@ -5740,7 +5810,8 @@ fn notify_daemon_request(
                     .map_err(|error| error.to_string())?,
                 None => Vec::new(),
             };
-            Some(limnium_core::notify::WebhookConfig::new(url, event_list))
+            let format = parse_webhook_format(format).map_err(|error| error.to_string())?;
+            Some(limnium_core::notify::WebhookConfig::new(url, event_list).with_format(format))
         }
         None => None,
     };
@@ -5751,12 +5822,45 @@ fn notify_daemon_request(
     })
 }
 
+fn parse_webhook_format(
+    text: Option<&str>,
+) -> Result<limnium_core::notify::WebhookFormat, limnium_core::VaultError> {
+    let Some(text) = text else {
+        return Ok(limnium_core::notify::WebhookFormat::Generic);
+    };
+    limnium_core::notify::WebhookFormat::parse(text).ok_or_else(|| {
+        limnium_core::VaultError::Corrupt(format!(
+            "unknown webhook format `{text}` (expected one of: {})",
+            limnium_core::notify::WebhookFormat::ALL
+                .iter()
+                .map(|format| format.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    })
+}
+
+/// Redacted heartbeat summary for CLI/UI JSON (never the raw URL).
+fn heartbeat_summary(
+    notifications: &limnium_core::notify::NotificationConfig,
+) -> serde_json::Value {
+    match notifications.heartbeat.as_ref() {
+        Some(heartbeat) => serde_json::json!({
+            "webhook": limnium_core::notify::redact_webhook_url(&heartbeat.url),
+            "style": heartbeat.style.as_str(),
+            "enabled": heartbeat.enabled,
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
 fn notify_list_value(
     cfg: &DaemonConfig,
     alerts: &[limnium_core::notify::AlertRecord],
 ) -> serde_json::Value {
     serde_json::json!({
         "webhooks": limnium_core::notify::summarize_webhooks(&cfg.notifications),
+        "heartbeat": heartbeat_summary(&cfg.notifications),
         "alerts": alerts,
     })
 }
@@ -5774,6 +5878,7 @@ fn notify_cmd(vault_dir: &Path, cmd: &Cmd) -> CmdResult {
         clear,
         test,
         event,
+        format,
     } = cmd
     else {
         return Err(limnium_core::VaultError::Corrupt(
@@ -5790,9 +5895,14 @@ fn notify_cmd(vault_dir: &Path, cmd: &Cmd) -> CmdResult {
         ));
     }
     if *test {
-        if webhook.is_some() || remove_webhook.is_some() || *clear || events.is_some() {
+        if webhook.is_some()
+            || remove_webhook.is_some()
+            || *clear
+            || events.is_some()
+            || format.is_some()
+        {
             return Err(limnium_core::VaultError::Corrupt(
-                "--test cannot be combined with webhook edits or --events (use --event)"
+                "--test cannot be combined with webhook edits, --events, or --format (use --event)"
                     .to_string(),
             ));
         }
@@ -5843,6 +5953,11 @@ fn notify_cmd(vault_dir: &Path, cmd: &Cmd) -> CmdResult {
             "--events requires --webhook".to_string(),
         ));
     }
+    if format.is_some() && webhook.is_none() {
+        return Err(limnium_core::VaultError::Corrupt(
+            "--format requires --webhook".to_string(),
+        ));
+    }
     if actions == 0 {
         let cfg = DaemonConfig::load(vault_dir)?;
         return Ok(notify_list_value(
@@ -5859,11 +5974,10 @@ fn notify_cmd(vault_dir: &Path, cmd: &Cmd) -> CmdResult {
             Some(raw_events) => limnium_core::notify::AlertKind::parse_list(raw_events)?,
             None => Vec::new(),
         };
-        cfg.notifications
-            .add_webhook(limnium_core::notify::WebhookConfig::new(
-                url.trim(),
-                event_list,
-            ))?;
+        let format = parse_webhook_format(format.as_deref())?;
+        cfg.notifications.add_webhook(
+            limnium_core::notify::WebhookConfig::new(url.trim(), event_list).with_format(format),
+        )?;
     }
     if let Some(url) = remove_webhook {
         if !cfg.notifications.remove_webhook(url) {
@@ -5881,6 +5995,187 @@ fn notify_cmd(vault_dir: &Path, cmd: &Cmd) -> CmdResult {
         &cfg,
         &limnium_core::notify::load_alerts(vault_dir),
     ))
+}
+
+/// Record a real alert from a direct CLI command in the alert center and
+/// deliver it to the configured webhooks (#211). Test alerts skip this.
+fn raise_cli_alert(vault_dir: &Path, event: &limnium_core::notify::AlertEvent) -> CmdResult {
+    let cfg = DaemonConfig::load(vault_dir)?;
+    let record = event.to_record(limnium_core::now_ms());
+    let mut alerts = limnium_core::notify::load_alerts(vault_dir);
+    limnium_core::notify::push_alert(&mut alerts, record.clone());
+    limnium_core::notify::save_alerts(vault_dir, &alerts)?;
+    let outcomes = limnium_core::notify::deliver_record(
+        &cfg.notifications,
+        &record,
+        &limnium_core::notify::HttpWebhookTransport,
+    );
+    let delivered = outcomes.iter().filter(|outcome| outcome.ok).count();
+    Ok(serde_json::json!({
+        "kind": record.kind.as_str(),
+        "title": record.title,
+        "message": record.message,
+        "matched": outcomes.len(),
+        "delivered": delivered,
+        "failed": outcomes.len() - delivered,
+        "results": outcomes,
+    }))
+}
+
+/// Send a test alert (no alert-center record) through the configured
+/// webhooks.
+fn send_test_alert(vault_dir: &Path, kind: limnium_core::notify::AlertKind) -> CmdResult {
+    let cfg = DaemonConfig::load(vault_dir)?;
+    let message = if kind == limnium_core::notify::AlertKind::Test {
+        "This is a Limnium test alert — webhook delivery is working.".to_string()
+    } else {
+        format!("This is a Limnium test alert for `{}`.", kind.as_str())
+    };
+    let record = limnium_core::notify::AlertEvent::new(kind, message)
+        .with_detail("test", true)
+        .to_record(limnium_core::now_ms());
+    let outcomes = limnium_core::notify::deliver_record(
+        &cfg.notifications,
+        &record,
+        &limnium_core::notify::HttpWebhookTransport,
+    );
+    let delivered = outcomes.iter().filter(|outcome| outcome.ok).count();
+    let failed = outcomes.len() - delivered;
+    Ok(serde_json::json!({
+        "event": kind.as_str(),
+        "matched": outcomes.len(),
+        "delivered": delivered,
+        "failed": failed,
+        "results": outcomes,
+    }))
+}
+
+/// `limnium alerts`: dead-man's-switch heartbeats and test alerts (#211).
+/// Stays direct-only (edits take the vault lock like `limnium notify`).
+#[allow(clippy::too_many_lines)]
+fn alerts_cmd(vault_dir: &Path, action: &AlertsAction) -> CmdResult {
+    match action {
+        AlertsAction::List => {
+            let cfg = DaemonConfig::load(vault_dir)?;
+            Ok(notify_list_value(
+                &cfg,
+                &limnium_core::notify::load_alerts(vault_dir),
+            ))
+        }
+        AlertsAction::Test { event } => {
+            let kind = match event.as_deref() {
+                Some(text) => limnium_core::notify::AlertKind::parse(text).ok_or_else(|| {
+                    limnium_core::VaultError::Corrupt(format!(
+                        "unknown alert event `{text}` (expected one of: {})",
+                        limnium_core::notify::AlertKind::ALL
+                            .iter()
+                            .map(|kind| kind.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                })?,
+                None => limnium_core::notify::AlertKind::Test,
+            };
+            send_test_alert(vault_dir, kind)
+        }
+        AlertsAction::Heartbeat {
+            url,
+            style,
+            clear,
+            test,
+            on,
+            message,
+        } => {
+            let style = match style {
+                HeartbeatStyleArg::Hc => limnium_core::notify::HeartbeatStyle::Hc,
+                HeartbeatStyleArg::Kuma => limnium_core::notify::HeartbeatStyle::Kuma,
+                HeartbeatStyleArg::Json => limnium_core::notify::HeartbeatStyle::Json,
+            };
+            if *clear && url.is_some() {
+                return Err(limnium_core::VaultError::Corrupt(
+                    "--clear cannot be combined with --url".to_string(),
+                ));
+            }
+            if *test {
+                if *clear {
+                    return Err(limnium_core::VaultError::Corrupt(
+                        "--test cannot be combined with --clear".to_string(),
+                    ));
+                }
+                let phase = limnium_core::notify::HeartbeatPhase::parse(on).ok_or_else(|| {
+                    limnium_core::VaultError::Corrupt(format!(
+                        "unknown heartbeat phase `{on}` (expected: start, success, failure)"
+                    ))
+                })?;
+                let heartbeat = if let Some(url) = url {
+                    limnium_core::notify::HeartbeatConfig::new(url.trim(), style)
+                } else {
+                    DaemonConfig::load(vault_dir)?
+                        .notifications
+                        .heartbeat
+                        .clone()
+                        .ok_or_else(|| {
+                            limnium_core::VaultError::Corrupt(
+                                "no heartbeat configured; pass --url <URL>".to_string(),
+                            )
+                        })?
+                };
+                let config = limnium_core::notify::NotificationConfig {
+                    heartbeat: Some(heartbeat),
+                    ..Default::default()
+                };
+                let outcome = limnium_core::notify::deliver_heartbeat(
+                    &config,
+                    phase,
+                    message.as_deref(),
+                    limnium_core::now_ms(),
+                    &limnium_core::notify::HttpWebhookTransport,
+                )
+                .ok_or_else(|| {
+                    limnium_core::VaultError::Corrupt(
+                        "the heartbeat does not send this phase (kuma has no start ping)"
+                            .to_string(),
+                    )
+                })?;
+                let ok = outcome.ok;
+                let results = vec![outcome];
+                let delivered = usize::from(ok);
+                return Ok(serde_json::json!({
+                    "event": format!("heartbeat-{}", phase.as_str()),
+                    "phase": phase.as_str(),
+                    "matched": 1,
+                    "delivered": delivered,
+                    "failed": 1 - delivered,
+                    "results": results,
+                }));
+            }
+            if !*clear && url.is_none() {
+                let cfg = DaemonConfig::load(vault_dir)?;
+                return Ok(notify_list_value(
+                    &cfg,
+                    &limnium_core::notify::load_alerts(vault_dir),
+                ));
+            }
+            // Config edits take the same exclusive vault lock as `limnium
+            // notify` direct edits so a running daemon cannot race the write.
+            Vault::open(vault_dir)?;
+            let mut cfg = DaemonConfig::load(vault_dir)?;
+            if *clear {
+                cfg.notifications.clear_heartbeat();
+            } else if let Some(url) = url {
+                cfg.notifications
+                    .set_heartbeat(limnium_core::notify::HeartbeatConfig::new(
+                        url.trim(),
+                        style,
+                    ))?;
+            }
+            cfg.save(vault_dir)?;
+            Ok(notify_list_value(
+                &cfg,
+                &limnium_core::notify::load_alerts(vault_dir),
+            ))
+        }
+    }
 }
 
 /// Build the partial duplicates monitor update from `limnium schedule`
@@ -11104,7 +11399,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "ai-organize-undo" => print_ai_organize_undo(value),
         "duplicates-monitor" => print_duplicates_monitor(value),
         "secret" => print_secret(value),
-        "notify" => print_notify(value),
+        "notify" | "alerts-list" | "alerts-heartbeat" | "alerts-test" => print_notify(value),
         "parity" => {
             println!(
                 "parity: {} slab(s) protected (k={} m={}) · {} sidecar(s) written · {} up to date",
@@ -11238,6 +11533,18 @@ fn print_notify(value: &serde_json::Value) {
             webhook["webhook"].as_str().unwrap_or("?"),
             events,
             if webhook["enabled"].as_bool().unwrap_or(true) {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        );
+    }
+    if !value["heartbeat"].is_null() {
+        println!(
+            "heartbeat {} · style {} · {}",
+            value["heartbeat"]["webhook"].as_str().unwrap_or("?"),
+            value["heartbeat"]["style"].as_str().unwrap_or("?"),
+            if value["heartbeat"]["enabled"].as_bool().unwrap_or(true) {
                 "enabled"
             } else {
                 "disabled"
@@ -12317,8 +12624,24 @@ fn hold_cmd(vault_dir: &Path, identity: Option<&Path>, action: Option<&HoldActio
                 ));
             }
             let report = anomaly::pin_snapshots(vault_dir, &seqs, *dry_run)?;
-            serde_json::to_value(report)
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            let mut value = serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            if !*dry_run {
+                let event = limnium_core::notify::AlertEvent::new(
+                    limnium_core::notify::AlertKind::HoldChange,
+                    format!(
+                        "Legal hold applied to snapshot(s) {}",
+                        seqs.iter()
+                            .map(u64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )
+                .with_detail("action", "add")
+                .with_detail("seqs", seqs.clone());
+                value["alert"] = raise_cli_alert(vault_dir, &event)?;
+            }
+            Ok(value)
         }
         Some(HoldAction::Remove {
             seqs,
@@ -12332,8 +12655,24 @@ fn hold_cmd(vault_dir: &Path, identity: Option<&Path>, action: Option<&HoldActio
                 ));
             }
             let report = anomaly::unpin_snapshots(vault_dir, &seqs, *dry_run)?;
-            serde_json::to_value(report)
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            let mut value = serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            if !*dry_run {
+                let event = limnium_core::notify::AlertEvent::new(
+                    limnium_core::notify::AlertKind::HoldChange,
+                    format!(
+                        "Legal hold released from snapshot(s) {}",
+                        seqs.iter()
+                            .map(u64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )
+                .with_detail("action", "remove")
+                .with_detail("seqs", seqs.clone());
+                value["alert"] = raise_cli_alert(vault_dir, &event)?;
+            }
+            Ok(value)
         }
         Some(HoldAction::SyncProviders { providers, dry_run }) => {
             with_existing_vault(vault_dir, false, identity, |vault| {
@@ -12476,8 +12815,25 @@ fn anchor_cmd(vault_dir: &Path, action: &AnchorAction) -> CmdResult {
                 )
             };
             let verification = limnium_core::verify_catalog_anchor(vault_dir, &anchor)?;
-            let mut value = to_json(verification)?;
-            value["source"] = serde_json::Value::String(source);
+            let mut value = to_json(&verification)?;
+            value["source"] = serde_json::Value::String(source.clone());
+            if !verification.ok {
+                // A tampered, rolled-back, or modified catalog head is a real
+                // event: record it and fan it out to the webhooks (#211).
+                let event = limnium_core::notify::AlertEvent::new(
+                    limnium_core::notify::AlertKind::AnchorRollback,
+                    format!(
+                        "Catalog anchor verification failed (status {:?}): {}",
+                        verification.status,
+                        verification.errors.join("; ")
+                    ),
+                )
+                .with_detail("source", source.clone())
+                .with_detail("anchor_status", format!("{:?}", verification.status))
+                .with_detail("catalog_digest", verification.catalog_digest.clone())
+                .with_detail("anchor_digest", verification.anchor_digest.clone());
+                value["alert"] = raise_cli_alert(vault_dir, &event)?;
+            }
             Ok(value)
         }
     }
@@ -13173,6 +13529,11 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Drill { .. } => "drill",
         Cmd::Diagnostics { .. } => "diagnostics",
         Cmd::Notify { .. } => "notify",
+        Cmd::Alerts { action } => match action {
+            AlertsAction::List => "alerts-list",
+            AlertsAction::Heartbeat { .. } => "alerts-heartbeat",
+            AlertsAction::Test { .. } => "alerts-test",
+        },
         Cmd::Schedule { .. } => "schedule",
         Cmd::Daemon { .. } => "daemon",
         Cmd::Tier { .. } => "tier",

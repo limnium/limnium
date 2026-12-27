@@ -892,6 +892,7 @@ pub mod keys {
         "setup",
         "completions",
         "man",
+        "alerts",
     ];
 
     /// Catalog key for a top-level command description.

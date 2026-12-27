@@ -228,6 +228,7 @@
     "cli.cmd.setup.about": "Local-only \"set and forget\" onboarding preset (#93): initialize a vault, add common sources, set RPO/retention defaults, and configure health notification hooks",
     "cli.cmd.completions.about": "`limnium` と `limniumd` のシェル補完スクリプトを出力（bash、zsh、fish、PowerShell、elvish）",
     "cli.cmd.man.about": "`limnium` と全サブコマンド、および `limniumd` の roff man ページをディレクトリに生成（`limnium.1`、`limnium-<cmd>.1`、`limniumd.1`）",
+    "cli.cmd.alerts.about": "アラート: デッドマンスイッチのハートビートとテストアラート (#211)。Webhook は `limnium notify` で設定します",
     "cli.cmd.ai.about": "オプトインの AI アシスタント: OpenAI 互換のモデルエンドポイントによる読み取り専用の Q&A、重複レビュー、フォルダー整理プラン（助言のみ）"
   }
 }

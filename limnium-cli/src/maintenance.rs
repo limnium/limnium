@@ -986,6 +986,21 @@ fn scrub_action(
         report.verified,
         report.plaintext_bytes
     );
+    if failed > 0 && !options.dry_run {
+        alerts.push(
+            AlertEvent::new(
+                AlertKind::VerifyFailure,
+                format!(
+                    "Scrub verified {failed} failing drop(s) out of {}",
+                    report.verified
+                ),
+            )
+            .with_detail("phase", "scrub")
+            .with_detail("failed", failed as u64)
+            .with_detail("verified", report.verified as u64)
+            .with_detail("mode", report.mode.clone()),
+        );
+    }
     if failed > 0 {
         if policy.alerting.on_scrub_failure || policy.alerting.on_anomaly {
             alerts.push(

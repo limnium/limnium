@@ -92,8 +92,9 @@ config in the wizard (it reads `daemon.json` / key state directly).
 
 `limnium-core/src/notify.rs` defines `AlertKind`:
 `snapshot_success`, `snapshot_failure`, `at_risk`, `low_space`,
-`audit_anomaly`, `duplicates_found`, and `test` (the app's native
-notifications match kinds by wire name).
+`audit_anomaly`, `duplicates_found`, `verify_failure`, `por_failure`,
+`anchor_rollback`, `hold_change`, `waiting_for_media`, and `test` (the
+app's native notifications match kinds by wire name).
 
 * **snapshot_success / snapshot_failure** — raised by the daemon's
   per-source snapshot run (`run_source_snapshot_with`). Cancellation is
@@ -119,6 +120,21 @@ notifications match kinds by wire name).
   `new_clusters`, per-kind new counts, total cluster/scan counts, exact
   `bytes_reclaimable`, `similar_potential_bytes`, and capped new
   cluster keys; never file paths. See `docs/space-duplicates.md`.
+* **verify_failure** (#211) — a non-dry-run policy scrub that finds
+  failing drops raises it alongside the `audit_anomaly` alert.
+* **por_failure** (#211) — reserved for the proof-of-retrievability
+  checks surfaced with the LimniFS 0.4 engine (#201); parse/format
+  support is present now.
+* **anchor_rollback** (#211) — `limnium anchor verify` records it (and
+  fans it out) when the signed catalog anchor does not verify: rollback,
+  modification, tampered signature, or untrusted signer. The `anchor`
+  field of the verify output carries the delivery outcome.
+* **hold_change** (#211) — `limnium hold add` / `limnium hold remove`
+  raise it (with `action` and `seqs` details) after the change commits;
+  `--dry-run` raises nothing. The `alert` field of the output carries
+  the delivery outcome.
+* **waiting_for_media** (#211) — reserved for the air-gap export flow
+  (#209) when its marked removable volume is absent.
 * **test** — sent explicitly by the Send Test Alert button /
   `limnium notify --test`; never recorded in the alert center and
   delivered to every enabled webhook regardless of event filters.
@@ -130,11 +146,21 @@ redacted `alert` telemetry line in `limniumd.log`.
 ### Webhooks
 
 * Config lives in `daemon.json` under `notifications.webhooks`
-  (`url`, `events` — empty means all events — and `enabled`). Empty by
-  default: an air-gapped vault sends **nothing** over the network.
-* Each webhook receives a deterministic JSON POST:
-  `{schema: 1, event, title, message, timestamp_ms, source: "limnium",
-  app_version, details}`.
+  (`url`, `events` — empty means all events —, `enabled`, and `format`).
+  Empty by default: an air-gapped vault sends **nothing** over the
+  network.
+* `format` (#211) selects the POST body, set with
+  `limnium notify --webhook URL --format <generic|slack|teams|discord>`
+  (absent = `generic`, the default):
+  - `generic` — the Limnium JSON document
+    `{schema: 1, event, title, message, timestamp_ms, source: "limnium",
+    app_version, details}`.
+  - `slack` — a Slack incoming-webhook payload: `text` fallback plus
+    Block Kit blocks (header title, mrkdwn message, context line).
+  - `teams` — a Microsoft Teams `MessageCard` (theme colour by
+    severity, facts for event/source/time).
+  - `discord` — one rich embed (title, description, severity colour,
+    ISO 8601 timestamp, footer with event and app version).
 * Transport is the existing HTTP/1.1 client (`limnium_core::http`) —
   both `http://` and `https://` webhook URLs are accepted. HTTPS uses
   the in-process pure-Rust TLS client (rustls 0.23 + the RustCrypto
@@ -153,6 +179,41 @@ redacted `alert` telemetry line in `limniumd.log`.
   slow endpoint never stalls the RPO schedule; the CLI/IPC test path
   is synchronous and returns per-webhook outcomes (`ok`, HTTP status,
   redacted error).
+
+### Dead-man's-switch heartbeats (#211)
+
+A backup that silently stops running is the failure mode a monitor
+catches. The daemon pings a configured heartbeat URL around every
+scheduled snapshot cycle (`run_source_snapshot_with`): **start** when the
+cycle begins, **success** after the snapshot commits, **failure** when it
+errors (cancellation sends nothing). A missed ping is the monitor's
+alarm — Limnium sends nothing when no heartbeat is configured.
+
+* Config lives in `daemon.json` under `notifications.heartbeat` (`url`,
+  `style`, `enabled`), edited with
+  `limnium alerts heartbeat --url <URL> [--style hc|kuma|json]`;
+  `--clear` removes it and `--test [--on start|success|failure]` sends
+  one ping now (against `--url` when given, else the saved heartbeat,
+  never changing the config).
+* Styles:
+  - `hc` (default) — healthchecks.io-style ping URLs: POST `<url>/start`,
+    `<url>` (success), `<url>/fail`, with a plain-text body
+    (`limnium success: …`). Works with healthchecks.io and self-hosted
+    equivalents.
+  - `kuma` — Uptime Kuma push URLs: the success ping appends
+    `status=up`, the failure ping `status=down`, plus `msg=` (URL
+    encoded) and `ping=0`; `start` sends nothing (Kuma has no start
+    state) and `--test --on start` errors with a clear message.
+  - `json` — POSTs `{schema, event, phase, message, timestamp_ms,
+    source, app_version}` to the URL as-is for any custom receiver.
+* Heartbeat URLs routinely embed tokens, so every label/error/telemetry
+  path uses `redact_webhook_url` and messages pass `redact_text`, exactly
+  like webhook URLs. Delivery runs on a background thread
+  (`limnium-heartbeat`) so a slow monitor never stalls the RPO schedule;
+  failures log a redacted `heartbeat-error` telemetry line.
+* `limnium alerts list` shows webhooks, the redacted heartbeat (style,
+  enabled), and recent alerts. `limnium alerts test [--event KIND]`
+  sends a test alert through the webhooks without recording it.
 
 ### Native macOS notifications (delivered)
 
