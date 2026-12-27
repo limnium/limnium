@@ -475,6 +475,34 @@ removes it; vaults and keys under `~/.limnium` are never touched.
 (There is no separate `limnium service install` command — the service
 actions live under `limnium daemon install|status|uninstall`.)
 
+### Shell completions and man pages (#213)
+
+`limnium completions --shell <bash|zsh|fish|powershell|elvish>` prints a
+completion script for both `limnium` and `limniumd` (default: bash), and
+`limnium man --out <dir>` renders roff pages from the same clap tree:
+`limnium.1`, one page per subcommand (`limnium-backup.1`,
+`limnium-key-add.1`, …), and `limniumd.1`. Both are generated from the
+binary itself, so they never drift from `--help`.
+
+- The Linux tarball ships them under `share/man/man1/`,
+  `share/bash-completion/completions/limnium`,
+  `share/zsh/site-functions/_limnium`, and
+  `share/fish/vendor_completions.d/limnium.fish`; the `.deb` installs the
+  same files under `/usr/share` (zsh from `vendor-completions/`), and the
+  `.rpm` spec installs them under `/usr/share` as well.
+- The Homebrew formula installs the three completions with
+  `generate_completions_from_executable` and the man pages with
+  `man1.install`.
+- `scripts/package-linux.sh --skip-build` runs the staged binary to render
+  them; when the binary cannot run on the packaging host (a foreign
+  `--bin-dir`) the script prints a warning and ships without them.
+
+```sh
+limnium completions --shell zsh > ~/.local/share/zsh/site-functions/_limnium
+limnium man --out ~/.local/share/man/man1
+man limnium
+```
+
 ### Linux AppImage (`scripts/package-linux-appimage.sh`)
 
 ```sh
@@ -604,6 +632,34 @@ The Windows README (`packaging/windows/README.md.in`) documents:
   also needs the tray enabled); graceful error otherwise. The app binary
   is a console-subsystem executable, so the headless `--self-test` /
   `--help` smoke flags print to stdout.
+
+### Third-party package manifests (Nix, Flatpak, Scoop, Chocolatey, winget)
+
+`packaging/` carries the remaining distribution entries (#213). Only our
+own Scoop bucket is ours to publish to; **every other destination is a
+third-party repository and the submission is an owner action** (law 3):
+copy the rendered file into a PR against that repository yourself.
+
+| Template | Destination | Who publishes |
+|---|---|---|
+| `flake.nix` (repository root) | `nix build .` / `nix run .` | anyone; no submission needed |
+| `packaging/flatpak/org.limnium.Limnium.yml` | Flathub (`flathub/org.limnium.Limnium`) | owner (draft: the module builds with network; a Flathub revision vendors the cargo sources with `flatpak-cargo-generator` and sets the release tag) |
+| `packaging/scoop/limnium.json` | `limnium/scoop-bucket` (our repository) | us — commit the rendered manifest |
+| `packaging/chocolatey/limnium.nuspec` + `tools/` | community.chocolatey.org | owner (`choco pack`, `choco push`) |
+| `packaging/winget/*.yaml` | `microsoft/winget-pkgs` | owner (`manifests/l/limnium/limnium/<version>/`; the installer manifest also needs the MSI `ProductCode`) |
+
+The templates carry `__VERSION__`, `__SHA256__`, and (winget) `__PRODUCT_CODE__`
+placeholders. `scripts/update-distribution-manifests.py` fills them from the
+release artifacts; the Windows release job runs it and attaches
+`limnium-<version>-distribution-manifests.zip` (listing the submission steps
+in its README) to the release, checksummed in `SHA256SUMS-windows`.
+
+```sh
+scripts/update-distribution-manifests.py --version X.Y.Z \
+    --zip dist/limnium-X.Y.Z-x86_64-windows.zip \
+    --msi dist/limnium-X.Y.Z-x86_64.msi \
+    --output-dir dist/distribution-manifests
+```
 
 ### Release workflow integration
 

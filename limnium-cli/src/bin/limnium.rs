@@ -1551,6 +1551,18 @@ enum OrganizeAction {
     },
 }
 
+/// Shell targets for `limnium completions` (#213). A local enum keeps the
+/// CLI independent of `clap_complete`'s own feature flags.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    #[value(name = "powershell")]
+    PowerShell,
+    Elvish,
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
@@ -2296,6 +2308,21 @@ enum Cmd {
         #[arg(long)]
         webhook: Option<String>,
     },
+    /// Print a shell completion script for `limnium` and `limniumd`
+    /// (bash, zsh, fish, PowerShell, elvish).
+    Completions {
+        /// Shell to generate completions for.
+        #[arg(long, value_enum, default_value_t = CompletionShell::Bash)]
+        shell: CompletionShell,
+    },
+    /// Render roff man pages for `limnium` and every subcommand plus
+    /// `limniumd` into a directory (`limnium.1`, `limnium-<cmd>.1`,
+    /// `limniumd.1`).
+    Man {
+        /// Output directory for the man pages (created when missing).
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Clone, Subcommand)]
@@ -2649,6 +2676,15 @@ fn run_cli() -> ExitCode {
     // `cat` writes raw bytes to stdout: bypass the JSON/human printers.
     if let Cmd::Cat { seq, path } = &cli.cmd {
         return run_cat(&vault_dir, *seq, path, identity.as_deref(), cli.daemon);
+    }
+
+    // `completions` and `man` print generated shell scripts / roff pages and
+    // never touch a vault: like `cat`, they bypass the daemon/JSON printers.
+    if let Cmd::Completions { shell } = &cli.cmd {
+        return completions_cmd(*shell);
+    }
+    if let Cmd::Man { out } = &cli.cmd {
+        return man_cmd(out);
     }
 
     let cmd_kind = cmd_kind(&cli.cmd);
@@ -4097,6 +4133,10 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             rpo.as_deref(),
             webhook.as_deref(),
         ),
+        // Handled in `run_cli` before any vault/daemon dispatch.
+        Cmd::Completions { .. } | Cmd::Man { .. } => Err(limnium_core::VaultError::InvalidInput(
+            "completions and man are handled before vault dispatch".to_string(),
+        )),
     }
 }
 
@@ -13170,7 +13210,90 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Target { .. } => "target",
         Cmd::Secret { .. } => "secret",
         Cmd::Setup { .. } => "setup",
+        Cmd::Completions { .. } => "completions",
+        Cmd::Man { .. } => "man",
     }
+}
+
+fn completion_shell(shell: CompletionShell) -> clap_complete::Shell {
+    match shell {
+        CompletionShell::Bash => clap_complete::Shell::Bash,
+        CompletionShell::Zsh => clap_complete::Shell::Zsh,
+        CompletionShell::Fish => clap_complete::Shell::Fish,
+        CompletionShell::PowerShell => clap_complete::Shell::PowerShell,
+        CompletionShell::Elvish => clap_complete::Shell::Elvish,
+    }
+}
+
+fn completions_cmd(shell: CompletionShell) -> ExitCode {
+    let target = completion_shell(shell);
+    let mut scripts = Vec::new();
+    let mut cli = Cli::command();
+    clap_complete::generate(target, &mut cli, "limnium", &mut scripts);
+    let mut daemon = <limnium_cli::daemon::CliArgs as CommandFactory>::command();
+    clap_complete::generate(target, &mut daemon, "limniumd", &mut scripts);
+    let mut out = std::io::stdout().lock();
+    // A closed pipe (`limnium completions bash | head`) is not an error.
+    match out.write_all(&scripts).and_then(|()| out.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{}", error_line(&format!("cannot write completions: {e}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn render_man_tree(command: &clap::Command, page_name: &str, out: &Path) -> std::io::Result<usize> {
+    let mut buf = Vec::new();
+    let page_cmd = command.clone().name(page_name.to_string());
+    clap_mangen::Man::new(page_cmd)
+        .title(page_name.to_string())
+        .render(&mut buf)?;
+    std::fs::write(out.join(format!("{page_name}.1")), &buf)?;
+    let mut pages = 1;
+    for sub in command.get_subcommands() {
+        let name = format!("{page_name}-{}", sub.get_name());
+        pages += render_man_tree(sub, &name, out)?;
+    }
+    Ok(pages)
+}
+
+fn man_cmd(out: &Path) -> ExitCode {
+    if let Err(error) = std::fs::create_dir_all(out) {
+        eprintln!(
+            "{}",
+            error_line(&format!("cannot create {}: {error}", out.display()))
+        );
+        return ExitCode::FAILURE;
+    }
+    let cli_pages = match render_man_tree(&Cli::command(), "limnium", out) {
+        Ok(n) => n,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                error_line(&format!("cannot write man pages: {error}"))
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let daemon_cmd = <limnium_cli::daemon::CliArgs as CommandFactory>::command();
+    let daemon_pages = match render_man_tree(&daemon_cmd, "limniumd", out) {
+        Ok(n) => n,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                error_line(&format!("cannot write man pages: {error}"))
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    eprintln!(
+        "wrote {} man page(s) to {}",
+        cli_pages + daemon_pages,
+        out.display()
+    );
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]

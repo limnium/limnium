@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Chocolatey package template for Limnium (#213). `__VERSION__` and
+     `__SHA256__` are filled per release; publication to the community
+     repository is owner-gated (docs/release.md). -->
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>limnium</id>
+    <version>__VERSION__</version>
+    <packageSourceUrl>https://github.com/limnium/limnium/tree/main/packaging/chocolatey</packageSourceUrl>
+    <owners>Limnium</owners>
+    <title>Limnium</title>
+    <authors>The Limnium Authors</authors>
+    <projectUrl>https://limnium.org/</projectUrl>
+    <licenseUrl>https://github.com/limnium/limnium/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <projectSourceUrl>https://github.com/limnium/limnium</projectSourceUrl>
+    <docsUrl>https://www.limnium.org/docs/</docsUrl>
+    <bugTrackerUrl>https://github.com/limnium/limnium/issues</bugTrackerUrl>
+    <tags>backup deduplication snapshot restore cli</tags>
+    <summary>Backup and multi-tier access — CLI, daemon, and desktop app</summary>
+    <description>Limnium is a backup and multi-tier access system with content-addressed deduplication, verified integrity, client-side encryption, and random-access restore. The package installs the limnium CLI, the limniumd daemon (Windows service support), and the GPUI desktop app through the release MSI.</description>
+    <releaseNotes>https://github.com/limnium/limnium/releases/tag/v__VERSION__</releaseNotes>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

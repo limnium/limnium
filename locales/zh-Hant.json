@@ -226,6 +226,8 @@
     "cli.cmd.target.about": "Guided network / Time-Capsule-class target pairing (#93): local mounted volumes (registered as `local-dir` provider endpoints) and `limnium serve` endpoints (credential references only)",
     "cli.cmd.secret.about": "儲存、解析或刪除作業系統鑰匙圈憑證項目（`keychain:SERVICE/ACCOUNT`）",
     "cli.cmd.setup.about": "Local-only \"set and forget\" onboarding preset (#93): initialize a vault, add common sources, set RPO/retention defaults, and configure health notification hooks",
+    "cli.cmd.completions.about": "輸出 `limnium` 與 `limniumd` 的 shell 補全腳本（bash、zsh、fish、PowerShell、elvish）",
+    "cli.cmd.man.about": "將 `limnium` 及其所有子命令與 `limniumd` 的 roff man 手冊頁產生到目錄中（`limnium.1`、`limnium-<cmd>.1`、`limniumd.1`）",
     "cli.cmd.ai.about": "可選 AI 助手：相容 OpenAI 的模型端點，用於唯讀問答、重複項審閱和資料夾整理方案（僅供建議）"
   }
 }

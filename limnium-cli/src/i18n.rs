@@ -890,6 +890,8 @@ pub mod keys {
         "target",
         "secret",
         "setup",
+        "completions",
+        "man",
     ];
 
     /// Catalog key for a top-level command description.

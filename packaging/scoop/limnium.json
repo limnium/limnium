@@ -1,0 +1,33 @@
+{
+  "version": "__VERSION__",
+  "description": "Backup and multi-tier access \u2014 CLI, daemon, and desktop app",
+  "homepage": "https://limnium.org/",
+  "license": "Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/limnium/limnium/releases/download/v__VERSION__/limnium-__VERSION__-x86_64-windows.zip",
+      "hash": "__SHA256__",
+      "extract_dir": "limnium-__VERSION__-x86_64-windows"
+    }
+  },
+  "bin": [
+    "limnium.exe",
+    "limniumd.exe",
+    "limnium-app.exe"
+  ],
+  "checkver": {
+    "github": "https://github.com/limnium/limnium"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/limnium/limnium/releases/download/v$version/limnium-$version-x86_64-windows.zip",
+        "extract_dir": "limnium-$version-x86_64-windows",
+        "hash": {
+          "url": "$baseurl/SHA256SUMS-windows",
+          "regex": "(?m)^([a-fA-F0-9]{64})\\s+limnium-$version-x86_64-windows\\.zip$"
+        }
+      }
+    }
+  }
+}

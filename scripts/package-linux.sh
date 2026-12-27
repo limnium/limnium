@@ -17,6 +17,10 @@
 #   bin/limnium, bin/limniumd, bin/limnium-app (optional)
 #   share/doc/limnium/README.md
 #   share/systemd/user/limniumd.service
+#   share/man/man1/limnium*.1                roff man pages (limnium, every
+#                                             subcommand, limniumd)
+#   share/bash-completion/completions/limnium, share/zsh/site-functions/_limnium,
+#   share/fish/vendor_completions.d/limnium.fish   shell completions
 #   SHA256SUMS                                     (checksums of the files above)
 #
 # Reproducibility: SOURCE_DATE_EPOCH (default: last git commit time),
@@ -244,6 +248,8 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     fi
     echo "    share/doc/limnium/README.md"
     echo "    share/systemd/user/limniumd.service"
+    echo "    share/man/man1/limnium*.1"
+    echo "    share/bash-completion/completions/limnium, share/zsh/site-functions/_limnium, share/fish/vendor_completions.d/limnium.fish"
     echo "    SHA256SUMS"
     if [[ -n "${DEB_NAME}" && "${NO_DEB}" -eq 0 ]]; then
         echo "  ${OUTPUT_DIR}/${DEB_NAME} (when dpkg-deb is available)"
@@ -370,6 +376,32 @@ with open(dest, "w", encoding="utf-8") as fh:
 PY
 chmod 0644 "${STAGE}/share/doc/limnium/README.md"
 
+# ------------------------------------------------------------------
+# Shell completions and roff man pages come from the staged binary's
+# own clap command tree (#213), so they never drift from `--help`.
+# ------------------------------------------------------------------
+SHELL_ASSETS=0
+if "${STAGE}/bin/limnium" --version >/dev/null 2>&1; then
+    mkdir -p "${STAGE}/share/man/man1" \
+        "${STAGE}/share/bash-completion/completions" \
+        "${STAGE}/share/zsh/site-functions" \
+        "${STAGE}/share/fish/vendor_completions.d"
+    "${STAGE}/bin/limnium" completions --shell bash \
+        > "${STAGE}/share/bash-completion/completions/limnium"
+    "${STAGE}/bin/limnium" completions --shell zsh \
+        > "${STAGE}/share/zsh/site-functions/_limnium"
+    "${STAGE}/bin/limnium" completions --shell fish \
+        > "${STAGE}/share/fish/vendor_completions.d/limnium.fish"
+    "${STAGE}/bin/limnium" man --out "${STAGE}/share/man/man1"
+    chmod 0644 "${STAGE}/share/bash-completion/completions/limnium" \
+        "${STAGE}/share/zsh/site-functions/_limnium" \
+        "${STAGE}/share/fish/vendor_completions.d/limnium.fish" \
+        "${STAGE}/share/man/man1/"*.1
+    SHELL_ASSETS=1
+else
+    echo "warning: ${STAGE}/bin/limnium does not run here; skipping shell completions and man pages" >&2
+fi
+
 sha256_of() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | awk '{print $1}'
@@ -440,6 +472,24 @@ if [[ "${NO_DEB}" -eq 0 && -n "${DEB_NAME}" ]] && command -v dpkg-deb >/dev/null
         "${DEB_ROOT}/usr/lib/systemd/user/limniumd.service"
     chmod 0644 "${DEB_ROOT}/usr/share/doc/limnium/README.md" \
         "${DEB_ROOT}/usr/lib/systemd/user/limniumd.service"
+    if [[ "${SHELL_ASSETS}" -eq 1 ]]; then
+        mkdir -p "${DEB_ROOT}/usr/share/man/man1" \
+            "${DEB_ROOT}/usr/share/bash-completion/completions" \
+            "${DEB_ROOT}/usr/share/zsh/vendor-completions" \
+            "${DEB_ROOT}/usr/share/fish/vendor_completions.d"
+        cp "${STAGE}/share/man/man1/"*.1 "${DEB_ROOT}/usr/share/man/man1/"
+        # Debian's zsh loads vendor completions from vendor-completions/.
+        cp "${STAGE}/share/zsh/site-functions/_limnium" \
+            "${DEB_ROOT}/usr/share/zsh/vendor-completions/_limnium"
+        cp "${STAGE}/share/bash-completion/completions/limnium" \
+            "${DEB_ROOT}/usr/share/bash-completion/completions/limnium"
+        cp "${STAGE}/share/fish/vendor_completions.d/limnium.fish" \
+            "${DEB_ROOT}/usr/share/fish/vendor_completions.d/limnium.fish"
+        chmod 0644 "${DEB_ROOT}/usr/share/man/man1/"*.1 \
+            "${DEB_ROOT}/usr/share/zsh/vendor-completions/_limnium" \
+            "${DEB_ROOT}/usr/share/bash-completion/completions/limnium" \
+            "${DEB_ROOT}/usr/share/fish/vendor_completions.d/limnium.fish"
+    fi
     {
         echo "Package: limnium"
         echo "Version: ${VERSION}"
@@ -493,13 +543,38 @@ if [[ "${NO_RPM}" -eq 0 ]] && command -v rpmbuild >/dev/null 2>&1; then
     cp "${STAGE}/share/doc/limnium/README.md" "${RPMBUILD_DIR}/SOURCES/README.md"
     cp "${STAGE}/share/systemd/user/limniumd.service" \
         "${RPMBUILD_DIR}/SOURCES/limniumd.service"
+    if [[ "${SHELL_ASSETS}" -eq 1 ]]; then
+        mkdir -p "${RPMBUILD_DIR}/SOURCES/man"
+        cp "${STAGE}/share/man/man1/"*.1 "${RPMBUILD_DIR}/SOURCES/man/"
+        cp "${STAGE}/share/bash-completion/completions/limnium" "${RPMBUILD_DIR}/SOURCES/limnium.bash"
+        cp "${STAGE}/share/zsh/site-functions/_limnium" "${RPMBUILD_DIR}/SOURCES/limnium.zsh"
+        cp "${STAGE}/share/fish/vendor_completions.d/limnium.fish" "${RPMBUILD_DIR}/SOURCES/limnium.fish"
+    fi
     if python3 - "${SPEC_TEMPLATE}" "${RPMBUILD_DIR}/SPECS/limnium.spec" \
-        "${VERSION}" "${ARCH}" "${APP_INCLUDED}" <<'PY'
+        "${VERSION}" "${ARCH}" "${APP_INCLUDED}" "${SHELL_ASSETS}" <<'PY'
 import sys
 
-template, dest, version, arch, app_flag = sys.argv[1:6]
+template, dest, version, arch, app_flag, shell_flag = sys.argv[1:7]
 text = open(template, encoding="utf-8").read()
 app = app_flag == "1"
+shell_assets = shell_flag == "1"
+shell_install = (
+    "install -d %{buildroot}/usr/share/man/man1\n"
+    "install -m 0644 %{_sourcedir}/man/*.1 %{buildroot}/usr/share/man/man1/\n"
+    "install -D -m 0644 %{_sourcedir}/limnium.bash %{buildroot}/usr/share/bash-completion/completions/limnium\n"
+    "install -D -m 0644 %{_sourcedir}/limnium.zsh %{buildroot}/usr/share/zsh/site-functions/_limnium\n"
+    "install -D -m 0644 %{_sourcedir}/limnium.fish %{buildroot}/usr/share/fish/vendor_completions.d/limnium.fish\n"
+    if shell_assets
+    else ""
+)
+shell_files = (
+    "/usr/share/man/man1/limnium*.1*\n"
+    "/usr/share/bash-completion/completions/limnium\n"
+    "/usr/share/zsh/site-functions/_limnium\n"
+    "/usr/share/fish/vendor_completions.d/limnium.fish\n"
+    if shell_assets
+    else ""
+)
 install = (
     "install -D -m 0755 %{_sourcedir}/limnium-app %{buildroot}/usr/bin/limnium-app\n"
     if app
@@ -508,9 +583,13 @@ install = (
 files = "/usr/bin/limnium-app\n" if app else ""
 text = text.replace("@VERSION@", version).replace("@ARCH@", arch)
 text = text.replace("@APP_INSTALL@\n", install).replace("@APP_FILES@\n", files)
+text = text.replace("@SHELL_INSTALL@\n", shell_install).replace("@SHELL_FILES@\n", shell_files)
 leftover = [
     token
-    for token in ("@VERSION@", "@ARCH@", "@APP_INSTALL@", "@APP_FILES@")
+    for token in (
+        "@VERSION@", "@ARCH@", "@APP_INSTALL@", "@APP_FILES@",
+        "@SHELL_INSTALL@", "@SHELL_FILES@",
+    )
     if token in text
 ]
 if leftover:

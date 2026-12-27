@@ -11,6 +11,10 @@ local Unix-domain socket in the vault directory.
     bin/limniumd                         resident daemon (schedules, snapshots, local IPC)
 @APP_CONTENT@
     share/systemd/user/limniumd.service  sample systemd user unit
+    share/man/man1/limnium*.1              roff man pages (limnium, every subcommand, limniumd)
+    share/bash-completion/completions/limnium
+    share/zsh/site-functions/_limnium
+    share/fish/vendor_completions.d/limnium.fish   shell completions
     share/doc/limnium/README.md          this file
     SHA256SUMS                           checksums for the files above
 
@@ -23,6 +27,17 @@ Unpack into a prefix, for example `/usr/local` or `~/.local`:
     install -Dm0755 bin/limnium  ~/.local/bin/limnium
     install -Dm0755 bin/limniumd ~/.local/bin/limniumd
 @APP_INSTALL@
+
+Shell completions and man pages (optional):
+
+    mkdir -p ~/.local/share/man/man1
+    install -m0644 share/man/man1/*.1 ~/.local/share/man/man1/
+    install -Dm0644 share/bash-completion/completions/limnium \
+        ~/.local/share/bash-completion/completions/limnium
+    install -Dm0644 share/zsh/site-functions/_limnium \
+        ~/.local/share/zsh/site-functions/_limnium
+    install -Dm0644 share/fish/vendor_completions.d/limnium.fish \
+        ~/.local/share/fish/vendor_completions.d/limnium.fish
 
 Install the daemon as a systemd user service:
 
@@ -77,5 +92,6 @@ from the directory containing the downloaded tarball:
 
 Linux artifacts are currently unsigned; integrity comes from the
 SHA-256 checksums and the GitHub Actions build provenance of the release
-workflow. macOS releases are Developer ID signed, notarized, and
-distributed with Sparkle updates.
+workflow. macOS releases are ad-hoc signed until Developer ID and
+notarization secrets are configured; see the release notes for the current
+signing status.

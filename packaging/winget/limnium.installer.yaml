@@ -1,0 +1,24 @@
+# winget installer manifest template (#213). `__VERSION__`, `__SHA256__`,
+# and the MSI ProductCode (`__PRODUCT_CODE__`, read from the release MSI)
+# are filled per release before the owner submits to microsoft/winget-pkgs.
+PackageIdentifier: limnium.limnium
+PackageVersion: __VERSION__
+InstallerLocale: en-US
+InstallerType: wix
+Scope: machine
+InstallModes:
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+ElevationRequirement: elevatesSelf
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/limnium/limnium/releases/download/v__VERSION__/limnium-__VERSION__-x86_64.msi
+    InstallerSha256: __SHA256__
+    ProductCode: __PRODUCT_CODE__
+    AppsAndFeaturesEntries:
+      - DisplayName: Limnium
+        DisplayVersion: __VERSION__
+        Publisher: Limnium
+ManifestType: installer
+ManifestVersion: 1.9.0

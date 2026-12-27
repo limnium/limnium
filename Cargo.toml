@@ -103,6 +103,11 @@ limnifs-core = { version = "0.4", features = ["http", "http-tls", "key-wrap", "s
 limnifs-write = { version = "0.4", features = ["xattr"] }
 limnifs-format = "0.4"
 clap = { version = "4.5", features = ["derive", "string", "env"] }
+# Shell completion scripts and roff man pages generated from the clap
+# command tree (`limnium completions`, `limnium man`); both are MIT/Apache-2.0
+# and depend only on clap + the pure-Rust `roff` crate (#213).
+clap_complete = "4.5"
+clap_mangen = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2"
