@@ -712,6 +712,26 @@ limnium anchor verify --file offsite-anchor.json --json
 
 Details and prerequisites: [`docs/ransomware.md`](docs/ransomware.md).
 
+### Signed compliance report (#210)
+
+`limnium compliance report` gathers the evidence an auditor asks for —
+retention policy, legal holds, verify coverage, the WORM audit chain,
+the catalog anchor, and RPO cadence — into one typed document that names
+the policy it was evaluated against, evaluates it into stable
+`pass` / `warn` / `fail` checks, signs it with the vault's Ed25519
+identity, and renders the same numbers as JSON, Markdown, or (behind the
+`pdf` feature) PDF. `limnium compliance verify` checks the signature and
+recomputes the summary from the live vault, listing every value that
+drifted since the report.
+
+```sh
+limnium compliance report --period 90d --sign --markdown report.md --pdf report.pdf --json
+limnium compliance verify <vault>/compliance-report.json --json   # signature + drift
+```
+
+Control mapping, check semantics, and what the report does not claim:
+[`docs/compliance.md`](docs/compliance.md).
+
 ### Read-only WebDAV snapshot mount and transfer limits (#97)
 
 `limnium serve --webdav` exposes every snapshot and every recorded file

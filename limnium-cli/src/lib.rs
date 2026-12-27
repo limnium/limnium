@@ -2,6 +2,7 @@
 //! the local IPC protocol, the daemon itself, daemon configuration,
 //! and output helpers.
 
+pub mod compliance;
 pub mod config;
 pub mod daemon;
 pub mod diagnostics;

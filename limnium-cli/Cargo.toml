@@ -12,6 +12,9 @@ homepage.workspace = true
 default = []
 # OS event journal for the daemon: FSEvents / inotify / USN via `notify`.
 watch = ["dep:notify"]
+# PDF rendering for `limnium compliance report --pdf` (#210); opt-in so
+# the default build carries no PDF dependency. Pure Rust.
+pdf = ["dep:pdf-writer"]
 # Read-only FUSE snapshot mount (`limnium mount <seq|latest> <mountpoint>`).
 # Opt-in so default air-gapped builds keep their dependency set unchanged;
 # pure Rust (fuse3), no C build dependencies. Linux needs /dev/fuse plus
@@ -33,6 +36,7 @@ clap_mangen.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 notify = { workspace = true, optional = true }
+pdf-writer = { workspace = true, optional = true }
 
 # Unix-only FUSE adapter dependencies; none of these are selected for the
 # default build (all optional behind the `fuse` feature). `async-notify` is

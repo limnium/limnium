@@ -963,6 +963,44 @@ enum AnchorAction {
 }
 
 #[derive(Clone, Debug, Subcommand)]
+enum ComplianceAction {
+    /// Build the report from the vault's evidence and write it as JSON,
+    /// optionally also as Markdown and PDF, signed with the vault's
+    /// Ed25519 identity (`--sign`).
+    Report {
+        /// Reporting period: days (`90`, `90d`), weeks (`12w`), or years
+        /// (`2y`); default 90 days.
+        #[arg(long, default_value = "90d")]
+        period: String,
+        /// Write the JSON report here (default:
+        /// `<vault>/compliance-report.json`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also render the report as Markdown here.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+        /// Also render the report as PDF here (requires a build with the
+        /// `pdf` feature).
+        #[arg(long)]
+        pdf: Option<PathBuf>,
+        /// Sign the report with the Ed25519 signing identity and pin the
+        /// signer in `keys/signers.json`.
+        #[arg(long)]
+        sign: bool,
+        /// Ed25519 signing identity (PKCS#8 PEM); defaults to the vault's
+        /// configured signing key (daemon.json / policy).
+        #[arg(long, env = "LIMNIUM_SIGNING_KEY")]
+        signing_key: Option<PathBuf>,
+    },
+    /// Verify a report's signature and recompute the summary from the
+    /// vault, flagging drift since the report was generated.
+    Verify {
+        /// Report file written by `limnium compliance report`.
+        report: PathBuf,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
 enum DeviceAction {
     /// Inspect a local iOS/iPadOS backup directory (no vault needed).
     Inspect {
@@ -2257,6 +2295,12 @@ enum Cmd {
         #[command(subcommand)]
         action: AnchorAction,
     },
+    /// Signed compliance report: gather retention, integrity, hold, and
+    /// RPO evidence, sign it, verify it, and flag drift (#210)
+    Compliance {
+        #[command(subcommand)]
+        action: ComplianceAction,
+    },
     /// iPhone/iPad device backup: inspect or import a local backup; verify device snapshots (#94).
     Device {
         #[command(subcommand)]
@@ -2820,6 +2864,7 @@ fn run_cli() -> ExitCode {
                 | Cmd::Anomalies(_)
                 | Cmd::Worm { .. }
                 | Cmd::Anchor { .. }
+                | Cmd::Compliance { .. }
                 | Cmd::Device { .. }
                 | Cmd::Photos { .. }
                 | Cmd::Target { .. }
@@ -4115,6 +4160,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Hold { action } => hold_cmd(vault_dir, identity, action.as_ref()),
         Cmd::Worm { action } => worm_cmd(vault_dir, identity, &action),
         Cmd::Anchor { action } => anchor_cmd(vault_dir, &action),
+        Cmd::Compliance { action } => compliance_cmd(vault_dir, &action),
         Cmd::Device { action } => device_cmd(vault_dir, identity, &action),
         Cmd::Photos { action } => photos_cmd(vault_dir, identity, &action),
         Cmd::Recovery { action } => recovery_cmd(vault_dir, action),
@@ -11071,6 +11117,8 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "hold" => print_hold(value),
         "worm" => print_worm(value),
         "anchor-show" | "anchor-sign" | "anchor-verify" => print_anchor(value),
+        "compliance-report" => print_compliance_report(value),
+        "compliance-verify" => print_compliance_verify(value),
         "device-inspect" => print_ios_info(value),
         "device-import" => print_ios_import(value),
         "photos-inspect" => print_photos_info(value),
@@ -12421,6 +12469,135 @@ fn worm_cmd(vault_dir: &Path, identity: Option<&Path>, action: &WormAction) -> C
     }
 }
 
+fn compliance_cmd(vault_dir: &Path, action: &ComplianceAction) -> CmdResult {
+    match action {
+        ComplianceAction::Report {
+            period,
+            out,
+            markdown,
+            pdf,
+            sign,
+            signing_key,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let period_days = limnium_cli::compliance::parse_period_days(period)
+                .map_err(limnium_core::VaultError::InvalidInput)?;
+            let mut report = limnium_cli::compliance::build_report(
+                vault_dir,
+                &limnium_cli::compliance::ReportOptions {
+                    period_days,
+                    now_ms: limnium_core::now_ms(),
+                },
+            )?;
+            if *sign {
+                let key_path = signing_key
+                    .clone()
+                    .or_else(|| vault_signing_key_path(vault_dir))
+                    .ok_or_else(|| {
+                        limnium_core::VaultError::InvalidInput(
+                            "no signing identity: pass --signing-key <PEM> or configure signing_key"
+                                .to_string(),
+                        )
+                    })?;
+                let identity = SigningIdentity::load(&key_path)?;
+                limnium_cli::compliance::sign_report(vault_dir, &mut report, &identity)?;
+            }
+            let out_path = out
+                .clone()
+                .unwrap_or_else(|| vault_dir.join(limnium_cli::compliance::COMPLIANCE_REPORT_FILE));
+            let text = serde_json::to_string_pretty(&report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            limnium_core::vault::atomic_write(&out_path, text.as_bytes())?;
+            if let Some(path) = markdown {
+                limnium_core::vault::atomic_write(
+                    path,
+                    limnium_cli::compliance::render_markdown(&report).as_bytes(),
+                )?;
+            }
+            if let Some(path) = pdf {
+                #[cfg(feature = "pdf")]
+                limnium_core::vault::atomic_write(
+                    path,
+                    &limnium_cli::compliance::render_pdf(&report),
+                )?;
+                #[cfg(not(feature = "pdf"))]
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "--pdf requires a build with the `pdf` feature".to_string(),
+                ));
+            }
+            let mut value = serde_json::to_value(&report)?;
+            value["out"] = serde_json::Value::String(out_path.to_string_lossy().to_string());
+            if let Some(path) = markdown {
+                value["markdown"] = serde_json::Value::String(path.to_string_lossy().to_string());
+            }
+            if let Some(path) = pdf {
+                value["pdf"] = serde_json::Value::String(path.to_string_lossy().to_string());
+            }
+            Ok(value)
+        }
+        ComplianceAction::Verify { report } => {
+            ensure_vault_dir(vault_dir)?;
+            let bytes = std::fs::read(report)?;
+            let parsed: limnium_cli::compliance::ComplianceReport = serde_json::from_slice(&bytes)
+                .map_err(|e| {
+                    limnium_core::VaultError::Corrupt(format!("compliance report: {e}"))
+                })?;
+            let verification = limnium_cli::compliance::verify_report(vault_dir, &parsed)?;
+            let mut value = serde_json::to_value(verification)?;
+            value["report"] = serde_json::Value::String(report.to_string_lossy().to_string());
+            Ok(value)
+        }
+    }
+}
+
+fn print_compliance_report(value: &serde_json::Value) {
+    println!(
+        "compliance report: {} · {} check(s) · period {} day(s) · signed {}",
+        value["overall"].as_str().unwrap_or("?").to_uppercase(),
+        value["checks"].as_array().map_or(0, Vec::len),
+        value["period_days"],
+        if value["signature"].is_string() {
+            "yes"
+        } else {
+            "no"
+        },
+    );
+    println!("  written to {}", value["out"].as_str().unwrap_or("?"));
+    for check in value["checks"].as_array().into_iter().flatten() {
+        println!(
+            "  {}  {} — {}",
+            check["status"].as_str().unwrap_or("?").to_uppercase(),
+            check["id"].as_str().unwrap_or("?"),
+            check["detail"].as_str().unwrap_or("")
+        );
+    }
+}
+
+fn print_compliance_verify(value: &serde_json::Value) {
+    println!(
+        "compliance verify: {} · signature_valid={} · signer {} · report {} · now {}",
+        if value["ok"].as_bool().unwrap_or(false) {
+            "ok"
+        } else {
+            "FAILED"
+        },
+        value["signature_valid"],
+        value["signer"].as_str().unwrap_or("none"),
+        value["report_overall"].as_str().unwrap_or("?"),
+        value["current_overall"].as_str().unwrap_or("?"),
+    );
+    let drift = value["drift"].as_array().map_or(0, Vec::len);
+    if drift == 0 {
+        println!("  no drift since the report");
+    }
+    for entry in value["drift"].as_array().into_iter().flatten() {
+        println!("  drift: {}", entry.as_str().unwrap_or("?"));
+    }
+    for error in value["errors"].as_array().into_iter().flatten() {
+        println!("  ! {}", error.as_str().unwrap_or("?"));
+    }
+}
+
 fn anchor_cmd(vault_dir: &Path, action: &AnchorAction) -> CmdResult {
     ensure_vault_dir(vault_dir)?;
     match action {
@@ -13195,6 +13372,10 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             AnchorAction::Show => "anchor-show",
             AnchorAction::Sign { .. } => "anchor-sign",
             AnchorAction::Verify { .. } => "anchor-verify",
+        },
+        Cmd::Compliance { action } => match action {
+            ComplianceAction::Report { .. } => "compliance-report",
+            ComplianceAction::Verify { .. } => "compliance-verify",
         },
         Cmd::Device { action } => match action {
             DeviceAction::Inspect { .. } => "device-inspect",

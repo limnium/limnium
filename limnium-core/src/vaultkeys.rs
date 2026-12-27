@@ -153,6 +153,13 @@ fn corrupt(message: impl Into<String>) -> VaultError {
     VaultError::Corrupt(format!("key: {}", message.into()))
 }
 
+/// BLAKE3 digest of `bytes` as lowercase hex — the same digest family
+/// the catalog anchor and manifest signatures cover.
+#[must_use]
+pub fn blake3_hex(bytes: &[u8]) -> String {
+    hex_encode(&limnifs_core::hash_section(bytes))
+}
+
 /// Hex-encode bytes (lowercase).
 pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

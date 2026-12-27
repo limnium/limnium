@@ -220,6 +220,7 @@
     "cli.cmd.hold.about": "Rechtliche Aufbewahrungen auf Snapshots verwalten (`daemon.json` `retention.hold`)",
     "cli.cmd.worm.about": "WORM-/Object-Lock-Prüfung und signierte Audit-Chain-Verifikation (#115)",
     "cli.cmd.anchor.about": "Signierter Katalog-Anker: Katalogkopf anzeigen, signieren oder verifizieren (Rollback-Erkennung für `catalog.json`)",
+    "cli.cmd.compliance.about": "Signierter Compliance-Bericht: Bewahrungs-, Integritäts-, Halte- und RPO-Nachweise sammeln, signieren, prüfen und Abweichungen markieren (#210)",
     "cli.cmd.device.about": "iPhone/iPad-Gerätesicherung: lokale Sicherung prüfen oder importieren; Geräte-Snapshots verifizieren (#94)",
     "cli.cmd.photos.about": "Fotos-Mediathek (`.photoslibrary`) prüfen, als Snapshot sichern und exportieren (#94)",
     "cli.cmd.recovery.about": "Bootable recovery orchestration (#93): recovery plan, self-contained recovery kit (binaries, runbook, checksums, restore scripts), kit verification, and the explicit macOS APFS local-snapshot hook",

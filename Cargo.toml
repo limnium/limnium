@@ -108,6 +108,10 @@ clap = { version = "4.5", features = ["derive", "string", "env"] }
 # and depend only on clap + the pure-Rust `roff` crate (#213).
 clap_complete = "4.5"
 clap_mangen = "0.2"
+# Compliance-report PDF rendering behind the CLI's opt-in `pdf` feature
+# (#210): a pure-Rust, dependency-light PDF writer (MIT OR Apache-2.0).
+# Pinned to 0.15: 0.16 declares rust-version 1.88, above the 1.85 MSRV.
+pdf-writer = { version = "0.15", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2"
