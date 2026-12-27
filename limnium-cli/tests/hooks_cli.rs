@@ -61,7 +61,9 @@ fn marker_lines(marker: &Path) -> Vec<String> {
 }
 
 fn append(marker: &Path, text: &str) -> String {
-    format!("echo {text} >> '{}'", marker.display())
+    // Double quotes + no space before `>>`: valid in both sh and cmd /C,
+    // and cmd preserves pre-redirect spacing in the echoed text.
+    format!("echo {text}>>\"{}\"", marker.display())
 }
 
 fn snapshot_count(vault: &Path) -> usize {

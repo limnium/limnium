@@ -414,6 +414,7 @@ fn hook_environment(env: &HookEnv, phase: HookPhase) -> BTreeMap<String, String>
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn env() -> HookEnv {
         HookEnv {
             source_path: "/tmp/src".to_string(),
