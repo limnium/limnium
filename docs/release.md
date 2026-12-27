@@ -284,8 +284,12 @@ shasum -a 256 -c SHA256SUMS
      DMG, Linux/Windows archives, checksum files, and
      `sbom.cyclonedx.json`;
    - `scripts/reproduce-release.sh vX.Y.Z` for a reproducible-build
-     comparison where feasible.
-6. Update the site / Homebrew templates / appcast as described below.
+     comparison where feasible, and `gh workflow run reproducibility.yml
+     -f version=X.Y.Z` for the independent two-build report (#197).
+6. Capture the release's vault format fixture (#217): `scripts/format-fixture.sh
+   X.Y.Z` from the tagged tree, add its row to `docs/format-support.md`,
+   and open a PR — every later build must keep restoring it.
+7. Update the site / Homebrew templates / appcast as described below.
 
 ### PR dry-run (`.github/workflows/release-dry-run.yml`)
 

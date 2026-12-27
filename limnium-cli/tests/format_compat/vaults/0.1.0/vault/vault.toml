@@ -1,0 +1,14 @@
+# Limnium vault configuration (sparse container, #4).
+# Written by `limnium init`; edit and re-run any command to validate.
+[vault]
+# Target byte size of one band (one slab per band by default).
+band_target_bytes = 62914560
+# Locator class: "local" (only class implemented today).
+locator_class = "local"
+# Config profile: "none" (the only accepted value today; vault encryption keys are managed separately by `limnium key`).
+encryption_profile = "none"
+
+[tiers]
+# Age horizons (days) for hot -> warm -> cold transitions.
+hot_days = 7
+warm_days = 30

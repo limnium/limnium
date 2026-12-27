@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "version": "0.1.0",
+  "captured_with": {
+    "limnium": "0.1.0",
+    "limnifs_core": "0.4.0"
+  },
+  "source": "scripts/format-fixture.sh (deterministic; see docs/format-support.md)",
+  "expected_sha256": {
+    "README.md": "83d167621ce2817c09880f2b1225e7ebf446eca6c44bfadee41205ebc42af359",
+    "data/pseudo-random-128k.bin": "cf4226b6f9c1aa558741b7f57d4a62e873b9ab7090c15729f78233106511ea44",
+    "docs/notes.txt": "e9024f1a07d29d52ad3aa5e1a18e94db1f3a9fd32b89e39d47c472cd99071e13"
+  },
+  "vault_files": [
+    "catalog.json",
+    "coverage.json",
+    "health.json",
+    "hydration/index.json",
+    "slab-0-b072f0e6.bin",
+    "snapshots/00000001-f1a63755604b387f306ad0e83559988e3a706ca723afde0f83b155befe221cfa.lim",
+    "vault.idx",
+    "vault.toml",
+    "vault.wal",
+    "verified.json"
+  ]
+}

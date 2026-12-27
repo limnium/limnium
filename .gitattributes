@@ -1,0 +1,4 @@
+# Format-compatibility fixture vaults and expected source trees (#217) are
+# compared byte-for-byte by limnium-cli/tests/format_compat.rs: Git must
+# never rewrite their line endings on checkout (Windows autocrlf).
+limnium-cli/tests/format_compat/** -text
