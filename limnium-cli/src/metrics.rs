@@ -478,7 +478,7 @@ mod tests {
         assert_eq!(ok.body, "limnium_up 1\n");
         let head = handle_request("HEAD /metrics HTTP/1.1\r\n\r\n", None, "limnium_up 1\n");
         assert_eq!(head.status, 200);
-        assert!(head.body.is_empty());
+        assert_eq!(head.body.len(), 0);
         assert_eq!(
             handle_request("GET /other HTTP/1.1\r\n\r\n", None, "").status,
             404
