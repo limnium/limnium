@@ -1,0 +1,214 @@
+name: reproducibility
+
+# Reproducible-build verification (#197): rebuild a tagged release's Linux
+# tarball and Windows zip twice — two independent jobs on fresh runners,
+# no Cargo cache — and compare SHA-256 per artifact. The report
+# (`reproducibility.json` + REPRODUCIBILITY.md) is attached to the release
+# as `limnium-<version>-reproducibility.zip`; any mismatch fails the run
+# so drift is caught before it reaches users.
+#
+# What is compared: the artifacts the release ships byte-for-byte —
+# `limnium-<version>-<arch>-linux.tar.gz` and
+# `limnium-<version>-x86_64-windows.zip` (the deterministic archives with
+# SOURCE_DATE_EPOCH / fixed zip timestamps). Not compared, by design:
+# `.deb`/`.rpm`/`.AppImage` (dpkg-deb, rpmbuild, appimagetool embed
+# build-host timestamps), the WiX MSI, and the macOS DMG (codesign and
+# UDIF timestamps; see docs/release.md "Reproducible builds" for the
+# Mach-O payload comparison that covers it).
+#
+# Every action is pinned to a commit SHA; the toolchain matches the
+# release pin (Rust 1.100.1) and the packaging scripts are the tagged
+# tree's own, so the build inputs are exactly the release's.
+#
+# Triggers:
+#   * workflow_dispatch with `version` (x.y.z, optional leading v) — the
+#     tag must already exist (the owner creates tags; this workflow never
+#     creates or pushes tags).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Released version to rebuild (x.y.z or vX.Y.Z; the tag must exist)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reproducibility-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve release version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Validate the version and the existing tag
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION#v}"
+          if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version '${INPUT_VERSION}' is not x.y.z SemVer"; exit 1
+          fi
+          tag="v${version}"
+          if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+            echo "::error::tag ${tag} does not exist; this workflow never creates tags"; exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.platform }} (${{ matrix.run }})
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux, windows]
+        run: [a, b]
+    runs-on: ${{ matrix.platform == 'linux' && 'ubuntu-22.04' || 'windows-latest' }}
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
+
+      # No Cargo cache on purpose: both builds start from an empty target
+      # directory so a cached artifact can never mask a difference.
+
+      - name: Install Linux build dependencies (GPUI 0.2.2)
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libfreetype6-dev libfontconfig1-dev \
+            libxkbcommon0 libxkbcommon-x11-0 libxcb1 libfreetype6 \
+            libfontconfig1 libwayland-client0 libwayland-cursor0 \
+            libvulkan1
+
+      - name: Build and package Linux (CLI, daemon, app)
+        if: matrix.platform == 'linux'
+        run: |
+          set -euo pipefail
+          ./scripts/package-linux.sh --with-app --output dist --version "${VERSION}" \
+            --no-deb --no-rpm --checksums-name SHA256SUMS-linux
+          # Only the deterministic tarball is compared; drop the rest so the
+          # report cannot pick up a non-reproducible by-product.
+          mkdir -p compare
+          cp dist/limnium-"${VERSION}"-*-linux.tar.gz compare/
+
+      - name: Build and package Windows (CLI, daemon, app)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          ./scripts/package-windows.ps1 -Version $env:VERSION -OutputDir dist -ChecksumsName SHA256SUMS-windows -WithApp
+          New-Item -ItemType Directory -Force -Path compare | Out-Null
+          Copy-Item "dist/limnium-$env:VERSION-x86_64-windows.zip" compare/
+
+      - name: Record the toolchain
+        shell: bash
+        run: |
+          rustc --version --verbose > compare/rustc-version.txt
+          cargo --version >> compare/rustc-version.txt
+          cat compare/rustc-version.txt
+
+      - name: Upload built artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-${{ matrix.platform }}-${{ matrix.run }}
+          path: compare/*
+          if-no-files-found: error
+          retention-days: 14
+
+  compare:
+    name: Compare independent rebuilds
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      # The report script comes from this workflow's own commit (older
+      # release tags predate it); only the build jobs check out the tag.
+      - name: Checkout (for the report script)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download the four independent builds
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: build-*
+          path: builds
+          merge-multiple: false
+
+      - name: Compare and write the report
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          status=0
+          # Each invocation merges its platform into report/reproducibility.json
+          # and regenerates REPRODUCIBILITY.md; a non-zero exit marks a mismatch.
+          for platform in linux windows; do
+            python3 scripts/reproducibility-report.py \
+              --platform "${platform}" --version "${VERSION}" --tag "${RELEASE_TAG}" \
+              --a "builds/build-${platform}-a" --b "builds/build-${platform}-b" \
+              --out report || status=1
+          done
+          cat report/REPRODUCIBILITY.md
+          exit "${status}"
+
+      - name: Package the report
+        if: always()
+        run: |
+          set -euo pipefail
+          test -f report/reproducibility.json
+          ( cd report && zip -q -X -r "../limnium-${VERSION}-reproducibility.zip" . )
+          ls -l "limnium-${VERSION}-reproducibility.zip"
+
+      - name: Attach the report to the release
+        if: always()
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "limnium-${VERSION}-reproducibility.zip" \
+              --repo "${GITHUB_REPOSITORY}" --clobber
+            echo "::notice::attached limnium-${VERSION}-reproducibility.zip to ${RELEASE_TAG}"
+          else
+            echo "::warning::no GitHub release for ${RELEASE_TAG}; the report stays a workflow artifact"
+          fi
+
+      - name: Upload the report as a workflow artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reproducibility-report
+          path: |
+            report/reproducibility.json
+            report/REPRODUCIBILITY.md
+            limnium-*-reproducibility.zip
+          if-no-files-found: warn
+          retention-days: 30

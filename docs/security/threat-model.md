@@ -741,7 +741,11 @@ release pipeline must produce signed releases and an SBOM.
 - [ ] Release tags are signed (owner-side signed tag / verified tag
       protection).
 - [ ] Reproducible-build verification (independent rebuild hash
-      comparison) recorded per release where feasible.
+      comparison) recorded per release where feasible. Automated by
+      `.github/workflows/reproducibility.yml` (#197: four fresh rebuilds
+      of an existing tag, `reproducibility.json`/`REPRODUCIBILITY.md`,
+      mismatch fails the run); tick this with a link once a tagged run
+      has produced a matching report.
 - [x] `cargo-deny` advisory + license scan run on the release commit;
       ignored-advisory list re-derived (currently GPUI-pin-only), not
       extended.

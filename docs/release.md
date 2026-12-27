@@ -851,6 +851,39 @@ for comparison.
 - Sparkle's `edSignature` in `appcast.xml` is computed over the published
   DMG, so reproducing a build does not reproduce the appcast signature.
 
+### Reproducible-build verification workflow (#197)
+
+`.github/workflows/reproducibility.yml` proves the deterministic
+artifacts reproduce, independently of anyone's laptop:
+
+```sh
+gh workflow run reproducibility.yml -f version=X.Y.Z
+```
+
+- Four fresh jobs rebuild the **existing** tag (`vX.Y.Z` must already
+  exist; the workflow never creates tags) — Linux twice on
+  `ubuntu-22.04`, Windows twice on `windows-latest` — with the release's
+  pinned Rust 1.100.1, the tag's own packaging scripts, and **no Cargo
+  cache**, then run `scripts/package-linux.sh --with-app --no-deb
+  --no-rpm` / `scripts/package-windows.ps1 -WithApp` exactly as the
+  release does.
+- The `compare` job runs `scripts/reproducibility-report.py` per platform
+  against the two builds of `limnium-X.Y.Z-<arch>-linux.tar.gz` and
+  `limnium-X.Y.Z-x86_64-windows.zip`, writes `reproducibility.json` and
+  `REPRODUCIBILITY.md` (artifact name, both SHA-256 values, match,
+  toolchain of each build), and **fails on any mismatch** so drift never
+  reaches users silently.
+- The report is zipped as `limnium-X.Y.Z-reproducibility.zip`, attached to
+  the GitHub release when one exists, and kept as a workflow artifact
+  otherwise.
+- Not compared, by design (documented in the report itself): `.deb`,
+  `.rpm`, `.AppImage`, the WiX MSI, and the macOS DMG — see the known
+  differences above and `scripts/reproduce-release.sh` for the Mach-O
+  payload comparison that covers macOS.
+- `docs/security/threat-model.md` §11 keeps its "reproducible-build
+  verification" checkbox until a tagged run has produced a matching
+  report; tick it with a link to that run.
+
 ## Sparkle 2 auto-updater
 
 Info.plist (from `packaging/macos/Info.plist.in`) already carries:
