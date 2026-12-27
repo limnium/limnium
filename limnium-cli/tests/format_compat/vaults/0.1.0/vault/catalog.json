@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "snapshots": [
+    {
+      "seq": 1,
+      "root": "f1a63755604b387f306ad0e83559988e3a706ca723afde0f83b155befe221cfa",
+      "created_ms": 1798393777094,
+      "tag": "format-fixture-0.1.0",
+      "source": "/private/var/folders/2t/xmdrn2sd2lv2w49dv0zw9_q00000gp/T/limnium-format-fixture.TbQGrm/src",
+      "manifest": "00000001-f1a63755604b387f306ad0e83559988e3a706ca723afde0f83b155befe221cfa.lim",
+      "new_slabs": 1,
+      "new_drops": 2,
+      "logical_bytes": 131119,
+      "regular_files": 3,
+      "duration_ms": 31
+    }
+  ]
+}
