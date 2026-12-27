@@ -19,6 +19,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +33,14 @@ pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 120;
 const MAX_OUTPUT_CHARS: usize = 2_000;
 /// Poll interval while waiting for a hook.
 const POLL: Duration = Duration::from_millis(50);
+/// How long to wait for a killed hook's pipes to close before taking
+/// whatever output was captured (a hook may have backgrounded a child
+/// that inherited them).
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
+/// Upper bound on captured stdout/stderr bytes per hook (4 bytes per
+/// character covers multi-byte UTF-8); more is read and discarded so a
+/// chatty hook never blocks on a full pipe or grows memory without bound.
+const MAX_CAPTURE_BYTES: usize = MAX_OUTPUT_CHARS * 4;
 
 /// What the daemon does when a `pre` hook fails.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,7 +210,8 @@ pub fn pre_allows_snapshot(policy: PreFailurePolicy, outcomes: &[HookOutcome]) -
 
 /// Run one hook command through the user's shell with a bounded wait.
 /// stdout/stderr are drained concurrently so a chatty hook cannot block
-/// on a full pipe; a hook that outlives `timeout` is killed and reported.
+/// on a full pipe; a hook that outlives `timeout` is killed — with its
+/// whole process group on Unix — and reported.
 #[must_use]
 pub fn run_hook(
     command: &str,
@@ -209,8 +220,6 @@ pub fn run_hook(
     timeout: Duration,
     shell: Option<&Path>,
 ) -> HookOutcome {
-    use std::io::Read;
-
     let started = Instant::now();
     let mut process = Command::new(shell_command(shell));
     process.arg(shell_arg()).arg(command);
@@ -219,23 +228,19 @@ pub fn run_hook(
     process.stdin(Stdio::null());
     process.stdout(Stdio::piped());
     process.stderr(Stdio::piped());
+    // Own process group on Unix so a timeout kills the shell's children
+    // too (a shell that forks cannot leave a grandchild holding the pipes).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        process.process_group(0);
+    }
     let mut child = match process.spawn() {
         Ok(child) => child,
         Err(error) => return spawn_failure(command, phase, started, &error.to_string()),
     };
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            bytes
-        })
-    };
-    let stdout_reader = drain(stdout.map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
-    let stderr_reader = drain(stderr.map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
+    let (stdout_buf, stdout_done) = drain_pipe(child.stdout.take());
+    let (stderr_buf, stderr_done) = drain_pipe(child.stderr.take());
 
     let deadline = started + timeout;
     let timed_out = loop {
@@ -244,6 +249,8 @@ pub fn run_hook(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
+                    #[cfg(unix)]
+                    kill_process_group(child.id());
                     let _ = child.wait();
                     break true;
                 }
@@ -257,8 +264,13 @@ pub fn run_hook(
         }
     };
     let status = child.wait().ok();
-    let out_bytes = stdout_reader.join().unwrap_or_default();
-    let err_bytes = stderr_reader.join().unwrap_or_default();
+    // Never block on the readers forever: a hook may background a child
+    // that inherited the pipes. After the grace period take what was
+    // captured so far.
+    let _ = stdout_done.recv_timeout(DRAIN_GRACE);
+    let _ = stderr_done.recv_timeout(DRAIN_GRACE);
+    let out_bytes = collected(&stdout_buf);
+    let err_bytes = collected(&stderr_buf);
     let mut text = String::from_utf8_lossy(&out_bytes).to_string();
     text.push_str(&String::from_utf8_lossy(&err_bytes));
     HookOutcome {
@@ -270,6 +282,58 @@ pub fn run_hook(
         output: truncate(&redact_text(&text)),
         duration_ms: started.elapsed().as_millis() as u64,
     }
+}
+
+/// Drain one child pipe on a thread into a bounded shared buffer and
+/// signal completion on the returned channel. Excess bytes are read and
+/// discarded so a chatty hook cannot block on a full pipe.
+fn drain_pipe(
+    pipe: Option<impl std::io::Read + Send + 'static>,
+) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = mpsc::channel();
+    let shared = Arc::clone(&buffer);
+    std::thread::spawn(move || {
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0_u8; 4_096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut buf) = shared.lock() {
+                            let room = MAX_CAPTURE_BYTES.saturating_sub(buf.len());
+                            let keep = room.min(n);
+                            buf.extend_from_slice(&chunk[..keep]);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = tx.send(());
+    });
+    (buffer, rx)
+}
+
+fn collected(buffer: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
+    buffer.lock().map(|buf| buf.clone()).unwrap_or_default()
+}
+
+/// Kill the process group created by `CommandExt::process_group(0)` at
+/// spawn so a timed-out shell cannot leave grandchildren running.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn kill_process_group(pid: u32) {
+    let Ok(pid) = i32::try_from(pid) else {
+        return;
+    };
+    if pid <= 0 {
+        return;
+    }
+    // SAFETY: `kill(2)` with a negative pid signals the process group
+    // whose id is our own just-killed child's pid (set by
+    // `process_group(0)` before exec); that group holds only the hook's
+    // shell and its descendants. SIGKILL cannot be caught or ignored.
+    let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
 }
 
 fn spawn_failure(command: &str, phase: HookPhase, started: Instant, error: &str) -> HookOutcome {
@@ -476,6 +540,32 @@ mod tests {
         assert!(timed_out.timed_out, "{timed_out:?}");
         assert!(!timed_out.ok);
         assert!(timed_out.duration_ms < 2_000, "{timed_out:?}");
+
+        // A shell that forks a grandchild holding the pipes (as dash
+        // does) is killed at the timeout with its whole process group,
+        // so the outcome does not wait for the grandchild to exit.
+        let forked = run_hook(
+            "sleep 5 | cat",
+            HookPhase::Pre,
+            &env(),
+            Duration::from_millis(200),
+            Some(shell),
+        );
+        assert!(forked.timed_out, "{forked:?}");
+        assert!(forked.duration_ms < 2_000, "{forked:?}");
+
+        // A hook that backgrounds a child inheriting the pipes still
+        // returns promptly with the output captured so far.
+        let backgrounded = run_hook(
+            "(sleep 5) & echo ok",
+            HookPhase::Post,
+            &env(),
+            Duration::from_secs(10),
+            Some(shell),
+        );
+        assert!(backgrounded.ok, "{backgrounded:?}");
+        assert!(backgrounded.output.contains("ok"), "{backgrounded:?}");
+        assert!(backgrounded.duration_ms < 2_000, "{backgrounded:?}");
     }
 
     #[test]
