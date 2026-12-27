@@ -223,16 +223,18 @@ pub fn run_hook(
     let started = Instant::now();
     let mut process = Command::new(shell_command(shell));
     process.arg(shell_arg());
+    // cmd.exe parses its own quoting rules, which are not what Rust's
+    // argument escaping produces for embedded quotes; on Windows the
+    // command therefore runs from a temporary script file whose path is
+    // the only (plain) argument. The script is removed on drop.
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // SAFETY: `raw_arg` appends the user's hook command verbatim so
-        // cmd.exe's own parser sees its quotes and redirections (Rust's
-        // default `\"` escaping is not cmd syntax). It is the final
-        // argument of the command line, so nothing after it can be
-        // reinterpreted.
-        unsafe { process.raw_arg(command) };
-    }
+    let _script = match windows_script(command) {
+        Ok(script) => {
+            process.arg(script.path());
+            Some(script)
+        }
+        Err(error) => return spawn_failure(command, phase, started, &error),
+    };
     #[cfg(not(windows))]
     process.arg(command);
     process.env_clear();
@@ -294,6 +296,51 @@ pub fn run_hook(
         output: truncate(&redact_text(&text)),
         duration_ms: started.elapsed().as_millis() as u64,
     }
+}
+
+/// Temporary `.cmd` script carrying one hook command on Windows; removed
+/// when dropped.
+#[cfg(windows)]
+struct ScriptGuard(std::path::PathBuf);
+
+#[cfg(windows)]
+impl ScriptGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ScriptGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Write `command` to a fresh `.cmd` file in the system temp directory so
+/// cmd.exe runs it with its native quoting, redirection, and `exit`
+/// semantics.
+#[cfg(windows)]
+fn windows_script(command: &str) -> Result<ScriptGuard, String> {
+    use std::io::Write as _;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let path = std::env::temp_dir().join(format!(
+        "limnium-hook-{}-{}-{}.cmd",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        nanos
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| format!("create hook script: {error}"))?;
+    file.write_all(command.as_bytes())
+        .map_err(|error| format!("write hook script: {error}"))?;
+    Ok(ScriptGuard(path))
 }
 
 /// Drain one child pipe on a thread into a bounded shared buffer and
