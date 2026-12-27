@@ -222,7 +222,19 @@ pub fn run_hook(
 ) -> HookOutcome {
     let started = Instant::now();
     let mut process = Command::new(shell_command(shell));
-    process.arg(shell_arg()).arg(command);
+    process.arg(shell_arg());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // SAFETY: `raw_arg` appends the user's hook command verbatim so
+        // cmd.exe's own parser sees its quotes and redirections (Rust's
+        // default `\"` escaping is not cmd syntax). It is the final
+        // argument of the command line, so nothing after it can be
+        // reinterpreted.
+        unsafe { process.raw_arg(command) };
+    }
+    #[cfg(not(windows))]
+    process.arg(command);
     process.env_clear();
     process.envs(hook_environment(env, phase));
     process.stdin(Stdio::null());
@@ -369,7 +381,9 @@ fn shell_command(shell: Option<&Path>) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        PathBuf::from("cmd")
+        // The interpreter named by COMSPEC (normally cmd.exe), else a
+        // PATH lookup of `cmd`.
+        std::env::var_os("COMSPEC").map_or_else(|| PathBuf::from("cmd"), PathBuf::from)
     }
     #[cfg(not(any(unix, windows)))]
     {
