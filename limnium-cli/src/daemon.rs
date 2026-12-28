@@ -2125,6 +2125,11 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             *overwrite,
             fidelity.as_deref(),
         ),
+        Request::RestoreEstimate { seq, path } => with_vault_json(shared, |vault| {
+            vault
+                .restore_estimate(*seq, path.as_deref())
+                .map_err(|e| e.to_string())
+        }),
         Request::Ls { seq, path } => with_vault_json(shared, |vault| {
             vault.ls(*seq, path.as_deref()).map_err(|e| e.to_string())
         }),
@@ -2205,6 +2210,7 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
         Request::Verify { .. } => {
             with_vault_json(shared, |vault| verify_request_value(vault, request))
         }
+        Request::AnchorStatus => handle_anchor_status(shared),
         Request::Drill {
             seq,
             seed,
@@ -2546,6 +2552,33 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
             }
             Reply::ok(value)
         }
+        Err(e) => Reply::err(e.to_string()),
+    }
+}
+
+/// Read-only catalog anchor verification status (#203): the same check
+/// as `limnium anchor verify`, with no side effects — never signs,
+/// records an alert, or writes anything.
+fn handle_anchor_status(shared: &Arc<Mutex<Shared>>) -> Reply {
+    let vault_dir = match shared.lock() {
+        Ok(state) => state.vault_dir.clone(),
+        Err(_) => return Reply::err("daemon state poisoned"),
+    };
+    let anchor = match limnium_core::load_catalog_anchor(&vault_dir) {
+        Ok(Some(anchor)) => anchor,
+        Ok(None) => return Reply::ok(serde_json::json!({ "present": false })),
+        Err(e) => return Reply::err(e.to_string()),
+    };
+    match limnium_core::verify_catalog_anchor(&vault_dir, &anchor) {
+        Ok(verification) => match serde_json::to_value(&verification) {
+            Ok(mut value) => {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("present".to_string(), serde_json::json!(true));
+                }
+                Reply::ok(value)
+            }
+            Err(e) => Reply::err(e.to_string()),
+        },
         Err(e) => Reply::err(e.to_string()),
     }
 }

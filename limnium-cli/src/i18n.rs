@@ -852,6 +852,7 @@ pub mod keys {
         "diff",
         "sync",
         "serve",
+        "mcp",
         "mount",
         "agent",
         "prune",
