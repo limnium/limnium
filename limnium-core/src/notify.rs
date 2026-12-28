@@ -62,12 +62,15 @@ pub enum AlertKind {
     /// A user-configured pre/post-snapshot command hook failed or timed
     /// out (#196).
     HookFailure,
+    /// A scheduled or manual air-gap export onto detachable media
+    /// failed (#209).
+    ExportFailure,
     Test,
 }
 
 impl AlertKind {
     /// Every kind in display order.
-    pub const ALL: [AlertKind; 13] = [
+    pub const ALL: [AlertKind; 14] = [
         AlertKind::SnapshotSuccess,
         AlertKind::SnapshotFailure,
         AlertKind::AtRisk,
@@ -80,6 +83,7 @@ impl AlertKind {
         AlertKind::HoldChange,
         AlertKind::WaitingForMedia,
         AlertKind::HookFailure,
+        AlertKind::ExportFailure,
         AlertKind::Test,
     ];
 
@@ -99,6 +103,7 @@ impl AlertKind {
             AlertKind::HoldChange => "hold_change",
             AlertKind::WaitingForMedia => "waiting_for_media",
             AlertKind::HookFailure => "hook_failure",
+            AlertKind::ExportFailure => "export_failure",
             AlertKind::Test => "test",
         }
     }
@@ -119,6 +124,7 @@ impl AlertKind {
             AlertKind::HoldChange => "Legal hold changed",
             AlertKind::WaitingForMedia => "Waiting for media",
             AlertKind::HookFailure => "Snapshot hook failed",
+            AlertKind::ExportFailure => "Export failed",
             AlertKind::Test => "Test alert",
         }
     }
@@ -146,6 +152,7 @@ impl AlertKind {
             "hold_change" | "hold" | "holds" => Some(AlertKind::HoldChange),
             "waiting_for_media" | "waiting" | "media" => Some(AlertKind::WaitingForMedia),
             "hook_failure" | "hook" | "hooks" | "hook_failed" => Some(AlertKind::HookFailure),
+            "export_failure" | "export_failed" | "export" => Some(AlertKind::ExportFailure),
             "test" => Some(AlertKind::Test),
             _ => None,
         }

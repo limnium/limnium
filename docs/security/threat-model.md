@@ -591,6 +591,27 @@ CI runners.
   `--fidelity strict` is used. Treat snapshots from untrusted sources
   with scrutiny.
 
+### Air-gap export (A4, A5)
+
+- **Marked volume only**: exports require the random id marker
+  `limnium-export-id` on the volume; the mount path alone never
+  identifies a disk, so a wrong or remounted path fails closed.
+- **Credentials stay on the host**: `daemon.json`, `providers.json`,
+  `serve.json`, `targets.json`, `ai.json`, `hydration/`, and private key
+  material (`keys/` except the public `keys/signers.json`, `*.pem`,
+  `*.key`) are never copied; every skipped path is recorded.
+- **Verify before publish**: a set is written to `.partial/`,
+  SHA-256-verified, restore-verified (sample or full), and only then
+  renamed; a failure removes the partial set and leaves prior sets
+  intact.
+- **Rotation is bounded**: only complete `Limnium-Export-*` sets
+  (`export.json` present) are ever deleted.
+- **Residual risk**: SHA-256 sums detect corruption and naive tampering
+  but are not a signature; an attacker with the disk can replace a set
+  wholesale unless snapshots are signed and the catalog anchor plus an
+  offsite anchor copy are checked. An unencrypted vault's export is
+  unsealed at rest and says so in its README.
+
 ## 9. Hardening defaults and operating recommendations
 
 - **Air-gapped by default.** No network calls during snapshot,

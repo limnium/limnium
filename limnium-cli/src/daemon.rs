@@ -222,6 +222,12 @@ struct Shared {
     maintenance: MaintenanceState,
     /// Serializes policy maintenance passes (scheduler + IPC).
     maintenance_gate: Arc<Mutex<()>>,
+    /// Scheduled air-gap export is due but its marked volume is not
+    /// attached (#209): the `waiting_for_media` alert fires once per
+    /// episode.
+    export_waiting: bool,
+    /// Manifest of the last successful air-gap export (#209).
+    last_export: Option<limnium_core::airgap::ExportManifest>,
     /// OS event watchers kept alive for the daemon's lifetime (#94).
     #[cfg(all(any(unix, windows), feature = "watch"))]
     watchers: Vec<notify::RecommendedWatcher>,
@@ -367,6 +373,8 @@ fn try_run(
         resolved_policy,
         maintenance,
         maintenance_gate: Arc::new(Mutex::new(())),
+        export_waiting: false,
+        last_export: None,
         #[cfg(all(any(unix, windows), feature = "watch"))]
         watchers: Vec::new(),
     }));
@@ -2060,6 +2068,7 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             duplicates_monitor,
             exclusions,
             hooks,
+            export,
         } => handle_schedule_set(
             shared,
             *rpo_secs,
@@ -2070,7 +2079,11 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             duplicates_monitor.as_ref(),
             exclusions.as_ref(),
             hooks.as_deref(),
+            export.as_ref(),
         ),
+        Request::ExportRun { to, rotate, verify } => {
+            handle_export_run(shared, to.as_deref(), *rotate, verify.as_deref())
+        }
         Request::SetApfsSnapshot { enabled } => handle_set_apfs_snapshot(shared, *enabled),
         Request::PauseSchedule { paused, until_ms } => {
             handle_pause_schedule(shared, *paused, *until_ms)
@@ -2411,6 +2424,9 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
         last_anomaly,
         duplicates_monitor,
         throttle,
+        export_schedule,
+        last_export,
+        export_waiting,
     ) = {
         let Ok(state) = shared.lock() else {
             return Reply::err("daemon state poisoned");
@@ -2433,6 +2449,9 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
             state.last_anomaly.clone(),
             state.config.duplicates_monitor.clone(),
             state.throttle.clone(),
+            state.config.export.clone(),
+            state.last_export.clone(),
+            state.export_waiting,
         )
     };
     let status = match vault.try_lock() {
@@ -2475,6 +2494,14 @@ fn handle_status(shared: &Arc<Mutex<Shared>>) -> Reply {
                 obj.insert(
                     "maintenance".to_string(),
                     crate::maintenance::status_view(&maintenance),
+                );
+                obj.insert(
+                    "export".to_string(),
+                    serde_json::json!({
+                        "schedule": export_schedule,
+                        "last": last_export,
+                        "waiting_for_media": export_waiting,
+                    }),
                 );
                 obj.insert(
                     "duplicates_monitor".to_string(),
@@ -2603,6 +2630,7 @@ fn handle_schedule_set(
     duplicates_monitor: Option<&DuplicatesMonitorPatch>,
     exclusions: Option<&crate::ipc::ExclusionUpdate>,
     hooks: Option<&crate::ipc::HooksUpdate>,
+    export: Option<&crate::ipc::ExportSchedulePatch>,
 ) -> Reply {
     if let Some(limits) = limits {
         if let Err(e) = limits.validate() {
@@ -2669,6 +2697,11 @@ fn handle_schedule_set(
         match next.source_mut_by_path_or_tag(&update.source) {
             Some(source) => source.hooks = update.hooks.clone(),
             None => return Reply::err(format!("source not configured: {}", update.source)),
+        }
+    }
+    if let Some(patch) = export {
+        if let Err(error) = next.apply_export_patch(patch) {
+            return Reply::err(error);
         }
     }
     if let Some(update) = exclusions {
@@ -3703,6 +3736,211 @@ fn send_heartbeat(shared: &Arc<Mutex<Shared>>, phase: HeartbeatPhase, message: O
                 None => {}
             }
         });
+}
+
+/// Run an air-gap export with the vault locked (#209). Shared by the
+/// schedule loop and `Request::ExportRun`; updates `last_export` and the
+/// schedule's `last_run_ms` on success.
+fn export_with_vault(
+    shared: &Arc<Mutex<Shared>>,
+    to: &Path,
+    options: &limnium_core::airgap::ExportOptions,
+) -> Result<limnium_core::airgap::ExportReport, String> {
+    let report = {
+        let Ok(state) = shared.lock() else {
+            return Err("daemon state poisoned".to_string());
+        };
+        let Ok(vault) = state.vault.lock() else {
+            return Err("vault state poisoned".to_string());
+        };
+        limnium_core::airgap::export(&vault, to, options).map_err(|e| e.to_string())?
+    };
+    if let Ok(mut state) = shared.lock() {
+        state.export_waiting = false;
+        state.last_export = Some(report.manifest.clone());
+        if let Some(schedule) = state.config.export.as_mut() {
+            schedule.last_run_ms = Some(options.now_ms);
+        }
+        let vault_dir = state.vault_dir.clone();
+        if let Err(error) = state.config.save(&vault_dir) {
+            telemetry(
+                "error",
+                serde_json::json!({"message": format!("save daemon config: {error}")}),
+            );
+        }
+    }
+    Ok(report)
+}
+
+/// Run the scheduled air-gap export when due (#209). The volume is
+/// identified by its marker file: when it is absent, the export waits
+/// (`waiting_for_media` telemetry + one alert per episode) and the
+/// schedule retries on the next cycle.
+fn run_scheduled_export(shared: &Arc<Mutex<Shared>>) {
+    let (schedule, identity, now) = match shared.lock() {
+        Ok(state) => (
+            state.config.export.clone(),
+            state.config.identity_key.clone(),
+            now_ms(),
+        ),
+        Err(_) => return,
+    };
+    let Some(schedule) = schedule else {
+        return;
+    };
+    if !schedule.is_due(now) {
+        return;
+    }
+    let marked = limnium_core::airgap::media(&schedule.to)
+        .ok()
+        .flatten()
+        .is_some();
+    if !marked {
+        telemetry(
+            "export-waiting",
+            serde_json::json!({"to": schedule.to.display().to_string()}),
+        );
+        let already_notified = shared.lock().is_ok_and(|state| state.export_waiting);
+        if !already_notified {
+            raise_alert(
+                shared,
+                &AlertEvent::new(
+                    AlertKind::WaitingForMedia,
+                    format!(
+                        "Air-gap export to {} is due, but the volume is not attached or not \
+                         marked (attach the disk, or mark a new one once with `limnium export \
+                         init --to <dir>`)",
+                        schedule.to.display()
+                    ),
+                )
+                .with_detail("to", schedule.to.display().to_string()),
+            );
+            if let Ok(mut state) = shared.lock() {
+                state.export_waiting = true;
+            }
+        }
+        return;
+    }
+    let options = limnium_core::airgap::ExportOptions {
+        rotate: schedule.rotate,
+        verify: schedule.verify,
+        recovery_kit: true,
+        bin_dir: None,
+        identity,
+        now_ms: now,
+        seed: now,
+    };
+    match export_with_vault(shared, &schedule.to, &options) {
+        Ok(report) => telemetry(
+            "export",
+            serde_json::json!({
+                "set": report.manifest.set,
+                "files": report.manifest.files,
+                "bytes": report.manifest.bytes,
+                "verify_ok": report.manifest.verify_ok,
+                "rotated": report.rotated,
+            }),
+        ),
+        Err(error) => {
+            telemetry(
+                "error",
+                serde_json::json!({"message": format!("air-gap export failed: {error}")}),
+            );
+            raise_alert(
+                shared,
+                &AlertEvent::new(
+                    AlertKind::ExportFailure,
+                    format!(
+                        "Air-gap export to {} failed: {error}",
+                        schedule.to.display()
+                    ),
+                )
+                .with_detail("to", schedule.to.display().to_string()),
+            );
+        }
+    }
+}
+
+/// `Request::ExportRun` (#209): run an air-gap export now.
+fn handle_export_run(
+    shared: &Arc<Mutex<Shared>>,
+    to: Option<&str>,
+    rotate: Option<u32>,
+    verify: Option<&str>,
+) -> Reply {
+    let parsed_verify = match verify {
+        Some(text) => match limnium_core::airgap::ExportVerify::parse(text) {
+            Some(mode) => Some(mode),
+            None => {
+                return Reply::err(format!(
+                    "invalid export verify `{text}` (use sample, full, or none)"
+                ));
+            }
+        },
+        None => None,
+    };
+    let (schedule, identity) = match shared.lock() {
+        Ok(state) => (
+            state.config.export.clone(),
+            state.config.identity_key.clone(),
+        ),
+        Err(_) => return Reply::err("daemon state poisoned"),
+    };
+    let Some(to) = to
+        .map(PathBuf::from)
+        .or_else(|| schedule.as_ref().map(|schedule| schedule.to.clone()))
+    else {
+        return Reply::err(
+            "no export volume: pass --to <dir> or configure `limnium schedule --export-to <dir>`"
+                .to_string(),
+        );
+    };
+    let rotate = rotate.or_else(|| schedule.as_ref().and_then(|schedule| schedule.rotate));
+    if rotate == Some(0) {
+        return Reply::err("rotate must keep at least one export set".to_string());
+    }
+    let verify = parsed_verify
+        .or_else(|| schedule.as_ref().map(|schedule| schedule.verify))
+        .unwrap_or_default();
+    let now = now_ms();
+    let options = limnium_core::airgap::ExportOptions {
+        rotate,
+        verify,
+        recovery_kit: true,
+        bin_dir: None,
+        identity,
+        now_ms: now,
+        seed: now,
+    };
+    match export_with_vault(shared, &to, &options) {
+        Ok(report) => {
+            telemetry(
+                "export",
+                serde_json::json!({
+                    "set": report.manifest.set,
+                    "files": report.manifest.files,
+                    "bytes": report.manifest.bytes,
+                    "verify_ok": report.manifest.verify_ok,
+                    "rotated": report.rotated,
+                }),
+            );
+            match serde_json::to_value(&report) {
+                Ok(value) => Reply::ok(value),
+                Err(error) => Reply::err(error.to_string()),
+            }
+        }
+        Err(error) => {
+            raise_alert(
+                shared,
+                &AlertEvent::new(
+                    AlertKind::ExportFailure,
+                    format!("Air-gap export to {} failed: {error}", to.display()),
+                )
+                .with_detail("to", to.display().to_string()),
+            );
+            Reply::err(error)
+        }
+    }
 }
 
 /// Raise one `at_risk` alert when the time since the last successful
@@ -4918,12 +5156,14 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool, stop: Option<&AtomicBo
                     if run_source_snapshot_extra(shared, source, manual_exclusions.as_ref()) && once
                     {
                         run_scheduled_maintenance(shared);
+                        run_scheduled_export(shared);
                         run_scheduled_duplicates_monitor(shared);
                         return 0;
                     }
                 }
                 cycle += 1;
                 run_scheduled_maintenance(shared);
+                run_scheduled_export(shared);
                 if cycle % AUDIT_EVERY_CYCLES == 0 {
                     run_periodic_audit(shared, cycle);
                 }
@@ -5121,6 +5361,8 @@ mod tests {
             }),
             maintenance: MaintenanceState::load(vault_dir),
             maintenance_gate: Arc::new(Mutex::new(())),
+            export_waiting: false,
+            last_export: None,
             #[cfg(all(any(unix, windows), feature = "watch"))]
             watchers: Vec::new(),
         }))
@@ -5249,6 +5491,7 @@ mod tests {
                     duplicates_monitor: None,
                     exclusions: None,
                     hooks: hooks.map(Box::new),
+                    export: None,
                 },
                 &shared,
             )
@@ -5603,6 +5846,7 @@ mod tests {
                 duplicates_monitor: None,
                 exclusions: None,
                 hooks: None,
+                export: None,
             },
             &shared,
         );
@@ -5627,6 +5871,7 @@ mod tests {
                 duplicates_monitor: None,
                 exclusions: None,
                 hooks: None,
+                export: None,
             },
             &shared,
         );
@@ -5643,6 +5888,7 @@ mod tests {
                 duplicates_monitor: None,
                 exclusions: None,
                 hooks: None,
+                export: None,
             },
             &shared,
         );
@@ -5687,6 +5933,7 @@ mod tests {
                     },
                 }),
                 hooks: None,
+                export: None,
             },
             &shared,
         );
@@ -5713,6 +5960,7 @@ mod tests {
                     exclusions: ExclusionRules::from_patterns(["*.tmp"]),
                 }),
                 hooks: None,
+                export: None,
             },
             &shared,
         );
@@ -5743,6 +5991,7 @@ mod tests {
                     exclusions: ExclusionRules::from_patterns(["/"]),
                 }),
                 hooks: None,
+                export: None,
             },
             &shared,
         );
@@ -5760,6 +6009,7 @@ mod tests {
                     exclusions: ExclusionRules::from_patterns(["*.log"]),
                 }),
                 hooks: None,
+                export: None,
             },
             &shared,
         );
@@ -5812,6 +6062,7 @@ mod tests {
                     exclusions: ExclusionRules::default(),
                 }),
                 hooks: None,
+                export: None,
             },
             &shared,
         );
@@ -5865,6 +6116,7 @@ mod tests {
                 duplicates_monitor: Some(patch),
                 exclusions: None,
                 hooks: None,
+                export: None,
             },
             &shared,
         );
@@ -5890,6 +6142,7 @@ mod tests {
                 }),
                 exclusions: None,
                 hooks: None,
+                export: None,
             },
             &shared,
         );
@@ -6017,6 +6270,7 @@ mod tests {
                 }),
                 exclusions: None,
                 hooks: None,
+                export: None,
             },
             &shared,
         );

@@ -147,6 +147,10 @@ pub struct DaemonConfig {
     /// default (serde-defaulted so older configs load off).
     #[serde(default)]
     pub duplicates_monitor: DuplicatesMonitorConfig,
+    /// Scheduled air-gap export onto a marked, detachable volume (#209);
+    /// `None` disables the schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<ExportSchedule>,
     /// User-paused scheduled snapshot cycles (`limnium schedule --pause`,
     /// menu-bar Pause). Off by default so older configs load running.
     /// Manual backups (`Request::Backup`, `limnium backup`, `--once`)
@@ -191,10 +195,62 @@ impl Default for DaemonConfig {
             continuous: ContinuousSyncConfig::default(),
             apfs_snapshot: false,
             duplicates_monitor: DuplicatesMonitorConfig::default(),
+            export: None,
             paused: false,
             paused_until_ms: None,
             exclusions: ExclusionRules::default(),
         }
+    }
+}
+
+fn default_export_every_secs() -> u64 {
+    86_400
+}
+
+/// Scheduled air-gap export onto a marked, detachable volume (#209).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportSchedule {
+    /// Mount path of the marked export volume.
+    pub to: PathBuf,
+    /// Keep the newest N complete sets after each export (`None` never
+    /// rotates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate: Option<u32>,
+    /// Restore verification of a finished set.
+    #[serde(default)]
+    pub verify: limnium_core::airgap::ExportVerify,
+    /// Cadence in seconds (default: one day).
+    #[serde(default = "default_export_every_secs")]
+    pub every_secs: u64,
+    /// Last successful export (unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_ms: Option<u64>,
+}
+
+impl ExportSchedule {
+    /// Refuse an empty path, a zero cadence, or a zero keep count.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message for an invalid schedule.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.to.as_os_str().is_empty() {
+            return Err("export path is empty".to_string());
+        }
+        if self.every_secs == 0 {
+            return Err("export every_secs must be greater than zero".to_string());
+        }
+        if self.rotate == Some(0) {
+            return Err("export rotate must keep at least one set".to_string());
+        }
+        Ok(())
+    }
+
+    /// True when an export is due at `now_ms`.
+    #[must_use]
+    pub fn is_due(&self, now_ms: u64) -> bool {
+        self.last_run_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= self.every_secs.saturating_mul(1_000))
     }
 }
 
@@ -274,6 +330,57 @@ impl DaemonConfig {
     /// previous value.
     pub fn set_continuous(&mut self, continuous: ContinuousSyncConfig) -> ContinuousSyncConfig {
         std::mem::replace(&mut self.continuous, continuous)
+    }
+
+    /// Set or replace the scheduled air-gap export (#209), returning the
+    /// previous schedule.
+    pub fn set_export(&mut self, export: Option<ExportSchedule>) -> Option<ExportSchedule> {
+        std::mem::replace(&mut self.export, export)
+    }
+
+    /// Apply a partial export-schedule update (#209): `clear` removes the
+    /// schedule, `rotate = 0` clears rotation, and the other set fields
+    /// replace the configured ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message for invalid values or a schedule
+    /// with no volume path.
+    pub fn apply_export_patch(
+        &mut self,
+        patch: &crate::ipc::ExportSchedulePatch,
+    ) -> std::result::Result<(), String> {
+        if patch.clear {
+            self.export = None;
+            return Ok(());
+        }
+        let mut schedule = self.export.clone().unwrap_or(ExportSchedule {
+            to: PathBuf::new(),
+            rotate: None,
+            verify: limnium_core::airgap::ExportVerify::default(),
+            every_secs: default_export_every_secs(),
+            last_run_ms: None,
+        });
+        if let Some(to) = &patch.to {
+            schedule.to = PathBuf::from(to.trim());
+        }
+        if let Some(rotate) = patch.rotate {
+            schedule.rotate = if rotate == 0 { None } else { Some(rotate) };
+        }
+        if let Some(text) = &patch.verify {
+            schedule.verify = limnium_core::airgap::ExportVerify::parse(text).ok_or_else(|| {
+                format!("invalid export verify `{text}` (use sample, full, or none)")
+            })?;
+        }
+        if let Some(secs) = patch.every_secs {
+            schedule.every_secs = secs;
+        }
+        if schedule.to.as_os_str().is_empty() {
+            return Err("export volume path is required (--export-to <dir>)".to_string());
+        }
+        schedule.validate()?;
+        self.export = Some(schedule);
+        Ok(())
     }
 
     /// Set or replace the recurring duplicates monitor config (#96,

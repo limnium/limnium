@@ -38,6 +38,24 @@ pub struct HooksUpdate {
     pub hooks: crate::hooks::SourceHooks,
 }
 
+/// Partial update of the scheduled air-gap export (#209): `clear`
+/// removes the schedule; otherwise the given fields replace the
+/// configured ones.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportSchedulePatch {
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub rotate: Option<u32>,
+    /// `sample` / `full` / `none`.
+    #[serde(default)]
+    pub verify: Option<String>,
+    #[serde(default)]
+    pub every_secs: Option<u64>,
+}
+
 /// One client request. Versioned by shape: unknown commands fail
 /// loudly as `unknown command`, never silently.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,6 +106,20 @@ pub enum Request {
         /// the configured hooks untouched.
         #[serde(default)]
         hooks: Option<Box<HooksUpdate>>,
+        /// Scheduled air-gap export update (#209); omitted leaves it
+        /// untouched.
+        #[serde(default)]
+        export: Option<ExportSchedulePatch>,
+    },
+    /// Run an air-gap export onto the marked volume now (#209): the
+    /// schedule's settings apply unless overridden.
+    ExportRun {
+        #[serde(default)]
+        to: Option<String>,
+        #[serde(default)]
+        rotate: Option<u32>,
+        #[serde(default)]
+        verify: Option<String>,
     },
     /// Pause or resume the daemon's scheduled snapshot cycles
     /// (`limnium schedule --pause` / `--resume`, menu-bar Pause/Resume).
@@ -1189,6 +1221,7 @@ mod tests {
                 duplicates_monitor,
                 exclusions,
                 hooks,
+                export: None,
             } => {
                 assert_eq!(rpo_secs, Some(900));
                 assert!(add_source.is_none(), "add_source defaults to None");
@@ -1234,6 +1267,7 @@ mod tests {
                     max_size: Some(2_000_000),
                 },
             }),
+            export: None,
         };
         let line = serde_json::to_string(&full).expect("serialize");
         assert!(line.contains(r#""cmd":"schedule-set""#), "{line}");

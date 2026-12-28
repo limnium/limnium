@@ -7,9 +7,11 @@
 
 pub mod agent;
 pub mod ai;
+pub mod airgap;
 pub mod anomaly;
 pub mod apfs;
 pub mod catalog_anchor;
+pub mod civil_time;
 pub mod cloud;
 pub mod coldbudget;
 pub mod consolidate;
@@ -103,6 +105,7 @@ pub use catalog_anchor::{
     verify_catalog_anchor, CatalogAnchor, CatalogAnchorStatus, CatalogAnchorVerification,
     CatalogHead, CATALOG_ANCHOR_FILE, CATALOG_ANCHOR_VERSION,
 };
+pub use civil_time::{civil_from_ms, compact_utc, iso8601_utc, CivilTime};
 pub use coldbudget::ColdRestoreBudgetRow;
 pub use consolidate::{
     analyze, merge, reconstruct, AnalyzeReport, ClusterDecision, ExactGroup, FileMember,

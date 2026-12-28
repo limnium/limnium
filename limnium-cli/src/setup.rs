@@ -241,6 +241,8 @@ pub struct ScheduleUpdate<'a> {
     /// the configured source named by path or tag (first element);
     /// `None` leaves them untouched.
     pub hooks_update: Option<(String, crate::hooks::SourceHooks)>,
+    /// Scheduled air-gap export update (#209); `None` leaves it untouched.
+    pub export: Option<crate::ipc::ExportSchedulePatch>,
 }
 
 /// Apply and persist a partial schedule update.
@@ -250,6 +252,7 @@ pub struct ScheduleUpdate<'a> {
 /// Returns an error for an uninitialized vault, zero RPO, unreadable
 /// signing/identity keys, removing an unconfigured source, removing the
 /// last source, or a config save failure.
+#[allow(clippy::too_many_lines)]
 pub fn apply_schedule_update(
     vault_dir: &Path,
     update: &ScheduleUpdate<'_>,
@@ -328,6 +331,11 @@ pub fn apply_schedule_update(
             return Err(VaultError::Corrupt(format!("source not configured: {key}")));
         };
         source.hooks = hooks.clone();
+    }
+    if let Some(patch) = &update.export {
+        config
+            .apply_export_patch(patch)
+            .map_err(VaultError::Corrupt)?;
     }
     if let Some((path, rules)) = &update.source_exclusions {
         rules.validate()?;
