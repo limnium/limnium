@@ -1,0 +1,455 @@
+{
+  "cold_restore_budget": null,
+  "config": {
+    "corpus_mb": 256,
+    "incr_rounds": 5,
+    "logical_bytes": 268435456,
+    "mutation": {
+      "append": 1,
+      "append_bytes": 65536,
+      "delete": 1,
+      "modify": 1,
+      "modify_bytes": 4096,
+      "new": 1,
+      "new_bytes": 65536
+    },
+    "prune_keep": 3,
+    "verify_sample": null
+  },
+  "date": "2026-12-16",
+  "generated_utc": "2026-12-16T06:00:25Z",
+  "hardware": {
+    "machine": "arm64",
+    "platform": "macOS-26.7.3-arm64-arm-64bit-Mach-O",
+    "system": "Darwin"
+  },
+  "kind": "limnium-vault-bench",
+  "notes": [],
+  "provenance": {
+    "report": "bench_limnium.md",
+    "run_url": "https://github.com/limnium/limnium/actions/runs/49729703466",
+    "source": "GitHub Actions bench workflow run 49729703466 artifact bench-report (bench_limnium.md), curated to structured rows"
+  },
+  "rows": [
+    {
+      "cpu_s": 1.75,
+      "measured": true,
+      "notes": "3 new slab(s), 657 new drop(s), seq 1",
+      "op": "backup (cold)",
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 134339600,
+      "uploaded_bytes": 134339067,
+      "wall_s": 1.19
+    },
+    {
+      "cpu_s": 0.58,
+      "measured": true,
+      "notes": "1 new slab(s), 3 new drop(s), seq 2",
+      "op": "backup (incr1)",
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 135426858,
+      "uploaded_bytes": 1087258,
+      "wall_s": 0.26
+    },
+    {
+      "cpu_s": 0.6,
+      "measured": true,
+      "notes": "1 new slab(s), 4 new drop(s), seq 3",
+      "op": "backup (incr2)",
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 135843897,
+      "uploaded_bytes": 417039,
+      "wall_s": 0.24
+    },
+    {
+      "cpu_s": 0.59,
+      "measured": true,
+      "notes": "1 new slab(s), 3 new drop(s), seq 4",
+      "op": "backup (incr3)",
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 136910066,
+      "uploaded_bytes": 1066169,
+      "wall_s": 0.25
+    },
+    {
+      "cpu_s": 0.51,
+      "measured": true,
+      "notes": "1 new slab(s), 3 new drop(s), seq 5",
+      "op": "backup (incr4)",
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 137420623,
+      "uploaded_bytes": 510557,
+      "wall_s": 0.22
+    },
+    {
+      "cpu_s": 0.53,
+      "measured": true,
+      "notes": "1 new slab(s), 3 new drop(s), seq 6",
+      "op": "backup (incr5)",
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 138305544,
+      "uploaded_bytes": 884921,
+      "wall_s": 0.24
+    },
+    {
+      "cpu_s": 0.16,
+      "measured": true,
+      "notes": "660 drops verified, 0 failed, 135659520 plaintext bytes",
+      "op": "verify (full)",
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 138322518,
+      "uploaded_bytes": 0,
+      "wall_s": 0.18
+    },
+    {
+      "cpu_s": 0.02,
+      "measured": true,
+      "notes": "6 drops verified, 1.00 coverage",
+      "op": "verify (sample 6, ~1%)",
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 138322512,
+      "uploaded_bytes": 0,
+      "wall_s": 0.03
+    },
+    {
+      "cpu_s": 0.05,
+      "measured": true,
+      "notes": "0 drop(s), 0 frame(s) verified, 0 failed, 16 not auditable",
+      "op": "verify --frames (sample 16)",
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 138322673,
+      "uploaded_bytes": 0,
+      "wall_s": 0.05
+    },
+    {
+      "cpu_s": 0.01,
+      "measured": true,
+      "notes": "1 file(s), 1048576 B (single-file lookup)",
+      "op": "restore (path, snapshot 1)",
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 138322673,
+      "uploaded_bytes": 0,
+      "wall_s": 0.02
+    },
+    {
+      "cpu_s": 0.02,
+      "measured": true,
+      "notes": "pruned 3 snapshot(s), 3 manifest(s), 0 slab(s), reclaimed 0 B",
+      "op": "prune (keep 3)",
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 138213023,
+      "uploaded_bytes": -109650,
+      "wall_s": 0.05
+    },
+    {
+      "cpu_s": 0.56,
+      "measured": true,
+      "notes": "258 file(s), 268828672 B",
+      "op": "restore (latest)",
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 138213023,
+      "uploaded_bytes": 0,
+      "wall_s": 0.62
+    },
+    {
+      "cpu_s": 2.94,
+      "measured": true,
+      "notes": "",
+      "op": "backup (cold)",
+      "skipped": false,
+      "tool": "restic",
+      "total_bytes": 134262714,
+      "uploaded_bytes": 134262056,
+      "wall_s": 1.87
+    },
+    {
+      "cpu_s": 0.65,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr1)",
+      "skipped": false,
+      "tool": "restic",
+      "total_bytes": 135459650,
+      "uploaded_bytes": 1196936,
+      "wall_s": 0.86
+    },
+    {
+      "cpu_s": 0.49,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr2)",
+      "skipped": false,
+      "tool": "restic",
+      "total_bytes": 136722163,
+      "uploaded_bytes": 1262513,
+      "wall_s": 0.69
+    },
+    {
+      "cpu_s": 0.5,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr3)",
+      "skipped": false,
+      "tool": "restic",
+      "total_bytes": 137679517,
+      "uploaded_bytes": 957354,
+      "wall_s": 0.69
+    },
+    {
+      "cpu_s": 0.51,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr4)",
+      "skipped": false,
+      "tool": "restic",
+      "total_bytes": 138208025,
+      "uploaded_bytes": 528508,
+      "wall_s": 0.7
+    },
+    {
+      "cpu_s": 0.52,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr5)",
+      "skipped": false,
+      "tool": "restic",
+      "total_bytes": 139667191,
+      "uploaded_bytes": 1459166,
+      "wall_s": 0.72
+    },
+    {
+      "cpu_s": 0.5,
+      "measured": true,
+      "notes": "",
+      "op": "prune (forget --keep-last 3 --prune)",
+      "skipped": false,
+      "tool": "restic",
+      "total_bytes": 139288698,
+      "uploaded_bytes": -378493,
+      "wall_s": 0.7
+    },
+    {
+      "cpu_s": 0.43,
+      "measured": true,
+      "notes": "repository structure check (restic check)",
+      "op": "verify (check)",
+      "skipped": false,
+      "tool": "restic",
+      "total_bytes": 139288698,
+      "uploaded_bytes": 0,
+      "wall_s": 0.63
+    },
+    {
+      "cpu_s": 1.39,
+      "measured": true,
+      "notes": "",
+      "op": "restore (latest)",
+      "skipped": false,
+      "tool": "restic",
+      "total_bytes": 139288698,
+      "uploaded_bytes": 0,
+      "wall_s": 1.53
+    },
+    {
+      "cpu_s": 1.33,
+      "measured": true,
+      "notes": "",
+      "op": "backup (cold)",
+      "skipped": false,
+      "tool": "borg",
+      "total_bytes": 134286083,
+      "uploaded_bytes": 134243790,
+      "wall_s": 37.04
+    },
+    {
+      "cpu_s": 0.51,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr1)",
+      "skipped": false,
+      "tool": "borg",
+      "total_bytes": 135481213,
+      "uploaded_bytes": 1195130,
+      "wall_s": 35.68
+    },
+    {
+      "cpu_s": 0.56,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr2)",
+      "skipped": false,
+      "tool": "borg",
+      "total_bytes": 136734783,
+      "uploaded_bytes": 1253570,
+      "wall_s": 35.69
+    },
+    {
+      "cpu_s": 0.42,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr3)",
+      "skipped": false,
+      "tool": "borg",
+      "total_bytes": 138061118,
+      "uploaded_bytes": 1326335,
+      "wall_s": 35.54
+    },
+    {
+      "cpu_s": 0.49,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr4)",
+      "skipped": false,
+      "tool": "borg",
+      "total_bytes": 138518508,
+      "uploaded_bytes": 457390,
+      "wall_s": 35.68
+    },
+    {
+      "cpu_s": 0.4,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr5)",
+      "skipped": false,
+      "tool": "borg",
+      "total_bytes": 139462232,
+      "uploaded_bytes": 943724,
+      "wall_s": 35.52
+    },
+    {
+      "cpu_s": 0.64,
+      "measured": true,
+      "notes": "",
+      "op": "prune + compact (keep 3)",
+      "skipped": false,
+      "tool": "borg",
+      "total_bytes": 139108304,
+      "uploaded_bytes": -353928,
+      "wall_s": 70.8
+    },
+    {
+      "cpu_s": 0.69,
+      "measured": true,
+      "notes": "borg check",
+      "op": "verify (check)",
+      "skipped": false,
+      "tool": "borg",
+      "total_bytes": 139108304,
+      "uploaded_bytes": 0,
+      "wall_s": 35.78
+    },
+    {
+      "cpu_s": 1.14,
+      "measured": true,
+      "notes": "",
+      "op": "restore (latest)",
+      "skipped": false,
+      "tool": "borg",
+      "total_bytes": 139108304,
+      "uploaded_bytes": 0,
+      "wall_s": 36.27
+    },
+    {
+      "cpu_s": 1.35,
+      "measured": true,
+      "notes": "",
+      "op": "backup (cold)",
+      "skipped": false,
+      "tool": "kopia",
+      "total_bytes": 135328779,
+      "uploaded_bytes": 135322235,
+      "wall_s": 1.06
+    },
+    {
+      "cpu_s": 0.27,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr1)",
+      "skipped": false,
+      "tool": "kopia",
+      "total_bytes": 136522897,
+      "uploaded_bytes": 1194118,
+      "wall_s": 0.28
+    },
+    {
+      "cpu_s": 0.25,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr2)",
+      "skipped": false,
+      "tool": "kopia",
+      "total_bytes": 137782554,
+      "uploaded_bytes": 1259657,
+      "wall_s": 0.26
+    },
+    {
+      "cpu_s": 0.25,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr3)",
+      "skipped": false,
+      "tool": "kopia",
+      "total_bytes": 139107742,
+      "uploaded_bytes": 1325188,
+      "wall_s": 0.26
+    },
+    {
+      "cpu_s": 0.26,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr4)",
+      "skipped": false,
+      "tool": "kopia",
+      "total_bytes": 140498472,
+      "uploaded_bytes": 1390730,
+      "wall_s": 0.27
+    },
+    {
+      "cpu_s": 0.23,
+      "measured": true,
+      "notes": "",
+      "op": "backup (incr5)",
+      "skipped": false,
+      "tool": "kopia",
+      "total_bytes": 141954731,
+      "uploaded_bytes": 1456259,
+      "wall_s": 0.23
+    },
+    {
+      "cpu_s": 0.0,
+      "measured": false,
+      "notes": "`kopia snapshot expire --all --keep-latest 3` failed: kopia: error: unknown long flag '--keep-latest', try --help",
+      "op": "failed",
+      "skipped": true,
+      "tool": "kopia",
+      "total_bytes": 0,
+      "uploaded_bytes": 0,
+      "wall_s": 0.0
+    }
+  ],
+  "skipped": [],
+  "squashfs_amp": null,
+  "tools": {
+    "bench": {
+      "borg": "borg 1.4.5",
+      "kopia": "0.23.1 build: 72ec08fd8edb86c67ed27099bf1b955e1f308ffa from:",
+      "limnifs-engine": "0.3.68",
+      "limnium": "limnium 0.1.0",
+      "restic": "restic 0.20.0 compiled with go1.27.4 on darwin/arm64"
+    },
+    "squashfs_amp": {}
+  },
+  "version": 1
+}

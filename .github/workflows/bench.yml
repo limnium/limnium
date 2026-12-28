@@ -4,10 +4,14 @@ name: Limnium benchmark
 # CPU-s, uploaded bytes and vault growth on a fixed synthetic corpus,
 # with comparison rows for restic/borg/kopia when installed, plus the
 # squashfs amplification harness (zstd-15 SquashFS vs seekable frames).
-# Emits one disclosed `bench_limnium.md` artifact with the acceptance
-# question answers. On demand; also a usable local harness
-# (`python3 bench/vault-bench.py`).
+# Emits one disclosed `bench_limnium.md` artifact plus structured
+# `bench_results.json`, and (nightly, #199) runs the regression gate
+# against the newest committed baseline in `bench/results/`, opening or
+# updating a tracking issue when a Limnium phase is more than 10% slower.
 on:
+  schedule:
+    # 05:00 UTC nightly
+    - cron: "0 5 * * *"
   workflow_dispatch:
     inputs:
       corpus_mb:
@@ -19,14 +23,15 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   vault-bench:
     runs-on: macos-latest
     timeout-minutes: 60
     env:
-      BENCH_CORPUS_MB: ${{ inputs.corpus_mb }}
-      BENCH_SQFS_CORPUS_MB: ${{ inputs.sqfs_corpus_mb }}
+      BENCH_CORPUS_MB: ${{ inputs.corpus_mb || '256' }}
+      BENCH_SQFS_CORPUS_MB: ${{ inputs.sqfs_corpus_mb || '16' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
@@ -46,10 +51,55 @@ jobs:
       - name: Bench
         run: python3 bench/vault-bench.py
 
+      - name: Regression gate (>10% vs committed baseline, #199)
+        id: gate
+        run: |
+          python3 bench/compare_results.py \
+            "${RUNNER_TEMP}/bench_results.json" \
+            --baseline-dir bench/results \
+            --json-out "${RUNNER_TEMP}/bench_regression.json" \
+            --markdown-out "${RUNNER_TEMP}/bench_regression.md" \
+            --fail
+
+      - name: Open or update regression tracking issue
+        if: failure() && steps.gate.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          body="${RUNNER_TEMP}/bench_regression_issue.md"
+          {
+            echo "The nightly vault benchmark regression gate reported a >10% regression against the newest committed baseline in bench/results/."
+            echo
+            echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            cat "${RUNNER_TEMP}/bench_regression.md"
+            echo
+            echo "Artifacts on the workflow run: bench_results.json, bench_regression.json, bench_regression.md."
+            echo
+            echo "Reproduce: cargo build --release -p limnium-cli && python3 bench/vault-bench.py"
+            echo
+            echo "Triage data-integrity findings per SECURITY.md."
+          } > "${body}"
+          gh label create bench-regression --repo "${GITHUB_REPOSITORY}" \
+            --color B60205 --description "Nightly vault benchmark regression" 2>/dev/null || true
+          existing=$(gh issue list --repo "${GITHUB_REPOSITORY}" --label bench-regression \
+            --state open --json number --jq '.[0].number // empty')
+          if [ -n "${existing}" ]; then
+            gh issue comment "${existing}" --repo "${GITHUB_REPOSITORY}" --body-file "${body}"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" \
+              --title "bench regression: vault benchmark >10% slower than baseline" \
+              --label bench-regression --body-file "${body}"
+          fi
+
       - name: Upload benchmark report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bench-report
-          path: ${{ runner.temp }}/bench_*.md
+          path: |
+            ${{ runner.temp }}/bench_*.md
+            ${{ runner.temp }}/bench_results.json
+            ${{ runner.temp }}/bench_regression.json
           if-no-files-found: warn
