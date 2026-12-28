@@ -170,6 +170,7 @@ mod unix_daemon {
                 continuous: Some(enabled.clone()),
                 duplicates_monitor: None,
                 exclusions: None,
+                hooks: None,
             },
         )
         .expect("schedule set");

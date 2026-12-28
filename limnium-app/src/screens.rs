@@ -6706,7 +6706,8 @@ impl LimniumApp {
             for alert in alerts.iter().take(5) {
                 let tone = match alert.kind {
                     limnium_core::AlertKind::SnapshotSuccess => theme::ok(),
-                    limnium_core::AlertKind::SnapshotFailure => theme::danger(),
+                    limnium_core::AlertKind::SnapshotFailure
+                    | limnium_core::AlertKind::HookFailure => theme::danger(),
                     limnium_core::AlertKind::AtRisk
                     | limnium_core::AlertKind::LowSpace
                     | limnium_core::AlertKind::DuplicatesFound
@@ -15050,7 +15051,8 @@ impl LimniumApp {
             for alert in alerts.iter().rev().take(6) {
                 let tone = match alert.kind {
                     limnium_core::notify::AlertKind::SnapshotSuccess => theme::ok(),
-                    limnium_core::notify::AlertKind::SnapshotFailure => theme::danger(),
+                    limnium_core::notify::AlertKind::SnapshotFailure
+                    | limnium_core::notify::AlertKind::HookFailure => theme::danger(),
                     limnium_core::notify::AlertKind::AtRisk
                     | limnium_core::notify::AlertKind::LowSpace
                     | limnium_core::notify::AlertKind::DuplicatesFound

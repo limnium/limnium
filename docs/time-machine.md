@@ -47,6 +47,27 @@ a consistent filesystem point-in-time.
   dependent; command construction and output parsing are pure and
   unit-tested without invoking `tmutil`.
 
+## Pre/post-snapshot command hooks (#196)
+
+Application-consistent backups need a quiesce point. Per-source command
+hooks run a shell command before the snapshot (`pre`), after every
+attempt (`post`), and only after a failure (`post_on_failure`), from
+both the daemon and a direct `limnium backup` of a configured source:
+
+```sh
+limnium schedule --source ~/photos \
+  --hook-pre "docker stop photos" \
+  --hook-post "docker start photos"
+```
+
+`post` always runs so nothing is left quiesced; a failing `pre` hook
+aborts the snapshot by default (`--on-pre-failure continue` snapshots
+anyway); each hook is bounded by `--hook-timeout` seconds (default 120)
+and killed when it overruns. Output is captured, redacted, and
+truncated; failures raise `hook_failure` alerts and `hooks` telemetry.
+Full reference (environment variables, failure policy, security model):
+[`docs/command-hooks.md`](command-hooks.md).
+
 ## Backup exclusions: skip paths, globs, and sizes (#157)
 
 Sources can skip junk before it ever enters a snapshot: caches, build

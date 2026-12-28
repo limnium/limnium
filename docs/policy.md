@@ -336,6 +336,11 @@ existing provider set); that remains legacy-config state.
 Every `bandwidth.windows` attribute — day scope and per-window rate
 overrides — and `bandwidth.burst_bytes` map onto `daemon.json` `limits`
 with no dropped-field warning.
+Per-source command hooks (#196) stay in `daemon.json` (policy.json is
+data-only): hooks configured for a source that survives a policy apply
+are preserved, and `limnium policy show` lists them under `source_hooks`
+(`limnium schedule --hook-source …` configures them, see
+[`docs/command-hooks.md`](command-hooks.md)).
 
 ## Daemon IPC
 

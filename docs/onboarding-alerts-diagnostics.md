@@ -93,7 +93,7 @@ config in the wizard (it reads `daemon.json` / key state directly).
 `limnium-core/src/notify.rs` defines `AlertKind`:
 `snapshot_success`, `snapshot_failure`, `at_risk`, `low_space`,
 `audit_anomaly`, `duplicates_found`, `verify_failure`, `por_failure`,
-`anchor_rollback`, `hold_change`, `waiting_for_media`, and `test` (the
+`anchor_rollback`, `hold_change`, `waiting_for_media`, `hook_failure`, and `test` (the
 app's native notifications match kinds by wire name).
 
 * **snapshot_success / snapshot_failure** — raised by the daemon's
@@ -135,6 +135,12 @@ app's native notifications match kinds by wire name).
   the delivery outcome.
 * **waiting_for_media** (#211) — reserved for the air-gap export flow
   (#209) when its marked removable volume is absent.
+* **hook_failure** — a per-source pre/post-snapshot command hook failed
+  or timed out (#196): one alert per failed command with details `tag`,
+  `phase`, `command` (redacted), `exit_code`, `timed_out`, `output`
+  (redacted, truncated). A failed `pre` hook under the default `abort`
+  policy also skips the snapshot (`snapshot-skipped` telemetry, reason
+  `pre_hook`). See `docs/command-hooks.md`.
 * **test** — sent explicitly by the Send Test Alert button /
   `limnium notify --test`; never recorded in the alert center and
   delivered to every enabled webhook regardless of event filters.

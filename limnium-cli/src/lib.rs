@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod diagnostics;
 pub mod fmtutil;
 pub mod health;
+pub mod hooks;
 pub mod i18n;
 pub mod ipc;
 pub mod maintenance;

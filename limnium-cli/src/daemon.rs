@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::config::{CloudSyncSchedule, DaemonConfig, Source};
+use crate::hooks::{pre_allows_snapshot, run_phase, HookEnv, HookOutcome, HookPhase, SourceHooks};
 #[cfg(unix)]
 use crate::ipc;
 use crate::ipc::{Reply, Request};
@@ -478,6 +479,7 @@ fn push_source(config: &mut DaemonConfig, path: &Path) {
         path: canonical,
         tag,
         exclusions: limnium_core::exclusions::ExclusionRules::default(),
+        hooks: crate::hooks::SourceHooks::default(),
     });
 }
 
@@ -2036,6 +2038,7 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             continuous,
             duplicates_monitor,
             exclusions,
+            hooks,
         } => handle_schedule_set(
             shared,
             *rpo_secs,
@@ -2045,6 +2048,7 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             continuous.as_ref(),
             duplicates_monitor.as_ref(),
             exclusions.as_ref(),
+            hooks.as_deref(),
         ),
         Request::SetApfsSnapshot { enabled } => handle_set_apfs_snapshot(shared, *enabled),
         Request::PauseSchedule { paused, until_ms } => {
@@ -2572,6 +2576,7 @@ fn handle_schedule_set(
     continuous: Option<&ContinuousSyncConfig>,
     duplicates_monitor: Option<&DuplicatesMonitorPatch>,
     exclusions: Option<&crate::ipc::ExclusionUpdate>,
+    hooks: Option<&crate::ipc::HooksUpdate>,
 ) -> Reply {
     if let Some(limits) = limits {
         if let Err(e) = limits.validate() {
@@ -2586,6 +2591,11 @@ fn handle_schedule_set(
     if let Some(update) = exclusions {
         if let Err(e) = update.exclusions.validate() {
             return Reply::err(format!("invalid exclusions: {e}"));
+        }
+    }
+    if let Some(update) = hooks {
+        if let Err(e) = update.hooks.validate() {
+            return Reply::err(format!("invalid hooks: {e}"));
         }
     }
     let Ok(mut state) = shared.lock() else {
@@ -2625,7 +2635,14 @@ fn handle_schedule_set(
                 path: canonical,
                 tag,
                 exclusions: limnium_core::exclusions::ExclusionRules::default(),
+                hooks: crate::hooks::SourceHooks::default(),
             });
+        }
+    }
+    if let Some(update) = hooks {
+        match next.source_mut_by_path_or_tag(&update.source) {
+            Some(source) => source.hooks = update.hooks.clone(),
+            None => return Reply::err(format!("source not configured: {}", update.source)),
         }
     }
     if let Some(update) = exclusions {
@@ -3860,6 +3877,56 @@ fn consolidate_merge(
     serde_json::to_value(&report).map_err(|e| e.to_string())
 }
 
+/// Run one command-hook phase for `source`, emitting a `hooks` telemetry
+/// event and one `hook_failure` alert per failed command (#196). Never
+/// fails the snapshot: outcomes are returned for the caller's summary.
+fn run_snapshot_hooks(
+    shared: &Arc<Mutex<Shared>>,
+    source: &Source,
+    hooks: &SourceHooks,
+    phase: HookPhase,
+    env: &HookEnv,
+) -> Vec<HookOutcome> {
+    if hooks.is_empty() {
+        return Vec::new();
+    }
+    let outcomes = run_phase(hooks, phase, env, None);
+    if outcomes.is_empty() {
+        return outcomes;
+    }
+    telemetry(
+        "hooks",
+        serde_json::json!({
+            "tag": source.tag,
+            "source": source.path.display().to_string(),
+            "phase": phase.as_str(),
+            "outcomes": &outcomes,
+        }),
+    );
+    for outcome in outcomes.iter().filter(|outcome| !outcome.ok) {
+        raise_alert(
+            shared,
+            &AlertEvent::new(
+                AlertKind::HookFailure,
+                format!(
+                    "{} hook for {} failed ({}): {}",
+                    phase.label(),
+                    source.tag,
+                    outcome.failure_reason(),
+                    outcome.command
+                ),
+            )
+            .with_detail("tag", source.tag.clone())
+            .with_detail("phase", phase.as_str())
+            .with_detail("command", outcome.command.clone())
+            .with_detail("exit_code", outcome.exit_code)
+            .with_detail("timed_out", outcome.timed_out)
+            .with_detail("output", outcome.output.clone()),
+        );
+    }
+    outcomes
+}
+
 /// Snapshot one source, marking it in-flight in `Shared` so live
 /// Status shows the run and its progress. Returns whether the
 /// snapshot succeeded.
@@ -3975,6 +4042,30 @@ where
             ),
         }
     }
+    // Pre-snapshot command hooks (#196): user-configured quiesce commands
+    // for this source run before anything captures the source (including
+    // the APFS local snapshot). Under the default `abort` policy a
+    // failing pre hook skips the snapshot — the source may be
+    // half-quiesced — records `snapshot-skipped` telemetry, and the
+    // `post` hooks still run so nothing is left quiesced.
+    let hook_env = HookEnv {
+        source_path: source.path.display().to_string(),
+        source_tag: source.tag.clone(),
+        snapshot_seq: None,
+    };
+    let pre_hooks = run_snapshot_hooks(shared, source, &source.hooks, HookPhase::Pre, &hook_env);
+    if !pre_allows_snapshot(source.hooks.on_pre_failure, &pre_hooks) {
+        telemetry(
+            "snapshot-skipped",
+            serde_json::json!({
+                "tag": source.tag,
+                "source": source.path.display().to_string(),
+                "reason": "pre_hook",
+            }),
+        );
+        run_snapshot_hooks(shared, source, &source.hooks, HookPhase::Post, &hook_env);
+        return false;
+    }
     // Opt-in macOS APFS local-snapshot consistency hook (#93): runs
     // before the snapshot so the backup reads a consistent filesystem
     // point-in-time. Never fails the snapshot; the outcome (including
@@ -4048,6 +4139,32 @@ where
         }
         Err(_) => (0, None),
     };
+    // Post-snapshot command hooks (#196): `post_on_failure` only after a
+    // failed attempt, then `post` always (success or not) so a source is
+    // never left quiesced. Failures are telemetry + `hook_failure`
+    // alerts and never change the snapshot outcome.
+    let post_env = HookEnv {
+        snapshot_seq: outcome.as_ref().ok().map(|entry| entry.seq),
+        ..hook_env
+    };
+    let post_on_failure_hooks = if outcome.is_err() {
+        run_snapshot_hooks(
+            shared,
+            source,
+            &source.hooks,
+            HookPhase::PostOnFailure,
+            &post_env,
+        )
+    } else {
+        Vec::new()
+    };
+    let post_hooks = run_snapshot_hooks(shared, source, &source.hooks, HookPhase::Post, &post_env);
+    let hooks_failed = pre_hooks
+        .iter()
+        .chain(post_on_failure_hooks.iter())
+        .chain(post_hooks.iter())
+        .filter(|outcome| !outcome.ok)
+        .count();
     match outcome {
         Ok(entry) => {
             // Ransomware / anomaly monitoring (#115): scan the new
@@ -4082,6 +4199,13 @@ where
             if let Some(outcome) = &apfs {
                 snapshot_event["apfs_snapshot"] =
                     serde_json::to_value(outcome).unwrap_or(serde_json::Value::Null);
+            }
+            if !source.hooks.is_empty() {
+                snapshot_event["hooks"] = serde_json::json!({
+                    "pre": pre_hooks,
+                    "post": post_hooks,
+                    "failed": hooks_failed,
+                });
             }
             telemetry("snapshot", snapshot_event);
             // Scheduled cloud sync (#90): after the snapshot (and its
@@ -4124,6 +4248,9 @@ where
             if let Some(name) = apfs.as_ref().and_then(|outcome| outcome.snapshot.as_ref()) {
                 event = event.with_detail("apfs_snapshot", name.clone());
             }
+            if hooks_failed > 0 {
+                event = event.with_detail("hooks_failed", hooks_failed);
+            }
             raise_alert(shared, &event);
             send_heartbeat(
                 shared,
@@ -4153,15 +4280,16 @@ where
                     "message": format!("snapshot of {} failed: {error}", source.path.display()),
                 }),
             );
-            raise_alert(
-                shared,
-                &AlertEvent::new(
-                    AlertKind::SnapshotFailure,
-                    format!("Snapshot of {} failed: {error_text}", source.tag),
-                )
-                .with_detail("tag", source.tag.clone())
-                .with_detail("error", error_text.clone()),
-            );
+            let mut event = AlertEvent::new(
+                AlertKind::SnapshotFailure,
+                format!("Snapshot of {} failed: {error_text}", source.tag),
+            )
+            .with_detail("tag", source.tag.clone())
+            .with_detail("error", error_text.clone());
+            if hooks_failed > 0 {
+                event = event.with_detail("hooks_failed", hooks_failed);
+            }
+            raise_alert(shared, &event);
             send_heartbeat(
                 shared,
                 HeartbeatPhase::Failure,
@@ -4937,6 +5065,7 @@ mod tests {
             path: dir.join("src"),
             tag: "test".to_string(),
             exclusions: limnium_core::exclusions::ExclusionRules::default(),
+            hooks: crate::hooks::SourceHooks::default(),
         };
         let worker = Arc::clone(&shared);
         let worker_source = source.clone();
@@ -5011,6 +5140,196 @@ mod tests {
             .result
             .expect("cancel result");
         assert_eq!(cancel["cancelled"], false, "{cancel}");
+
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    fn hooks_run_around_daemon_snapshots_and_raise_hook_failure_alerts() {
+        use crate::hooks::{PreFailurePolicy, SourceHooks};
+        use std::sync::atomic::AtomicBool;
+
+        let dir = temp_dir("hooks");
+        let shared = test_shared(&dir.join("vault"));
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).expect("src");
+        let marker = dir.join("marker.log");
+        let append = |text: &str| format!("echo {text} >> '{}'", marker.display());
+        let lines = || {
+            std::fs::read_to_string(&marker)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let set = |hooks: Option<crate::ipc::HooksUpdate>| {
+            handle_request(
+                &Request::ScheduleSet {
+                    rpo_secs: None,
+                    add_source: if hooks.is_none() {
+                        Some(src.display().to_string())
+                    } else {
+                        None
+                    },
+                    remove_source: None,
+                    limits: None,
+                    continuous: None,
+                    duplicates_monitor: None,
+                    exclusions: None,
+                    hooks: hooks.map(Box::new),
+                },
+                &shared,
+            )
+        };
+
+        assert!(set(None).ok);
+        let hooks = SourceHooks {
+            pre: vec![append("pre")],
+            post: vec![append("post")],
+            post_on_failure: vec![append("pof")],
+            timeout_secs: Some(30),
+            on_pre_failure: PreFailurePolicy::Abort,
+        };
+        // Configured by tag over IPC and reflected in the returned config.
+        let reply = set(Some(crate::ipc::HooksUpdate {
+            source: "src".to_string(),
+            hooks: hooks.clone(),
+        }));
+        assert!(reply.ok, "{reply:?}");
+        assert_eq!(
+            reply.result.expect("result")["sources"][0]["hooks"]["timeout_secs"],
+            30
+        );
+        let source = shared.lock().expect("shared").config.sources[0].clone();
+        assert_eq!(source.hooks, hooks);
+
+        // Invalid hooks and unknown sources are refused without changes.
+        let invalid = set(Some(crate::ipc::HooksUpdate {
+            source: "src".to_string(),
+            hooks: SourceHooks {
+                timeout_secs: Some(0),
+                ..SourceHooks::default()
+            },
+        }));
+        assert!(!invalid.ok);
+        assert!(invalid.error.unwrap_or_default().contains("invalid hooks"));
+        let unknown = set(Some(crate::ipc::HooksUpdate {
+            source: "nope".to_string(),
+            hooks: hooks.clone(),
+        }));
+        assert!(!unknown.ok);
+        assert!(unknown
+            .error
+            .unwrap_or_default()
+            .contains("source not configured"));
+        let source = shared.lock().expect("shared").config.sources[0].clone();
+        assert_eq!(source.hooks, hooks);
+
+        let entry = SnapshotEntry {
+            seq: 1,
+            root: "00".repeat(32),
+            created_ms: 0,
+            tag: "src".to_string(),
+            source: src.display().to_string(),
+            manifest: "snap.json".to_string(),
+            new_slabs: 0,
+            new_drops: 0,
+            logical_bytes: 0,
+            regular_files: 0,
+            duration_ms: 0,
+            signature: None,
+            excluded_files: 0,
+            excluded_bytes: 0,
+        };
+
+        // Success: pre then post, never post_on_failure.
+        assert!(run_source_snapshot_with(&shared, &source, |_, _| Ok(
+            entry.clone()
+        )));
+        assert_eq!(lines(), vec!["pre", "post"]);
+
+        // Failure: pre, post_on_failure, then post.
+        assert!(!run_source_snapshot_with(&shared, &source, |_, _| Err(
+            VaultError::Corrupt("boom".to_string())
+        )));
+        assert_eq!(lines(), vec!["pre", "post", "pre", "pof", "post"]);
+
+        // A failing pre hook aborts under the default policy: the
+        // snapshot closure never runs, post still runs, and a
+        // `hook_failure` alert is recorded.
+        let failing = SourceHooks {
+            pre: vec![format!("{}; exit 2", append("pre"))],
+            post: hooks.post.clone(),
+            ..SourceHooks::default()
+        };
+        assert!(
+            set(Some(crate::ipc::HooksUpdate {
+                source: "src".to_string(),
+                hooks: failing.clone(),
+            }))
+            .ok
+        );
+        let source = shared.lock().expect("shared").config.sources[0].clone();
+        let called = AtomicBool::new(false);
+        let ran = run_source_snapshot_with(&shared, &source, |_, _| {
+            called.store(true, AtomicOrdering::Relaxed);
+            Ok(entry.clone())
+        });
+        assert!(!ran);
+        assert!(!called.load(AtomicOrdering::Relaxed));
+        assert_eq!(
+            lines(),
+            vec!["pre", "post", "pre", "pof", "post", "pre", "post"]
+        );
+        let status = handle_request(&Request::Status, &shared)
+            .result
+            .expect("status");
+        assert!(status["in_progress"].is_null(), "{status}");
+        let alerts = shared.lock().expect("shared").alerts.clone();
+        let hook_alerts: Vec<_> = alerts
+            .iter()
+            .filter(|alert| alert.kind == AlertKind::HookFailure)
+            .collect();
+        assert_eq!(hook_alerts.len(), 1, "{alerts:?}");
+        assert!(
+            hook_alerts[0]
+                .message
+                .contains("pre-snapshot hook for src failed (exit code 2)"),
+            "{}",
+            hook_alerts[0].message
+        );
+        assert_eq!(hook_alerts[0].details["phase"], "pre");
+        assert_eq!(hook_alerts[0].details["exit_code"], 2);
+        assert_eq!(hook_alerts[0].details["timed_out"], false);
+        assert!(hook_alerts[0].details.contains_key("command"));
+
+        // `continue` snapshots anyway; the failure is still alerted.
+        let mut continue_hooks = failing;
+        continue_hooks.on_pre_failure = PreFailurePolicy::Continue;
+        assert!(
+            set(Some(crate::ipc::HooksUpdate {
+                source: "src".to_string(),
+                hooks: continue_hooks,
+            }))
+            .ok
+        );
+        let source = shared.lock().expect("shared").config.sources[0].clone();
+        let called = AtomicBool::new(false);
+        let ran = run_source_snapshot_with(&shared, &source, |_, _| {
+            called.store(true, AtomicOrdering::Relaxed);
+            Ok(entry)
+        });
+        assert!(ran);
+        assert!(called.load(AtomicOrdering::Relaxed));
+        let alerts = shared.lock().expect("shared").alerts.clone();
+        let hook_alerts = alerts
+            .iter()
+            .filter(|alert| alert.kind == AlertKind::HookFailure)
+            .count();
+        assert_eq!(hook_alerts, 2);
 
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);
@@ -5214,6 +5533,7 @@ mod tests {
                 continuous: Some(enabled.clone()),
                 duplicates_monitor: None,
                 exclusions: None,
+                hooks: None,
             },
             &shared,
         );
@@ -5237,6 +5557,7 @@ mod tests {
                 continuous: None,
                 duplicates_monitor: None,
                 exclusions: None,
+                hooks: None,
             },
             &shared,
         );
@@ -5252,6 +5573,7 @@ mod tests {
                 continuous: Some(ContinuousSyncConfig::disabled()),
                 duplicates_monitor: None,
                 exclusions: None,
+                hooks: None,
             },
             &shared,
         );
@@ -5295,6 +5617,7 @@ mod tests {
                         max_size: Some(100),
                     },
                 }),
+                hooks: None,
             },
             &shared,
         );
@@ -5320,6 +5643,7 @@ mod tests {
                     source: Some(src_text.clone()),
                     exclusions: ExclusionRules::from_patterns(["*.tmp"]),
                 }),
+                hooks: None,
             },
             &shared,
         );
@@ -5349,6 +5673,7 @@ mod tests {
                     source: None,
                     exclusions: ExclusionRules::from_patterns(["/"]),
                 }),
+                hooks: None,
             },
             &shared,
         );
@@ -5365,6 +5690,7 @@ mod tests {
                     source: Some("/no/such/source".to_string()),
                     exclusions: ExclusionRules::from_patterns(["*.log"]),
                 }),
+                hooks: None,
             },
             &shared,
         );
@@ -5416,6 +5742,7 @@ mod tests {
                     source: None,
                     exclusions: ExclusionRules::default(),
                 }),
+                hooks: None,
             },
             &shared,
         );
@@ -5468,6 +5795,7 @@ mod tests {
                 continuous: None,
                 duplicates_monitor: Some(patch),
                 exclusions: None,
+                hooks: None,
             },
             &shared,
         );
@@ -5492,6 +5820,7 @@ mod tests {
                     ..DuplicatesMonitorPatch::default()
                 }),
                 exclusions: None,
+                hooks: None,
             },
             &shared,
         );
@@ -5618,6 +5947,7 @@ mod tests {
                     ..DuplicatesMonitorPatch::default()
                 }),
                 exclusions: None,
+                hooks: None,
             },
             &shared,
         );
@@ -6957,6 +7287,7 @@ mod tests {
             path: dir.join("src"),
             tag: "data".to_string(),
             exclusions: limnium_core::exclusions::ExclusionRules::default(),
+            hooks: crate::hooks::SourceHooks::default(),
         };
         let mut called = false;
         let ok = run_source_snapshot_with(&shared, &source, |_vault, _progress| {

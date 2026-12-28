@@ -25,7 +25,6 @@ fuse = [
     "dep:tokio",
     "dep:bytes",
     "dep:futures-util",
-    "dep:libc",
 ]
 
 [dependencies]
@@ -48,7 +47,9 @@ async-notify = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 bytes = { version = "1", optional = true }
 futures-util = { version = "0.3", optional = true }
-libc = { version = "0.2", optional = true }
+# Process-group signalling for snapshot hook timeouts (#196) uses
+# kill(2); always available on Unix (MIT/Apache-2.0, allow-listed).
+libc = "0.2"
 
 # Windows named-pipe IPC transport (#55) and Service Control Manager
 # dispatcher handshake (#165). Declared under the Windows target only so

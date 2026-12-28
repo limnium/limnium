@@ -2326,6 +2326,33 @@ enum Cmd {
         /// rules) (#157).
         #[arg(long = "clear-exclusions")]
         clear_exclusions: bool,
+        /// Run this command before each snapshot of the source (#196;
+        /// repeatable; replaces the source's hooks, requires --source or
+        /// --hook-source).
+        #[arg(long = "hook-pre", value_name = "CMD")]
+        hook_pre: Vec<String>,
+        /// Run this command after each snapshot attempt of the source,
+        /// success or not (#196; repeatable).
+        #[arg(long = "hook-post", value_name = "CMD")]
+        hook_post: Vec<String>,
+        /// Run this command only after a failed snapshot of the source
+        /// (#196; repeatable).
+        #[arg(long = "hook-post-on-failure", value_name = "CMD")]
+        hook_post_on_failure: Vec<String>,
+        /// Per-hook timeout in seconds (#196; default 120).
+        #[arg(long = "hook-timeout", value_name = "SECS")]
+        hook_timeout: Option<u64>,
+        /// When a pre-snapshot hook fails: `abort` skips the snapshot
+        /// (default), `continue` snapshots anyway (#196).
+        #[arg(long = "on-pre-failure", value_name = "POLICY")]
+        on_pre_failure: Option<String>,
+        /// Clear the source's command hooks (#196).
+        #[arg(long = "clear-hooks")]
+        clear_hooks: bool,
+        /// Configure hooks on this existing source (path or tag) instead
+        /// of --source (#196).
+        #[arg(long = "hook-source", value_name = "PATH_OR_TAG")]
+        hook_source: Option<String>,
     },
     /// Validate, explain, plan (what-if), or migrate the declarative
     /// policy document `<vault>/policy.json` (#114).
@@ -3520,11 +3547,34 @@ fn backup_cmd(
     apfs_snapshot: bool,
     exclusions: limnium_core::exclusions::ExclusionRules,
 ) -> CmdResult {
+    use limnium_cli::hooks::{pre_allows_snapshot, run_phase, HookEnv, HookPhase};
+
     // Guardrail (#114): a `policy.json` free-space floor is a pre-snapshot
     // volume check — refuse before snapshotting when the vault volume is
     // below it. Legacy-migrated policies never set the floor.
     if let Some(policy) = limnium_core::policy::Policy::load(vault_dir)? {
         limnium_core::policy::enforce_min_free_space(&policy, vault_dir)?;
+    }
+    // Command hooks (#196): a direct backup of a configured source runs
+    // that source's hooks exactly like the daemon — quiesce before
+    // anything reads the source, resume afterwards whatever happened.
+    let hooks = DaemonConfig::load(vault_dir).map_or_else(
+        |_| limnium_cli::hooks::SourceHooks::default(),
+        |config| config.hooks_for(source, tag),
+    );
+    let hook_env = HookEnv {
+        source_path: source.display().to_string(),
+        source_tag: tag.to_string(),
+        snapshot_seq: None,
+    };
+    let pre = run_phase(&hooks, HookPhase::Pre, &hook_env, None);
+    warn_failed_hooks(HookPhase::Pre, &pre);
+    if !pre_allows_snapshot(hooks.on_pre_failure, &pre) {
+        let post = run_phase(&hooks, HookPhase::Post, &hook_env, None);
+        warn_failed_hooks(HookPhase::Post, &post);
+        return Err(limnium_core::VaultError::Corrupt(format!(
+            "pre-snapshot hook failed; snapshot of {tag} skipped (on_pre_failure=abort)"
+        )));
     }
     let signing = signing_key.map(SigningIdentity::load).transpose()?;
     let opts = SnapshotOptions {
@@ -3534,7 +3584,7 @@ fn backup_cmd(
         exclusions,
         ..SnapshotOptions::default()
     };
-    with_vault_mode(vault_dir, multi_host, |vault| -> CmdResult {
+    let result = with_vault_mode(vault_dir, multi_host, |vault| -> CmdResult {
         unlock_vault(vault, identity)?;
         let apfs = if apfs_snapshot {
             let outcome = limnium_core::apfs::create_local_snapshot(true);
@@ -3553,7 +3603,55 @@ fn backup_cmd(
                 .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
         }
         Ok(value)
-    })
+    });
+    let post_env = HookEnv {
+        snapshot_seq: result
+            .as_ref()
+            .ok()
+            .and_then(|value| value.get("seq").and_then(serde_json::Value::as_u64)),
+        ..hook_env
+    };
+    let post_on_failure = if result.is_err() {
+        run_phase(&hooks, HookPhase::PostOnFailure, &post_env, None)
+    } else {
+        Vec::new()
+    };
+    warn_failed_hooks(HookPhase::PostOnFailure, &post_on_failure);
+    let post = run_phase(&hooks, HookPhase::Post, &post_env, None);
+    warn_failed_hooks(HookPhase::Post, &post);
+    let mut value = result?;
+    if !hooks.is_empty() {
+        let failed = pre
+            .iter()
+            .chain(post_on_failure.iter())
+            .chain(post.iter())
+            .filter(|outcome| !outcome.ok)
+            .count();
+        value["hooks"] = serde_json::json!({
+            "pre": pre,
+            "post": post,
+            "post_on_failure": post_on_failure,
+            "failed": failed,
+        });
+    }
+    Ok(value)
+}
+
+fn warn_failed_hooks(
+    phase: limnium_cli::hooks::HookPhase,
+    outcomes: &[limnium_cli::hooks::HookOutcome],
+) {
+    for outcome in outcomes.iter().filter(|outcome| !outcome.ok) {
+        eprintln!(
+            "warning: {} hook failed ({}): {}",
+            phase.label(),
+            outcome.failure_reason(),
+            outcome.command
+        );
+        if !outcome.output.is_empty() {
+            eprintln!("  {}", outcome.output);
+        }
+    }
 }
 
 fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdResult {
@@ -4118,7 +4216,25 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             exclude_max_size,
             exclude_source,
             clear_exclusions,
+            hook_pre,
+            hook_post,
+            hook_post_on_failure,
+            hook_timeout,
+            on_pre_failure,
+            clear_hooks,
+            hook_source,
         } => {
+            let hooks = hook_flags_update(&HookFlags {
+                pre: &hook_pre,
+                post: &hook_post,
+                post_on_failure: &hook_post_on_failure,
+                timeout_secs: hook_timeout,
+                on_pre_failure: on_pre_failure.as_deref(),
+                clear: clear_hooks,
+                hook_source: hook_source.as_deref(),
+                source: source.as_deref(),
+            })
+            .map_err(limnium_core::VaultError::Corrupt)?;
             let limits = if upload_bps.is_some()
                 || download_bps.is_some()
                 || burst_bytes.is_some()
@@ -4211,6 +4327,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 },
                 exclusion_rules.as_ref(),
                 exclude_source.as_deref(),
+                hooks.as_ref(),
             )
         }
         Cmd::Daemon { action } => daemon_service(vault_dir, action),
@@ -4373,6 +4490,13 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             exclude_max_size,
             exclude_source,
             clear_exclusions,
+            hook_pre,
+            hook_post,
+            hook_post_on_failure,
+            hook_timeout,
+            on_pre_failure,
+            clear_hooks,
+            hook_source,
             ..
         } => {
             let exclusion_rules = parse_exclusion_flags(
@@ -4383,6 +4507,17 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 *clear_exclusions,
             )
             .map_err(|error| error_line(&error.to_string()))?;
+            let hooks = hook_flags_update(&HookFlags {
+                pre: hook_pre,
+                post: hook_post,
+                post_on_failure: hook_post_on_failure,
+                timeout_secs: *hook_timeout,
+                on_pre_failure: on_pre_failure.as_deref(),
+                clear: *clear_hooks,
+                hook_source: hook_source.as_deref(),
+                source: source.as_deref(),
+            })
+            .map_err(|message| error_line(&message))?;
             if exclude_source.is_some() && exclusion_rules.is_none() {
                 return Err(error_line(
                     "--exclude-source requires --exclude/--exclude-file/--exclude-min-size/--exclude-max-size/--clear-exclusions",
@@ -4470,6 +4605,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     || duplicates_monitor.is_some()
                     || apfs.is_some()
                     || exclusion_update.is_some()
+                    || hooks.is_some()
                     || cloud_touched
                 {
                     return Err(error_line(
@@ -4491,6 +4627,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     || duplicates_monitor.is_some()
                     || apfs.is_some()
                     || exclusion_update.is_some()
+                    || hooks.is_some()
                 {
                     return Err(
                         "error: cloud sync schedule options cannot be combined with                          --source/--remove-source/--rpo/--signing-key/rate-limit/--duplicates-monitor/--apfs-snapshot/--exclude flags over daemon IPC"
@@ -4516,6 +4653,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 duplicates_monitor,
                 apfs,
                 exclusion_update,
+                hooks.as_ref(),
             )
             .map_err(|message| error_line(&message))
         }
@@ -6342,6 +6480,7 @@ fn schedule_daemon_request(
     duplicates_monitor: Option<limnium_core::duplicates_monitor::DuplicatesMonitorPatch>,
     apfs: Option<bool>,
     exclusions: Option<limnium_cli::ipc::ExclusionUpdate>,
+    hooks: Option<&limnium_cli::ipc::HooksUpdate>,
 ) -> Result<Request, String> {
     if signing_key.is_some() {
         return Err(
@@ -6358,7 +6497,8 @@ fn schedule_daemon_request(
         || limits.is_some()
         || continuous.is_some()
         || duplicates_monitor.is_some()
-        || exclusions.is_some();
+        || exclusions.is_some()
+        || hooks.is_some();
     if apfs.is_some() {
         if changed {
             return Err(
@@ -6381,7 +6521,96 @@ fn schedule_daemon_request(
         continuous,
         duplicates_monitor,
         exclusions,
+        hooks: hooks.cloned().map(Box::new),
     })
+}
+
+/// Raw `--hook-*` flag values from `limnium schedule` (#196).
+struct HookFlags<'a> {
+    pre: &'a [String],
+    post: &'a [String],
+    post_on_failure: &'a [String],
+    timeout_secs: Option<u64>,
+    on_pre_failure: Option<&'a str>,
+    clear: bool,
+    hook_source: Option<&'a str>,
+    source: Option<&'a Path>,
+}
+
+/// Parse the per-source command-hook flags (#196) into a replacement
+/// `HooksUpdate`. `hook_source` names an existing source by path or tag;
+/// otherwise `source` (the `--source` being added) is the target.
+/// `Ok(None)` means no hook flag was given.
+fn hook_flags_update(
+    flags: &HookFlags<'_>,
+) -> Result<Option<limnium_cli::ipc::HooksUpdate>, String> {
+    use limnium_cli::hooks::{PreFailurePolicy, SourceHooks};
+
+    let &HookFlags {
+        pre,
+        post,
+        post_on_failure,
+        timeout_secs,
+        on_pre_failure,
+        clear,
+        hook_source,
+        source,
+    } = flags;
+    let touched = !pre.is_empty()
+        || !post.is_empty()
+        || !post_on_failure.is_empty()
+        || timeout_secs.is_some()
+        || on_pre_failure.is_some()
+        || clear;
+    if !touched {
+        if hook_source.is_some() {
+            return Err(
+                "--hook-source requires --hook-pre/--hook-post/--hook-post-on-failure/--hook-timeout/--on-pre-failure/--clear-hooks"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    }
+    if hook_source.is_some() && source.is_some() {
+        return Err("--hook-source cannot be combined with --source".to_string());
+    }
+    let Some(target) = hook_source.or_else(|| source.and_then(|path| path.to_str())) else {
+        return Err(
+            "--hook-pre/--hook-post/--hook-post-on-failure/--hook-timeout/--on-pre-failure/--clear-hooks require --source or --hook-source"
+                .to_string(),
+        );
+    };
+    if clear {
+        if !pre.is_empty()
+            || !post.is_empty()
+            || !post_on_failure.is_empty()
+            || timeout_secs.is_some()
+            || on_pre_failure.is_some()
+        {
+            return Err("--clear-hooks cannot be combined with other hook flags".to_string());
+        }
+        return Ok(Some(limnium_cli::ipc::HooksUpdate {
+            source: target.to_string(),
+            hooks: SourceHooks::default(),
+        }));
+    }
+    let on_pre_failure = match on_pre_failure {
+        Some(text) => PreFailurePolicy::parse(text)
+            .ok_or_else(|| format!("invalid --on-pre-failure `{text}` (use abort or continue)"))?,
+        None => PreFailurePolicy::Abort,
+    };
+    let hooks = SourceHooks {
+        pre: pre.to_vec(),
+        post: post.to_vec(),
+        post_on_failure: post_on_failure.to_vec(),
+        timeout_secs,
+        on_pre_failure,
+    };
+    hooks.validate()?;
+    Ok(Some(limnium_cli::ipc::HooksUpdate {
+        source: target.to_string(),
+        hooks,
+    }))
 }
 
 /// Cloud sync fields for `limnium schedule` (#90).
@@ -6444,6 +6673,7 @@ fn schedule(
     cloud: &ScheduleCloudArgs,
     exclusions: Option<&limnium_core::exclusions::ExclusionRules>,
     exclude_source: Option<&Path>,
+    hooks: Option<&limnium_cli::ipc::HooksUpdate>,
 ) -> CmdResult {
     Vault::open(vault_dir)?;
     let changed = source.is_some()
@@ -6454,7 +6684,8 @@ fn schedule(
         || continuous.is_some()
         || duplicates_monitor.is_some()
         || exclusions.is_some()
-        || exclude_source.is_some();
+        || exclude_source.is_some()
+        || hooks.is_some();
     let limits_changed = limits.is_some();
     let apfs_changed = apfs.is_some();
     let paused_changed = paused.is_some() || pause_until_ms.is_some();
@@ -6479,6 +6710,9 @@ fn schedule(
                     exclusions.cloned()
                 },
                 source_exclusions: exclude_source.zip(exclusions.cloned()),
+                hooks_update: hooks
+                    .as_ref()
+                    .map(|update| (update.source.clone(), update.hooks.clone())),
             },
         )?
     } else {
@@ -12009,6 +12243,20 @@ fn print_schedule(value: &serde_json::Value) {
             source["path"].as_str().unwrap_or("?"),
             source["tag"].as_str().unwrap_or("?")
         );
+        if let Some(hooks) = source.get("hooks").filter(|hooks| hooks.is_object()) {
+            let count = |list: &str| hooks[list].as_array().map_or(0, Vec::len);
+            let (pre, post, post_on_failure) =
+                (count("pre"), count("post"), count("post_on_failure"));
+            if pre + post + post_on_failure > 0 {
+                println!(
+                    "      hooks: {pre} pre · {post} post · {post_on_failure} post-on-failure · timeout {} s · on pre failure {}",
+                    hooks["timeout_secs"]
+                        .as_u64()
+                        .unwrap_or(limnium_cli::hooks::DEFAULT_HOOK_TIMEOUT_SECS),
+                    hooks["on_pre_failure"].as_str().unwrap_or("abort")
+                );
+            }
+        }
     }
     if let Some(retention) = value.get("retention").filter(|r| r.is_object()) {
         let field = |name: &str| {
@@ -12391,6 +12639,26 @@ fn policy_cmd(vault_dir: &Path, identity: Option<&Path>, action: &PolicyAction) 
             let options = policy_plan_options(vault_dir, *years, growth, restore)?;
             let explanation = resolved.policy.explain(&options)?;
             let maintenance = limnium_cli::maintenance::MaintenanceState::load(vault_dir);
+            // Command hooks live in daemon.json (policy.json stays
+            // data-only, #196); list them so `policy show` is the single
+            // place an operator sees what runs around snapshots.
+            let source_hooks: Vec<serde_json::Value> = DaemonConfig::load(vault_dir).map_or_else(
+                |_| Vec::new(),
+                |config| {
+                    config
+                        .sources
+                        .iter()
+                        .filter(|source| !source.hooks.is_empty())
+                        .map(|source| {
+                            serde_json::json!({
+                                "path": source.path.display().to_string(),
+                                "tag": source.tag,
+                                "hooks": source.hooks,
+                            })
+                        })
+                        .collect()
+                },
+            );
             Ok(serde_json::json!({
                 "source": resolved.source,
                 "migration": resolved.migration,
@@ -12400,6 +12668,7 @@ fn policy_cmd(vault_dir: &Path, identity: Option<&Path>, action: &PolicyAction) 
                 "projection": explanation.projection,
                 "guardrails": explanation.projection.guardrails,
                 "maintenance": limnium_cli::maintenance::status_view(&maintenance),
+                "source_hooks": source_hooks,
             }))
         }
         PolicyAction::Validate => {
@@ -13482,6 +13751,22 @@ fn print_policy_show(value: &serde_json::Value) {
             "{}: {}",
             section["section"].as_str().unwrap_or("?"),
             section["summary"].as_str().unwrap_or("?")
+        );
+    }
+    for entry in value["source_hooks"].as_array().into_iter().flatten() {
+        let hooks = &entry["hooks"];
+        let count = |list: &str| hooks[list].as_array().map_or(0, Vec::len);
+        println!(
+            "hooks for {} (tag {}): {} pre · {} post · {} post-on-failure · timeout {} s · on pre failure {}",
+            entry["path"].as_str().unwrap_or("?"),
+            entry["tag"].as_str().unwrap_or("?"),
+            count("pre"),
+            count("post"),
+            count("post_on_failure"),
+            hooks["timeout_secs"]
+                .as_u64()
+                .unwrap_or(limnium_cli::hooks::DEFAULT_HOOK_TIMEOUT_SECS),
+            hooks["on_pre_failure"].as_str().unwrap_or("abort"),
         );
     }
     if value["projection"].is_object() {
