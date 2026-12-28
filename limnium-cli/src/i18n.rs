@@ -832,6 +832,15 @@ pub mod keys {
         CLI_ERROR_WORM_DAEMON => "cli.error.worm_daemon",
         CLI_ERROR_NO_DAEMON_ENDPOINT => "cli.error.no_daemon_endpoint",
         CLI_ERROR_CLI_THREAD => "cli.error.cli_thread",
+        // Browser restore portal (#214)
+        WEB_TITLE => "web.title",
+        WEB_ACCESS_TOKEN => "web.access_token",
+        WEB_OPEN_VAULT => "web.open_vault",
+        WEB_READ_ONLY => "web.read_only",
+        WEB_VERSIONS => "web.versions",
+        WEB_DOWNLOAD => "web.download",
+        WEB_NO_PREVIEW => "web.no_preview",
+        WEB_SEARCH_HINT => "web.search_hint",
     }
 
     /// Top-level CLI command names (clap kebab-case), mirrored by the

@@ -231,6 +231,14 @@
     "cli.cmd.completions.about": "Print a shell completion script for `limnium` and `limniumd` (bash, zsh, fish, PowerShell, elvish)",
     "cli.cmd.man.about": "Render roff man pages for `limnium` and every subcommand plus `limniumd` into a directory (`limnium.1`, `limnium-<cmd>.1`, `limniumd.1`)",
     "cli.cmd.alerts.about": "Alerting: dead-man's-switch heartbeats and test alerts (#211); webhooks are configured with `limnium notify`",
-    "cli.cmd.ai.about": "Opt-in AI assistant: OpenAI-compatible model endpoint for read-only Q&A, duplicate review, and folder organization plans (advisory only)"
+    "cli.cmd.ai.about": "Opt-in AI assistant: OpenAI-compatible model endpoint for read-only Q&A, duplicate review, and folder organization plans (advisory only)",
+    "web.title": "Limnium vault",
+    "web.access_token": "Access token",
+    "web.open_vault": "Open vault",
+    "web.read_only": "Read-only access",
+    "web.versions": "Versions",
+    "web.download": "Download",
+    "web.no_preview": "No text preview for this file",
+    "web.search_hint": "Search files across snapshots"
   }
 }

@@ -231,6 +231,14 @@
     "cli.cmd.completions.about": "Imprime um script de autocompletar do shell para `limnium` e `limniumd` (bash, zsh, fish, PowerShell, elvish)",
     "cli.cmd.man.about": "Gera páginas man roff para `limnium` e cada subcomando além de `limniumd` em um diretório (`limnium.1`, `limnium-<cmd>.1`, `limniumd.1`)",
     "cli.cmd.alerts.about": "Alertas: batimentos dead-man's switch e alertas de teste (#211); os webhooks são configurados com `limnium notify`",
-    "cli.cmd.ai.about": "Assistente de IA opcional: endpoint de modelo compatível com OpenAI para perguntas e respostas somente leitura, revisão de duplicatas e planos de organização de pastas (apenas consultivo)"
+    "cli.cmd.ai.about": "Assistente de IA opcional: endpoint de modelo compatível com OpenAI para perguntas e respostas somente leitura, revisão de duplicatas e planos de organização de pastas (apenas consultivo)",
+    "web.title": "Cofre Limnium",
+    "web.access_token": "Token de acesso",
+    "web.open_vault": "Abrir cofre",
+    "web.read_only": "Acesso somente leitura",
+    "web.versions": "Versões",
+    "web.download": "Baixar",
+    "web.no_preview": "Sem pré-visualização de texto para este arquivo",
+    "web.search_hint": "Pesquisar arquivos em todas as capturas"
   }
 }

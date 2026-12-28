@@ -107,6 +107,9 @@ pub struct ServeConfig {
     /// Enable the read-only `WebDAV` snapshot bridge at `/dav/` (#97).
     #[serde(default)]
     pub webdav: bool,
+    /// Enable the read-only browser restore portal at `/ui` (#214).
+    #[serde(default)]
+    pub ui: bool,
     /// Bandwidth limits and pause windows for served transfers (#97).
     #[serde(default)]
     pub limits: RateLimitConfig,
@@ -1246,6 +1249,21 @@ fn write_response<W: Write>(
 // ---------------------------------------------------------------------------
 
 fn process(req: &ParsedRequest, ctx: &Arc<ServerCtx>) -> Response {
+    // Browser portal static assets and the locale catalog are public
+    // (they carry no vault data); the portal API needs normal host auth.
+    if matches!(
+        req.path.as_str(),
+        "/ui" | "/ui/" | "/ui/app.js" | "/ui/app.css" | "/ui/api/i18n"
+    ) {
+        if !ctx.config.ui {
+            return Response::text(404, "Not Found", "no such endpoint");
+        }
+        if req.method != "GET" {
+            return Response::text(405, "Method Not Allowed", "the browser portal is read-only")
+                .header("Allow", "GET");
+        }
+        return ui_to_response(crate::serve_ui::public_asset(&req.path, &req.query));
+    }
     if req.method == "GET" && req.path == "/health" {
         return Response::json(
             200,
@@ -1268,6 +1286,23 @@ fn process(req: &ParsedRequest, ctx: &Arc<ServerCtx>) -> Response {
             }
         }
     };
+    if req.path == "/ui/api" || req.path.starts_with("/ui/api/") {
+        let resp = if !ctx.config.ui {
+            Response::text(404, "Not Found", "no such endpoint")
+        } else if req.method != "GET" {
+            Response::text(405, "Method Not Allowed", "the browser portal is read-only")
+                .header("Allow", "GET")
+        } else {
+            ui_to_response(crate::serve_ui::handle_api(
+                &req.path,
+                &req.query,
+                &host,
+                &ctx.vault_dir,
+            ))
+        };
+        record_request(ctx, &host, &resp);
+        return resp;
+    }
     if is_dav {
         let resp = match &ctx.webdav {
             Some(bridge) => {
@@ -1282,6 +1317,17 @@ fn process(req: &ParsedRequest, ctx: &Arc<ServerCtx>) -> Response {
     let resp = route(req, ctx, &host);
     record_request(ctx, &host, &resp);
     resp
+}
+
+fn ui_to_response(ui: crate::serve_ui::UiResponse) -> Response {
+    let mut headers = vec![("Content-Type".to_string(), ui.content_type)];
+    headers.extend(ui.extra_headers);
+    Response {
+        status: ui.status,
+        reason: ui.reason,
+        headers,
+        body: ui.body,
+    }
 }
 
 fn dav_to_response(dav: DavResponse) -> Response {
