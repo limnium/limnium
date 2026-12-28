@@ -1000,6 +1000,25 @@ enum AnchorAction {
         /// `<vault>/catalog.anchor.json` (e.g. an offsite copy).
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Also check the stored witness receipts against a transparency
+        /// witness (#216): a witness URL (`http://`/`https://`) or a
+        /// witness data directory.
+        #[arg(long, value_name = "DIR_OR_URL")]
+        witness: Option<String>,
+        /// Pin the witness Ed25519 public key (hex) for `--witness`.
+        #[arg(long = "witness-key", value_name = "HEX")]
+        witness_key: Option<String>,
+    },
+    /// Record the current anchor digest in an external transparency
+    /// witness and store its signed receipt (#216).
+    Witness {
+        /// Witness server URL (`http://` or `https://`).
+        #[arg(long, conflicts_with = "dir")]
+        url: Option<String>,
+        /// Append directly to a witness data directory (local/offline
+        /// witness; sync it to a second host).
+        #[arg(long, conflicts_with = "url")]
+        dir: Option<PathBuf>,
     },
 }
 
@@ -11878,6 +11897,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "hold" => print_hold(value),
         "worm" => print_worm(value),
         "anchor-show" | "anchor-sign" | "anchor-verify" => print_anchor(value),
+        "anchor-witness" => print_anchor_witness(value),
         "compliance-report" => print_compliance_report(value),
         "compliance-verify" => print_compliance_verify(value),
         "device-inspect" => print_ios_info(value),
@@ -13580,6 +13600,7 @@ fn print_compliance_verify(value: &serde_json::Value) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn anchor_cmd(vault_dir: &Path, action: &AnchorAction) -> CmdResult {
     ensure_vault_dir(vault_dir)?;
     match action {
@@ -13615,7 +13636,11 @@ fn anchor_cmd(vault_dir: &Path, action: &AnchorAction) -> CmdResult {
             }
             Ok(value)
         }
-        AnchorAction::Verify { file } => {
+        AnchorAction::Verify {
+            file,
+            witness,
+            witness_key,
+        } => {
             let (anchor, source) = if let Some(path) = file {
                 let bytes = std::fs::read(path)?;
                 let anchor = limnium_core::parse_catalog_anchor(&bytes)?;
@@ -13654,7 +13679,40 @@ fn anchor_cmd(vault_dir: &Path, action: &AnchorAction) -> CmdResult {
                 .with_detail("anchor_digest", verification.anchor_digest.clone());
                 value["alert"] = raise_cli_alert(vault_dir, &event)?;
             }
+            if let Some(witness) = witness {
+                let local_ok = verification.ok;
+                let source = limnium_core::witness::open_witness(witness)?;
+                let report = limnium_core::witness::verify_witness(
+                    vault_dir,
+                    source.as_ref(),
+                    Some(&anchor),
+                    witness_key.as_deref(),
+                )?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("local_ok".to_string(), serde_json::Value::Bool(local_ok));
+                    object.insert(
+                        "ok".to_string(),
+                        serde_json::Value::Bool(local_ok && report.ok),
+                    );
+                    object.insert("witness".to_string(), to_json(&report)?);
+                }
+            }
             Ok(value)
+        }
+        AnchorAction::Witness { url, dir } => {
+            let report = match (url, dir) {
+                (Some(url), None) => limnium_core::witness::submit_to_url(vault_dir, url)?,
+                (None, Some(dir)) => {
+                    limnium_core::witness::submit_to_dir(vault_dir, dir, limnium_core::now_ms())?
+                }
+                _ => {
+                    return Err(limnium_core::VaultError::InvalidInput(
+                        "`limnium anchor witness` requires exactly one of --url <URL> or --dir <DIR>"
+                            .to_string(),
+                    ));
+                }
+            };
+            to_json(report)
         }
     }
 }
@@ -14014,6 +14072,37 @@ fn print_anchor(value: &serde_json::Value) {
         for error in value["errors"].as_array().into_iter().flatten() {
             println!("  ! {}", error.as_str().unwrap_or("?"));
         }
+        if let Some(witness) = value.get("witness").filter(|v| v.is_object()) {
+            println!(
+                "  witness: {} ({}) · tree size {} · key {} · receipts {} · source {}",
+                witness["status"].as_str().unwrap_or("?"),
+                if witness["ok"].as_bool().unwrap_or(false) {
+                    "ok"
+                } else {
+                    "FAILED"
+                },
+                witness["witness_tree_size"],
+                witness["witness_public_key"].as_str().unwrap_or("none"),
+                witness["receipts"],
+                witness["source"].as_str().unwrap_or("?"),
+            );
+            if let Some(latest) = witness
+                .get("latest_witnessed")
+                .filter(|value| value.is_object())
+            {
+                println!(
+                    "    witnessed: max seq {} · {} snapshot(s) · leaf {} of tree size {} · digest {}",
+                    latest["max_seq"],
+                    latest["snapshots"],
+                    latest["leaf_index"],
+                    latest["tree_size"],
+                    latest["anchor_digest"].as_str().unwrap_or("?"),
+                );
+            }
+            for error in witness["errors"].as_array().into_iter().flatten() {
+                println!("  ! {}", error.as_str().unwrap_or("?"));
+            }
+        }
         return;
     }
     println!(
@@ -14027,6 +14116,20 @@ fn print_anchor(value: &serde_json::Value) {
     if let Some(out) = value["out"].as_str() {
         println!("written: {out}");
     }
+}
+
+fn print_anchor_witness(value: &serde_json::Value) {
+    println!(
+        "anchor witnessed: digest {} · {} snapshot(s) · max seq {} · receipt leaf {} of tree size {} · witness {} · {} receipt(s) stored",
+        value["anchor_digest"].as_str().unwrap_or("?"),
+        value["snapshots"],
+        value["max_seq"],
+        value["receipt"]["leaf_index"],
+        value["receipt"]["tree_size"],
+        value["witness_public_key"].as_str().unwrap_or("?"),
+        value["receipts_total"],
+    );
+    println!("  source: {}", value["source"].as_str().unwrap_or("?"));
 }
 
 fn print_policy_validate(value: &serde_json::Value) {
@@ -14392,6 +14495,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             AnchorAction::Show => "anchor-show",
             AnchorAction::Sign { .. } => "anchor-sign",
             AnchorAction::Verify { .. } => "anchor-verify",
+            AnchorAction::Witness { .. } => "anchor-witness",
         },
         Cmd::Export { action } => match action {
             ExportAction::Init { .. } => "export-init",

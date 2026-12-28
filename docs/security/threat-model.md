@@ -139,6 +139,30 @@ Secrets in process memory are not locked or zeroized by the product.
   mutable state, and a rollback of the catalog *and* the local anchor
   together is only detected against an anchor copy stored offsite
   (`limnium anchor verify --file <offsite-anchor.json>`).
+- **External transparency witness (#216).** `limnium anchor witness
+  --url <witness>` submits the anchor digest to a witness outside the
+  attacker's control and stores the signed receipt in
+  `<vault>/catalog.anchor.receipts.json`; `limnium anchor verify
+  --witness <dir|url>` checks receipts against the witness's signed
+  tree head (RFC 6962 inclusion and consistency proofs) and compares
+  the vault anchor with the latest witnessed anchor. Trust
+  assumptions: the witness host and its Ed25519 key (`witness.key`) are
+  a separate trust domain from the vault and its backups; the witness
+  is append-only, so it can withhold service or present different
+  views to different clients, but cannot forge receipts or rewrite a
+  tree without failing consistency verification (shrunken tree,
+  different root for the same size, or an inconsistent proof is
+  reported as `split_view`). A rollback of the catalog *and* the local
+  anchor together is reported as `rollback` because the vault anchor
+  is behind the witnessed anchor. The witness key is pinned on first
+  use and can be pinned explicitly with `--witness-key`; `anchor
+  witness --dir` covers a synced second-host directory. Key-compromise
+  recovery: the witness key only signs tree heads, never anchors or
+  data — rotate it by starting a new witness (new key, fresh receipts)
+  and keep verifying old receipts with their original pinned key; a
+  compromised anchor-signing key is still bounded by the witness log
+  (receipts record the anchor it signed) and by rotating the vault's
+  signer (`keys/signers.json`).
 - **Restore path safety.** Snapshot entry names are validated before
   joining a destination path (engine `validate_tree_name` rejects
   empty/`.`/`..`/separators; `serve` rejects unsafe and reserved names),
@@ -220,6 +244,14 @@ Secrets in process memory are not locked or zeroized by the product.
   is future engine work; rewrap is envelope-only today.
 - **Unencrypted metadata** (see §2) and **process memory**: secrets are
   held in normal process memory (no mlock/zeroize guarantee).
+- **Witness availability and first-use pinning.** An unreachable
+  witness blocks `anchor verify --witness` (it fails closed); a
+  malicious witness can refuse submissions or show split views across
+  clients — verify reports any inconsistency with signed receipts, and
+  pinning `--witness-key` keeps the witness identity fixed. A receipt
+  is only as strong as the witness's key custody; compromise of
+  `witness.key` allows rewriting that witness's history (use a second
+  witness or rotate the key).
 
 ## 4. Daemon IPC authentication and ACLs
 

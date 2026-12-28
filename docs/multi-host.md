@@ -113,3 +113,71 @@ fingerprint check plus an exact hash-map lookup. The product catalog
 is read only at snapshot start and inside the commit critical section.
 `limnium-core/tests/multi_host_acceptance.rs` asserts the measured
 per-refresh cost stays below 5% of snapshot time.
+
+## External transparency witness (#216)
+
+A signed catalog anchor detects rollback of `catalog.json`, but the
+anchor lives with the vault (or an offsite copy the attacker may also
+control). A **witness** on a host the attacker does not control makes
+rollback detection credible: it is an append-only RFC 6962 Merkle log
+that commits each anchor digest as a leaf and returns a signed receipt.
+
+### Commands
+
+```sh
+# Deploy the witness on a second host (or behind a TLS reverse proxy):
+limnium-witness --data /var/lib/limnium-witness --bind 127.0.0.1:7879
+
+# Record the current anchor digest and store the signed receipt:
+limnium anchor witness --url https://witness.example
+limnium anchor witness --dir /mnt/second-host/limnium-witness   # synced dir
+
+# Verify local anchor + receipts against the witness's current head:
+limnium anchor verify --witness https://witness.example
+limnium anchor verify --witness /mnt/second-host/limnium-witness
+limnium anchor verify --witness https://witness.example --witness-key <hex>
+```
+
+`limnium-witness` keeps `witness.key` (Ed25519 PKCS#8 PEM),
+`leaves.json` (append-only anchor digests), and `witness.json` (public
+key) in `--data`. It serves `POST /submit {"anchor_digest": "<hex>"}` →
+receipt (leaf index, signed tree head, inclusion proof), `GET /sth` →
+signed tree head, `GET /consistency?first=N&second=M` → RFC 6962
+consistency proof, and `GET /info`. Bind to loopback and terminate TLS
+in front (or restrict the listener to a private network) when the
+witness is remote; the witness exposes no delete/modify endpoint.
+
+Receipts are stored per vault in `catalog.anchor.receipts.json` with
+the witnessed anchor's `snapshots` / `max_seq` and the witness public
+key. `anchor verify --witness` checks every receipt signed by the
+witness key (receipts from other witnesses are skipped, so multiple
+witnesses can coexist):
+
+| Condition | Witness status |
+|---|---|
+| receipts verify, vault anchor matches the latest witnessed anchor | `ok` |
+| receipts verify, vault anchor advanced past the last witnessed anchor | `ahead` (ok — witness the new anchor) |
+| vault anchor is behind the latest witnessed anchor (catalog *and* anchor rolled back together) | `rollback` |
+| witness tree shrank, signed two roots for one size, failed a consistency proof, or the anchor differs at the same sequence | `split_view` |
+| receipt signature/inclusion failed, key pin mismatch, or witness unreachable | `invalid` |
+| no receipts from this witness | `no_receipts` |
+
+`anchor verify --witness` exits non-zero when `ok` is false; the top-level
+`local_ok` keeps the local anchor result. `--witness-key <hex>` pins the
+witness Ed25519 key (otherwise it is pinned by the receipts and the
+witness's presented key).
+
+### Second-host mode and trust assumptions
+
+The witness is a separate trust domain: it can withhold service, but it
+cannot forge receipts and cannot rewrite its tree without failing
+consistency verification. Run `limnium-witness` on the second host and
+point `--url` at it (private network / VPN), or run `anchor witness
+--dir` against a witness directory synchronized through the existing
+SFTP/SMB providers and verify from the other side with `anchor verify
+--witness <dir>`. Keep offsite anchor copies (`anchor sign --out`)
+alongside witness receipts; `--witness-key` pins the witness identity.
+If the witness key is compromised, start a new witness (new key, fresh
+receipts) and keep verifying old receipts with their original pinned
+key; the witness key only signs tree heads and never anchors or vault
+data.
