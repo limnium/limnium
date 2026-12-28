@@ -171,6 +171,7 @@ mod unix_daemon {
                 duplicates_monitor: None,
                 exclusions: None,
                 hooks: None,
+                export: None,
             },
         )
         .expect("schedule set");

@@ -750,6 +750,47 @@ enum ExportAction {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Mark a detachable volume as a Limnium export disk (#209): writes
+    /// `limnium-export-id`, the marker every export command requires so
+    /// the wrong disk can never be mistaken for the offsite one.
+    Init {
+        #[arg(long, value_name = "DIR")]
+        to: PathBuf,
+    },
+    /// Write an air-gap export set (checksummed vault copy, README,
+    /// recovery kit, manifest) onto the marked volume and optionally
+    /// rotate older sets (#209).
+    #[command(alias = "one-shot")]
+    Run {
+        #[arg(long, value_name = "DIR")]
+        to: PathBuf,
+        /// Keep the newest N complete sets on the volume after this
+        /// export (`0` or omitted: never rotate).
+        #[arg(long)]
+        rotate: Option<u32>,
+        /// Restore verification of the finished set: `sample` (default),
+        /// `full`, or `none`.
+        #[arg(long, default_value = "sample")]
+        verify: String,
+    },
+    /// Verify a set on the marked volume: SHA-256 checksums and a
+    /// restore verification of the exported vault copy (#209).
+    Verify {
+        #[arg(long, value_name = "DIR")]
+        to: PathBuf,
+        /// Verify this set instead of the newest complete one.
+        #[arg(long)]
+        set: Option<String>,
+        /// Restore verification strength: `sample` (default), `full`, or
+        /// `none` (checksums only).
+        #[arg(long, default_value = "sample")]
+        verify: String,
+    },
+    /// List the export sets on the marked volume (#209).
+    List {
+        #[arg(long, value_name = "DIR")]
+        to: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, Subcommand)]
@@ -2353,6 +2394,25 @@ enum Cmd {
         /// of --source (#196).
         #[arg(long = "hook-source", value_name = "PATH_OR_TAG")]
         hook_source: Option<String>,
+        /// Scheduled air-gap export onto this marked, detachable volume
+        /// (#209): the daemon exports there when due and the disk is
+        /// attached (`limnium export init --to <dir>` marks it once).
+        #[arg(long = "export-to", value_name = "DIR")]
+        export_to: Option<PathBuf>,
+        /// Keep the newest N export sets on the volume after each export
+        /// (#209); `0` never rotates.
+        #[arg(long = "export-rotate", value_name = "N")]
+        export_rotate: Option<u32>,
+        /// Restore verification of a finished export set: `sample`
+        /// (default), `full`, or `none` (#209).
+        #[arg(long = "export-verify", value_name = "MODE")]
+        export_verify: Option<String>,
+        /// Export cadence: `1d`, `6h`, `3600` (#209; default 1 day).
+        #[arg(long = "export-every", value_name = "DURATION")]
+        export_every: Option<String>,
+        /// Disable the scheduled air-gap export (#209).
+        #[arg(long = "clear-export")]
+        clear_export: bool,
     },
     /// Validate, explain, plan (what-if), or migrate the declarative
     /// policy document `<vault>/policy.json` (#114).
@@ -2949,6 +3009,12 @@ fn run_cli() -> ExitCode {
                 | Cmd::Worm { .. }
                 | Cmd::Anchor { .. }
                 | Cmd::Compliance { .. }
+                | Cmd::Export {
+                    action: ExportAction::Init { .. }
+                        | ExportAction::Verify { .. }
+                        | ExportAction::List { .. }
+                        | ExportAction::Sparsebundle { .. },
+                }
                 | Cmd::Device { .. }
                 | Cmd::Photos { .. }
                 | Cmd::Target { .. }
@@ -4166,7 +4232,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         } => retention_cmd(vault_dir, policy, show, clear, path, clear_paths),
         Cmd::Tier { action } => tier_cmd(vault_dir, action),
         Cmd::WarmBack { all, slabs } => warm_back_cmd(vault_dir, all, slabs),
-        Cmd::Export { action } => export_cmd(vault_dir, action),
+        Cmd::Export { action } => export_cmd(vault_dir, identity, &action),
         command @ Cmd::Verify { .. } => verify_cmd_args(vault_dir, &command, identity),
         Cmd::Providers(args) => providers_cmd(&args),
         Cmd::Provider { action } => provider_cmd(vault_dir, action, json),
@@ -4223,6 +4289,11 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             on_pre_failure,
             clear_hooks,
             hook_source,
+            export_to,
+            export_rotate,
+            export_verify,
+            export_every,
+            clear_export,
         } => {
             let hooks = hook_flags_update(&HookFlags {
                 pre: &hook_pre,
@@ -4234,6 +4305,14 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 hook_source: hook_source.as_deref(),
                 source: source.as_deref(),
             })
+            .map_err(limnium_core::VaultError::Corrupt)?;
+            let export = export_schedule_patch(
+                export_to,
+                export_rotate,
+                export_verify.as_deref(),
+                export_every.as_deref(),
+                clear_export,
+            )
             .map_err(limnium_core::VaultError::Corrupt)?;
             let limits = if upload_bps.is_some()
                 || download_bps.is_some()
@@ -4328,6 +4407,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 exclusion_rules.as_ref(),
                 exclude_source.as_deref(),
                 hooks.as_ref(),
+                export,
             )
         }
         Cmd::Daemon { action } => daemon_service(vault_dir, action),
@@ -4497,6 +4577,11 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             on_pre_failure,
             clear_hooks,
             hook_source,
+            export_to,
+            export_rotate,
+            export_verify,
+            export_every,
+            clear_export,
             ..
         } => {
             let exclusion_rules = parse_exclusion_flags(
@@ -4529,6 +4614,14 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     .map(|path| path.to_string_lossy().to_string()),
                 exclusions: rules,
             });
+            let export = export_schedule_patch(
+                export_to.clone(),
+                *export_rotate,
+                export_verify.as_deref(),
+                export_every.as_deref(),
+                *clear_export,
+            )
+            .map_err(|message| error_line(&message))?;
             let apfs = match (apfs_snapshot, no_apfs_snapshot) {
                 (true, true) => {
                     return Err(
@@ -4606,6 +4699,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     || apfs.is_some()
                     || exclusion_update.is_some()
                     || hooks.is_some()
+                    || export.is_some()
                     || cloud_touched
                 {
                     return Err(error_line(
@@ -4628,6 +4722,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     || apfs.is_some()
                     || exclusion_update.is_some()
                     || hooks.is_some()
+                    || export.is_some()
                 {
                     return Err(
                         "error: cloud sync schedule options cannot be combined with                          --source/--remove-source/--rpo/--signing-key/rate-limit/--duplicates-monitor/--apfs-snapshot/--exclude flags over daemon IPC"
@@ -4654,6 +4749,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 apfs,
                 exclusion_update,
                 hooks.as_ref(),
+                export,
             )
             .map_err(|message| error_line(&message))
         }
@@ -5000,6 +5096,20 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
         Cmd::Ai { action } => ai_daemon_request(action),
         Cmd::Hold { action } => {
             hold_daemon_request(action.as_ref()).map_err(|message| error_line(&message))
+        }
+        Cmd::Export {
+            action: ExportAction::Run { to, rotate, verify },
+        } => {
+            limnium_core::airgap::ExportVerify::parse(verify).ok_or_else(|| {
+                error_line(&format!(
+                    "invalid --verify `{verify}` (use sample, full, or none)"
+                ))
+            })?;
+            Ok(Request::ExportRun {
+                to: Some(to.to_string_lossy().to_string()),
+                rotate: *rotate,
+                verify: Some(verify.clone()),
+            })
         }
         Cmd::Worm { .. } => Err(error_text(i18n_keys::CLI_ERROR_WORM_DAEMON)),
         Cmd::Recovery {
@@ -6481,6 +6591,7 @@ fn schedule_daemon_request(
     apfs: Option<bool>,
     exclusions: Option<limnium_cli::ipc::ExclusionUpdate>,
     hooks: Option<&limnium_cli::ipc::HooksUpdate>,
+    export: Option<limnium_cli::ipc::ExportSchedulePatch>,
 ) -> Result<Request, String> {
     if signing_key.is_some() {
         return Err(
@@ -6498,7 +6609,8 @@ fn schedule_daemon_request(
         || continuous.is_some()
         || duplicates_monitor.is_some()
         || exclusions.is_some()
-        || hooks.is_some();
+        || hooks.is_some()
+        || export.is_some();
     if apfs.is_some() {
         if changed {
             return Err(
@@ -6522,6 +6634,7 @@ fn schedule_daemon_request(
         duplicates_monitor,
         exclusions,
         hooks: hooks.cloned().map(Box::new),
+        export,
     })
 }
 
@@ -6613,6 +6726,42 @@ fn hook_flags_update(
     }))
 }
 
+/// Build the export-schedule patch from the `--export-*` flags (#209);
+/// `Ok(None)` means no export flag was given.
+fn export_schedule_patch(
+    to: Option<PathBuf>,
+    rotate: Option<u32>,
+    verify: Option<&str>,
+    every: Option<&str>,
+    clear: bool,
+) -> Result<Option<limnium_cli::ipc::ExportSchedulePatch>, String> {
+    let touched = to.is_some() || rotate.is_some() || verify.is_some() || every.is_some();
+    if !touched && !clear {
+        return Ok(None);
+    }
+    if clear && touched {
+        return Err("--clear-export cannot be combined with --export-* flags".to_string());
+    }
+    let every_secs = match every {
+        Some(text) => Some(
+            parse_pause_for_ms(text)
+                .ok_or_else(|| format!("invalid --export-every `{text}` (use e.g. 6h, 1d)"))?
+                / 1_000,
+        ),
+        None => None,
+    };
+    if let Some(0) = every_secs {
+        return Err("--export-every must be at least one second".to_string());
+    }
+    Ok(Some(limnium_cli::ipc::ExportSchedulePatch {
+        clear,
+        to: to.map(|path| path.to_string_lossy().to_string()),
+        rotate,
+        verify: verify.map(str::to_string),
+        every_secs,
+    }))
+}
+
 /// Cloud sync fields for `limnium schedule` (#90).
 struct ScheduleCloudArgs {
     providers: Vec<String>,
@@ -6674,6 +6823,7 @@ fn schedule(
     exclusions: Option<&limnium_core::exclusions::ExclusionRules>,
     exclude_source: Option<&Path>,
     hooks: Option<&limnium_cli::ipc::HooksUpdate>,
+    export: Option<limnium_cli::ipc::ExportSchedulePatch>,
 ) -> CmdResult {
     Vault::open(vault_dir)?;
     let changed = source.is_some()
@@ -6685,7 +6835,8 @@ fn schedule(
         || duplicates_monitor.is_some()
         || exclusions.is_some()
         || exclude_source.is_some()
-        || hooks.is_some();
+        || hooks.is_some()
+        || export.is_some();
     let limits_changed = limits.is_some();
     let apfs_changed = apfs.is_some();
     let paused_changed = paused.is_some() || pause_until_ms.is_some();
@@ -6713,6 +6864,7 @@ fn schedule(
                 hooks_update: hooks
                     .as_ref()
                     .map(|update| (update.source.clone(), update.hooks.clone())),
+                export,
             },
         )?
     } else {
@@ -6784,6 +6936,7 @@ fn schedule(
         "paused": cfg.paused,
         "paused_until_ms": cfg.paused_until_ms,
         "exclusions": cfg.exclusions,
+        "export": cfg.export,
     }))
 }
 
@@ -6896,14 +7049,71 @@ fn warm_back_cmd(vault_dir: &Path, all: bool, slabs: Vec<String>) -> CmdResult {
     })
 }
 
-fn export_cmd(vault_dir: &Path, action: ExportAction) -> CmdResult {
+fn export_cmd(vault_dir: &Path, identity: Option<&Path>, action: &ExportAction) -> CmdResult {
+    use limnium_core::airgap;
     match action {
         ExportAction::Sparsebundle { out } => with_vault(vault_dir, |vault| -> CmdResult {
-            let report = vault.export_sparsebundle(&out)?;
+            let report = vault.export_sparsebundle(out)?;
             serde_json::to_value(report)
                 .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
         }),
+        ExportAction::Init { to } => {
+            let media = airgap::init_media(to)?;
+            Ok(serde_json::json!({
+                "media": media,
+                "marker": airgap::EXPORT_MARKER_FILE,
+            }))
+        }
+        ExportAction::Run { to, rotate, verify } => {
+            let verify = parse_export_verify(verify)?;
+            if *rotate == Some(0) {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "--rotate must keep at least one export set".to_string(),
+                ));
+            }
+            ensure_vault_dir(vault_dir)?;
+            let now = limnium_core::now_ms();
+            let options = airgap::ExportOptions {
+                rotate: *rotate,
+                verify,
+                recovery_kit: true,
+                bin_dir: None,
+                identity: identity.map(Path::to_path_buf),
+                now_ms: now,
+                seed: now,
+            };
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let report = airgap::export(vault, to, &options)?;
+                Ok(serde_json::json!({
+                    "manifest": serde_json::to_value(&report.manifest)?,
+                    "media": report.media.to_string_lossy(),
+                    "rotated": report.rotated,
+                }))
+            })
+        }
+        ExportAction::Verify { to, set, verify } => {
+            let verify = parse_export_verify(verify)?;
+            let verification =
+                airgap::verify_set(to, set.as_deref(), verify, limnium_core::now_ms(), identity)?;
+            to_json(verification)
+        }
+        ExportAction::List { to } => {
+            let media = airgap::media(to)?;
+            let sets = airgap::list_sets(to)?;
+            Ok(serde_json::json!({ "media": media, "sets": sets }))
+        }
     }
+}
+
+fn parse_export_verify(
+    text: &str,
+) -> Result<limnium_core::airgap::ExportVerify, limnium_core::VaultError> {
+    limnium_core::airgap::ExportVerify::parse(text).ok_or_else(|| {
+        limnium_core::VaultError::InvalidInput(format!(
+            "invalid --verify `{text}` (use sample, full, or none)"
+        ))
+    })
 }
 
 fn providers_cmd(args: &ProvidersArgs) -> CmdResult {
@@ -11655,6 +11865,10 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "photos-export" => print_photos_export(value),
         "warm-back" => print_warm_back(value),
         "export" => print_export(value),
+        "export-init" => print_export_init(value),
+        "export-run" => print_export_run(value),
+        "export-verify" => print_export_verify(value),
+        "export-list" => print_export_list(value),
         "cancel" => print_cancel(value),
         "verify" => print_verify(value),
         "consolidate" => print_consolidate(value),
@@ -12229,6 +12443,23 @@ fn print_schedule(value: &serde_json::Value) {
             );
         }
     }
+    if let Some(export) = value.get("export").filter(|e| e.is_object()) {
+        let last_run = export["last_run_ms"]
+            .as_u64()
+            .map_or_else(String::new, |ms| {
+                format!(" · last run {}", limnium_core::iso8601_utc(ms))
+            });
+        println!(
+            "air-gap export: to {} · every {} s · rotate {} · verify {}{}",
+            export["to"].as_str().unwrap_or("?"),
+            export["every_secs"],
+            export["rotate"]
+                .as_u64()
+                .map_or("never".to_string(), |n| n.to_string()),
+            export["verify"].as_str().unwrap_or("sample"),
+            last_run
+        );
+    }
     if let Some(monitor) = value.get("duplicates_monitor").filter(|m| m.is_object()) {
         if monitor["enabled"].as_bool().unwrap_or(false) {
             println!(
@@ -12408,6 +12639,111 @@ fn print_sync(value: &serde_json::Value) {
     let deleted = value["deleted"].as_u64().unwrap_or(0);
     if deleted > 0 {
         println!("  deleted {deleted} path(s) tracked in --from");
+    }
+}
+
+fn print_export_init(value: &serde_json::Value) {
+    println!(
+        "export volume marked: {} (id {})",
+        value["media"]["path"].as_str().unwrap_or("?"),
+        value["media"]["id"].as_str().unwrap_or("?")
+    );
+}
+
+fn print_export_run(value: &serde_json::Value) {
+    let manifest = &value["manifest"];
+    println!(
+        "air-gap export set `{}` written to {} · {} file(s) · {} bytes · verify {} · sealed {}",
+        manifest["set"].as_str().unwrap_or("?"),
+        value["media"].as_str().unwrap_or("?"),
+        manifest["files"],
+        manifest["bytes"],
+        match manifest["verify_ok"].as_bool() {
+            Some(true) => "ok",
+            Some(false) => "FAILED",
+            None => "checksums only",
+        },
+        if manifest["encrypted"].as_bool().unwrap_or(false) {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    if let Some(note) = manifest["verify_note"].as_str() {
+        println!("  verify: {note}");
+    }
+    if let Some(error) = manifest["recovery_kit_error"].as_str() {
+        println!("  recovery kit: {error}");
+    }
+    for rotated in value["rotated"].as_array().into_iter().flatten() {
+        println!("  rotated out: {}", rotated.as_str().unwrap_or("?"));
+    }
+}
+
+fn print_export_verify(value: &serde_json::Value) {
+    println!(
+        "export verify: {} · set `{}` · {} file(s) · {} bytes",
+        if value["ok"].as_bool().unwrap_or(false) {
+            "ok"
+        } else {
+            "FAILED"
+        },
+        value["set"].as_str().unwrap_or("?"),
+        value["checked_files"],
+        value["bytes"]
+    );
+    if let Some(sample) = value.get("sample").filter(|sample| sample.is_object()) {
+        println!(
+            "  restore sample: snapshot #{} · {} verified · {} failed",
+            sample["snapshot"], sample["verified"], sample["failed"]
+        );
+    }
+    for path in value["mismatched"].as_array().into_iter().flatten() {
+        println!("  mismatch: {}", path.as_str().unwrap_or("?"));
+    }
+    for path in value["missing"].as_array().into_iter().flatten() {
+        println!("  missing: {}", path.as_str().unwrap_or("?"));
+    }
+    for path in value["extra"].as_array().into_iter().flatten() {
+        println!("  unexpected file: {}", path.as_str().unwrap_or("?"));
+    }
+    for error in value["errors"].as_array().into_iter().flatten() {
+        println!("  ! {}", error.as_str().unwrap_or("?"));
+    }
+}
+
+fn print_export_list(value: &serde_json::Value) {
+    let media = &value["media"];
+    if media.is_null() {
+        println!("export sets: not a marked Limnium export volume");
+        return;
+    }
+    println!(
+        "export volume {} (id {})",
+        media["path"].as_str().unwrap_or("?"),
+        media["id"].as_str().unwrap_or("?")
+    );
+    let sets = value["sets"].as_array();
+    let count = sets.map_or(0, Vec::len);
+    if count == 0 {
+        println!("  no export sets yet");
+    }
+    for set in sets.into_iter().flatten() {
+        let created = set["created_ms"].as_u64().map_or_else(String::new, |ms| {
+            format!(" · {}", limnium_core::iso8601_utc(ms))
+        });
+        println!(
+            "  · {} · {} file(s) · {} bytes · {}{}",
+            set["name"].as_str().unwrap_or("?"),
+            set["files"],
+            set["bytes"],
+            if set["complete"].as_bool().unwrap_or(false) {
+                "complete"
+            } else {
+                "INCOMPLETE"
+            },
+            created
+        );
     }
 }
 
@@ -13142,9 +13478,12 @@ fn compliance_cmd(vault_dir: &Path, action: &ComplianceAction) -> CmdResult {
                     &limnium_cli::compliance::render_pdf(&report),
                 )?;
                 #[cfg(not(feature = "pdf"))]
-                return Err(limnium_core::VaultError::InvalidInput(
-                    "--pdf requires a build with the `pdf` feature".to_string(),
-                ));
+                {
+                    let _ = path;
+                    return Err(limnium_core::VaultError::InvalidInput(
+                        "--pdf requires a build with the `pdf` feature".to_string(),
+                    ));
+                }
             }
             let mut value = serde_json::to_value(&report)?;
             value["out"] = serde_json::Value::String(out_path.to_string_lossy().to_string());
@@ -14013,7 +14352,6 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Daemon { .. } => "daemon",
         Cmd::Tier { .. } => "tier",
         Cmd::WarmBack { .. } => "warm-back",
-        Cmd::Export { .. } => "export",
         Cmd::Policy { action } => match action {
             PolicyAction::Show { .. } => "policy-show",
             PolicyAction::Validate => "policy-validate",
@@ -14031,6 +14369,13 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             AnchorAction::Show => "anchor-show",
             AnchorAction::Sign { .. } => "anchor-sign",
             AnchorAction::Verify { .. } => "anchor-verify",
+        },
+        Cmd::Export { action } => match action {
+            ExportAction::Init { .. } => "export-init",
+            ExportAction::Run { .. } => "export-run",
+            ExportAction::Verify { .. } => "export-verify",
+            ExportAction::List { .. } => "export-list",
+            ExportAction::Sparsebundle { .. } => "export",
         },
         Cmd::Compliance { action } => match action {
             ComplianceAction::Report { .. } => "compliance-report",

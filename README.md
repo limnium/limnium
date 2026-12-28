@@ -766,6 +766,29 @@ limnium compliance verify <vault>/compliance-report.json --json   # signature + 
 Control mapping, check semantics, and what the report does not claim:
 [`docs/compliance.md`](docs/compliance.md).
 
+### Air-gap export to detachable media (#209)
+
+A marked offsite disk (`limnium-export-id`, never identified by mount
+path) receives checksummed, self-describing export sets — a copy of the
+vault, `SHA256SUMS`, a restore `README.md`, the recovery kit, and an
+`export.json` manifest — each built in a `.partial` directory, verified
+by SHA-256 plus a sampled or full restore verification of the copy, and
+only then renamed into place. The daemon runs the export on schedule
+when the disk is attached and reports `waiting_for_media` otherwise;
+rotation keeps the newest N sets and never touches anything else.
+
+```sh
+limnium export init --to /Volumes/OFFSITE               # mark the disk once
+limnium export run --to /Volumes/OFFSITE --rotate 2 --verify sample
+limnium export verify --to /Volumes/OFFSITE             # checksums + restore sample
+limnium export list --to /Volumes/OFFSITE
+limnium schedule --export-to /Volumes/OFFSITE --export-every 1d --export-rotate 2
+```
+
+Credentials (`daemon.json`, `providers.json`, private keys) are never
+copied. Details, set layout, and threat-model assumptions:
+[`docs/air-gap.md`](docs/air-gap.md).
+
 ### Read-only WebDAV snapshot mount and transfer limits (#97)
 
 `limnium serve --webdav` exposes every snapshot and every recorded file
