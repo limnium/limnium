@@ -1689,9 +1689,15 @@ fn start_ai_daemon(vault: &Path, src: &Path) -> DaemonGuard {
             .expect("spawn limniumd"),
     );
     let socket = limnium_cli::ipc::socket_path(vault);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !socket.exists() {
         assert!(Instant::now() < deadline, "daemon never opened its socket");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The socket file exists from bind time; wait until the daemon
+    // actually accepts connections before driving it over IPC.
+    while limnium_cli::ipc::call(vault, &limnium_cli::ipc::Request::Ping).is_err() {
+        assert!(Instant::now() < deadline, "daemon never answered Ping");
         std::thread::sleep(Duration::from_millis(100));
     }
     child
