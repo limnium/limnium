@@ -186,7 +186,8 @@ pub fn idle_seconds() -> Option<u64> {
         dwTime: 0,
     };
     // SAFETY: see above; the out-parameter is valid for the call.
-    if unsafe { GetLastInputInfo(&mut info) }.is_err() {
+    // `GetLastInputInfo` reports failure through its BOOL return value.
+    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
         return None;
     }
     // SAFETY: `GetTickCount` takes no arguments and only reads a counter.
