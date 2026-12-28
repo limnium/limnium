@@ -280,6 +280,12 @@ impl SshConfig {
     /// Parse config text. `Include` directives are rejected here because
     /// there is no file context to resolve them against; use
     /// [`Self::load`] (or [`load_config_ref`]) for file-backed configs.
+    /// Number of `Host` blocks in the parsed file (fuzzing surface, #200).
+    #[must_use]
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
     pub fn parse(text: &str) -> Result<Self, SshConfigError> {
         let lines: Vec<SourceLine> = text
             .lines()

@@ -693,8 +693,7 @@ fn encode_packet(packet_type: u8, body: &[u8]) -> Result<Vec<u8>, SftpError> {
     Ok(out)
 }
 
-#[cfg(test)]
-fn decode_packet(frame: &[u8]) -> Result<(u8, &[u8]), SftpError> {
+pub(crate) fn decode_packet(frame: &[u8]) -> Result<(u8, &[u8]), SftpError> {
     if frame.len() < 5 {
         return Err(SftpError::Protocol("SFTP packet too short".to_string()));
     }
@@ -712,7 +711,7 @@ fn wire(err: String) -> SftpError {
     SftpError::Protocol(format!("SFTP wire: {err}"))
 }
 
-fn parse_status_body(body: &[u8]) -> Result<(SftpStatus, String), SftpError> {
+pub(crate) fn parse_status_body(body: &[u8]) -> Result<(SftpStatus, String), SftpError> {
     let mut reader = WireReader::new(body);
     let code = reader.u32().map_err(wire)?;
     let message = match reader.string() {
@@ -781,7 +780,7 @@ fn parse_attrs(reader: &mut WireReader<'_>) -> Result<SftpAttrs, SftpError> {
     Ok(attrs)
 }
 
-fn parse_name_entries(body: &[u8]) -> Result<Vec<(String, SftpAttrs)>, SftpError> {
+pub(crate) fn parse_name_entries(body: &[u8]) -> Result<Vec<(String, SftpAttrs)>, SftpError> {
     let mut reader = WireReader::new(body);
     let count = reader.u32().map_err(wire)?;
     if count > 10_000 {

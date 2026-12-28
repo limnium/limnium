@@ -1,5 +1,8 @@
 [workspace]
 members = ["limnium-core", "limnium-cli", "limnium-app"]
+# cargo-fuzz crate: nightly + libFuzzer only, never part of the workspace
+# build (see fuzz/README.md, #200).
+exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]

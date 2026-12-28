@@ -1,0 +1,8 @@
+"SSH-2.0-"
+"SSH-1.99-"
+"curve25519-sha256"
+"ssh-ed25519"
+"chacha20-poly1305@openssh.com"
+"hmac-sha2-256"
+"none"
+"\x14"

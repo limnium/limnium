@@ -1017,7 +1017,9 @@ impl HttpClient {
     }
 }
 
-fn read_status_and_headers(reader: &mut impl BufRead) -> Result<(u16, Vec<(String, String)>)> {
+pub(crate) fn read_status_and_headers(
+    reader: &mut impl BufRead,
+) -> Result<(u16, Vec<(String, String)>)> {
     let mut status_line = String::new();
     if reader.read_line(&mut status_line)? == 0 {
         return Err(VaultError::Corrupt(

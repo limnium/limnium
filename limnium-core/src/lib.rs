@@ -73,6 +73,7 @@ pub mod tierpolicy;
 mod tls;
 pub mod tombstone;
 pub mod trash;
+pub mod untrusted;
 pub mod vault;
 pub mod vault_config;
 pub mod vaultkeys;

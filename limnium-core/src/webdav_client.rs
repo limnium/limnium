@@ -830,7 +830,7 @@ fn parse_multistatus(body: &str, base_path: &str, full_prefix: &str) -> Vec<WebD
         .collect()
 }
 
-struct ResponseEntry {
+pub(crate) struct ResponseEntry {
     href: Option<String>,
     size: u64,
     is_collection: bool,
@@ -839,7 +839,7 @@ struct ResponseEntry {
 /// Minimal namespace-agnostic scanner for `PROPFIND` multistatus XML:
 /// one entry per `<response>` element.
 #[allow(clippy::too_many_lines)]
-fn parse_response_entries(body: &str) -> Vec<ResponseEntry> {
+pub(crate) fn parse_response_entries(body: &str) -> Vec<ResponseEntry> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Capture {
         None,

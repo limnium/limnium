@@ -409,7 +409,7 @@ fn is_perceptual_extension(ext_lower: &str) -> bool {
 /// detected from magic bytes first; the file extension is only a
 /// fallback for payloads whose magic is missing or malformed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ImageFormat {
+pub(crate) enum ImageFormat {
     Bmp,
     Pnm,
     Png,
@@ -486,7 +486,7 @@ fn is_isobmff_video_candidate(data: &[u8]) -> bool {
     ftyp_brands(data).is_some_and(|(major, _)| is_video_ftyp_brand(major))
 }
 
-fn sniff_image_format(data: &[u8]) -> Option<ImageFormat> {
+pub(crate) fn sniff_image_format(data: &[u8]) -> Option<ImageFormat> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some(ImageFormat::Png)
     } else if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
