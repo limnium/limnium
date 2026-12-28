@@ -15,6 +15,8 @@ pub mod maintenance;
 pub mod mcp;
 pub mod metrics;
 pub mod mount;
+#[cfg(feature = "otel")]
+pub mod otel;
 #[cfg(windows)]
 pub mod pipe;
 pub mod policy_apply;

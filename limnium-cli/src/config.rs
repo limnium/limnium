@@ -101,6 +101,11 @@ pub struct DaemonConfig {
     /// overrides it. Only literal loopback addresses are accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_listen: Option<String>,
+    /// Opt-in OpenTelemetry (OTLP/HTTP JSON) export (#202): `None` (the
+    /// default) keeps the daemon fully air-gapped; requires a build with
+    /// the `otel` feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otlp: Option<OtlpConfig>,
     /// Power policy for the RPO schedule (#56): `"ac-only"` (the
     /// default) defers scheduled snapshots while the host is on
     /// battery or seriously thermally throttled; `"always"` snapshots
@@ -185,6 +190,7 @@ impl Default for DaemonConfig {
             rpo_secs: default_rpo(),
             retention: None,
             metrics_listen: None,
+            otlp: None,
             power_policy: default_power_policy(),
             throttle: crate::throttle::ThrottleMode::Background,
             signing_key: None,
@@ -564,6 +570,29 @@ pub fn default_vault_dir() -> PathBuf {
         || PathBuf::from("limnium.vault"),
         |home| home.join(".limnium").join("vault"),
     )
+}
+
+/// Opt-in OpenTelemetry OTLP/HTTP JSON export configuration (#202).
+///
+/// `endpoint` is the OTLP base URL (`http://` or `https://`), optionally
+/// written as an `env:NAME` reference so the URL does not have to live
+/// in `daemon.json`. `headers` entries override/add request headers;
+/// values may be `env:NAME` references (resolved at export time, never
+/// logged). `interval_secs` is the push cadence (default 60);
+/// `traces` also exports one `snapshot` span per completed snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OtlpConfig {
+    pub endpoint: String,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default = "default_otlp_interval_secs")]
+    pub interval_secs: u64,
+    #[serde(default)]
+    pub traces: bool,
+}
+
+fn default_otlp_interval_secs() -> u64 {
+    60
 }
 
 #[cfg(test)]

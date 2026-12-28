@@ -378,6 +378,15 @@ Secrets in process memory are not locked or zeroized by the product.
   the public internet without TLS (in-process or reverse proxy) and
   access controls in front.
 - `serve-stats.json` and upload names leak host activity metadata.
+- **OTLP export (#202)** is off by default and sends nothing unless
+  `daemon.json` configures `otlp`. When enabled it pushes counts,
+  bytes, seconds, and fixed-label enums (never paths, hostnames, or
+  secrets) to the configured collector; endpoint and header values may
+  be `env:NAME` references so bearer tokens stay out of config, header
+  values are never logged, control characters are rejected, and TLS
+  (`https://` collectors) is verified against the OS trust store. The
+  collector is a configured trust destination — treat its endpoint and
+  credentials as you would the monitoring system itself.
 
 ## 6. Provider credentials and remote endpoints
 
