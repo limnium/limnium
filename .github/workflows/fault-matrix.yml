@@ -1,0 +1,53 @@
+name: Fault-injection matrix
+
+# Nightly crash-consistency matrix (#208): injects torn writes, short
+# writes, ENOSPC, dropped fsync, bit flips, interrupted prune/GC and
+# interrupted sync transfers into real vaults and asserts that verify /
+# anchor verify never report success on corrupt data. A failure is a
+# security finding: follow SECURITY.md to report it privately.
+on:
+  schedule:
+    # 03:30 UTC daily
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fault-matrix-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fault-matrix:
+    name: fault matrix (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: fault-matrix-${{ matrix.os }}
+      - name: Run fault-injection matrix
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p limnium-core --test fault_injection --all-features -- --nocapture 2>&1 | tee fault-matrix.log
+      - name: Upload fault-matrix log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fault-matrix-${{ matrix.os }}
+          path: fault-matrix.log
+          if-no-files-found: ignore
+          retention-days: 30
