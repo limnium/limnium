@@ -1101,7 +1101,7 @@ mod tests {
         assert!(first.manifest.catalog_digest.is_some());
         assert!(!first.manifest.encrypted);
         assert_eq!(first.manifest.recovery_kit_error, None);
-        assert!(first.rotated.is_empty());
+        assert_eq!(first.rotated, Vec::<String>::new());
         let set_dir = media_dir.join(&first.manifest.set);
         assert!(set_dir.join(EXPORT_MANIFEST_FILE).is_file());
         assert!(set_dir.join(EXPORT_CHECKSUMS_FILE).is_file());
