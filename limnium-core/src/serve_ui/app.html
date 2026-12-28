@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title data-i18n="web.title">Limnium vault</title>
+  <link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <h1 data-i18n="web.title">Limnium vault</h1>
+    <span class="badge" data-i18n="web.read_only">Read-only access</span>
+    <label class="locale">
+      <span>Language</span>
+      <select id="locale" aria-label="Language">
+        <option value="en">English</option>
+        <option value="de">Deutsch</option>
+        <option value="es">Español</option>
+        <option value="fr">Français</option>
+        <option value="it">Italiano</option>
+        <option value="ja">日本語</option>
+        <option value="ko">한국어</option>
+        <option value="pt">Português</option>
+        <option value="ru">Русский</option>
+        <option value="zh-Hans">简体中文</option>
+        <option value="zh-Hant">繁體中文</option>
+      </select>
+    </label>
+  </header>
+  <main id="main">
+    <section id="login" class="card" aria-labelledby="login-title">
+      <h2 id="login-title" data-i18n="web.access_token">Access token</h2>
+      <form id="token-form">
+        <label for="token" data-i18n="web.access_token">Access token</label>
+        <input id="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <button type="submit" class="primary" data-i18n="web.open_vault">Open vault</button>
+      </form>
+      <p id="login-error" class="error" role="alert"></p>
+    </section>
+
+    <section id="app" hidden>
+      <nav class="toolbar" aria-label="Snapshot selection">
+        <label for="snapshot" data-i18n="overview.snapshots">SNAPSHOTS</label>
+        <select id="snapshot"></select>
+        <button id="refresh" type="button" data-i18n="action.refresh_logs">Refresh</button>
+      </nav>
+
+      <section class="card" aria-labelledby="search-title">
+        <h2 id="search-title" data-i18n="message.search_panel_title">Search snapshots</h2>
+        <form id="search-form" role="search">
+          <label for="search" class="sr-only">Search</label>
+          <input id="search" type="search" data-i18n-placeholder="web.search_hint" placeholder="Search files across snapshots">
+          <button type="submit">Search</button>
+        </form>
+        <ul id="search-results" class="results" aria-live="polite"></ul>
+      </section>
+
+      <section class="card" aria-labelledby="browse-title">
+        <h2 id="browse-title" data-i18n="nav.explorer">Explore</h2>
+        <nav id="breadcrumb" class="breadcrumb" aria-label="Breadcrumb"></nav>
+        <div class="table-wrap">
+          <table id="listing">
+            <caption class="sr-only">Folder contents</caption>
+            <thead>
+              <tr><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Actions</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="actions">
+          <button id="download-zip" type="button">Download ZIP</button>
+          <button id="download-tar" type="button">Download TAR</button>
+        </div>
+      </section>
+
+      <section class="card" id="preview-card" aria-labelledby="preview-title" hidden>
+        <h2 id="preview-title">Preview</h2>
+        <p id="preview-meta" class="meta"></p>
+        <pre id="preview" tabindex="0"></pre>
+      </section>
+
+      <section class="card" id="versions-card" aria-labelledby="versions-title" hidden>
+        <h2 id="versions-title" data-i18n="web.versions">Versions</h2>
+        <ul id="versions" class="versions"></ul>
+      </section>
+
+      <p id="status" class="status" role="status" aria-live="polite"></p>
+    </section>
+  </main>
+  <script src="/ui/app.js"></script>
+</body>
+</html>

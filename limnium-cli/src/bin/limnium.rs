@@ -1987,6 +1987,12 @@ enum Cmd {
         /// the config windows).
         #[arg(long = "pause-window")]
         pause_windows: Vec<String>,
+        /// Enable the read-only browser restore portal at `/ui` (#214):
+        /// snapshot picker, folder browser, find search, versions, text
+        /// preview, and on-the-fly ZIP/TAR downloads behind the existing
+        /// bearer authentication.
+        #[arg(long)]
+        ui: bool,
     },
     /// Run a read-only Model Context Protocol (MCP) server on stdio
     /// (JSON-RPC 2.0) exposing read-only vault tools through the
@@ -2927,6 +2933,7 @@ fn run_cli() -> ExitCode {
             tls_client_ca,
             tls_require_client_cert,
             webdav,
+            ui,
             upload_bps,
             download_bps,
             burst_bytes,
@@ -2942,6 +2949,7 @@ fn run_cli() -> ExitCode {
             config: config.as_deref(),
             json,
             webdav,
+            ui,
             upload_bps,
             download_bps,
             burst_bytes,

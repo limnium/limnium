@@ -231,6 +231,14 @@
     "cli.cmd.completions.about": "`limnium` と `limniumd` のシェル補完スクリプトを出力（bash、zsh、fish、PowerShell、elvish）",
     "cli.cmd.man.about": "`limnium` と全サブコマンド、および `limniumd` の roff man ページをディレクトリに生成（`limnium.1`、`limnium-<cmd>.1`、`limniumd.1`）",
     "cli.cmd.alerts.about": "アラート: デッドマンスイッチのハートビートとテストアラート (#211)。Webhook は `limnium notify` で設定します",
-    "cli.cmd.ai.about": "オプトインの AI アシスタント: OpenAI 互換のモデルエンドポイントによる読み取り専用の Q&A、重複レビュー、フォルダー整理プラン（助言のみ）"
+    "cli.cmd.ai.about": "オプトインの AI アシスタント: OpenAI 互換のモデルエンドポイントによる読み取り専用の Q&A、重複レビュー、フォルダー整理プラン（助言のみ）",
+    "web.title": "Limnium ボールト",
+    "web.access_token": "アクセストークン",
+    "web.open_vault": "ボールトを開く",
+    "web.read_only": "読み取り専用アクセス",
+    "web.versions": "バージョン",
+    "web.download": "ダウンロード",
+    "web.no_preview": "このファイルのテキストプレビューはありません",
+    "web.search_hint": "すべてのスナップショットでファイルを検索"
   }
 }

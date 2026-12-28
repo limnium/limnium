@@ -226,6 +226,37 @@ Secrets in process memory are not locked or zeroized by the product.
 - Missing key for sealed data → restore/verify/cat/sync/list fail
   closed rather than returning partial plaintext.
 
+### Browser restore portal (`serve --ui`, #214)
+
+- `limnium serve --ui` (or `"ui": true` in `serve.json`) serves an
+  embedded, dependency-free single-page app at `/ui` plus a read-only
+  JSON API at `/ui/api/*`: snapshots, one-level folder listing, `find`
+  search, content-aware versions, bounded text preview (64 KiB; binaries
+  and non-UTF-8 refused), single-file download, and on-the-fly stored
+  ZIP / USTAR TAR folder downloads (128 MiB / 4096-file caps).
+- The static assets and the locale catalog (`/ui/api/i18n`, built from
+  the repository's existing locale catalogs) are public and carry no
+  vault data; the HTML is served with a strict CSP (`default-src
+  'none'`, same-origin script/style/connect only) and the SPA makes no
+  external requests (no CDN).
+- Every other `/ui/api/*` route sits behind the same bearer/Basic host
+  authentication as the rest of `serve`, and honors the existing
+  download rate limiter. The portal is read-only: every non-`GET`
+  request under `/ui` and `/ui/api` is refused with `405`, no delete,
+  write, restore-to-server, or settings endpoint exists, and vault data
+  is read through a shared-lock read-only `Vault` handle (the server
+  never modifies vault data; its own `serve-stats.json` and
+  `serve-audit.jsonl` bookkeeping are the only writes).
+- Every download (`/ui/api/file`, `/ui/api/download`) is appended to
+  `<vault>/serve-audit.jsonl` (timestamp, host token name, snapshot,
+  path, format, file count, byte count); if the audit write fails the
+  request fails rather than serving unaudited bytes.
+- Threat assumptions: bearer tokens are the same secret class as for
+  the repo/WebDAV endpoints (use `--tls-cert`/`--tls-key` or a TLS
+  reverse proxy on untrusted networks; tokens are scoped per
+  configured host). An attacker with a valid host token can read every
+  snapshot in the served vault through the portal — the same access the
+  repo endpoints already grant that token.
 ### Residual risks
 
 - **No key escrow/recovery.** Losing all recipient identities and

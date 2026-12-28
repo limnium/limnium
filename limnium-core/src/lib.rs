@@ -59,6 +59,7 @@ pub mod s3;
 pub mod scrub;
 pub mod search;
 pub mod serve;
+pub mod serve_ui;
 pub mod sftp;
 pub mod sigv4;
 pub mod smb;

@@ -356,6 +356,7 @@ mod tests {
                 bind: None,
                 hosts,
                 webdav: false,
+                ui: false,
                 limits: crate::ratelimit::RateLimitConfig::default(),
                 tls_cert: None,
                 tls_key: None,

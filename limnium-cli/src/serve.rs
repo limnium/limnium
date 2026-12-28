@@ -13,6 +13,7 @@ use limnium_core::{
 };
 
 /// Inputs for `limnium serve`.
+#[allow(clippy::struct_excessive_bools)]
 pub struct ServeCli<'a> {
     pub vault_dir: &'a Path,
     pub bind: Option<&'a str>,
@@ -21,6 +22,8 @@ pub struct ServeCli<'a> {
     pub json: bool,
     /// Enable the read-only `WebDAV` snapshot bridge at `/dav/` (#97).
     pub webdav: bool,
+    /// Enable the read-only browser restore portal at `/ui` (#214).
+    pub ui: bool,
     /// Bandwidth limit flags (#97); `None` leaves the config value.
     pub upload_bps: Option<u64>,
     pub download_bps: Option<u64>,
@@ -139,6 +142,9 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
     if args.webdav {
         config.webdav = true;
     }
+    if args.ui {
+        config.ui = true;
+    }
     if let Some(cert) = args.tls_cert {
         config.tls_cert = Some(cert.to_path_buf());
     }
@@ -163,6 +169,13 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
         .map(str::to_string)
         .or_else(|| config.bind.clone())
         .unwrap_or_else(|| DEFAULT_BIND.to_string());
+    if config.ui && config.hosts.is_empty() {
+        return Err(VaultError::Corrupt(format!(
+            "the browser portal requires client tokens: add hosts to {}/serve.json \
+             or pass --token name=token[:quota_bytes]",
+            args.vault_dir.display()
+        )));
+    }
     if config.hosts.is_empty() {
         if !config.webdav {
             return Err(VaultError::Corrupt(format!(
@@ -190,6 +203,8 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
                 "url": server.url(),
                 "addr": server.local_addr().to_string(),
                 "webdav": config.webdav,
+                "ui": config.ui,
+                "ui_url": if config.ui { Some(format!("{}/ui", server.url())) } else { None },
                 "tls": server.is_tls(),
                 "mtls": tls_info.mtls,
                 "tls_info": &tls_info,
@@ -204,6 +219,9 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
         }
         if config.webdav {
             println!("webdav (read-only): {}/dav/", server.url());
+        }
+        if config.ui {
+            println!("browser portal (read-only): {}/ui", server.url());
         }
         if !config.limits.is_unlimited() {
             println!("limits: {}", config.limits.render());

@@ -231,6 +231,14 @@
     "cli.cmd.completions.about": "Stampa uno script di completamento shell per `limnium` e `limniumd` (bash, zsh, fish, PowerShell, elvish)",
     "cli.cmd.man.about": "Genera pagine man roff per `limnium` e ogni sottocomando più `limniumd` in una directory (`limnium.1`, `limnium-<cmd>.1`, `limniumd.1`)",
     "cli.cmd.alerts.about": "Avvisi: heartbeat dead-man's switch e avvisi di prova (#211); i webhook si configurano con `limnium notify`",
-    "cli.cmd.ai.about": "Assistente IA opzionale: endpoint di modello compatibile con OpenAI per domande e risposte in sola lettura, revisione dei duplicati e piani di organizzazione delle cartelle (solo consultivo)"
+    "cli.cmd.ai.about": "Assistente IA opzionale: endpoint di modello compatibile con OpenAI per domande e risposte in sola lettura, revisione dei duplicati e piani di organizzazione delle cartelle (solo consultivo)",
+    "web.title": "Caveau Limnium",
+    "web.access_token": "Token di accesso",
+    "web.open_vault": "Apri caveau",
+    "web.read_only": "Accesso in sola lettura",
+    "web.versions": "Versioni",
+    "web.download": "Scarica",
+    "web.no_preview": "Nessuna anteprima di testo per questo file",
+    "web.search_hint": "Cerca file in tutte le istantanee"
   }
 }
