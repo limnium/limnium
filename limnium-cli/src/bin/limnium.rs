@@ -12186,6 +12186,7 @@ fn print_provider(value: &serde_json::Value) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn print_schedule(value: &serde_json::Value) {
     let sources = value["sources"].as_array();
     let count = sources.map_or(value["sources"].as_u64().unwrap_or(0), |a| a.len() as u64);
