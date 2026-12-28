@@ -5,7 +5,9 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
+#[cfg(unix)]
+use std::process::Output;
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 
 use serde_json::{json, Value};
 
@@ -27,6 +29,7 @@ impl Drop for Guard {
     }
 }
 
+#[cfg(unix)]
 fn run_bin(args: &[&str], vault: &Path) -> Output {
     let out = Command::new(env!("CARGO_BIN_EXE_limnium"))
         .args(args)
@@ -131,6 +134,7 @@ impl McpClient {
 
     /// Call a tool that must succeed; decode the JSON text content block
     /// and check `structuredContent` mirrors it.
+    #[cfg(unix)]
     fn call_tool_ok(&mut self, name: &str, arguments: Value) -> Value {
         let result = self.call_tool(name, arguments);
         assert_eq!(result["isError"], false, "tool `{name}` failed: {result}");
