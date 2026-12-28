@@ -1884,6 +1884,13 @@ enum Cmd {
         /// report; strict refuses lossy restores.
         #[arg(long, value_enum)]
         fidelity: Option<FidelityArg>,
+        /// Export a container volume layout instead of a plain tree
+        /// (#207): `docker-volume` restores the snapshot into `--to` as a
+        /// volume root with a `.limnium-volume.json` manifest (a
+        /// directory, or a `.tar` archive when `--to` ends in `.tar`),
+        /// usable with `docker run -v <dir>:/data`.
+        #[arg(long, value_name = "KIND")]
+        export: Option<String>,
         /// Client TLS options for remote restores (`--from https://...`).
         #[command(flatten)]
         tls: TlsClientArgs,
@@ -3112,6 +3119,7 @@ struct RestoreCliArgs {
     token: Option<String>,
     max_retrieval_tier: Option<String>,
     fidelity: Option<FidelityArg>,
+    export: Option<String>,
     identity: Option<PathBuf>,
     tls: limnium_core::http::ClientTlsOptions,
 }
@@ -3126,6 +3134,7 @@ struct AgentCliArgs {
     tls: limnium_core::http::ClientTlsOptions,
 }
 
+#[allow(clippy::too_many_lines)]
 fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult {
     if !args.tls.is_empty() && args.from.is_none() {
         return Err(limnium_core::VaultError::InvalidInput(
@@ -3166,6 +3175,46 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
         )));
     }
     let ceiling = parse_ceiling(args.max_retrieval_tier.as_deref())?;
+    if let Some(export) = args.export.as_deref() {
+        let kind = export.trim().to_ascii_lowercase();
+        if kind != "docker-volume" && kind != "docker_volume" {
+            return Err(limnium_core::VaultError::InvalidInput(format!(
+                "unknown --export kind `{export}` (supported: docker-volume)"
+            )));
+        }
+        if args.path.is_some() {
+            return Err(limnium_core::VaultError::InvalidInput(
+                "--export does not support --path; export the whole snapshot".to_string(),
+            ));
+        }
+        return with_vault(vault_dir, |vault| -> CmdResult {
+            unlock_vault(vault, args.identity.as_deref())?;
+            if let Some(tier) = ceiling {
+                vault.set_max_retrieval_tier(Some(tier));
+            }
+            let plan = vault.restore_estimate(seq, None)?;
+            if !json {
+                println!("{}", plan.estimate.render());
+            }
+            let report = limnium_core::docker_volume::export_docker_volume(
+                vault,
+                seq,
+                &args.to,
+                args.overwrite,
+                limnium_core::now_ms(),
+            )?;
+            let mut value = serde_json::to_value(&report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "projected_cost".to_string(),
+                    serde_json::to_value(&plan.estimate)
+                        .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?,
+                );
+            }
+            Ok(value)
+        });
+    }
     let opts = RestoreOptions {
         overwrite: args.overwrite,
         fidelity: args
@@ -4211,6 +4260,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             token,
             max_retrieval_tier,
             fidelity,
+            export,
             tls,
         } => restore_cmd(
             vault_dir,
@@ -4225,6 +4275,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 token,
                 max_retrieval_tier,
                 fidelity,
+                export,
                 identity: identity.map(Path::to_path_buf),
                 tls: tls.to_options(),
             },
@@ -5892,8 +5943,15 @@ fn pit_daemon_request(cmd: &Cmd) -> Result<Request, String> {
             overwrite,
             from,
             fidelity,
+            export,
             ..
         } => {
+            if export.is_some() {
+                return Err(
+                    "--export is not supported through the daemon; run without --daemon"
+                        .to_string(),
+                );
+            }
             if from.is_some() {
                 return Err(
                     "--from is not supported through the daemon; run without --daemon".to_string(),
@@ -12586,6 +12644,25 @@ fn print_cancel(value: &serde_json::Value) {
 }
 
 fn print_restore(value: &serde_json::Value) {
+    if value["format"] == "docker-volume" {
+        println!(
+            "exported docker volume: snapshot #{} · {} file(s) ({}) · {} · manifest {}",
+            value["snapshot"],
+            value["files"],
+            fmt_bytes(value["logical_bytes"].as_u64().unwrap_or(0)),
+            if value["archive"].as_bool().unwrap_or(false) {
+                "tar archive"
+            } else {
+                "directory"
+            },
+            value["manifest_file"].as_str().unwrap_or("?"),
+        );
+        println!("  target: {}", value["target"].as_str().unwrap_or("?"));
+        println!(
+            "  use: docker run --rm -v <extracted-dir>:/data <image> sh  (or docker cp / named-volume tar import)"
+        );
+        return;
+    }
     let skipped = value["skipped"].as_array().map_or(0, Vec::len);
     let hardlinks = value["hardlinks"].as_u64().unwrap_or(0);
     println!(
