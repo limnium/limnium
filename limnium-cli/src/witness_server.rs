@@ -129,6 +129,9 @@ pub fn serve_blocking(dir: &Path, bind: &str) -> Result<(), String> {
 }
 
 fn handle_connection(stream: TcpStream, shared: &Arc<Mutex<WitnessLog>>) -> std::io::Result<()> {
+    // On macOS a socket accepted from a non-blocking listener inherits
+    // non-blocking mode: force blocking before reading the request.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let mut reader = BufReader::new(stream);
