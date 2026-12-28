@@ -187,7 +187,8 @@ pub fn idle_seconds() -> Option<u64> {
     };
     // SAFETY: see above; the out-parameter is valid for the call.
     // `GetLastInputInfo` reports failure through its BOOL return value.
-    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+    let info_ptr: *mut LASTINPUTINFO = &raw mut info;
+    if !unsafe { GetLastInputInfo(info_ptr) }.as_bool() {
         return None;
     }
     // SAFETY: `GetTickCount` takes no arguments and only reads a counter.
