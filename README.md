@@ -513,6 +513,16 @@ kind — counts and fixed-label enums only, never paths or secrets. An
 optional bearer token (`--metrics-token` / `$LIMNIUM_METRICS_TOKEN`) is
 checked in constant time; non-loopback addresses are refused.
 
+Opt-in OpenTelemetry OTLP/HTTP JSON export (#202) is behind the `otel`
+Cargo feature and `"otlp"` in `daemon.json` (`endpoint`, optional
+`headers`, `interval_secs`, `traces`): each interval pushes the same
+counts-only metrics payload to `{endpoint}/v1/metrics` and, with
+`traces: true`, one `snapshot` span per completed snapshot to
+`{endpoint}/v1/traces`. Endpoint and header values accept `env:NAME`
+references (resolved at export time, never logged; header values with
+control characters are rejected) and TLS is verified against the OS
+trust store. Nothing leaves the machine unless `otlp` is configured.
+
 Per-source pre/post-snapshot command hooks (`#196`) quiesce a database,
 container, or VM around every snapshot:
 

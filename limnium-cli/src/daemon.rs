@@ -429,6 +429,33 @@ fn try_run(
     if let Some(addr) = metrics_listen {
         start_metrics_server(Arc::clone(&shared), addr, opts.metrics_token.clone());
     }
+    // OpenTelemetry OTLP/HTTP export (#202): off unless daemon.json
+    // sets `otlp`; requires the `otel` feature.
+    #[cfg(feature = "otel")]
+    let otlp_stop = Arc::new(AtomicBool::new(false));
+    #[cfg(feature = "otel")]
+    if let Some(otlp_config) = config.otlp.clone() {
+        let shared_for_otlp = Arc::clone(&shared);
+        crate::otel::spawn_exporter(
+            otlp_config,
+            Arc::clone(&otlp_stop),
+            move || {
+                let snapshot = metrics_snapshot(&shared_for_otlp);
+                let trace = otel_snapshot(&shared_for_otlp);
+                (snapshot, trace)
+            },
+            |error| telemetry("otel-error", serde_json::json!({ "error": error })),
+        );
+    }
+    #[cfg(not(feature = "otel"))]
+    if config.otlp.is_some() {
+        telemetry(
+            "error",
+            serde_json::json!({
+                "message": "otlp export is configured but this build has no `otel` feature; rebuild with --features otel",
+            }),
+        );
+    }
 
     // The local IPC endpoint is live from here on: tell an external
     // service host (Windows SCM, #165) the daemon is RUNNING before the
@@ -437,6 +464,8 @@ fn try_run(
         ready();
     }
     let code = schedule_loop(&shared, opts.once, external_stop);
+    #[cfg(feature = "otel")]
+    otlp_stop.store(true, Ordering::SeqCst);
     // A stopped daemon must not leave a stale socket behind: new
     // clients would hang on it instead of failing fast. (Windows has
     // no on-disk socket; the pipe dies with the process.)
@@ -3585,6 +3614,21 @@ fn raise_alert(shared: &Arc<Mutex<Shared>>, event: &AlertEvent) {
                 );
             }
         });
+}
+
+/// Latest completed snapshot metadata for OTLP trace export (#202).
+#[cfg(feature = "otel")]
+fn otel_snapshot(shared: &Arc<Mutex<Shared>>) -> Option<crate::otel::OtelSnapshot> {
+    let vault = shared.lock().ok().map(|state| Arc::clone(&state.vault))?;
+    let guard = vault.try_lock().ok()?;
+    let entry = guard.latest()?;
+    Some(crate::otel::OtelSnapshot {
+        seq: entry.seq,
+        created_ms: entry.created_ms,
+        duration_ms: entry.duration_ms,
+        logical_bytes: entry.logical_bytes,
+        root: entry.root.clone(),
+    })
 }
 
 /// Build one scrape's [`crate::metrics::MetricsSnapshot`] from the shared

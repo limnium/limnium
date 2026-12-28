@@ -10,6 +10,10 @@ homepage.workspace = true
 
 [features]
 default = []
+# Opt-in OpenTelemetry OTLP/HTTP JSON export (#202); pure Rust, no new
+# dependencies (metrics and traces are encoded with serde_json and
+# posted with the existing HTTP client).
+otel = []
 # OS event journal for the daemon: FSEvents / inotify / USN via `notify`.
 watch = ["dep:notify"]
 # PDF rendering for `limnium compliance report --pdf` (#210); opt-in so
