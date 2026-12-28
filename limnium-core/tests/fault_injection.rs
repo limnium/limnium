@@ -361,15 +361,17 @@ fn torn_catalog_is_detected_by_the_anchor() {
         assert!(!class.anchor_ok || !class.open_ok, "{class:?}");
     }
 
-    // A bit flip in the catalog bytes: anchor verify fails.
-    fs::write(&catalog_path, &catalog).expect("restore catalog");
-    flip_byte(&catalog_path, catalog.len() / 2).expect("flip");
-    let class = assert_never_success(&vault_dir, "flipped catalog bit");
-    assert!(!class.anchor_ok || !class.verify_ok, "{class:?}");
-
     // Restoring the original bytes recovers cleanly.
     fs::write(&catalog_path, &catalog).expect("restore");
     assert_healthy(&vault_dir, "restored catalog");
+
+    // A bit flip in the catalog bytes: anchor verify fails (or open
+    // rejects the torn catalog). This may leave a parseable-but-wrong
+    // catalog that open's crash recovery acts on, so it runs after the
+    // recoverability check above.
+    flip_byte(&catalog_path, catalog.len() / 2).expect("flip");
+    let class = assert_never_success(&vault_dir, "flipped catalog bit");
+    assert!(!class.anchor_ok || !class.verify_ok, "{class:?}");
 
     // A missing catalog is a corrupt state for a signed vault: the
     // anchor is not fresh against the empty catalog (never healthy).
