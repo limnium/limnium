@@ -12,6 +12,7 @@ pub mod hooks;
 pub mod i18n;
 pub mod ipc;
 pub mod maintenance;
+pub mod mcp;
 pub mod metrics;
 pub mod mount;
 #[cfg(windows)]

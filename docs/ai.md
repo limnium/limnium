@@ -576,6 +576,75 @@ The GPUI app is a client of the same daemon IPC:
   journaled moves** runs `ai-organize-undo`. Offline/sample data
   is labelled unavailable and no sample plan is fabricated.
 
+## Read-only MCP server (`limnium mcp`, #203)
+
+`limnium mcp` runs a read-only Model Context Protocol server on stdio
+(newline-delimited JSON-RPC 2.0) so any MCP client — Claude Desktop,
+editors, automations — can query a vault without new UI and without any
+write capability. It is a thin client of the same daemon IPC socket the
+CLI uses: the socket permissions remain the trust boundary, and the
+daemon must be running (`limniumd`) for any tool call to succeed.
+
+```json
+{
+  "mcpServers": {
+    "limnium": {
+      "command": "limnium",
+      "args": ["mcp"],
+      "env": { "LIMNIUM_VAULT": "/Users/you/.limnium/vault" }
+    }
+  }
+}
+```
+
+### Protocol
+
+* Transport: stdio, one JSON-RPC 2.0 message per line; `initialize`
+  negotiates `2024-11-05`, `2025-03-26` (default fallback), or
+  `2025-06-18`, advertises the `tools` capability, and `ping`,
+  `tools/list`, `tools/call` are answered. Notifications never receive
+  a reply; blank lines are skipped; malformed lines get JSON-RPC
+  `-32700` and the stream keeps working.
+* Errors: unknown methods return `-32601`; unknown tools and malformed
+  or missing arguments return `-32602`. Failures while running a tool
+  (daemon unreachable, unknown snapshot, binary file, …) return a
+  normal result with `isError: true` and a text explanation.
+* Output is locale-independent: every successful tool returns one JSON
+  text content block (the daemon's JSON result) and mirrors it in
+  `structuredContent`.
+* Tests: unit protocol tests in `limnium-cli/src/mcp.rs`; an in-process
+  MCP client drives the real binary in `limnium-cli/tests/mcp_cli.rs`
+  (handshake, tool list, protocol errors everywhere; every tool plus
+  daemon-exclusion handling against a live `limniumd` on Unix).
+
+### Tools (read-only by construction)
+
+| Tool | Daemon IPC | Behavior |
+|---|---|---|
+| `search` | `Request::Search` | `limnium find` semantics: query, `source`, `tag`, seq/date/size ranges, `kind`, `extension`, `path`, `metadata`, `content`, `include_secrets`, `limit`, `exclude`. The daemon's exclusion rules always apply |
+| `versions` | `Request::PathHistory` | Content-aware version runs of one path, optional `source`/`tag` filters, with change info and size deltas |
+| `list` | `Request::Tree` / `Request::Ls` | Nested snapshot tree, or one level with `path`; `seq` defaults to the latest snapshot |
+| `read_text` | `Request::Cat` | One text file; size-capped (default 64 KiB, hard cap 1 MiB, `truncated` set when cut on a character boundary); files with NUL bytes or invalid UTF-8 are refused as binary |
+| `restore_plan` | `Request::RestoreEstimate` | Projected retrieval cost (`slabs`, `drops`, per-tier USD estimate) for a snapshot or `path` subtree; `executed: false` — never retrieves or restores bytes |
+| `snapshots` | `Request::Snapshots` | Snapshot list oldest first, optional `tag` filter and newest-`limit` |
+| `verify_status` | `Request::Status` | Recorded verify `health`, accumulated `coverage`, and `rpo_secs` (does not run a verify) |
+| `anchor_status` | `Request::AnchorStatus` | Whether a catalog anchor exists and whether it verifies against the live catalog; never signs, records an alert, or writes |
+| `health` | `Request::Status` | Compact daemon/vault summary: snapshot/slab counts, latest snapshot, pause and in-progress state, verify health, coverage, RPO |
+
+No tool maps to restore, erase, prune, backup, schedule, or any other
+write request. The two read-only IPC requests added for these tools
+(`restore-estimate`, `anchor-status`) perform exactly the same reads as
+their CLI counterparts minus side effects (`anchor-status` skips the
+rollback alert that `limnium anchor verify` records).
+
+### Daemon exclusions
+
+`search` honors the daemon's configured exclusion rules: the global
+`exclusions` patterns and size bounds are merged into the search query
+itself (so excluded paths are never inspected, even for content search),
+and per-source exclusion rules filter hits by their snapshot source. The
+same `exclude` semantics as `limnium schedule --exclude` apply.
+
 ## Cost and token honesty
 
 * Every command that can call a model has `--dry-run`, which prints the

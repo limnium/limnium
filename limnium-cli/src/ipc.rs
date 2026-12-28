@@ -176,6 +176,14 @@ pub enum Request {
         #[serde(default)]
         fidelity: Option<String>,
     },
+    /// Read-only projected retrieval cost for restoring `seq` (or its
+    /// `path` subtree) (#203): backs the MCP `restore_plan` tool and
+    /// never restores or fetches bytes.
+    RestoreEstimate {
+        seq: u64,
+        #[serde(default)]
+        path: Option<String>,
+    },
     /// One level of a snapshot's tree (point-in-time `ls`, #19).
     Ls {
         seq: u64,
@@ -316,6 +324,10 @@ pub enum Request {
         #[serde(default)]
         repair: bool,
     },
+    /// Read-only catalog anchor verification status (#203): whether an
+    /// anchor exists and whether it verifies against the live catalog.
+    /// Never signs, records, or raises alerts.
+    AnchorStatus,
     /// Automated restore fire drill (#112): restore sampled files into
     /// an isolated scratch directory, verify BLAKE3 content and metadata
     /// against the snapshot manifest, and return the pass/fail report

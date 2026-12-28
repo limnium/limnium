@@ -1969,6 +1969,12 @@ enum Cmd {
         #[arg(long = "pause-window")]
         pause_windows: Vec<String>,
     },
+    /// Run a read-only Model Context Protocol (MCP) server on stdio
+    /// (JSON-RPC 2.0) exposing read-only vault tools through the
+    /// `limniumd` daemon IPC: `search`, `versions`, `list`, `read_text`,
+    /// `restore_plan`, `snapshots`, `verify_status`, `anchor_status`,
+    /// `health` (#203).
+    Mcp,
     /// Mount a snapshot read-only over FUSE at an empty directory (opt-in
     /// `fuse` Cargo feature; Linux /dev/fuse + fuse3, macOS macFUSE;
     /// Windows: use `serve --webdav`)
@@ -2873,6 +2879,19 @@ fn run_cli() -> ExitCode {
     }
     if let Cmd::Man { out } = &cli.cmd {
         return man_cmd(out);
+    }
+
+    // `mcp` speaks JSON-RPC over stdio until stdin reaches EOF and sends
+    // every tool call through the daemon IPC socket; stdout carries
+    // protocol messages only.
+    if matches!(&cli.cmd, Cmd::Mcp) {
+        return match limnium_cli::mcp::serve_stdio(&vault_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{}", error_line(&error.to_string()));
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let cmd_kind = cmd_kind(&cli.cmd);
@@ -4436,6 +4455,9 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             webhook.as_deref(),
         ),
         // Handled in `run_cli` before any vault/daemon dispatch.
+        Cmd::Mcp => Err(limnium_core::VaultError::InvalidInput(
+            "mcp is handled before vault dispatch".to_string(),
+        )),
         Cmd::Completions { .. } | Cmd::Man { .. } => Err(limnium_core::VaultError::InvalidInput(
             "completions and man are handled before vault dispatch".to_string(),
         )),
@@ -14290,6 +14312,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Diff { .. } => "diff",
         Cmd::Sync { .. } => "sync",
         Cmd::Serve { .. } => "serve",
+        Cmd::Mcp => "mcp",
         Cmd::Mount { .. } => "mount",
         Cmd::Agent { .. } => "agent",
         Cmd::Prune { .. } => "prune",
