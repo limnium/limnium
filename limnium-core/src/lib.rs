@@ -82,6 +82,7 @@ pub mod vaultkeys;
 pub mod webdav;
 pub mod webdav_client;
 mod wire;
+pub mod witness;
 pub mod worm;
 
 pub use agent::{
