@@ -41,15 +41,16 @@ pdf-writer = { workspace = true, optional = true }
 # default build (all optional behind the `fuse` feature). `async-notify` is
 # not referenced directly: it pins fuse3's transitive `0.3` requirement to
 # the MSRV-1.85-compatible 0.3.2 (see workspace Cargo.toml).
+# `libc` is used unconditionally on Unix for the daemon's background resource
+# class (#215: PRIO_DARWIN_BG / setiopolicy_np on macOS, ioprio_set + nice on
+# Linux) and by the opt-in FUSE adapter; it is a pure syscall-binding crate.
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 fuse3 = { workspace = true, optional = true }
 async-notify = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 bytes = { version = "1", optional = true }
 futures-util = { version = "0.3", optional = true }
-# Process-group signalling for snapshot hook timeouts (#196) uses
-# kill(2); always available on Unix (MIT/Apache-2.0, allow-listed).
-libc = "0.2"
 
 # Windows named-pipe IPC transport (#55) and Service Control Manager
 # dispatcher handshake (#165). Declared under the Windows target only so
@@ -64,6 +65,9 @@ windows = { version = "0.58", features = [
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 # Test-only: the shared mock servers (`limnium-core/tests/common`)

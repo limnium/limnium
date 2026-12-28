@@ -12186,6 +12186,7 @@ fn print_provider(value: &serde_json::Value) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn print_schedule(value: &serde_json::Value) {
     let sources = value["sources"].as_array();
     let count = sources.map_or(value["sources"].as_u64().unwrap_or(0), |a| a.len() as u64);
@@ -12277,6 +12278,18 @@ fn print_schedule(value: &serde_json::Value) {
     }
     if let Some(policy) = value["power_policy"].as_str() {
         println!("power policy: {policy}");
+    }
+    if let Some(mode) = value["throttle"]["mode"].as_str() {
+        let applied = value["throttle"]["applied"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        println!("throttle: {mode} · applied: {applied}");
     }
 }
 
