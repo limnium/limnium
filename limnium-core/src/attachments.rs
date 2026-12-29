@@ -32,7 +32,11 @@ pub struct Attachment {
     /// Credential reference holding the repository password
     /// (`env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT`); never the
     /// secret value. Empty for unencrypted Borg repositories.
-    #[serde(rename = "password_ref", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "password_ref",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub password_ref: String,
     /// Optional explicit Borg key-file path for `keyfile` /
     /// `keyfile-blake2` repositories (default: discover via
@@ -134,9 +138,7 @@ impl AttachmentStore {
                 "attachment repo must not be empty".to_string(),
             ));
         }
-        if attachment.password_ref.trim().is_empty()
-            && attachment.kind != ATTACHMENT_KIND_BORG
-        {
+        if attachment.password_ref.trim().is_empty() && attachment.kind != ATTACHMENT_KIND_BORG {
             return Err(VaultError::InvalidInput(
                 "attachment password reference must not be empty".to_string(),
             ));

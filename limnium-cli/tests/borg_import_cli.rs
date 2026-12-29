@@ -31,8 +31,10 @@ fn fixture_key_file() -> PathBuf {
 fn workdir(name: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("limnium-borg-cli-{}-{name}-{n}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "limnium-borg-cli-{}-{name}-{n}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("workdir");
     dir
@@ -128,7 +130,10 @@ fn borg_attach_exposes_ls_cat_find_restore() {
     assert_eq!(attached["attachment"]["kind"], "borg");
     assert_eq!(attached["attachment"]["name"], "borg-borg-repo");
     assert_eq!(attached["attachment"]["password_ref"], password_ref);
-    assert!(attached["attachment"].get("key_file").is_none(), "{attached}");
+    assert!(
+        attached["attachment"].get("key_file").is_none(),
+        "{attached}"
+    );
 
     let registry = std::fs::read_to_string(vault.join("attachments.json")).expect("registry");
     assert!(!registry.contains(PASSWORD), "secret leaked into registry");
@@ -146,10 +151,7 @@ fn borg_attach_exposes_ls_cat_find_restore() {
         .collect();
     assert_eq!(names, vec!["dir", "docs", "empty", "hello.txt"], "{root}");
     assert_eq!(root["snapshot"], format!("borg:{ARCHIVE_V2}"));
-    let docs = run_json(
-        &["ls", "borg:cd6851b5", "--path", "docs", "--json"],
-        &vault,
-    );
+    let docs = run_json(&["ls", "borg:cd6851b5", "--path", "docs", "--json"], &vault);
     let doc_names: Vec<&str> = docs["entries"]
         .as_array()
         .expect("entries")
@@ -179,15 +181,21 @@ fn borg_attach_exposes_ls_cat_find_restore() {
 
     // find searches the selected attached archive.
     let found = run_json(
-        &["find", "appended", "--content", "--snapshot", "borg:cd6851b5", "--json"],
+        &[
+            "find",
+            "appended",
+            "--content",
+            "--snapshot",
+            "borg:cd6851b5",
+            "--json",
+        ],
         &vault,
     );
     assert_eq!(found["snapshots_scanned"], 1, "{found}");
     let hits = found["hits"].as_array().expect("hits");
     assert!(
-        hits.iter().any(
-            |hit| hit["path"] == "docs/notes.md" && hit["borg_snapshot"] == ARCHIVE_V2
-        ),
+        hits.iter()
+            .any(|hit| hit["path"] == "docs/notes.md" && hit["borg_snapshot"] == ARCHIVE_V2),
         "{found}"
     );
 
@@ -210,7 +218,10 @@ fn borg_attach_exposes_ls_cat_find_restore() {
     assert_eq!(report["bytes"], 4184, "{report}");
     assert_eq!(report["borg"], true, "{report}");
     assert_eq!(report["projected_cost"]["total_usd"], 0.0, "{report}");
-    assert_eq!(std::fs::read(restored.join("hello.txt")).expect("hello"), HELLO);
+    assert_eq!(
+        std::fs::read(restored.join("hello.txt")).expect("hello"),
+        HELLO
+    );
     assert_eq!(
         std::fs::read(restored.join("docs/notes.md")).expect("notes"),
         NOTES_V2
@@ -352,10 +363,7 @@ fn borg_attach_errors_detach_and_modes() {
     let repo_text = fixture_repo("borg-repo").to_string_lossy().into_owned();
 
     let missing = run_fail(&["ls", "borg:cd6851b5", "--json"], &vault);
-    assert!(
-        missing.contains("no attached borg repository"),
-        "{missing}"
-    );
+    assert!(missing.contains("no attached borg repository"), "{missing}");
 
     let raw = run_fail(
         &[

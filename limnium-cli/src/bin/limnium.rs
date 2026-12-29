@@ -6236,7 +6236,10 @@ enum AttachedSnapshot {
         limnium_core::restic::ResticRepo,
         limnium_core::restic::ResticSnapshot,
     ),
-    Borg(limnium_core::borg::BorgRepo, limnium_core::borg::BorgSnapshot),
+    Borg(
+        limnium_core::borg::BorgRepo,
+        limnium_core::borg::BorgSnapshot,
+    ),
 }
 
 impl AttachedSnapshot {
@@ -6247,10 +6250,7 @@ impl AttachedSnapshot {
         }
     }
 
-    fn ls_json(
-        &self,
-        path: Option<&str>,
-    ) -> Result<serde_json::Value, limnium_core::VaultError> {
+    fn ls_json(&self, path: Option<&str>) -> Result<serde_json::Value, limnium_core::VaultError> {
         let (snapshot, entries) = match self {
             Self::Restic(repo, snapshot) => (
                 format!("restic:{}", snapshot.id),
@@ -6261,8 +6261,8 @@ impl AttachedSnapshot {
                 serde_json::to_value(repo.ls(&snapshot.id, path)?),
             ),
         };
-        let entries = entries
-            .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+        let entries =
+            entries.map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
         serde_json::to_value(serde_json::json!({
             "snapshot": snapshot,
             "path": path.unwrap_or(""),
@@ -6479,16 +6479,10 @@ fn open_attached(
         )));
     };
     match kind {
-        Some(AttachedKind::Restic) => {
-            open_attached_restic(vault_dir, selector).map(|(repo, snapshot)| {
-                AttachedSnapshot::Restic(repo, snapshot)
-            })
-        }
-        Some(AttachedKind::Borg) => {
-            open_attached_borg(vault_dir, selector).map(|(repo, snapshot)| {
-                AttachedSnapshot::Borg(repo, snapshot)
-            })
-        }
+        Some(AttachedKind::Restic) => open_attached_restic(vault_dir, selector)
+            .map(|(repo, snapshot)| AttachedSnapshot::Restic(repo, snapshot)),
+        Some(AttachedKind::Borg) => open_attached_borg(vault_dir, selector)
+            .map(|(repo, snapshot)| AttachedSnapshot::Borg(repo, snapshot)),
         None => {
             let store = AttachmentStore::load(vault_dir)?;
             let has_restic = !store.of_kind(ATTACHMENT_KIND_RESTIC).is_empty();
@@ -6795,15 +6789,21 @@ fn import_cmd(
         } => {
             let resolved_secret = match password_ref.as_deref() {
                 Some(reference) => {
-                    limnium_core::credentials::CredentialRef::parse(reference).map_err(|error| {
-                        limnium_core::VaultError::InvalidInput(format!("--password-ref: {error}"))
-                    })?;
-                    Some(
-                        limnium_core::credentials::resolve_reference(reference).map_err(|error| {
+                    limnium_core::credentials::CredentialRef::parse(reference).map_err(
+                        |error| {
                             limnium_core::VaultError::InvalidInput(format!(
-                                "cannot resolve password reference {reference}: {error}"
+                                "--password-ref: {error}"
                             ))
-                        })?,
+                        },
+                    )?;
+                    Some(
+                        limnium_core::credentials::resolve_reference(reference).map_err(
+                            |error| {
+                                limnium_core::VaultError::InvalidInput(format!(
+                                    "cannot resolve password reference {reference}: {error}"
+                                ))
+                            },
+                        )?,
                     )
                 }
                 None => None,
@@ -6823,11 +6823,8 @@ fn import_cmd(
                 })?),
                 None => None,
             };
-            let borg = limnium_core::borg::BorgRepo::open(
-                &repo_path,
-                password,
-                key_file_path.as_deref(),
-            )?;
+            let borg =
+                limnium_core::borg::BorgRepo::open(&repo_path, password, key_file_path.as_deref())?;
             let snapshots = borg.snapshots()?;
             let mut output = serde_json::json!({
                 "kind": ATTACHMENT_KIND_BORG,

@@ -219,8 +219,8 @@ impl<'a> MpParser<'a> {
 
     fn read_len(&mut self, len_bytes: usize) -> Result<usize> {
         let raw = self.read_be(len_bytes)?;
-        let len = usize::try_from(raw)
-            .map_err(|_| corrupt("msgpack length does not fit in memory"))?;
+        let len =
+            usize::try_from(raw).map_err(|_| corrupt("msgpack length does not fit in memory"))?;
         // Every array/map element takes at least one byte; reject lengths
         // that cannot possibly fit in the remaining input before allocating.
         if len > self.data.len().saturating_sub(self.pos) {
@@ -476,8 +476,8 @@ fn hmac_sha512(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn blake2b_256(parts: &[&[u8]]) -> Result<[u8; 32]> {
-    let mut hasher = Blake2bVar::new(32)
-        .map_err(|error| corrupt(format!("blake2b init failed: {error}")))?;
+    let mut hasher =
+        Blake2bVar::new(32).map_err(|error| corrupt(format!("blake2b init failed: {error}")))?;
     for part in parts {
         hasher.update(part);
     }
@@ -549,9 +549,8 @@ impl BorgKey {
             key.extend_from_slice(context.as_bytes());
             return Ok(key);
         }
-        let mut ikm = Vec::with_capacity(
-            self.id_key.len() + self.enc_key.len() + self.enc_hmac_key.len(),
-        );
+        let mut ikm =
+            Vec::with_capacity(self.id_key.len() + self.enc_key.len() + self.enc_hmac_key.len());
         ikm.extend_from_slice(&self.id_key);
         ikm.extend_from_slice(&self.enc_key);
         ikm.extend_from_slice(&self.enc_hmac_key);
@@ -562,12 +561,7 @@ impl BorgKey {
         hmac_sha512(&prk, &info)
     }
 
-    fn verify_tam(
-        &self,
-        plaintext: &[u8],
-        tam: Option<&TamInfo>,
-        context: &str,
-    ) -> Result<()> {
+    fn verify_tam(&self, plaintext: &[u8], tam: Option<&TamInfo>, context: &str) -> Result<()> {
         let Some(tam) = tam else {
             if self.tam_required {
                 return Err(corrupt(format!(
@@ -612,12 +606,11 @@ impl BorgKey {
         let mac = &envelope[1..33];
         let signed = &envelope[33..];
         let computed = match self.mac_kind {
-            MacKind::HmacSha256 => {
-                hmac_sha256(&self.enc_hmac_key[..self.enc_hmac_key.len().min(32)], &[signed])?
-            }
-            MacKind::Blake2b => {
-                blake2b_256(&[&self.enc_hmac_key, signed])?.to_vec()
-            }
+            MacKind::HmacSha256 => hmac_sha256(
+                &self.enc_hmac_key[..self.enc_hmac_key.len().min(32)],
+                &[signed],
+            )?,
+            MacKind::Blake2b => blake2b_256(&[&self.enc_hmac_key, signed])?.to_vec(),
         };
         if !constant_time_eq(&computed, mac) {
             return Err(corrupt("object MAC verification failed"));
@@ -715,9 +708,7 @@ fn decompress_payload(data: &[u8], depth: usize) -> Result<Vec<u8>> {
                         out.truncate(written);
                         return Ok(out);
                     }
-                    Err(lz4_flex::block::DecompressError::OutputTooSmall {
-                        expected, ..
-                    }) => {
+                    Err(lz4_flex::block::DecompressError::OutputTooSmall { expected, .. }) => {
                         if expected > MAX_DATA_SIZE || capacity >= MAX_DATA_SIZE {
                             return Err(corrupt(format!(
                                 "lz4 output exceeds {MAX_DATA_SIZE} bytes"
@@ -860,7 +851,8 @@ fn parse_encrypted_key_blob(blob: &[u8]) -> Result<EncryptedKeyBlob> {
     if data.len() > MAX_KEY_MATERIAL_BYTES {
         return Err(corrupt("encrypted key blob data is too large"));
     }
-    let iterations = u32::try_from(iterations).map_err(|_| corrupt("PBKDF2 iterations overflow"))?;
+    let iterations =
+        u32::try_from(iterations).map_err(|_| corrupt("PBKDF2 iterations overflow"))?;
     Ok(EncryptedKeyBlob {
         salt,
         iterations,
@@ -869,11 +861,7 @@ fn parse_encrypted_key_blob(blob: &[u8]) -> Result<EncryptedKeyBlob> {
     })
 }
 
-fn decrypt_key_blob(
-    blob: &[u8],
-    password: &str,
-    repo_id: &[u8; 32],
-) -> Result<KeyMaterial> {
+fn decrypt_key_blob(blob: &[u8], password: &str, repo_id: &[u8; 32]) -> Result<KeyMaterial> {
     let encrypted = parse_encrypted_key_blob(blob)?;
     let mut kek = [0u8; 32];
     pbkdf2::pbkdf2_hmac::<Sha256>(
@@ -994,10 +982,7 @@ fn key_from_material(key_type: u8, material: KeyMaterial) -> Result<BorgKey> {
     })
 }
 
-fn derive_passphrase_key(
-    password: &str,
-    repo_id: &[u8; 32],
-) -> Result<(BorgKey, KeyMaterial)> {
+fn derive_passphrase_key(password: &str, repo_id: &[u8; 32]) -> Result<(BorgKey, KeyMaterial)> {
     // Legacy Borg "passphrase" mode (type 0x01): 100-byte key material is
     // PBKDF2-HMAC-SHA256(passphrase, repository id, 100000).
     let mut material = [0u8; 100];
@@ -1005,12 +990,7 @@ fn derive_passphrase_key(
     let enc_key: [u8; 32] = material[0..32].try_into().expect("32 bytes");
     let enc_hmac_key = material[32..64].to_vec();
     let id_key = material[64..96].to_vec();
-    let chunk_seed = i32::from_le_bytes([
-        material[96],
-        material[97],
-        material[98],
-        material[99],
-    ]);
+    let chunk_seed = i32::from_le_bytes([material[96], material[97], material[98], material[99]]);
     let material = KeyMaterial {
         enc_key,
         enc_hmac_key,
@@ -1043,9 +1023,12 @@ fn load_key_file(path: &Path, repo_id: &[u8; 32]) -> Result<Vec<u8>> {
         .next()
         .ok_or_else(|| corrupt(format!("key file {} is empty", path.display())))?;
     let header = header.trim();
-    let id_hex = header
-        .strip_prefix("BORG_KEY ")
-        .ok_or_else(|| corrupt(format!("key file {} has no BORG_KEY header", path.display())))?;
+    let id_hex = header.strip_prefix("BORG_KEY ").ok_or_else(|| {
+        corrupt(format!(
+            "key file {} has no BORG_KEY header",
+            path.display()
+        ))
+    })?;
     let expected = hex_encode(repo_id);
     if !id_hex.eq_ignore_ascii_case(&expected) {
         return Err(corrupt(format!(
@@ -1074,7 +1057,12 @@ fn resolve_default_key_file(root: &Path, repo_id: &[u8; 32]) -> Result<PathBuf> 
     if candidates.is_empty() {
         if let Ok(base) = std::env::var("BORG_BASE_DIR") {
             if !base.is_empty() {
-                candidates.push(PathBuf::from(base).join(".config").join("borg").join("keys"));
+                candidates.push(
+                    PathBuf::from(base)
+                        .join(".config")
+                        .join("borg")
+                        .join("keys"),
+                );
             }
         }
     }
@@ -1087,7 +1075,12 @@ fn resolve_default_key_file(root: &Path, repo_id: &[u8; 32]) -> Result<PathBuf> 
     }
     if candidates.is_empty() {
         if let Some(home) = std::env::var_os("HOME") {
-            candidates.push(PathBuf::from(home).join(".config").join("borg").join("keys"));
+            candidates.push(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("borg")
+                    .join("keys"),
+            );
         }
     }
     let dir = candidates
@@ -1275,8 +1268,8 @@ fn list_segments(root: &Path) -> Result<Vec<(u64, PathBuf)>> {
             ))
         })?;
         for segment_entry in inner {
-            let segment_entry =
-                segment_entry.map_err(|error| corrupt(format!("cannot read segment dir: {error}")))?;
+            let segment_entry = segment_entry
+                .map_err(|error| corrupt(format!("cannot read segment dir: {error}")))?;
             let segment_type = segment_entry
                 .file_type()
                 .map_err(|error| corrupt(format!("cannot stat segment file: {error}")))?;
@@ -1355,7 +1348,9 @@ fn scan_segments(root: &Path) -> Result<BTreeMap<[u8; 32], Location>> {
                 )));
             }
             file.seek(SeekFrom::Start(offset)).map_err(|error| {
-                corrupt(format!("cannot seek segment {segment} at {offset}: {error}"))
+                corrupt(format!(
+                    "cannot seek segment {segment} at {offset}: {error}"
+                ))
             })?;
             let mut header = [0u8; HEADER_LEN as usize];
             file.read_exact(&mut header).map_err(|error| {
@@ -1625,11 +1620,9 @@ fn mp_opt_string(map: &[(Mp, Mp)], key: &[u8], label: &str) -> Result<Option<Str
 fn mp_opt_u64(map: &[(Mp, Mp)], key: &[u8], label: &str) -> Result<Option<u64>> {
     match mp_get(map, key) {
         Some(Mp::Nil) | None => Ok(None),
-        Some(value) => Ok(Some(
-            value
-                .as_u64()
-                .ok_or_else(|| corrupt(format!("{label} is not a non-negative integer")))?,
-        )),
+        Some(value) => Ok(Some(value.as_u64().ok_or_else(|| {
+            corrupt(format!("{label} is not a non-negative integer"))
+        })?)),
     }
 }
 
@@ -1808,7 +1801,10 @@ fn split_request_path(path: &str) -> Result<Vec<String>> {
         if component.is_empty() {
             continue;
         }
-        if component == "." || component == ".." || component.contains('\\') || component.contains('\0')
+        if component == "."
+            || component == ".."
+            || component.contains('\\')
+            || component.contains('\0')
         {
             return Err(VaultError::InvalidInput(format!(
                 "invalid borg path `{path}`: `.`, `..`, backslashes, and NUL are not allowed"
@@ -2136,13 +2132,7 @@ impl BorgRepo {
         let manifest_type = *manifest_envelope
             .first()
             .ok_or_else(|| corrupt("manifest object is empty"))?;
-        let key = load_key(
-            root,
-            &config,
-            manifest_type,
-            password,
-            key_file,
-        )?;
+        let key = load_key(root, &config, manifest_type, password, key_file)?;
         let manifest_plain = key.decrypt_envelope(&manifest_envelope, None)?;
         let manifest_value = MpParser::parse_single(&manifest_plain)?;
         let manifest = parse_manifest_value(&manifest_value)?;
@@ -2449,8 +2439,7 @@ impl BorgRepo {
                                     if std::fs::hard_link(master_dest, &out_path).is_ok() {
                                         report.files += 1;
                                         report.hardlinks += 1;
-                                        materialized
-                                            .insert(item.path.clone(), out_path.clone());
+                                        materialized.insert(item.path.clone(), out_path.clone());
                                         linked = true;
                                     }
                                 } else {
@@ -2684,7 +2673,8 @@ impl BorgRepo {
         let plain = self.key.decrypt_envelope(&envelope, Some(id))?;
         let value = MpParser::parse_single(&plain)?;
         let archive = parse_archive_value(&value)?;
-        self.key.verify_tam(&plain, archive.tam.as_ref(), "archive")?;
+        self.key
+            .verify_tam(&plain, archive.tam.as_ref(), "archive")?;
         Ok(archive)
     }
 
@@ -2754,8 +2744,8 @@ impl BorgRepo {
         if item.kind == ItemKind::File {
             if let Ok(chunks) = resolve_chunks(index, item) {
                 let total: u64 = chunks
-            .iter()
-            .fold(0u64, |sum, chunk| sum.saturating_add(chunk.size));
+                    .iter()
+                    .fold(0u64, |sum, chunk| sum.saturating_add(chunk.size));
                 if total > 0 || item.size.is_none() {
                     return total;
                 }
@@ -2826,7 +2816,6 @@ impl BorgRepo {
         entries.sort_by(|left, right| left.name.cmp(&right.name));
         entries
     }
-
 }
 
 fn metadata_text(
@@ -2926,9 +2915,10 @@ fn load_key(
             key_from_material(manifest_type, material)
         }
         TYPE_REPOKEY | TYPE_REPOKEY_BLAKE2 | TYPE_AUTH | TYPE_AUTH_BLAKE2 => {
-            let encoded = config.key_blob.as_deref().ok_or_else(|| {
-                corrupt("repository config has no repokey `key` entry")
-            })?;
+            let encoded = config
+                .key_blob
+                .as_deref()
+                .ok_or_else(|| corrupt("repository config has no repokey `key` entry"))?;
             let blob = decode_b64_whitespace(encoded, MAX_KEY_MATERIAL_BYTES * 4)?;
             let material = decrypt_key_blob(&blob, password, &config.id)?;
             key_from_material(manifest_type, material)
@@ -2945,9 +2935,12 @@ fn read_entry_with_index(
     index: &BTreeMap<[u8; 32], Location>,
     key: &[u8; 32],
 ) -> Result<Vec<u8>> {
-    let location = index
-        .get(key)
-        .ok_or_else(|| corrupt(format!("object {} not found in repository", hex_encode(key))))?;
+    let location = index.get(key).ok_or_else(|| {
+        corrupt(format!(
+            "object {} not found in repository",
+            hex_encode(key)
+        ))
+    })?;
     let path = segment_path(root, segments_per_dir, location.segment);
     let mut file = std::fs::File::open(&path)
         .map_err(|error| corrupt(format!("cannot open segment {}: {error}", path.display())))?;
@@ -3249,7 +3242,12 @@ pub fn parse_items_for_fuzz(bytes: &[u8]) -> Result<usize> {
 /// produce.
 pub fn parse_key_blob_for_fuzz(bytes: &[u8]) -> Result<()> {
     let blob = parse_encrypted_key_blob(bytes)?;
-    let _ = (blob.salt.len(), blob.iterations, blob.hash.len(), blob.data.len());
+    let _ = (
+        blob.salt.len(),
+        blob.iterations,
+        blob.hash.len(),
+        blob.data.len(),
+    );
     Ok(())
 }
 
@@ -3292,7 +3290,10 @@ mod tests {
         let zstd = decode_hex_fixture("030028b52ffd60c0024d010004026c696d6e69756d20626f726720636f6d7072657373696f6e20766563746f72200100e83c2af504");
         assert_eq!(decompress_payload(&zstd, 0).expect("zstd"), payload());
         let obfuscated = decode_hex_fixture("0400000000300100ff116c696d6e69756d20626f726720636f6d7072657373696f6e20766563746f72202000ffffff8b5063746f722000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
-        assert_eq!(decompress_payload(&obfuscated, 0).expect("obfuscate"), payload());
+        assert_eq!(
+            decompress_payload(&obfuscated, 0).expect("obfuscate"),
+            payload()
+        );
     }
 
     #[test]
@@ -3311,7 +3312,10 @@ mod tests {
 
     #[test]
     fn unsafe_item_paths_are_refused() {
-        assert_eq!(parse_item_path(b".").expect("root"), (".".to_string(), true));
+        assert_eq!(
+            parse_item_path(b".").expect("root"),
+            (".".to_string(), true)
+        );
         assert_eq!(
             parse_item_path(b"docs/notes.md").expect("path"),
             ("docs/notes.md".to_string(), false)
@@ -3348,9 +3352,18 @@ mod tests {
         }
         let (key, material) =
             derive_passphrase_key("limnium-passphrase-vector", &repo_id).expect("derive");
-        assert_eq!(hex_encode(&key.enc_key), "894e9d7a1618f3781a50a2b32a6dd46bea997b435f8ef363cbd3fffda7a2d438");
-        assert_eq!(hex_encode(&key.enc_hmac_key), "19933b76ce33114709d30cc18dfc4d8089ef201e872485878e1609e6fb5fe1f9");
-        assert_eq!(hex_encode(&key.id_key), "e7411ef2f05a49358335d5dd6c021a998697ae33284a51c754288c4c8f5e7e64");
+        assert_eq!(
+            hex_encode(&key.enc_key),
+            "894e9d7a1618f3781a50a2b32a6dd46bea997b435f8ef363cbd3fffda7a2d438"
+        );
+        assert_eq!(
+            hex_encode(&key.enc_hmac_key),
+            "19933b76ce33114709d30cc18dfc4d8089ef201e872485878e1609e6fb5fe1f9"
+        );
+        assert_eq!(
+            hex_encode(&key.id_key),
+            "e7411ef2f05a49358335d5dd6c021a998697ae33284a51c754288c4c8f5e7e64"
+        );
         assert_eq!(key.chunk_seed, 722_759_327);
         assert!(!key.tam_required);
         assert_eq!(hex_encode(&material.enc_key), hex_encode(&key.enc_key));

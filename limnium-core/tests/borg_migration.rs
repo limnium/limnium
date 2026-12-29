@@ -49,7 +49,11 @@ fn snapshots_ls_and_read_file_from_borg_fixture() {
     let repo =
         BorgRepo::open(&fixture_repo("borg-repo"), PASSWORD, None).expect("open borg fixture");
     assert_eq!(repo.version(), 1);
-    assert!(repo.repository_id().starts_with("6561e3a6b6e64f77"), "{}", repo.repository_id());
+    assert!(
+        repo.repository_id().starts_with("6561e3a6b6e64f77"),
+        "{}",
+        repo.repository_id()
+    );
 
     let snapshots = repo.snapshots().expect("snapshots");
     assert_eq!(snapshots.len(), 2, "{snapshots:?}");
@@ -70,8 +74,14 @@ fn snapshots_ls_and_read_file_from_borg_fixture() {
     assert!(v2.time.starts_with("2026-12-29T"), "{}", v2.time);
 
     // Name, short prefix, full ID, and `borg:`-prefixed selectors.
-    assert_eq!(repo.find_snapshot("fixture-v1").expect("by name").id, ARCHIVE_V1);
-    assert_eq!(repo.find_snapshot("cd6851b5").expect("prefix").id, ARCHIVE_V2);
+    assert_eq!(
+        repo.find_snapshot("fixture-v1").expect("by name").id,
+        ARCHIVE_V1
+    );
+    assert_eq!(
+        repo.find_snapshot("cd6851b5").expect("prefix").id,
+        ARCHIVE_V2
+    );
     assert_eq!(
         repo.find_snapshot(&format!("borg:{}", &ARCHIVE_V1[..12]))
             .expect("prefixed")
@@ -123,32 +133,38 @@ fn snapshots_ls_and_read_file_from_borg_fixture() {
     assert!(repo.ls(ARCHIVE_V2, Some("../escape")).is_err());
 
     // File content including hardlink resolution (slave reads master's chunks).
-    assert_eq!(repo.read_file(ARCHIVE_V1, "hello.txt").expect("hello"), HELLO);
     assert_eq!(
-        repo.read_file(ARCHIVE_V1, "docs/notes.md").expect("notes v1"),
+        repo.read_file(ARCHIVE_V1, "hello.txt").expect("hello"),
+        HELLO
+    );
+    assert_eq!(
+        repo.read_file(ARCHIVE_V1, "docs/notes.md")
+            .expect("notes v1"),
         NOTES_V1
     );
     assert_eq!(
-        repo.read_file(ARCHIVE_V2, "docs/notes.md").expect("notes v2"),
+        repo.read_file(ARCHIVE_V2, "docs/notes.md")
+            .expect("notes v2"),
         NOTES_V2
     );
     assert_eq!(
-        repo.read_file(ARCHIVE_V2, "docs/data.bin").expect("data.bin"),
+        repo.read_file(ARCHIVE_V2, "docs/data.bin")
+            .expect("data.bin"),
         data_bin()
     );
     assert_eq!(
-        repo.read_file(ARCHIVE_V2, "dir/a-link.txt").expect("hardlink master"),
+        repo.read_file(ARCHIVE_V2, "dir/a-link.txt")
+            .expect("hardlink master"),
         HARD_LINK
     );
     assert_eq!(
-        repo.read_file(ARCHIVE_V2, "dir/a.txt").expect("hardlink slave"),
+        repo.read_file(ARCHIVE_V2, "dir/a.txt")
+            .expect("hardlink slave"),
         HARD_LINK
     );
     assert!(repo.read_file(ARCHIVE_V2, "dir").is_err());
     assert!(repo.read_file(ARCHIVE_V2, "dir/sym").is_err());
-    assert!(repo
-        .read_file(ARCHIVE_V2, "docs/../hello.txt")
-        .is_err());
+    assert!(repo.read_file(ARCHIVE_V2, "docs/../hello.txt").is_err());
 
     // Walk lists every item sorted by path.
     let walk = repo.walk_snapshot(ARCHIVE_V2).expect("walk");
@@ -195,7 +211,10 @@ fn snapshots_ls_and_read_file_from_borg_fixture() {
         .expect("find content");
     assert_eq!(by_content.total_hits, 1, "{by_content:?}");
     assert_eq!(by_content.hits[0].path, "docs/notes.md");
-    assert!(by_content.hits[0].matched.iter().any(|kind| kind == "content"));
+    assert!(by_content.hits[0]
+        .matched
+        .iter()
+        .any(|kind| kind == "content"));
 
     let by_ext = repo
         .find(
@@ -271,10 +290,14 @@ fn every_borg_encryption_mode_opens_and_reads() {
     for (name, password, key_file, path) in cases {
         let repo = BorgRepo::open(&fixture_repo(name), password, key_file)
             .unwrap_or_else(|error| panic!("open {name}: {error}"));
-        let snapshots = repo.snapshots().unwrap_or_else(|error| panic!("snapshots {name}: {error}"));
+        let snapshots = repo
+            .snapshots()
+            .unwrap_or_else(|error| panic!("snapshots {name}: {error}"));
         assert!(!snapshots.is_empty(), "{name}");
         let id = &snapshots[0].id;
-        let entries = repo.ls(id, Some(path)).unwrap_or_else(|error| panic!("ls {name}: {error}"));
+        let entries = repo
+            .ls(id, Some(path))
+            .unwrap_or_else(|error| panic!("ls {name}: {error}"));
         assert_eq!(entries.len(), 1, "{name}");
         assert_eq!(entries[0].kind, "File");
         assert_eq!(
@@ -308,7 +331,10 @@ fn restore_is_byte_identical_and_import_dedups() {
     assert_eq!(report.hardlinks, 1, "{report:?}");
     assert_eq!(report.bytes, 4184, "{report:?}");
     assert!(report.skipped.is_empty(), "{report:?}");
-    assert_eq!(std::fs::read(restored.join("hello.txt")).expect("hello"), HELLO);
+    assert_eq!(
+        std::fs::read(restored.join("hello.txt")).expect("hello"),
+        HELLO
+    );
     assert_eq!(
         std::fs::read(restored.join("docs/notes.md")).expect("notes"),
         NOTES_V2
@@ -421,6 +447,9 @@ fn restore_is_byte_identical_and_import_dedups() {
             },
         )
         .expect("restore imported snapshot");
-    assert_eq!(std::fs::read(out.join("docs/notes.md")).expect("notes"), NOTES_V2);
+    assert_eq!(
+        std::fs::read(out.join("docs/notes.md")).expect("notes"),
+        NOTES_V2
+    );
     assert_eq!(std::fs::read(out.join("hello.txt")).expect("hello"), HELLO);
 }
