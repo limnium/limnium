@@ -1737,6 +1737,11 @@ enum Cmd {
         /// source policy; default: configured policy or `auto` on Linux).
         #[arg(long = "linux-snapshot", value_name = "POLICY")]
         linux_snapshot: Option<String>,
+        /// Windows VSS crash-consistency policy (#194): `required`,
+        /// `preferred`, or `off` (overrides the configured source policy;
+        /// default: configured policy or `preferred` on Windows).
+        #[arg(long = "windows-vss", value_name = "POLICY")]
+        windows_vss: Option<String>,
         /// Ed25519 signing identity (PKCS#8 PEM) for the thin manifest.
         #[arg(long, env = "LIMNIUM_SIGNING_KEY")]
         signing_key: Option<PathBuf>,
@@ -3866,7 +3871,7 @@ fn repair_cmd(vault_dir: &Path) -> CmdResult {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn backup_cmd(
     vault_dir: &Path,
     source: &Path,
@@ -3879,6 +3884,7 @@ fn backup_cmd(
     apfs_snapshot: bool,
     exclusions: limnium_core::exclusions::ExclusionRules,
     linux_snapshot: Option<String>,
+    windows_vss: Option<String>,
 ) -> CmdResult {
     use limnium_cli::hooks::{pre_allows_snapshot, run_phase, HookEnv, HookPhase};
 
@@ -3902,6 +3908,19 @@ fn backup_cmd(
             .as_ref()
             .and_then(|config| config.linux_snapshot_for(source, tag))
     });
+    let windows_vss = windows_vss.or_else(|| {
+        config
+            .as_ref()
+            .and_then(|config| config.windows_vss_for(source, tag))
+    });
+    // Production default on Windows is `preferred` (VSS attempted for
+    // every source, falling back to live reads with the reason recorded).
+    #[cfg(target_os = "windows")]
+    let windows_vss = Some(windows_vss.unwrap_or_else(|| {
+        limnium_core::snapshot_session::default_windows_policy()
+            .describe()
+            .to_string()
+    }));
     let hook_env = HookEnv {
         source_path: source.display().to_string(),
         source_tag: tag.to_string(),
@@ -3923,6 +3942,7 @@ fn backup_cmd(
         signing,
         exclusions,
         snapshot_policy,
+        windows_vss,
         ..SnapshotOptions::default()
     };
     let result = with_vault_mode(vault_dir, multi_host, |vault| -> CmdResult {
@@ -4009,6 +4029,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         exclude_min_size,
         exclude_max_size,
         linux_snapshot,
+        windows_vss,
     } = cmd
     else {
         return Err(limnium_core::VaultError::Corrupt(
@@ -4035,6 +4056,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         apfs_snapshot,
         exclusions,
         linux_snapshot,
+        windows_vss,
     )
 }
 

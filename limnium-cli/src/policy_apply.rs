@@ -365,6 +365,7 @@ pub fn map_daemon_config(
                     exclusions: current.map_or_else(Default::default, |s| s.exclusions.clone()),
                     hooks: current.map_or_else(Default::default, |s| s.hooks.clone()),
                     linux: source.linux.clone(),
+                    windows: source.windows.clone(),
                 }
             })
             .collect();
@@ -684,12 +685,14 @@ mod tests {
                     tag: "docs".to_string(),
                     enabled: true,
                     linux: None,
+                    windows: None,
                 },
                 PolicySource {
                     path: std::path::PathBuf::from("/data/old"),
                     tag: "old".to_string(),
                     enabled: false,
                     linux: None,
+                    windows: None,
                 },
             ],
             schedule: SchedulePolicy {
@@ -783,6 +786,7 @@ mod tests {
             exclusions: limnium_core::exclusions::ExclusionRules::default(),
             hooks: crate::hooks::SourceHooks::default(),
             linux: None,
+            windows: None,
         });
         existing.retention = Some(RetentionPolicy {
             daily: Some(1),
@@ -1170,6 +1174,7 @@ mod tests {
                 ..crate::hooks::SourceHooks::default()
             },
             linux: None,
+            windows: None,
         });
         let policy = sample_policy();
         let mut warnings = Vec::new();

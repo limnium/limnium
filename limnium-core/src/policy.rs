@@ -140,6 +140,11 @@ pub struct PolicySource {
     /// unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux: Option<crate::snapshot_session::LinuxSnapshotConfig>,
+    /// Windows crash-consistency snapshot policy (#194): `windows.vss`
+    /// (`required`, `preferred`, `off`; default `preferred` on Windows).
+    /// Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<crate::snapshot_session::WindowsSnapshotConfig>,
 }
 
 /// RPO schedule and power policy.
@@ -906,6 +911,15 @@ impl Policy {
             {
                 crate::snapshot_session::SnapshotPolicy::parse(snapshot).map_err(|error| {
                     VaultError::Corrupt(format!("policy: sources[{index}] linux.snapshot: {error}"))
+                })?;
+            }
+            if let Some(vss) = source
+                .windows
+                .as_ref()
+                .and_then(|windows| windows.vss.as_deref())
+            {
+                crate::snapshot_session::WindowsVssPolicy::parse(vss).map_err(|error| {
+                    VaultError::Corrupt(format!("policy: sources[{index}] windows.vss: {error}"))
                 })?;
             }
             if !seen_paths.insert(source.path.as_path()) {
@@ -2301,6 +2315,10 @@ struct LegacySource {
     path: PathBuf,
     #[serde(default = "default_tag")]
     tag: String,
+    #[serde(default)]
+    linux: Option<crate::snapshot_session::LinuxSnapshotConfig>,
+    #[serde(default)]
+    windows: Option<crate::snapshot_session::WindowsSnapshotConfig>,
 }
 
 fn bps_to_kbps(label: &str, bps: u64, warnings: &mut Vec<String>) -> Option<u64> {
@@ -2353,7 +2371,8 @@ pub fn migrate_from_vault(vault_dir: &Path) -> Result<PolicyMigration> {
                 path: source.path.clone(),
                 tag: source.tag.clone(),
                 enabled: true,
-                linux: None,
+                linux: source.linux.clone(),
+                windows: source.windows.clone(),
             })
             .collect();
         if let Some(rpo) = daemon.rpo_secs {
@@ -2616,6 +2635,9 @@ mod tests {
                 linux: Some(crate::snapshot_session::LinuxSnapshotConfig {
                     snapshot: Some("zfs:/sbin/zfs".to_string()),
                 }),
+                windows: Some(crate::snapshot_session::WindowsSnapshotConfig {
+                    vss: Some("required".to_string()),
+                }),
             }],
             ..Policy::default()
         };
@@ -2623,6 +2645,7 @@ mod tests {
         let json = policy.to_json().expect("json");
         assert_eq!(Policy::parse(&json).expect("parse"), policy);
         assert!(json.contains("\"snapshot\": \"zfs:/sbin/zfs\""), "{json}");
+        assert!(json.contains("\"vss\": \"required\""), "{json}");
 
         policy.sources[0].linux = Some(crate::snapshot_session::LinuxSnapshotConfig {
             snapshot: Some("ext4".to_string()),
@@ -2634,6 +2657,17 @@ mod tests {
             error
                 .to_string()
                 .contains("policy: sources[0] linux.snapshot:"),
+            "{error}"
+        );
+        policy.sources[0].linux = None;
+        policy.sources[0].windows = Some(crate::snapshot_session::WindowsSnapshotConfig {
+            vss: Some("sometimes".to_string()),
+        });
+        let error = policy.validate().expect_err("unknown windows vss policy");
+        assert!(
+            error
+                .to_string()
+                .contains("policy: sources[0] windows.vss:"),
             "{error}"
         );
     }
@@ -2954,6 +2988,7 @@ mod tests {
             tag: "data".to_string(),
             enabled: true,
             linux: None,
+            windows: None,
         });
         let options = PlanOptions {
             years: 2,
@@ -3092,6 +3127,7 @@ mod tests {
             tag: "data".to_string(),
             enabled: true,
             linux: None,
+            windows: None,
         });
         let options = PlanOptions {
             years: 2,
@@ -3150,6 +3186,7 @@ mod tests {
             tag: "data".to_string(),
             enabled: true,
             linux: None,
+            windows: None,
         });
         policy
             .placement

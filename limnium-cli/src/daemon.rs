@@ -539,6 +539,7 @@ fn push_source(config: &mut DaemonConfig, path: &Path) {
         exclusions: limnium_core::exclusions::ExclusionRules::default(),
         hooks: crate::hooks::SourceHooks::default(),
         linux: None,
+        windows: None,
     });
 }
 
@@ -2754,6 +2755,7 @@ fn handle_schedule_set(
                 exclusions: limnium_core::exclusions::ExclusionRules::default(),
                 hooks: crate::hooks::SourceHooks::default(),
                 linux: None,
+                windows: None,
             });
         }
     }
@@ -4299,11 +4301,24 @@ fn run_source_snapshot_extra(
         .linux
         .as_ref()
         .and_then(|linux| linux.snapshot.clone());
+    let windows_vss = source
+        .windows
+        .as_ref()
+        .and_then(|windows| windows.vss.clone());
+    // Production default on Windows is `preferred` (VSS attempted for
+    // every source, falling back to live reads with the reason recorded).
+    #[cfg(target_os = "windows")]
+    let windows_vss = Some(windows_vss.unwrap_or_else(|| {
+        limnium_core::snapshot_session::default_windows_policy()
+            .describe()
+            .to_string()
+    }));
     run_source_snapshot_with(shared, source, |vault, on_progress| {
         let opts = SnapshotOptions {
             signing: signer.clone(),
             exclusions: exclusions.clone(),
             snapshot_policy: snapshot_policy.clone(),
+            windows_vss: windows_vss.clone(),
             ..SnapshotOptions::default()
         };
         vault.snapshot_with_progress(&source.path, &source.tag, &opts, on_progress)
@@ -5466,6 +5481,7 @@ mod tests {
             exclusions: limnium_core::exclusions::ExclusionRules::default(),
             hooks: crate::hooks::SourceHooks::default(),
             linux: None,
+            windows: None,
         };
         let worker = Arc::clone(&shared);
         let worker_source = source.clone();
@@ -7702,6 +7718,7 @@ mod tests {
             exclusions: limnium_core::exclusions::ExclusionRules::default(),
             hooks: crate::hooks::SourceHooks::default(),
             linux: None,
+            windows: None,
         };
         let mut called = false;
         let ok = run_source_snapshot_with(&shared, &source, |_vault, _progress| {
