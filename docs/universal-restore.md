@@ -78,9 +78,79 @@ Podman works the same way (`podman run --rm -v ...`).
   USTAR (`ustar\0` + `00`, fixed mtime/uid/gid, `0644`, 100-byte name +
   155-byte prefix split); ZIP-style compression is not applied.
 
-## Phase 2 — QCOW2/VHDX disk images (not yet implemented)
+## Phase 2 — QCOW2/VHDX VM disk images (`--export qcow2|vhdx`)
 
-A GPT-partitioned QCOW2/VHDX image with an ext4 payload, a minimal
-bootable initramfs, and a `qemu-system` boot test on the Linux CI leg
-remains future work; `--export qcow2|vhdx` is refused with a clear
-"unknown --export kind" error until then.
+```sh
+# Bootable GPT disk image with the snapshot tree in an EROFS partition
+limnium restore 1 --export qcow2 --to ./restore.qcow2
+
+# Optional companion boot initramfs (busybox + /init)
+limnium restore 1 --export qcow2 --to ./restore.qcow2 \
+  --initramfs-to ./initramfs.cpio.gz
+
+# Same, wrapped in a VHDX container
+limnium restore 1 --export vhdx --to ./restore.vhdx
+```
+
+`--export qcow2|vhdx` writes a GPT-partitioned virtual disk whose single
+partition (`limnium-root`, Linux filesystem type GUID) is a plain EROFS
+filesystem of the restored snapshot tree, written by the engine's
+read-only image writer (`limnifs-write`), and wrapped in a pure-Rust
+container: QCOW2 v3 (64 KiB clusters, 16-bit refcounts, sparse
+allocation) or VHDX v1 (1 MiB blocks, dynamic).
+
+Image bytes are **deterministic**: GPT/VHDX GUIDs are derived from the
+manifest digest, no timestamps or random data enter the image, and
+re-exporting the same snapshot produces byte-identical output (same
+`sha256`).
+
+### Layout
+
+| Region | Offset | Contents |
+|---|---|---|
+| Protective MBR + primary GPT | 0 | LBA 0 MBR, LBA 1 header, LBAs 2–33 entries |
+| Partition 1 (`limnium-root`) | 1 MiB | EROFS filesystem of the snapshot tree |
+| Backup GPT | last 33 sectors | entries + header |
+
+The JSON report includes `virtual_size`, `partition_offset`,
+`partition_bytes`, `erofs_bytes`, `disk_guid`, `partition_guid`,
+`file_size`, `sha256`, `projected_cost`, and (with `--initramfs-to`)
+`initramfs`, `initramfs_sha256`, `busybox`.
+
+### Booting
+
+The image contains no kernel or bootloader (file-level payload only).
+Boot it with any Linux kernel that can see a `virtio` disk and mount
+`erofs`:
+
+```sh
+qemu-system-x86_64 -m 512 -nographic \
+  -kernel /boot/vmlinuz-$(uname -r) \
+  -initrd initramfs.cpio.gz \
+  -append "console=ttyS0 root=/dev/vda1 ro rootfstype=erofs" \
+  -drive file=restore.qcow2,format=qcow2,if=virtio
+```
+
+`--initramfs-to <file>` writes a tiny boot initramfs (gzipped newc
+cpio): `/init` + a statically linked busybox (from `--busybox <path>`
+or `busybox` on `PATH`). On boot it loads any kernel modules listed in
+`/modules.order` (optional; the booter can concatenate a modules
+archive), mounts `/dev/vda1` as EROFS read-only at `/mnt`, prints
+`limnium: restored snapshot <seq> mounted at /mnt …`, and drops into a
+shell. With `limnium.selftest` on the kernel command line it prints the
+restored files and powers off — the `vm-export` CI job boots both a
+QCOW2 and a VHDX export under `qemu-system-x86_64` this way.
+
+### Safety and limits
+
+- File-level payloads only: no Windows or macOS system volumes, no
+  kernel/initrd/bootloader payload inside the image, no EFI System
+  Partition — boot with `-kernel`/`-initrd` or attach your own boot
+  chain.
+- The exported tree is read-only EROFS; writes are discarded.
+- Image and initramfs are written to `.partial` files and renamed into
+  place; existing targets require `--overwrite`.
+- `--initramfs-to`/`--busybox` only apply to `--export qcow2|vhdx`.
+- Like phase 1, `--export` runs locally (not through the daemon) and
+  exports the whole snapshot.
+

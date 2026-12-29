@@ -84,6 +84,7 @@ pub mod untrusted;
 pub mod vault;
 pub mod vault_config;
 pub mod vaultkeys;
+pub mod vm_export;
 pub mod webdav;
 pub mod webdav_client;
 mod wire;

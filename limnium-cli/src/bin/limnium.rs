@@ -1889,13 +1889,24 @@ enum Cmd {
         /// report; strict refuses lossy restores.
         #[arg(long, value_enum)]
         fidelity: Option<FidelityArg>,
-        /// Export a container volume layout instead of a plain tree
-        /// (#207): `docker-volume` restores the snapshot into `--to` as a
-        /// volume root with a `.limnium-volume.json` manifest (a
-        /// directory, or a `.tar` archive when `--to` ends in `.tar`),
-        /// usable with `docker run -v <dir>:/data`.
+        /// Export instead of restoring a plain tree (#207):
+        /// `docker-volume` restores the snapshot into `--to` as a volume
+        /// root with a `.limnium-volume.json` manifest (a directory, or a
+        /// `.tar` archive when `--to` ends in `.tar`), usable with
+        /// `docker run -v <dir>:/data`; `qcow2` or `vhdx` builds a bootable
+        /// GPT virtual disk image with the snapshot tree in an EROFS
+        /// partition (wrapped in a QCOW2 or VHDX container).
         #[arg(long, value_name = "KIND")]
         export: Option<String>,
+        /// With `--export qcow2|vhdx`, also write a tiny boot initramfs
+        /// (`cpio.gz`, busybox + `/init`) that mounts the EROFS root
+        /// read-only and drops into a shell.
+        #[arg(long, value_name = "FILE")]
+        initramfs_to: Option<PathBuf>,
+        /// Static busybox binary embedded in the `--initramfs-to` archive
+        /// (default: `busybox` on `PATH`).
+        #[arg(long, value_name = "FILE")]
+        busybox: Option<PathBuf>,
         /// Client TLS options for remote restores (`--from https://...`).
         #[command(flatten)]
         tls: TlsClientArgs,
@@ -3190,6 +3201,8 @@ struct RestoreCliArgs {
     max_retrieval_tier: Option<String>,
     fidelity: Option<FidelityArg>,
     export: Option<String>,
+    initramfs_to: Option<PathBuf>,
+    busybox: Option<PathBuf>,
     identity: Option<PathBuf>,
     tls: limnium_core::http::ClientTlsOptions,
 }
@@ -3247,14 +3260,25 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
     let ceiling = parse_ceiling(args.max_retrieval_tier.as_deref())?;
     if let Some(export) = args.export.as_deref() {
         let kind = export.trim().to_ascii_lowercase();
-        if kind != "docker-volume" && kind != "docker_volume" {
-            return Err(limnium_core::VaultError::InvalidInput(format!(
-                "unknown --export kind `{export}` (supported: docker-volume)"
-            )));
-        }
+        let vm_format = if kind == "docker-volume" || kind == "docker_volume" {
+            None
+        } else {
+            Some(
+                limnium_core::vm_export::VmImageFormat::parse(&kind).ok_or_else(|| {
+                    limnium_core::VaultError::InvalidInput(format!(
+                        "unknown --export kind `{export}` (supported: docker-volume, qcow2, vhdx)"
+                    ))
+                })?,
+            )
+        };
         if args.path.is_some() {
             return Err(limnium_core::VaultError::InvalidInput(
                 "--export does not support --path; export the whole snapshot".to_string(),
+            ));
+        }
+        if vm_format.is_none() && (args.initramfs_to.is_some() || args.busybox.is_some()) {
+            return Err(limnium_core::VaultError::InvalidInput(
+                "--initramfs-to/--busybox only apply to --export qcow2|vhdx".to_string(),
             ));
         }
         return with_vault(vault_dir, |vault| -> CmdResult {
@@ -3266,15 +3290,28 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
             if !json {
                 println!("{}", plan.estimate.render());
             }
-            let report = limnium_core::docker_volume::export_docker_volume(
-                vault,
-                seq,
-                &args.to,
-                args.overwrite,
-                limnium_core::now_ms(),
-            )?;
-            let mut value = serde_json::to_value(&report)
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            let mut value = if let Some(format) = vm_format {
+                let options = limnium_core::vm_export::VmExportOptions {
+                    format,
+                    initramfs: args.initramfs_to.clone(),
+                    busybox: args.busybox.clone(),
+                    overwrite: args.overwrite,
+                };
+                serde_json::to_value(limnium_core::vm_export::export_vm_image(
+                    vault, seq, &args.to, &options,
+                )?)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?
+            } else {
+                let report = limnium_core::docker_volume::export_docker_volume(
+                    vault,
+                    seq,
+                    &args.to,
+                    args.overwrite,
+                    limnium_core::now_ms(),
+                )?;
+                serde_json::to_value(&report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?
+            };
             if let Some(object) = value.as_object_mut() {
                 object.insert(
                     "projected_cost".to_string(),
@@ -3284,6 +3321,11 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
             }
             Ok(value)
         });
+    }
+    if args.initramfs_to.is_some() || args.busybox.is_some() {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "--initramfs-to/--busybox require --export qcow2|vhdx".to_string(),
+        ));
     }
     let opts = RestoreOptions {
         overwrite: args.overwrite,
@@ -4342,6 +4384,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             max_retrieval_tier,
             fidelity,
             export,
+            initramfs_to,
+            busybox,
             tls,
         } => restore_cmd(
             vault_dir,
@@ -4357,6 +4401,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 max_retrieval_tier,
                 fidelity,
                 export,
+                initramfs_to,
+                busybox,
                 identity: identity.map(Path::to_path_buf),
                 tls: tls.to_options(),
             },
