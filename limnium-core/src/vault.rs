@@ -106,6 +106,11 @@ pub struct SnapshotEntry {
     /// (#157).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub excluded_bytes: u64,
+    /// Crash-consistency capture session recorded for this snapshot (#195):
+    /// provider and outcome (`off`, `live` fallback, or `btrfs`/`zfs`/`lvm`
+    /// snapshot created). Omitted for catalogs written before #195.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_session: Option<crate::snapshot_session::SnapshotSessionRecord>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -168,6 +173,10 @@ pub struct SnapshotOptions {
     /// and oversized/undersized files never enter the snapshot. Empty
     /// by default (the snapshot path is unchanged).
     pub exclusions: crate::exclusions::ExclusionRules,
+    /// Linux crash-consistency snapshot policy (#195): `auto`, `btrfs`,
+    /// `zfs:<cmd>`, `lvm:<cmd>`, or `off`; `None` uses the platform default
+    /// (`auto` on Linux, `off` elsewhere).
+    pub snapshot_policy: Option<String>,
 }
 
 impl Default for SnapshotOptions {
@@ -180,6 +189,7 @@ impl Default for SnapshotOptions {
             slab_storage_class: None,
             signing: None,
             exclusions: crate::exclusions::ExclusionRules::default(),
+            snapshot_policy: None,
         }
     }
 }
@@ -232,6 +242,7 @@ struct PlainSnapshot<'a> {
     files_total: u64,
     bytes_total: u64,
     excluded: crate::exclusions::ExcludedCounts,
+    session_record: crate::snapshot_session::SnapshotSessionRecord,
 }
 
 /// Top-level vault status for `limnium status` and the daemon IPC.
@@ -905,81 +916,102 @@ impl Vault {
             self.refresh()?;
         }
         let source_key = canonical_key(source);
-        let prev_bytes = self.previous_manifest(&source_key)?;
-        let mut config = snapshot_config(opts)?;
-        let inline_threshold = u64::from(config.defaults.inline_threshold);
-        // Source exclusions (#157): mirror the included subset of the
-        // source into a staging tree the engine writer can walk. With
-        // no exclusions configured the source is walked directly,
-        // exactly as before.
-        let staged = if opts.exclusions.is_empty() {
-            None
-        } else {
-            Some(crate::exclusions::StagedTree::prepare(
-                source,
-                &opts.exclusions,
-            )?)
-        };
-        if staged.is_some() {
-            // A staged mirror's directories are freshly created inodes:
-            // their birthtime cannot be reproduced (Linux cannot set it
-            // at all), so extended-metadata capture would make the
-            // manifest root differ between two snapshots of the same
-            // unchanged source (#157 determinism). Permissions, mtimes
-            // and contents still mirror the source.
-            config.capture_extended_metadata = false;
-        }
-        let excluded = staged
-            .as_ref()
-            .map_or_else(crate::exclusions::ExcludedCounts::default, |tree| {
-                tree.counts()
-            });
-        let write_root = staged
-            .as_ref()
-            .map_or(source, crate::exclusions::StagedTree::root);
-        let (files_total, bytes_total) = scan_pending_totals(write_root, inline_threshold);
-        if !on_progress(SnapshotProgress {
-            files_done: 0,
-            files_total,
-            bytes_done: 0,
-            bytes_total,
-        }) {
-            return Err(VaultError::Cancelled);
-        }
-        if let Some(key) = self.master_key.clone() {
-            let written = self.write_snapshot_encrypted(
-                write_root,
-                prev_bytes.as_deref(),
-                &config,
-                &key,
-                opts,
-            )?;
-            let _ = on_progress(SnapshotProgress {
-                files_done: files_total,
-                files_total,
-                bytes_done: bytes_total,
-                bytes_total,
-            });
-            let catalog_lock = multihost::CatalogLock::acquire(&self.dir)?;
-            let entry =
-                self.record_snapshot_locked(&written, opts, started, source_key, tag, excluded)?;
-            drop(catalog_lock);
-            self.store.checkpoint()?;
-            return Ok(entry);
-        }
-        self.snapshot_plain(PlainSnapshot {
-            source: write_root,
-            tag,
-            opts,
-            on_progress,
+        let policy = crate::snapshot_session::resolve_policy(opts.snapshot_policy.as_deref())?;
+        let session = crate::snapshot_session::begin(
+            source,
+            &policy,
+            &crate::snapshot_session::SystemRunner,
             started,
-            source_key,
-            prev_bytes,
-            config,
-            files_total,
-            bytes_total,
-            excluded,
-        })
+        )?;
+        let read_source = session.read_path().to_path_buf();
+        let session_record = session.record().clone();
+        let result = (|| -> Result<SnapshotEntry> {
+            let prev_bytes = self.previous_manifest(&source_key)?;
+            let mut config = snapshot_config(opts)?;
+            let inline_threshold = u64::from(config.defaults.inline_threshold);
+            // Source exclusions (#157): mirror the included subset of the
+            // source into a staging tree the engine writer can walk. With
+            // no exclusions configured the source is walked directly,
+            // exactly as before.
+            let staged = if opts.exclusions.is_empty() {
+                None
+            } else {
+                Some(crate::exclusions::StagedTree::prepare(
+                    &read_source,
+                    &opts.exclusions,
+                )?)
+            };
+            if staged.is_some() {
+                // A staged mirror's directories are freshly created inodes:
+                // their birthtime cannot be reproduced (Linux cannot set it
+                // at all), so extended-metadata capture would make the
+                // manifest root differ between two snapshots of the same
+                // unchanged source (#157 determinism). Permissions, mtimes
+                // and contents still mirror the source.
+                config.capture_extended_metadata = false;
+            }
+            let excluded = staged
+                .as_ref()
+                .map_or_else(crate::exclusions::ExcludedCounts::default, |tree| {
+                    tree.counts()
+                });
+            let write_root = staged
+                .as_ref()
+                .map_or(read_source.as_path(), crate::exclusions::StagedTree::root);
+            let (files_total, bytes_total) = scan_pending_totals(write_root, inline_threshold);
+            if !on_progress(SnapshotProgress {
+                files_done: 0,
+                files_total,
+                bytes_done: 0,
+                bytes_total,
+            }) {
+                return Err(VaultError::Cancelled);
+            }
+            if let Some(key) = self.master_key.clone() {
+                let written = self.write_snapshot_encrypted(
+                    write_root,
+                    prev_bytes.as_deref(),
+                    &config,
+                    &key,
+                    opts,
+                )?;
+                let _ = on_progress(SnapshotProgress {
+                    files_done: files_total,
+                    files_total,
+                    bytes_done: bytes_total,
+                    bytes_total,
+                });
+                let catalog_lock = multihost::CatalogLock::acquire(&self.dir)?;
+                let entry = self.record_snapshot_locked(
+                    &written,
+                    opts,
+                    started,
+                    source_key.clone(),
+                    tag,
+                    excluded,
+                    session_record.clone(),
+                )?;
+                drop(catalog_lock);
+                self.store.checkpoint()?;
+                return Ok(entry);
+            }
+            self.snapshot_plain(PlainSnapshot {
+                source: write_root,
+                tag,
+                opts,
+                on_progress,
+                started,
+                source_key: source_key.clone(),
+                prev_bytes,
+                config,
+                files_total,
+                bytes_total,
+                excluded,
+                session_record: session_record.clone(),
+            })
+        })();
+        let _ = session.finish();
+        result
     }
 
     /// Unsealed snapshot write + commit path (upstream multi-host flow).
@@ -996,6 +1028,7 @@ impl Vault {
             files_total,
             bytes_total,
             excluded,
+            session_record,
         } = plan;
         // Refresh once more immediately before the dedup consult:
         // another host may have committed while we scanned.
@@ -1026,8 +1059,16 @@ impl Vault {
                 let (_, root) = limnifs_core::vault::rewrite_as_thin(&artifact.bytes, vault_ref)?;
                 Ok(*root.as_bytes())
             })?;
-        let entry =
-            self.record_snapshot(&artifact, &commit, opts, started, source_key, tag, excluded)?;
+        let entry = self.record_snapshot(
+            &artifact,
+            &commit,
+            opts,
+            started,
+            source_key,
+            tag,
+            excluded,
+            session_record,
+        )?;
         drop(catalog_lock);
         self.store.checkpoint()?;
         Ok(entry)
@@ -1086,6 +1127,7 @@ impl Vault {
         source_key: String,
         tag: &str,
         excluded: crate::exclusions::ExcludedCounts,
+        session_record: crate::snapshot_session::SnapshotSessionRecord,
     ) -> Result<SnapshotEntry> {
         let (thin_manifest, merkle_root) =
             limnifs_core::vault::rewrite_as_thin(&artifact.bytes, &commit.vault_ref)?;
@@ -1095,12 +1137,21 @@ impl Vault {
             new_slabs: commit.new_slabs as u64,
             new_drops: commit.new_drops as u64,
         };
-        self.record_snapshot_locked(&written, opts, started, source_key, tag, excluded)
+        self.record_snapshot_locked(
+            &written,
+            opts,
+            started,
+            source_key,
+            tag,
+            excluded,
+            session_record,
+        )
     }
 
     /// Write the thin manifest (and signature sidecar), assign the next
     /// sequence number in the merged catalog, and persist the catalog
     /// for an already-committed snapshot write.
+    #[allow(clippy::too_many_arguments)]
     fn record_snapshot_locked(
         &mut self,
         written: &SnapshotWrite,
@@ -1109,6 +1160,7 @@ impl Vault {
         source_key: String,
         tag: &str,
         excluded: crate::exclusions::ExcludedCounts,
+        session_record: crate::snapshot_session::SnapshotSessionRecord,
     ) -> Result<SnapshotEntry> {
         let root_hex = hex(&written.root);
         let (blob, root_inode) = parse_manifest(&written.thin_manifest)?;
@@ -1139,6 +1191,7 @@ impl Vault {
             signature,
             excluded_files: excluded.files,
             excluded_bytes: excluded.bytes,
+            snapshot_session: Some(session_record),
         };
         catalog.snapshots.push(entry.clone());
         catalog

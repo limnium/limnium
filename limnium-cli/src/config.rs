@@ -80,6 +80,11 @@ pub struct Source {
     /// configs load with no hooks; omitted from `daemon.json` when empty.
     #[serde(default, skip_serializing_if = "crate::hooks::SourceHooks::is_empty")]
     pub hooks: crate::hooks::SourceHooks,
+    /// Linux crash-consistency snapshot policy (#195): `linux.snapshot`
+    /// (`auto`, `btrfs`, `zfs:<cmd>`, `lvm:<cmd>`, `off`). Omitted when
+    /// unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux: Option<limnium_core::snapshot_session::LinuxSnapshotConfig>,
 }
 
 fn default_tag() -> String {
@@ -434,6 +439,18 @@ impl DaemonConfig {
         self.exclusions.combined(&source.exclusions)
     }
 
+    /// Linux crash-consistency snapshot policy configured for `path` or
+    /// `tag` (#195), if any.
+    #[must_use]
+    pub fn linux_snapshot_for(&self, path: &Path, tag: &str) -> Option<String> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.sources
+            .iter()
+            .find(|source| source.path == canonical || source.path == path || source.tag == tag)
+            .and_then(|source| source.linux.as_ref())
+            .and_then(|linux| linux.snapshot.clone())
+    }
+
     /// Pause or resume scheduled snapshot cycles, returning the previous
     /// value. Also clears any timed pause.
     pub fn set_paused(&mut self, paused: bool) -> bool {
@@ -623,6 +640,7 @@ mod tests {
             tag: "laptop".to_string(),
             exclusions: ExclusionRules::default(),
             hooks: crate::hooks::SourceHooks::default(),
+            linux: None,
         });
         cfg.set_rpo(900);
         cfg.save(&dir).unwrap();
@@ -630,6 +648,41 @@ mod tests {
         assert_eq!(back.rpo_secs, 900);
         assert_eq!(back.sources.len(), 1);
         assert_eq!(back.sources[0].tag, "laptop");
+    }
+
+    #[test]
+    fn linux_snapshot_policy_roundtrips_and_resolves_by_path_or_tag() {
+        let legacy: DaemonConfig =
+            serde_json::from_str(r#"{"sources": [{"path": "/data/docs", "tag": "docs"}]}"#)
+                .unwrap();
+        assert!(legacy.sources[0].linux.is_none());
+        assert_eq!(
+            legacy.linux_snapshot_for(Path::new("/data/docs"), "docs"),
+            None
+        );
+
+        let json = r#"{"sources": [{"path": "/data/docs", "tag": "docs",
+            "linux": {"snapshot": "btrfs"}}]}"#;
+        let cfg: DaemonConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cfg.linux_snapshot_for(Path::new("/data/docs"), "other")
+                .as_deref(),
+            Some("btrfs")
+        );
+        assert_eq!(
+            cfg.linux_snapshot_for(Path::new("/elsewhere"), "docs")
+                .as_deref(),
+            Some("btrfs")
+        );
+        assert_eq!(
+            cfg.linux_snapshot_for(Path::new("/data/other"), "other"),
+            None
+        );
+        let back = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            back.contains("\"linux\":{\"snapshot\":\"btrfs\"}"),
+            "{back}"
+        );
     }
 
     #[test]
@@ -719,6 +772,7 @@ mod tests {
             tag: "docs".to_string(),
             exclusions: ExclusionRules::from_patterns(["*.tmp"]),
             hooks: crate::hooks::SourceHooks::default(),
+            linux: None,
         });
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(

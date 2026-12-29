@@ -135,6 +135,11 @@ pub struct PolicySource {
     pub tag: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Linux crash-consistency snapshot policy (#195): `linux.snapshot`
+    /// (`auto`, `btrfs`, `zfs:<cmd>`, `lvm:<cmd>`, `off`). Omitted when
+    /// unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux: Option<crate::snapshot_session::LinuxSnapshotConfig>,
 }
 
 /// RPO schedule and power policy.
@@ -894,6 +899,15 @@ impl Policy {
                     "policy: sources[{index}] has an empty tag"
                 )));
             }
+            if let Some(snapshot) = source
+                .linux
+                .as_ref()
+                .and_then(|linux| linux.snapshot.as_deref())
+            {
+                crate::snapshot_session::SnapshotPolicy::parse(snapshot).map_err(|error| {
+                    VaultError::Corrupt(format!("policy: sources[{index}] linux.snapshot: {error}"))
+                })?;
+            }
             if !seen_paths.insert(source.path.as_path()) {
                 return Err(VaultError::Corrupt(format!(
                     "policy: duplicate source path `{}`",
@@ -1417,6 +1431,7 @@ impl Policy {
                     signature: None,
                     excluded_files: 0,
                     excluded_bytes: 0,
+                    snapshot_session: None,
                 });
             }
         }
@@ -2338,6 +2353,7 @@ pub fn migrate_from_vault(vault_dir: &Path) -> Result<PolicyMigration> {
                 path: source.path.clone(),
                 tag: source.tag.clone(),
                 enabled: true,
+                linux: None,
             })
             .collect();
         if let Some(rpo) = daemon.rpo_secs {
@@ -2588,6 +2604,38 @@ mod tests {
         assert_eq!(parsed, policy);
         let second = parsed.to_json().expect("json");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn validates_linux_snapshot_policy_per_source() {
+        let mut policy = Policy {
+            sources: vec![PolicySource {
+                path: PathBuf::from("/srv/data"),
+                tag: "data".to_string(),
+                enabled: true,
+                linux: Some(crate::snapshot_session::LinuxSnapshotConfig {
+                    snapshot: Some("zfs:/sbin/zfs".to_string()),
+                }),
+            }],
+            ..Policy::default()
+        };
+        policy.validate().expect("valid linux snapshot policy");
+        let json = policy.to_json().expect("json");
+        assert_eq!(Policy::parse(&json).expect("parse"), policy);
+        assert!(json.contains("\"snapshot\": \"zfs:/sbin/zfs\""), "{json}");
+
+        policy.sources[0].linux = Some(crate::snapshot_session::LinuxSnapshotConfig {
+            snapshot: Some("ext4".to_string()),
+        });
+        let error = policy
+            .validate()
+            .expect_err("unknown linux snapshot policy");
+        assert!(
+            error
+                .to_string()
+                .contains("policy: sources[0] linux.snapshot:"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2905,6 +2953,7 @@ mod tests {
             path: PathBuf::from("/data"),
             tag: "data".to_string(),
             enabled: true,
+            linux: None,
         });
         let options = PlanOptions {
             years: 2,
@@ -3042,6 +3091,7 @@ mod tests {
             path: PathBuf::from("/data"),
             tag: "data".to_string(),
             enabled: true,
+            linux: None,
         });
         let options = PlanOptions {
             years: 2,
@@ -3099,6 +3149,7 @@ mod tests {
             path: PathBuf::from("/data"),
             tag: "data".to_string(),
             enabled: true,
+            linux: None,
         });
         policy
             .placement

@@ -538,6 +538,7 @@ fn push_source(config: &mut DaemonConfig, path: &Path) {
         tag,
         exclusions: limnium_core::exclusions::ExclusionRules::default(),
         hooks: crate::hooks::SourceHooks::default(),
+        linux: None,
     });
 }
 
@@ -2752,6 +2753,7 @@ fn handle_schedule_set(
                 tag,
                 exclusions: limnium_core::exclusions::ExclusionRules::default(),
                 hooks: crate::hooks::SourceHooks::default(),
+                linux: None,
             });
         }
     }
@@ -4293,10 +4295,15 @@ fn run_source_snapshot_extra(
             (state.signer.clone(), rules)
         },
     );
+    let snapshot_policy = source
+        .linux
+        .as_ref()
+        .and_then(|linux| linux.snapshot.clone());
     run_source_snapshot_with(shared, source, |vault, on_progress| {
         let opts = SnapshotOptions {
             signing: signer.clone(),
             exclusions: exclusions.clone(),
+            snapshot_policy: snapshot_policy.clone(),
             ..SnapshotOptions::default()
         };
         vault.snapshot_with_progress(&source.path, &source.tag, &opts, on_progress)
@@ -4537,6 +4544,10 @@ where
                 "excluded_files": entry.excluded_files,
                 "excluded_bytes": entry.excluded_bytes,
             });
+            if let Some(session) = &entry.snapshot_session {
+                snapshot_event["snapshot_session"] =
+                    serde_json::to_value(session).unwrap_or(serde_json::Value::Null);
+            }
             if let Some(outcome) = &apfs {
                 snapshot_event["apfs_snapshot"] =
                     serde_json::to_value(outcome).unwrap_or(serde_json::Value::Null);
@@ -5454,6 +5465,7 @@ mod tests {
             tag: "test".to_string(),
             exclusions: limnium_core::exclusions::ExclusionRules::default(),
             hooks: crate::hooks::SourceHooks::default(),
+            linux: None,
         };
         let worker = Arc::clone(&shared);
         let worker_source = source.clone();
@@ -5632,6 +5644,7 @@ mod tests {
             signature: None,
             excluded_files: 0,
             excluded_bytes: 0,
+            snapshot_session: None,
         };
 
         // Success: pre then post, never post_on_failure.
@@ -7688,6 +7701,7 @@ mod tests {
             tag: "data".to_string(),
             exclusions: limnium_core::exclusions::ExclusionRules::default(),
             hooks: crate::hooks::SourceHooks::default(),
+            linux: None,
         };
         let mut called = false;
         let ok = run_source_snapshot_with(&shared, &source, |_vault, _progress| {
