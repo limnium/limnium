@@ -239,6 +239,10 @@
     "web.versions": "Versioni",
     "web.download": "Scarica",
     "web.no_preview": "Nessuna anteprima di testo per questo file",
-    "web.search_hint": "Cerca file in tutte le istantanee"
+    "web.search_hint": "Cerca file in tutte le istantanee",
+    "cli.cmd.prove.about": "Genera una prova di divulgazione selettiva per un file in uno snapshot (#201): appartenenza o prova di predicato con `--predicate size<=N` / `hash-prefix=<hex>`.",
+    "cli.cmd.prove-verify.about": "Verifica un documento di prova di divulgazione selettiva (#201) rispetto a una radice manifest attesa (predefinita: la radice dichiarata).",
+    "cli.cmd.storage-anchor.about": "Crea una prova di ancoraggio di archiviazione compatibile con `OpenTimestamps` per la radice manifest di uno snapshot (#201; distinta dall’`anchor` di catalogo).",
+    "cli.cmd.storage-anchor-verify.about": "Verifica una prova di ancoraggio di archiviazione (JSON o `.ots`) rispetto a una radice manifest e a un’intestazione di blocco Bitcoin opzionale (#201)."
   }
 }

@@ -239,6 +239,10 @@
     "web.versions": "版本",
     "web.download": "下载",
     "web.no_preview": "此文件没有文本预览",
-    "web.search_hint": "在所有快照中搜索文件"
+    "web.search_hint": "在所有快照中搜索文件",
+    "cli.cmd.prove.about": "为快照中的文件生成选择性披露证明（#201）：成员资格，或使用 `--predicate size<=N` / `hash-prefix=<hex>` 的谓词证明。",
+    "cli.cmd.prove-verify.about": "针对期望的清单根（默认：证明声明的根）验证选择性披露证明文档（#201）。",
+    "cli.cmd.storage-anchor.about": "为快照清单根构建兼容 `OpenTimestamps` 的存储锚点证明（#201；与目录 `anchor` 不同）。",
+    "cli.cmd.storage-anchor-verify.about": "针对清单根和可选的 Bitcoin 区块头验证存储锚点证明（JSON 或 `.ots`）（#201）。"
   }
 }
