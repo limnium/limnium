@@ -173,6 +173,19 @@ pub fn pause_window(text: &str) -> Result<()> {
     crate::ratelimit::parse_pause_window(text).map(|_| ())
 }
 
+/// Drive every restic foreign-repository parser (#205) over arbitrary
+/// bytes: tree JSON, snapshot JSON, index JSON, and key-file JSON.
+/// Returns the number of tree nodes parsed when the input is a valid
+/// tree (0 otherwise).
+#[must_use]
+pub fn restic_untrusted_parsers(bytes: &[u8]) -> usize {
+    let tree_nodes = crate::restic::parse_tree_for_fuzz(bytes).unwrap_or(0);
+    let _ = crate::restic::parse_snapshot_for_fuzz(bytes);
+    let _ = crate::restic::parse_index_for_fuzz(bytes);
+    let _ = crate::restic::parse_key_file_for_fuzz(bytes);
+    tree_nodes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

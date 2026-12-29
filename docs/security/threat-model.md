@@ -800,6 +800,35 @@ boundary—the vault stays the durable copy.
   path is validated by a privileged loopback loop in CI (`linux-snapshot`
   job) in addition to unit tests.
 
+### Foreign repository parsers (#205)
+
+Attaching or importing existing backup repositories (starting with restic
+in phase 1) feeds untrusted bytes into Limnium: a repository may be
+corrupt, tampered with, or deliberately crafted.
+
+- **Authenticated reads.** Restic pack blobs are verified with
+  Poly1305-AES (ciphertext MAC) before AES-256-CTR decryption, then the
+  decrypted/uncompressed plaintext SHA-256 is compared with the blob ID;
+  unpacked files (`config`, snapshots, indexes) are checked against the
+  SHA-256 of their ciphertext file name and their own Poly1305-AES MAC;
+  key files must authenticate under the scrypt-derived user key before
+  the master key is accepted.
+- **Bounded parsers.** Key/index/snapshot/tree/data-blob sizes, tree
+  depth, total node count, content-search prefix size/budget, and scrypt
+  parameters are bounded before allocation or derivation. Restored node
+  names containing `/`, `\`, NUL, `.` or `..` are rejected, so an
+  untrusted tree cannot escape the restore destination.
+- **Secrets.** Attachments store only credential references
+  (`env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT`) in
+  `<vault>/attachments.json` (mode `0600`); resolved passwords are held
+  only in memory for the operation and never logged or persisted.
+- **No third-party code execution.** The reader is pure Rust (no
+  `restic`/`borg` subprocess) and opens repositories read-only; it never
+  writes to or locks the foreign repository.
+- **Fuzzing.** The same parser entry points are exercised by the
+  `restic_repo` fuzz target through
+  `limnium_core::untrusted::restic_untrusted_parsers`.
+
 ## 10. Known gaps summary
 
 | Area | Gap | Status / mitigation |

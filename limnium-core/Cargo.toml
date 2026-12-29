@@ -149,6 +149,13 @@ poly1305 = "0.8"
 # small current-thread runtime per operation.
 smb2 = { version = "=0.28.0", default-features = false, features = ["tokio"] }
 tokio = { version = "1", default-features = false, features = ["rt"] }
+# Pure-Rust scrypt KDF for reading restic repository key files (#205):
+# MIT OR Apache-2.0, no C/FFI (RustCrypto: pbkdf2 + salsa20 + sha2).
+scrypt = { version = "0.11", default-features = false, features = ["simple"] }
+# Pure-Rust Zstandard for restic v2 packed and unpacked blobs (#205):
+# MIT OR Apache-2.0, already in Cargo.lock through the limnifs engine,
+# `#![forbid(unsafe_code)]`, no C/FFI. Pinned to the locked version.
+omnizip-zstd = "=0.21.122"
 
 # Restore-side xattr materialization (#19, #23). `xattr` is
 # MIT/Apache-2.0, pure Rust, Unix-only; non-Unix targets report host

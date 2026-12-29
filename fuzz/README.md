@@ -19,6 +19,7 @@ Limnium does not control. Each target is a thin harness over
 | `audio_sniff` | audio container sniffing + fingerprinting |
 | `policy_file` | `policy.json` |
 | `anchor_json` | `catalog.anchor.json` |
+| `restic_repo` | restic tree, snapshot, index, and key-file JSON (#205) |
 
 Seeds live in `corpus/<target>/`, magic-byte dictionaries in `dict/<target>.dict`,
 and per-target `-max_len` in `fuzz_targets/<target>.options`. There is no
