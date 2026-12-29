@@ -1318,6 +1318,86 @@ def render_report(bench, amp, budget=None):
     return "\n".join(lines)
 
 
+def hardware_info():
+    """Best-effort hardware description for the committed results file."""
+    info = {
+        "platform": platform.platform(),
+        "system": platform.system(),
+        "release": platform.release(),
+        "machine": platform.machine(),
+        "processor": platform.processor(),
+        "cpu_count": os.cpu_count(),
+    }
+    try:
+        if (
+            hasattr(os, "sysconf")
+            and "SC_PAGE_SIZE" in os.sysconf_names
+            and "SC_PHYS_PAGES" in os.sysconf_names
+        ):
+            info["memory_bytes"] = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (OSError, ValueError):
+        pass
+    try:
+        if platform.system() == "Darwin":
+            out = run_cmd(["sysctl", "-n", "machdep.cpu.brand_string"])
+            if out.rc == 0 and out.stdout.strip():
+                info["cpu_model"] = out.stdout.strip()
+        elif platform.system() == "Linux":
+            with open("/proc/cpuinfo", encoding="utf-8") as f:
+                for line in f:
+                    if line.lower().startswith("model name"):
+                        info["cpu_model"] = line.split(":", 1)[1].strip()
+                        break
+    except OSError:
+        pass
+    return info
+
+
+def results_json(bench, amp, budget):
+    """Structured counterpart of the markdown report (#199): same rows,
+    hardware, tool versions, and configuration so a regression gate and
+    the website can consume it without parsing markdown."""
+    now = time.gmtime()
+    return {
+        "version": 1,
+        "kind": "limnium-vault-bench",
+        "date": time.strftime("%Y-%m-%d", now),
+        "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", now),
+        "config": {
+            "corpus_mb": CORPUS_MB,
+            "incr_rounds": INCR_ROUNDS,
+            "prune_keep": PRUNE_KEEP,
+            "verify_sample": VERIFY_SAMPLE,
+            "logical_bytes": bench.logical_bytes,
+            "mutation": {
+                "modify": MUTATE_MODIFY,
+                "modify_bytes": MUTATE_MODIFY_BYTES,
+                "append": MUTATE_APPEND,
+                "append_bytes": MUTATE_APPEND_BYTES,
+                "new": MUTATE_NEW,
+                "new_bytes": MUTATE_NEW_BYTES,
+                "delete": MUTATE_DELETE,
+            },
+        },
+        "hardware": hardware_info(),
+        "tools": {
+            "bench": bench.versions,
+            "squashfs_amp": amp.get("versions", {}),
+        },
+        "rows": bench.rows,
+        "notes": bench.notes,
+        "skipped": bench.skipped + amp.get("skipped", []),
+        "cold_restore_budget": budget,
+        "squashfs_amp": {
+            "rows": amp.get("rows", []),
+            "versions": amp.get("versions", {}),
+            "notes": amp.get("notes", []),
+            "corpus_bytes": amp.get("corpus_bytes", 0),
+            "skipped": amp.get("skipped", []),
+        },
+    }
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -1360,8 +1440,18 @@ def main():
         report_path = os.path.join(out_dir, REPORT_NAME)
         with open(report_path, "w", encoding="utf-8") as f:
             f.write(report + "\n")
+        json_path = os.environ.get("BENCH_JSON_OUT") or os.path.join(
+            out_dir, "bench_results.json"
+        )
+        json_dir = os.path.dirname(os.path.abspath(json_path))
+        os.makedirs(json_dir, exist_ok=True)
+        payload = results_json(bench, amp, budget)
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, sort_keys=True)
+            f.write("\n")
         print(report)
         print(f"\nreport written to {report_path}")
+        print(f"results JSON written to {json_path}")
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:
             with open(summary, "a", encoding="utf-8") as f:
