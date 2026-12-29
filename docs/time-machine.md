@@ -9,7 +9,7 @@ it. The actionable parity checklist is at the end.
 | Capability | Time Machine | Limnium |
 |---|---|---|
 | Incremental backups | hourly, file-level copy + hard-link farm | RPO-scheduled daemon snapshots; content-defined chunk dedup, unchanged files carried forward by reference |
-| Snapshot consistency on APFS | automatic local APFS snapshot integration | opt-in macOS hook (`--apfs-snapshot` / `schedule --apfs-snapshot`) runs `tmutil localsnapshot` before a backup; Linux snapshot sessions (`--linux-snapshot` / `sources.<n>.linux.snapshot`: btrfs ioctl, ZFS/LVM helpers); identical vault semantics on every platform |
+| Snapshot consistency on APFS | automatic local APFS snapshot integration | opt-in macOS hook (`--apfs-snapshot` / `schedule --apfs-snapshot`) runs `tmutil localsnapshot` before a backup; Linux snapshot sessions (`--linux-snapshot` / `sources.<n>.linux.snapshot`: btrfs ioctl, ZFS/LVM helpers); Windows VSS shadow copies (`--windows-vss` / `sources.<n>.windows.vss`: `required`, `preferred`, `off`); identical vault semantics on every platform |
 | Local / network target setup | Time Capsule disks, network shares, external disks | `limnium target add --path <mounted-volume>` (writability probe, `local-dir` provider endpoint, optional scheduled sync); S3/WebDAV via `limnium provider setup`; `limnium serve` endpoints via `limnium target add --serve-url` |
 | Credentials | stored in the system keychain by the OS | credential *references* only (`env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT`, provider credential refs); secret values are never written to vault config or reports |
 | Browse old versions | Finder "Enter Time Machine", Quick Look preview | GUI Timeline/Search/Explorer over `limniumd` IPC; CLI `search`, `versions --history`, `ls`, `cat`, `diff`, `sync`; read-only WebDAV bridge (`limnium serve --webdav`) for mounting snapshots as Finder volumes; native read-only FUSE mount (`limnium mount <seq\|latest> <mountpoint>`, built with `--features fuse`; Linux/macOS) |
@@ -84,6 +84,55 @@ view. The policy is per source, set in `daemon.json` as
   executables configured by the operator; btrfs requires the source
   directory to be a subvolume. The macOS equivalent remains the APFS
   hook above.
+
+## Crash-consistent capture on Windows: VSS shadow copies (#194)
+
+On Windows, open or exclusively locked files (Outlook PST/OST, SQL
+Server and Exchange databases, browser profiles, running VM disks) are
+captured through a Volume Shadow Copy Service (VSS) shadow copy. The
+policy is per source, set in `daemon.json` as
+`sources.<n>.windows.vss` or for a direct backup with
+`limnium backup --windows-vss <POLICY>`:
+
+| Policy | Behaviour |
+|---|---|
+| `preferred` | Windows default: create a shadow copy of the source's volume, read from the shadow device object; if VSS is unavailable or fails, fall back to live reads, record the failure in `snapshot_session.detail`, and list locked files found by the bounded preflight walk in `snapshot_session.locked_files` |
+| `required` | VSS must succeed: a creation failure fails the snapshot instead of silently reading torn live data |
+| `off` | Disabled (default outside Windows) |
+
+- The provider calls `vssapi.dll`'s `CreateVssBackupComponentsInternal`
+  directly (no `CoCreateInstance` CLSID lookup and no C dependency); the
+  `IVssBackupComponents` vtable is declared with audited `unsafe` in
+  `limnium-core/src/snapshot_session.rs`. The session runs
+  `InitializeForBackup`, `SetContext(VSS_CTX_BACKUP)`,
+  `SetBackupState(VSS_BT_COPY)`, `GatherWriterMetadata`,
+  `FreeWriterMetadata`, `StartSnapshotSet`, `AddToSnapshotSet`,
+  `PrepareForBackup`, `DoSnapshotSet`, and `GetSnapshotProperties`,
+  reading the source under the returned shadow device object
+  (`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN\...`). On finish it
+  calls `BackupComplete` and releases the COM object; failure/drop paths
+  call `AbortBackup` and release, which lets VSS delete the non-persistent
+  shadow copy.
+- Snapshot metadata records `snapshot_session.provider = "vss"`,
+  `status = "created"`, `vss: true`, `shadow_copy_id` (the snapshot GUID),
+  `snapshot_set_id`, and `snapshot_device`. Live fallbacks record
+  `provider = "live"`, `status = "fallback"`, and any preflight-detected
+  locked files.
+- **Privileges:** creating shadow copies requires an elevated context —
+  Administrator or a service account holding `SeBackupPrivilege` /
+  `SeManageVolumePrivilege`. `limniumd` installed through `sc.exe`
+  (`limniumd --service-run`) runs as LocalSystem, which holds these
+  privileges; a foreground `limnium backup` needs an Administrator
+  terminal. The opt-in elevated space-scan helper (`limnium space scan`
+  from an Administrator terminal on Windows) is unrelated: it only
+  reads directory sizes and does not grant or carry over snapshot
+  privileges.
+- **Limits:** VSS is a local consistency aid, not a backup — the vault
+  remains the durable copy. Shadow copies require the volume to support
+  VSS (NTFS/ReFS) and enough shadow storage; a VSS writer veto or timeout
+  surfaces as an error (with `required`) or as a recorded fallback (with
+  `preferred`). Invalid policy strings are rejected at schedule/policy
+  validation time (`policy: sources[i] windows.vss: ...`).
 
 ## Pre/post-snapshot command hooks (#196)
 

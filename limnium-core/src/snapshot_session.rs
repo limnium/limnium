@@ -1,9 +1,9 @@
-//! Crash-consistent capture sessions (#195) — Linux snapshot providers.
+//! Crash-consistent capture sessions (#195, #194) — snapshot providers.
 //!
-//! On Linux a source can be snapshotted before it is read so open
-//! databases and VM images are captured from a point-in-time-consistent
-//! filesystem view (the macOS APFS local-snapshot hook is the macOS
-//! equivalent, #93):
+//! On macOS a source can be snapshotted before it is read through the
+//! APFS local-snapshot hook (#93). On Linux a source can be snapshotted
+//! through the providers below so open databases and VM images are
+//! captured from a point-in-time-consistent filesystem view:
 //!
 //! * `btrfs` — read-only subvolume snapshot via the
 //!   `BTRFS_IOC_SNAP_CREATE` ioctl (`libc`, audited `unsafe`); requires
@@ -15,14 +15,21 @@
 //!   `<cmd> snapshot <source> <name>` prints the mounted read-only
 //!   snapshot path, `<cmd> release <path>` tears it down.
 //!
+//! On Windows a source is snapshotted through a Volume Shadow Copy
+//! (`IVssBackupComponents`, `vssapi.dll`, audited `unsafe`) so open and
+//! exclusively locked files are read from the shadow device object.
+//!
 //! Policy `sources.<n>.linux.snapshot` (or `--linux-snapshot`):
 //! `auto` (probe the filesystem type on Linux; fall back to live reads
 //! when not snapshottable), `btrfs`, `zfs:<cmd>`, `lvm:<cmd>`, or `off`
 //! (default off outside Linux). `auto` falls back to live reads on
 //! failure; an explicitly requested provider fails the snapshot rather
-//! than silently reading torn live data. The outcome is recorded in the
-//! snapshot's catalog entry as `snapshot_session` (`provider`, `status`,
-//! `detail`).
+//! than silently reading torn live data. Policy `sources.<n>.windows.vss`
+//! (or `--windows-vss`): `required`, `preferred` (default on Windows;
+//! falls back to live reads and lists locked files), or `off`. The
+//! outcome is recorded in the snapshot's catalog entry as
+//! `snapshot_session` (`provider`, `status`, `detail`, plus `vss: true`
+//! and the shadow-copy ids for VSS).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -141,15 +148,108 @@ pub fn default_policy() -> SnapshotPolicy {
     }
 }
 
-/// Recorded in `SnapshotEntry.snapshot_session` (#195).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `sources.<n>.windows` configuration block: crash-consistency snapshot
+/// policy on Windows (#194).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsSnapshotConfig {
+    /// `required` | `preferred` | `off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vss: Option<String>,
+}
+
+/// Parsed Windows VSS crash-consistency policy (#194).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowsVssPolicy {
+    /// Live reads only (no VSS shadow copy).
+    Off,
+    /// Try VSS; fall back to live reads and list locked files on failure.
+    Preferred,
+    /// VSS must succeed or the snapshot fails.
+    Required,
+}
+
+impl WindowsVssPolicy {
+    /// Parse `required`, `preferred`, or `off` (case-insensitive).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::InvalidInput`] for an unknown policy.
+    pub fn parse(text: &str) -> Result<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Ok(WindowsVssPolicy::Off),
+            "preferred" | "prefer" => Ok(WindowsVssPolicy::Preferred),
+            "required" | "require" => Ok(WindowsVssPolicy::Required),
+            _ => Err(VaultError::InvalidInput(format!(
+                "unknown windows vss policy `{text}` (expected required, preferred, or off)"
+            ))),
+        }
+    }
+
+    /// Canonical policy spelling.
+    #[must_use]
+    pub fn describe(&self) -> &'static str {
+        match self {
+            WindowsVssPolicy::Off => "off",
+            WindowsVssPolicy::Preferred => "preferred",
+            WindowsVssPolicy::Required => "required",
+        }
+    }
+}
+
+/// Resolve a configured Windows VSS policy (`None` = default: `preferred`
+/// on Windows, `off` elsewhere).
+///
+/// # Errors
+///
+/// Returns [`VaultError::InvalidInput`] for a malformed setting.
+pub fn resolve_windows_policy(setting: Option<&str>) -> Result<WindowsVssPolicy> {
+    match setting.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => WindowsVssPolicy::parse(text),
+        None => Ok(default_windows_policy()),
+    }
+}
+
+/// Default Windows VSS policy when none is configured.
+#[must_use]
+pub fn default_windows_policy() -> WindowsVssPolicy {
+    if cfg!(target_os = "windows") {
+        WindowsVssPolicy::Preferred
+    } else {
+        WindowsVssPolicy::Off
+    }
+}
+
+/// Recorded in `SnapshotEntry.snapshot_session` (#195, #194).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotSessionRecord {
-    /// `off`, `live`, `btrfs`, `zfs`, or `lvm`.
+    /// `off`, `live`, `btrfs`, `zfs`, `lvm`, or `vss`.
     pub provider: String,
     /// `disabled`, `created`, or `fallback`.
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Whether the snapshot read from a Windows VSS shadow copy (#194).
+    /// Omitted when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vss: bool,
+    /// VSS shadow copy GUID (`VSS_SNAPSHOT_PROP.m_SnapshotId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_copy_id: Option<String>,
+    /// VSS snapshot set GUID (`VSS_SNAPSHOT_PROP.m_SnapshotSetId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_set_id: Option<String>,
+    /// VSS shadow device object the snapshot read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_device: Option<String>,
+    /// Preflight-found files that refused a live read (Windows locked
+    /// files); empty when none were found or not scanned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locked_files: Vec<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Captured result of one external helper command (test-injectable).
@@ -182,8 +282,16 @@ impl SessionRunner for SystemRunner {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum Release {
-    Btrfs { parent: PathBuf, name: String },
-    Command { program: String, args: Vec<String> },
+    Btrfs {
+        parent: PathBuf,
+        name: String,
+    },
+    Command {
+        program: String,
+        args: Vec<String>,
+    },
+    #[cfg(target_os = "windows")]
+    Vss(vss::VssHandle),
 }
 
 /// An open capture session: [`Self::read_path`] is the point-in-time
@@ -218,12 +326,14 @@ impl SnapshotSession {
     /// Release the snapshot using an injected runner.
     #[must_use]
     pub fn finish_with(mut self, runner: &dyn SessionRunner) -> SnapshotSessionRecord {
-        self.release_with(runner);
+        self.release_with(runner, true);
         self.finished = true;
         self.record.clone()
     }
 
-    fn release_with(&mut self, runner: &dyn SessionRunner) {
+    fn release_with(&mut self, runner: &dyn SessionRunner, complete: bool) {
+        #[cfg(not(target_os = "windows"))]
+        let _ = complete;
         let Some(release) = self.release.take() else {
             return;
         };
@@ -252,6 +362,15 @@ impl SnapshotSession {
                     ));
                 }
             }
+            #[cfg(target_os = "windows")]
+            Release::Vss(handle) => {
+                if let Err(error) = handle.finish(complete) {
+                    self.record.detail = Some(format!(
+                        "{}; vss cleanup failed: {error}",
+                        self.record.detail.as_deref().unwrap_or("vss snapshot")
+                    ));
+                }
+            }
         }
     }
 }
@@ -268,7 +387,7 @@ impl std::fmt::Debug for SnapshotSession {
 impl Drop for SnapshotSession {
     fn drop(&mut self) {
         if !self.finished {
-            self.release_with(&SystemRunner);
+            self.release_with(&SystemRunner, false);
         }
     }
 }
@@ -285,9 +404,102 @@ fn live_session(
             provider: provider.to_string(),
             status: status.to_string(),
             detail,
+            ..SnapshotSessionRecord::default()
         },
         release: None,
         finished: false,
+    }
+}
+
+/// Begin a Windows VSS snapshot session for `source` under `policy`.
+///
+/// `Off` returns a live session; `Preferred` tries a VSS shadow copy and
+/// falls back to live reads (recording any locked files found by a
+/// preflight walk); `Required` fails the snapshot when VSS is unavailable
+/// or fails.
+///
+/// # Errors
+///
+/// Returns an error when `Required` is configured and VSS fails or the
+/// platform is not Windows.
+pub fn begin_windows(
+    source: &Path,
+    policy: &WindowsVssPolicy,
+    now_ms: u64,
+) -> Result<SnapshotSession> {
+    match policy {
+        WindowsVssPolicy::Off => Ok(live_session(source, "off", "disabled", None)),
+        WindowsVssPolicy::Preferred => Ok(begin_windows_preferred(source, now_ms)),
+        WindowsVssPolicy::Required => {
+            begin_vss_entry(source, now_ms).map_err(|error| explicit_error("vss", error))
+        }
+    }
+}
+
+fn begin_windows_preferred(source: &Path, now_ms: u64) -> SnapshotSession {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = now_ms;
+        match vss::begin_vss(source) {
+            Ok(session) => session,
+            Err(error) => {
+                let locked = preflight_locked_files(source);
+                let mut detail = format!("vss snapshot unavailable: {error}");
+                if !locked.is_empty() {
+                    detail = format!(
+                        "{detail}; preflight found {} locked file(s): {}",
+                        locked.len(),
+                        locked.join(", ")
+                    );
+                }
+                let mut session = live_session(source, "live", "fallback", Some(detail));
+                session.record.locked_files = locked;
+                session
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = now_ms;
+        let mut session = live_session(
+            source,
+            "live",
+            "fallback",
+            Some("VSS snapshot sessions are Windows-only; live read".to_string()),
+        );
+        session.record.locked_files = preflight_locked_files(source);
+        session
+    }
+}
+
+fn begin_vss_entry(source: &Path, now_ms: u64) -> Result<SnapshotSession> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = now_ms;
+        vss::begin_vss(source)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (source, now_ms);
+        Err(VaultError::InvalidInput(
+            "vss snapshot sessions are only supported on Windows".to_string(),
+        ))
+    }
+}
+
+/// Preflight: list files under `source` that currently refuse a live
+/// read because they are exclusively locked or access-denied (Windows
+/// sharing-violation preflight, bounded walk). Empty on other platforms.
+#[must_use]
+pub fn preflight_locked_files(source: &Path) -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        vss::preflight_locked_files(source)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = source;
+        Vec::new()
     }
 }
 
@@ -478,6 +690,7 @@ fn begin_zfs(
             provider: "zfs".to_string(),
             status: "created".to_string(),
             detail: Some(format!("zfs snapshot {full}")),
+            ..SnapshotSessionRecord::default()
         },
         release: Some(Release::Command {
             program: command.to_string(),
@@ -523,6 +736,7 @@ fn begin_lvm(
             provider: "lvm".to_string(),
             status: "created".to_string(),
             detail: Some(format!("lvm snapshot {snapshot_name} at {snapshot_path}")),
+            ..SnapshotSessionRecord::default()
         },
         release: Some(Release::Command {
             program: command.to_string(),
@@ -654,6 +868,7 @@ mod linux {
                 provider: "btrfs".to_string(),
                 status: "created".to_string(),
                 detail: Some(format!("btrfs snapshot {name}")),
+                ..SnapshotSessionRecord::default()
             },
             release: Some(Release::Btrfs {
                 parent: parent.to_path_buf(),
@@ -682,6 +897,585 @@ mod linux {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod vss {
+    #![allow(unsafe_code)]
+    // SAFETY-REVIEWED: this module is the core crate's single boundary to
+    // the Windows Volume Shadow Copy Service (VSS). `unsafe` is limited
+    // to: calling `CreateVssBackupComponentsInternal` /
+    // `VssFreeSnapshotPropertiesInternal` exported by `vssapi.dll`;
+    // dispatching the `IVssBackupComponents` COM vtable slots through a
+    // `#[repr(C)]` layout matching the SDK's `vsbackup.h`; COM
+    // initialization on the calling thread (balanced by
+    // `CoUninitialize` in `ComInit::drop`); and reading NUL-terminated
+    // UTF-16 strings owned by `VSS_SNAPSHOT_PROP` before freeing them.
+    // Every interface pointer is null-checked and released exactly once
+    // (`VssHandle::release` clears the pointer before dropping COM).
+
+    use std::ffi::c_void;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+
+    use windows::core::{Interface as _, GUID, HRESULT, PCWSTR};
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, RPC_E_TOO_LATE};
+    use windows::Win32::Storage::FileSystem::GetVolumePathNameW;
+    use windows::Win32::Storage::Vss::{
+        IVssAsync, VSS_BT_COPY, VSS_CTX_BACKUP, VSS_SNAPSHOT_PROP, VSS_S_ASYNC_CANCELLED,
+        VSS_S_ASYNC_FINISHED, VSS_S_ASYNC_PENDING,
+    };
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoInitializeSecurity, CoUninitialize, COINIT_MULTITHREADED,
+        EOAC_STATIC_CLOAKING, RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE,
+    };
+
+    use super::{Release, SnapshotSession, SnapshotSessionRecord};
+    use crate::error::{Result, VaultError};
+
+    const VSS_E_SNAPSHOT_SET_IN_PROGRESS: HRESULT = HRESULT(0x8004_2316_u32 as _);
+    const VSS_ASYNC_TIMEOUT_MS: u32 = 300_000;
+    const VSS_SNAPSHOT_SET_RETRIES: u32 = 10;
+    const PREFLIGHT_MAX_ENTRIES: usize = 50_000;
+    const PREFLIGHT_MAX_LOCKED: usize = 64;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const VERBATIM_UNC: [u16; 4] = [b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16];
+
+    #[link(name = "vssapi", kind = "raw-dylib")]
+    extern "system" {
+        fn CreateVssBackupComponentsInternal(ppbackup: *mut *mut c_void) -> HRESULT;
+        fn VssFreeSnapshotPropertiesInternal(prop: *mut VSS_SNAPSHOT_PROP);
+    }
+
+    /// `IVssBackupComponents` vtable (`vsbackup.h`). Unused slots are
+    /// placeholders so the named slots keep their ABI offsets: 0-2
+    /// `IUnknown`, 3-4 writer components, 5 `InitializeForBackup`, 6
+    /// `SetBackupState`, 9 `GatherWriterMetadata`, 12
+    /// `FreeWriterMetadata`, 14 `PrepareForBackup`, 15 `AbortBackup`,
+    /// 27 `BackupComplete`, 35 `SetContext`, 36 `StartSnapshotSet`, 37
+    /// `AddToSnapshotSet`, 38 `DoSnapshotSet`, 42
+    /// `GetSnapshotProperties`.
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct VssBackupComponentsVtbl {
+        query_interface: usize,
+        add_ref: usize,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_writer_components_count: usize,
+        get_writer_components: usize,
+        initialize_for_backup: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT,
+        set_backup_state: unsafe extern "system" fn(*mut c_void, i32, i32, i32, i32) -> HRESULT,
+        initialize_for_restore: usize,
+        set_restore_state: usize,
+        gather_writer_metadata: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+        get_writer_metadata_count: usize,
+        get_writer_metadata: usize,
+        free_writer_metadata: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        add_component: usize,
+        prepare_for_backup: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+        abort_backup: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        gather_writer_status: usize,
+        get_writer_status_count: usize,
+        free_writer_status: usize,
+        get_writer_status: usize,
+        set_backup_succeeded: usize,
+        set_backup_options: usize,
+        set_selected_for_restore: usize,
+        set_restore_options: usize,
+        set_additional_restores: usize,
+        set_previous_backup_stamp: usize,
+        save_as_xml: usize,
+        backup_complete: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+        add_alternative_location_mapping: usize,
+        add_restore_subcomponent: usize,
+        set_file_restore_status: usize,
+        add_new_target: usize,
+        set_ranges_file_path: usize,
+        pre_restore: usize,
+        post_restore: usize,
+        set_context: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+        start_snapshot_set: unsafe extern "system" fn(*mut c_void, *mut GUID) -> HRESULT,
+        add_to_snapshot_set:
+            unsafe extern "system" fn(*mut c_void, *const u16, *const GUID, *mut GUID) -> HRESULT,
+        do_snapshot_set: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+        delete_snapshots: usize,
+        import_snapshots: usize,
+        break_snapshot_set: usize,
+        get_snapshot_properties:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut VSS_SNAPSHOT_PROP) -> HRESULT,
+        query: usize,
+        is_volume_supported: usize,
+        disable_writer_classes: usize,
+        enable_writer_classes: usize,
+        disable_writer_instances: usize,
+        expose_snapshot: usize,
+        revert_to_snapshot: usize,
+        query_revert_status: usize,
+    }
+
+    #[repr(C)]
+    struct BackupComponents {
+        vtbl: *const VssBackupComponentsVtbl,
+    }
+
+    /// RAII COM initialization: `CoUninitialize` runs when dropped if
+    /// this thread's `CoInitializeEx` succeeded.
+    struct ComInit {
+        balanced: bool,
+    }
+
+    impl ComInit {
+        fn init() -> Result<Self> {
+            // SAFETY: COM initialization with no reserved pointer; the
+            // call returns S_OK/S_FALSE when the thread is initialized
+            // (both must be balanced by CoUninitialize) or
+            // RPC_E_CHANGED_MODE when the thread already uses another
+            // apartment, which VSS still accepts without balancing.
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let balanced = hr.is_ok();
+            if !balanced && hr != RPC_E_CHANGED_MODE {
+                return Err(VssError::hr("CoInitializeEx", hr));
+            }
+            // SAFETY: default COM security descriptor (None), -1
+            // authentication services, PKT_PRIVACY/IMPERSONATE levels for
+            // VSS writer callbacks. RPC_E_TOO_LATE means security was
+            // already set process-wide and is ignored.
+            let security = unsafe {
+                CoInitializeSecurity(
+                    None,
+                    -1,
+                    None,
+                    None,
+                    RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+                    RPC_C_IMP_LEVEL_IMPERSONATE,
+                    None,
+                    EOAC_STATIC_CLOAKING,
+                    None,
+                )
+            };
+            match security {
+                Ok(()) => {}
+                Err(error) if error.code() == RPC_E_TOO_LATE => {}
+                Err(error) => {
+                    if balanced {
+                        // SAFETY: balances the CoInitializeEx above.
+                        unsafe { CoUninitialize() };
+                    }
+                    return Err(VssError::msg(format!(
+                        "CoInitializeSecurity failed: {error}"
+                    )));
+                }
+            }
+            Ok(Self { balanced })
+        }
+    }
+
+    impl Drop for ComInit {
+        fn drop(&mut self) {
+            if self.balanced {
+                // SAFETY: balances this thread's successful CoInitializeEx.
+                unsafe { CoUninitialize() };
+                self.balanced = false;
+            }
+        }
+    }
+
+    struct VssError;
+
+    impl VssError {
+        fn hr(operation: &str, hr: HRESULT) -> VaultError {
+            VaultError::Corrupt(format!(
+                "VSS {operation} failed: {}",
+                windows::core::Error::from_hresult(hr)
+            ))
+        }
+
+        fn msg(message: impl std::fmt::Display) -> VaultError {
+            VaultError::Corrupt(format!("VSS {message}"))
+        }
+    }
+
+    fn check(hr: HRESULT, operation: &str) -> Result<()> {
+        if hr.is_ok() {
+            Ok(())
+        } else {
+            Err(VssError::hr(operation, hr))
+        }
+    }
+
+    /// Open VSS backup components and keep them alive until the snapshot
+    /// session finishes; `finish(true)` reports `BackupComplete`, while
+    /// drop/error paths call `AbortBackup`. Releases the COM object and
+    /// balances COM initialization exactly once.
+    pub(super) struct VssHandle {
+        components: *mut c_void,
+        com: Option<ComInit>,
+    }
+
+    impl VssHandle {
+        pub(super) fn finish(mut self, complete: bool) -> Result<()> {
+            self.release(complete)
+        }
+
+        fn release(&mut self, complete: bool) -> Result<()> {
+            let mut first_error: Option<VaultError> = None;
+            if !self.components.is_null() {
+                let this = self.components;
+                // SAFETY: `this` is a live IVssBackupComponents COM
+                // pointer whose first field is the vtable pointer; each
+                // slot invoked matches the #[repr(C)] layout above.
+                unsafe {
+                    let vtbl = &*(*(this.cast::<BackupComponents>())).vtbl;
+                    if complete {
+                        let mut async_ptr: *mut c_void = std::ptr::null_mut();
+                        let hr = (vtbl.backup_complete)(this, &raw mut async_ptr);
+                        if let Err(error) = check(hr, "BackupComplete")
+                            .and_then(|()| wait_async(async_ptr, "BackupComplete"))
+                        {
+                            let _ = (vtbl.abort_backup)(this);
+                            first_error = Some(error);
+                        }
+                    } else {
+                        let _ = (vtbl.abort_backup)(this);
+                    }
+                    let _ = (vtbl.release)(this);
+                }
+                self.components = std::ptr::null_mut();
+            }
+            drop(self.com.take());
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl Drop for VssHandle {
+        fn drop(&mut self) {
+            let _ = self.release(false);
+        }
+    }
+
+    /// Wait for an `IVssAsync` operation and check its final status.
+    unsafe fn wait_async(ptr: *mut c_void, operation: &str) -> Result<()> {
+        if ptr.is_null() {
+            return Err(VssError::msg(format!(
+                "{operation} returned no async object"
+            )));
+        }
+        // SAFETY: `ptr` is the IVssAsync pointer written by the VSS
+        // method; `IVssAsync::from_raw` takes ownership of that
+        // reference and drops (Releases) it at the end of this scope.
+        let async_obj: IVssAsync = unsafe { IVssAsync::from_raw(ptr) };
+        // SAFETY: calling the IVssAsync vtable wrapper on a live object.
+        if let Err(error) = unsafe { async_obj.Wait(VSS_ASYNC_TIMEOUT_MS) } {
+            // SAFETY: cancels the still-running async operation.
+            let _ = unsafe { async_obj.Cancel() };
+            return Err(VssError::msg(format!("{operation} wait failed: {error}")));
+        }
+        let mut status = HRESULT(0);
+        // SAFETY: `status` is a live out-parameter; reserved is null.
+        if let Err(error) = unsafe { async_obj.QueryStatus(&raw mut status, std::ptr::null_mut()) }
+        {
+            return Err(VssError::msg(format!(
+                "{operation} status query failed: {error}"
+            )));
+        }
+        if status == VSS_S_ASYNC_FINISHED {
+            Ok(())
+        } else if status == VSS_S_ASYNC_CANCELLED {
+            Err(VssError::msg(format!("{operation} was cancelled")))
+        } else if status == VSS_S_ASYNC_PENDING {
+            // SAFETY: cancels the pending operation.
+            let _ = unsafe { async_obj.Cancel() };
+            Err(VssError::msg(format!("{operation} still pending")))
+        } else {
+            Err(VssError::hr(operation, status))
+        }
+    }
+
+    fn ascii_lower(unit: u16) -> Option<u8> {
+        u8::try_from(unit)
+            .ok()
+            .filter(u8::is_ascii)
+            .map(|byte| byte.to_ascii_lowercase())
+    }
+
+    fn ascii_eq_ignore_case(a: u16, b: u16) -> bool {
+        a == b
+            || ascii_lower(a)
+                .zip(ascii_lower(b))
+                .is_some_and(|(left, right)| left == right)
+    }
+
+    fn starts_with_ignore_case(full: &[u16], prefix: &[u16]) -> bool {
+        full.len() >= prefix.len()
+            && full
+                .iter()
+                .zip(prefix)
+                .all(|(&a, &b)| ascii_eq_ignore_case(a, b))
+    }
+
+    fn strip_verbatim(units: Vec<u16>) -> Vec<u16> {
+        if units.starts_with(&VERBATIM_PREFIX) {
+            let rest = &units[VERBATIM_PREFIX.len()..];
+            if rest.starts_with(&VERBATIM_UNC) {
+                let mut joined = vec![b'\\' as u16, b'\\' as u16];
+                joined.extend_from_slice(&rest[VERBATIM_UNC.len()..]);
+                return joined;
+            }
+            return rest.to_vec();
+        }
+        units
+    }
+
+    fn volume_root(full: &[u16]) -> Result<Vec<u16>> {
+        let mut input = full.to_vec();
+        input.push(0);
+        let mut buffer = vec![0u16; 32_768];
+        // SAFETY: `input` is NUL-terminated UTF-16 and `buffer` is a
+        // live 32768-unit writable buffer (the API's maximum path).
+        unsafe { GetVolumePathNameW(PCWSTR(input.as_ptr()), &mut buffer) }
+            .map_err(|error| VssError::msg(format!("GetVolumePathNameW failed: {error}")))?;
+        let len = buffer.iter().position(|&unit| unit == 0).unwrap_or(0);
+        if len == 0 {
+            return Err(VssError::msg(
+                "GetVolumePathNameW returned an empty volume path".to_string(),
+            ));
+        }
+        let mut root = buffer[..len].to_vec();
+        if root.last() != Some(&(b'\\' as u16)) {
+            root.push(b'\\' as u16);
+        }
+        Ok(root)
+    }
+
+    fn pcwstr_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut units = Vec::new();
+        // SAFETY: VSS snapshot properties own NUL-terminated UTF-16
+        // strings; read until the terminator while `props` is alive.
+        unsafe {
+            let mut cursor = ptr;
+            while *cursor != 0 {
+                units.push(*cursor);
+                cursor = cursor.add(1);
+            }
+        }
+        String::from_utf16_lossy(&units)
+    }
+
+    fn guid_text(guid: GUID) -> String {
+        format!(
+            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            guid.data1,
+            guid.data2,
+            guid.data3,
+            guid.data4[0],
+            guid.data4[1],
+            guid.data4[2],
+            guid.data4[3],
+            guid.data4[4],
+            guid.data4[5],
+            guid.data4[6],
+            guid.data4[7]
+        )
+    }
+
+    /// Create a VSS shadow copy of the source's volume and return a
+    /// session that reads through the shadow device object.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn begin_vss(source: &Path) -> Result<SnapshotSession> {
+        if !source.is_dir() {
+            return Err(VaultError::InvalidInput(format!(
+                "VSS snapshot source {} is not a directory",
+                source.display()
+            )));
+        }
+        let canonical = std::fs::canonicalize(source).map_err(|error| {
+            VaultError::InvalidInput(format!(
+                "cannot resolve VSS snapshot source {}: {error}",
+                source.display()
+            ))
+        })?;
+        let full = strip_verbatim(canonical.as_os_str().encode_wide().collect::<Vec<u16>>());
+        let root = volume_root(&full)?;
+        if !starts_with_ignore_case(&full, &root) {
+            return Err(VssError::msg(
+                "source path is not under its volume root".to_string(),
+            ));
+        }
+        let relative: Vec<u16> = full[root.len()..]
+            .iter()
+            .copied()
+            .skip_while(|&unit| unit == b'\\' as u16)
+            .collect();
+
+        let com = ComInit::init()?;
+        let mut raw_components: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `raw_components` is a live out-pointer receiving the
+        // new IVssBackupComponents COM object.
+        let hr = unsafe { CreateVssBackupComponentsInternal(&raw mut raw_components) };
+        check(hr, "CreateVssBackupComponents")?;
+        if raw_components.is_null() {
+            return Err(VssError::msg(
+                "CreateVssBackupComponents returned null".to_string(),
+            ));
+        }
+        let handle = VssHandle {
+            components: raw_components,
+            com: Some(com),
+        };
+        let this = handle.components;
+        // SAFETY: `this` stays alive in `handle` for the whole block
+        // (any error drops `handle`, which releases it); vtable slots
+        // match the SDK layout.
+        unsafe {
+            let vtbl = &*(*(this.cast::<BackupComponents>())).vtbl;
+            check(
+                (vtbl.initialize_for_backup)(this, std::ptr::null()),
+                "InitializeForBackup",
+            )?;
+            check((vtbl.set_context)(this, VSS_CTX_BACKUP.0), "SetContext")?;
+            check(
+                (vtbl.set_backup_state)(this, 0, 0, VSS_BT_COPY.0, 0),
+                "SetBackupState",
+            )?;
+
+            let mut gather_async: *mut c_void = std::ptr::null_mut();
+            check(
+                (vtbl.gather_writer_metadata)(this, &raw mut gather_async),
+                "GatherWriterMetadata",
+            )?;
+            wait_async(gather_async, "GatherWriterMetadata")?;
+            check((vtbl.free_writer_metadata)(this), "FreeWriterMetadata")?;
+
+            let mut snapshot_set_guid = GUID::zeroed();
+            let mut snapshot_guid = GUID::zeroed();
+            let mut attempts = 0;
+            loop {
+                let hr = (vtbl.start_snapshot_set)(this, &raw mut snapshot_set_guid);
+                if hr == VSS_E_SNAPSHOT_SET_IN_PROGRESS && attempts + 1 < VSS_SNAPSHOT_SET_RETRIES {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
+                check(hr, "StartSnapshotSet")?;
+                break;
+            }
+            let mut volume_name = root.clone();
+            volume_name.push(0);
+            let provider_id = GUID::zeroed();
+            check(
+                (vtbl.add_to_snapshot_set)(
+                    this,
+                    volume_name.as_ptr(),
+                    &raw const provider_id,
+                    &raw mut snapshot_guid,
+                ),
+                "AddToSnapshotSet",
+            )?;
+
+            let mut prepare_async: *mut c_void = std::ptr::null_mut();
+            check(
+                (vtbl.prepare_for_backup)(this, &raw mut prepare_async),
+                "PrepareForBackup",
+            )?;
+            wait_async(prepare_async, "PrepareForBackup")?;
+
+            let mut do_async: *mut c_void = std::ptr::null_mut();
+            check(
+                (vtbl.do_snapshot_set)(this, &raw mut do_async),
+                "DoSnapshotSet",
+            )?;
+            wait_async(do_async, "DoSnapshotSet")?;
+
+            let mut props = VSS_SNAPSHOT_PROP::default();
+            check(
+                (vtbl.get_snapshot_properties)(this, &raw const snapshot_guid, &raw mut props),
+                "GetSnapshotProperties",
+            )?;
+            let device = pcwstr_to_string(props.m_pwszSnapshotDeviceObject);
+            let shadow_copy_id = guid_text(props.m_SnapshotId);
+            let snapshot_set_text = guid_text(props.m_SnapshotSetId);
+            // SAFETY: frees the strings allocated by VSS inside `props`.
+            VssFreeSnapshotPropertiesInternal(&raw mut props);
+            if device.is_empty() {
+                return Err(VssError::msg(
+                    "GetSnapshotProperties returned no device object".to_string(),
+                ));
+            }
+
+            let read_path = if relative.is_empty() {
+                PathBuf::from(device.as_str())
+            } else {
+                let mut device_wide: Vec<u16> = device.encode_utf16().collect();
+                if device_wide.last() != Some(&(b'\\' as u16)) {
+                    device_wide.push(b'\\' as u16);
+                }
+                device_wide.extend_from_slice(&relative);
+                PathBuf::from(std::ffi::OsString::from_wide(&device_wide))
+            };
+            Ok(SnapshotSession {
+                read_path,
+                record: SnapshotSessionRecord {
+                    provider: "vss".to_string(),
+                    status: "created".to_string(),
+                    detail: Some(format!("vss shadow copy {shadow_copy_id} at {device}")),
+                    vss: true,
+                    shadow_copy_id: Some(shadow_copy_id),
+                    snapshot_set_id: Some(snapshot_set_text),
+                    snapshot_device: Some(device),
+                    locked_files: Vec::new(),
+                },
+                release: Some(Release::Vss(handle)),
+                finished: false,
+            })
+        }
+    }
+
+    /// Bounded preflight walk listing files that refuse a live read
+    /// (sharing violation or access denied), relative to `source`.
+    pub(super) fn preflight_locked_files(source: &Path) -> Vec<String> {
+        let mut locked = Vec::new();
+        let mut stack = vec![source.to_path_buf()];
+        let mut seen = 0usize;
+        while let Some(dir) = stack.pop() {
+            if seen >= PREFLIGHT_MAX_ENTRIES || locked.len() >= PREFLIGHT_MAX_LOCKED {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if seen >= PREFLIGHT_MAX_ENTRIES || locked.len() >= PREFLIGHT_MAX_LOCKED {
+                    break;
+                }
+                seen += 1;
+                let path = entry.path();
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if metadata.is_dir() {
+                    stack.push(path);
+                } else if metadata.is_file() {
+                    if let Err(error) = std::fs::File::open(&path) {
+                        let blocked = error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                            || error.kind() == std::io::ErrorKind::PermissionDenied;
+                        if blocked {
+                            let relative = path.strip_prefix(source).unwrap_or(&path);
+                            locked.push(relative.to_string_lossy().replace('\\', "/"));
+                        }
+                    }
+                }
+            }
+        }
+        locked.sort();
+        locked
     }
 }
 
@@ -914,6 +1708,89 @@ mod tests {
         .expect_err("btrfs is Linux-only");
         assert!(
             error.to_string().contains("only supported on Linux"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn windows_vss_policy_parses_and_record_serializes_vss_fields() {
+        assert_eq!(
+            WindowsVssPolicy::parse("required").expect("required"),
+            WindowsVssPolicy::Required
+        );
+        assert_eq!(
+            WindowsVssPolicy::parse("Preferred").expect("preferred"),
+            WindowsVssPolicy::Preferred
+        );
+        assert_eq!(
+            WindowsVssPolicy::parse("off").expect("off"),
+            WindowsVssPolicy::Off
+        );
+        assert_eq!(WindowsVssPolicy::Required.describe(), "required");
+        let error = WindowsVssPolicy::parse("sometimes").expect_err("unknown policy");
+        assert!(
+            error.to_string().contains("unknown windows vss policy"),
+            "{error}"
+        );
+        assert_eq!(
+            resolve_windows_policy(None).expect("default"),
+            default_windows_policy()
+        );
+        assert_eq!(
+            resolve_windows_policy(Some(" preferred ")).expect("explicit"),
+            WindowsVssPolicy::Preferred
+        );
+
+        let record = SnapshotSessionRecord {
+            provider: "vss".to_string(),
+            status: "created".to_string(),
+            detail: Some("vss shadow copy".to_string()),
+            vss: true,
+            shadow_copy_id: Some("shadow".to_string()),
+            snapshot_set_id: Some("set".to_string()),
+            snapshot_device: Some("device".to_string()),
+            locked_files: vec!["app.db".to_string()],
+        };
+        let json = serde_json::to_value(&record).expect("json");
+        assert_eq!(json["vss"], true);
+        assert_eq!(json["shadow_copy_id"], "shadow");
+        assert_eq!(json["snapshot_set_id"], "set");
+        assert_eq!(json["snapshot_device"], "device");
+        assert_eq!(json["locked_files"][0], "app.db");
+
+        let live = SnapshotSessionRecord {
+            provider: "live".to_string(),
+            status: "fallback".to_string(),
+            ..SnapshotSessionRecord::default()
+        };
+        let live_json = serde_json::to_value(&live).expect("json");
+        assert!(live_json.get("vss").is_none(), "{live_json}");
+        assert!(live_json.get("locked_files").is_none(), "{live_json}");
+        assert!(live_json.get("shadow_copy_id").is_none(), "{live_json}");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn windows_vss_off_and_preferred_are_live_off_windows() {
+        let dir = std::env::temp_dir();
+        let off = begin_windows(&dir, &WindowsVssPolicy::Off, 1).expect("off");
+        assert_eq!(off.record().provider, "off");
+        assert_eq!(off.record().status, "disabled");
+        assert!(!off.record().vss);
+        let _ = off.finish();
+
+        let preferred =
+            begin_windows(&dir, &WindowsVssPolicy::Preferred, 1).expect("preferred fallback");
+        assert_eq!(preferred.record().provider, "live");
+        assert_eq!(preferred.record().status, "fallback");
+        assert!(!preferred.record().vss);
+        assert_eq!(preferred.read_path(), dir.as_path());
+        let _ = preferred.finish();
+
+        let error = begin_windows(&dir, &WindowsVssPolicy::Required, 1)
+            .expect_err("required is Windows-only");
+        assert!(
+            error.to_string().contains("only supported on Windows"),
             "{error}"
         );
     }

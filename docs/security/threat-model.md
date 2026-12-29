@@ -800,6 +800,52 @@ boundary—the vault stays the durable copy.
   path is validated by a privileged loopback loop in CI (`linux-snapshot`
   job) in addition to unit tests.
 
+### Windows VSS shadow copies (#194)
+
+Crash-consistent capture on Windows creates a VSS shadow copy before
+reading a source, so open and exclusively locked files are read from a
+point-in-time view. The shadow copy is a local consistency aid, not a
+trust boundary — the vault stays the durable copy.
+
+- **Provider** (`--windows-vss required|preferred|off` or
+  `sources.<n>.windows.vss`; default `preferred` on Windows): calls
+  `CreateVssBackupComponentsInternal` and `VssFreeSnapshotPropertiesInternal`
+  exported by `vssapi.dll` and dispatches the `IVssBackupComponents` COM
+  vtable from a `#[repr(C)]` layout matching the SDK headers (audited
+  `unsafe`, SAFETY-commented, Windows-only, `unsafe_code = "deny"` with
+  a module-level allowance like the Linux btrfs ioctl path). No C
+  dependency and no new crate features beyond `windows`
+  `Win32_Storage_Vss`.
+- **Lifecycle.** Every step that returns an `IVssAsync` is waited on
+  (bounded 300 s timeout) and its status checked; `PrepareForBackup`
+  failure and session drop call `AbortBackup`, normal finish calls
+  `BackupComplete`, and the COM object is released plus `CoUninitialize`
+  balanced exactly once. Shadow copies are non-persistent
+  (`VSS_CTX_BACKUP` / `VSS_BT_COPY`) and auto-released when the backup
+  components are released.
+- **Privileges.** VSS requires Administrator / `SeBackupPrivilege` /
+  `SeManageVolumePrivilege`. The SCM service (`limniumd --service-run`,
+  installed with `sc.exe`, runs as LocalSystem) holds them; a direct
+  `limnium backup` must run from an Administrator terminal. The
+  elevated space-scan helper is a separate read-only directory-size scan
+  and neither grants nor forwards snapshot privileges — the VSS session
+  runs in-process under whichever identity runs the daemon or CLI.
+- **Fail-closed on explicit policy.** `required` fails the snapshot with
+  a clear error when VSS cannot create a shadow copy; `preferred` falls
+  back to live reads and records the reason plus locked files found by a
+  bounded preflight walk in `snapshot_session` (`provider = "live"`,
+  `status = "fallback"`, `locked_files`). Policy strings are validated at
+  schedule/policy load time.
+- **Audit trail.** Catalog `snapshot_session` records `provider = "vss"`,
+  `status = "created"`, `vss: true`, `shadow_copy_id`, `snapshot_set_id`,
+  and `snapshot_device`, and is emitted in daemon `snapshot` telemetry.
+- **Residual risk.** VSS writers and the shadow-copy provider are OS
+  components outside the vault's trust boundary; a compromised writer or
+  provider can influence captured bytes, which BLAKE3 drop verification
+  still detects as torn/corrupt content against the manifest. The VSS
+  path is exercised by a Windows CI test that snapshots an exclusively
+  locked file and asserts the restored bytes and `vss: true`.
+
 ## 10. Known gaps summary
 
 | Area | Gap | Status / mitigation |

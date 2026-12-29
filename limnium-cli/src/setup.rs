@@ -315,6 +315,7 @@ pub fn apply_schedule_update(
             exclusions: limnium_core::exclusions::ExclusionRules::default(),
             hooks: crate::hooks::SourceHooks::default(),
             linux: None,
+            windows: None,
         };
         if let Some(existing) = config.sources.iter_mut().find(|s| s.path == entry.path) {
             existing.tag = entry.tag;
@@ -473,6 +474,7 @@ pub fn apply_local_preset(
             exclusions: limnium_core::exclusions::ExclusionRules::default(),
             hooks: crate::hooks::SourceHooks::default(),
             linux: None,
+            windows: None,
         })
         .collect();
     config.set_rpo(rpo_secs);

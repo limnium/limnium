@@ -85,6 +85,10 @@ pub struct Source {
     /// unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux: Option<limnium_core::snapshot_session::LinuxSnapshotConfig>,
+    /// Windows crash-consistency snapshot policy (#194): `windows.vss`
+    /// (`required`, `preferred`, `off`). Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<limnium_core::snapshot_session::WindowsSnapshotConfig>,
 }
 
 fn default_tag() -> String {
@@ -451,6 +455,18 @@ impl DaemonConfig {
             .and_then(|linux| linux.snapshot.clone())
     }
 
+    /// Windows VSS crash-consistency policy configured for `path` or
+    /// `tag` (#194), if any.
+    #[must_use]
+    pub fn windows_vss_for(&self, path: &Path, tag: &str) -> Option<String> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.sources
+            .iter()
+            .find(|source| source.path == canonical || source.path == path || source.tag == tag)
+            .and_then(|source| source.windows.as_ref())
+            .and_then(|windows| windows.vss.clone())
+    }
+
     /// Pause or resume scheduled snapshot cycles, returning the previous
     /// value. Also clears any timed pause.
     pub fn set_paused(&mut self, paused: bool) -> bool {
@@ -641,6 +657,7 @@ mod tests {
             exclusions: ExclusionRules::default(),
             hooks: crate::hooks::SourceHooks::default(),
             linux: None,
+            windows: None,
         });
         cfg.set_rpo(900);
         cfg.save(&dir).unwrap();
@@ -681,6 +698,41 @@ mod tests {
         let back = serde_json::to_string(&cfg).unwrap();
         assert!(
             back.contains("\"linux\":{\"snapshot\":\"btrfs\"}"),
+            "{back}"
+        );
+    }
+
+    #[test]
+    fn windows_vss_policy_roundtrips_and_resolves_by_path_or_tag() {
+        let legacy: DaemonConfig =
+            serde_json::from_str(r#"{"sources": [{"path": "C:/data/docs", "tag": "docs"}]}"#)
+                .unwrap();
+        assert!(legacy.sources[0].windows.is_none());
+        assert_eq!(
+            legacy.windows_vss_for(Path::new("C:/data/docs"), "docs"),
+            None
+        );
+
+        let json = r#"{"sources": [{"path": "C:/data/docs", "tag": "docs",
+            "windows": {"vss": "required"}}]}"#;
+        let cfg: DaemonConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cfg.windows_vss_for(Path::new("C:/data/docs"), "other")
+                .as_deref(),
+            Some("required")
+        );
+        assert_eq!(
+            cfg.windows_vss_for(Path::new("C:/elsewhere"), "docs")
+                .as_deref(),
+            Some("required")
+        );
+        assert_eq!(
+            cfg.windows_vss_for(Path::new("C:/data/other"), "other"),
+            None
+        );
+        let back = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            back.contains("\"windows\":{\"vss\":\"required\"}"),
             "{back}"
         );
     }
@@ -773,6 +825,7 @@ mod tests {
             exclusions: ExclusionRules::from_patterns(["*.tmp"]),
             hooks: crate::hooks::SourceHooks::default(),
             linux: None,
+            windows: None,
         });
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(
