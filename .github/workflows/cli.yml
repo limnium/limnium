@@ -159,7 +159,7 @@ jobs:
       - name: Install qemu, busybox, zstd and a kernel with modules
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-utils busybox-static zstd linux-image-generic
+          sudo apt-get install -y qemu-system-x86 qemu-utils busybox-static zstd kmod linux-image-generic
       - name: Build the VM export CLI test
         run: cargo test -p limnium-cli --test vm_export_cli --no-run
       - name: Export and boot the VM images under qemu

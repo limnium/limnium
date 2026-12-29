@@ -217,79 +217,82 @@ mod boot {
         None
     }
 
-    fn kernel_and_modules() -> Option<(PathBuf, PathBuf)> {
-        let release =
-            String::from_utf8(Command::new("uname").arg("-r").output().ok()?.stdout).ok()?;
-        let release = release.trim().to_string();
-        let vmlinuz = PathBuf::from(format!("/boot/vmlinuz-{release}"));
-        let modules = PathBuf::from(format!("/lib/modules/{release}"));
-        if vmlinuz.is_file() && modules.is_dir() {
-            return Some((vmlinuz, modules));
-        }
-        // Fall back to the newest /boot/vmlinuz-* with a module tree.
-        let mut candidates: Vec<PathBuf> = std::fs::read_dir("/boot")
-            .ok()?
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("vmlinuz-"))
-            })
-            .collect();
-        candidates.sort();
-        for vmlinuz in candidates.into_iter().rev() {
-            let name = vmlinuz.file_name()?.to_string_lossy();
-            let version = name.strip_prefix("vmlinuz-")?;
+    fn kernel_candidates() -> Vec<(PathBuf, PathBuf)> {
+        let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut add = |vmlinuz: PathBuf, version: &str| {
             let modules = PathBuf::from(format!("/lib/modules/{version}"));
-            if modules.is_dir() {
-                return Some((vmlinuz, modules));
+            if vmlinuz.is_file() && modules.is_dir() {
+                pairs.push((vmlinuz, modules));
+            }
+        };
+        if let Ok(out) = Command::new("uname").arg("-r").output() {
+            let release = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !release.is_empty() {
+                add(PathBuf::from(format!("/boot/vmlinuz-{release}")), &release);
             }
         }
-        None
+        if let Ok(entries) = std::fs::read_dir("/boot") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                    if let Some(version) = name.strip_prefix("vmlinuz-") {
+                        add(path, version);
+                    }
+                }
+            }
+        }
+        pairs
     }
 
     /// Kernel modules needed to see the virtio disk and mount EROFS, in
     /// dependency order, as (file name, uncompressed bytes).
+    #[allow(clippy::case_sensitive_file_extension_comparison)]
     fn boot_modules(modules_dir: &Path) -> Vec<(String, Vec<u8>)> {
         let version = modules_dir
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
-        let out = Command::new("modprobe")
-            .args([
-                "--show-depends",
-                "-S",
-                &version,
-                "virtio_blk",
-                "virtio_pci",
-                "erofs",
-            ])
-            .output();
-        let Ok(out) = out else {
-            return Vec::new();
-        };
         let mut seen = std::collections::BTreeSet::new();
         let mut files = Vec::new();
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let path = line.trim().strip_prefix("insmod ").unwrap_or("").trim();
-            if path.is_empty() || !seen.insert(path.to_string()) {
+        for module in ["virtio_blk", "virtio_pci", "erofs"] {
+            let out = Command::new("modprobe")
+                .args(["--show-depends", "-S", &version, module])
+                .output();
+            let Ok(out) = out else {
+                eprintln!("modprobe not available");
+                return Vec::new();
+            };
+            if !out.status.success() {
+                eprintln!(
+                    "modprobe --show-depends -S {version} {module}: {} {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
                 continue;
             }
-            let source = Path::new(path);
-            let file_name = source
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if file_name.ends_with(".ko") {
-                if let Ok(bytes) = std::fs::read(source) {
-                    files.push((file_name, bytes));
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let path = line.trim().strip_prefix("insmod ").unwrap_or("").trim();
+                if path.is_empty() || !seen.insert(path.to_string()) {
+                    continue;
                 }
-            } else if file_name.ends_with(".ko.zst") {
-                let decompressed = Command::new("zstd").args(["-dc"]).arg(source).output();
-                if let Ok(out) = decompressed {
-                    if out.status.success() {
-                        files.push((file_name.trim_end_matches(".zst").to_string(), out.stdout));
+                let source = Path::new(path);
+                let file_name = source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if file_name.ends_with(".ko") {
+                    if let Ok(bytes) = std::fs::read(source) {
+                        files.push((file_name, bytes));
+                    }
+                } else if file_name.ends_with(".ko.zst") {
+                    let decompressed = Command::new("zstd").args(["-dc"]).arg(source).output();
+                    if let Ok(out) = decompressed {
+                        if out.status.success() {
+                            files
+                                .push((file_name.trim_end_matches(".zst").to_string(), out.stdout));
+                        }
+                    } else {
+                        eprintln!("zstd not available to decompress {path}");
                     }
                 }
             }
@@ -302,7 +305,7 @@ mod boot {
         for (index, (name, mode, data)) in entries.iter().enumerate() {
             let ino = index as u32 + 1;
             let namesize = name.len() + 1;
-            let nlink = if mode & 0o040000 != 0 { 2 } else { 1 };
+            let nlink = if mode & 0o040_000 != 0 { 2 } else { 1 };
             let header = format!(
                 "070701{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}",
                 ino,
@@ -466,10 +469,6 @@ mod boot {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn exported_images_boot_under_qemu_and_expose_restored_files() {
-        let Some((kernel, modules_dir)) = kernel_and_modules() else {
-            eprintln!("skipping qemu boot test: no Linux kernel/modules in /boot and /lib/modules");
-            return;
-        };
         let qemu = PathBuf::from(
             std::env::var("QEMU_BIN").unwrap_or_else(|_| "qemu-system-x86_64".to_string()),
         );
@@ -485,11 +484,18 @@ mod boot {
             eprintln!("skipping qemu boot test: busybox not found (install busybox-static)");
             return;
         };
-        let modules = boot_modules(&modules_dir);
-        if modules.is_empty() {
-            eprintln!("skipping qemu boot test: virtio/erofs kernel modules not found");
-            return;
+        let mut chosen = None;
+        for (kernel, modules_dir) in kernel_candidates() {
+            let modules = boot_modules(&modules_dir);
+            if !modules.is_empty() {
+                chosen = Some((kernel, modules));
+                break;
+            }
         }
+        let Some((kernel, modules)) = chosen else {
+            eprintln!("skipping qemu boot test: no kernel with loadable virtio/erofs modules");
+            return;
+        };
 
         let work = workdir("boot");
         let _guard = Guard(work.clone());
