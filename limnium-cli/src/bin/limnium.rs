@@ -3242,6 +3242,10 @@ fn run_cli() -> ExitCode {
                 | Cmd::Setup { .. }
                 | Cmd::Alerts { .. }
                 | Cmd::Import { .. }
+                | Cmd::Find {
+                    snapshot: Some(_),
+                    ..
+                }
                 | Cmd::Restore { from: Some(_), .. }
         )
     {
