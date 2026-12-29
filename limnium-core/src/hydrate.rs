@@ -174,7 +174,34 @@ fn restrict_cache_dir(_dir: &Path) -> Result<()> {
 }
 
 fn write_cache_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    crate::vaultkeys::atomic_write_private(path, bytes)
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let tmp = PathBuf::from(name);
+    {
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        use std::io::Write as _;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 impl HydrationCache {
