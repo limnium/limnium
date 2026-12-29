@@ -219,9 +219,17 @@ fn borg_attach_exposes_ls_cat_find_restore() {
     );
     assert_eq!(report["files"], 5, "{report}");
     assert_eq!(report["directories"], 3, "{report}");
-    assert_eq!(report["symlinks"], 1, "{report}");
     assert_eq!(report["hardlinks"], 1, "{report}");
     assert_eq!(report["bytes"], 4184, "{report}");
+    #[cfg(unix)]
+    {
+        assert_eq!(report["symlinks"], 1, "{report}");
+        assert_eq!(
+            report["skipped"].as_array().map(Vec::len),
+            Some(0),
+            "{report}"
+        );
+    }
     assert_eq!(report["borg"], true, "{report}");
     assert_eq!(report["projected_cost"]["total_usd"], 0.0, "{report}");
     assert_eq!(
@@ -236,6 +244,7 @@ fn borg_attach_exposes_ls_cat_find_restore() {
         std::fs::read(restored.join("docs/data.bin")).expect("data"),
         data_bin()
     );
+    #[cfg(unix)]
     assert_eq!(
         std::fs::read_link(restored.join("dir/sym")).expect("symlink"),
         Path::new("../hello.txt")

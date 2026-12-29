@@ -171,8 +171,10 @@ vault `find`.
   sticky), and modification/access times (symbolic-link times on Unix).
   Borg `part` (partial-file) items are skipped like Borg's own default
   listing/extraction; files with `chunks_healthy` (damaged-chunk)
-  metadata are refused rather than silently restored. Ownership, ACLs,
-  and xattrs are not applied on attached restores yet; `--into-vault`
+  metadata are refused rather than silently restored. On Windows hosts
+  without symlink privilege, symlink items are recorded in `skipped`
+  instead of failing the restore. Ownership, ACLs, and xattrs are not
+  applied on attached restores yet; `--into-vault`
   captures the materialized tree with Limnium's own metadata fidelity and
   content-addressed dedup.
 - Borg 2 repositories use a different repository format and are rejected

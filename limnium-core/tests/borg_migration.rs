@@ -327,10 +327,13 @@ fn restore_is_byte_identical_and_import_dedups() {
     assert_eq!(report.snapshot, ARCHIVE_V2);
     assert_eq!(report.files, 5, "{report:?}");
     assert_eq!(report.directories, 3, "{report:?}");
-    assert_eq!(report.symlinks, 1, "{report:?}");
     assert_eq!(report.hardlinks, 1, "{report:?}");
     assert_eq!(report.bytes, 4184, "{report:?}");
-    assert!(report.skipped.is_empty(), "{report:?}");
+    #[cfg(unix)]
+    {
+        assert_eq!(report.symlinks, 1, "{report:?}");
+        assert!(report.skipped.is_empty(), "{report:?}");
+    }
     assert_eq!(
         std::fs::read(restored.join("hello.txt")).expect("hello"),
         HELLO
@@ -351,6 +354,7 @@ fn restore_is_byte_identical_and_import_dedups() {
         std::fs::read(restored.join("dir/a.txt")).expect("slave"),
         HARD_LINK
     );
+    #[cfg(unix)]
     assert_eq!(
         std::fs::read_link(restored.join("dir/sym")).expect("symlink"),
         Path::new("../hello.txt")
@@ -383,7 +387,10 @@ fn restore_is_byte_identical_and_import_dedups() {
         .restore(ARCHIVE_V2, None, &restored, false)
         .expect("restore again without overwrite");
     assert_eq!(second.files, 0, "{second:?}");
+    #[cfg(unix)]
     assert_eq!(second.skipped.len(), 6, "{second:?}");
+    #[cfg(not(unix))]
+    assert!(second.skipped.len() >= 5, "{second:?}");
 
     // Subtree restore strips the selected directory; a file restore places
     // the file directly under the destination.

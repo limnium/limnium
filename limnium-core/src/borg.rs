@@ -2450,11 +2450,24 @@ impl BorgRepo {
                         .as_deref()
                         .ok_or_else(|| corrupt(format!("symlink `{rel}` has no target")))?;
                     if prepare_output(&out_path, overwrite)? {
-                        create_symlink(target, &out_path).map_err(|error| {
-                            corrupt(format!("symlink restore `{rel}` failed: {error}"))
-                        })?;
-                        apply_item_times(&out_path, item, true);
-                        report.symlinks += 1;
+                        match create_symlink(target, &out_path) {
+                            Ok(()) => {
+                                apply_item_times(&out_path, item, true);
+                                report.symlinks += 1;
+                            }
+                            // ERROR_PRIVILEGE_NOT_HELD: Windows without
+                            // Developer Mode cannot create symlinks.
+                            Err(error) if cfg!(windows) && error.raw_os_error() == Some(1314) => {
+                                report
+                                    .skipped
+                                    .push(format!("{rel} (symlink privilege not held)"));
+                            }
+                            Err(error) => {
+                                return Err(corrupt(format!(
+                                    "symlink restore `{rel}` failed: {error}"
+                                )));
+                            }
+                        }
                     } else {
                         report.skipped.push(rel.clone());
                     }
