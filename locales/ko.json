@@ -231,6 +231,7 @@
     "cli.cmd.completions.about": "`limnium` 및 `limniumd`용 셸 완성 스크립트 출력(bash, zsh, fish, PowerShell, elvish)",
     "cli.cmd.man.about": "`limnium`과 모든 하위 명령, `limniumd`의 roff man 페이지를 디렉터리에 생성(`limnium.1`, `limnium-<cmd>.1`, `limniumd.1`)",
     "cli.cmd.alerts.about": "알림: 데드맨스위치 하트비트와 테스트 알림(#211). 웹훅은 `limnium notify`로 설정합니다",
+    "cli.cmd.import.about": "기존 백업 저장소를 연결하고 가져옵니다 (#205)",
     "cli.cmd.ai.about": "선택적 AI 어시스턴트: OpenAI 호환 모델 엔드포인트로 읽기 전용 Q&A, 중복 검토, 폴더 정리 계획 제공(조언 전용)",
     "web.title": "Limnium 보관소",
     "web.access_token": "액세스 토큰",
