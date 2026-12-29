@@ -1732,6 +1732,11 @@ enum Cmd {
         /// Compression profile (`max-speed`, `balanced`, `max-ratio-fast`, `max-ratio`).
         #[arg(long)]
         profile: Option<String>,
+        /// Linux crash-consistency snapshot policy (#195): `auto`, `btrfs`,
+        /// `zfs:<cmd>`, `lvm:<cmd>`, or `off` (overrides the configured
+        /// source policy; default: configured policy or `auto` on Linux).
+        #[arg(long = "linux-snapshot", value_name = "POLICY")]
+        linux_snapshot: Option<String>,
         /// Ed25519 signing identity (PKCS#8 PEM) for the thin manifest.
         #[arg(long, env = "LIMNIUM_SIGNING_KEY")]
         signing_key: Option<PathBuf>,
@@ -3772,6 +3777,7 @@ fn backup_cmd(
     identity: Option<&Path>,
     apfs_snapshot: bool,
     exclusions: limnium_core::exclusions::ExclusionRules,
+    linux_snapshot: Option<String>,
 ) -> CmdResult {
     use limnium_cli::hooks::{pre_allows_snapshot, run_phase, HookEnv, HookPhase};
 
@@ -3784,10 +3790,17 @@ fn backup_cmd(
     // Command hooks (#196): a direct backup of a configured source runs
     // that source's hooks exactly like the daemon — quiesce before
     // anything reads the source, resume afterwards whatever happened.
-    let hooks = DaemonConfig::load(vault_dir).map_or_else(
-        |_| limnium_cli::hooks::SourceHooks::default(),
-        |config| config.hooks_for(source, tag),
-    );
+    let config = DaemonConfig::load(vault_dir).ok();
+    let hooks = config
+        .as_ref()
+        .map_or_else(limnium_cli::hooks::SourceHooks::default, |config| {
+            config.hooks_for(source, tag)
+        });
+    let snapshot_policy = linux_snapshot.or_else(|| {
+        config
+            .as_ref()
+            .and_then(|config| config.linux_snapshot_for(source, tag))
+    });
     let hook_env = HookEnv {
         source_path: source.display().to_string(),
         source_tag: tag.to_string(),
@@ -3808,6 +3821,7 @@ fn backup_cmd(
         profile,
         signing,
         exclusions,
+        snapshot_policy,
         ..SnapshotOptions::default()
     };
     let result = with_vault_mode(vault_dir, multi_host, |vault| -> CmdResult {
@@ -3893,6 +3907,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         exclude_file,
         exclude_min_size,
         exclude_max_size,
+        linux_snapshot,
     } = cmd
     else {
         return Err(limnium_core::VaultError::Corrupt(
@@ -3918,6 +3933,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         identity,
         apfs_snapshot,
         exclusions,
+        linux_snapshot,
     )
 }
 

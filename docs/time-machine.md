@@ -9,7 +9,7 @@ it. The actionable parity checklist is at the end.
 | Capability | Time Machine | Limnium |
 |---|---|---|
 | Incremental backups | hourly, file-level copy + hard-link farm | RPO-scheduled daemon snapshots; content-defined chunk dedup, unchanged files carried forward by reference |
-| Snapshot consistency on APFS | automatic local APFS snapshot integration | opt-in macOS hook (`--apfs-snapshot` / `schedule --apfs-snapshot`) runs `tmutil localsnapshot` before a backup; identical vault semantics on every platform |
+| Snapshot consistency on APFS | automatic local APFS snapshot integration | opt-in macOS hook (`--apfs-snapshot` / `schedule --apfs-snapshot`) runs `tmutil localsnapshot` before a backup; Linux snapshot sessions (`--linux-snapshot` / `sources.<n>.linux.snapshot`: btrfs ioctl, ZFS/LVM helpers); identical vault semantics on every platform |
 | Local / network target setup | Time Capsule disks, network shares, external disks | `limnium target add --path <mounted-volume>` (writability probe, `local-dir` provider endpoint, optional scheduled sync); S3/WebDAV via `limnium provider setup`; `limnium serve` endpoints via `limnium target add --serve-url` |
 | Credentials | stored in the system keychain by the OS | credential *references* only (`env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT`, provider credential refs); secret values are never written to vault config or reports |
 | Browse old versions | Finder "Enter Time Machine", Quick Look preview | GUI Timeline/Search/Explorer over `limniumd` IPC; CLI `search`, `versions --history`, `ls`, `cat`, `diff`, `sync`; read-only WebDAV bridge (`limnium serve --webdav`) for mounting snapshots as Finder volumes; native read-only FUSE mount (`limnium mount <seq\|latest> <mountpoint>`, built with `--features fuse`; Linux/macOS) |
@@ -46,6 +46,44 @@ a consistent filesystem point-in-time.
   targets remain the durable copy. `tmutil` behavior is macOS-version
   dependent; command construction and output parsing are pure and
   unit-tested without invoking `tmutil`.
+
+## Crash-consistent capture on Linux (#195)
+
+On Linux, a source can be read through a filesystem snapshot so open
+databases and VM images are captured from a point-in-time-consistent
+view. The policy is per source, set in `daemon.json` as
+`sources.<n>.linux.snapshot` or for a direct backup with
+`limnium backup --linux-snapshot <POLICY>`:
+
+| Policy | Provider |
+|---|---|
+| `auto` | Linux default: probe the filesystem type; use btrfs or ZFS when available, otherwise fall back to live reads |
+| `btrfs` | `BTRFS_IOC_SNAP_CREATE` read-only subvolume snapshot (Linux ioctl, audited `unsafe`); source must be a btrfs subvolume, requires root / `CAP_SYS_ADMIN` |
+| `zfs:<cmd>` | `<cmd> list -H -p -o name,mountpoint -t filesystem`, `<cmd> snapshot <dataset>@limnium-<pid>-<ms>`, read under `<mountpoint>/.zfs/snapshot/<name>/<relative path>`, release with `<cmd> destroy <snapshot>` |
+| `lvm:<cmd>` | Helper contract: `<cmd> snapshot <source> <name>` prints the mounted read-only snapshot path; `<cmd> release <path>` tears it down |
+| `off` | Disabled (default outside Linux) |
+
+- The snapshot is created before the source is scanned and destroyed
+  when the session ends (including on failure via `Drop`); leftover
+  `.limnium-session-*` btrfs subvolumes from a crash are visible via
+  `btrfs subvolume list` and safe to delete.
+- `auto` falls back to live reads when the source is not snapshottable
+  (or when creation fails); an explicitly requested provider **fails the
+  snapshot** with a clear error rather than silently reading torn live
+  data.
+- The outcome is recorded on the snapshot's catalog entry as
+  `snapshot_session` (`provider` = `btrfs`/`zfs`/`lvm`/`live`/`off`,
+  `status` = `created`/`disabled`/`fallback`, `detail`), emitted in
+  daemon `snapshot` telemetry, and the read view rewrites the source
+  path to the snapshot path for the whole capture.
+- Invalid policies are rejected when the schedule is validated
+  (`limnium schedule` / `policy apply` error `policy: sources[i]
+  linux.snapshot: ...`).
+- **Limits:** local snapshots are a consistency aid, not a backup—the
+  vault remains the durable copy. `zfs`/`lvm` helpers are trusted
+  executables configured by the operator; btrfs requires the source
+  directory to be a subvolume. The macOS equivalent remains the APFS
+  hook above.
 
 ## Pre/post-snapshot command hooks (#196)
 

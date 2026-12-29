@@ -719,8 +719,9 @@ CI runners.
   `unsafe` only.** The daemon's `telemetry` lines are local stdout
   events; nothing is sent off-host. `unsafe_code` is denied
   workspace-wide with targeted, SAFETY-commented platform FFI blocks.
-  The opt-in privileged scan helper below is the only documented
-  subprocess path (bundled `limnium` helper, explicit admin prompt).
+  The opt-in privileged scan helper below, the documented platform
+  helpers (power/throttle queries, Linux snapshot session helpers, user
+  command hooks) are the only documented subprocess paths.
 
 ### Opt-in privileged scan helper (#160)
 
@@ -757,6 +758,47 @@ escalates implicitly. The only elevated path is an explicit user action:
   the admin-dialog path itself needs a manual GUI check beyond compile/
   `dlopen` probes. `--json-out` and the UI eligibility/marking helpers are
   unit-tested.
+
+### Linux snapshot sessions (#195)
+
+Crash-consistent capture on Linux snapshots the source filesystem before
+reading it. The snapshot is a local consistency aid, not a trust
+boundary—the vault stays the durable copy.
+
+- **btrfs** (`--linux-snapshot btrfs` or `sources.<n>.linux.snapshot`):
+  a read-only subvolume snapshot through the `BTRFS_IOC_SNAP_CREATE`
+  ioctl in the source's parent directory (audited `unsafe`, SAFETY-
+  commented, Linux-only). Requires the source to be a btrfs subvolume
+  and root / `CAP_SYS_ADMIN`; the helper runs as whichever user runs
+  `limniumd` / `limnium backup` (never elevates). The snapshot is
+  destroyed through `BTRFS_IOC_SNAP_DESTROY` at session end; a crash
+  leaves a `.limnium-session-<pid>-<ms>` subvolume that the operator can
+  list and delete.
+- **zfs / lvm helpers** (`zfs:<cmd>`, `lvm:<cmd>`): the operator names
+  the helper executable in the policy. `zfs` runs `list`, `snapshot`,
+  `destroy` with fixed argument shapes; `lvm` runs `<cmd> snapshot
+  <source> <name>` (stdout is the read-only snapshot path) and `<cmd>
+  release <path>`. Helper binaries are **trusted configuration** — the
+  policy string is operator-controlled, never remote input, and the
+  daemon runs with the operator's privileges. A malicious helper is
+  equivalent to code execution as the daemon user (same boundary as
+  command hooks, #196).
+- **Fail-closed on explicit policy.** An explicitly requested provider
+  that cannot create a snapshot fails the backup with a clear error
+  rather than silently reading torn live data. `auto` (the Linux
+  default) probes the filesystem type and falls back to live reads with
+  the reason recorded. Policy strings are validated at schedule/policy
+  load time.
+- **Audit trail.** The session outcome (`provider`, `status`, `detail`)
+  is stored in the snapshot's `snapshot_session` catalog entry and the
+  daemon `snapshot` telemetry event, so operators can see which
+  snapshots were consistent.
+- **Residual risk:** a local attacker with write access to a snapshot
+  mount could influence what is captured; the btrfs snapshot is created
+  read-only and destroyed automatically, and vault content verification
+  (BLAKE3 drop ids) still catches torn/corrupt data. The btrfs ioctl
+  path is validated by a privileged loopback loop in CI (`linux-snapshot`
+  job) in addition to unit tests.
 
 ## 10. Known gaps summary
 

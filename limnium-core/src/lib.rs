@@ -66,6 +66,7 @@ pub mod sftp;
 pub mod sigv4;
 pub mod smb;
 pub mod snapshot_fs;
+pub mod snapshot_session;
 pub mod snapshot_verify;
 pub mod space;
 pub mod sparse;

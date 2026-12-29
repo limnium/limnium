@@ -371,6 +371,7 @@ fn plan_projects_growth_retention_guardrails_deterministically() {
         path: PathBuf::from("/data"),
         tag: "data".to_string(),
         enabled: true,
+        linux: None,
     });
     policy.guardrails.monthly_cost_cap_usd = Some(100.0);
     policy.guardrails.restore_cost_approval_usd = Some(500.0);

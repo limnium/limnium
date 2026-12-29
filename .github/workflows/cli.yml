@@ -113,3 +113,29 @@ jobs:
           key: msrv-${{ matrix.os }}
       - name: cargo check
         run: cargo check --workspace --exclude limnium-app --all-targets --all-features
+
+  linux-snapshot:
+    # #195: the btrfs snapshot session test needs root and loopback
+    # mounts. Other test legs skip it (see the `requires root` guard in
+    # limnium-core/tests/linux_snapshot_session.rs); this job is the one
+    # that actually exercises the BTRFS_IOC_SNAP_CREATE/DESTROY path.
+    name: Linux snapshot sessions (btrfs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: linux-snapshot
+      - name: Install btrfs-progs and sqlite3
+        run: sudo apt-get update && sudo apt-get install -y btrfs-progs sqlite3
+      - name: Build snapshot session test binary
+        run: cargo test -p limnium-core --test linux_snapshot_session --no-run
+      - name: Run btrfs snapshot session test as root
+        run: |
+          bin=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'linux_snapshot_session-*' | head -n 1)
+          echo "running $bin"
+          sudo -E "$bin" --nocapture --test-threads=1
