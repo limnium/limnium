@@ -10,6 +10,7 @@ pub mod ai;
 pub mod airgap;
 pub mod anomaly;
 pub mod apfs;
+pub mod borg;
 pub mod catalog_anchor;
 pub mod civil_time;
 pub mod cloud;

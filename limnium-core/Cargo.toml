@@ -117,6 +117,23 @@ ctr = "0.9"
 ed25519-dalek = "3.0"
 base64 = "0.22"
 bcrypt-pbkdf = "0.10"
+# Read-only Borg 1.x repository reader (#205 phase 2). Every crate is pure
+# Rust with no C/FFI and MIT/Apache-2.0 or MIT licensed:
+# - blake2 0.10: BLAKE2b-256 IDs/MACs for Borg's *-blake2 modes (RustCrypto
+#   digest 0.10 family, same tree as sha2/hmac).
+# - pbkdf2 0.12: PBKDF2-HMAC-SHA256 key-file/passphrase KDF (hmac feature only).
+# - crc32fast 1.5: segment entry CRC32 verification (already in Cargo.lock).
+# - lz4_flex 0.14: raw LZ4 block decompression for Borg lz4 chunks
+#   (already in Cargo.lock).
+# - lzma-rs 0.3: pure-Rust XZ decompression for Borg lzma chunks (MIT).
+blake2 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+crc32fast = "1.5"
+lz4_flex = "0.14"
+lzma-rs = { version = "0.3", default-features = false }
+# Pure-Rust Zstandard for Borg zstd chunks (#205): MIT OR Apache-2.0,
+# already in Cargo.lock through the limnifs engine, `#![forbid(unsafe_code)]`.
+omnizip-zstd = "=0.21.122"
 # Wave-16 SSH-2 expansion (#105). Pure Rust, no C/assembly, licenses
 # MIT OR Apache-2.0; every crate is already present in Cargo.lock via
 # the rustls-rustcrypto TLS stack or the SSH tree above:
