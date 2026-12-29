@@ -968,8 +968,13 @@ echo "limnium: init starting"
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null
 CMDLINE=$(/bin/busybox cat /proc/cmdline 2>/dev/null)
+MODULE_ERRORS=""
 if [ -f /modules.order ]; then
-  while IFS= read -r m; do /bin/busybox insmod "$m" 2>/dev/null; done < /modules.order
+  while IFS= read -r m; do
+    if ! /bin/busybox insmod "$m" 2>/tmp/limnium-insmod.err; then
+      MODULE_ERRORS="$MODULE_ERRORS $(/bin/busybox cat /tmp/limnium-insmod.err 2>/dev/null)"
+    fi
+  done < /modules.order
 fi
 for m in virtio_blk virtio_pci erofs; do /bin/busybox modprobe "$m" 2>/dev/null; done
 ROOT=""
@@ -978,6 +983,8 @@ for d in /dev/vda1 /dev/sda1 /dev/disk/by-partlabel/limnium-root; do
 done
 if [ -z "$ROOT" ] || ! /bin/busybox mount -t erofs -o ro "$ROOT" /mnt 2>/dev/null; then
   echo "limnium: cannot mount the restored root partition (erofs needs kernel support)"
+  if [ -f /modules.order ]; then echo "limnium: modules.order: present"; else echo "limnium: modules.order: absent"; fi
+  echo "limnium: module errors:$MODULE_ERRORS"
   echo "limnium: block devices: $(/bin/busybox ls /dev/vd* /dev/sd* 2>&1)"
   echo "limnium: loaded modules: $(/bin/busybox cut -d' ' -f1 /proc/modules 2>&1)"
   case "$CMDLINE" in

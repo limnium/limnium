@@ -1,8 +1,9 @@
 //! Universal restore phase 2 (#207): `limnium restore --export
 //! qcow2|vhdx` VM disk images and the boot initramfs.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn workdir(name: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -199,11 +200,191 @@ fn vm_export_cli_qcow2_and_vhdx() {
     assert!(bad.contains("vhdx"), "{bad}");
 }
 
+fn cpio_bytes(entries: &[(String, u32, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (index, (name, mode, data)) in entries.iter().enumerate() {
+        let ino = index as u32 + 1;
+        let namesize = name.len() + 1;
+        let nlink = if mode & 0o040_000 != 0 { 2 } else { 1 };
+        let header = format!(
+            "070701{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}",
+            ino,
+            mode,
+            0,
+            0,
+            nlink,
+            0,
+            data.len(),
+            0,
+            0,
+            0,
+            0,
+            namesize,
+            0
+        );
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    let name = "TRAILER!!!";
+    let header = format!(
+        "070701{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}",
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        name.len() + 1,
+        0
+    );
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut child = Command::new("gzip")
+        .args(["-c", "-n"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn gzip");
+    child
+        .stdin
+        .take()
+        .expect("gzip stdin")
+        .write_all(bytes)
+        .expect("write gzip input");
+    let out = child.wait_with_output().expect("gzip output");
+    assert!(out.status.success(), "gzip failed");
+    out.stdout
+}
+
+fn gunzip(bytes: &[u8]) -> Vec<u8> {
+    let mut child = Command::new("gzip")
+        .args(["-d", "-c"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn gzip -d");
+    child
+        .stdin
+        .take()
+        .expect("gzip stdin")
+        .write_all(bytes)
+        .expect("write gunzip input");
+    let out = child.wait_with_output().expect("gunzip output");
+    assert!(out.status.success(), "gunzip failed");
+    out.stdout
+}
+
+fn parse_cpio(archive: &[u8]) -> Vec<(String, u32, Vec<u8>)> {
+    let mut entries = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        assert!(offset + 110 <= archive.len(), "truncated newc header");
+        assert_eq!(&archive[offset..offset + 6], b"070701", "newc magic");
+        let field = |index: usize| -> usize {
+            let start = offset + 6 + index * 8;
+            let text = std::str::from_utf8(&archive[start..start + 8]).expect("newc field utf8");
+            usize::from_str_radix(text, 16).expect("newc field hex")
+        };
+        let mode = field(1) as u32;
+        let filesize = field(6);
+        let namesize = field(11);
+        let name_end = offset + 110 + namesize - 1;
+        let name = String::from_utf8_lossy(&archive[offset + 110..name_end]).to_string();
+        let data_start = (offset + 110 + namesize + 3) & !3;
+        let data_end = data_start + filesize;
+        if name == "TRAILER!!!" {
+            break;
+        }
+        entries.push((name, mode, archive[data_start..data_end].to_vec()));
+        offset = (data_end + 3) & !3;
+    }
+    entries
+}
+
+/// Merge the exported initramfs with the host's virtio/EROFS kernel
+/// modules into one gzipped newc archive: the kernel unpacks a single
+/// compressed cpio image, and `/init` insmods `/modules.order`.
+fn combined_initramfs(exported_initramfs: &Path, modules: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let exported = std::fs::read(exported_initramfs).expect("initramfs bytes");
+    let mut entries = parse_cpio(&gunzip(&exported));
+    let mut order = String::new();
+    for (name, bytes) in modules {
+        entries.push((format!("mods/{name}"), 0o100_644, bytes.clone()));
+        order.push_str("/mods/");
+        order.push_str(name);
+        order.push('\n');
+    }
+    entries.push(("modules.order".to_string(), 0o100_644, order.into_bytes()));
+    gzip(&cpio_bytes(&entries))
+}
+
+#[cfg(unix)]
+#[test]
+fn combined_initramfs_merges_modules_into_single_gzip_archive() {
+    let dir = workdir("initrd-merge");
+    let _guard = Guard(dir.clone());
+    let exported = dir.join("exported.cpio.gz");
+    let entries = vec![
+        ("bin".to_string(), 0o040_755, Vec::new()),
+        ("bin/busybox".to_string(), 0o100_755, b"BB".to_vec()),
+        (
+            "init".to_string(),
+            0o100_755,
+            b"#!/bin/busybox sh\n".to_vec(),
+        ),
+    ];
+    std::fs::write(&exported, gzip(&cpio_bytes(&entries))).expect("write exported");
+    let modules = vec![
+        ("virtio.ko".to_string(), b"V".to_vec()),
+        ("erofs.ko".to_string(), b"E".to_vec()),
+    ];
+    let combined = combined_initramfs(&exported, &modules);
+    assert_eq!(&combined[..2], &[0x1f, 0x8b]);
+    let decoded = parse_cpio(&gunzip(&combined));
+    let find = |name: &str| {
+        decoded
+            .iter()
+            .find(|(entry, _, _)| entry == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing entry {name}"))
+    };
+    assert_eq!(find("init").2, b"#!/bin/busybox sh\n");
+    assert_eq!(find("bin/busybox").2, b"BB");
+    assert_eq!(find("mods/virtio.ko").2, b"V");
+    assert_eq!(find("mods/erofs.ko").2, b"E");
+    let order = find("modules.order").2;
+    assert_eq!(
+        String::from_utf8(order).expect("utf8"),
+        "/mods/virtio.ko\n/mods/erofs.ko\n"
+    );
+}
+
 #[cfg(target_os = "linux")]
 mod boot {
     use super::*;
-    use std::io::{Read as _, Write as _};
-    use std::process::Stdio;
+    use std::io::Read as _;
     use std::time::{Duration, Instant};
 
     fn find_busybox() -> Option<PathBuf> {
@@ -299,102 +480,6 @@ mod boot {
             }
         }
         files
-    }
-
-    fn cpio_bytes(entries: &[(String, u32, Vec<u8>)]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for (index, (name, mode, data)) in entries.iter().enumerate() {
-            let ino = index as u32 + 1;
-            let namesize = name.len() + 1;
-            let nlink = if mode & 0o040_000 != 0 { 2 } else { 1 };
-            let header = format!(
-                "070701{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}",
-                ino,
-                mode,
-                0,
-                0,
-                nlink,
-                0,
-                data.len(),
-                0,
-                0,
-                0,
-                0,
-                namesize,
-                0
-            );
-            out.extend_from_slice(header.as_bytes());
-            out.extend_from_slice(name.as_bytes());
-            out.push(0);
-            while out.len() % 4 != 0 {
-                out.push(0);
-            }
-            out.extend_from_slice(data);
-            while out.len() % 4 != 0 {
-                out.push(0);
-            }
-        }
-        let name = "TRAILER!!!";
-        let header = format!(
-            "070701{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}",
-            0,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            name.len() + 1,
-            0
-        );
-        out.extend_from_slice(header.as_bytes());
-        out.extend_from_slice(name.as_bytes());
-        out.push(0);
-        while out.len() % 4 != 0 {
-            out.push(0);
-        }
-        out
-    }
-
-    fn gzip(bytes: &[u8]) -> Vec<u8> {
-        let mut child = Command::new("gzip")
-            .args(["-c", "-n"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn gzip");
-        child
-            .stdin
-            .take()
-            .expect("gzip stdin")
-            .write_all(bytes)
-            .expect("write gzip input");
-        let out = child.wait_with_output().expect("gzip output");
-        assert!(out.status.success(), "gzip failed");
-        out.stdout
-    }
-
-    /// Combine the exported initramfs with the host's virtio/EROFS kernel
-    /// modules (concatenated gzip members; the kernel unpacks all of them
-    /// in order, so the exported /init wins for duplicate paths).
-    fn combined_initramfs(exported_initramfs: &Path, modules: &[(String, Vec<u8>)]) -> Vec<u8> {
-        let mut entries: Vec<(String, u32, Vec<u8>)> = Vec::new();
-        let mut order = String::new();
-        for (name, bytes) in modules {
-            entries.push((format!("mods/{name}"), 0o100_644, bytes.clone()));
-            order.push_str("/mods/");
-            order.push_str(name);
-            order.push('\n');
-        }
-        entries.push(("modules.order".to_string(), 0o100_644, order.into_bytes()));
-        let extra = gzip(&cpio_bytes(&entries));
-        let mut combined = std::fs::read(exported_initramfs).expect("initramfs bytes");
-        combined.extend_from_slice(&extra);
-        combined
     }
 
     fn boot_qemu(

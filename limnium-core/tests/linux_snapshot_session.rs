@@ -209,10 +209,15 @@ mod linux_btrfs {
         // the snapshot is taken: the snapshot must capture the committed
         // state only and pass SQLite integrity_check. The transaction
         // runs from `-cmd` (executed at startup); the open stdin pipe
-        // keeps sqlite3 alive with the transaction pending.
+        // keeps sqlite3 alive with the transaction pending. The
+        // busy_timeout lets BEGIN EXCLUSIVE wait out a transient probe
+        // connection instead of failing with SQLITE_BUSY.
         let mut holder = Command::new("sqlite3")
             .arg("-cmd")
-            .arg("BEGIN EXCLUSIVE; INSERT INTO t VALUES('uncommitted');")
+            .arg(
+                "PRAGMA busy_timeout=10000; \
+                 BEGIN EXCLUSIVE; INSERT INTO t VALUES('uncommitted');",
+            )
             .arg(db.to_str().expect("utf8"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
