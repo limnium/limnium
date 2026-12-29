@@ -166,13 +166,14 @@ vault `find`.
   and `obfuscate` wrappers. Pure-Rust crates only: `lz4_flex`, `flate2`,
   `lzma-rs`, `omnizip-zstd`; no C/FFI.
 - Restore materializes directories, regular files, symlinks, hardlinks,
-  empty directories, and Unix permission bits (including setuid/setgid/
-  sticky). Borg `part` (partial-file) items are skipped like Borg's own
-  default listing/extraction; files with `chunks_healthy` (damaged-chunk)
-  metadata are refused rather than silently restored. Timestamps,
-  ownership, ACLs, and xattrs are not applied on attached restores yet;
-  `--into-vault` captures the materialized tree with Limnium's own
-  metadata fidelity and content-addressed dedup.
+  empty directories, Unix permission bits (including setuid/setgid/
+  sticky), and modification/access times (symbolic-link times on Unix).
+  Borg `part` (partial-file) items are skipped like Borg's own default
+  listing/extraction; files with `chunks_healthy` (damaged-chunk)
+  metadata are refused rather than silently restored. Ownership, ACLs,
+  and xattrs are not applied on attached restores yet; `--into-vault`
+  captures the materialized tree with Limnium's own metadata fidelity and
+  content-addressed dedup.
 - Borg 2 repositories use a different repository format and are rejected
   with an unsupported-version error; a Borg 2 reader is a follow-up.
 

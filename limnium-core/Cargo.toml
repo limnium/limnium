@@ -131,6 +131,9 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 crc32fast = "1.5"
 lz4_flex = "0.14"
 lzma-rs = { version = "0.3", default-features = false }
+# Timestamp restoration for Borg archive restores (#205): MIT/Apache-2.0,
+# pure Rust, already in Cargo.lock through the app's gpui tree.
+filetime = "0.2"
 # Wave-16 SSH-2 expansion (#105). Pure Rust, no C/assembly, licenses
 # MIT OR Apache-2.0; every crate is already present in Cargo.lock via
 # the rustls-rustcrypto TLS stack or the SSH tree above:

@@ -1753,6 +1753,7 @@ struct BorgItem {
     user: Option<String>,
     group: Option<String>,
     mtime_ns: Option<i64>,
+    atime_ns: Option<i64>,
     size: Option<u64>,
     chunks: Vec<ChunkRef>,
     has_chunks: bool,
@@ -1897,6 +1898,10 @@ fn parse_item_value(value: &Mp) -> Result<Option<BorgItem>> {
         Some(value) => Some(mp_time_to_ns(value, "item mtime")?),
         None => None,
     };
+    let atime_ns = match mp_get(map, b"atime") {
+        Some(value) => Some(mp_time_to_ns(value, "item atime")?),
+        None => None,
+    };
     let size = mp_opt_u64(map, b"size", "item size")?;
     let (chunks, has_chunks) = match mp_get(map, b"chunks") {
         Some(value) => (parse_chunks(value, "item chunks")?, true),
@@ -1914,6 +1919,7 @@ fn parse_item_value(value: &Mp) -> Result<Option<BorgItem>> {
         user,
         group,
         mtime_ns,
+        atime_ns,
         size,
         chunks,
         has_chunks,
@@ -2419,7 +2425,7 @@ impl BorgRepo {
                 selected_rel.insert(item.path.as_str(), rel.as_str());
             }
         }
-        let mut directories: Vec<(PathBuf, u32)> = Vec::new();
+        let mut directories: Vec<(PathBuf, &BorgItem)> = Vec::new();
         let mut materialized: BTreeMap<String, PathBuf> = BTreeMap::new();
         for (position, rel) in &selection {
             let item = &index.items[*position];
@@ -2429,7 +2435,7 @@ impl BorgRepo {
             match item.kind {
                 ItemKind::Dir => {
                     std::fs::create_dir_all(&out_path)?;
-                    directories.push((out_path, item.mode));
+                    directories.push((out_path, item));
                     report.directories += 1;
                 }
                 ItemKind::Symlink => {
@@ -2441,6 +2447,7 @@ impl BorgRepo {
                         create_symlink(target, &out_path).map_err(|error| {
                             corrupt(format!("symlink restore `{rel}` failed: {error}"))
                         })?;
+                        apply_item_times(&out_path, item, true);
                         report.symlinks += 1;
                     } else {
                         report.skipped.push(rel.clone());
@@ -2491,6 +2498,7 @@ impl BorgRepo {
                             }
                         }
                         set_file_mode(&out_path, item.mode);
+                        apply_item_times(&out_path, item, false);
                         report.files += 1;
                         report.bytes = report.bytes.saturating_add(written);
                         materialized.insert(item.path.clone(), out_path);
@@ -2501,8 +2509,9 @@ impl BorgRepo {
                 ItemKind::Other => report.skipped.push(rel.clone()),
             }
         }
-        for (path, mode) in directories.into_iter().rev() {
-            set_file_mode(&path, mode);
+        for (path, item) in directories.into_iter().rev() {
+            set_file_mode(&path, item.mode);
+            apply_item_times(&path, item, false);
         }
         Ok(report)
     }
@@ -3122,6 +3131,36 @@ fn set_file_mode(path: &Path, mode: u32) {
     {
         let _ = (path, mode);
     }
+}
+
+// `filetime`'s path-based helpers are deprecated in favour of
+// `std::fs::set_times_nofollow`, which is newer than the 1.85 MSRV.
+#[allow(deprecated)]
+fn apply_item_times(path: &Path, item: &BorgItem, symlink: bool) {
+    let Some(mtime_ns) = item.mtime_ns else {
+        return;
+    };
+    let atime_ns = item.atime_ns.unwrap_or(mtime_ns);
+    let mtime = filetime_from_ns(mtime_ns);
+    let atime = filetime_from_ns(atime_ns);
+    if symlink {
+        #[cfg(unix)]
+        {
+            let _ = filetime::set_symlink_file_times(path, atime, mtime);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, atime, mtime);
+        }
+        return;
+    }
+    let _ = filetime::set_file_times(path, atime, mtime);
+}
+
+fn filetime_from_ns(ns: i64) -> filetime::FileTime {
+    let seconds = ns.div_euclid(1_000_000_000);
+    let nanos = u32::try_from(ns.rem_euclid(1_000_000_000)).unwrap_or(0);
+    filetime::FileTime::from_unix_time(seconds, nanos)
 }
 
 fn create_symlink(target: &str, link: &Path) -> std::io::Result<()> {

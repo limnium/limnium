@@ -364,12 +364,18 @@ fn restore_is_byte_identical_and_import_dedups() {
         let slave = std::fs::metadata(restored.join("dir/a.txt")).expect("meta");
         assert_eq!(master.ino(), slave.ino(), "hardlink shares the inode");
         assert_eq!(master.nlink(), 2);
-        let mode = std::fs::metadata(restored.join("hello.txt"))
-            .expect("meta")
-            .permissions()
-            .mode()
-            & 0o7777;
-        assert_eq!(mode, 0o644);
+        let hello_meta = std::fs::metadata(restored.join("hello.txt")).expect("meta");
+        assert_eq!(hello_meta.permissions().mode() & 0o7777, 0o644);
+        let mtime = hello_meta
+            .modified()
+            .expect("mtime")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_secs();
+        assert!(
+            (1_798_000_000..1_800_000_000).contains(&mtime),
+            "restored mtime should come from the archive: {mtime}"
+        );
     }
 
     // Overwrite=false skips existing files.
