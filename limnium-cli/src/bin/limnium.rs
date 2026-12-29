@@ -731,6 +731,45 @@ enum KeyAction {
     List,
 }
 
+#[derive(Clone, Subcommand)]
+enum ServeSubcommand {
+    /// Manage scoped, expiring share tokens (#250).
+    Token {
+        #[command(subcommand)]
+        action: ServeTokenAction,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum ServeTokenAction {
+    /// Create a scoped share token; prints the bearer secret once.
+    Add {
+        /// Unique token label (1-64 characters of [A-Za-z0-9._-]).
+        #[arg(long)]
+        label: String,
+        /// Allow write routes (`PUT /slabs`, `PUT /manifests`).
+        #[arg(long)]
+        write: bool,
+        /// Snapshot sequence number allowed (repeatable; omit for all snapshots).
+        #[arg(long = "snapshot")]
+        snapshots: Vec<u64>,
+        /// Restrict to this snapshot-relative path prefix.
+        #[arg(long = "path-prefix")]
+        path_prefix: Option<String>,
+        /// Expire the token this many hours from now.
+        #[arg(long = "expires-in-hours")]
+        expires_in_hours: Option<u64>,
+    },
+    /// List share token metadata (never secrets or hashes).
+    List,
+    /// Revoke a share token by label.
+    Revoke {
+        /// Token label to revoke.
+        #[arg(long)]
+        label: String,
+    },
+}
+
 #[derive(Clone, Copy, Subcommand)]
 enum DaemonAction {
     /// Install and start the service (launchd on macOS, systemd on Linux, SCM on Windows).
@@ -2031,6 +2070,9 @@ enum Cmd {
         /// bearer authentication.
         #[arg(long)]
         ui: bool,
+        /// Manage scoped, expiring share tokens (#250) instead of serving.
+        #[command(subcommand)]
+        action: Option<ServeSubcommand>,
     },
     /// Run a read-only Model Context Protocol (MCP) server on stdio
     /// (JSON-RPC 2.0) exposing read-only vault tools through the
@@ -3078,10 +3120,35 @@ fn run_cli() -> ExitCode {
             download_bps,
             burst_bytes,
             pause_windows,
+            action,
         } = cli.cmd
         else {
             unreachable!("checked above");
         };
+        if let Some(action) = action {
+            let ServeSubcommand::Token { action } = action;
+            return match serve_token_cmd(&vault_dir, action, config.as_deref()) {
+                Ok(value) => {
+                    if json {
+                        println!("{}", serde_json::to_string(&value).unwrap_or_default());
+                    } else {
+                        print_serve_token(&value);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"ok": false, "error": e.to_string()})
+                        );
+                    } else {
+                        eprintln!("{}", error_line(&e.to_string()));
+                    }
+                    ExitCode::FAILURE
+                }
+            };
+        }
         let args = limnium_cli::serve::ServeCli {
             vault_dir: &vault_dir,
             bind: bind.as_deref(),
@@ -6775,6 +6842,122 @@ fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdR
         KeyAction::List => {
             ensure_vault_dir(vault_dir)?;
             to_json(VaultKeyStore::new(vault_dir).list()?)
+        }
+    }
+}
+
+fn serve_token_cmd(
+    vault_dir: &Path,
+    action: ServeTokenAction,
+    config_path: Option<&Path>,
+) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    let path = config_path.map_or_else(
+        || vault_dir.join(limnium_core::serve::SERVE_CONFIG_FILE),
+        Path::to_path_buf,
+    );
+    let mut config = limnium_core::serve::ServeConfig::load_file(&path)?;
+    let now = limnium_core::now_ms();
+    match action {
+        ServeTokenAction::Add {
+            label,
+            write,
+            snapshots,
+            path_prefix,
+            expires_in_hours,
+        } => {
+            let scope = limnium_core::serve::TokenScope {
+                write,
+                snapshots,
+                path_prefix: path_prefix.unwrap_or_default(),
+            };
+            let expires_ms =
+                expires_in_hours.map(|hours| now.saturating_add(hours.saturating_mul(3_600_000)));
+            let secret = config.add_token(&label, scope, expires_ms, now)?;
+            config.save_file(&path)?;
+            Ok(serde_json::json!({
+                "label": label,
+                "token": secret,
+                "config": path.to_string_lossy(),
+                "expires_ms": expires_ms,
+                "notice": "the token secret is shown once; store it now",
+            }))
+        }
+        ServeTokenAction::List => {
+            let tokens = config.token_listing(now);
+            Ok(serde_json::json!({ "tokens": tokens }))
+        }
+        ServeTokenAction::Revoke { label } => {
+            if !config.revoke_token(&label) {
+                return Err(limnium_core::VaultError::Corrupt(format!(
+                    "no share token labelled `{label}`"
+                )));
+            }
+            config.save_file(&path)?;
+            Ok(serde_json::json!({ "revoked": label, "config": path.to_string_lossy() }))
+        }
+    }
+}
+
+fn print_serve_token(value: &serde_json::Value) {
+    if let Some(secret) = value["token"].as_str() {
+        println!(
+            "share token `{}` created · expires {}",
+            value["label"].as_str().unwrap_or("?"),
+            value["expires_ms"]
+                .as_u64()
+                .map_or_else(|| "never".to_string(), |ms| ms.to_string())
+        );
+        println!("  token: {secret}");
+        println!("  the secret is shown once; store it now");
+    } else if let Some(revoked) = value["revoked"].as_str() {
+        println!("share token `{revoked}` revoked");
+    } else if let Some(tokens) = value["tokens"].as_array() {
+        println!("share tokens: {}", tokens.len());
+        for token in tokens {
+            let snapshots: Vec<String> = token["snapshots"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_u64().map(|n| n.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let scope = format!(
+                "{}{}{}",
+                if token["write"].as_bool().unwrap_or(false) {
+                    "read-write"
+                } else {
+                    "read-only"
+                },
+                if snapshots.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · snapshots {}", snapshots.join(","))
+                },
+                token["path_prefix"]
+                    .as_str()
+                    .filter(|p| !p.is_empty())
+                    .map_or_else(String::new, |p| format!(" · path {p}/")),
+            );
+            let expiry = token["expires_ms"].as_u64().map_or_else(
+                || "never".to_string(),
+                |ms| {
+                    format!(
+                        "{ms}{}",
+                        if token["expired"].as_bool().unwrap_or(false) {
+                            " (expired)"
+                        } else {
+                            ""
+                        }
+                    )
+                },
+            );
+            println!(
+                "  {} · {scope} · expires {expiry}",
+                token["label"].as_str().unwrap_or("?")
+            );
         }
     }
 }

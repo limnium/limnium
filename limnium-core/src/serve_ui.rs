@@ -27,12 +27,14 @@
 //! never mutates vault data; its own bookkeeping (`serve-stats.json`,
 //! `serve-audit.jsonl`) is the only file it writes.
 
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::Path;
 
 use serde_json::{json, Value};
 
+use crate::serve::TokenScope;
 use crate::vault::{NodeKind, Vault};
 use crate::VaultError;
 
@@ -176,24 +178,102 @@ fn i18n_response(locale: Option<&str>) -> UiResponse {
 }
 
 /// Authenticated read-only API routes (`/ui/api/*` other than i18n).
+///
+/// When `scope` is `Some`, every route enforces the token's snapshot
+/// set and path prefix (#250): out-of-scope snapshots/paths return 403
+/// and listing/search/history results are filtered to the scope.
 #[must_use]
 pub fn handle_api(
     path: &str,
     query: &[(String, String)],
     host: &str,
     vault_dir: &Path,
+    scope: Option<&TokenScope>,
 ) -> UiResponse {
     let result = match path {
-        "/ui/api/snapshots" => api_snapshots(vault_dir),
-        "/ui/api/tree" => api_tree(vault_dir, query),
-        "/ui/api/search" => api_search(vault_dir, query),
-        "/ui/api/versions" => api_versions(vault_dir, query),
-        "/ui/api/text" => api_text(vault_dir, query),
-        "/ui/api/file" => api_file(vault_dir, query, host),
-        "/ui/api/download" => api_download(vault_dir, query, host),
+        "/ui/api/snapshots" => api_snapshots(vault_dir, scope),
+        "/ui/api/tree" => api_tree(vault_dir, query, scope),
+        "/ui/api/search" => api_search(vault_dir, query, scope),
+        "/ui/api/versions" => api_versions(vault_dir, query, scope),
+        "/ui/api/text" => api_text(vault_dir, query, scope),
+        "/ui/api/file" => api_file(vault_dir, query, host, scope),
+        "/ui/api/download" => api_download(vault_dir, query, host, scope),
         _ => Err(UiResponse::error(404, "Not Found", "no such endpoint")),
     };
     result.unwrap_or_else(|response| response)
+}
+
+fn scope_forbidden(message: &str) -> UiResponse {
+    UiResponse::error(403, "Forbidden", message)
+}
+
+fn check_scope_snapshot(scope: Option<&TokenScope>, seq: u64) -> Result<(), UiResponse> {
+    if let Some(scope) = scope {
+        if !scope.allows_snapshot(seq) {
+            return Err(scope_forbidden("snapshot is outside this token's scope"));
+        }
+    }
+    Ok(())
+}
+
+fn check_scope_path(scope: Option<&TokenScope>, path: &str) -> Result<(), UiResponse> {
+    if let Some(scope) = scope {
+        if !scope.allows_path(path) {
+            return Err(scope_forbidden("path is outside this token's scope"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` is at, below, or an ancestor directory of `prefix` at
+/// a path-component boundary (used to allow navigating to a scoped
+/// subtree while filtering siblings out of listings).
+fn within_or_ancestor(path: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let path = path.trim_matches('/');
+    if path.is_empty() {
+        return true;
+    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+        || prefix
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn snapshot_times(vault: &Vault, scope: Option<&TokenScope>) -> BTreeMap<u64, u64> {
+    vault
+        .snapshots()
+        .iter()
+        .filter(|entry| scope.is_none_or(|scope| scope.allows_snapshot(entry.seq)))
+        .map(|entry| (entry.seq, entry.created_ms))
+        .collect()
+}
+
+fn narrow_versions(
+    snapshots: &mut Vec<u64>,
+    snapshot_count: &mut u64,
+    first_seq: &mut u64,
+    first_seen_ms: &mut u64,
+    last_seq: &mut u64,
+    last_seen_ms: &mut u64,
+    times: &BTreeMap<u64, u64>,
+) -> bool {
+    snapshots.retain(|seq| times.contains_key(seq));
+    *snapshot_count = snapshots.len() as u64;
+    let Some(&first) = snapshots.first() else {
+        return false;
+    };
+    let last = *snapshots.last().unwrap_or(&first);
+    *first_seq = first;
+    *last_seq = last;
+    *first_seen_ms = times.get(&first).copied().unwrap_or(*first_seen_ms);
+    *last_seen_ms = times.get(&last).copied().unwrap_or(*last_seen_ms);
+    true
 }
 
 fn vault_error(error: VaultError) -> UiResponse {
@@ -241,10 +321,14 @@ fn normalize_subpath(raw: Option<&str>) -> Result<String, UiResponse> {
     Ok(trimmed.to_string())
 }
 
-fn api_snapshots(vault_dir: &Path) -> Result<UiResponse, UiResponse> {
+fn api_snapshots(vault_dir: &Path, scope: Option<&TokenScope>) -> Result<UiResponse, UiResponse> {
     let vault = open_vault(vault_dir)?;
-    let snapshots = vault.snapshots();
-    let value = serde_json::to_value(snapshots)
+    let snapshots: Vec<_> = vault
+        .snapshots()
+        .iter()
+        .filter(|entry| scope.is_none_or(|scope| scope.allows_snapshot(entry.seq)))
+        .collect();
+    let value = serde_json::to_value(&snapshots)
         .map_err(|error| UiResponse::error(500, "Internal Server Error", error.to_string()))?;
     Ok(UiResponse::json(
         200,
@@ -253,26 +337,51 @@ fn api_snapshots(vault_dir: &Path) -> Result<UiResponse, UiResponse> {
     ))
 }
 
-fn api_tree(vault_dir: &Path, query: &[(String, String)]) -> Result<UiResponse, UiResponse> {
+fn api_tree(
+    vault_dir: &Path,
+    query: &[(String, String)],
+    scope: Option<&TokenScope>,
+) -> Result<UiResponse, UiResponse> {
     let seq = require_u64(query, "seq")?;
+    check_scope_snapshot(scope, seq)?;
     let path = normalize_subpath(query_get(query, "path"))?;
+    let Some(scope) = scope else {
+        return api_tree_inner(vault_dir, seq, &path, None);
+    };
+    let prefix = scope.normalized_prefix();
+    if !within_or_ancestor(&path, &prefix) {
+        return Err(scope_forbidden("path is outside this token's scope"));
+    }
+    api_tree_inner(vault_dir, seq, &path, Some(&prefix))
+}
+
+fn api_tree_inner(
+    vault_dir: &Path,
+    seq: u64,
+    path: &str,
+    prefix: Option<&str>,
+) -> Result<UiResponse, UiResponse> {
     let vault = open_vault(vault_dir)?;
-    let report = vault
-        .ls(
-            seq,
-            if path.is_empty() {
-                None
-            } else {
-                Some(path.as_str())
-            },
-        )
+    let mut report = vault
+        .ls(seq, if path.is_empty() { None } else { Some(path) })
         .map_err(vault_error)?;
+    if let Some(prefix) = prefix {
+        if !prefix.is_empty() {
+            report
+                .entries
+                .retain(|row| within_or_ancestor(&row.path, prefix));
+        }
+    }
     let value = serde_json::to_value(&report)
         .map_err(|error| UiResponse::error(500, "Internal Server Error", error.to_string()))?;
     Ok(UiResponse::json(200, "OK", &value))
 }
 
-fn api_search(vault_dir: &Path, query: &[(String, String)]) -> Result<UiResponse, UiResponse> {
+fn api_search(
+    vault_dir: &Path,
+    query: &[(String, String)],
+    scope: Option<&TokenScope>,
+) -> Result<UiResponse, UiResponse> {
     let text = query_get(query, "q").unwrap_or("").trim().to_string();
     if text.is_empty() {
         return Err(UiResponse::error(400, "Bad Request", "missing `q`"));
@@ -282,7 +391,7 @@ fn api_search(vault_dir: &Path, query: &[(String, String)]) -> Result<UiResponse
         .unwrap_or(100)
         .clamp(1, 500);
     let content = matches!(query_get(query, "content"), Some("1" | "true" | "yes"));
-    let search = crate::search::SearchQuery {
+    let mut search = crate::search::SearchQuery {
         query: text,
         seq_from: query_get(query, "seq_from").and_then(|v| v.parse().ok()),
         seq_to: query_get(query, "seq_to").and_then(|v| v.parse().ok()),
@@ -290,22 +399,83 @@ fn api_search(vault_dir: &Path, query: &[(String, String)]) -> Result<UiResponse
         limit: Some(limit),
         ..crate::search::SearchQuery::default()
     };
+    if let Some(scope) = scope {
+        let prefix = scope.normalized_prefix();
+        if !prefix.is_empty() {
+            search.path = Some(prefix.clone());
+        }
+        if !scope.snapshots.is_empty() {
+            let min = scope.snapshots.iter().min().copied();
+            let max = scope.snapshots.iter().max().copied();
+            if let Some(min) = min {
+                search.seq_from = Some(search.seq_from.map_or(min, |current| current.max(min)));
+            }
+            if let Some(max) = max {
+                search.seq_to = Some(search.seq_to.map_or(max, |current| current.min(max)));
+            }
+        }
+    }
     let mut vault = open_vault(vault_dir)?;
-    let report = vault.search(&search).map_err(vault_error)?;
+    let mut report = vault.search(&search).map_err(vault_error)?;
+    if let Some(scope) = scope {
+        let times = snapshot_times(&vault, Some(scope));
+        let prefix = scope.normalized_prefix();
+        report.hits.retain_mut(|hit| {
+            if !prefix.is_empty() && !scope.allows_path(&hit.path) {
+                return false;
+            }
+            if scope.snapshots.is_empty() {
+                return true;
+            }
+            narrow_versions(
+                &mut hit.snapshots,
+                &mut hit.snapshot_count,
+                &mut hit.first_seq,
+                &mut hit.first_seen_ms,
+                &mut hit.last_seq,
+                &mut hit.last_seen_ms,
+                &times,
+            )
+        });
+        report.total_hits = report.hits.len();
+        report.returned = report.hits.len();
+        report.truncated = false;
+    }
     let value = serde_json::to_value(&report)
         .map_err(|error| UiResponse::error(500, "Internal Server Error", error.to_string()))?;
     Ok(UiResponse::json(200, "OK", &value))
 }
 
-fn api_versions(vault_dir: &Path, query: &[(String, String)]) -> Result<UiResponse, UiResponse> {
+fn api_versions(
+    vault_dir: &Path,
+    query: &[(String, String)],
+    scope: Option<&TokenScope>,
+) -> Result<UiResponse, UiResponse> {
     let path = query_get(query, "path").unwrap_or("").trim().to_string();
     if path.is_empty() {
         return Err(UiResponse::error(400, "Bad Request", "missing `path`"));
     }
+    check_scope_path(scope, &path)?;
     let vault = open_vault(vault_dir)?;
-    let report = vault
+    let mut report = vault
         .path_history_with(&path, &crate::search::HistoryOptions::default())
         .map_err(vault_error)?;
+    if let Some(scope) = scope {
+        if !scope.snapshots.is_empty() {
+            let times = snapshot_times(&vault, Some(scope));
+            report.versions.retain_mut(|version| {
+                narrow_versions(
+                    &mut version.snapshots,
+                    &mut version.snapshot_count,
+                    &mut version.first_seq,
+                    &mut version.first_seen_ms,
+                    &mut version.last_seq,
+                    &mut version.last_seen_ms,
+                    &times,
+                )
+            });
+        }
+    }
     let value = serde_json::to_value(&report)
         .map_err(|error| UiResponse::error(500, "Internal Server Error", error.to_string()))?;
     Ok(UiResponse::json(200, "OK", &value))
@@ -335,12 +505,18 @@ impl std::io::Write for CappedBuffer {
     }
 }
 
-fn api_text(vault_dir: &Path, query: &[(String, String)]) -> Result<UiResponse, UiResponse> {
+fn api_text(
+    vault_dir: &Path,
+    query: &[(String, String)],
+    scope: Option<&TokenScope>,
+) -> Result<UiResponse, UiResponse> {
     let seq = require_u64(query, "seq")?;
+    check_scope_snapshot(scope, seq)?;
     let path = query_get(query, "path").unwrap_or("").trim().to_string();
     if path.is_empty() {
         return Err(UiResponse::error(400, "Bad Request", "missing `path`"));
     }
+    check_scope_path(scope, &path)?;
     let mut vault = open_vault(vault_dir)?;
     let mut buffer = CappedBuffer {
         cap: MAX_TEXT_PREVIEW_BYTES,
@@ -474,12 +650,15 @@ fn api_file(
     vault_dir: &Path,
     query: &[(String, String)],
     host: &str,
+    scope: Option<&TokenScope>,
 ) -> Result<UiResponse, UiResponse> {
     let seq = require_u64(query, "seq")?;
+    check_scope_snapshot(scope, seq)?;
     let subpath = normalize_subpath(query_get(query, "path"))?;
     if subpath.is_empty() {
         return Err(UiResponse::error(400, "Bad Request", "missing `path`"));
     }
+    check_scope_path(scope, &subpath)?;
     let listing = {
         let vault = open_vault(vault_dir)?;
         vault.restore_listing(seq).map_err(vault_error)?
@@ -554,9 +733,24 @@ fn api_download(
     vault_dir: &Path,
     query: &[(String, String)],
     host: &str,
+    scope: Option<&TokenScope>,
 ) -> Result<UiResponse, UiResponse> {
     let seq = require_u64(query, "seq")?;
-    let subpath = normalize_subpath(query_get(query, "path"))?;
+    check_scope_snapshot(scope, seq)?;
+    let requested_subpath = normalize_subpath(query_get(query, "path"))?;
+    let subpath = match scope {
+        Some(scope) => {
+            let prefix = scope.normalized_prefix();
+            if prefix.is_empty() || scope.allows_path(&requested_subpath) {
+                requested_subpath
+            } else if within_or_ancestor(&requested_subpath, &prefix) {
+                prefix
+            } else {
+                return Err(scope_forbidden("path is outside this token's scope"));
+            }
+        }
+        None => requested_subpath,
+    };
     let format = query_get(query, "format")
         .unwrap_or("zip")
         .to_ascii_lowercase();

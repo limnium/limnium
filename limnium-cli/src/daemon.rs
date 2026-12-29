@@ -2360,6 +2360,23 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             *clear_webhooks,
         ),
         Request::NotifyTest { kind } => handle_notify_test(shared, kind.as_deref()),
+        Request::ServeTokens => handle_serve_tokens(shared),
+        Request::ServeTokenUpdate {
+            action,
+            label,
+            write,
+            snapshots,
+            path_prefix,
+            expires_ms,
+        } => handle_serve_token_update(
+            shared,
+            action,
+            label,
+            *write,
+            snapshots,
+            path_prefix.as_deref(),
+            *expires_ms,
+        ),
         Request::Policy {
             years,
             growth_bytes,
@@ -2960,6 +2977,84 @@ fn handle_notifications(shared: &Arc<Mutex<Shared>>) -> Reply {
         return Reply::err("daemon state poisoned");
     };
     notifications_reply(&state)
+}
+
+/// List scoped share token metadata from `<vault>/serve.json` (#250).
+fn handle_serve_tokens(shared: &Arc<Mutex<Shared>>) -> Reply {
+    let vault_dir = {
+        let Ok(state) = shared.lock() else {
+            return Reply::err("daemon state poisoned");
+        };
+        state.vault_dir.clone()
+    };
+    let config = match limnium_core::serve::ServeConfig::load(&vault_dir) {
+        Ok(config) => config,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    Reply::ok(serde_json::json!({
+        "tokens": config.token_listing(limnium_core::now_ms()),
+    }))
+}
+
+/// Create or revoke a scoped share token in `<vault>/serve.json` (#250).
+#[allow(clippy::too_many_arguments)]
+fn handle_serve_token_update(
+    shared: &Arc<Mutex<Shared>>,
+    action: &str,
+    label: &str,
+    write: bool,
+    snapshots: &[u64],
+    path_prefix: Option<&str>,
+    expires_ms: Option<u64>,
+) -> Reply {
+    let vault_dir = {
+        let Ok(state) = shared.lock() else {
+            return Reply::err("daemon state poisoned");
+        };
+        state.vault_dir.clone()
+    };
+    let path = vault_dir.join(limnium_core::serve::SERVE_CONFIG_FILE);
+    let mut config = match limnium_core::serve::ServeConfig::load_file(&path) {
+        Ok(config) => config,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    let now = limnium_core::now_ms();
+    match action {
+        "add" => {
+            let scope = limnium_core::serve::TokenScope {
+                write,
+                snapshots: snapshots.to_vec(),
+                path_prefix: path_prefix.unwrap_or_default().to_string(),
+            };
+            let secret = match config.add_token(label, scope, expires_ms, now) {
+                Ok(secret) => secret,
+                Err(error) => return Reply::err(error.to_string()),
+            };
+            if let Err(error) = config.save_file(&path) {
+                return Reply::err(error.to_string());
+            }
+            Reply::ok(serde_json::json!({
+                "label": label,
+                "token": secret,
+                "config": path.to_string_lossy(),
+                "expires_ms": expires_ms,
+                "notice": "the token secret is shown once; store it now",
+            }))
+        }
+        "revoke" => {
+            if !config.revoke_token(label) {
+                return Reply::err(format!("no share token labelled `{label}`"));
+            }
+            if let Err(error) = config.save_file(&path) {
+                return Reply::err(error.to_string());
+            }
+            Reply::ok(serde_json::json!({
+                "revoked": label,
+                "config": path.to_string_lossy(),
+            }))
+        }
+        other => Reply::err(format!("unknown serve token action `{other}`")),
+    }
 }
 
 /// Apply a webhook config change, persist `daemon.json`, and return the

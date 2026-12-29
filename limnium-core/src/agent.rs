@@ -362,6 +362,7 @@ mod tests {
                 tls_key: None,
                 tls_client_ca: None,
                 require_client_cert: false,
+                tokens: BTreeMap::new(),
             },
         )
         .expect("serve");
