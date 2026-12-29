@@ -130,3 +130,10 @@ path = "fuzz_targets/restic_repo.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "borg_repo"
+path = "fuzz_targets/borg_repo.rs"
+test = false
+doc = false
+bench = false

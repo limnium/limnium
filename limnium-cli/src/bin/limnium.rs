@@ -1800,7 +1800,8 @@ enum Cmd {
         /// Text to match: case-insensitive substring; `*`/`?` globs for
         /// filenames/paths; literal substring for --metadata/--content.
         query: String,
-        /// Search one attached read-only snapshot (e.g. `restic:<id>`)
+        /// Search one attached read-only snapshot (e.g. `restic:<id>` or
+        /// `borg:<id-or-name>`)
         /// instead of the vault.
         #[arg(long, value_name = "SELECTOR")]
         snapshot: Option<String>,
@@ -1871,7 +1872,8 @@ enum Cmd {
     /// Restore a snapshot (or one subtree) into a destination.
     Restore {
         /// Snapshot sequence number (see `snapshots`) or an attached
-        /// read-only reference such as `restic:<snapshot-id>`.
+        /// read-only reference such as `restic:<snapshot-id>` or
+        /// `borg:<snapshot-id-or-name>`.
         #[arg(value_name = "SNAPSHOT")]
         seq: Option<String>,
         /// Select the manifest by name (with `--from`; wins over `seq`).
@@ -1925,7 +1927,8 @@ enum Cmd {
     /// List one level of a snapshot's tree (or a single file).
     Ls {
         /// Snapshot sequence number (see `snapshots`) or an attached
-        /// read-only reference such as `restic:<snapshot-id>`.
+        /// read-only reference such as `restic:<snapshot-id>` or
+        /// `borg:<snapshot-id-or-name>`.
         #[arg(value_name = "SNAPSHOT")]
         snapshot: String,
         /// Subdirectory or file path inside the snapshot.
@@ -1935,7 +1938,8 @@ enum Cmd {
     /// Write one file's bytes from a snapshot to stdout.
     Cat {
         /// Snapshot sequence number (see `snapshots`) or an attached
-        /// read-only reference such as `restic:<snapshot-id>`.
+        /// read-only reference such as `restic:<snapshot-id>` or
+        /// `borg:<snapshot-id-or-name>`.
         #[arg(value_name = "SNAPSHOT")]
         snapshot: String,
         /// File path inside the snapshot.
@@ -2673,6 +2677,36 @@ enum ImportAction {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Attach and/or import a Borg 1.x repository.
+    Borg {
+        /// Repository path (local directory).
+        #[arg(long)]
+        repo: String,
+        /// Password reference (`env:VAR`, `file:PATH`, or
+        /// `keychain:SERVICE/ACCOUNT`); never a raw password. Omit for
+        /// unencrypted (`none`) repositories.
+        #[arg(long = "password-ref")]
+        password_ref: Option<String>,
+        /// Explicit key file for `keyfile` / `keyfile-blake2` repositories
+        /// (default: discover via `BORG_KEYS_DIR` / `~/.config/borg/keys`).
+        #[arg(long = "key-file")]
+        key_file: Option<PathBuf>,
+        /// Register the repository as a read-only attachment.
+        #[arg(long)]
+        attach: bool,
+        /// Copy an archive's content into the vault as a tagged snapshot.
+        #[arg(long = "into-vault")]
+        into_vault: bool,
+        /// Archive name, ID, or unique hex prefix to import (default: latest).
+        #[arg(long)]
+        snapshot: Option<String>,
+        /// Snapshot tag for `--into-vault` (default: `borg`).
+        #[arg(long)]
+        tag: Option<String>,
+        /// Attachment name (default: `borg-<basename>`).
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// List attached read-only repositories.
     List,
     /// Detach an attached read-only repository (by name or repo path).
@@ -3212,6 +3246,10 @@ fn run_cli() -> ExitCode {
                 | Cmd::Setup { .. }
                 | Cmd::Alerts { .. }
                 | Cmd::Import { .. }
+                | Cmd::Find {
+                    snapshot: Some(_),
+                    ..
+                }
                 | Cmd::Restore { from: Some(_), .. }
         )
     {
@@ -3277,8 +3315,8 @@ struct AgentCliArgs {
 #[allow(clippy::too_many_lines)]
 fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult {
     if let Some(selector) = args.seq.as_deref() {
-        if let Some(restic_selector) = attached_restic_selector(selector) {
-            return restore_restic_cmd(vault_dir, restic_selector, args);
+        if attached_selector(selector).is_some() {
+            return restore_attached_cmd(vault_dir, selector, args);
         }
     }
     let parsed_seq: Option<u64> = args.seq.as_deref().map(parse_vault_seq).transpose()?;
@@ -6119,9 +6157,7 @@ fn run_cat(
             buffer
         }
     } else {
-        match open_attached_restic(vault_dir, snapshot)
-            .and_then(|(repo, snapshot_info)| repo.read_file(&snapshot_info.id, path))
-        {
+        match open_attached(vault_dir, snapshot).and_then(|attached| attached.read_file(path)) {
             Ok(bytes) => bytes,
             Err(e) => {
                 eprintln!("{}", error_line(&e.to_string()));
@@ -6143,14 +6179,14 @@ fn pit_direct_cmd(vault_dir: &Path, cmd: &Cmd, identity: Option<&Path>) -> Optio
         Cmd::Find {
             snapshot: Some(selector),
             ..
-        } if attached_restic_selector(selector).is_some() => {
-            Some(find_restic_cmd(vault_dir, cmd, selector))
+        } if attached_selector(selector).is_some() => {
+            Some(find_attached_cmd(vault_dir, cmd, selector))
         }
         Cmd::Find {
             snapshot: Some(selector),
             ..
         } => Some(Err(limnium_core::VaultError::InvalidInput(format!(
-            "find --snapshot expects an attached restic snapshot selector, got `{selector}`"
+            "find --snapshot expects an attached restic or borg snapshot selector, got `{selector}`"
         )))),
         Cmd::Find { .. } => {
             Some(find_query(cmd).and_then(|query| find_cmd(vault_dir, &query, identity)))
@@ -6183,21 +6219,113 @@ fn parse_vault_seq(text: &str) -> Result<u64, limnium_core::VaultError> {
     text.parse::<u64>().map_err(|_| {
         limnium_core::VaultError::InvalidInput(format!(
             "invalid snapshot selector `{text}` (expected a snapshot sequence number or \
-             restic:<snapshot-id>)"
+             restic:<snapshot-id> / borg:<snapshot-id>)"
         ))
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachedKind {
+    Restic,
+    Borg,
+}
+
+impl AttachedKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Restic => "restic",
+            Self::Borg => "borg",
+        }
+    }
+}
+
+enum AttachedSnapshot {
+    Restic(
+        limnium_core::restic::ResticRepo,
+        limnium_core::restic::ResticSnapshot,
+    ),
+    Borg(
+        limnium_core::borg::BorgRepo,
+        limnium_core::borg::BorgSnapshot,
+    ),
+}
+
+impl AttachedSnapshot {
+    fn kind(&self) -> AttachedKind {
+        match self {
+            Self::Restic(..) => AttachedKind::Restic,
+            Self::Borg(..) => AttachedKind::Borg,
+        }
+    }
+
+    fn ls_json(&self, path: Option<&str>) -> Result<serde_json::Value, limnium_core::VaultError> {
+        let (snapshot, entries) = match self {
+            Self::Restic(repo, snapshot) => (
+                format!("restic:{}", snapshot.id),
+                serde_json::to_value(repo.ls(&snapshot.id, path)?),
+            ),
+            Self::Borg(repo, snapshot) => (
+                format!("borg:{}", snapshot.id),
+                serde_json::to_value(repo.ls(&snapshot.id, path)?),
+            ),
+        };
+        let entries =
+            entries.map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+        serde_json::to_value(serde_json::json!({
+            "snapshot": snapshot,
+            "path": path.unwrap_or(""),
+            "entries": entries,
+        }))
+        .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
+    }
+
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, limnium_core::VaultError> {
+        match self {
+            Self::Restic(repo, snapshot) => repo.read_file(&snapshot.id, path),
+            Self::Borg(repo, snapshot) => repo.read_file(&snapshot.id, path),
+        }
+    }
+
+    fn restore(
+        &self,
+        path: Option<&str>,
+        to: &Path,
+        overwrite: bool,
+    ) -> Result<serde_json::Value, limnium_core::VaultError> {
+        let report = match self {
+            Self::Restic(repo, snapshot) => {
+                serde_json::to_value(repo.restore(&snapshot.id, path, to, overwrite)?)
+            }
+            Self::Borg(repo, snapshot) => {
+                serde_json::to_value(repo.restore(&snapshot.id, path, to, overwrite)?)
+            }
+        }
+        .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+        let mut value = report;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "projected_cost".to_string(),
+                serde_json::json!({"total_usd": 0.0}),
+            );
+            object.insert(self.kind().label().to_string(), serde_json::json!(true));
+        }
+        Ok(value)
+    }
+}
+
 /// Non-numeric selectors that refer to attached read-only repositories
-/// (`restic:<id>` or a bare 4-64 hex snapshot id).
-fn attached_restic_selector(text: &str) -> Option<&str> {
+/// (`restic:<id>`, `borg:<id>`, or a bare 4-64 hex snapshot id).
+fn attached_selector(text: &str) -> Option<(Option<AttachedKind>, &str)> {
     if let Some(rest) = text.strip_prefix("restic:") {
-        return Some(rest);
+        return Some((Some(AttachedKind::Restic), rest));
+    }
+    if let Some(rest) = text.strip_prefix("borg:") {
+        return Some((Some(AttachedKind::Borg), rest));
     }
     let looks_like_hex =
         (4..=64).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_hexdigit());
     if looks_like_hex && text.parse::<u64>().is_err() {
-        Some(text)
+        Some((None, text))
     } else {
         None
     }
@@ -6271,6 +6399,137 @@ fn open_attached_restic(
     }
 }
 
+fn open_attached_borg(
+    vault_dir: &Path,
+    selector: &str,
+) -> Result<
+    (
+        limnium_core::borg::BorgRepo,
+        limnium_core::borg::BorgSnapshot,
+    ),
+    limnium_core::VaultError,
+> {
+    use limnium_core::attachments::{AttachmentStore, ATTACHMENT_KIND_BORG};
+    let store = AttachmentStore::load(vault_dir)?;
+    let attachments = store.of_kind(ATTACHMENT_KIND_BORG);
+    if attachments.is_empty() {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "no attached borg repository; run `limnium import borg --repo <path> \
+             [--password-ref env:VAR] --attach`"
+                .to_string(),
+        ));
+    }
+    let mut matches = Vec::new();
+    let mut errors = Vec::new();
+    for attachment in attachments {
+        let secret = if attachment.password_ref.trim().is_empty() {
+            None
+        } else {
+            match limnium_core::credentials::resolve_reference(&attachment.password_ref) {
+                Ok(secret) => Some(secret),
+                Err(error) => {
+                    errors.push(format!("{}: {error}", attachment.name));
+                    continue;
+                }
+            }
+        };
+        let password = secret.as_ref().map_or("", |value| value.expose());
+        let key_file = attachment.key_file.as_deref().map(Path::new);
+        let repo = match limnium_core::borg::BorgRepo::open(
+            Path::new(&attachment.repo),
+            password,
+            key_file,
+        ) {
+            Ok(repo) => repo,
+            Err(error) => {
+                errors.push(format!("{}: {error}", attachment.name));
+                continue;
+            }
+        };
+        match repo.find_snapshot(selector) {
+            Ok(snapshot) => matches.push((repo, snapshot)),
+            Err(limnium_core::VaultError::InvalidInput(message))
+                if message.contains("not found") => {}
+            Err(error) => errors.push(format!("{}: {error}", attachment.name)),
+        }
+    }
+    match matches.len() {
+        1 => Ok(matches.pop().expect("one match")),
+        0 => {
+            if errors.is_empty() {
+                Err(limnium_core::VaultError::InvalidInput(format!(
+                    "borg snapshot `{selector}` not found in attached repositories"
+                )))
+            } else {
+                Err(limnium_core::VaultError::InvalidInput(format!(
+                    "borg snapshot `{selector}` not found ({}); attached errors: {}",
+                    "no attached repository matched",
+                    errors.join("; ")
+                )))
+            }
+        }
+        count => Err(limnium_core::VaultError::InvalidInput(format!(
+            "borg snapshot `{selector}` is ambiguous across {count} attached repositories"
+        ))),
+    }
+}
+
+fn open_attached(
+    vault_dir: &Path,
+    text: &str,
+) -> Result<AttachedSnapshot, limnium_core::VaultError> {
+    use limnium_core::attachments::{
+        AttachmentStore, ATTACHMENT_KIND_BORG, ATTACHMENT_KIND_RESTIC,
+    };
+    let Some((kind, selector)) = attached_selector(text) else {
+        return Err(limnium_core::VaultError::InvalidInput(format!(
+            "invalid attached snapshot selector `{text}`"
+        )));
+    };
+    match kind {
+        Some(AttachedKind::Restic) => open_attached_restic(vault_dir, selector)
+            .map(|(repo, snapshot)| AttachedSnapshot::Restic(repo, snapshot)),
+        Some(AttachedKind::Borg) => open_attached_borg(vault_dir, selector)
+            .map(|(repo, snapshot)| AttachedSnapshot::Borg(repo, snapshot)),
+        None => {
+            let store = AttachmentStore::load(vault_dir)?;
+            let has_restic = !store.of_kind(ATTACHMENT_KIND_RESTIC).is_empty();
+            let has_borg = !store.of_kind(ATTACHMENT_KIND_BORG).is_empty();
+            match (has_restic, has_borg) {
+                (false, false) => Err(limnium_core::VaultError::InvalidInput(
+                    "no attached repositories; run `limnium import restic|borg --repo <path> ... --attach`"
+                        .to_string(),
+                )),
+                (true, false) => open_attached_restic(vault_dir, selector)
+                    .map(|(repo, snapshot)| AttachedSnapshot::Restic(repo, snapshot)),
+                (false, true) => open_attached_borg(vault_dir, selector)
+                    .map(|(repo, snapshot)| AttachedSnapshot::Borg(repo, snapshot)),
+                (true, true) => {
+                    let restic = open_attached_restic(vault_dir, selector);
+                    let borg = open_attached_borg(vault_dir, selector);
+                    match (restic, borg) {
+                        (Ok(_), Ok(_)) => Err(limnium_core::VaultError::InvalidInput(format!(
+                            "snapshot prefix `{selector}` is ambiguous across attached restic and borg repositories"
+                        ))),
+                        (Ok((repo, snapshot)), Err(_)) => {
+                            Ok(AttachedSnapshot::Restic(repo, snapshot))
+                        }
+                        (Err(_), Ok((repo, snapshot))) => {
+                            Ok(AttachedSnapshot::Borg(repo, snapshot))
+                        }
+                        (Err(restic_error), Err(borg_error)) => {
+                            Err(limnium_core::VaultError::InvalidInput(format!(
+                                "snapshot `{selector}` not found in attached repositories \
+                                 (restic: {restic_error}; borg: {borg_error})"
+                            )))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn ls_selector_cmd(
     vault_dir: &Path,
     snapshot: &str,
@@ -6280,24 +6539,18 @@ fn ls_selector_cmd(
     if let Ok(seq) = snapshot.parse::<u64>() {
         return ls_cmd(vault_dir, seq, path, identity);
     }
-    let (repo, snapshot_info) = open_attached_restic(vault_dir, snapshot)?;
-    let entries = repo.ls(&snapshot_info.id, path)?;
-    serde_json::to_value(serde_json::json!({
-        "snapshot": format!("restic:{}", snapshot_info.id),
-        "path": path.unwrap_or(""),
-        "entries": entries,
-    }))
-    .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
+    let attached = open_attached(vault_dir, snapshot)?;
+    attached.ls_json(path)
 }
 
-fn restore_restic_cmd(vault_dir: &Path, selector: &str, args: &RestoreCliArgs) -> CmdResult {
+fn restore_attached_cmd(vault_dir: &Path, selector: &str, args: &RestoreCliArgs) -> CmdResult {
     if args.from.is_some()
         || args.token.is_some()
         || !args.tls.is_empty()
         || args.max_retrieval_tier.is_some()
     {
         return Err(limnium_core::VaultError::InvalidInput(
-            "--from/--token/TLS/--max-retrieval-tier do not apply to attached restic snapshots"
+            "--from/--token/TLS/--max-retrieval-tier do not apply to attached read-only snapshots"
                 .to_string(),
         ));
     }
@@ -6313,29 +6566,15 @@ fn restore_restic_cmd(vault_dir: &Path, selector: &str, args: &RestoreCliArgs) -
     }
     if args.fidelity.is_some() {
         return Err(limnium_core::VaultError::InvalidInput(
-            "--fidelity is not supported for attached restic snapshots".to_string(),
+            "--fidelity is not supported for attached read-only snapshots".to_string(),
         ));
     }
-    let (repo, snapshot_info) = open_attached_restic(vault_dir, selector)?;
-    let report = repo.restore(
-        &snapshot_info.id,
-        args.path.as_deref(),
-        &args.to,
-        args.overwrite,
-    )?;
-    let mut value = serde_json::to_value(&report)
-        .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
-    if let Some(object) = value.as_object_mut() {
-        object.insert(
-            "projected_cost".to_string(),
-            serde_json::json!({"total_usd": 0.0}),
-        );
-        object.insert("restic".to_string(), serde_json::json!(true));
-    }
-    Ok(value)
+    let attached = open_attached(vault_dir, selector)?;
+    attached.restore(args.path.as_deref(), &args.to, args.overwrite)
 }
 
-fn find_restic_cmd(vault_dir: &Path, cmd: &Cmd, selector: &str) -> CmdResult {
+#[allow(clippy::too_many_lines)]
+fn find_attached_cmd(vault_dir: &Path, cmd: &Cmd, selector: &str) -> CmdResult {
     let query = find_query(cmd)?;
     if query.seq_from.is_some()
         || query.seq_to.is_some()
@@ -6343,37 +6582,59 @@ fn find_restic_cmd(vault_dir: &Path, cmd: &Cmd, selector: &str) -> CmdResult {
         || query.until_ms.is_some()
     {
         return Err(limnium_core::VaultError::InvalidInput(
-            "--from/--to/--since/--until are not supported for attached restic snapshots"
+            "--from/--to/--since/--until are not supported for attached read-only snapshots"
                 .to_string(),
         ));
     }
-    let (repo, snapshot_info) = open_attached_restic(vault_dir, selector)?;
+    let attached = open_attached(vault_dir, selector)?;
     let kind = query.kind.map(|kind| match kind {
         limnium_core::search::SearchKind::File => "file".to_string(),
         limnium_core::search::SearchKind::Dir => "dir".to_string(),
     });
-    let report = repo.find(
-        &snapshot_info.id,
-        &limnium_core::restic::ResticFindQuery {
-            query: query.query,
-            tag: query.tag,
-            source: query.source,
-            path: query.path,
-            extension: query.extension,
-            kind,
-            min_size: query.min_size,
-            max_size: query.max_size,
-            exclude: query.exclude,
-            metadata: query.metadata,
-            content: query.content,
-            include_secrets: query.include_secrets,
-            limit: query.limit,
-            content_max_file_bytes: query.content_max_file_bytes,
-            content_budget_bytes: query.content_budget_bytes,
-        },
-    )?;
-    serde_json::to_value(report)
-        .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
+    let report = match &attached {
+        AttachedSnapshot::Restic(repo, snapshot) => serde_json::to_value(repo.find(
+            &snapshot.id,
+            &limnium_core::restic::ResticFindQuery {
+                query: query.query.clone(),
+                tag: query.tag.clone(),
+                source: query.source.clone(),
+                path: query.path.clone(),
+                extension: query.extension.clone(),
+                kind,
+                min_size: query.min_size,
+                max_size: query.max_size,
+                exclude: query.exclude.clone(),
+                metadata: query.metadata,
+                content: query.content,
+                include_secrets: query.include_secrets,
+                limit: query.limit,
+                content_max_file_bytes: query.content_max_file_bytes,
+                content_budget_bytes: query.content_budget_bytes,
+            },
+        )?),
+        AttachedSnapshot::Borg(repo, snapshot) => serde_json::to_value(repo.find(
+            &snapshot.id,
+            &limnium_core::borg::BorgFindQuery {
+                query: query.query,
+                tag: query.tag,
+                source: query.source,
+                path: query.path,
+                extension: query.extension,
+                kind,
+                min_size: query.min_size,
+                max_size: query.max_size,
+                exclude: query.exclude,
+                metadata: query.metadata,
+                content: query.content,
+                include_secrets: query.include_secrets,
+                limit: query.limit,
+                content_max_file_bytes: query.content_max_file_bytes,
+                content_budget_bytes: query.content_budget_bytes,
+            },
+        )?),
+    }
+    .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+    Ok(report)
 }
 
 struct StagingGuard(PathBuf);
@@ -6391,7 +6652,9 @@ fn import_cmd(
     json: bool,
     action: ImportAction,
 ) -> CmdResult {
-    use limnium_core::attachments::{Attachment, AttachmentStore, ATTACHMENT_KIND_RESTIC};
+    use limnium_core::attachments::{
+        Attachment, AttachmentStore, ATTACHMENT_KIND_BORG, ATTACHMENT_KIND_RESTIC,
+    };
     match action {
         ImportAction::List => {
             let store = AttachmentStore::load(vault_dir)?;
@@ -6470,6 +6733,7 @@ fn import_cmd(
                     name: name.unwrap_or(default_name),
                     repo: repo_path.display().to_string(),
                     password_ref: password_ref.clone(),
+                    key_file: None,
                     added_ms: Some(limnium_core::now_ms()),
                 };
                 store.attach(attachment.clone())?;
@@ -6510,6 +6774,147 @@ fn import_cmd(
                         .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
                     if let Some(object) = value.as_object_mut() {
                         object.insert("restic_snapshot".to_string(), serde_json::json!(target.id));
+                        object.insert(
+                            "projected_cost".to_string(),
+                            serde_json::json!({"total_usd": 0.0}),
+                        );
+                    }
+                    Ok(value)
+                })?;
+                output["imported"] = imported;
+            }
+            Ok(output)
+        }
+        ImportAction::Borg {
+            repo,
+            password_ref,
+            key_file,
+            attach,
+            into_vault,
+            snapshot,
+            tag,
+            name,
+        } => {
+            let resolved_secret = match password_ref.as_deref() {
+                Some(reference) => {
+                    limnium_core::credentials::CredentialRef::parse(reference).map_err(
+                        |error| {
+                            limnium_core::VaultError::InvalidInput(format!(
+                                "--password-ref: {error}"
+                            ))
+                        },
+                    )?;
+                    Some(
+                        limnium_core::credentials::resolve_reference(reference).map_err(
+                            |error| {
+                                limnium_core::VaultError::InvalidInput(format!(
+                                    "cannot resolve password reference {reference}: {error}"
+                                ))
+                            },
+                        )?,
+                    )
+                }
+                None => None,
+            };
+            let password = resolved_secret
+                .as_ref()
+                .map_or("", |secret| secret.expose());
+            let repo_path = std::fs::canonicalize(&repo).map_err(|error| {
+                limnium_core::VaultError::InvalidInput(format!("borg repository `{repo}`: {error}"))
+            })?;
+            let key_file_path = match key_file {
+                Some(path) => Some(std::fs::canonicalize(&path).map_err(|error| {
+                    limnium_core::VaultError::InvalidInput(format!(
+                        "borg key file `{}`: {error}",
+                        path.display()
+                    ))
+                })?),
+                None => None,
+            };
+            let borg =
+                limnium_core::borg::BorgRepo::open(&repo_path, password, key_file_path.as_deref())?;
+            let snapshots = borg.snapshots()?;
+            let mut output = serde_json::json!({
+                "kind": ATTACHMENT_KIND_BORG,
+                "repo": repo_path.display().to_string(),
+                "repository_id": borg.repository_id(),
+                "snapshots": snapshots,
+            });
+            let target_snapshot = if into_vault {
+                Some(match snapshot.as_deref() {
+                    Some(selector) => borg.find_snapshot(selector)?,
+                    None => snapshots.last().cloned().ok_or_else(|| {
+                        limnium_core::VaultError::InvalidInput(
+                            "borg repository has no snapshots to import".to_string(),
+                        )
+                    })?,
+                })
+            } else {
+                None
+            };
+            if attach {
+                if !vault_dir.is_dir() {
+                    return Err(limnium_core::VaultError::InvalidInput(format!(
+                        "vault directory {} does not exist (run `limnium init`)",
+                        vault_dir.display()
+                    )));
+                }
+                let mut store = AttachmentStore::load(vault_dir)?;
+                let default_name = format!(
+                    "borg-{}",
+                    repo_path.file_name().map_or_else(
+                        || "repo".to_string(),
+                        |value| value.to_string_lossy().into_owned(),
+                    )
+                );
+                let attachment = Attachment {
+                    kind: ATTACHMENT_KIND_BORG.to_string(),
+                    name: name.unwrap_or(default_name),
+                    repo: repo_path.display().to_string(),
+                    password_ref: password_ref.clone().unwrap_or_default(),
+                    key_file: key_file_path
+                        .as_ref()
+                        .map(|path| path.display().to_string()),
+                    added_ms: Some(limnium_core::now_ms()),
+                };
+                store.attach(attachment.clone())?;
+                store.save(vault_dir)?;
+                output["attachment"] = serde_json::to_value(&attachment)
+                    .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+            }
+            if let Some(target) = target_snapshot {
+                let staging = std::env::temp_dir().join(format!(
+                    "limnium-import-borg-{}-{}",
+                    std::process::id(),
+                    limnium_core::now_ms()
+                ));
+                let _ = std::fs::remove_dir_all(&staging);
+                let _guard = StagingGuard(staging.clone());
+                borg.restore(&target.id, None, &staging, true)?;
+                let tag = tag.unwrap_or_else(|| "borg".to_string());
+                let imported = with_vault(vault_dir, |vault| -> CmdResult {
+                    unlock_vault(vault, identity)?;
+                    let opts = SnapshotOptions::default();
+                    let mut on_progress = |progress: limnium_core::SnapshotProgress| {
+                        if !json
+                            && progress.files_total > 0
+                            && (progress.files_done == 0
+                                || progress.files_done == progress.files_total
+                                || progress.files_done % 50 == 0)
+                        {
+                            eprintln!(
+                                "import: {}/{} files",
+                                progress.files_done, progress.files_total
+                            );
+                        }
+                        true
+                    };
+                    let entry =
+                        vault.snapshot_with_progress(&staging, &tag, &opts, &mut on_progress)?;
+                    let mut value = serde_json::to_value(&entry)
+                        .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("borg_snapshot".to_string(), serde_json::json!(target.id));
                         object.insert(
                             "projected_cost".to_string(),
                             serde_json::json!({"total_usd": 0.0}),
@@ -11139,9 +11544,10 @@ fn print_setup(value: &serde_json::Value) {
 }
 
 fn print_import(value: &serde_json::Value) {
+    let kind = value["kind"].as_str().unwrap_or("restic");
     if let Some(list) = value["snapshots"].as_array() {
         println!(
-            "restic repository {} ({} snapshot(s))",
+            "{kind} repository {} ({} snapshot(s))",
             value["repository_id"].as_str().unwrap_or("?"),
             list.len()
         );
@@ -11155,6 +11561,8 @@ fn print_import(value: &serde_json::Value) {
                         .collect::<Vec<_>>()
                         .join(",")
                 })
+                .filter(|tags| !tags.is_empty())
+                .or_else(|| snapshot["name"].as_str().map(str::to_string))
                 .unwrap_or_default();
             println!(
                 "  {}  {}  {}  {}",
@@ -11173,12 +11581,13 @@ fn print_import(value: &serde_json::Value) {
         );
     }
     if let Some(imported) = value.get("imported") {
+        let snapshot_id = imported["restic_snapshot"]
+            .as_str()
+            .or_else(|| imported["borg_snapshot"].as_str())
+            .unwrap_or("?");
         println!(
-            "imported restic snapshot {} as vault snapshot #{} ({} files, {} new drops)",
-            imported["restic_snapshot"].as_str().unwrap_or("?"),
-            imported["seq"],
-            imported["regular_files"],
-            imported["new_drops"]
+            "imported {kind} snapshot {snapshot_id} as vault snapshot #{} ({} files, {} new drops)",
+            imported["seq"], imported["regular_files"], imported["new_drops"]
         );
     }
     if let Some(detached) = value.get("detached") {

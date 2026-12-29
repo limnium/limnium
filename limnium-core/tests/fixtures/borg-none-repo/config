@@ -1,0 +1,9 @@
+[repository]
+version = 1
+segments_per_dir = 1000
+max_segment_size = 524288000
+append_only = 0
+storage_quota = 0
+additional_free_space = 0
+id = 996e17ec1f58632d6d024adb7b248b0b435415e23bbbe0998eb6609257f7aae8
+
