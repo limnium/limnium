@@ -961,11 +961,13 @@ fn init_script(seq: u64) -> String {
     format!(
         r#"#!/bin/busybox sh
 # Limnium restore export boot initramfs (#207).
+echo "limnium: init starting"
 /bin/busybox --install -s
 /bin/busybox mkdir -p /proc /sys /dev /mnt
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null
+CMDLINE=$(/bin/busybox cat /proc/cmdline 2>/dev/null)
 if [ -f /modules.order ]; then
   while IFS= read -r m; do /bin/busybox insmod "$m" 2>/dev/null; done < /modules.order
 fi
@@ -976,10 +978,14 @@ for d in /dev/vda1 /dev/sda1 /dev/disk/by-partlabel/limnium-root; do
 done
 if [ -z "$ROOT" ] || ! /bin/busybox mount -t erofs -o ro "$ROOT" /mnt 2>/dev/null; then
   echo "limnium: cannot mount the restored root partition (erofs needs kernel support)"
+  echo "limnium: block devices: $(/bin/busybox ls /dev/vd* /dev/sd* 2>&1)"
+  echo "limnium: loaded modules: $(/bin/busybox cut -d' ' -f1 /proc/modules 2>&1)"
+  case "$CMDLINE" in
+    *limnium.selftest*) echo "LIMNIUM_SELFTEST_FAILED"; /bin/busybox poweroff -f ;;
+  esac
   exec /bin/busybox sh
 fi
 echo "limnium: restored snapshot {seq} mounted at /mnt on $ROOT (read-only erofs)"
-CMDLINE=$(/bin/busybox cat /proc/cmdline 2>/dev/null)
 case "$CMDLINE" in
   *limnium.selftest*)
     echo "LIMNIUM_SELFTEST_BEGIN"
@@ -1243,5 +1249,63 @@ mod tests {
         let text = String::from_utf8_lossy(&archive);
         assert!(text.contains("init\0"));
         assert!(text.contains("TRAILER!!!\0"));
+    }
+
+    #[test]
+    fn boot_initramfs_is_gzip_newc_with_init_script_and_busybox() {
+        use std::io::Read as _;
+        let dir = std::env::temp_dir().join(format!("limnium-vm-initramfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let busybox = dir.join("busybox");
+        std::fs::write(&busybox, b"FAKE-BUSYBOX").expect("busybox");
+        let archive_path = dir.join("initramfs.cpio.gz");
+        let written = write_boot_initramfs(&archive_path, &busybox, 7).expect("initramfs");
+        let bytes = std::fs::read(&archive_path).expect("read initramfs");
+        assert_eq!(written as usize, bytes.len());
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b], "gzip magic");
+        assert_eq!(&bytes[4..8], &[0, 0, 0, 0], "gzip mtime pinned to 0");
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_end(&mut decoded)
+            .expect("gunzip initramfs");
+
+        let mut entries: BTreeMap<String, (u32, Vec<u8>)> = BTreeMap::new();
+        let mut offset = 0usize;
+        loop {
+            assert!(offset + 110 <= decoded.len(), "truncated newc header");
+            assert_eq!(&decoded[offset..offset + 6], b"070701", "newc magic");
+            let field = |start: usize| -> usize {
+                let text = std::str::from_utf8(&decoded[offset + start..offset + start + 8])
+                    .expect("header field utf8");
+                usize::from_str_radix(text, 16).expect("header field hex")
+            };
+            let mode = field(14) as u32;
+            let filesize = field(54);
+            let namesize = field(94);
+            let name_end = offset + 110 + namesize - 1;
+            let name = String::from_utf8_lossy(&decoded[offset + 110..name_end]).to_string();
+            let data_start = (offset + 110 + namesize + 3) & !3;
+            let data_end = data_start + filesize;
+            if name == "TRAILER!!!" {
+                break;
+            }
+            entries.insert(name, (mode, decoded[data_start..data_end].to_vec()));
+            offset = (data_end + 3) & !3;
+        }
+        assert_eq!(
+            entries.get("bin/busybox"),
+            Some(&(0o100_755u32, b"FAKE-BUSYBOX".to_vec()))
+        );
+        let (mode, script) = entries.get("init").expect("init entry");
+        assert_eq!(*mode, 0o100_755);
+        let script = String::from_utf8(script.clone()).expect("init script utf8");
+        assert!(script.starts_with("#!/bin/busybox sh\n"));
+        assert!(script.contains("limnium: restored snapshot 7 mounted at /mnt"));
+        assert!(script.contains("LIMNIUM_SELFTEST_OK"));
+        for dir_name in ["bin", "dev", "mnt", "proc", "sys", "tmp"] {
+            assert!(entries.contains_key(dir_name), "missing dir {dir_name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

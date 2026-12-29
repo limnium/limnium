@@ -419,7 +419,7 @@ mod boot {
             .arg(initramfs)
             .args([
                 "-append",
-                "console=ttyS0 panic=-1 limnium.selftest=1",
+                "console=ttyS0 panic=5 limnium.selftest=1",
                 "-drive",
             ])
             .arg(format!(
@@ -461,7 +461,22 @@ mod boot {
             if Instant::now() > deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("qemu boot timed out after 180s");
+                let out = out_reader.join().expect("stdout reader");
+                let err = err_reader.join().expect("stderr reader");
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out),
+                    String::from_utf8_lossy(&err)
+                );
+                let tail: String = text
+                    .chars()
+                    .rev()
+                    .take(8000)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                panic!("qemu boot timed out after 180s:\n{tail}");
             }
             std::thread::sleep(Duration::from_millis(200));
         }
