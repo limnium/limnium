@@ -95,7 +95,6 @@ fn snapshot_records_session_policy_and_fallbacks() {
 #[cfg(target_os = "linux")]
 mod linux_btrfs {
     use std::fs::File;
-    use std::io::Write;
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
@@ -208,22 +207,25 @@ mod linux_btrfs {
         );
         // Hold an exclusive transaction with an uncommitted row while
         // the snapshot is taken: the snapshot must capture the committed
-        // state only and pass SQLite integrity_check.
+        // state only and pass SQLite integrity_check. The transaction
+        // runs from `-cmd` (executed at startup); the open stdin pipe
+        // keeps sqlite3 alive with the transaction pending. The
+        // busy_timeout lets BEGIN EXCLUSIVE wait out a transient probe
+        // connection instead of failing with SQLITE_BUSY.
         let mut holder = Command::new("sqlite3")
+            .arg("-cmd")
+            .arg(
+                "PRAGMA busy_timeout=10000; \
+                 BEGIN EXCLUSIVE; INSERT INTO t VALUES('uncommitted');",
+            )
             .arg(db.to_str().expect("utf8"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn sqlite3 holder");
-        {
-            let stdin = holder.stdin.as_mut().expect("stdin");
-            stdin
-                .write_all(b"BEGIN EXCLUSIVE;\nINSERT INTO t VALUES('uncommitted');\n")
-                .expect("write transaction");
-            stdin.flush().expect("flush");
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
         loop {
             let probe = run(
                 "sqlite3",
@@ -232,10 +234,24 @@ mod linux_btrfs {
             if !probe.status.success() {
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "sqlite3 exclusive transaction never took effect"
-            );
+            if Instant::now() >= deadline {
+                let status = holder.try_wait().ok().flatten().map(|s| s.to_string());
+                let _ = holder.kill();
+                let _ = holder.wait();
+                let mut holder_stderr = String::new();
+                if let Some(mut stderr) = holder.stderr.take() {
+                    use std::io::Read as _;
+                    let _ = stderr.read_to_string(&mut holder_stderr);
+                }
+                panic!(
+                    "sqlite3 exclusive transaction never took effect after {:?}: \
+                     holder_exit={status:?} holder_stderr={holder_stderr:?} \
+                     probe_stdout={:?} probe_stderr={:?}",
+                    started.elapsed(),
+                    String::from_utf8_lossy(&probe.stdout),
+                    String::from_utf8_lossy(&probe.stderr),
+                );
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
 

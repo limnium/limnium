@@ -270,13 +270,15 @@ fn docker_volume_export_validation_and_text_output() {
             "restore",
             "1",
             "--export",
-            "qcow2",
+            "vmdk",
             "--to",
             work.join("out").to_str().expect("utf8"),
         ],
         &vault,
     );
     assert!(unknown.contains("unknown --export"), "{unknown}");
+    assert!(unknown.contains("docker-volume"), "{unknown}");
+    assert!(unknown.contains("qcow2"), "{unknown}");
 
     // --path is not supported with --export.
     let with_path = run_fail(
