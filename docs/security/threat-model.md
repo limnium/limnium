@@ -847,32 +847,48 @@ trust boundary — the vault stays the durable copy.
   locked file and asserts the restored bytes and `vss: true`.
 ### Foreign repository parsers (#205)
 
-Attaching or importing existing backup repositories (starting with restic
-in phase 1) feeds untrusted bytes into Limnium: a repository may be
+Attaching or importing existing backup repositories (restic phase 1 and
+Borg 1.x phase 2) feeds untrusted bytes into Limnium: a repository may be
 corrupt, tampered with, or deliberately crafted.
 
-- **Authenticated reads.** Restic pack blobs are verified with
+- **Authenticated reads (restic).** Pack blobs are verified with
   Poly1305-AES (ciphertext MAC) before AES-256-CTR decryption, then the
   decrypted/uncompressed plaintext SHA-256 is compared with the blob ID;
   unpacked files (`config`, snapshots, indexes) are checked against the
   SHA-256 of their ciphertext file name and their own Poly1305-AES MAC;
   key files must authenticate under the scrypt-derived user key before
   the master key is accepted.
+- **Authenticated reads (Borg 1.x).** Segment entries are CRC32-checked
+  when fetched; encrypted object envelopes are authenticated with
+  HMAC-SHA256 or BLAKE2b-256 (over IV + ciphertext) before AES-256-CTR
+  decryption, and every decrypted/uncompressed object is checked against
+  its keyed HMAC-SHA256/BLAKE2b-256 ID hash (SHA-256 for `none`).
+  Manifest and archive metadata TAMs (`HKDF_HMAC_SHA512`) are verified
+  whenever present and required for key-protected repositories; key files
+  and repokeys must authenticate under the PBKDF2-HMAC-SHA256 user key
+  and match the repository ID before key material is accepted.
 - **Bounded parsers.** Key/index/snapshot/tree/data-blob sizes, tree
   depth, total node count, content-search prefix size/budget, and scrypt
-  parameters are bounded before allocation or derivation. Restored node
-  names containing `/`, `\`, NUL, `.` or `..` are rejected, so an
-  untrusted tree cannot escape the restore destination.
+  parameters are bounded before allocation or derivation. For Borg:
+  segment/entry/object sizes (20 MiB object cap), msgpack depth, node
+  and container counts, archive/item stream and item counts,
+  decompressed chunk output (20 MiB, covering lz4/zlib/xz/zstd/obfuscate
+  nesting), PBKDF2 iterations, and key-file sizes are bounded. Restored
+  node names and item paths containing `/`, `\`, NUL, `.` or `..` (and
+  absolute Borg paths) are rejected, so an untrusted repository cannot
+  escape the restore destination, and restored outputs never follow
+  pre-existing symlinks.
 - **Secrets.** Attachments store only credential references
   (`env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT`) in
   `<vault>/attachments.json` (mode `0600`); resolved passwords are held
-  only in memory for the operation and never logged or persisted.
-- **No third-party code execution.** The reader is pure Rust (no
-  `restic`/`borg` subprocess) and opens repositories read-only; it never
-  writes to or locks the foreign repository.
+  only in memory for the operation and never logged or persisted. Borg
+  key-file attachments store only the key-file path.
+- **No third-party code execution.** The readers are pure Rust (no
+  `restic`/`borg` subprocess) and open repositories read-only; they never
+  write to or lock the foreign repository.
 - **Fuzzing.** The same parser entry points are exercised by the
-  `restic_repo` fuzz target through
-  `limnium_core::untrusted::restic_untrusted_parsers`.
+  `restic_repo` and `borg_repo` fuzz targets through
+  `limnium_core::untrusted::{restic,borg}_untrusted_parsers`.
 
 ## 10. Known gaps summary
 

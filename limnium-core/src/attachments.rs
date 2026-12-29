@@ -1,6 +1,6 @@
 //! Attached read-only foreign backup repositories (#205).
 //!
-//! `limnium import restic --repo <path> --password-ref env:VAR --attach`
+//! `limnium import restic|borg --repo <path> --password-ref env:VAR --attach`
 //! records the repository location and the *reference* to its password in
 //! `<vault>/attachments.json`; the secret value itself is never written.
 //! Later `limnium ls`, `find`, `cat`, and `restore` resolve attached
@@ -17,11 +17,13 @@ pub const ATTACHMENTS_FILE: &str = "attachments.json";
 
 /// Attachment kind for restic repositories (#205 phase 1).
 pub const ATTACHMENT_KIND_RESTIC: &str = "restic";
+/// Attachment kind for Borg 1.x repositories (#205 phase 2).
+pub const ATTACHMENT_KIND_BORG: &str = "borg";
 
 /// One attached read-only foreign repository.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
-    /// Repository format: `restic` (borg and time-machine follow later).
+    /// Repository format: `restic` or `borg` (time-machine follows later).
     pub kind: String,
     /// Unique attachment name used by `import detach`.
     pub name: String,
@@ -29,9 +31,14 @@ pub struct Attachment {
     pub repo: String,
     /// Credential reference holding the repository password
     /// (`env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT`); never the
-    /// secret value.
-    #[serde(rename = "password_ref")]
+    /// secret value. Empty for unencrypted Borg repositories.
+    #[serde(rename = "password_ref", default, skip_serializing_if = "String::is_empty")]
     pub password_ref: String,
+    /// Optional explicit Borg key-file path for `keyfile` /
+    /// `keyfile-blake2` repositories (default: discover via
+    /// `BORG_KEYS_DIR` / key-file scan).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<String>,
     /// When the attachment was recorded (unix ms), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_ms: Option<u64>,
@@ -127,7 +134,9 @@ impl AttachmentStore {
                 "attachment repo must not be empty".to_string(),
             ));
         }
-        if attachment.password_ref.trim().is_empty() {
+        if attachment.password_ref.trim().is_empty()
+            && attachment.kind != ATTACHMENT_KIND_BORG
+        {
             return Err(VaultError::InvalidInput(
                 "attachment password reference must not be empty".to_string(),
             ));
@@ -207,6 +216,7 @@ mod tests {
                 name: "old-restic".to_string(),
                 repo: "/backups/restic".to_string(),
                 password_ref: "env:RESTIC_PASSWORD".to_string(),
+                key_file: None,
                 added_ms: Some(42),
             })
             .expect("attach");
@@ -226,6 +236,7 @@ mod tests {
             name: "old".to_string(),
             repo: "/backups/restic".to_string(),
             password_ref: "env:PASS".to_string(),
+            key_file: None,
             added_ms: None,
         };
         store.attach(base.clone()).expect("attach base");
@@ -263,10 +274,32 @@ mod tests {
                 name: " ".to_string(),
                 repo: "/x".to_string(),
                 password_ref: "env:X".to_string(),
+                key_file: None,
                 added_ms: None,
             })
             .is_err());
         let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn borg_attachment_allows_blank_password_and_key_file() {
+        let mut store = AttachmentStore::default();
+        store
+            .attach(Attachment {
+                kind: ATTACHMENT_KIND_BORG.to_string(),
+                name: "old-borg".to_string(),
+                repo: "/backups/borg".to_string(),
+                password_ref: String::new(),
+                key_file: Some("/backups/borg.key".to_string()),
+                added_ms: None,
+            })
+            .expect("attach blank-password borg repo");
+        assert_eq!(store.of_kind(ATTACHMENT_KIND_BORG).len(), 1);
+        let encoded = serde_json::to_string(&store).expect("encode");
+        assert!(!encoded.contains("password_ref"), "{encoded}");
+        assert!(encoded.contains("borg.key"), "{encoded}");
+        let decoded: AttachmentStore = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded, store);
     }
 
     #[test]

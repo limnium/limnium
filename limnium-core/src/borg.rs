@@ -707,8 +707,7 @@ fn decompress_payload(data: &[u8], depth: usize) -> Result<Vec<u8>> {
             let mut capacity = payload
                 .len()
                 .saturating_mul(4)
-                .max(64 * 1024)
-                .min(MAX_DATA_SIZE);
+                .clamp(64 * 1024, MAX_DATA_SIZE);
             loop {
                 let mut out = vec![0u8; capacity];
                 match lz4_flex::block::decompress_into(payload, &mut out) {
@@ -726,7 +725,7 @@ fn decompress_payload(data: &[u8], depth: usize) -> Result<Vec<u8>> {
                         }
                         capacity = expected
                             .max(capacity.saturating_mul(2))
-                            .min(MAX_DATA_SIZE);
+                            .clamp(64 * 1024, MAX_DATA_SIZE);
                     }
                     Err(error) => {
                         return Err(corrupt(format!("lz4 decompression failed: {error}")));

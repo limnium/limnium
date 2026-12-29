@@ -186,6 +186,19 @@ pub fn restic_untrusted_parsers(bytes: &[u8]) -> usize {
     tree_nodes
 }
 
+/// Drive every Borg 1.x foreign-repository parser (#205) over arbitrary
+/// bytes: manifest/archive metadata msgpack, item stream, encrypted key
+/// blob, and chunk decompression. Returns the item count when the bytes
+/// are a valid item stream (0 otherwise).
+#[must_use]
+pub fn borg_untrusted_parsers(bytes: &[u8]) -> usize {
+    let _ = crate::borg::parse_manifest_for_fuzz(bytes);
+    let _ = crate::borg::parse_archive_for_fuzz(bytes);
+    let _ = crate::borg::parse_key_blob_for_fuzz(bytes);
+    let _ = crate::borg::decompress_for_fuzz(bytes);
+    crate::borg::parse_items_for_fuzz(bytes).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +321,14 @@ mod tests {
     fn matroska_tracks_parser_reports_errors() {
         assert!(matroska_track_count(&[0; 8]).is_err());
         assert!(matroska_track_count(b"not matroska").is_err());
+    }
+
+    #[test]
+    fn borg_parser_wrapper_accepts_items_and_rejects_junk() {
+        // msgpack map {"path": "a"} is one ext-less item.
+        let item = [0x81, 0xa4, b'p', b'a', b't', b'h', 0xa1, b'a'];
+        assert_eq!(borg_untrusted_parsers(&item), 1);
+        assert_eq!(borg_untrusted_parsers(b"\xc1"), 0);
     }
 
     #[test]
