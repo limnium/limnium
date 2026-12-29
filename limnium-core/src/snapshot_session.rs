@@ -545,8 +545,8 @@ mod linux {
     use super::{Release, SnapshotSession, SnapshotSessionRecord};
     use crate::error::{Result, VaultError};
 
-    pub(super) const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
-    pub(super) const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
+    const BTRFS_SUPER_MAGIC: libc::c_long = 0x9123_683E;
+    const ZFS_SUPER_MAGIC: libc::c_long = 0x2FC1_2FC1;
     const BTRFS_IOCTL_MAGIC: u64 = 0x94;
     const BTRFS_IOC_SNAP_CREATE_NR: u64 = 1;
     const BTRFS_IOC_SNAP_DESTROY_NR: u64 = 15;
@@ -588,7 +588,7 @@ mod linux {
         }
         // SAFETY: statfs returned 0, so the buffer is initialized.
         let stat = unsafe { buf.assume_init() };
-        let magic = stat.f_type as i64;
+        let magic = stat.f_type;
         Ok(if magic == BTRFS_SUPER_MAGIC {
             DetectedFs::Btrfs
         } else if magic == ZFS_SUPER_MAGIC {
