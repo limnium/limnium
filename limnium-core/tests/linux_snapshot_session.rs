@@ -130,6 +130,7 @@ mod linux_btrfs {
             .expect("spawn helper")
     }
 
+    #[allow(clippy::too_many_lines)]
     fn locked_btrfs_session() {
         // Root-only, loopback btrfs image, exclusively locked SQLite DB.
         // The test skips cleanly when not run as root or tools are absent.

@@ -136,6 +136,7 @@ jobs:
         run: cargo test -p limnium-core --test linux_snapshot_session --no-run
       - name: Run btrfs snapshot session test as root
         run: |
-          bin=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'linux_snapshot_session-*' | head -n 1)
+          bin=$(find target -type f -executable -name 'linux_snapshot_session-*' | head -n 1)
+          test -n "$bin"
           echo "running $bin"
-          sudo -E "$bin" --nocapture --test-threads=1
+          sudo "$bin" --nocapture --test-threads=1
