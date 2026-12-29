@@ -1,7 +1,7 @@
 //! Hydration cache hardening (#256): vault unlock installs the sealing
 //! key, sealed ranges survive reopen, and tampering fails closed.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use limnifs_format::SlabId;
 use limnium_core::vaultkeys::{RecipientIdentity, VaultKeyStore};
@@ -70,6 +70,7 @@ fn encrypted_vault_unlock_seals_hydration_cache_and_survives_reopen() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
+        use std::path::Path;
         let mode =
             |path: &Path| std::fs::metadata(path).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode(&hyd_dir), 0o700);
