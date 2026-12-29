@@ -1204,6 +1204,12 @@ fn parse_ini(text: &str) -> BTreeMap<String, BTreeMap<String, String>> {
 }
 
 fn load_repo_config(root: &Path) -> Result<RepoConfig> {
+    if !root.join("config").is_file() && root.join("packs").is_dir() {
+        return Err(VaultError::InvalidInput(format!(
+            "unsupported borg repository format: `{}` looks like a Borg 2 repository (only Borg 1.x are supported)",
+            root.display()
+        )));
+    }
     let config_path = root.join("config");
     let raw = read_capped(&config_path, MAX_KEY_FILE_BYTES)?;
     let text = String::from_utf8_lossy(&raw);
@@ -3447,6 +3453,16 @@ mod tests {
         ] {
             assert!(parse_item_path(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn borg2_repository_layout_is_rejected_clearly() {
+        let dir = std::env::temp_dir().join(format!("limnium-borg2-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("packs")).expect("fake borg2 dir");
+        let error = BorgRepo::open(&dir, "", None).expect_err("borg2 rejected");
+        assert!(error.to_string().contains("Borg 2"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
