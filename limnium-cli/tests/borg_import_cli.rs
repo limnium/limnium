@@ -151,6 +151,12 @@ fn borg_attach_exposes_ls_cat_find_restore() {
         .collect();
     assert_eq!(names, vec!["dir", "docs", "empty", "hello.txt"], "{root}");
     assert_eq!(root["snapshot"], format!("borg:{ARCHIVE_V2}"));
+    let by_name = run_json(&["ls", "borg:fixture-v2", "--json"], &vault);
+    assert_eq!(
+        by_name["entries"].as_array().map(Vec::len),
+        Some(4),
+        "{by_name}"
+    );
     let docs = run_json(&["ls", "borg:cd6851b5", "--path", "docs", "--json"], &vault);
     let doc_names: Vec<&str> = docs["entries"]
         .as_array()

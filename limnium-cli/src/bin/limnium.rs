@@ -1800,7 +1800,8 @@ enum Cmd {
         /// Text to match: case-insensitive substring; `*`/`?` globs for
         /// filenames/paths; literal substring for --metadata/--content.
         query: String,
-        /// Search one attached read-only snapshot (e.g. `restic:<id>`)
+        /// Search one attached read-only snapshot (e.g. `restic:<id>` or
+        /// `borg:<id-or-name>`)
         /// instead of the vault.
         #[arg(long, value_name = "SELECTOR")]
         snapshot: Option<String>,
@@ -1871,7 +1872,8 @@ enum Cmd {
     /// Restore a snapshot (or one subtree) into a destination.
     Restore {
         /// Snapshot sequence number (see `snapshots`) or an attached
-        /// read-only reference such as `restic:<snapshot-id>`.
+        /// read-only reference such as `restic:<snapshot-id>` or
+        /// `borg:<snapshot-id-or-name>`.
         #[arg(value_name = "SNAPSHOT")]
         seq: Option<String>,
         /// Select the manifest by name (with `--from`; wins over `seq`).
@@ -1925,7 +1927,8 @@ enum Cmd {
     /// List one level of a snapshot's tree (or a single file).
     Ls {
         /// Snapshot sequence number (see `snapshots`) or an attached
-        /// read-only reference such as `restic:<snapshot-id>`.
+        /// read-only reference such as `restic:<snapshot-id>` or
+        /// `borg:<snapshot-id-or-name>`.
         #[arg(value_name = "SNAPSHOT")]
         snapshot: String,
         /// Subdirectory or file path inside the snapshot.
@@ -1935,7 +1938,8 @@ enum Cmd {
     /// Write one file's bytes from a snapshot to stdout.
     Cat {
         /// Snapshot sequence number (see `snapshots`) or an attached
-        /// read-only reference such as `restic:<snapshot-id>`.
+        /// read-only reference such as `restic:<snapshot-id>` or
+        /// `borg:<snapshot-id-or-name>`.
         #[arg(value_name = "SNAPSHOT")]
         snapshot: String,
         /// File path inside the snapshot.

@@ -130,10 +130,11 @@ limnium import borg --repo /backups/borg --password-ref env:BORG_PASSPHRASE \
   --into-vault [--snapshot cd6851b5] [--tag borg]
 ```
 
-Selector syntax: `borg:<archive-id-or-prefix>` or an archive name. Bare
-4–64 hex prefixes (that are not decimal vault sequence numbers) search
-every attached repository of either kind (restic and Borg) and fail clearly
-if none or several match. `--key-file` is stored in the attachment as a
+Selector syntax: `borg:<archive-id-or-prefix>` or `borg:<archive-name>`
+(Borg archive names are not hex, so bare names are accepted only with the
+`borg:` prefix). Bare 4–64 hex prefixes (that are not decimal vault
+sequence numbers) search every attached repository of either kind (restic
+and Borg) and fail clearly if none or several match. `--key-file` is stored in the attachment as a
 path only; passwords are referenced via `--password-ref` (`env:`, `file:`,
 `keychain:`) and never persisted.
 
