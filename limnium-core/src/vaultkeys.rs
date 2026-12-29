@@ -726,6 +726,398 @@ pub struct KeyListing {
     pub recipients: Vec<RecipientInfo>,
 }
 
+/// Prefix of a threshold recovery share token.
+pub const THRESHOLD_SHARE_PREFIX: &str = "LIMNIUM-SHARE-V1";
+/// Smallest threshold accepted when splitting a recovery secret.
+pub const THRESHOLD_MIN_SHARES: u8 = 2;
+/// Largest share count accepted when splitting (GF(256) evaluation
+/// points `1..=255`).
+pub const THRESHOLD_MAX_SHARES: u8 = 255;
+
+const THRESHOLD_VERIFIER_LEN: usize = 16;
+const THRESHOLD_CHECKSUM_BYTES: usize = 8;
+const THRESHOLD_VERIFY_CONTEXT: &[u8] = b"limnium-threshold-recovery-v1";
+
+/// One parsed threshold recovery share. Shares are secret material
+/// (each one leaks no information about the master key on its own).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ThresholdShare {
+    pub vault_id: [u8; 32],
+    pub threshold: u8,
+    pub shares: u8,
+    pub index: u8,
+    pub value: [u8; MASTER_KEY_LEN],
+    pub verifier: [u8; THRESHOLD_VERIFIER_LEN],
+}
+
+impl fmt::Debug for ThresholdShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThresholdShare")
+            .field("vault_id", &hex_encode(&self.vault_id))
+            .field("threshold", &self.threshold)
+            .field("shares", &self.shares)
+            .field("index", &self.index)
+            .field("value", &"<redacted>")
+            .field("verifier", &"<redacted>")
+            .finish()
+    }
+}
+
+/// A master key reconstructed from threshold recovery shares.
+#[derive(Clone)]
+pub struct RecoveredThresholdKey {
+    pub master_key: [u8; MASTER_KEY_LEN],
+    pub vault_id: [u8; 32],
+    pub threshold: u8,
+    pub shares_used: usize,
+}
+
+impl fmt::Debug for RecoveredThresholdKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveredThresholdKey")
+            .field("vault_id", &hex_encode(&self.vault_id))
+            .field("threshold", &self.threshold)
+            .field("shares_used", &self.shares_used)
+            .field("master_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl RecoveredThresholdKey {
+    /// The recovered master key as lowercase hex.
+    #[must_use]
+    pub fn master_key_hex(&self) -> String {
+        hex_encode(&self.master_key)
+    }
+}
+
+/// Outcome of `key split`.
+#[derive(Clone, Debug, Serialize)]
+pub struct ThresholdSplitReport {
+    pub vault_id: String,
+    pub threshold: u8,
+    pub shares_total: u8,
+    pub shares: Vec<String>,
+}
+
+/// Outcome of `key recover`.
+#[derive(Clone, Debug, Serialize)]
+pub struct ThresholdRecoverReport {
+    pub vault_id: String,
+    pub threshold: u8,
+    pub shares_used: usize,
+    pub recipient: String,
+    pub recipient_id: String,
+    pub generation: u64,
+    pub recipients: Vec<String>,
+    pub bytes_written: u64,
+}
+
+/// Multiplication in GF(256) with the AES irreducible polynomial
+/// `x^8 + x^4 + x^3 + x + 1` (`0x1b` reduction).
+fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut product = 0u8;
+    for _ in 0..8 {
+        if b & 1 != 0 {
+            product ^= a;
+        }
+        let high = a & 0x80;
+        a <<= 1;
+        if high != 0 {
+            a ^= 0x1b;
+        }
+        b >>= 1;
+    }
+    product
+}
+
+/// Multiplicative inverse in GF(256) via `a^254` (`a != 0`).
+fn gf256_inv(a: u8) -> Result<u8> {
+    if a == 0 {
+        return Err(corrupt(
+            "threshold share: zero field element has no inverse",
+        ));
+    }
+    let mut result = 1u8;
+    let mut base = a;
+    let mut exponent = 254u8;
+    while exponent > 0 {
+        if exponent & 1 != 0 {
+            result = gf256_mul(result, base);
+        }
+        base = gf256_mul(base, base);
+        exponent >>= 1;
+    }
+    Ok(result)
+}
+
+fn threshold_verifier(
+    master_key: &[u8; MASTER_KEY_LEN],
+    vault_id: &[u8; 32],
+) -> [u8; THRESHOLD_VERIFIER_LEN] {
+    use hmac::{Hmac, Mac as _};
+    use sha2::Sha256;
+
+    let mut mac = <Hmac<Sha256> as hmac::Mac>::new_from_slice(master_key)
+        .expect("HMAC-SHA256 accepts keys of any length");
+    hmac::Mac::update(&mut mac, THRESHOLD_VERIFY_CONTEXT);
+    hmac::Mac::update(&mut mac, vault_id);
+    let full = mac.finalize().into_bytes();
+    let mut out = [0u8; THRESHOLD_VERIFIER_LEN];
+    out.copy_from_slice(&full[..THRESHOLD_VERIFIER_LEN]);
+    out
+}
+
+fn validate_threshold_params(threshold: u8, shares: u8) -> Result<()> {
+    if threshold < THRESHOLD_MIN_SHARES {
+        return Err(corrupt(format!(
+            "threshold must be at least {THRESHOLD_MIN_SHARES}, got {threshold}"
+        )));
+    }
+    if shares < threshold {
+        return Err(corrupt(format!(
+            "share count {shares} must be at least the threshold {threshold}"
+        )));
+    }
+    Ok(())
+}
+
+fn encode_threshold_share(
+    vault_id: &[u8; 32],
+    threshold: u8,
+    shares: u8,
+    index: u8,
+    value: &[u8; MASTER_KEY_LEN],
+    verifier: &[u8; THRESHOLD_VERIFIER_LEN],
+) -> String {
+    let body = format!(
+        "{THRESHOLD_SHARE_PREFIX}:{}:{threshold}:{shares}:{index}:{}:{}",
+        hex_encode(vault_id),
+        hex_encode(value),
+        hex_encode(verifier)
+    );
+    let checksum = limnifs_core::hash_section(body.as_bytes());
+    format!(
+        "{body}:{}",
+        hex_encode(&checksum[..THRESHOLD_CHECKSUM_BYTES])
+    )
+}
+
+/// Parse one threshold recovery share token, validating its checksum
+/// and field ranges.
+///
+/// # Errors
+///
+/// Returns an error for a malformed token, wrong checksum, or
+/// out-of-range threshold/index values.
+pub fn parse_threshold_share(text: &str) -> Result<ThresholdShare> {
+    let text = text.trim();
+    let parts: Vec<&str> = text.split(':').collect();
+    if parts.len() != 8 || parts[0] != THRESHOLD_SHARE_PREFIX {
+        return Err(corrupt(format!(
+            "threshold share must have format `{THRESHOLD_SHARE_PREFIX}:<vault-id>:<k>:<n>:<index>:<value>:<verifier>:<checksum>`"
+        )));
+    }
+    let body_end = text
+        .rfind(':')
+        .ok_or_else(|| corrupt("threshold share: missing checksum"))?;
+    let (body, checksum_text) = text.split_at(body_end);
+    let checksum = hex_decode(&checksum_text[1..])?;
+    if checksum.len() != THRESHOLD_CHECKSUM_BYTES {
+        return Err(corrupt("threshold share: checksum must be 8 bytes"));
+    }
+    let actual = limnifs_core::hash_section(body.as_bytes());
+    if actual[..THRESHOLD_CHECKSUM_BYTES] != checksum[..] {
+        return Err(corrupt("threshold share: checksum mismatch"));
+    }
+    let vault_bytes = hex_decode(parts[1])?;
+    if vault_bytes.len() != 32 {
+        return Err(corrupt("threshold share: vault id must be 32 bytes"));
+    }
+    let mut vault_id = [0u8; 32];
+    vault_id.copy_from_slice(&vault_bytes);
+    let parse_u8 = |value: &str, field: &str| -> Result<u8> {
+        value
+            .parse::<u8>()
+            .map_err(|_| corrupt(format!("threshold share: invalid {field} `{value}`")))
+    };
+    let threshold = parse_u8(parts[2], "threshold")?;
+    let shares = parse_u8(parts[3], "share count")?;
+    let index = parse_u8(parts[4], "share index")?;
+    validate_threshold_params(threshold, shares)?;
+    if index == 0 || index > shares {
+        return Err(corrupt(format!(
+            "threshold share: index {index} outside 1..={shares}"
+        )));
+    }
+    let value_bytes = hex_decode(parts[5])?;
+    if value_bytes.len() != MASTER_KEY_LEN {
+        return Err(corrupt(format!(
+            "threshold share: value must be {MASTER_KEY_LEN} bytes"
+        )));
+    }
+    let mut value = [0u8; MASTER_KEY_LEN];
+    value.copy_from_slice(&value_bytes);
+    let verifier_bytes = hex_decode(parts[6])?;
+    if verifier_bytes.len() != THRESHOLD_VERIFIER_LEN {
+        return Err(corrupt(format!(
+            "threshold share: verifier must be {THRESHOLD_VERIFIER_LEN} bytes"
+        )));
+    }
+    let mut verifier = [0u8; THRESHOLD_VERIFIER_LEN];
+    verifier.copy_from_slice(&verifier_bytes);
+    Ok(ThresholdShare {
+        vault_id,
+        threshold,
+        shares,
+        index,
+        value,
+        verifier,
+    })
+}
+
+fn split_secret_with_coefficients(
+    secret: &[u8; MASTER_KEY_LEN],
+    vault_id: &[u8; 32],
+    threshold: u8,
+    shares: u8,
+    coefficients: &[[u8; MASTER_KEY_LEN]],
+) -> Result<Vec<String>> {
+    validate_threshold_params(threshold, shares)?;
+    if coefficients.len() != usize::from(threshold) - 1 {
+        return Err(corrupt(format!(
+            "threshold split needs {} coefficients, got {}",
+            threshold - 1,
+            coefficients.len()
+        )));
+    }
+    let verifier = threshold_verifier(secret, vault_id);
+    let mut out = Vec::with_capacity(usize::from(shares));
+    for index in 1..=shares {
+        let x = index;
+        let mut eval = [0u8; MASTER_KEY_LEN];
+        for coeff in coefficients.iter().rev() {
+            for (slot, c) in eval.iter_mut().zip(coeff.iter()) {
+                *slot = gf256_mul(*slot, x) ^ *c;
+            }
+        }
+        let mut y = [0u8; MASTER_KEY_LEN];
+        for ((out_byte, eval_byte), secret_byte) in y.iter_mut().zip(eval.iter()).zip(secret.iter())
+        {
+            *out_byte = gf256_mul(*eval_byte, x) ^ secret_byte;
+        }
+        out.push(encode_threshold_share(
+            vault_id, threshold, shares, index, &y, &verifier,
+        ));
+    }
+    Ok(out)
+}
+
+/// Split a 32-byte master key into `shares` Shamir recovery shares
+/// over GF(256) on the AES field, with threshold `threshold`.
+///
+/// # Errors
+///
+/// Returns an error for out-of-range parameters or CSRNG failure.
+pub fn split_threshold_shares(
+    secret: &[u8; MASTER_KEY_LEN],
+    vault_id: &[u8; 32],
+    threshold: u8,
+    shares: u8,
+) -> Result<Vec<String>> {
+    validate_threshold_params(threshold, shares)?;
+    let mut coefficients = Vec::with_capacity(usize::from(threshold) - 1);
+    for _ in 0..(threshold - 1) {
+        coefficients.push(random_32()?);
+    }
+    split_secret_with_coefficients(secret, vault_id, threshold, shares, &coefficients)
+}
+
+/// Reconstruct the master key from at least its threshold of recovery
+/// share tokens.
+///
+/// # Errors
+///
+/// Returns an error when fewer than `threshold` distinct shares are
+/// supplied, shares disagree on the vault id / threshold / verifier,
+/// indices are duplicated, a token is malformed, or the reconstructed
+/// key fails verification.
+pub fn recover_threshold_key(share_texts: &[String]) -> Result<RecoveredThresholdKey> {
+    if share_texts.is_empty() {
+        return Err(corrupt("at least one threshold share is required"));
+    }
+    let mut parsed: Vec<ThresholdShare> = share_texts
+        .iter()
+        .map(|text| parse_threshold_share(text))
+        .collect::<Result<_>>()?;
+    parsed.sort_by_key(|share| share.index);
+    for pair in parsed.windows(2) {
+        if pair[0].index == pair[1].index {
+            return Err(corrupt(format!(
+                "duplicate threshold share index {}",
+                pair[0].index
+            )));
+        }
+    }
+    let first = &parsed[0];
+    for share in &parsed[1..] {
+        if share.vault_id != first.vault_id {
+            return Err(corrupt("threshold shares belong to different vaults"));
+        }
+        if share.threshold != first.threshold || share.shares != first.shares {
+            return Err(corrupt(format!(
+                "threshold shares disagree on parameters: {} of {} vs {} of {}",
+                share.threshold, share.shares, first.threshold, first.shares
+            )));
+        }
+        if share.verifier != first.verifier {
+            return Err(corrupt("threshold shares disagree on their key verifier"));
+        }
+    }
+    let needed = usize::from(first.threshold);
+    if parsed.len() < needed {
+        return Err(corrupt(format!(
+            "{} distinct shares supplied, threshold is {needed}",
+            parsed.len()
+        )));
+    }
+    let used = &parsed[..needed];
+    // Lagrange interpolation at x = 0 over GF(256); in characteristic 2
+    // subtraction equals XOR, so the basis is prod_{j != i} x_j / (x_i ^ x_j).
+    let mut basis = Vec::with_capacity(needed);
+    for (i, share_i) in used.iter().enumerate() {
+        let mut coefficient = 1u8;
+        for (j, share_j) in used.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let numerator = share_j.index;
+            let denominator_inv = gf256_inv(share_i.index ^ share_j.index)?;
+            coefficient = gf256_mul(coefficient, gf256_mul(numerator, denominator_inv));
+        }
+        basis.push(coefficient);
+    }
+    let mut master_key = [0u8; MASTER_KEY_LEN];
+    for (slot, share) in used.iter().enumerate() {
+        let coefficient = basis[slot];
+        for (out_byte, share_byte) in master_key.iter_mut().zip(share.value.iter()) {
+            *out_byte ^= gf256_mul(coefficient, *share_byte);
+        }
+    }
+    let expected = threshold_verifier(&master_key, &first.vault_id);
+    if expected != first.verifier {
+        return Err(corrupt(
+            "recovered key failed verification: shares are corrupt or from different splits",
+        ));
+    }
+    Ok(RecoveredThresholdKey {
+        master_key,
+        vault_id: first.vault_id,
+        threshold: first.threshold,
+        shares_used: needed,
+    })
+}
+
 fn unwrap_envelope(envelope: &RecipientEnvelope, identity: &RecipientIdentity) -> Result<[u8; 32]> {
     let recipient = envelope.recipient_bytes()?;
     if recipient != identity.public_key() {
@@ -1331,6 +1723,111 @@ impl VaultKeyStore {
         self.finish_rotation(&state, &remaining, now_ms, Some(target), envelope_len)
     }
 
+    /// The vault identity from `vault.idx` (records the same id as
+    /// manifests). Needed to bind recovery shares to this vault.
+    fn vault_index_id(&self) -> Result<[u8; 32]> {
+        let path = self.vault_dir.join("vault.idx");
+        let bytes =
+            fs::read(&path).map_err(|e| corrupt(format!("cannot read {}: {e}", path.display())))?;
+        let index = limnifs_core::vault::VaultIndex::deserialize(&bytes)?;
+        Ok(index.vault_id())
+    }
+
+    /// Split the vault master key into `shares` threshold shares that
+    /// recover with any `threshold` of them. Requires a current
+    /// recipient identity to unwrap the master key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the identity is not a recipient, the
+    /// vault index is missing, or the threshold parameters are invalid.
+    pub fn split_recovery_shares(
+        &self,
+        identity: &RecipientIdentity,
+        threshold: u8,
+        shares: u8,
+    ) -> Result<ThresholdSplitReport> {
+        validate_threshold_params(threshold, shares)?;
+        let vault_id = self.vault_index_id()?;
+        let unwrapped = self.unwrap(identity)?;
+        let share_texts =
+            split_threshold_shares(&unwrapped.master_key, &vault_id, threshold, shares)?;
+        Ok(ThresholdSplitReport {
+            vault_id: hex_encode(&vault_id),
+            threshold,
+            shares_total: shares,
+            shares: share_texts,
+        })
+    }
+
+    /// Reconstruct the master key from threshold shares and wrap it to
+    /// `new_recipient` in addition to the existing recipients, without
+    /// needing any existing identity. The share set must belong to this
+    /// vault's index id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the shares are insufficient, malformed,
+    /// belong to another vault, or the vault has no key state.
+    pub fn recover_with_shares(
+        &self,
+        share_texts: &[String],
+        new_recipient: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<ThresholdRecoverReport> {
+        let vault_id = self.vault_index_id()?;
+        let recovered = recover_threshold_key(share_texts)?;
+        if recovered.vault_id != vault_id {
+            return Err(corrupt(format!(
+                "recovery shares belong to vault {}, but this vault is {}",
+                hex_encode(&recovered.vault_id),
+                hex_encode(&vault_id)
+            )));
+        }
+        let state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys"))?;
+        let legacy = !self.vault_key_path().exists();
+        let (aead_id, mut recipients) = if legacy {
+            let active = self.active_envelopes(&state)?;
+            let recipients = active
+                .iter()
+                .map(RecipientEnvelope::recipient_bytes)
+                .collect::<Result<Vec<_>>>()?;
+            (AEAD_XCHACHA20_POLY1305, recipients)
+        } else {
+            let (aead_id, envelopes) = self.engine_envelopes()?;
+            (
+                aead_id,
+                envelopes.into_iter().map(|e| e.recipient).collect(),
+            )
+        };
+        recipients.push(*new_recipient);
+        recipients.sort_unstable();
+        recipients.dedup();
+        let key = VaultKey::from_master(recovered.master_key, aead_id)?;
+        let envelope_len =
+            vault_crypto::write_vault_key_envelopes(&self.vault_dir, &key, &recipients)? as u64;
+        #[cfg(unix)]
+        self.restrict_envelope_file()?;
+        if legacy {
+            self.remove_legacy_envelopes()?;
+        }
+        let mut updated = state;
+        updated.updated_ms = now_ms;
+        let state_len = self.write_state(&updated)?;
+        Ok(ThresholdRecoverReport {
+            vault_id: hex_encode(&vault_id),
+            threshold: recovered.threshold,
+            shares_used: recovered.shares_used,
+            recipient: hex_encode(new_recipient),
+            recipient_id: recipient_id(new_recipient),
+            generation: updated.generation,
+            recipients: recipients.iter().map(|key| hex_encode(key)).collect(),
+            bytes_written: envelope_len + state_len,
+        })
+    }
+
     fn finish_rotation(
         &self,
         state: &KeyState,
@@ -1411,5 +1908,84 @@ impl VaultKeyStore {
             updated_ms: Some(state.updated_ms),
             recipients,
         })
+    }
+}
+
+#[cfg(test)]
+mod threshold_tests {
+    use super::*;
+
+    #[test]
+    fn gf256_mul_matches_aes_field_and_inverse_roundtrips() {
+        // FIPS-197 worked example for GF(2^8) with polynomial 0x11b.
+        assert_eq!(gf256_mul(0x57, 0x83), 0xc1);
+        for value in 1u8..=255 {
+            let inverse = gf256_inv(value).expect("inverse");
+            assert_eq!(gf256_mul(value, inverse), 1, "inverse of {value}");
+        }
+        assert!(gf256_inv(0).is_err());
+    }
+
+    #[test]
+    fn deterministic_split_roundtrips_and_matches_threshold() {
+        let secret = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0,
+            0xd0, 0xe0, 0xf0, 0x01,
+        ];
+        let vault_id = [0x42u8; 32];
+        let mut coefficients = Vec::new();
+        for i in 0..4u8 {
+            coefficients.push([i.wrapping_mul(17).wrapping_add(3); MASTER_KEY_LEN]);
+        }
+        let shares =
+            split_secret_with_coefficients(&secret, &vault_id, 5, 7, &coefficients).expect("split");
+        assert_eq!(shares.len(), 7);
+        for share in &shares {
+            let parsed = parse_threshold_share(share).expect("parse");
+            assert_eq!(parsed.vault_id, vault_id);
+            assert_eq!(parsed.threshold, 5);
+            assert_eq!(parsed.shares, 7);
+        }
+        // Every 5-of-7 combination recovers the exact secret.
+        for omit_a in 0..7 {
+            for omit_b in (omit_a + 1)..7 {
+                let subset: Vec<String> = shares
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != omit_a && *i != omit_b)
+                    .map(|(_, s)| s.clone())
+                    .collect();
+                let recovered = recover_threshold_key(&subset).expect("recover");
+                assert_eq!(recovered.master_key, secret);
+                assert_eq!(recovered.shares_used, 5);
+            }
+        }
+        // Fewer than the threshold fails.
+        let four = &shares[..4];
+        assert!(recover_threshold_key(four).is_err());
+        // A tampered share fails checksum or reconstruction.
+        let mut tampered = shares[0].clone();
+        let last = tampered.pop().expect("checksum char");
+        tampered.push(if last == '0' { '1' } else { '0' });
+        assert!(parse_threshold_share(&tampered).is_err());
+        let mut valid_mask = parse_threshold_share(&shares[0]).expect("parse");
+        valid_mask.value[0] ^= 0x01;
+        let forged = encode_threshold_share(
+            &valid_mask.vault_id,
+            valid_mask.threshold,
+            valid_mask.shares,
+            valid_mask.index,
+            &valid_mask.value,
+            &valid_mask.verifier,
+        );
+        let forged_set = vec![
+            forged,
+            shares[1].clone(),
+            shares[2].clone(),
+            shares[3].clone(),
+            shares[4].clone(),
+        ];
+        assert!(recover_threshold_key(&forged_set).is_err());
     }
 }
