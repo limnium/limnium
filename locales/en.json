@@ -239,6 +239,10 @@
     "web.versions": "Versions",
     "web.download": "Download",
     "web.no_preview": "No text preview for this file",
-    "web.search_hint": "Search files across snapshots"
+    "web.search_hint": "Search files across snapshots",
+    "cli.cmd.prove.about": "Generate a selective-disclosure proof for a file in a snapshot (#201): membership, or a predicate proof with `--predicate size<=N` / `hash-prefix=<hex>`",
+    "cli.cmd.prove-verify.about": "Verify a selective-disclosure proof document (#201) against an expected manifest root (default: the proof's declared root)",
+    "cli.cmd.storage-anchor.about": "Build an `OpenTimestamps`-compatible storage anchor proof for a snapshot manifest root (#201; distinct from the catalog `anchor`)",
+    "cli.cmd.storage-anchor-verify.about": "Verify a storage anchor proof (JSON or `.ots`) against a manifest root and an optional Bitcoin block header (#201)"
   }
 }

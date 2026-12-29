@@ -239,6 +239,10 @@
     "web.versions": "バージョン",
     "web.download": "ダウンロード",
     "web.no_preview": "このファイルのテキストプレビューはありません",
-    "web.search_hint": "すべてのスナップショットでファイルを検索"
+    "web.search_hint": "すべてのスナップショットでファイルを検索",
+    "cli.cmd.prove.about": "スナップショット内のファイルの選択的開示証明を生成する（#201）：メンバーシップ、または `--predicate size<=N` / `hash-prefix=<hex>` による述語証明。",
+    "cli.cmd.prove-verify.about": "選択的開示証明ドキュメント（#201）を期待されるマニフェストルート（既定：宣言されたルート）に対して検証する。",
+    "cli.cmd.storage-anchor.about": "スナップショットのマニフェストルートに対する `OpenTimestamps` 互換のストレージアンカー証明を作成する（#201；カタログの `anchor` とは別）。",
+    "cli.cmd.storage-anchor-verify.about": "ストレージアンカー証明（JSON または `.ots`）をマニフェストルートと任意の Bitcoin ブロックヘッダに対して検証する（#201）。"
   }
 }

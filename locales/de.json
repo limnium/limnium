@@ -239,6 +239,10 @@
     "web.versions": "Versionen",
     "web.download": "Herunterladen",
     "web.no_preview": "Keine Textvorschau für diese Datei",
-    "web.search_hint": "Dateien in allen Snapshots durchsuchen"
+    "web.search_hint": "Dateien in allen Snapshots durchsuchen",
+    "cli.cmd.prove.about": "Selektive Offenlegungsbeweis für eine Datei in einem Snapshot erzeugen (#201): Mitgliedschaft oder einen Prädikatbeweis mit `--predicate size<=N` / `hash-prefix=<hex>`.",
+    "cli.cmd.prove-verify.about": "Ein selektives Offenlegungsbeweis-Dokument (#201) gegen erwarteten Manifest-Root prüfen (Standard: deklarierter Root).",
+    "cli.cmd.storage-anchor.about": "Einen `OpenTimestamps`-kompatiblen Storage-Anker-Beweis für einen Snapshot-Manifest-Root erstellen (#201; unabhängig vom Katalog-`anchor`).",
+    "cli.cmd.storage-anchor-verify.about": "Einen Storage-Anker-Beweis (JSON oder `.ots`) gegen Manifest-Root und optionalen Bitcoin-Block-Header prüfen (#201)."
   }
 }

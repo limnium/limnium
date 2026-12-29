@@ -239,6 +239,10 @@
     "web.versions": "Versions",
     "web.download": "Télécharger",
     "web.no_preview": "Aucun aperçu texte pour ce fichier",
-    "web.search_hint": "Rechercher des fichiers dans toutes les instantanés"
+    "web.search_hint": "Rechercher des fichiers dans toutes les instantanés",
+    "cli.cmd.prove.about": "Générer une preuve de divulgation sélective pour un fichier d’un instantané (#201) : appartenance ou preuve de prédicat avec `--predicate size<=N` / `hash-prefix=<hex>`.",
+    "cli.cmd.prove-verify.about": "Vérifier un document de preuve de divulgation sélective (#201) contre une racine de manifeste attendue (par défaut : la racine déclarée).",
+    "cli.cmd.storage-anchor.about": "Construire une preuve d’ancrage de stockage compatible `OpenTimestamps` pour la racine de manifeste d’un instantané (#201 ; distincte de l’`anchor` de catalogue).",
+    "cli.cmd.storage-anchor-verify.about": "Vérifier une preuve d’ancrage de stockage (JSON ou `.ots`) contre une racine de manifeste et un en-tête de bloc Bitcoin facultatif (#201)."
   }
 }

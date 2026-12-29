@@ -239,6 +239,10 @@
     "web.versions": "버전",
     "web.download": "다운로드",
     "web.no_preview": "이 파일의 텍스트 미리보기가 없습니다",
-    "web.search_hint": "모든 스냅샷에서 파일 검색"
+    "web.search_hint": "모든 스냅샷에서 파일 검색",
+    "cli.cmd.prove.about": "스냅샷 내 파일의 선택적 공개 증명을 생성합니다(#201): 멤버십 또는 `--predicate size<=N` / `hash-prefix=<hex>` 조건 증명.",
+    "cli.cmd.prove-verify.about": "선택적 공개 증명 문서(#201)를 예상 매니페스트 루트(기본값: 선언된 루트)에 대해 검증합니다.",
+    "cli.cmd.storage-anchor.about": "스냅샷 매니페스트 루트에 대한 `OpenTimestamps` 호환 스토리지 앵커 증명을 생성합니다(#201; 카탈로그 `anchor`와 별개).",
+    "cli.cmd.storage-anchor-verify.about": "스토리지 앵커 증명(JSON 또는 `.ots`)을 매니페스트 루트 및 선택적 Bitcoin 블록 헤더에 대해 검증합니다(#201)."
   }
 }
