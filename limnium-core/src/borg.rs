@@ -944,7 +944,11 @@ fn decrypt_key_blob(blob: &[u8], password: &str, repo_id: &[u8; 32]) -> Result<K
     })
 }
 
-fn key_from_material(key_type: u8, material: KeyMaterial) -> Result<BorgKey> {
+fn key_from_material(
+    key_type: u8,
+    material: KeyMaterial,
+    default_tam_required: bool,
+) -> Result<BorgKey> {
     let blake2 = matches!(
         key_type,
         TYPE_KEYFILE_BLAKE2 | TYPE_REPOKEY_BLAKE2 | TYPE_AUTH_BLAKE2
@@ -978,7 +982,7 @@ fn key_from_material(key_type: u8, material: KeyMaterial) -> Result<BorgKey> {
         enc_hmac_key: material.enc_hmac_key,
         id_key: material.id_key,
         chunk_seed: material.chunk_seed,
-        tam_required: material.tam_required.unwrap_or(true),
+        tam_required: material.tam_required.unwrap_or(default_tam_required),
     })
 }
 
@@ -998,7 +1002,7 @@ fn derive_passphrase_key(password: &str, repo_id: &[u8; 32]) -> Result<(BorgKey,
         chunk_seed,
         tam_required: Some(false),
     };
-    let key = key_from_material(TYPE_PASSPHRASE, material.clone())?;
+    let key = key_from_material(TYPE_PASSPHRASE, material.clone(), false)?;
     Ok((key, material))
 }
 
@@ -1040,7 +1044,20 @@ fn load_key_file(path: &Path, repo_id: &[u8; 32]) -> Result<Vec<u8>> {
     decode_b64_whitespace(&b64, MAX_KEY_MATERIAL_BYTES * 4)
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_default_key_file(root: &Path, repo_id: &[u8; 32]) -> Result<PathBuf> {
+    if let Ok(path) = std::env::var("BORG_KEY_FILE") {
+        if !path.is_empty() {
+            let path = PathBuf::from(path);
+            if !path.is_file() {
+                return Err(VaultError::InvalidInput(format!(
+                    "BORG_KEY_FILE `{}` does not exist",
+                    path.display()
+                )));
+            }
+            return Ok(path);
+        }
+    }
     let mut candidates = Vec::new();
     if let Ok(dir) = std::env::var("BORG_KEYS_DIR") {
         if !dir.is_empty() {
@@ -2895,6 +2912,58 @@ fn resolve_chunks(index: &ItemIndex, item: &BorgItem) -> Result<Vec<ChunkRef>> {
     )))
 }
 
+fn tam_required_from_security_dir(repo_id: &[u8; 32]) -> bool {
+    // Borg records whether manifest TAM is required in a client-side
+    // security directory for repositories whose key blob predates the
+    // `tam_required` field. A missing file means TAM is not required.
+    let mut roots = Vec::new();
+    if let Ok(dir) = std::env::var("BORG_SECURITY_DIR") {
+        if !dir.is_empty() {
+            roots.push(PathBuf::from(dir));
+        }
+    }
+    if roots.is_empty() {
+        if let Ok(dir) = std::env::var("BORG_CONFIG_DIR") {
+            if !dir.is_empty() {
+                roots.push(PathBuf::from(dir).join("security"));
+            }
+        }
+    }
+    if roots.is_empty() {
+        if let Ok(base) = std::env::var("BORG_BASE_DIR") {
+            if !base.is_empty() {
+                roots.push(
+                    PathBuf::from(base)
+                        .join(".config")
+                        .join("borg")
+                        .join("security"),
+                );
+            }
+        }
+    }
+    if roots.is_empty() {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                roots.push(PathBuf::from(xdg).join("borg").join("security"));
+            }
+        }
+    }
+    if roots.is_empty() {
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("borg")
+                    .join("security"),
+            );
+        }
+    }
+    let id = hex_encode(repo_id);
+    roots
+        .iter()
+        .any(|root| root.join(&id).join("tam_required").is_file())
+}
+
 fn load_key(
     root: &Path,
     config: &RepoConfig,
@@ -2912,7 +2981,11 @@ fn load_key(
             };
             let blob = load_key_file(&path, &config.id)?;
             let material = decrypt_key_blob(&blob, password, &config.id)?;
-            key_from_material(manifest_type, material)
+            key_from_material(
+                manifest_type,
+                material,
+                tam_required_from_security_dir(&config.id),
+            )
         }
         TYPE_REPOKEY | TYPE_REPOKEY_BLAKE2 | TYPE_AUTH | TYPE_AUTH_BLAKE2 => {
             let encoded = config
@@ -2921,7 +2994,11 @@ fn load_key(
                 .ok_or_else(|| corrupt("repository config has no repokey `key` entry"))?;
             let blob = decode_b64_whitespace(encoded, MAX_KEY_MATERIAL_BYTES * 4)?;
             let material = decrypt_key_blob(&blob, password, &config.id)?;
-            key_from_material(manifest_type, material)
+            key_from_material(
+                manifest_type,
+                material,
+                tam_required_from_security_dir(&config.id),
+            )
         }
         other => Err(corrupt(format!(
             "unsupported borg key/envelope type 0x{other:02x}"
