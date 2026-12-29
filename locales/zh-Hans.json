@@ -194,6 +194,7 @@
     "cli.cmd.agent.about": "在本地对源创建快照（暂存保险库 = 离线队列），并将新 slab 与清单推送到 `limnium serve` 端点（幂等、容忍离线）。将端点 URL 作为全局 `--vault` 传入",
     "cli.cmd.prune.about": "按 GFS 保留策略（或 `--keep-latest`）修剪旧快照",
     "cli.cmd.gc.about": "删除到期的 tombstone slab（除非 `--execute`，否则为试运行）",
+    "cli.cmd.cache.about": "检查或清除磁盘水化缓存",
     "cli.cmd.placement.about": "查看或设置层级放置配置（`<vault>/tier.json`）",
     "cli.cmd.retention.about": "查看或设置守护进程的自动保留策略（`<vault>/daemon.json`）",
     "cli.cmd.tier.about": "作为保留杠杆的层级转换：规划或应用 hot → warm → cold 转换并附带成本预测（#18）",

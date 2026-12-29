@@ -194,6 +194,7 @@
     "cli.cmd.agent.about": "Capture une source localement (coffre de staging = file d'attente hors ligne) et pousse les nouveaux slabs + manifestes vers un point `limnium serve` (idempotent, tolérant au hors-ligne). Passez l'URL du point comme `--vault` global",
     "cli.cmd.prune.about": "Élague les anciens instantanés selon une politique de rétention GFS (ou `--keep-latest`)",
     "cli.cmd.gc.about": "Supprime les slabs tombstonés échus (simulation sauf `--execute`)",
+    "cli.cmd.cache.about": "Inspecter ou purger le cache d'hydratation sur disque",
     "cli.cmd.placement.about": "Affiche ou définit la configuration de placement par niveaux (`<vault>/tier.json`)",
     "cli.cmd.retention.about": "Affiche ou définit la politique de rétention automatique du daemon (`<vault>/daemon.json`)",
     "cli.cmd.tier.about": "Transitions de niveau comme levier de rétention : planifie ou applique les transitions hot → warm → cold avec projection de coût (#18)",

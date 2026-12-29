@@ -775,8 +775,11 @@ impl Vault {
         if !self.has_encryption_keys() {
             return Ok(());
         }
-        let key = crate::vaultkeys::VaultKeyStore::new(&self.dir).load_vault_key(identity)?;
+        let store = crate::vaultkeys::VaultKeyStore::new(&self.dir);
+        let key = store.load_vault_key(identity)?;
+        let master = store.unwrap(identity)?.master_key;
         self.master_key = Some(key);
+        self.hydration.set_seal_key(Some(&master));
         Ok(())
     }
 

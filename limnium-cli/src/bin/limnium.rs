@@ -804,6 +804,14 @@ enum DaemonAction {
     Status,
 }
 
+#[derive(Clone, Copy, Subcommand)]
+enum CacheAction {
+    /// Delete every cached hydration range and its backing files.
+    Purge,
+    /// Report hydration cache location, capacity, entry count, and bytes.
+    Status,
+}
+
 #[derive(Clone, Subcommand)]
 enum ExportAction {
     /// Write a sparsebundle-shaped bundle of slab bands (Info.plist,
@@ -2181,6 +2189,11 @@ enum Cmd {
         #[arg(long)]
         execute: bool,
     },
+    /// Inspect or purge the disk hydration cache.
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
     /// View or set tier placement config (`<vault>/tier.json`).
     Placement {
         #[command(flatten)]
@@ -3309,6 +3322,7 @@ fn run_cli() -> ExitCode {
             Cmd::Init { .. }
                 | Cmd::Key { .. }
                 | Cmd::Rewrap
+                | Cmd::Cache { .. }
                 | Cmd::Retention { .. }
                 | Cmd::Providers(_)
                 | Cmd::Serve { .. }
@@ -4656,6 +4670,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         ),
         Cmd::Prune { policy, dry_run } => prune_cmd(vault_dir, policy.into_policy(), dry_run),
         Cmd::Gc { execute } => gc_cmd(vault_dir, execute),
+        Cmd::Cache { action } => cache_cmd(vault_dir, action),
         Cmd::Placement { args } => placement_cmd(vault_dir, &args),
         Cmd::Retention {
             policy,
@@ -9649,6 +9664,40 @@ fn gc_cmd(vault_dir: &Path, execute: bool) -> CmdResult {
     })
 }
 
+fn cache_cmd(vault_dir: &Path, action: CacheAction) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    let dir = vault_dir.join("hydration");
+    let cache = limnium_core::hydrate::HydrationCache::open(
+        &dir,
+        limnium_core::vault::DEFAULT_HYDRATION_CAPACITY_BYTES,
+    )?;
+    match action {
+        CacheAction::Purge => {
+            let report = cache.purge()?;
+            let stats = cache.stats();
+            Ok(serde_json::json!({
+                "dir": dir.to_string_lossy(),
+                "entries_removed": report.entries_removed,
+                "bytes_freed": report.bytes_freed,
+                "files_removed": report.files_removed,
+                "entries": stats.entries,
+                "bytes": stats.bytes,
+            }))
+        }
+        CacheAction::Status => {
+            let stats = cache.stats();
+            Ok(serde_json::json!({
+                "dir": dir.to_string_lossy(),
+                "capacity_bytes": cache.capacity_bytes(),
+                "entries": stats.entries,
+                "bytes": stats.bytes,
+                "hits": stats.hits,
+                "misses": stats.misses,
+            }))
+        }
+    }
+}
+
 fn verify_frames_cmd(
     vault_dir: &Path,
     seq: Option<u64>,
@@ -13336,6 +13385,23 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "sync" => print_sync(value),
         "prune" => print_prune_report(value),
         "gc" => print_gc_report(value),
+        "cache" => {
+            if let Some(removed) = value["entries_removed"].as_u64() {
+                println!(
+                    "hydration cache purged · {removed} entry(ies) · {} freed · {} file(s) removed",
+                    fmt_bytes(value["bytes_freed"].as_u64().unwrap_or(0)),
+                    value["files_removed"].as_u64().unwrap_or(0),
+                );
+            } else {
+                println!(
+                    "hydration cache · {} entry(ies) · {} of {} capacity at {}",
+                    value["entries"].as_u64().unwrap_or(0),
+                    fmt_bytes(value["bytes"].as_u64().unwrap_or(0)),
+                    fmt_bytes(value["capacity_bytes"].as_u64().unwrap_or(0)),
+                    value["dir"].as_str().unwrap_or("?"),
+                );
+            }
+        }
         "placement" => println!("placement config: {value}"),
         "provider" => print_provider(value),
         "retention" => {
@@ -16072,6 +16138,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Agent { .. } => "agent",
         Cmd::Prune { .. } => "prune",
         Cmd::Gc { .. } => "gc",
+        Cmd::Cache { .. } => "cache",
         Cmd::Placement { .. } => "placement",
         Cmd::Retention { .. } => "retention",
         Cmd::Verify { .. } => "verify",
