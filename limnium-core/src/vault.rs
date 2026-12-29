@@ -177,6 +177,11 @@ pub struct SnapshotOptions {
     /// `zfs:<cmd>`, `lvm:<cmd>`, or `off`; `None` uses the platform default
     /// (`auto` on Linux, `off` elsewhere).
     pub snapshot_policy: Option<String>,
+    /// Windows VSS crash-consistency policy (#194): `required`,
+    /// `preferred`, or `off`. `None` requests no Windows VSS session at
+    /// this API layer (the CLI and daemon default to `preferred` on
+    /// Windows).
+    pub windows_vss: Option<String>,
 }
 
 impl Default for SnapshotOptions {
@@ -190,6 +195,7 @@ impl Default for SnapshotOptions {
             signing: None,
             exclusions: crate::exclusions::ExclusionRules::default(),
             snapshot_policy: None,
+            windows_vss: None,
         }
     }
 }
@@ -917,12 +923,18 @@ impl Vault {
         }
         let source_key = canonical_key(source);
         let policy = crate::snapshot_session::resolve_policy(opts.snapshot_policy.as_deref())?;
-        let session = crate::snapshot_session::begin(
-            source,
-            &policy,
-            &crate::snapshot_session::SystemRunner,
-            started,
-        )?;
+        let windows_policy =
+            crate::snapshot_session::resolve_windows_policy(opts.windows_vss.as_deref())?;
+        let session = if opts.snapshot_policy.is_none() && opts.windows_vss.is_some() {
+            crate::snapshot_session::begin_windows(source, &windows_policy, started)?
+        } else {
+            crate::snapshot_session::begin(
+                source,
+                &policy,
+                &crate::snapshot_session::SystemRunner,
+                started,
+            )?
+        };
         let read_source = session.read_path().to_path_buf();
         let session_record = session.record().clone();
         let result = (|| -> Result<SnapshotEntry> {
