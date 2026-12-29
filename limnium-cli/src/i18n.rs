@@ -871,6 +871,7 @@ pub mod keys {
         "tier",
         "warm-back",
         "export",
+        "import",
         "verify",
         "providers",
         "provider",

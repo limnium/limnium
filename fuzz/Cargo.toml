@@ -123,3 +123,10 @@ test = false
 doc = false
 bench = false
 
+
+[[bin]]
+name = "restic_repo"
+path = "fuzz_targets/restic_repo.rs"
+test = false
+doc = false
+bench = false

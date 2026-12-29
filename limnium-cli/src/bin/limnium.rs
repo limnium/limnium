@@ -1800,6 +1800,10 @@ enum Cmd {
         /// Text to match: case-insensitive substring; `*`/`?` globs for
         /// filenames/paths; literal substring for --metadata/--content.
         query: String,
+        /// Search one attached read-only snapshot (e.g. `restic:<id>`)
+        /// instead of the vault.
+        #[arg(long, value_name = "SELECTOR")]
+        snapshot: Option<String>,
         /// Snapshot source path prefix or glob.
         #[arg(long)]
         source: Option<String>,
@@ -1866,8 +1870,10 @@ enum Cmd {
     Cancel,
     /// Restore a snapshot (or one subtree) into a destination.
     Restore {
-        /// Snapshot sequence number (see `snapshots`).
-        seq: Option<u64>,
+        /// Snapshot sequence number (see `snapshots`) or an attached
+        /// read-only reference such as `restic:<snapshot-id>`.
+        #[arg(value_name = "SNAPSHOT")]
+        seq: Option<String>,
         /// Select the manifest by name (with `--from`; wins over `seq`).
         #[arg(long)]
         manifest: Option<String>,
@@ -1918,16 +1924,20 @@ enum Cmd {
     },
     /// List one level of a snapshot's tree (or a single file).
     Ls {
-        /// Snapshot sequence number.
-        seq: u64,
+        /// Snapshot sequence number (see `snapshots`) or an attached
+        /// read-only reference such as `restic:<snapshot-id>`.
+        #[arg(value_name = "SNAPSHOT")]
+        snapshot: String,
         /// Subdirectory or file path inside the snapshot.
         #[arg(long)]
         path: Option<String>,
     },
     /// Write one file's bytes from a snapshot to stdout.
     Cat {
-        /// Snapshot sequence number.
-        seq: u64,
+        /// Snapshot sequence number (see `snapshots`) or an attached
+        /// read-only reference such as `restic:<snapshot-id>`.
+        #[arg(value_name = "SNAPSHOT")]
+        snapshot: String,
         /// File path inside the snapshot.
         path: String,
     },
@@ -2614,6 +2624,11 @@ enum Cmd {
         #[arg(long)]
         webhook: Option<String>,
     },
+    /// Attach and import existing backup repositories (#205).
+    Import {
+        #[command(subcommand)]
+        action: ImportAction,
+    },
     /// Print a shell completion script for `limnium` and `limniumd`
     /// (bash, zsh, fish, PowerShell, elvish).
     Completions {
@@ -2628,6 +2643,42 @@ enum Cmd {
         /// Output directory for the man pages (created when missing).
         #[arg(long)]
         out: PathBuf,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum ImportAction {
+    /// Attach and/or import a restic repository.
+    Restic {
+        /// Repository path (local directory).
+        #[arg(long)]
+        repo: String,
+        /// Password reference (`env:VAR`, `file:PATH`, or
+        /// `keychain:SERVICE/ACCOUNT`); never a raw password.
+        #[arg(long = "password-ref")]
+        password_ref: String,
+        /// Register the repository as a read-only attachment.
+        #[arg(long)]
+        attach: bool,
+        /// Copy a snapshot's content into the vault as a tagged snapshot.
+        #[arg(long = "into-vault")]
+        into_vault: bool,
+        /// Snapshot ID or unique hex prefix to import (default: latest).
+        #[arg(long)]
+        snapshot: Option<String>,
+        /// Snapshot tag for `--into-vault` (default: `restic`).
+        #[arg(long)]
+        tag: Option<String>,
+        /// Attachment name (default: `restic-<basename>`).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// List attached read-only repositories.
+    List,
+    /// Detach an attached read-only repository (by name or repo path).
+    Detach {
+        /// Attachment name or repository path.
+        target: String,
     },
 }
 
@@ -2982,8 +3033,8 @@ fn run_cli() -> ExitCode {
     let identity = cli.identity.clone();
 
     // `cat` writes raw bytes to stdout: bypass the JSON/human printers.
-    if let Cmd::Cat { seq, path } = &cli.cmd {
-        return run_cat(&vault_dir, *seq, path, identity.as_deref(), cli.daemon);
+    if let Cmd::Cat { snapshot, path } = &cli.cmd {
+        return run_cat(&vault_dir, snapshot, path, identity.as_deref(), cli.daemon);
     }
 
     // `completions` and `man` print generated shell scripts / roff pages and
@@ -3160,6 +3211,7 @@ fn run_cli() -> ExitCode {
                 | Cmd::Secret { .. }
                 | Cmd::Setup { .. }
                 | Cmd::Alerts { .. }
+                | Cmd::Import { .. }
                 | Cmd::Restore { from: Some(_), .. }
         )
     {
@@ -3196,7 +3248,7 @@ fn run_cli() -> ExitCode {
 }
 
 struct RestoreCliArgs {
-    seq: Option<u64>,
+    seq: Option<String>,
     manifest: Option<String>,
     path: Option<String>,
     to: PathBuf,
@@ -3224,6 +3276,12 @@ struct AgentCliArgs {
 
 #[allow(clippy::too_many_lines)]
 fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult {
+    if let Some(selector) = args.seq.as_deref() {
+        if let Some(restic_selector) = attached_restic_selector(selector) {
+            return restore_restic_cmd(vault_dir, restic_selector, args);
+        }
+    }
+    let parsed_seq: Option<u64> = args.seq.as_deref().map(parse_vault_seq).transpose()?;
     if !args.tls.is_empty() && args.from.is_none() {
         return Err(limnium_core::VaultError::InvalidInput(
             "--tls-ca/--tls-client-cert/--tls-client-key only apply to remote restores (--from https://...)"
@@ -3244,7 +3302,7 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
         let report = limnium_core::restore_remote_with_tls(
             from,
             args.token.as_deref(),
-            args.seq,
+            parsed_seq,
             args.manifest.as_deref(),
             args.path.as_deref(),
             &args.to,
@@ -3254,7 +3312,7 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
         return serde_json::to_value(&report)
             .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()));
     }
-    let seq = args.seq.ok_or_else(|| {
+    let seq = parsed_seq.ok_or_else(|| {
         limnium_core::VaultError::Corrupt(error_text(i18n_keys::CLI_ERROR_RESTORE_NEEDS_SEQ))
     })?;
     if args.manifest.is_some() {
@@ -3436,6 +3494,7 @@ fn versions_cmd(
 fn find_query(cmd: &Cmd) -> Result<limnium_core::search::SearchQuery, limnium_core::VaultError> {
     let Cmd::Find {
         query,
+        snapshot: _,
         source,
         tag,
         from,
@@ -4496,6 +4555,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         cmd @ Cmd::Diagnostics { .. } => diagnostics_cmd_args(vault_dir, identity, &cmd),
         cmd @ Cmd::Notify { .. } => notify_cmd(vault_dir, &cmd),
         Cmd::Alerts { action } => alerts_cmd(vault_dir, &action),
+        Cmd::Import { action } => import_cmd(vault_dir, identity, json, action),
         Cmd::Schedule {
             source,
             remove_source,
@@ -5999,62 +6059,75 @@ type CmdResult = Result<serde_json::Value, limnium_core::VaultError>;
 /// `limnium cat`: write a snapshot file's raw bytes to stdout.
 fn run_cat(
     vault_dir: &Path,
-    seq: u64,
+    snapshot: &str,
     path: &str,
     identity: Option<&Path>,
     daemon: bool,
 ) -> ExitCode {
-    let bytes = if daemon {
-        match ipc::call(
-            vault_dir,
-            &Request::Cat {
-                seq,
-                path: path.to_string(),
-            },
-        ) {
-            Ok(reply) if reply.ok => {
-                let value = reply.result.unwrap_or_default();
-                let Some(encoded) = value["data_b64"].as_str() else {
-                    eprintln!("error: daemon reply carried no file data");
+    let numeric_seq = snapshot.parse::<u64>().ok();
+    let bytes = if let Some(seq) = numeric_seq {
+        if daemon {
+            match ipc::call(
+                vault_dir,
+                &Request::Cat {
+                    seq,
+                    path: path.to_string(),
+                },
+            ) {
+                Ok(reply) if reply.ok => {
+                    let value = reply.result.unwrap_or_default();
+                    let Some(encoded) = value["data_b64"].as_str() else {
+                        eprintln!("error: daemon reply carried no file data");
+                        return ExitCode::FAILURE;
+                    };
+                    let Some(decoded) = ipc::base64_decode(encoded) else {
+                        eprintln!("error: daemon reply carried malformed file data");
+                        return ExitCode::FAILURE;
+                    };
+                    decoded
+                }
+                Ok(reply) => {
+                    eprintln!("{}", daemon_error_line(&reply.error.unwrap_or_default()));
                     return ExitCode::FAILURE;
-                };
-                let Some(decoded) = ipc::base64_decode(encoded) else {
-                    eprintln!("error: daemon reply carried malformed file data");
+                }
+                Err(e) => {
+                    eprintln!("{}", daemon_not_reachable_line(&e.to_string()));
                     return ExitCode::FAILURE;
-                };
-                decoded
+                }
             }
-            Ok(reply) => {
-                eprintln!("{}", daemon_error_line(&reply.error.unwrap_or_default()));
+        } else {
+            let mut vault = match Vault::open(vault_dir) {
+                Ok(vault) => vault,
+                Err(e) => {
+                    eprintln!("{}", error_line(&e.to_string()));
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(e) = unlock_vault(&mut vault, identity) {
+                eprintln!("{}", error_line(&e.to_string()));
                 return ExitCode::FAILURE;
             }
-            Err(e) => {
-                eprintln!("{}", daemon_not_reachable_line(&e.to_string()));
+            let mut buffer = Vec::new();
+            if let Err(e) = vault.cat(seq, path, &mut buffer) {
+                eprintln!("{}", error_line(&e.to_string()));
                 return ExitCode::FAILURE;
             }
+            if let Err(e) = vault.checkpoint() {
+                eprintln!("{}", error_line(&e.to_string()));
+                return ExitCode::FAILURE;
+            }
+            buffer
         }
     } else {
-        let mut vault = match Vault::open(vault_dir) {
-            Ok(vault) => vault,
+        match open_attached_restic(vault_dir, snapshot)
+            .and_then(|(repo, snapshot_info)| repo.read_file(&snapshot_info.id, path))
+        {
+            Ok(bytes) => bytes,
             Err(e) => {
                 eprintln!("{}", error_line(&e.to_string()));
                 return ExitCode::FAILURE;
             }
-        };
-        if let Err(e) = unlock_vault(&mut vault, identity) {
-            eprintln!("{}", error_line(&e.to_string()));
-            return ExitCode::FAILURE;
         }
-        let mut buffer = Vec::new();
-        if let Err(e) = vault.cat(seq, path, &mut buffer) {
-            eprintln!("{}", error_line(&e.to_string()));
-            return ExitCode::FAILURE;
-        }
-        if let Err(e) = vault.checkpoint() {
-            eprintln!("{}", error_line(&e.to_string()));
-            return ExitCode::FAILURE;
-        }
-        buffer
     };
     let mut stdout = std::io::stdout().lock();
     if let Err(e) = stdout.write_all(&bytes).and_then(|()| stdout.flush()) {
@@ -6067,10 +6140,27 @@ fn run_cat(
 /// Dispatch the point-in-time direct commands (`ls`, `cat`, `diff`, `sync`).
 fn pit_direct_cmd(vault_dir: &Path, cmd: &Cmd, identity: Option<&Path>) -> Option<CmdResult> {
     match cmd {
+        Cmd::Find {
+            snapshot: Some(selector),
+            ..
+        } if attached_restic_selector(selector).is_some() => {
+            Some(find_restic_cmd(vault_dir, cmd, selector))
+        }
+        Cmd::Find {
+            snapshot: Some(selector),
+            ..
+        } => Some(Err(limnium_core::VaultError::InvalidInput(format!(
+            "find --snapshot expects an attached restic snapshot selector, got `{selector}`"
+        )))),
         Cmd::Find { .. } => {
             Some(find_query(cmd).and_then(|query| find_cmd(vault_dir, &query, identity)))
         }
-        Cmd::Ls { seq, path } => Some(ls_cmd(vault_dir, *seq, path.as_deref(), identity)),
+        Cmd::Ls { snapshot, path } => Some(ls_selector_cmd(
+            vault_dir,
+            snapshot,
+            path.as_deref(),
+            identity,
+        )),
         Cmd::Diff { from, to, path } => Some(diff_cmd(vault_dir, *from, *to, path.as_deref())),
         Cmd::Sync {
             from,
@@ -6087,6 +6177,351 @@ fn cat_not_dispatched() -> CmdResult {
     Err(limnium_core::VaultError::Corrupt(
         "internal: cat is dispatched directly from main".to_string(),
     ))
+}
+
+fn parse_vault_seq(text: &str) -> Result<u64, limnium_core::VaultError> {
+    text.parse::<u64>().map_err(|_| {
+        limnium_core::VaultError::InvalidInput(format!(
+            "invalid snapshot selector `{text}` (expected a snapshot sequence number or \
+             restic:<snapshot-id>)"
+        ))
+    })
+}
+
+/// Non-numeric selectors that refer to attached read-only repositories
+/// (`restic:<id>` or a bare 4-64 hex snapshot id).
+fn attached_restic_selector(text: &str) -> Option<&str> {
+    if let Some(rest) = text.strip_prefix("restic:") {
+        return Some(rest);
+    }
+    let looks_like_hex =
+        (4..=64).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if looks_like_hex && text.parse::<u64>().is_err() {
+        Some(text)
+    } else {
+        None
+    }
+}
+
+fn open_attached_restic(
+    vault_dir: &Path,
+    selector: &str,
+) -> Result<
+    (
+        limnium_core::restic::ResticRepo,
+        limnium_core::restic::ResticSnapshot,
+    ),
+    limnium_core::VaultError,
+> {
+    use limnium_core::attachments::{AttachmentStore, ATTACHMENT_KIND_RESTIC};
+    let store = AttachmentStore::load(vault_dir)?;
+    let attachments = store.of_kind(ATTACHMENT_KIND_RESTIC);
+    if attachments.is_empty() {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "no attached restic repository; run `limnium import restic --repo <path> \
+             --password-ref env:VAR --attach`"
+                .to_string(),
+        ));
+    }
+    let mut matches = Vec::new();
+    let mut errors = Vec::new();
+    for attachment in attachments {
+        let secret = match limnium_core::credentials::resolve_reference(&attachment.password_ref) {
+            Ok(secret) => secret,
+            Err(error) => {
+                errors.push(format!("{}: {error}", attachment.name));
+                continue;
+            }
+        };
+        let repo = match limnium_core::restic::ResticRepo::open(
+            Path::new(&attachment.repo),
+            secret.expose(),
+        ) {
+            Ok(repo) => repo,
+            Err(error) => {
+                errors.push(format!("{}: {error}", attachment.name));
+                continue;
+            }
+        };
+        match repo.find_snapshot(selector) {
+            Ok(snapshot) => matches.push((repo, snapshot)),
+            Err(limnium_core::VaultError::InvalidInput(message))
+                if message.contains("not found") => {}
+            Err(error) => errors.push(format!("{}: {error}", attachment.name)),
+        }
+    }
+    match matches.len() {
+        1 => Ok(matches.pop().expect("one match")),
+        0 => {
+            if errors.is_empty() {
+                Err(limnium_core::VaultError::InvalidInput(format!(
+                    "restic snapshot `{selector}` not found in attached repositories"
+                )))
+            } else {
+                Err(limnium_core::VaultError::InvalidInput(format!(
+                    "restic snapshot `{selector}` not found ({}); attached errors: {}",
+                    "no attached repository matched",
+                    errors.join("; ")
+                )))
+            }
+        }
+        count => Err(limnium_core::VaultError::InvalidInput(format!(
+            "restic snapshot `{selector}` is ambiguous across {count} attached repositories"
+        ))),
+    }
+}
+
+fn ls_selector_cmd(
+    vault_dir: &Path,
+    snapshot: &str,
+    path: Option<&str>,
+    identity: Option<&Path>,
+) -> CmdResult {
+    if let Ok(seq) = snapshot.parse::<u64>() {
+        return ls_cmd(vault_dir, seq, path, identity);
+    }
+    let (repo, snapshot_info) = open_attached_restic(vault_dir, snapshot)?;
+    let entries = repo.ls(&snapshot_info.id, path)?;
+    serde_json::to_value(serde_json::json!({
+        "snapshot": format!("restic:{}", snapshot_info.id),
+        "path": path.unwrap_or(""),
+        "entries": entries,
+    }))
+    .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
+}
+
+fn restore_restic_cmd(vault_dir: &Path, selector: &str, args: &RestoreCliArgs) -> CmdResult {
+    if args.from.is_some()
+        || args.token.is_some()
+        || !args.tls.is_empty()
+        || args.max_retrieval_tier.is_some()
+    {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "--from/--token/TLS/--max-retrieval-tier do not apply to attached restic snapshots"
+                .to_string(),
+        ));
+    }
+    if args.manifest.is_some() {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "--manifest requires --from".to_string(),
+        ));
+    }
+    if args.export.is_some() || args.initramfs_to.is_some() || args.busybox.is_some() {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "--export/--initramfs-to/--busybox are only supported for vault snapshots".to_string(),
+        ));
+    }
+    if args.fidelity.is_some() {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "--fidelity is not supported for attached restic snapshots".to_string(),
+        ));
+    }
+    let (repo, snapshot_info) = open_attached_restic(vault_dir, selector)?;
+    let report = repo.restore(
+        &snapshot_info.id,
+        args.path.as_deref(),
+        &args.to,
+        args.overwrite,
+    )?;
+    let mut value = serde_json::to_value(&report)
+        .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "projected_cost".to_string(),
+            serde_json::json!({"total_usd": 0.0}),
+        );
+        object.insert("restic".to_string(), serde_json::json!(true));
+    }
+    Ok(value)
+}
+
+fn find_restic_cmd(vault_dir: &Path, cmd: &Cmd, selector: &str) -> CmdResult {
+    let query = find_query(cmd)?;
+    if query.seq_from.is_some()
+        || query.seq_to.is_some()
+        || query.since_ms.is_some()
+        || query.until_ms.is_some()
+    {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "--from/--to/--since/--until are not supported for attached restic snapshots"
+                .to_string(),
+        ));
+    }
+    let (repo, snapshot_info) = open_attached_restic(vault_dir, selector)?;
+    let kind = query.kind.map(|kind| match kind {
+        limnium_core::search::SearchKind::File => "file".to_string(),
+        limnium_core::search::SearchKind::Dir => "dir".to_string(),
+    });
+    let report = repo.find(
+        &snapshot_info.id,
+        &limnium_core::restic::ResticFindQuery {
+            query: query.query,
+            tag: query.tag,
+            source: query.source,
+            path: query.path,
+            extension: query.extension,
+            kind,
+            min_size: query.min_size,
+            max_size: query.max_size,
+            exclude: query.exclude,
+            metadata: query.metadata,
+            content: query.content,
+            include_secrets: query.include_secrets,
+            limit: query.limit,
+            content_max_file_bytes: query.content_max_file_bytes,
+            content_budget_bytes: query.content_budget_bytes,
+        },
+    )?;
+    serde_json::to_value(report)
+        .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
+}
+
+struct StagingGuard(PathBuf);
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn import_cmd(
+    vault_dir: &Path,
+    identity: Option<&Path>,
+    json: bool,
+    action: ImportAction,
+) -> CmdResult {
+    use limnium_core::attachments::{Attachment, AttachmentStore, ATTACHMENT_KIND_RESTIC};
+    match action {
+        ImportAction::List => {
+            let store = AttachmentStore::load(vault_dir)?;
+            serde_json::to_value(&store)
+                .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
+        }
+        ImportAction::Detach { target } => {
+            let mut store = AttachmentStore::load(vault_dir)?;
+            let detached = store.detach(&target)?;
+            store.save(vault_dir)?;
+            Ok(serde_json::json!({
+                "detached": detached,
+                "attachments": store.attachments,
+            }))
+        }
+        ImportAction::Restic {
+            repo,
+            password_ref,
+            attach,
+            into_vault,
+            snapshot,
+            tag,
+            name,
+        } => {
+            limnium_core::credentials::CredentialRef::parse(&password_ref).map_err(|error| {
+                limnium_core::VaultError::InvalidInput(format!("--password-ref: {error}"))
+            })?;
+            let secret =
+                limnium_core::credentials::resolve_reference(&password_ref).map_err(|error| {
+                    limnium_core::VaultError::InvalidInput(format!(
+                        "cannot resolve password reference {password_ref}: {error}"
+                    ))
+                })?;
+            let repo_path = std::fs::canonicalize(&repo).map_err(|error| {
+                limnium_core::VaultError::InvalidInput(format!(
+                    "restic repository `{repo}`: {error}"
+                ))
+            })?;
+            let restic = limnium_core::restic::ResticRepo::open(&repo_path, secret.expose())?;
+            let snapshots = restic.snapshots()?;
+            let mut output = serde_json::json!({
+                "kind": ATTACHMENT_KIND_RESTIC,
+                "repo": repo_path.display().to_string(),
+                "repository_id": restic.repository_id(),
+                "snapshots": snapshots,
+            });
+            let target_snapshot = if into_vault {
+                Some(match snapshot.as_deref() {
+                    Some(selector) => restic.find_snapshot(selector)?,
+                    None => snapshots.last().cloned().ok_or_else(|| {
+                        limnium_core::VaultError::InvalidInput(
+                            "restic repository has no snapshots to import".to_string(),
+                        )
+                    })?,
+                })
+            } else {
+                None
+            };
+            if attach {
+                if !vault_dir.is_dir() {
+                    return Err(limnium_core::VaultError::InvalidInput(format!(
+                        "vault directory {} does not exist (run `limnium init`)",
+                        vault_dir.display()
+                    )));
+                }
+                let mut store = AttachmentStore::load(vault_dir)?;
+                let default_name = format!(
+                    "restic-{}",
+                    repo_path.file_name().map_or_else(
+                        || "repo".to_string(),
+                        |value| value.to_string_lossy().into_owned(),
+                    )
+                );
+                let attachment = Attachment {
+                    kind: ATTACHMENT_KIND_RESTIC.to_string(),
+                    name: name.unwrap_or(default_name),
+                    repo: repo_path.display().to_string(),
+                    password_ref: password_ref.clone(),
+                    added_ms: Some(limnium_core::now_ms()),
+                };
+                store.attach(attachment.clone())?;
+                store.save(vault_dir)?;
+                output["attachment"] = serde_json::to_value(&attachment)
+                    .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+            }
+            if let Some(target) = target_snapshot {
+                let staging = std::env::temp_dir().join(format!(
+                    "limnium-import-restic-{}-{}",
+                    std::process::id(),
+                    limnium_core::now_ms()
+                ));
+                let _ = std::fs::remove_dir_all(&staging);
+                let _guard = StagingGuard(staging.clone());
+                restic.restore(&target.id, None, &staging, true)?;
+                let tag = tag.unwrap_or_else(|| "restic".to_string());
+                let imported = with_vault(vault_dir, |vault| -> CmdResult {
+                    unlock_vault(vault, identity)?;
+                    let opts = SnapshotOptions::default();
+                    let mut on_progress = |progress: limnium_core::SnapshotProgress| {
+                        if !json
+                            && progress.files_total > 0
+                            && (progress.files_done == 0
+                                || progress.files_done == progress.files_total
+                                || progress.files_done % 50 == 0)
+                        {
+                            eprintln!(
+                                "import: {}/{} files",
+                                progress.files_done, progress.files_total
+                            );
+                        }
+                        true
+                    };
+                    let entry =
+                        vault.snapshot_with_progress(&staging, &tag, &opts, &mut on_progress)?;
+                    let mut value = serde_json::to_value(&entry)
+                        .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("restic_snapshot".to_string(), serde_json::json!(target.id));
+                        object.insert(
+                            "projected_cost".to_string(),
+                            serde_json::json!({"total_usd": 0.0}),
+                        );
+                    }
+                    Ok(value)
+                })?;
+                output["imported"] = imported;
+            }
+            Ok(output)
+        }
+    }
 }
 
 fn ls_cmd(vault_dir: &Path, seq: u64, path: Option<&str>, identity: Option<&Path>) -> CmdResult {
@@ -6147,19 +6582,26 @@ fn pit_daemon_request(cmd: &Cmd) -> Result<Request, String> {
             if manifest.is_some() {
                 return Err("--manifest requires --from".to_string());
             }
-            let Some(seq) = seq else {
+            let Some(seq_text) = seq else {
                 return Err("restore requires a snapshot sequence number".to_string());
             };
+            let seq = seq_text.parse::<u64>().map_err(|_| {
+                "attached read-only snapshots are not available through the daemon; run without --daemon"
+                    .to_string()
+            })?;
             Ok(Request::Restore {
-                seq: *seq,
+                seq,
                 path: path.clone(),
                 to: to.to_string_lossy().to_string(),
                 overwrite: *overwrite,
                 fidelity: fidelity.map(|f| f.into_mode().as_str().to_string()),
             })
         }
-        Cmd::Ls { seq, path, .. } => Ok(Request::Ls {
-            seq: *seq,
+        Cmd::Ls { snapshot, path, .. } => Ok(Request::Ls {
+            seq: snapshot.parse::<u64>().map_err(|_| {
+                "attached read-only snapshots are not available through the daemon; run without --daemon"
+                    .to_string()
+            })?,
             path: path.clone(),
         }),
         Cmd::Diff { from, to, path } => Ok(Request::Diff {
@@ -10445,6 +10887,7 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "snapshots" => print_snapshot_table(value),
         "versions" => print_versions(value),
         "find" => print_find(value),
+        "import" => print_import(value),
         "status" => print_status(value),
         "providers" => print_providers(value),
         "costs" => print_vault_costs(value),
@@ -10693,6 +11136,74 @@ fn print_setup(value: &serde_json::Value) {
         "  health notifications: {} webhook(s)",
         value["notifications"]["webhooks"]
     );
+}
+
+fn print_import(value: &serde_json::Value) {
+    if let Some(list) = value["snapshots"].as_array() {
+        println!(
+            "restic repository {} ({} snapshot(s))",
+            value["repository_id"].as_str().unwrap_or("?"),
+            list.len()
+        );
+        for snapshot in list {
+            let tags = snapshot["tags"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            println!(
+                "  {}  {}  {}  {}",
+                snapshot["id"].as_str().unwrap_or("?"),
+                snapshot["time"].as_str().unwrap_or("?"),
+                snapshot["hostname"].as_str().unwrap_or(""),
+                tags
+            );
+        }
+    }
+    if let Some(attachment) = value.get("attachment") {
+        println!(
+            "attached as {} ({})",
+            attachment["name"].as_str().unwrap_or("?"),
+            attachment["repo"].as_str().unwrap_or("?")
+        );
+    }
+    if let Some(imported) = value.get("imported") {
+        println!(
+            "imported restic snapshot {} as vault snapshot #{} ({} files, {} new drops)",
+            imported["restic_snapshot"].as_str().unwrap_or("?"),
+            imported["seq"],
+            imported["regular_files"],
+            imported["new_drops"]
+        );
+    }
+    if let Some(detached) = value.get("detached") {
+        println!(
+            "detached {} ({})",
+            detached["name"].as_str().unwrap_or("?"),
+            detached["repo"].as_str().unwrap_or("?")
+        );
+    } else if let Some(list) = value
+        .get("attachments")
+        .and_then(serde_json::Value::as_array)
+    {
+        if list.is_empty() {
+            println!("no attached repositories");
+        } else {
+            for attachment in list {
+                println!(
+                    "  {} {} ({})",
+                    attachment["kind"].as_str().unwrap_or("?"),
+                    attachment["name"].as_str().unwrap_or("?"),
+                    attachment["repo"].as_str().unwrap_or("?")
+                );
+            }
+        }
+    }
 }
 
 fn print_snapshot_table(value: &serde_json::Value) {
@@ -14849,6 +15360,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Snapshots => "snapshots",
         Cmd::Versions { .. } => "versions",
         Cmd::Find { .. } => "find",
+        Cmd::Import { .. } => "import",
         Cmd::Status => "status",
         Cmd::Cancel => "cancel",
         Cmd::Restore { .. } => "restore",

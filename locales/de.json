@@ -231,6 +231,7 @@
     "cli.cmd.completions.about": "Shell-Vervollständigungsskript für `limnium` und `limniumd` ausgeben (bash, zsh, fish, PowerShell, elvish)",
     "cli.cmd.man.about": "Roff-Manpages für `limnium` und jeden Unterbefehl sowie `limniumd` in ein Verzeichnis schreiben (`limnium.1`, `limnium-<cmd>.1`, `limniumd.1`)",
     "cli.cmd.alerts.about": "Alarmierung: Dead-Man's-Switch-Heartbeats und Testalarme (#211); Webhooks werden mit `limnium notify` konfiguriert",
+    "cli.cmd.import.about": "Bestehende Backup-Repositorys einbinden und importieren (#205)",
     "cli.cmd.ai.about": "Opt-in-KI-Assistent: OpenAI-kompatibler Modell-Endpunkt für schreibgeschützte Fragen/Antworten, Duplikatprüfung und Ordnerorganisationspläne (nur beratend)",
     "web.title": "Limnium-Tresor",
     "web.access_token": "Zugriffstoken",
