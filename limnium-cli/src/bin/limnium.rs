@@ -2477,6 +2477,65 @@ enum Cmd {
         #[command(subcommand)]
         action: AnchorAction,
     },
+    /// Generate a selective-disclosure proof for a file in a snapshot
+    /// (#201): membership, or a predicate proof with `--predicate
+    /// size<=N` / `hash-prefix=<hex>`.
+    Prove {
+        /// Snapshot sequence number.
+        seq: u64,
+        /// File path inside the snapshot.
+        path: String,
+        /// Predicate to prove (`size<=N`, `hash-prefix=<hex>`; repeatable).
+        #[arg(long = "predicate")]
+        predicate: Vec<String>,
+        /// `BLAKE3(content)` hex for slice-backed files with hash
+        /// predicates.
+        #[arg(long = "content-hash")]
+        content_hash: Option<String>,
+        /// Write the proof document here (JSON).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify a selective-disclosure proof document (#201) against an
+    /// expected manifest root (default: the proof's declared root).
+    ProveVerify {
+        /// Proof document file (JSON).
+        file: PathBuf,
+        /// Expected manifest root (64-hex or `b3:` text).
+        #[arg(long)]
+        root: Option<String>,
+    },
+    /// Build an `OpenTimestamps`-compatible storage anchor proof for a
+    /// snapshot manifest root (#201; distinct from the catalog `anchor`).
+    StorageAnchor {
+        /// Snapshot sequence number (default: latest).
+        #[arg(long)]
+        seq: Option<u64>,
+        /// Calendar URI recorded in the pending attestation.
+        #[arg(long)]
+        calendar: Option<String>,
+        /// Write the `limnifs-anchor-v1` JSON proof here.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also write the `OpenTimestamps` binary proof here.
+        #[arg(long = "ots-out")]
+        ots_out: Option<PathBuf>,
+    },
+    /// Verify a storage anchor proof (JSON or `.ots`) against a
+    /// manifest root and an optional Bitcoin block header (#201).
+    StorageAnchorVerify {
+        /// Proof file (`limnifs-anchor-v1` JSON or `.ots` bytes).
+        file: PathBuf,
+        /// Expected manifest root (default: the proof's digest).
+        #[arg(long)]
+        root: Option<String>,
+        /// Bitcoin block header as 160-character hex.
+        #[arg(long)]
+        header: Option<String>,
+        /// Bitcoin block header from a file (80 raw bytes or hex).
+        #[arg(long = "header-file")]
+        header_file: Option<PathBuf>,
+    },
     /// Signed compliance report: gather retention, integrity, hold, and
     /// RPO evidence, sign it, verify it, and flag drift (#210)
     Compliance {
@@ -2814,6 +2873,8 @@ fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
             && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "anchor-verify"
             && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || ((cmd_kind == "prove-verify" || cmd_kind == "storage-anchor-verify")
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "device-verify"
             && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "device-import"
@@ -3061,6 +3122,10 @@ fn run_cli() -> ExitCode {
                 | Cmd::Anomalies(_)
                 | Cmd::Worm { .. }
                 | Cmd::Anchor { .. }
+                | Cmd::Prove { .. }
+                | Cmd::ProveVerify { .. }
+                | Cmd::StorageAnchor { .. }
+                | Cmd::StorageAnchorVerify { .. }
                 | Cmd::Compliance { .. }
                 | Cmd::Export {
                     action: ExportAction::Init { .. }
@@ -4513,6 +4578,44 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Hold { action } => hold_cmd(vault_dir, identity, action.as_ref()),
         Cmd::Worm { action } => worm_cmd(vault_dir, identity, &action),
         Cmd::Anchor { action } => anchor_cmd(vault_dir, &action),
+        Cmd::Prove {
+            seq,
+            path,
+            predicate,
+            content_hash,
+            out,
+        } => prove_cmd(
+            vault_dir,
+            seq,
+            &path,
+            &predicate,
+            content_hash.as_deref(),
+            out.as_deref(),
+        ),
+        Cmd::ProveVerify { file, root } => prove_verify_cmd(vault_dir, &file, root.as_deref()),
+        Cmd::StorageAnchor {
+            seq,
+            calendar,
+            out,
+            ots_out,
+        } => storage_anchor_cmd(
+            vault_dir,
+            seq,
+            calendar.as_deref(),
+            out.as_deref(),
+            ots_out.as_deref(),
+        ),
+        Cmd::StorageAnchorVerify {
+            file,
+            root,
+            header,
+            header_file,
+        } => storage_anchor_verify_cmd(
+            &file,
+            root.as_deref(),
+            header.as_deref(),
+            header_file.as_deref(),
+        ),
         Cmd::Compliance { action } => compliance_cmd(vault_dir, &action),
         Cmd::Device { action } => device_cmd(vault_dir, identity, &action),
         Cmd::Photos { action } => photos_cmd(vault_dir, identity, &action),
@@ -11931,6 +12034,7 @@ fn print_secret(value: &serde_json::Value) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn print_report(cmd: &str, value: &serde_json::Value) {
     match cmd {
         "restore" => print_restore(value),
@@ -11964,6 +12068,10 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "worm" => print_worm(value),
         "anchor-show" | "anchor-sign" | "anchor-verify" => print_anchor(value),
         "anchor-witness" => print_anchor_witness(value),
+        "prove" => print_prove(value),
+        "prove-verify" => print_prove_verify(value),
+        "storage-anchor" => print_storage_anchor(value),
+        "storage-anchor-verify" => print_storage_anchor_verify(value),
         "compliance-report" => print_compliance_report(value),
         "compliance-verify" => print_compliance_verify(value),
         "device-inspect" => print_ios_info(value),
@@ -13802,6 +13910,93 @@ fn anchor_cmd(vault_dir: &Path, action: &AnchorAction) -> CmdResult {
     }
 }
 
+fn prove_cmd(
+    vault_dir: &Path,
+    seq: u64,
+    path: &str,
+    predicates: &[String],
+    content_hash: Option<&str>,
+    out: Option<&Path>,
+) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let report =
+            limnium_core::disclosure::prove_snapshot(vault, seq, path, predicates, content_hash)?;
+        if let Some(out_path) = out {
+            let text = serde_json::to_string_pretty(&report.document)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            limnium_core::vault::atomic_write(out_path, text.as_bytes())?;
+        }
+        let mut value = to_json(report)?;
+        if let Some(out_path) = out {
+            value["out"] = serde_json::Value::String(out_path.to_string_lossy().to_string());
+        }
+        Ok(value)
+    })
+}
+
+fn prove_verify_cmd(vault_dir: &Path, file: &Path, root: Option<&str>) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    let bytes = std::fs::read(file)?;
+    let verification = limnium_core::disclosure::verify_proof_document(&bytes, root)?;
+    to_json(verification)
+}
+
+fn storage_anchor_cmd(
+    vault_dir: &Path,
+    seq: Option<u64>,
+    calendar: Option<&str>,
+    out: Option<&Path>,
+    ots_out: Option<&Path>,
+) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    with_vault(vault_dir, |vault| -> CmdResult {
+        let report = limnium_core::disclosure::storage_anchor(
+            vault,
+            seq,
+            calendar,
+            limnium_core::now_ms() / 1_000,
+        )?;
+        if let Some(out_path) = out {
+            let text = serde_json::to_string_pretty(&report.proof)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            limnium_core::vault::atomic_write(out_path, text.as_bytes())?;
+        }
+        if let Some(ots_path) = ots_out {
+            let bytes = limnium_core::disclosure::storage_anchor_ots(&report)?;
+            limnium_core::vault::atomic_write(ots_path, &bytes)?;
+        }
+        let mut value = to_json(&report)?;
+        if let Some(out_path) = out {
+            value["out"] = serde_json::Value::String(out_path.to_string_lossy().to_string());
+        }
+        if let Some(ots_path) = ots_out {
+            value["ots_out"] = serde_json::Value::String(ots_path.to_string_lossy().to_string());
+        }
+        Ok(value)
+    })
+}
+
+fn storage_anchor_verify_cmd(
+    file: &Path,
+    root: Option<&str>,
+    header: Option<&str>,
+    header_file: Option<&Path>,
+) -> CmdResult {
+    let proof = limnium_core::disclosure::load_storage_anchor(file)?;
+    let header_bytes = match header_file {
+        Some(path) => Some(std::fs::read(path)?),
+        None => None,
+    };
+    let verification = limnium_core::disclosure::verify_storage_anchor(
+        &proof,
+        root,
+        header_bytes.as_deref(),
+        header,
+    )?;
+    to_json(verification)
+}
+
 fn parse_verify_mode(
     text: &str,
     sample: usize,
@@ -14217,6 +14412,84 @@ fn print_anchor_witness(value: &serde_json::Value) {
     println!("  source: {}", value["source"].as_str().unwrap_or("?"));
 }
 
+fn print_prove(value: &serde_json::Value) {
+    println!(
+        "proof ({}): {} at seq {} · root {}",
+        value["proof_type"].as_str().unwrap_or("?"),
+        value["path"].as_str().unwrap_or("?"),
+        value["seq"],
+        value["root"].as_str().unwrap_or("?"),
+    );
+    if let Some(digest) = value["content_digest"].as_str() {
+        println!("  content digest: {digest}");
+    }
+    for predicate in value["predicates"].as_array().into_iter().flatten() {
+        println!("  predicate: {}", predicate.as_str().unwrap_or("?"));
+    }
+    if let Some(out) = value["out"].as_str() {
+        println!("  written: {out}");
+    }
+}
+
+fn print_prove_verify(value: &serde_json::Value) {
+    println!(
+        "proof verified: {} at {} ({}) · root {} · size {} B",
+        value["proof_type"].as_str().unwrap_or("?"),
+        value["path"].as_str().unwrap_or("?"),
+        if value["ok"].as_bool().unwrap_or(false) {
+            "ok"
+        } else {
+            "FAILED"
+        },
+        value["root"].as_str().unwrap_or("?"),
+        value["size"],
+    );
+    for predicate in value["predicates"].as_array().into_iter().flatten() {
+        println!("  predicate: {}", predicate.as_str().unwrap_or("?"));
+    }
+}
+
+fn print_storage_anchor(value: &serde_json::Value) {
+    println!(
+        "storage anchor: seq {} · digest {} · status {} · calendar {}",
+        value["seq"],
+        value["root"].as_str().unwrap_or("?"),
+        value["proof"]["attestation"]["kind"]
+            .as_str()
+            .unwrap_or("?"),
+        value["proof"]["attestation"]["calendar"]
+            .as_str()
+            .unwrap_or("?"),
+    );
+    if let Some(out) = value["out"].as_str() {
+        println!("  written: {out}");
+    }
+    if let Some(ots) = value["ots_out"].as_str() {
+        println!("  ots written: {ots}");
+    }
+}
+
+fn print_storage_anchor_verify(value: &serde_json::Value) {
+    let mut line = format!(
+        "storage anchor: {} ({}) · digest {}",
+        value["status"].as_str().unwrap_or("?"),
+        if value["ok"].as_bool().unwrap_or(false) {
+            "ok"
+        } else {
+            "FAILED"
+        },
+        value["digest"].as_str().unwrap_or("?"),
+    );
+    if let Some(height) = value["block_height"].as_u64() {
+        use std::fmt::Write as _;
+        let _ = write!(line, " · block {} · time {}", height, value["block_time"]);
+    }
+    println!("{line}");
+    if let Some(root) = value["merkle_root"].as_str() {
+        println!("  merkle root: {root}");
+    }
+}
+
 fn print_policy_validate(value: &serde_json::Value) {
     let source = value["source"].as_str().unwrap_or("?");
     println!("policy valid (source: {source})");
@@ -14582,6 +14855,10 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             AnchorAction::Verify { .. } => "anchor-verify",
             AnchorAction::Witness { .. } => "anchor-witness",
         },
+        Cmd::Prove { .. } => "prove",
+        Cmd::ProveVerify { .. } => "prove-verify",
+        Cmd::StorageAnchor { .. } => "storage-anchor",
+        Cmd::StorageAnchorVerify { .. } => "storage-anchor-verify",
         Cmd::Export { action } => match action {
             ExportAction::Init { .. } => "export-init",
             ExportAction::Run { .. } => "export-run",

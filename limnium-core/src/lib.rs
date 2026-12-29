@@ -19,6 +19,7 @@ pub mod continuous;
 pub mod cost;
 pub mod credentials;
 pub mod diagnostics;
+pub mod disclosure;
 pub mod docker_volume;
 pub mod drill;
 pub mod dropbox;
