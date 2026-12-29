@@ -164,6 +164,9 @@ jobs:
         run: cargo test -p limnium-cli --test vm_export_cli --no-run
       - name: Export and boot the VM images under qemu
         run: |
-          cargo test -p limnium-cli --test vm_export_cli -- --nocapture --test-threads=1 | tee /tmp/vm-export.log
+          bin=$(find target -type f -executable -name 'vm_export_cli-*' | head -n 1)
+          test -n "$bin"
+          echo "running $bin"
+          sudo "$bin" --nocapture --test-threads=1 | tee /tmp/vm-export.log
           grep -q "LIMNIUM_BOOT_TEST_PASSED kind=qcow2" /tmp/vm-export.log
           grep -q "LIMNIUM_BOOT_TEST_PASSED kind=vhdx" /tmp/vm-export.log
