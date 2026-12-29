@@ -236,7 +236,8 @@ mod boot {
                 let path = entry.path();
                 if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
                     if let Some(version) = name.strip_prefix("vmlinuz-") {
-                        add(path, version);
+                        let version = version.to_string();
+                        add(path, &version);
                     }
                 }
             }
@@ -246,7 +247,7 @@ mod boot {
 
     /// Kernel modules needed to see the virtio disk and mount EROFS, in
     /// dependency order, as (file name, uncompressed bytes).
-    #[allow(clippy::case_sensitive_file_extension_comparison)]
+    #[allow(clippy::case_sensitive_file_extension_comparisons)]
     fn boot_modules(modules_dir: &Path) -> Vec<(String, Vec<u8>)> {
         let version = modules_dir
             .file_name()
