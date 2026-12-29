@@ -1,9 +1,12 @@
 //! Universal restore phase 2 (#207): `limnium restore --export
 //! qcow2|vhdx` VM disk images and the boot initramfs.
 
+#[cfg(unix)]
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
+use std::process::Stdio;
+use std::process::{Command, Output};
 
 fn workdir(name: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -200,6 +203,7 @@ fn vm_export_cli_qcow2_and_vhdx() {
     assert!(bad.contains("vhdx"), "{bad}");
 }
 
+#[cfg(unix)]
 fn cpio_bytes(entries: &[(String, u32, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (index, (name, mode, data)) in entries.iter().enumerate() {
@@ -259,6 +263,7 @@ fn cpio_bytes(entries: &[(String, u32, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+#[cfg(unix)]
 fn gzip(bytes: &[u8]) -> Vec<u8> {
     let mut child = Command::new("gzip")
         .args(["-c", "-n"])
@@ -277,6 +282,7 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
     out.stdout
 }
 
+#[cfg(unix)]
 fn gunzip(bytes: &[u8]) -> Vec<u8> {
     let mut child = Command::new("gzip")
         .args(["-d", "-c"])
@@ -296,6 +302,7 @@ fn gunzip(bytes: &[u8]) -> Vec<u8> {
     out.stdout
 }
 
+#[cfg(unix)]
 fn parse_cpio(archive: &[u8]) -> Vec<(String, u32, Vec<u8>)> {
     let mut entries = Vec::new();
     let mut offset = 0usize;
@@ -326,6 +333,7 @@ fn parse_cpio(archive: &[u8]) -> Vec<(String, u32, Vec<u8>)> {
 /// Merge the exported initramfs with the host's virtio/EROFS kernel
 /// modules into one gzipped newc archive: the kernel unpacks a single
 /// compressed cpio image, and `/init` insmods `/modules.order`.
+#[cfg(unix)]
 fn combined_initramfs(exported_initramfs: &Path, modules: &[(String, Vec<u8>)]) -> Vec<u8> {
     let exported = std::fs::read(exported_initramfs).expect("initramfs bytes");
     let mut entries = parse_cpio(&gunzip(&exported));
