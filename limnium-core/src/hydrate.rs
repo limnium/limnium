@@ -168,6 +168,7 @@ fn restrict_cache_dir(dir: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
 fn restrict_cache_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
