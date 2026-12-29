@@ -263,41 +263,42 @@ fn cpio_bytes(entries: &[(String, u32, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+/// Feed `bytes` to `child`'s stdin on a separate thread while its stdout
+/// drains, so large archives cannot deadlock on a full pipe buffer.
+#[cfg(unix)]
+fn pipe_through(mut child: std::process::Child, bytes: Vec<u8>) -> Output {
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&bytes);
+    });
+    let out = child.wait_with_output().expect("child output");
+    writer.join().expect("stdin writer");
+    out
+}
+
 #[cfg(unix)]
 fn gzip(bytes: &[u8]) -> Vec<u8> {
-    let mut child = Command::new("gzip")
+    let child = Command::new("gzip")
         .args(["-c", "-n"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .expect("spawn gzip");
-    child
-        .stdin
-        .take()
-        .expect("gzip stdin")
-        .write_all(bytes)
-        .expect("write gzip input");
-    let out = child.wait_with_output().expect("gzip output");
+    let out = pipe_through(child, bytes.to_vec());
     assert!(out.status.success(), "gzip failed");
     out.stdout
 }
 
 #[cfg(unix)]
 fn gunzip(bytes: &[u8]) -> Vec<u8> {
-    let mut child = Command::new("gzip")
+    let child = Command::new("gzip")
         .args(["-d", "-c"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn gzip -d");
-    child
-        .stdin
-        .take()
-        .expect("gzip stdin")
-        .write_all(bytes)
-        .expect("write gunzip input");
-    let out = child.wait_with_output().expect("gunzip output");
+    let out = pipe_through(child, bytes.to_vec());
     assert!(out.status.success(), "gunzip failed");
     out.stdout
 }
@@ -337,6 +338,11 @@ fn parse_cpio(archive: &[u8]) -> Vec<(String, u32, Vec<u8>)> {
 fn combined_initramfs(exported_initramfs: &Path, modules: &[(String, Vec<u8>)]) -> Vec<u8> {
     let exported = std::fs::read(exported_initramfs).expect("initramfs bytes");
     let mut entries = parse_cpio(&gunzip(&exported));
+    // The kernel's initramfs unpacker drops files whose parent directory
+    // is not also present in the archive, so add `mods` before its files.
+    if !entries.iter().any(|(name, _, _)| name == "mods") {
+        entries.push(("mods".to_string(), 0o040_755, Vec::new()));
+    }
     let mut order = String::new();
     for (name, bytes) in modules {
         entries.push((format!("mods/{name}"), 0o100_644, bytes.clone()));
@@ -382,6 +388,16 @@ fn combined_initramfs_merges_modules_into_single_gzip_archive() {
     assert_eq!(find("bin/busybox").2, b"BB");
     assert_eq!(find("mods/virtio.ko").2, b"V");
     assert_eq!(find("mods/erofs.ko").2, b"E");
+    assert_eq!(find("mods").1, 0o040_755);
+    let mods_index = decoded
+        .iter()
+        .position(|(name, _, _)| name == "mods")
+        .expect("mods directory");
+    let virtio_index = decoded
+        .iter()
+        .position(|(name, _, _)| name == "mods/virtio.ko")
+        .expect("mods file");
+    assert!(mods_index < virtio_index, "mods dir must precede its files");
     let order = find("modules.order").2;
     assert_eq!(
         String::from_utf8(order).expect("utf8"),
