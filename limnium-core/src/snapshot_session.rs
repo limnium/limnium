@@ -430,14 +430,14 @@ fn begin_zfs(
         let Some(mountpoint) = parts.next().map(str::trim).filter(|text| !text.is_empty()) else {
             continue;
         };
-        let mountpoint_norm = mountpoint.trim_end_matches('/');
-        let matches = source_text == mountpoint
-            || source_text == mountpoint_norm
-            || if mountpoint_norm.is_empty() {
-                source_text.starts_with('/')
-            } else {
-                source_text.starts_with(&format!("{mountpoint_norm}/"))
-            };
+        let mountpoint_norm = mountpoint.replace('\\', "/");
+        let mountpoint_trimmed = mountpoint_norm.trim_end_matches('/');
+        let matches = if mountpoint_trimmed.is_empty() {
+            source_text.starts_with('/')
+        } else {
+            source_text == mountpoint_trimmed
+                || source_text.starts_with(&format!("{mountpoint_trimmed}/"))
+        };
         if matches
             && best
                 .as_ref()
