@@ -41,6 +41,7 @@ mod lock;
 mod matroska;
 pub mod mobile_backup;
 mod multihost;
+pub mod nbd;
 pub mod notify;
 pub mod oauth;
 pub mod onedrive;
@@ -178,6 +179,9 @@ pub use locator::{
 pub use mobile_backup::{
     import_ios_backup, inspect_ios_backup, IosBackupInfo, IosImportOptions, IosImportReport,
     DEFAULT_IOS_BACKUP_TAG,
+};
+pub use nbd::{
+    NbdInfo, NbdListen, NbdOptions, NbdServer, NBD_DEFAULT_EXPORT_NAME, NBD_MAX_READ_BYTES,
 };
 pub use notify::{
     deliver_record, is_low_space_error, load_alerts, push_alert, redact_webhook_url, save_alerts,
