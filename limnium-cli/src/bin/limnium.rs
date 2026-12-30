@@ -14514,26 +14514,30 @@ fn print_agent(json: bool, report: &limnium_core::AgentReport) {
         return;
     }
     println!(
-        "agent: snapshot #{} → {} · pushed {} manifest(s) ({} slab(s), {}) · {} already present",
+        "agent: snapshot #{} → {} · pushed {} manifest(s) ({} slab(s), {}) · {} already present · {} deduped ({})",
         report.latest_seq.unwrap_or(0),
         report.remote,
         report.pushed_manifests,
         report.uploaded_slabs,
         fmt_bytes(report.uploaded_bytes),
         report.skipped_manifests,
+        report.deduped_slabs,
+        fmt_bytes(report.deduped_bytes),
     );
     let _ = std::io::stdout().flush();
 }
 
 fn print_agent_report(value: &serde_json::Value) {
     println!(
-        "agent: snapshot #{} → {} · pushed {} manifest(s) ({} slab(s), {}) · {} already present",
+        "agent: snapshot #{} → {} · pushed {} manifest(s) ({} slab(s), {}) · {} already present · {} deduped ({})",
         value["latest_seq"],
         value["remote"].as_str().unwrap_or("?"),
         value["pushed_manifests"],
         value["uploaded_slabs"],
         fmt_bytes(value["uploaded_bytes"].as_u64().unwrap_or(0)),
         value["skipped_manifests"],
+        value["deduped_slabs"].as_u64().unwrap_or(0),
+        fmt_bytes(value["deduped_bytes"].as_u64().unwrap_or(0)),
     );
 }
 

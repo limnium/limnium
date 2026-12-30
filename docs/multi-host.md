@@ -89,6 +89,37 @@ or `Vault::open` naturally loads the merged catalog.
   reserved names exclude `vault.lock` (engine CAS lock), `limnium.lock`
   (writer lock), and `catalog.lock` (catalog critical section).
 
+## Cross-host dedup on `limnium serve` (#246)
+
+Independent staging vaults that push to one `limnium serve` endpoint
+share the server's content-addressed drop namespace, not a local
+registry. Before uploading a slab, the agent batch-queries the
+server's drop index with `POST /locate` for every drop carried by the
+candidate slabs it is about to send (one request per manifest push).
+When **every** drop of a slab is already indexed server-side, the slab
+upload is skipped: `/locate` continues to resolve those drops through
+the existing server slab(s), so the pushed manifest stays restorable
+and no duplicate bytes are stored.
+
+* Dedup is conservative: a slab with any drop the server does not
+  index yet is uploaded whole, and the server merges the new drops
+  with the existing drop→slab mappings (`or_insert` keeps first).
+* Partial cross-vault overlap therefore stores only the slabs needed
+  to cover drops the server lacks; a second host whose content chunks
+  identically into its own slab (different vault-local slab name)
+  reuses the first host's slab.
+* Upload order is unchanged: slabs for a manifest first, the manifest
+  last; a failed `/locate`, slab upload, or manifest PUT still leaves
+  the snapshot queued in the staging vault.
+* Push statistics report `deduped_slabs` and `deduped_bytes` alongside
+  `uploaded_slabs` / `uploaded_bytes` (also in `limnium agent --json`
+  and serve-sync telemetry).
+* Quota accounting counts only stored bytes: a skipped slab is never
+  charged to the pushing host, and a host's quota only needs to cover
+  the objects that are actually stored for it.
+* Restores of either host's snapshot fetch the existing server slab
+  through `/locate`; ranged reads and TLS/mTLS paths are unchanged.
+
 ## Crash safety
 
 * Crash after the CAS commit, before the manifest/catalog: the index
