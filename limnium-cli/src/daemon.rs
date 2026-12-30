@@ -958,6 +958,8 @@ fn run_scheduled_serve_sync(shared: &Arc<Mutex<Shared>>) {
                     "skipped_manifests": report.skipped_manifests,
                     "uploaded_slabs": report.uploaded_slabs,
                     "uploaded_bytes": report.uploaded_bytes,
+                    "deduped_slabs": report.deduped_slabs,
+                    "deduped_bytes": report.deduped_bytes,
                 }),
             ),
             Err(error) => telemetry(

@@ -107,6 +107,24 @@ fn agent_command(url: &str, src: &Path, token: &str, tag: &str, staging: &Path) 
     cmd
 }
 
+fn agent_json_command(url: &str, src: &Path, token: &str, tag: &str, staging: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_limnium"));
+    cmd.env_remove("LIMNIUM_VAULT")
+        .arg("--json")
+        .arg("--vault")
+        .arg(url)
+        .arg("agent")
+        .arg("--source")
+        .arg(src)
+        .arg("--token")
+        .arg(token)
+        .arg("--tag")
+        .arg(tag)
+        .arg("--staging")
+        .arg(staging);
+    cmd
+}
+
 fn restore_command(url: &str, token: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_limnium"));
     cmd.env_remove("LIMNIUM_VAULT")
@@ -585,6 +603,142 @@ fn count_bin_files(vault: &Path) -> usize {
             })
             .count()
     })
+}
+
+fn count_slab_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                e.file_type().is_ok_and(|t| t.is_file())
+                    && name.starts_with("slab-")
+                    && Path::new(&name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+            })
+            .count()
+    })
+}
+
+fn run_agent_json(
+    url: &str,
+    src: &Path,
+    token: &str,
+    tag: &str,
+    staging: &Path,
+) -> serde_json::Value {
+    let out = agent_json_command(url, src, token, tag, staging)
+        .output()
+        .expect("run agent");
+    assert!(
+        out.status.success(),
+        "agent {tag} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("agent json")
+}
+
+fn assert_both_snapshots_restore(work: &Path, url: &str, shared: &[u8], extra: &[u8]) {
+    let client = HttpClient::new(url, Some("tok-agent1".to_string())).unwrap();
+    let catalog: CatalogReply =
+        serde_json::from_slice(&client.get("/catalog").unwrap().body).expect("catalog json");
+    assert_eq!(catalog.manifests.len(), 2);
+    let mut saw_full = false;
+    let mut saw_shared_only = false;
+    for (index, entry) in catalog.manifests.iter().enumerate() {
+        let dest = work.join(format!("restore-{index}"));
+        let out = Command::new(env!("CARGO_BIN_EXE_limnium"))
+            .env_remove("LIMNIUM_VAULT")
+            .arg("--json")
+            .arg("restore")
+            .arg("--from")
+            .arg(url)
+            .arg("--token")
+            .arg("tok-agent1")
+            .arg("--manifest")
+            .arg(&entry.name)
+            .arg("--to")
+            .arg(&dest)
+            .output()
+            .expect("run restore");
+        assert!(
+            out.status.success(),
+            "restore {} failed: {}",
+            entry.name,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(std::fs::read(dest.join("shared.bin")).unwrap(), shared);
+        if dest.join("extra.bin").exists() {
+            assert_eq!(std::fs::read(dest.join("extra.bin")).unwrap(), extra);
+            saw_full = true;
+        } else {
+            saw_shared_only = true;
+        }
+    }
+    assert!(saw_full && saw_shared_only, "both snapshots restored");
+}
+
+#[test]
+fn agent_push_reports_deduped_slabs_for_shared_content() {
+    let work = workdir("dedup-agents");
+    let vault = work.0.join("vault");
+    let mut config = ServeConfig::default();
+    for name in ["agent1", "agent2"] {
+        config.hosts.insert(
+            name.to_string(),
+            HostConfig {
+                token: format!("tok-{name}"),
+                quota_bytes: None,
+            },
+        );
+    }
+    let server = start_server(&vault, &config);
+    let url = server.url.clone();
+
+    let shared = pattern(400_000, 41);
+    let extra = pattern(120_000, 43);
+    let src1 = work.0.join("src1");
+    let src2 = work.0.join("src2");
+    std::fs::create_dir_all(&src1).unwrap();
+    std::fs::create_dir_all(&src2).unwrap();
+    std::fs::write(src1.join("shared.bin"), &shared).unwrap();
+    std::fs::write(src1.join("extra.bin"), &extra).unwrap();
+    std::fs::write(src2.join("shared.bin"), &shared).unwrap();
+    let staging1 = work.0.join("staging1");
+    let staging2 = work.0.join("staging2");
+
+    let report1 = run_agent_json(&url, &src1, "tok-agent1", "host-one", &staging1);
+    assert!(
+        report1["uploaded_slabs"].as_u64().is_some_and(|n| n >= 1),
+        "{report1}"
+    );
+    assert_eq!(report1["deduped_slabs"].as_u64(), Some(0), "{report1}");
+    assert_eq!(report1["deduped_bytes"].as_u64(), Some(0), "{report1}");
+
+    let report2 = run_agent_json(&url, &src2, "tok-agent2", "host-two", &staging2);
+    assert_eq!(report2["pushed_manifests"].as_u64(), Some(1), "{report2}");
+    assert_eq!(report2["uploaded_slabs"].as_u64(), Some(0), "{report2}");
+    let deduped_slabs = report2["deduped_slabs"].as_u64().expect("deduped_slabs");
+    let deduped_bytes = report2["deduped_bytes"].as_u64().expect("deduped_bytes");
+    assert!(deduped_slabs >= 1, "{report2}");
+    assert!(deduped_bytes > 0, "{report2}");
+
+    // Only the first host's slabs are stored; the second host's quota
+    // is charged for its manifest only.
+    assert!(count_slab_files(&staging2) >= 1);
+    assert_eq!(count_slab_files(&vault), count_slab_files(&staging1));
+    let stats = read_stats(&vault);
+    let first = stats.hosts.get("agent1").expect("agent1 stats");
+    let second = stats.hosts.get("agent2").expect("agent2 stats");
+    assert!(first.stored_bytes > 0, "{first:?}");
+    assert!(second.stored_bytes > 0, "{second:?}");
+    assert!(
+        second.stored_bytes < deduped_bytes,
+        "second host charged for deduped slab: {second:?} vs {deduped_bytes}"
+    );
+
+    assert_both_snapshots_restore(&work.0, &url, &shared, &extra);
 }
 
 #[test]
