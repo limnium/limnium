@@ -663,6 +663,25 @@ CI runners.
   `--fidelity strict` is used. Treat snapshots from untrusted sources
   with scrutiny.
 
+### Hydration cache (#256)
+
+- **Owner-only**: `<vault>/hydration/` is created with 0700 permissions
+  and every index/range file with 0600 on Unix (tightened again on open).
+- **Sealed on encrypted vaults**: `unlock_with_identity` installs an
+  AEAD subkey derived from the master key (HMAC-SHA256 domain
+  separation); cached ranges are written as `LHSC` envelopes with a
+  fresh 24-byte nonce and AAD binding `(slab id, offset, len)`. A
+  tampered, truncated, or legacy plaintext entry under a sealed cache
+  is dropped and treated as a miss — never served as data. A locked
+  handle does not serve sealed bytes.
+- **Purge and wipe**: `limnium cache purge` (and `clear()`) deletes
+  every indexed range, orphan `.cache`/temp files, and resets the index;
+  `set_wipe_on_close` purges on handle drop for ephemeral read-only
+  handlers. Unencrypted vaults still store ranges unsealed (0600).
+- **Residual risk**: the cache is a cache — tampering can force a
+  re-fetch but cannot forge slab bytes, because the paged slab reader
+  verifies frame hashes before use.
+
 ### Air-gap export (A4, A5)
 
 - **Marked volume only**: exports require the random id marker

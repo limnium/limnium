@@ -194,6 +194,7 @@
     "cli.cmd.agent.about": "Haz una instantánea local de un origen (bóveda de staging = cola sin conexión) y envía nuevos slabs + manifiestos a un punto `limnium serve` (idempotente, tolerante a modo offline). Pasa la URL del punto como `--vault` global",
     "cli.cmd.prune.about": "Poda instantáneas antiguas según una política de retención GFS (o `--keep-latest`)",
     "cli.cmd.gc.about": "Elimina slabs con tombstone vencidos (simulación salvo `--execute`)",
+    "cli.cmd.cache.about": "Inspeccionar o purgar la caché de hidratación en disco",
     "cli.cmd.placement.about": "Ve o establece la configuración de colocación por niveles (`<vault>/tier.json`)",
     "cli.cmd.retention.about": "Ve o establece la política de retención automática del daemon (`<vault>/daemon.json`)",
     "cli.cmd.tier.about": "Transiciones de nivel como palanca de retención: planifica o aplica transiciones hot → warm → cold con proyección de costo (#18)",

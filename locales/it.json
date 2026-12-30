@@ -194,6 +194,7 @@
     "cli.cmd.agent.about": "Crea un'istantanea locale di un'origine (caveau di staging = coda offline) e invia nuovi slab + manifesti a un endpoint `limnium serve` (idempotente, tollerante all'offline). Passa l'URL dell'endpoint come `--vault` globale",
     "cli.cmd.prune.about": "Elimina le vecchie istantanee secondo un criterio di conservazione GFS (o `--keep-latest`)",
     "cli.cmd.gc.about": "Elimina gli slab tombstonati scaduti (simulazione salvo `--execute`)",
+    "cli.cmd.cache.about": "Ispeziona o svuota la cache di idratazione su disco",
     "cli.cmd.placement.about": "Visualizza o imposta la configurazione di collocazione per livelli (`<vault>/tier.json`)",
     "cli.cmd.retention.about": "Visualizza o imposta il criterio di conservazione automatica del daemon (`<vault>/daemon.json`)",
     "cli.cmd.tier.about": "Transizioni di livello come leva di conservazione: pianifica o applica transizioni hot → warm → cold con proiezione dei costi (#18)",

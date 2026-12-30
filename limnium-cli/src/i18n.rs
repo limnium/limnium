@@ -866,6 +866,7 @@ pub mod keys {
         "agent",
         "prune",
         "gc",
+        "cache",
         "placement",
         "retention",
         "tier",
