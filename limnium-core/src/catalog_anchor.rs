@@ -136,6 +136,17 @@ pub struct CatalogHead {
 ///
 /// Returns an error when `catalog.json` exists but is malformed.
 pub fn read_catalog_head(vault_dir: &Path) -> Result<CatalogHead> {
+    read_catalog_head_with_key(vault_dir, None)
+}
+
+/// Like [`read_catalog_head`], unwrapping a sealed `catalog.json` with
+/// `metadata_key` (#253). The returned digest is over the on-disk bytes
+/// (ciphertext envelope when sealed) — the exact bytes the anchor
+/// covered.
+pub fn read_catalog_head_with_key(
+    vault_dir: &Path,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
+) -> Result<CatalogHead> {
     let path = vault_dir.join(crate::multihost::CATALOG_FILE);
     if !path.exists() {
         return Ok(CatalogHead {
@@ -144,15 +155,17 @@ pub fn read_catalog_head(vault_dir: &Path) -> Result<CatalogHead> {
         });
     }
     let bytes = fs::read(&path)?;
-    let catalog = crate::multihost::load_catalog(vault_dir)?;
+    let catalog = crate::multihost::load_catalog_with_key(vault_dir, metadata_key)?;
     Ok(CatalogHead {
         digest: Some(vaultkeys::blake3_hex(&bytes)),
         snapshots: catalog.snapshots,
     })
 }
 
-/// Read the live catalog: `(digest hex, snapshots, max_seq)`.
-fn catalog_state(vault_dir: &Path) -> Result<(String, u64, u64)> {
+fn catalog_state_with_key(
+    vault_dir: &Path,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
+) -> Result<(String, u64, u64)> {
     let path = vault_dir.join(crate::multihost::CATALOG_FILE);
     if !path.exists() {
         return Err(VaultError::Corrupt(
@@ -160,7 +173,7 @@ fn catalog_state(vault_dir: &Path) -> Result<(String, u64, u64)> {
         ));
     }
     let bytes = fs::read(&path)?;
-    let catalog = crate::multihost::load_catalog(vault_dir)?;
+    let catalog = crate::multihost::load_catalog_with_key(vault_dir, metadata_key)?;
     let snapshots = u64::try_from(catalog.snapshots.len()).unwrap_or(u64::MAX);
     let max_seq = catalog.snapshots.iter().map(|e| e.seq).max().unwrap_or(0);
     let digest = vaultkeys::hex_encode(&limnifs_core::hash_section(&bytes));
@@ -190,7 +203,23 @@ pub fn sign_catalog_anchor(
     identity: &SigningIdentity,
     now_ms: u64,
 ) -> Result<CatalogAnchor> {
-    let (catalog_digest, snapshots, max_seq) = catalog_state(vault_dir)?;
+    sign_catalog_anchor_with_key(vault_dir, identity, now_ms, None)
+}
+
+/// Like [`sign_catalog_anchor`], reading a sealed catalog with
+/// `metadata_key` (#253). The anchor digest covers the on-disk bytes
+/// (the sealed envelope when sealed).
+///
+/// # Errors
+///
+/// As [`sign_catalog_anchor`].
+pub fn sign_catalog_anchor_with_key(
+    vault_dir: &Path,
+    identity: &SigningIdentity,
+    now_ms: u64,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
+) -> Result<CatalogAnchor> {
+    let (catalog_digest, snapshots, max_seq) = catalog_state_with_key(vault_dir, metadata_key)?;
     let mut anchor = CatalogAnchor {
         version: CATALOG_ANCHOR_VERSION,
         catalog_digest,
@@ -245,7 +274,21 @@ pub fn verify_catalog_anchor(
     vault_dir: &Path,
     anchor: &CatalogAnchor,
 ) -> Result<CatalogAnchorVerification> {
-    let (catalog_digest, snapshots, max_seq) = catalog_state(vault_dir)?;
+    verify_catalog_anchor_with_key(vault_dir, anchor, None)
+}
+
+/// Like [`verify_catalog_anchor`], unwrapping a sealed catalog with
+/// `metadata_key` (#253).
+///
+/// # Errors
+///
+/// As [`verify_catalog_anchor`].
+pub fn verify_catalog_anchor_with_key(
+    vault_dir: &Path,
+    anchor: &CatalogAnchor,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
+) -> Result<CatalogAnchorVerification> {
+    let (catalog_digest, snapshots, max_seq) = catalog_state_with_key(vault_dir, metadata_key)?;
     let trusted = vaultkeys::trusted_signers(vault_dir)?;
     Ok(verify_anchor_against(
         anchor,

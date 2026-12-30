@@ -589,6 +589,17 @@ pub struct KeyState {
     pub generation: u64,
     pub created_ms: u64,
     pub updated_ms: u64,
+    /// Opt-in path-confidential metadata sealing (#253): thin manifests
+    /// and `catalog.json` are stored as AEAD envelopes under the
+    /// master-key-derived metadata key. Omitted from legacy state files
+    /// (defaults to `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub metadata_sealed: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One recipient's wrapped master-key envelope (`keys/<recipient>.json`).
@@ -1208,6 +1219,7 @@ impl VaultKeyStore {
                     generation: 1,
                     created_ms: 0,
                     updated_ms: 0,
+                    metadata_sealed: false,
                 }));
             }
             return Ok(None);
@@ -1354,6 +1366,60 @@ impl VaultKeyStore {
         Ok(state_bytes.len() as u64)
     }
 
+    /// Whether the vault has opted in to sealed snapshot metadata
+    /// (#253). An absent key state (unencrypted legacy vault) is false.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `keys/state.json` exists but is malformed.
+    pub fn metadata_sealed(&self) -> Result<bool> {
+        Ok(self.state()?.is_some_and(|state| state.metadata_sealed))
+    }
+
+    /// Set or clear the sealed-metadata opt-in flag in `keys/state.json`,
+    /// preserving every other field (including on-disk rotation
+    /// envelopes). Requires an existing key state — metadata sealing is
+    /// keyed from the vault master key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault has no encryption keys or the
+    /// state file cannot be written.
+    pub fn set_metadata_sealed(&self, sealed: bool, now_ms: u64) -> Result<KeyState> {
+        let state = self.state()?.ok_or_else(|| {
+            corrupt(
+                "vault has no encryption keys; run `limnium key add --recipient` before sealing metadata",
+            )
+        })?;
+        if state.metadata_sealed == sealed {
+            return Ok(state);
+        }
+        let mut updated = state;
+        updated.metadata_sealed = sealed;
+        updated.updated_ms = now_ms;
+        self.write_state(&updated)?;
+        Ok(updated)
+    }
+
+    /// Derive the metadata sealing key (#253) from the master key
+    /// unwrapped with `identity`. The metadata key is
+    /// `BLAKE3("limnium vault metadata key v1" || master_key)`; it is
+    /// never stored on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault has no keys or `identity` cannot
+    /// unwrap the master key.
+    pub fn derive_metadata_key(
+        &self,
+        identity: &RecipientIdentity,
+    ) -> Result<crate::sealmeta::MetadataKey> {
+        let unwrapped = self.unwrap(identity)?;
+        Ok(crate::sealmeta::MetadataKey::derive_from_master(
+            &unwrapped.master_key,
+        ))
+    }
+
     /// Total byte size of `vault.key` plus all files under
     /// `<vault>/keys/`.
     ///
@@ -1415,6 +1481,7 @@ impl VaultKeyStore {
             generation: 1,
             created_ms: now_ms,
             updated_ms: now_ms,
+            metadata_sealed: false,
         };
         let state_len = self.write_state(&state)?;
         Ok(KeyInitReport {
@@ -1844,6 +1911,7 @@ impl VaultKeyStore {
             generation,
             created_ms: state.created_ms,
             updated_ms: now_ms,
+            metadata_sealed: state.metadata_sealed,
         };
         let state_len = self.write_state(&new_state)?;
         Ok(KeyRotationReport {
@@ -1909,6 +1977,11 @@ impl VaultKeyStore {
             recipients,
         })
     }
+}
+
+/// Whether `<vault>` has opt-in sealed metadata (`keys/state.json`).
+pub fn vault_metadata_sealed(vault_dir: &Path) -> Result<bool> {
+    VaultKeyStore::new(vault_dir).metadata_sealed()
 }
 
 #[cfg(test)]

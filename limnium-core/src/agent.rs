@@ -90,6 +90,12 @@ pub struct AgentReport {
 pub fn run_agent(opts: &AgentOptions) -> Result<AgentReport> {
     fs::create_dir_all(&opts.staging)?;
     let mut vault = Vault::open(&opts.staging)?;
+    if vault.metadata_sealed() {
+        return Err(VaultError::Corrupt(
+            "agent staging vault metadata is sealed: an agent staging vault must be unsealed (push to a sealed serve endpoint seals server-side)"
+                .to_string(),
+        ));
+    }
     let _snapshot = vault.snapshot(&opts.source, &opts.tag, &opts.snapshot_options)?;
     vault.checkpoint()?;
     let entries: Vec<SnapshotEntry> = vault.snapshots().to_vec();
@@ -129,12 +135,6 @@ pub fn run_agent(opts: &AgentOptions) -> Result<AgentReport> {
         &mut report,
     )?;
     Ok(report)
-}
-
-#[derive(Deserialize)]
-struct CatalogFile {
-    #[serde(default)]
-    snapshots: Vec<SnapshotEntry>,
 }
 
 /// Push an existing local vault's slabs and manifests to a `limnium
@@ -178,13 +178,49 @@ pub fn push_vault_to_serve_with_tls(
     tls: &ClientTlsOptions,
     limits: &RateLimitConfig,
 ) -> Result<AgentReport> {
-    let text = fs::read_to_string(vault_dir.join("catalog.json"))?;
-    let catalog: CatalogFile = serde_json::from_str(&text)?;
+    push_vault_to_serve_with_identity(vault_dir, remote, token, tls, limits, None)
+}
+
+/// Like [`push_vault_to_serve_with_tls`], unlocking a sealed-metadata
+/// vault (#253) with `identity` so sealed manifests are pushed as
+/// plaintext for the server to re-seal under its own vault key.
+///
+/// # Errors
+///
+/// Returns [`VaultError`] for unreadable vault files, a sealed vault
+/// without an identity/metadata key, invalid TLS options, network,
+/// protocol, or integrity failures.
+pub fn push_vault_to_serve_with_identity(
+    vault_dir: &Path,
+    remote: &str,
+    token: Option<&str>,
+    tls: &ClientTlsOptions,
+    limits: &RateLimitConfig,
+    identity: Option<&Path>,
+) -> Result<AgentReport> {
+    let sealed_state = crate::vaultkeys::vault_metadata_sealed(vault_dir)?;
+    let metadata_key = match (
+        identity,
+        crate::snapshot_fs::vault_has_encryption_keys(vault_dir),
+    ) {
+        (Some(path), true) => {
+            let identity = crate::vaultkeys::RecipientIdentity::load(path)?;
+            Some(crate::vaultkeys::VaultKeyStore::new(vault_dir).derive_metadata_key(&identity)?)
+        }
+        _ => None,
+    };
+    let catalog = crate::multihost::load_catalog_with_key(vault_dir, metadata_key.as_ref())?;
     let mut entries = catalog.snapshots;
     entries.sort_by_key(|entry| entry.seq);
     let mut manifests: Vec<(String, Vec<u8>)> = Vec::with_capacity(entries.len());
     for entry in &entries {
-        let bytes = fs::read(vault_dir.join("snapshots").join(entry.manifest.as_str()))?;
+        let raw = fs::read(vault_dir.join("snapshots").join(entry.manifest.as_str()))?;
+        let bytes = crate::sealmeta::open_manifest(
+            metadata_key.as_ref(),
+            &raw,
+            sealed_state,
+            &format!("snapshot {} manifest", entry.seq),
+        )?;
         manifests.push((entry.manifest.clone(), bytes));
     }
     let index_bytes = fs::read(vault_dir.join("vault.idx"))?;
@@ -824,6 +860,7 @@ mod tests {
                 tls_client_ca: None,
                 require_client_cert: false,
                 tokens: BTreeMap::new(),
+                identity: None,
             },
         )
         .expect("serve")
@@ -985,6 +1022,7 @@ mod tests {
                 tls_client_ca: None,
                 require_client_cert: false,
                 tokens: BTreeMap::new(),
+                identity: None,
             },
         )
         .expect("serve");

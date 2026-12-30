@@ -245,6 +245,9 @@ pub struct WebDavBridge {
     vault_dir: PathBuf,
     manifests_dir: PathBuf,
     catalog: Mutex<DavCatalog>,
+    /// Metadata key for sealed manifests (#253); `None` reads only
+    /// plaintext manifests.
+    metadata_key: Option<crate::sealmeta::MetadataKey>,
 }
 
 impl WebDavBridge {
@@ -257,7 +260,20 @@ impl WebDavBridge {
             vault_dir,
             manifests_dir,
             catalog: Mutex::new(DavCatalog::new()),
+            metadata_key: None,
         }
+    }
+
+    /// Open a read-only view that transparently unwraps sealed metadata
+    /// manifests (#253) with `metadata_key`.
+    #[must_use]
+    pub fn with_metadata_key(
+        vault_dir: impl Into<PathBuf>,
+        metadata_key: crate::sealmeta::MetadataKey,
+    ) -> Self {
+        let mut bridge = Self::new(vault_dir);
+        bridge.metadata_key = Some(metadata_key);
+        bridge
     }
 
     /// Handle one `WebDAV` request. `raw_path` is the request path
@@ -441,7 +457,15 @@ impl WebDavBridge {
             if unchanged {
                 continue;
             }
-            let Some(snap) = load_manifest_snapshot(&self.manifests_dir, name, *stamp) else {
+            let sealed_state =
+                crate::vaultkeys::vault_metadata_sealed(&self.vault_dir).unwrap_or(false);
+            let Some(snap) = load_manifest_snapshot(
+                &self.manifests_dir,
+                name,
+                *stamp,
+                self.metadata_key.as_ref(),
+                sealed_state,
+            ) else {
                 catalog.manifests.remove(name);
                 continue;
             };
@@ -561,14 +585,23 @@ fn load_manifest_snapshot(
     manifests_dir: &Path,
     name: &str,
     stamp: FileStamp,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
+    sealed_state: bool,
 ) -> Option<DavSnapshot> {
     let seq = parse_seq_name(name)?;
     let path = manifests_dir.join(name);
-    let bytes = fs::read(&path).ok()?;
-    if u64::try_from(bytes.len()).ok() != Some(stamp.len) {
+    let raw = fs::read(&path).ok()?;
+    if u64::try_from(raw.len()).ok() != Some(stamp.len) {
         // Changed between stat and read; next request re-reads.
         return None;
     }
+    let bytes = crate::sealmeta::open_manifest(
+        metadata_key,
+        &raw,
+        sealed_state,
+        &format!("snapshot {seq} manifest"),
+    )
+    .ok()?;
     let (blob, root_inode) = parse_manifest(&bytes).ok()?;
     let paths = query::path_map(&blob, root_inode).ok()?;
     Some(DavSnapshot {

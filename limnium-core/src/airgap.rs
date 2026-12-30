@@ -668,7 +668,10 @@ fn collect_vault_files(
 /// BLAKE3 (hex) of the live `catalog.json`, `None` when the vault has
 /// no catalog yet.
 fn read_catalog_digest(vault_dir: &Path) -> Option<String> {
-    crate::read_catalog_head(vault_dir).ok()?.digest
+    // Digest the on-disk bytes directly so sealed catalogs (#253) are
+    // covered without needing the metadata key.
+    let bytes = fs::read(vault_dir.join(crate::multihost::CATALOG_FILE)).ok()?;
+    Some(crate::vaultkeys::blake3_hex(&bytes))
 }
 
 /// Stream-copy `source` to `target` while hashing it: `(bytes, hex digest)`.

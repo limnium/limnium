@@ -129,21 +129,60 @@ fn catalog_process_mutex() -> &'static Mutex<()> {
 }
 
 /// Load `<vault>/catalog.json`; an absent catalog is an empty catalog.
+/// Sealed catalogs require a metadata key — use
+/// [`load_catalog_with_key`] on sealed vaults.
 pub(crate) fn load_catalog(vault_dir: &Path) -> Result<Catalog> {
+    load_catalog_with_key(vault_dir, None)
+}
+
+/// Load `<vault>/catalog.json`, transparently unwrapping a sealed
+/// metadata envelope (#253) with `key`. Plaintext catalogs pass through
+/// unchanged while the vault is unsealed, and are rejected once the
+/// key state records sealed metadata (downgrade guard).
+pub(crate) fn load_catalog_with_key(
+    vault_dir: &Path,
+    key: Option<&crate::sealmeta::MetadataKey>,
+) -> Result<Catalog> {
     let path = vault_dir.join(CATALOG_FILE);
     if !path.exists() {
         return Ok(Catalog::empty());
     }
-    let text = fs::read_to_string(&path)?;
-    let mut catalog: Catalog = serde_json::from_str(&text)?;
+    let bytes = fs::read(&path)?;
+    let sealed_state = crate::vaultkeys::vault_metadata_sealed(vault_dir)?;
+    let plaintext = crate::sealmeta::open_catalog(key, &bytes, sealed_state)?;
+    let mut catalog: Catalog = serde_json::from_slice(&plaintext)?;
     catalog.version = CATALOG_VERSION;
     Ok(catalog)
 }
 
-/// Persist the catalog via the vault's unique-temp atomic replace.
+/// Whether the on-disk `catalog.json` is a sealed metadata envelope.
+pub(crate) fn catalog_is_sealed(vault_dir: &Path) -> Result<bool> {
+    let path = vault_dir.join(CATALOG_FILE);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let bytes = fs::read(&path)?;
+    Ok(crate::sealmeta::is_sealed_catalog(&bytes))
+}
+
+/// Persist the catalog via the vault's unique-temp atomic replace
+/// (seals it when the vault's key state has sealed metadata).
 pub(crate) fn save_catalog(vault_dir: &Path, catalog: &Catalog) -> Result<()> {
+    save_catalog_with_key(vault_dir, catalog, None)
+}
+
+/// Persist the catalog, sealing it with `key` when the vault's key
+/// state records sealed metadata (#253). A sealed vault without a key
+/// fails closed.
+pub(crate) fn save_catalog_with_key(
+    vault_dir: &Path,
+    catalog: &Catalog,
+    key: Option<&crate::sealmeta::MetadataKey>,
+) -> Result<()> {
     let text = serde_json::to_string_pretty(catalog)?;
-    crate::vault::atomic_write(&vault_dir.join(CATALOG_FILE), text.as_bytes())
+    let sealed_state = crate::vaultkeys::vault_metadata_sealed(vault_dir)?;
+    let bytes = crate::sealmeta::encode_catalog_for_write(key, text.as_bytes(), sealed_state)?;
+    crate::vault::atomic_write(&vault_dir.join(CATALOG_FILE), &bytes)
 }
 
 /// Merge `incoming` rows into `base` (the on-disk view) without losing
@@ -172,11 +211,16 @@ pub(crate) fn merge_catalog(vault_dir: &Path, base: &mut Catalog, incoming: &Cat
 /// Refresh a writer's in-memory catalog from disk, merging any rows
 /// another host committed since its last refresh. A no-op when the
 /// on-disk catalog does not exist (fresh vault, not yet created).
-pub(crate) fn refresh_catalog(vault_dir: &Path, local: &mut Catalog) -> Result<()> {
+/// Like [`refresh_catalog`], unwrapping a sealed catalog with `key`.
+pub(crate) fn refresh_catalog_with_key(
+    vault_dir: &Path,
+    local: &mut Catalog,
+    key: Option<&crate::sealmeta::MetadataKey>,
+) -> Result<()> {
     if !vault_dir.join(CATALOG_FILE).exists() {
         return Ok(());
     }
-    let mut disk = load_catalog(vault_dir)?;
+    let mut disk = load_catalog_with_key(vault_dir, key)?;
     let incoming = std::mem::replace(local, Catalog::empty());
     merge_catalog(vault_dir, &mut disk, &incoming);
     *local = disk;
