@@ -63,6 +63,7 @@ pub mod retention;
 pub mod s3;
 pub mod scrub;
 pub mod search;
+pub mod search_index;
 pub mod serve;
 pub mod serve_ui;
 pub mod sftp;
@@ -234,8 +235,15 @@ pub use scrub::{
     select_sample, RetrievalVolume, ScrubMode, ScrubOptions, ScrubReport, VerifiedJournal,
 };
 pub use search::{
-    path_history, HistoryOptions, MatchField, PathHistoryReport, PathVersion, SearchChange,
-    SearchHit, SearchKind, SearchQuery, SearchReport,
+    path_history, path_history_streaming, path_history_with_usage, search_vault,
+    search_vault_streaming, search_vault_with_usage, HistoryOptions, MatchField, PathHistoryReport,
+    PathVersion, SearchChange, SearchHit, SearchKind, SearchQuery, SearchReport,
+};
+pub use search_index::{
+    build_index, clear_index, index_dir, index_file_path, index_status, update_index_after_change,
+    ContentIdentity, IndexEntry, IndexRoot, IndexSnapshotRef, SearchIndexClearReport,
+    SearchIndexFile, SearchIndexQueryState, SearchIndexState, SearchIndexStatus, SearchIndexUsage,
+    SEARCH_INDEX_DIR, SEARCH_INDEX_FILE, SEARCH_INDEX_KIND, SEARCH_INDEX_VERSION,
 };
 pub use serve::{HostConfig, ServeConfig, Server, TlsInfo};
 pub use sftp::{SftpAttrs, SftpClient, SftpError, SftpObjectInfo, SftpStatus, SftpTransport};

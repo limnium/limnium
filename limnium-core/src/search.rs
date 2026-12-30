@@ -8,14 +8,25 @@
 //!
 //! ## Index lifecycle
 //!
-//! There is **no persistent index**. Every query streams the snapshot
-//! catalog's thin manifests in ascending sequence order: one manifest is
-//! parsed at a time, its derived path map is released before the next,
-//! and the only cross-snapshot state is one compact record per unique
-//! `(source, path)` (content identity + the current version run). An
-//! index can never go stale, has no rebuild or repair step, and produces
-//! the same output for the same vault state and query. Name/path/metadata
-//! search reads zero slab bytes.
+//! By default every query streams the snapshot catalog's thin manifests
+//! in ascending sequence order: one manifest is parsed at a time, its
+//! derived path map is released before the next, and the only
+//! cross-snapshot state is one compact record per unique `(source, path)`
+//! (content identity + the current version run). Streaming can never go
+//! stale, has no rebuild or repair step, and produces the same output
+//! for the same vault state and query. Name/path/metadata search reads
+//! zero slab bytes.
+//!
+//! The optional persistent index ([`crate::search_index`], #255) is a
+//! local derived cache under `<vault>/search-index/` keyed by snapshot
+//! manifest root. When it exists and its snapshot references match the
+//! catalog exactly, [`search_vault`] and [`path_history`] serve path/
+//! name/metadata queries from it instead of parsing manifests; both
+//! paths share the same ranking, version-run, and ordering code, so
+//! results are identical. A missing, stale, unreadable, or incompatible
+//! index falls back to streaming with a notice. Content search
+//! (`--content`) always streams manifests and payloads, so the
+//! secret-exclusion and budget rules below apply unchanged.
 //!
 //! Content search (`--content`) is opt-in and reads payload prefixes
 //! through the existing vault slab source (respecting encryption keys,
@@ -55,14 +66,18 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use limnifs_core::inode::{ContentHandle, Inode, SliceRef};
-use limnifs_core::query::{self, PathEntry};
+use limnifs_core::inode::{ContentHandle, Inode};
+use limnifs_core::query;
 use limnifs_core::slab_source::SlabSource;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
 use crate::pit::normalize_snapshot_path;
 use crate::retention::path_matches;
+pub use crate::search_index::SearchIndexUsage;
+use crate::search_index::{
+    content_identity_for, ContentIdentity, SearchIndexFile, SearchIndexLoad,
+};
 use crate::vault::{parse_manifest, NodeKind, SnapshotEntry, Vault};
 
 /// Default maximum number of hits returned when [`SearchQuery::limit`] is
@@ -388,25 +403,86 @@ pub struct PathHistoryReport {
 
 /// Search every selected snapshot for `query` (#113).
 ///
+/// The optional persistent index ([`crate::search_index`], #255) serves
+/// path/name/metadata queries when it exists and is fresh; otherwise
+/// (and always for opt-in content search) the selected manifests are
+/// streamed. Both paths produce identical reports.
+///
 /// # Errors
 ///
 /// [`VaultError::InvalidSearch`] for invalid query arguments,
 /// [`VaultError::Corrupt`] for an encrypted vault without an unlocked
 /// identity or corrupt manifests, and the underlying locator errors when
 /// content search cannot read a payload.
-#[allow(clippy::too_many_lines)] // one linear scan over the selected snapshots
 pub fn search_vault(vault: &mut Vault, query: &SearchQuery) -> Result<SearchReport> {
+    search_vault_with_usage(vault, query).map(|(report, _usage)| report)
+}
+
+/// [`search_vault`] plus how the query was served: the fresh index fast
+/// path, a streaming fallback with its notice, or content streaming
+/// (#255).
+///
+/// # Errors
+///
+/// Same as [`search_vault`].
+pub fn search_vault_with_usage(
+    vault: &mut Vault,
+    query: &SearchQuery,
+) -> Result<(SearchReport, SearchIndexUsage)> {
+    search_vault_common_prepare(vault, query)?;
+    if query.content {
+        let report = search_vault_inner(vault, query, None)?;
+        return Ok((report, SearchIndexUsage::content_streaming()));
+    }
+    match crate::search_index::load_fresh_index(vault) {
+        SearchIndexLoad::Fresh(index) => {
+            let report = search_vault_inner(vault, query, Some(index.as_ref()))?;
+            Ok((report, SearchIndexUsage::used()))
+        }
+        SearchIndexLoad::Fallback { state, notice } => {
+            let report = search_vault_inner(vault, query, None)?;
+            Ok((report, SearchIndexUsage::fallback(state, notice)))
+        }
+    }
+}
+
+/// Force the streaming manifest scan for [`search_vault`], bypassing any
+/// persistent index. Exposed for the parity tests and callers that want
+/// the streaming path explicitly.
+///
+/// # Errors
+///
+/// Same as [`search_vault`].
+pub fn search_vault_streaming(vault: &mut Vault, query: &SearchQuery) -> Result<SearchReport> {
+    search_vault_common_prepare(vault, query)?;
+    search_vault_inner(vault, query, None)
+}
+
+fn search_vault_common_prepare(vault: &mut Vault, query: &SearchQuery) -> Result<()> {
     query.validate()?;
-    let qtext = query.query.trim().to_string();
-    let qlower = qtext.to_lowercase();
     vault.require_key_for_encrypted("search")?;
     if vault.is_multi_host() {
         vault.refresh()?;
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)] // one linear scan over the selected snapshots
+fn search_vault_inner(
+    vault: &mut Vault,
+    query: &SearchQuery,
+    index: Option<&SearchIndexFile>,
+) -> Result<SearchReport> {
+    let qtext = query.query.trim().to_string();
+    let qlower = qtext.to_lowercase();
     let snapshots_total = vault.snapshots().len();
     let selection = build_selection(vault.snapshots(), |entry| snapshot_included(entry, query));
     let limit = query.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
     let content_enabled = query.content;
+    debug_assert!(
+        index.is_none() || !content_enabled,
+        "content search must stream manifests"
+    );
     let content_max_file = query
         .content_max_file_bytes
         .unwrap_or(DEFAULT_CONTENT_MAX_FILE_BYTES);
@@ -437,33 +513,60 @@ pub fn search_vault(vault: &mut Vault, query: &SearchQuery) -> Result<SearchRepo
     let mut content_remaining = content_budget;
 
     for (ord, snapshot) in selection.entries.iter().enumerate() {
+        let source_id = selection.source_ids[ord];
+        let prev_same = selection.prev_same_source[ord];
+        if let Some(index) = index {
+            let entries = index.root_entries(&snapshot.root).ok_or_else(|| {
+                VaultError::Corrupt(format!(
+                    "search index has no path table for snapshot #{} root {}",
+                    snapshot.seq, snapshot.root
+                ))
+            })?;
+            let mut tasks: Vec<ContentTask<'_>> = Vec::new();
+            for item in entries {
+                if !entry_passes(query, extension_filter.as_deref(), &item.path) {
+                    continue;
+                }
+                let view = EntryView {
+                    display: &item.path,
+                    kind: item.kind,
+                    size: item.size,
+                    mode: item.mode,
+                    mtime_ns: item.mtime_ns,
+                    uid: item.uid,
+                    gid: item.gid,
+                    content: &item.content,
+                    inode: None,
+                };
+                observe_entry(
+                    &selection,
+                    query,
+                    &qtext,
+                    &qlower,
+                    snapshot,
+                    source_id,
+                    ord,
+                    prev_same,
+                    &view,
+                    content_enabled,
+                    &mut report,
+                    &mut hits,
+                    &mut tracks,
+                    &mut tasks,
+                );
+            }
+            continue;
+        }
         let manifest = vault.manifest_bytes(snapshot.seq)?;
         let (blob, root_inode) = parse_manifest(&manifest)?;
         let paths = query::path_map(&blob, root_inode)?;
-        let source_id = selection.source_ids[ord];
-        let prev_same = selection.prev_same_source[ord];
         let mut tasks: Vec<ContentTask<'_>> = Vec::new();
         for (path_buf, entry) in &paths {
             if path_buf.as_os_str().is_empty() {
                 continue;
             }
             let display = path_buf.to_string_lossy().replace('\\', "/");
-            if let Some(pattern) = query.path.as_deref() {
-                if !path_matches(pattern, &display) {
-                    continue;
-                }
-            }
-            let kind = node_kind(entry.mode);
-            if let Some(ext) = &extension_filter {
-                if path_extension(&display).as_deref() != Some(ext.as_str()) {
-                    continue;
-                }
-            }
-            if query
-                .exclude
-                .iter()
-                .any(|pattern| path_matches(pattern, &display))
-            {
+            if !entry_passes(query, extension_filter.as_deref(), &display) {
                 continue;
             }
             let inode = blob.inode_by_number(entry.inode_number).ok_or_else(|| {
@@ -472,6 +575,18 @@ pub fn search_vault(vault: &mut Vault, query: &SearchQuery) -> Result<SearchRepo
                     entry.inode_number, snapshot.seq
                 ))
             })?;
+            let content = content_identity_for(inode);
+            let view = EntryView {
+                display: &display,
+                kind: node_kind(entry.mode),
+                size: entry.size,
+                mode: entry.mode,
+                mtime_ns: entry.mtime_ns,
+                uid: inode.uid,
+                gid: inode.gid,
+                content: &content,
+                inode: Some(inode),
+            };
             observe_entry(
                 &selection,
                 query,
@@ -481,10 +596,7 @@ pub fn search_vault(vault: &mut Vault, query: &SearchQuery) -> Result<SearchRepo
                 source_id,
                 ord,
                 prev_same,
-                &display,
-                entry,
-                kind,
-                inode,
+                &view,
                 content_enabled,
                 &mut report,
                 &mut hits,
@@ -527,7 +639,7 @@ pub fn search_vault(vault: &mut Vault, query: &SearchQuery) -> Result<SearchRepo
 /// Groups consecutive snapshots (per source) whose content identity is
 /// unchanged into one [`PathVersion`]; versions are ordered by source
 /// then first sequence number. Snapshots are limited to those matching
-/// `options`.
+/// `options`. Uses the fresh persistent index when available (#255).
 ///
 /// # Errors
 ///
@@ -538,13 +650,67 @@ pub fn path_history(
     path: &str,
     options: &HistoryOptions,
 ) -> Result<PathHistoryReport> {
+    path_history_with_usage(vault, path, options).map(|(report, _usage)| report)
+}
+
+/// [`path_history`] plus how the query was served (index fast path vs
+/// streaming fallback with its notice) (#255).
+///
+/// # Errors
+///
+/// Same as [`path_history`].
+pub fn path_history_with_usage(
+    vault: &Vault,
+    path: &str,
+    options: &HistoryOptions,
+) -> Result<(PathHistoryReport, SearchIndexUsage)> {
+    let normalized = validate_history_path(path)?;
+    validate_history_options(options)?;
+    match crate::search_index::load_fresh_index(vault) {
+        SearchIndexLoad::Fresh(index) => {
+            let report = path_history_inner(vault, &normalized, options, Some(index.as_ref()))?;
+            Ok((report, SearchIndexUsage::used()))
+        }
+        SearchIndexLoad::Fallback { state, notice } => {
+            let report = path_history_inner(vault, &normalized, options, None)?;
+            Ok((report, SearchIndexUsage::fallback(state, notice)))
+        }
+    }
+}
+
+/// Force the streaming manifest scan for [`path_history`], bypassing any
+/// persistent index. Exposed for the parity tests and callers that want
+/// the streaming path explicitly.
+///
+/// # Errors
+///
+/// Same as [`path_history`].
+pub fn path_history_streaming(
+    vault: &Vault,
+    path: &str,
+    options: &HistoryOptions,
+) -> Result<PathHistoryReport> {
+    let normalized = validate_history_path(path)?;
+    validate_history_options(options)?;
+    path_history_inner(vault, &normalized, options, None)
+}
+
+fn validate_history_path(path: &str) -> Result<String> {
     let normalized = normalize_snapshot_path(path);
     if normalized.is_empty() {
         return Err(VaultError::InvalidSearch(
             "path history needs a non-empty snapshot path".to_string(),
         ));
     }
-    validate_history_options(options)?;
+    Ok(normalized)
+}
+
+fn path_history_inner(
+    vault: &Vault,
+    normalized: &str,
+    options: &HistoryOptions,
+    index: Option<&SearchIndexFile>,
+) -> Result<PathHistoryReport> {
     let selection = build_selection(vault.snapshots(), |entry| {
         options
             .source
@@ -552,53 +718,61 @@ pub fn path_history(
             .is_none_or(|source| path_matches(source, &entry.source))
             && options.tag.as_deref().is_none_or(|tag| entry.tag == tag)
     });
-    let target = Path::new(&normalized);
+    let target = Path::new(normalized);
+    let target_display = target.to_string_lossy().replace('\\', "/");
     let mut runs: BTreeMap<usize, VersionCore> = BTreeMap::new();
     let mut versions: Vec<PathVersion> = Vec::new();
     for (ord, snapshot) in selection.entries.iter().enumerate() {
-        let manifest = vault.manifest_bytes(snapshot.seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
-        let paths = query::path_map(&blob, root_inode)?;
-        let Some(entry) = paths.get(target) else {
-            continue;
+        let (kind, size, content) = if let Some(index) = index {
+            let entries = index.root_entries(&snapshot.root).ok_or_else(|| {
+                VaultError::Corrupt(format!(
+                    "search index has no path table for snapshot #{} root {}",
+                    snapshot.seq, snapshot.root
+                ))
+            })?;
+            let Some(entry) = entries.iter().find(|entry| entry.path == target_display) else {
+                continue;
+            };
+            (entry.kind, entry.size, entry.content.clone())
+        } else {
+            let manifest = vault.manifest_bytes(snapshot.seq)?;
+            let (blob, root_inode) = parse_manifest(&manifest)?;
+            let paths = query::path_map(&blob, root_inode)?;
+            let Some(entry) = paths.get(target) else {
+                continue;
+            };
+            let inode = blob.inode_by_number(entry.inode_number).ok_or_else(|| {
+                VaultError::Corrupt(format!(
+                    "inode {} missing from metadata (snapshot #{})",
+                    entry.inode_number, snapshot.seq
+                ))
+            })?;
+            (
+                node_kind(entry.mode),
+                entry.size,
+                content_identity_for(inode),
+            )
         };
-        let inode = blob.inode_by_number(entry.inode_number).ok_or_else(|| {
-            VaultError::Corrupt(format!(
-                "inode {} missing from metadata (snapshot #{})",
-                entry.inode_number, snapshot.seq
-            ))
-        })?;
         let source_id = selection.source_ids[ord];
         let prev_same = selection.prev_same_source[ord];
-        let kind = node_kind(entry.mode);
         if let Some(run) = runs.get_mut(&source_id) {
-            if prev_same == Some(run.end_ord)
-                && run.kind == kind
-                && inode_matches_key(&run.content_key, inode)
-            {
+            if prev_same == Some(run.end_ord) && run.kind == kind && run.content_key == content {
                 run.end_ord = ord;
                 continue;
             }
             let contiguous = prev_same == Some(run.end_ord);
-            let next = VersionCore::start(
-                content_key_for(inode),
-                kind,
-                entry.size,
-                ord,
-                Some(run),
-                contiguous,
-            );
+            let next = VersionCore::start(content, kind, size, ord, Some(run), contiguous);
             let old = std::mem::replace(run, next);
-            versions.push(history_version(&selection, source_id, &normalized, &old));
+            versions.push(history_version(&selection, source_id, normalized, &old));
             continue;
         }
         runs.insert(
             source_id,
-            VersionCore::start(content_key_for(inode), kind, entry.size, ord, None, false),
+            VersionCore::start(content, kind, size, ord, None, false),
         );
     }
     for (source_id, run) in runs {
-        versions.push(history_version(&selection, source_id, &normalized, &run));
+        versions.push(history_version(&selection, source_id, normalized, &run));
     }
     versions.sort_by(|a, b| {
         a.source
@@ -606,7 +780,7 @@ pub fn path_history(
             .then_with(|| a.first_seq.cmp(&b.first_seq))
     });
     Ok(PathHistoryReport {
-        path: normalized,
+        path: normalized.to_string(),
         snapshots_scanned: selection.entries.len(),
         versions,
     })
@@ -748,87 +922,44 @@ fn format_utc(ms: u64) -> String {
     )
 }
 
-/// Canonical content identity of one inode for version grouping.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ContentKey {
-    Inline {
-        len: usize,
-        hash_a: u64,
-        hash_b: u64,
-    },
-    Slices(Vec<SliceRef>),
-    Directory([u8; 32]),
-    Symlink(String),
-    Opaque,
+/// One path observation fed to the shared search/history engine. The
+/// streaming path fills `inode` (for opt-in content reads); the indexed
+/// path borrows the stored path table entry.
+struct EntryView<'a, 'b> {
+    display: &'a str,
+    kind: NodeKind,
+    size: u64,
+    mode: u32,
+    mtime_ns: u64,
+    uid: u32,
+    gid: u32,
+    content: &'a ContentIdentity,
+    inode: Option<&'b Inode>,
 }
 
-fn fingerprint(bytes: &[u8]) -> (u64, u64) {
-    let mut a: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut b: u64 = 0xcbf2_9ce4_8422_2325 ^ 0x9e37_79b9_7f4a_7c15;
-    for (index, byte) in bytes.iter().enumerate() {
-        let value = u64::from(*byte);
-        a = (a ^ value).wrapping_mul(0x0000_0100_0000_01b3);
-        b = (b ^ value ^ (index as u64).wrapping_mul(0x9e37_79b9))
-            .wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    (a, b)
-}
-
-fn content_key_for(inode: &Inode) -> ContentKey {
-    match &inode.content_handle {
-        ContentHandle::InlineData(bytes) => {
-            let (hash_a, hash_b) = fingerprint(bytes);
-            ContentKey::Inline {
-                len: bytes.len(),
-                hash_a,
-                hash_b,
-            }
-        }
-        ContentHandle::SliceMap(slices) => ContentKey::Slices(slices.clone()),
-        ContentHandle::Directory(hash) => ContentKey::Directory(*hash),
-        ContentHandle::Symlink(target) => ContentKey::Symlink(target.clone()),
-        ContentHandle::SharedInline(_) | ContentHandle::Device(_) | ContentHandle::Pipe(_) => {
-            ContentKey::Opaque
+/// Path-level filters shared by both backends (`--path`, `--extension`,
+/// `--exclude`), applied before any per-entry work.
+fn entry_passes(query: &SearchQuery, extension_filter: Option<&str>, display: &str) -> bool {
+    if let Some(pattern) = query.path.as_deref() {
+        if !path_matches(pattern, display) {
+            return false;
         }
     }
-}
-
-fn inode_matches_key(key: &ContentKey, inode: &Inode) -> bool {
-    match key {
-        ContentKey::Inline {
-            len,
-            hash_a,
-            hash_b,
-        } => match &inode.content_handle {
-            ContentHandle::InlineData(bytes) => {
-                let (a, b) = fingerprint(bytes);
-                *len == bytes.len() && *hash_a == a && *hash_b == b
-            }
-            _ => false,
-        },
-        ContentKey::Slices(slices) => matches!(
-            &inode.content_handle,
-            ContentHandle::SliceMap(candidate) if candidate == slices
-        ),
-        ContentKey::Directory(hash) => matches!(
-            &inode.content_handle,
-            ContentHandle::Directory(candidate) if candidate == hash
-        ),
-        ContentKey::Symlink(target) => matches!(
-            &inode.content_handle,
-            ContentHandle::Symlink(candidate) if candidate == target
-        ),
-        ContentKey::Opaque => matches!(
-            &inode.content_handle,
-            ContentHandle::SharedInline(_) | ContentHandle::Device(_) | ContentHandle::Pipe(_)
-        ),
+    if let Some(ext) = extension_filter {
+        if path_extension(display).as_deref() != Some(ext) {
+            return false;
+        }
     }
+    !query
+        .exclude
+        .iter()
+        .any(|pattern| path_matches(pattern, display))
 }
 
 /// One version run's shared, source-relative core.
 #[derive(Clone, Debug)]
 struct VersionCore {
-    content_key: ContentKey,
+    content_key: ContentIdentity,
     kind: NodeKind,
     size: u64,
     /// Ordinal in [`SnapshotSelection::entries`] of the first snapshot
@@ -843,7 +974,7 @@ struct VersionCore {
 
 impl VersionCore {
     fn start(
-        content_key: ContentKey,
+        content_key: ContentIdentity,
         kind: NodeKind,
         size: u64,
         start_ord: usize,
@@ -1061,24 +1192,28 @@ fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
     !needle_lower.is_empty() && haystack.to_lowercase().contains(needle_lower)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn metadata_matches(
     query_lower: &str,
     snapshot: &SnapshotEntry,
     path: &str,
-    entry: &PathEntry,
-    inode: &Inode,
+    mode: u32,
+    mtime_ns: u64,
+    uid: u32,
+    gid: u32,
+    size: u64,
 ) -> bool {
-    let kind = if query::is_directory(entry.mode) {
+    let kind = if query::is_directory(mode) {
         "dir"
     } else {
         "file"
     };
     let extension = path_extension(path).unwrap_or_default();
-    let mode = format!("{:04o}", entry.mode & 0o7777);
-    let mtime = format_utc(entry.mtime_ns / 1_000_000);
-    let uid = inode.uid.to_string();
-    let gid = inode.gid.to_string();
-    let size = entry.size.to_string();
+    let mode = format!("{:04o}", mode & 0o7777);
+    let mtime = format_utc(mtime_ns / 1_000_000);
+    let uid = uid.to_string();
+    let gid = gid.to_string();
+    let size = size.to_string();
     [
         snapshot.tag.as_str(),
         snapshot.source.as_str(),
@@ -1102,7 +1237,7 @@ fn secret_excluded(path: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn observe_entry<'a>(
+fn observe_entry<'b>(
     selection: &SnapshotSelection,
     query: &SearchQuery,
     qtext: &str,
@@ -1111,31 +1246,40 @@ fn observe_entry<'a>(
     source_id: usize,
     ord: usize,
     prev_same: Option<usize>,
-    display: &str,
-    entry: &PathEntry,
-    kind: NodeKind,
-    inode: &'a Inode,
+    view: &EntryView<'_, 'b>,
     content_enabled: bool,
     report: &mut SearchReport,
     hits: &mut Vec<SearchHit>,
     tracks: &mut BTreeMap<usize, BTreeMap<String, PathTrack>>,
-    tasks: &mut Vec<ContentTask<'a>>,
+    tasks: &mut Vec<ContentTask<'b>>,
 ) {
-    let eligible = run_eligible(query, kind, entry.size);
-    let name = display.rsplit('/').next().unwrap_or(display).to_string();
+    let display = view.display;
+    let kind = view.kind;
+    let eligible = run_eligible(query, kind, view.size);
+    let name = display.rsplit('/').next().unwrap_or(display);
     let name_score = if eligible {
-        filename_score(qtext, &name).unwrap_or(0)
+        filename_score(qtext, name).unwrap_or(0)
     } else {
         0
     };
     let matched_path = eligible && path_match_score(qtext, display).is_some();
-    let matched_metadata =
-        query.metadata && eligible && metadata_matches(qlower, snapshot, display, entry, inode);
+    let matched_metadata = query.metadata
+        && eligible
+        && metadata_matches(
+            qlower,
+            snapshot,
+            display,
+            view.mode,
+            view.mtime_ns,
+            view.uid,
+            view.gid,
+            view.size,
+        );
     let path_tracks = tracks.entry(source_id).or_default();
     if let Some(track) = path_tracks.get_mut(display) {
         if prev_same == Some(track.core.end_ord)
             && track.core.kind == kind
-            && inode_matches_key(&track.core.content_key, inode)
+            && track.core.content_key == *view.content
         {
             track.core.end_ord = ord;
             if matched_metadata {
@@ -1150,9 +1294,9 @@ fn observe_entry<'a>(
         None => (false, None),
     };
     let core = VersionCore::start(
-        content_key_for(inode),
+        view.content.clone(),
         kind,
-        entry.size,
+        view.size,
         ord,
         previous,
         contiguous,
@@ -1173,22 +1317,22 @@ fn observe_entry<'a>(
             hits.push(hit);
         }
     }
-    if content_enabled
-        && eligible
-        && kind == NodeKind::File
-        && matches!(
-            &inode.content_handle,
-            ContentHandle::InlineData(_) | ContentHandle::SliceMap(_)
-        )
-    {
-        if !query.include_secrets && secret_excluded(display) {
-            report.content_redacted_files += 1;
-        } else {
-            tasks.push(ContentTask {
-                source_id,
-                path: display.to_string(),
-                inode,
-            });
+    if content_enabled && eligible && kind == NodeKind::File {
+        if let Some(inode) = view.inode {
+            if matches!(
+                &inode.content_handle,
+                ContentHandle::InlineData(_) | ContentHandle::SliceMap(_)
+            ) {
+                if !query.include_secrets && secret_excluded(display) {
+                    report.content_redacted_files += 1;
+                } else {
+                    tasks.push(ContentTask {
+                        source_id,
+                        path: display.to_string(),
+                        inode,
+                    });
+                }
+            }
         }
     }
 }

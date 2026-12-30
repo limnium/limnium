@@ -39,6 +39,11 @@ limnium versions docs/thesis.ch                  # every snapshot revision (arra
 limnium versions docs/thesis.ch --history --json
 limnium versions docs/thesis.ch --history --tag nightly --source /Users/me/Documents
 
+# Optional persistent search index (#255): fast path for find/versions
+limnium index build                               # build/rebuild from all manifests
+limnium index status --json                       # fresh | stale | missing | ...
+limnium index clear                               # remove search-index directory
+
 # Time travel with the hit's snapshot ids
 limnium diff 11 12 --path docs
 limnium cat 11 docs/notes.md
@@ -164,8 +169,63 @@ payload is read. Content is never cached or persisted by search.
 
 ## Index lifecycle
 
-**There is no persistent search index.** Every query streams the vault's
-thin snapshot manifests in ascending sequence order:
+`limnium find` and `limnium versions --history` use an optional
+persistent local index when it is present and fresh (#255):
+
+```sh
+limnium index build     # build/rebuild <vault>/search-index/index.json
+limnium index status    # fresh | stale | missing | unreadable | incompatible
+limnium index clear     # remove the index directory
+```
+
+The index is a derived cache keyed by snapshot **manifest root**: each
+unique root owns one path table (path, kind, size, mode, mtime, uid/gid,
+and the derived content identity used for version runs), and the index
+records the catalog's `(seq, root, manifest)` references in ascending
+sequence order. Indexed fields are path/name/metadata only — **no file
+payloads, no content-search terms, no snippets, and no query results**.
+`--content` always streams manifests and reads bounded payload prefixes,
+so the secret-exclusion and budget rules above apply unchanged.
+
+### Lifecycle and freshness
+
+* The index is opt-in: it exists only after `limnium index build`.
+* Snapshot creation and prune update an existing index incrementally:
+  new manifest roots are parsed once (a root shared by an unchanged
+  snapshot is reused), and pruned snapshots plus roots no longer
+  referenced are dropped. `limnium index build` rebuilds from every
+  catalog manifest and produces byte-identical output for identical
+  vault state (deterministic ordering: catalog sequence, sorted root
+  map, manifest path order).
+* Freshness is exact: the index's snapshot references `(seq, root,
+  manifest)` must equal the live catalog's. A missing, stale,
+  unreadable, or incompatible (format `version: 1`) index never fails a
+  query — the query falls back to streaming the manifests and prints a
+  notice on stderr (for example `notice: search index stale (snapshot(s)
+  #4 not indexed); streamed snapshot manifests (run `limnium index
+  build` to rebuild)`). `limnium index status --json` reports the same
+  state and notice.
+* Clearing the index (`limnium index clear`) or deleting
+  `<vault>/search-index/` by hand leaves the vault completely
+  functional: searches stream manifests, and snapshots/prune continue.
+* Indexed and streaming queries share the same ranking, version-run
+  grouping, metadata matching, and deterministic ordering; a
+  differential test asserts identical reports across the query matrix
+  and path history.
+
+### Privacy
+
+Thin snapshot manifests already store paths, metadata, and inline
+content handles unencrypted (encrypted vaults keep their manifests
+unencrypted too); the index stores only those same derived fields plus
+content-identity hashes, and never payload bytes, content-search terms,
+or results. An unreadable or incompatible index is ignored rather than
+trusted; the index carries no cross-vault state.
+
+### Streaming path (always available)
+
+Without a fresh index (or with `--content`), every query streams the
+vault's thin snapshot manifests in ascending sequence order:
 
 1. the catalog is filtered by `--source`/`--tag`/`--from`/`--to`/
    `--since`/`--until`;
@@ -180,17 +240,14 @@ thin snapshot manifests in ascending sequence order:
 
 Consequences:
 
-* **Nothing needs rebuilding or repairing** — a search always reflects
-  the current catalog and manifests; pruning or adding snapshots is
-  picked up on the next query.
+* **Nothing needs rebuilding or repairing** for streaming queries — a
+  search always reflects the current catalog and manifests; pruning or
+  adding snapshots is picked up on the next query (and an existing index
+  is updated incrementally on snapshot/prune).
 * Name/path/metadata search performs **zero slab reads**.
-* Memory is bounded by one manifest plus per-unique-path state, and
-  output is deterministic (no unordered map iteration in result paths).
-* A persistent incremental index (e.g. for content) is deliberately not
-  introduced in this pass: it would add a rebuild/repair lifecycle and
-  a second privacy surface for cached text. The streaming design is the
-  documented lifecycle until profiling on the 10k-snapshot corpus shows
-  a need; content search remains opt-in and bounded either way.
+* Memory is bounded by one manifest plus per-unique-path state (or one
+  loaded index), and output is deterministic (no unordered map iteration
+  in result paths).
 
 ## Time-travel browsing in the CLI
 
@@ -207,7 +264,9 @@ The CLI is the parity surface for every time-travel operation:
   existing restored tree.
 * **Daemon parity** — `limnium --daemon find ...` (IPC `Request::Search`)
   and `limnium --daemon versions <path> --history` (IPC
-  `Request::PathHistory`) run against the resident `limniumd` vault lock.
+  `Request::PathHistory`) run against the resident `limniumd` vault lock;
+  `limnium --daemon index build|status|clear` use IPC
+  `Request::IndexBuild|IndexStatus|IndexClear`.
 
 ### GUI and Finder/Spotlight (#113 follow-up status)
 

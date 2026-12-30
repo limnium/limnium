@@ -2144,6 +2144,15 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             )
             .map_err(|e| e.to_string())
         }),
+        Request::IndexStatus => with_vault_json(shared, |vault| {
+            Ok::<_, String>(limnium_core::search_index::index_status(vault))
+        }),
+        Request::IndexBuild => with_vault_json(shared, |vault| {
+            limnium_core::search_index::build_index(vault).map_err(|e| e.to_string())
+        }),
+        Request::IndexClear => with_vault_json(shared, |vault| {
+            limnium_core::search_index::clear_index(vault).map_err(|e| e.to_string())
+        }),
         Request::Restore {
             seq,
             path,

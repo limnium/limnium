@@ -181,6 +181,7 @@
     "cli.cmd.snapshots.about": "列出快照",
     "cli.cmd.versions.about": "某个路径在所有快照中的每个已记录版本",
     "cli.cmd.find.about": "跨快照和版本搜索文件名、路径和元数据（以及可选的文件内容）（#113）。别名：`search`",
+    "cli.cmd.index.about": "可选的本地持久搜索索引：构建、查看或清除 `find` 与 `versions --history` 的快速路径 (#255)",
     "cli.cmd.status.about": "保险库状态：计数、磁盘字节数、缩减倍数",
     "cli.cmd.cancel.about": "取消守护进程正在进行的快照（如果有）（`--daemon`）",
     "cli.cmd.restore.about": "将快照（或子树）恢复到目标位置",

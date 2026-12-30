@@ -181,6 +181,7 @@
     "cli.cmd.snapshots.about": "Elenca le istantanee",
     "cli.cmd.versions.about": "Ogni revisione registrata di un percorso attraverso le istantanee",
     "cli.cmd.find.about": "Cerca nomi di file, percorsi e metadati (e facoltativamente il contenuto) tra istantanee e versioni (#113). Alias: `search`",
+    "cli.cmd.index.about": "Indice di ricerca locale persistente facoltativo: crea, ispeziona o cancella il percorso rapido per `find` e `versions --history` (#255)",
     "cli.cmd.status.about": "Stato del caveau: conteggi, byte su disco, la cifra di riduzione",
     "cli.cmd.cancel.about": "Annulla l'istantanea in corso del daemon, se presente (`--daemon`)",
     "cli.cmd.restore.about": "Ripristina un'istantanea (o un sottoalbero) in una destinazione",

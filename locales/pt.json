@@ -181,6 +181,7 @@
     "cli.cmd.snapshots.about": "Lista os instantâneos",
     "cli.cmd.versions.about": "Toda revisão registrada de um caminho entre instantâneos",
     "cli.cmd.find.about": "Pesquisa nomes de arquivos, caminhos e metadados (e opcionalmente conteúdo) em instantâneos e versões (#113). Alias: `search`",
+    "cli.cmd.index.about": "Índice de pesquisa local persistente opcional: construir, inspecionar ou limpar o caminho rápido para `find` e `versions --history` (#255)",
     "cli.cmd.status.about": "Status do cofre: contagens, bytes em disco, o número de redução",
     "cli.cmd.cancel.about": "Cancela o instantâneo em andamento do daemon, se houver (`--daemon`)",
     "cli.cmd.restore.about": "Restaura um instantâneo (ou uma subárvore) para um destino",

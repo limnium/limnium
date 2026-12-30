@@ -166,6 +166,12 @@ pub enum Request {
         #[serde(default)]
         tag: Option<String>,
     },
+    /// Persistent search index state (#255).
+    IndexStatus,
+    /// Build or rebuild the persistent search index (#255).
+    IndexBuild,
+    /// Remove the persistent search index directory (#255).
+    IndexClear,
     /// Restore a snapshot (or `--path` subtree) into `to`.
     Restore {
         seq: u64,

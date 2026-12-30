@@ -181,6 +181,7 @@
     "cli.cmd.snapshots.about": "Snapshots auflisten",
     "cli.cmd.versions.about": "Jede erfasste Revision eines Pfads über Snapshots hinweg",
     "cli.cmd.find.about": "Dateinamen, Pfade und Metadaten (und optional Dateiinhalte) über Snapshots und Versionen durchsuchen (#113). Alias: `search`",
+    "cli.cmd.index.about": "Optionaler persistenter lokaler Suchindex: erstellen, prüfen oder löschen des Schnellpfads für `find` und `versions --history` (#255)",
     "cli.cmd.status.about": "Vault-Status: Anzahlen, Bytes auf Datenträger, die Reduktionszahl",
     "cli.cmd.cancel.about": "Den laufenden Snapshot des Daemons abbrechen, falls vorhanden (`--daemon`)",
     "cli.cmd.restore.about": "Einen Snapshot (oder einen Teilbaum) in ein Ziel wiederherstellen",

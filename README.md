@@ -282,6 +282,9 @@ limnium find manual --metadata                   # tag/source, kind, mode, uid/g
 limnium find "quarterly forecast" --content      # opt-in, bounded, local-only payload search
 limnium find draft --exclude '*.tmp' --json      # deterministic JSON report
 limnium versions docs/thesis.ch --history --json # content versions + added/changed info
+limnium index build                              # optional persistent path/metadata index (#255)
+limnium index status --json                      # fresh | stale | missing | unreadable | incompatible
+limnium index clear                              # remove the index; streaming still works
 ```
 
 `limnium find` (`limnium search`) matches filenames/paths
@@ -295,12 +298,14 @@ ids, first/last times, and `added`/`changed` change info with size delta.
 Content search is opt-in and bounded (`--content-max-file-bytes`,
 `--content-budget`), skips binary files, and never reads paths matching
 the default secret exclusions (`.env`, keys, `.ssh`, credentials, …)
-unless `--include-secrets` is passed. There is no persistent index: each
-query streams thin manifests, so nothing needs rebuilding or repairing
-and name/path/metadata search reads zero slab bytes. The hit snapshot
-ids feed straight into `ls`, `cat`, `diff`, and `restore --path` for
-copying a selected file or subtree from any point in time. Details and
-the GUI / Finder / Spotlight integration design:
+unless `--include-secrets` is passed. The optional persistent index
+(`limnium index build|status|clear`) accelerates `find` and
+`versions --history` when fresh, is updated incrementally on snapshot
+and prune, and otherwise falls back to streaming thin manifests with a
+notice; name/path/metadata search reads zero slab bytes. The hit
+snapshot ids feed straight into `ls`, `cat`, `diff`, and
+`restore --path` for copying a selected file or subtree from any point
+in time. Details and the GUI / Finder / Spotlight integration design:
 [`docs/search.md`](docs/search.md).
 
 ### Metadata fidelity (#19, #23)

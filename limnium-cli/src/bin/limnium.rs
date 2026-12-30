@@ -1779,6 +1779,17 @@ enum AlertsAction {
     },
 }
 
+/// Actions for the optional persistent search index (#255).
+#[derive(Clone, Copy, Subcommand)]
+enum IndexAction {
+    /// Build (or rebuild) the persistent index from every snapshot manifest.
+    Build,
+    /// Show index state: fresh, stale, missing, unreadable, or incompatible.
+    Status,
+    /// Remove the persistent index directory (search falls back to streaming).
+    Clear,
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
@@ -1935,6 +1946,12 @@ enum Cmd {
         /// Total payload budget for --content (default 64MiB).
         #[arg(long)]
         content_budget: Option<String>,
+    },
+    /// Optional persistent local search index: build, inspect, or clear the
+    /// fast path for `find` and `versions --history` (#255).
+    Index {
+        #[command(subcommand)]
+        action: IndexAction,
     },
     /// Vault status: counts, bytes on disk, the reduction figure.
     Status,
@@ -3618,18 +3635,39 @@ fn versions_cmd(
     }
     with_vault(vault_dir, |vault| -> CmdResult {
         if history {
-            let report = vault.path_history_with(
+            let (report, usage) = limnium_core::search::path_history_with_usage(
+                vault,
                 path,
                 &limnium_core::search::HistoryOptions {
                     source: source.map(str::to_string),
                     tag: tag.map(str::to_string),
                 },
             )?;
+            print_index_usage_notice(&usage);
             return serde_json::to_value(report)
                 .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()));
         }
         let versions = vault.file_versions(path)?;
         serde_json::to_value(versions).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    })
+}
+
+/// Surface a search-index fallback notice on stderr without changing
+/// the machine-readable report (#255).
+fn print_index_usage_notice(usage: &limnium_core::search::SearchIndexUsage) {
+    if let Some(notice) = &usage.notice {
+        eprintln!("notice: {notice}");
+    }
+}
+
+fn index_cmd(vault_dir: &Path, identity: Option<&Path>, action: IndexAction) -> CmdResult {
+    with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
+        match action {
+            IndexAction::Build => to_json(limnium_core::search_index::build_index(vault)?),
+            IndexAction::Status => to_json(limnium_core::search_index::index_status(vault)),
+            IndexAction::Clear => to_json(limnium_core::search_index::clear_index(vault)?),
+        }
     })
 }
 
@@ -3724,7 +3762,8 @@ fn find_cmd(
 ) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
         unlock_vault(vault, identity)?;
-        let report = vault.search(query)?;
+        let (report, usage) = limnium_core::search::search_vault_with_usage(vault, query)?;
+        print_index_usage_notice(&usage);
         serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
     })
 }
@@ -3872,6 +3911,30 @@ fn print_find(value: &serde_json::Value) {
             value["content_skipped_binary"],
             value["content_truncated"].as_bool().unwrap_or(false),
         );
+    }
+}
+
+fn print_index(value: &serde_json::Value) {
+    if let Some(cleared) = value["cleared"].as_bool() {
+        println!(
+            "search index: {} · {}",
+            if cleared { "cleared" } else { "not present" },
+            value["index_dir"].as_str().unwrap_or("?"),
+        );
+        return;
+    }
+    println!(
+        "search index: {} · {} snapshot(s), {} indexed · {} root(s), {} path(s) · {} · {}",
+        value["state"].as_str().unwrap_or("?"),
+        value["snapshots"],
+        value["indexed_snapshots"],
+        value["roots"],
+        value["paths"],
+        fmt_bytes(value["bytes"].as_u64().unwrap_or(0)),
+        value["index_dir"].as_str().unwrap_or("?"),
+    );
+    if let Some(notice) = value["notice"].as_str() {
+        eprintln!("notice: {notice}");
     }
 }
 
@@ -4595,6 +4658,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Find { .. } => Err(limnium_core::VaultError::Corrupt(
             "internal: find is dispatched directly from main".to_string(),
         )),
+        Cmd::Index { action } => index_cmd(vault_dir, identity, action),
         Cmd::Status => status_cmd(vault_dir),
         Cmd::Cancel => cancel_cmd(),
         Cmd::Restore {
@@ -4984,6 +5048,11 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 query: Box::new(query),
             })
             .map_err(|error| error_line(&error.to_string())),
+        Cmd::Index { action } => Ok(match action {
+            IndexAction::Build => Request::IndexBuild,
+            IndexAction::Status => Request::IndexStatus,
+            IndexAction::Clear => Request::IndexClear,
+        }),
         Cmd::Verify {
             seq: None,
             sample,
@@ -11630,6 +11699,7 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "snapshots" => print_snapshot_table(value),
         "versions" => print_versions(value),
         "find" => print_find(value),
+        "index-build" | "index-status" | "index-clear" => print_index(value),
         "import" => print_import(value),
         "status" => print_status(value),
         "providers" => print_providers(value),
@@ -16128,6 +16198,11 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Snapshots => "snapshots",
         Cmd::Versions { .. } => "versions",
         Cmd::Find { .. } => "find",
+        Cmd::Index { action } => match action {
+            IndexAction::Build => "index-build",
+            IndexAction::Status => "index-status",
+            IndexAction::Clear => "index-clear",
+        },
         Cmd::Import { .. } => "import",
         Cmd::Status => "status",
         Cmd::Cancel => "cancel",
