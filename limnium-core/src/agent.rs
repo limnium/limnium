@@ -7,7 +7,7 @@
 //! are content-addressed, so a retried upload of the same bytes is a
 //! 200, while the server refuses any overwrite with different bytes).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,11 +19,21 @@ use limnifs_core::vault::VaultIndex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
-use crate::http::{ClientTlsOptions, HttpClient};
+use crate::http::{ClientTlsOptions, HttpClient, HttpResponse};
 use crate::ratelimit::{RateLimitConfig, RateLimiter};
 use crate::restore::drop_universe;
-use crate::serve::{hex_lower, CatalogReply, LocateReply, LocateRequest};
+use crate::serve::{
+    hex_lower, CatalogReply, LocateReply, LocateRequest, UploadCreateRequest, UploadKind,
+    UploadProgressReply, UploadSessionInfo,
+};
 use crate::vault::{parse_manifest, SnapshotEntry, SnapshotOptions, Vault};
+
+/// Chunk size used by the agent when streaming slab uploads through
+/// resumable `serve` upload sessions (#249).
+pub const AGENT_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
+/// Hidden checkpoint file inside the staging/vault directory recording
+/// in-progress resumable slab uploads.
+pub const UPLOAD_CHECKPOINT_FILE: &str = ".agent-uploads.json";
 
 /// One agent run's inputs.
 #[derive(Clone, Debug)]
@@ -111,6 +121,7 @@ pub fn run_agent(opts: &AgentOptions) -> Result<AgentReport> {
 
     push_outstanding_manifests(
         &opts.staging,
+        &opts.remote,
         &client,
         &index,
         &manifests,
@@ -128,8 +139,10 @@ struct CatalogFile {
 
 /// Push an existing local vault's slabs and manifests to a `limnium
 /// serve` endpoint without snapshotting (scheduled serve-target sync,
-/// #93). Idempotent and read-only on the local vault; the caller owns
-/// the vault lock.
+/// #93). Idempotent on the vault's slabs/manifests; resumable upload
+/// checkpoints are persisted in a hidden `.agent-uploads.json` file in
+/// `vault_dir` so an interrupted push resumes after a restart. The
+/// caller owns the vault lock.
 ///
 /// # Errors
 ///
@@ -192,6 +205,7 @@ pub fn push_vault_to_serve_with_tls(
     };
     push_outstanding_manifests(
         vault_dir,
+        remote,
         &client,
         &index,
         &manifests,
@@ -205,6 +219,7 @@ pub fn push_vault_to_serve_with_tls(
 /// (slabs first, manifest last).
 fn push_outstanding_manifests(
     staging: &Path,
+    remote: &str,
     client: &HttpClient,
     index: &VaultIndex,
     manifests: &[(String, Vec<u8>)],
@@ -220,6 +235,7 @@ fn push_outstanding_manifests(
         push_manifest(
             staging,
             client,
+            remote,
             index,
             name,
             bytes,
@@ -246,9 +262,11 @@ struct CandidateSlab {
     drops: Vec<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_manifest(
     staging: &Path,
     client: &HttpClient,
+    remote: &str,
     index: &VaultIndex,
     name: &str,
     bytes: &[u8],
@@ -264,11 +282,15 @@ fn push_manifest(
             handled_slabs.insert(slab.name);
             continue;
         }
-        let slab_route = format!("/slabs/{}", slab.name);
-        let resp = retry(|| client.put(&slab_route, &slab.bytes, &[]))?;
-        check_put_status(&resp, &slab_route)?;
-        report.uploaded_slabs += 1;
-        report.uploaded_bytes += slab.bytes.len() as u64;
+        upload_slab_resumable(
+            staging,
+            client,
+            remote,
+            &slab.name,
+            &slab.bytes,
+            AGENT_UPLOAD_CHUNK_BYTES,
+            report,
+        )?;
         handled_slabs.insert(slab.name);
     }
 
@@ -362,6 +384,253 @@ fn is_remote_duplicate(slab: &CandidateSlab, located: &BTreeSet<String>) -> bool
     !slab.drops.is_empty() && slab.drops.iter().all(|drop| located.contains(drop))
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct UploadCheckpoint {
+    remote: String,
+    name: String,
+    hash: String,
+    length: u64,
+    session_id: String,
+    offset: u64,
+    updated_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct UploadCheckpointFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    uploads: BTreeMap<String, UploadCheckpoint>,
+}
+
+impl Default for UploadCheckpointFile {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            uploads: BTreeMap::new(),
+        }
+    }
+}
+
+fn checkpoint_key(remote: &str, name: &str) -> String {
+    format!("{}|{name}", remote.trim_end_matches('/'))
+}
+
+fn checkpoint_path(staging: &Path) -> PathBuf {
+    staging.join(UPLOAD_CHECKPOINT_FILE)
+}
+
+fn load_checkpoints(staging: &Path) -> UploadCheckpointFile {
+    fs::read(checkpoint_path(staging))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_checkpoints(staging: &Path, store: &UploadCheckpointFile) -> Result<()> {
+    let json = serde_json::to_vec_pretty(store)?;
+    crate::vault::atomic_write(&checkpoint_path(staging), &json)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    crate::serve::hex_lower(&Sha256::digest(bytes))
+}
+
+fn http_status_error(method: &str, route: &str, resp: &HttpResponse) -> VaultError {
+    let body = resp.body_text();
+    let snippet: String = body.chars().take(200).collect();
+    VaultError::Corrupt(format!(
+        "{method} {route}: HTTP {} ({snippet})",
+        resp.status
+    ))
+}
+
+struct ResumeState {
+    session_id: Option<String>,
+    offset: u64,
+    completed: bool,
+}
+
+fn load_resume_state(
+    client: &HttpClient,
+    remote: &str,
+    name: &str,
+    hash: &str,
+    length: u64,
+    store: &UploadCheckpointFile,
+) -> Result<ResumeState> {
+    let key = checkpoint_key(remote, name);
+    let Some(checkpoint) = store.uploads.get(&key) else {
+        return Ok(ResumeState {
+            session_id: None,
+            offset: 0,
+            completed: false,
+        });
+    };
+    if checkpoint.name != name
+        || checkpoint.hash != hash
+        || checkpoint.length != length
+        || checkpoint.remote != remote
+    {
+        return Ok(ResumeState {
+            session_id: None,
+            offset: 0,
+            completed: false,
+        });
+    }
+    let route = format!("/uploads/{}", checkpoint.session_id);
+    let resp = retry(|| client.get(&route))?;
+    match resp.status {
+        200 => {
+            let Ok(info) = serde_json::from_slice::<UploadSessionInfo>(&resp.body) else {
+                return Ok(ResumeState {
+                    session_id: None,
+                    offset: 0,
+                    completed: false,
+                });
+            };
+            if info.hash != hash || info.length != length || info.name != name {
+                return Ok(ResumeState {
+                    session_id: None,
+                    offset: 0,
+                    completed: false,
+                });
+            }
+            Ok(ResumeState {
+                session_id: (!info.completed).then(|| info.id.clone()),
+                offset: info.next_offset.min(length),
+                completed: info.completed,
+            })
+        }
+        404 | 403 => Ok(ResumeState {
+            session_id: None,
+            offset: 0,
+            completed: false,
+        }),
+        _ => Err(http_status_error("GET", &route, &resp)),
+    }
+}
+
+fn create_upload_session(
+    staging: &Path,
+    client: &HttpClient,
+    remote: &str,
+    name: &str,
+    hash: &str,
+    length: u64,
+    store: &mut UploadCheckpointFile,
+) -> Result<(String, u64)> {
+    let request = UploadCreateRequest {
+        kind: UploadKind::Slab,
+        name: name.to_string(),
+        hash: hash.to_string(),
+        length,
+    };
+    let body = serde_json::to_vec(&request)?;
+    let resp = retry(|| client.post_json("/uploads", &body))?;
+    if resp.status != 201 && resp.status != 200 {
+        return Err(http_status_error("POST", "/uploads", &resp));
+    }
+    let info: UploadSessionInfo = serde_json::from_slice(&resp.body)
+        .map_err(|error| VaultError::Corrupt(format!("POST /uploads: invalid reply: {error}")))?;
+    let key = checkpoint_key(remote, name);
+    store.uploads.insert(
+        key,
+        UploadCheckpoint {
+            remote: remote.to_string(),
+            name: name.to_string(),
+            hash: hash.to_string(),
+            length,
+            session_id: info.id.clone(),
+            offset: info.next_offset,
+            updated_ms: crate::vault::now_ms(),
+        },
+    );
+    save_checkpoints(staging, store)?;
+    Ok((info.id, info.next_offset.min(length)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_slab_resumable(
+    staging: &Path,
+    client: &HttpClient,
+    remote: &str,
+    name: &str,
+    bytes: &[u8],
+    chunk_bytes: usize,
+    report: &mut AgentReport,
+) -> Result<()> {
+    let chunk_bytes = chunk_bytes.max(1);
+    let hash = sha256_hex(bytes);
+    let length = bytes.len() as u64;
+    let key = checkpoint_key(remote, name);
+    let mut store = load_checkpoints(staging);
+    let state = load_resume_state(client, remote, name, &hash, length, &store)?;
+    if state.completed {
+        store.uploads.remove(&key);
+        save_checkpoints(staging, &store)?;
+        report.uploaded_slabs += 1;
+        report.uploaded_bytes += length;
+        return Ok(());
+    }
+    let (session_id, mut offset) = match state.session_id {
+        Some(session_id) => (session_id, state.offset),
+        None => create_upload_session(staging, client, remote, name, &hash, length, &mut store)?,
+    };
+    let route = format!("/uploads/{session_id}");
+    while offset < length {
+        let end = offset.saturating_add(chunk_bytes as u64).min(length);
+        let start_usize = usize::try_from(offset)
+            .map_err(|_| VaultError::Corrupt(format!("upload offset {offset} out of range")))?;
+        let end_usize = usize::try_from(end)
+            .map_err(|_| VaultError::Corrupt(format!("upload end {end} out of range")))?;
+        let Some(chunk) = bytes.get(start_usize..end_usize) else {
+            return Err(VaultError::Corrupt(format!(
+                "upload range {start_usize}..{end_usize} out of range"
+            )));
+        };
+        let headers = vec![
+            (
+                "Content-Type".to_string(),
+                "application/octet-stream".to_string(),
+            ),
+            (
+                "Content-Range".to_string(),
+                format!("bytes {offset}-{}/{length}", end - 1),
+            ),
+        ];
+        let resp = retry(|| client.patch(&route, chunk, &headers))?;
+        if resp.status != 200 {
+            return Err(http_status_error("PATCH", &route, &resp));
+        }
+        let progress: UploadProgressReply =
+            serde_json::from_slice(&resp.body).map_err(|error| {
+                VaultError::Corrupt(format!("PATCH {route}: invalid reply: {error}"))
+            })?;
+        if progress.next_offset <= offset {
+            return Err(VaultError::Corrupt(format!(
+                "PATCH {route}: server did not advance offset ({})",
+                progress.next_offset
+            )));
+        }
+        offset = progress.next_offset.min(length);
+        if let Some(checkpoint) = store.uploads.get_mut(&key) {
+            checkpoint.offset = offset;
+            checkpoint.updated_ms = crate::vault::now_ms();
+        }
+        save_checkpoints(staging, &store)?;
+    }
+    let complete_route = format!("/uploads/{session_id}/complete");
+    let resp = retry(|| client.post_json(&complete_route, b"{}"))?;
+    check_put_status(&resp, &complete_route)?;
+    store.uploads.remove(&key);
+    save_checkpoints(staging, &store)?;
+    report.uploaded_slabs += 1;
+    report.uploaded_bytes += length;
+    Ok(())
+}
+
 fn check_put_status(resp: &crate::http::HttpResponse, route: &str) -> Result<()> {
     if resp.status == 200 || resp.status == 201 {
         return Ok(());
@@ -399,6 +668,8 @@ mod tests {
     use super::*;
     use crate::serve::{HostConfig, ServeConfig, Server};
     use std::collections::BTreeMap;
+    use std::net::TcpStream;
+    use std::sync::Mutex;
 
     fn temp_dir(name: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -749,6 +1020,221 @@ mod tests {
         assert_eq!(again.pushed_manifests, 0);
         assert_eq!(again.skipped_manifests, 1);
         assert_eq!(again.uploaded_slabs, 0);
+        assert!(
+            load_checkpoints(&vault_dir).uploads.is_empty(),
+            "completed uploads leave no checkpoint"
+        );
+        server.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    struct ProxyState {
+        target: std::net::SocketAddr,
+        forward_patches: usize,
+        offsets: Vec<String>,
+    }
+
+    struct FaultProxy {
+        url: String,
+        state: Arc<Mutex<ProxyState>>,
+    }
+
+    impl FaultProxy {
+        fn start(target: std::net::SocketAddr) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fault proxy");
+            let addr = listener.local_addr().expect("proxy addr");
+            let state = Arc::new(Mutex::new(ProxyState {
+                target,
+                forward_patches: usize::MAX,
+                offsets: Vec::new(),
+            }));
+            let thread_state = Arc::clone(&state);
+            thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let state = Arc::clone(&thread_state);
+                    thread::spawn(move || {
+                        let _ = serve_proxy_connection(stream, &state);
+                    });
+                }
+            });
+            Self {
+                url: format!("http://{addr}"),
+                state,
+            }
+        }
+
+        fn set_target(&self, target: std::net::SocketAddr) {
+            self.state.lock().expect("proxy state").target = target;
+        }
+
+        fn set_forward_patches(&self, count: usize) {
+            self.state.lock().expect("proxy state").forward_patches = count;
+        }
+
+        fn take_offsets(&self) -> Vec<String> {
+            std::mem::take(&mut self.state.lock().expect("proxy state").offsets)
+        }
+    }
+
+    fn serve_proxy_connection(
+        mut stream: TcpStream,
+        state: &Arc<Mutex<ProxyState>>,
+    ) -> std::io::Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut head = Vec::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            head.extend_from_slice(line.as_bytes());
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        let head_text = String::from_utf8_lossy(&head).to_string();
+        let mut lines = head_text.lines();
+        let request_line = lines.next().unwrap_or("");
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let mut content_length = 0usize;
+        let mut offset: Option<String> = None;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim();
+            if name == "content-length" {
+                content_length = value.parse::<usize>().unwrap_or(0);
+            }
+            if name == "content-range" {
+                offset = value
+                    .strip_prefix("bytes ")
+                    .and_then(|spec| spec.split_once('-'))
+                    .map(|(start, _)| start.trim().to_string());
+            } else if name == "upload-offset" {
+                offset = Some(value.to_string());
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body)?;
+        }
+        let forward = {
+            let mut guard = state.lock().expect("proxy state");
+            if method == "PATCH" {
+                guard.offsets.push(offset.unwrap_or_default());
+                if guard.forward_patches == 0 {
+                    None
+                } else {
+                    guard.forward_patches = guard.forward_patches.saturating_sub(1);
+                    Some(guard.target)
+                }
+            } else {
+                Some(guard.target)
+            }
+        };
+        let Some(target) = forward else {
+            return Ok(());
+        };
+        let mut upstream = TcpStream::connect(target)?;
+        upstream.write_all(&head)?;
+        upstream.write_all(&body)?;
+        upstream.flush()?;
+        let mut response = Vec::new();
+        upstream.read_to_end(&mut response)?;
+        stream.write_all(&response)?;
+        stream.flush()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn slab_upload_resumes_from_last_acknowledged_offset_across_restart() {
+        let root = temp_dir("resume");
+        let serve_dir = root.join("serve");
+        let staging = root.join("staging");
+        fs::create_dir_all(&serve_dir).expect("serve dir");
+        fs::create_dir_all(&staging).expect("staging dir");
+        let mut hosts = BTreeMap::new();
+        hosts.insert(
+            "laptop".to_string(),
+            HostConfig {
+                token: "agent-token".to_string(),
+                quota_bytes: None,
+            },
+        );
+        let config = ServeConfig {
+            hosts,
+            ..ServeConfig::default()
+        };
+        let mut server =
+            Server::start(&serve_dir, "127.0.0.1:0", config.clone()).expect("serve start");
+        let proxy = FaultProxy::start(server.local_addr());
+        // Forward the first chunk, then drop every subsequent PATCH so the
+        // first attempt fails after one acknowledged chunk.
+        proxy.set_forward_patches(1);
+        let bytes: Vec<u8> = (0..100u32).map(|i| ((i * 7) % 251) as u8).collect();
+        let name = "slab-0-resume.bin";
+        let client = HttpClient::new(&proxy.url, Some("agent-token".to_string())).expect("client");
+        let mut report = AgentReport::default();
+        let error =
+            upload_slab_resumable(&staging, &client, &proxy.url, name, &bytes, 16, &mut report)
+                .expect_err("first upload interrupted");
+        assert_ne!(error.to_string(), "");
+        assert_eq!(report.uploaded_slabs, 0);
+        let store = load_checkpoints(&staging);
+        assert_eq!(store.uploads.len(), 1);
+        let checkpoint = store.uploads.values().next().expect("checkpoint");
+        assert_eq!(checkpoint.offset, 16, "checkpoint holds last ack offset");
+        let first_offsets = proxy.take_offsets();
+        assert_eq!(first_offsets.first().map(String::as_str), Some("0"));
+        assert!(
+            first_offsets.iter().skip(1).all(|offset| offset == "16"),
+            "retry only re-attempts the unacknowledged chunk: {first_offsets:?}"
+        );
+
+        // Daemon restart: a fresh Server over the same vault, with the
+        // proxy URL unchanged (only its upstream target moves).
+        server.stop();
+        let mut server = Server::start(&serve_dir, "127.0.0.1:0", config).expect("serve restart");
+        proxy.set_target(server.local_addr());
+        proxy.set_forward_patches(usize::MAX);
+        proxy.take_offsets();
+        let client2 =
+            HttpClient::new(&proxy.url, Some("agent-token".to_string())).expect("client 2");
+        let mut report2 = AgentReport::default();
+        upload_slab_resumable(
+            &staging,
+            &client2,
+            &proxy.url,
+            name,
+            &bytes,
+            16,
+            &mut report2,
+        )
+        .expect("resumed upload");
+        assert_eq!(report2.uploaded_slabs, 1);
+        assert_eq!(report2.uploaded_bytes, bytes.len() as u64);
+        let resumed_offsets = proxy.take_offsets();
+        assert_eq!(
+            resumed_offsets.first().map(String::as_str),
+            Some("16"),
+            "resume starts at the last acknowledged offset: {resumed_offsets:?}"
+        );
+        assert!(
+            !resumed_offsets.iter().any(|offset| offset == "0"),
+            "resume never restarts from byte 0: {resumed_offsets:?}"
+        );
+
+        let fetched = client2.get(&format!("/slabs/{name}")).expect("get slab");
+        assert_eq!(fetched.status, 200);
+        assert_eq!(fetched.body, bytes);
+        assert!(load_checkpoints(&staging).uploads.is_empty());
+        let stats_text = fs::read_to_string(serve_dir.join("serve-stats.json")).expect("stats");
+        let stats: serde_json::Value = serde_json::from_str(&stats_text).expect("stats json");
+        assert_eq!(stats["hosts"]["laptop"]["stored_bytes"], 100);
         server.stop();
         let _ = fs::remove_dir_all(&root);
     }

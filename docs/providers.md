@@ -344,6 +344,13 @@ Requests are signed with AWS SigV4 (`Signature Version 4`, service
 with exponential backoff (`--max-attempts`, default 3;
 `--retry-delay-ms`, default 200).
 
+Multipart uploads are resumable (#249): an interrupted upload is not
+aborted on transient/connection failures. A later attempt rediscovers
+the in-progress upload via `ListMultipartUploads`, asks `ListParts` which
+parts already exist, re-sends only the missing parts, and completes the
+upload. Genuine failures (non-retryable 4xx responses, part-layout
+mismatches, >10,000 parts) abort the multipart upload.
+
 Optional S3 knobs on `provider add`: `--s3-object-class` (`STANDARD`,
 `STANDARD_IA`, `GLACIER_IR`, `GLACIER`, `DEEP_ARCHIVE`),
 `--session-token-env`, `--restore-poll-attempts` and
@@ -416,6 +423,43 @@ the same in-process TLS client, and credentials are stored only as
 `env:VAR` / `file:PATH` / `keychain:SERVICE/ACCOUNT` references resolved
 in memory at call time.
 
+## Resumable chunked uploads (#249)
+
+`limnium serve` accepts large objects through append-only upload
+sessions in addition to the one-shot `PUT /slabs/<name>` and
+`PUT /manifests/<name>` routes (which are unchanged):
+
+| Request | Semantics |
+|---|---|
+| `POST /uploads` | Create a session with `{"kind":"slab"\|"manifest","name":...,"hash":<64-hex>,"length":<bytes>}`; returns `{id, next_offset, ...}` |
+| `GET /uploads/<id>` | Session status, including the last acknowledged offset |
+| `PATCH /uploads/<id>` | Append a chunk at an offset (`Content-Range: bytes a-b/total`, `Upload-Offset: N`, or `?offset=N`); returns `{next_offset, ...}` |
+| `POST /uploads/<id>/complete` | Verify length + hash, atomically move the object into place, update index/catalog/stats/quota once |
+
+- **Idempotent appends**: replaying an already-received range with the
+  same bytes returns `200` without duplicating data; a conflicting
+  overwrite, a gap (out-of-order offset), or exceeding the declared
+  length is refused with `409`/`400`. Per-request chunks are bounded
+  (16 MiB).
+- **Verification**: completion requires `next_offset == length`, and the
+  SHA-256 of the received bytes (or, for slabs, the embedded slab-id
+  hash) must match the session hash. The object then follows the same
+  append-only rules as `PUT`: identical existing bytes → `200
+  created:false`, different bytes → `409`, quota enforced once, stats
+  and drop index updated exactly once. Retrying completion is
+  idempotent.
+- **Durability and expiry**: session metadata and part files live in
+  `<vault>/.uploads/` so a daemon restart resumes at the persisted
+  offset; abandoned sessions expire after 24 hours (cleaned on startup
+  and lazily). Upload routes require a write-capable token (read-only
+  scoped share tokens are refused with `403`), and a session is only
+  visible to the principal that created it.
+- **Agent client**: `limnium agent` streams slabs through upload
+  sessions in 1 MiB chunks and persists its last acknowledged offset in
+  `<staging>/.agent-uploads.json`, so an interrupted push resumes after
+  a WAN drop or daemon/CLI restart; manifests are still uploaded last
+  via the one-shot CAS route.
+
 ## Serve TLS (in-process HTTPS) (#30)
 
 `limnium serve` speaks plain HTTP by default. Pass `--tls-cert <chain.pem>
@@ -435,8 +479,9 @@ limnium --vault /srv/vault serve --bind 0.0.0.0:7878 \
   (`rustls-rustcrypto`) — no C/asm crypto, no `rustls-pemfile`
   dependency (PEM/base64 decoding is pure Rust on top of `base64`).
   Every route is identical over HTTPS: `/catalog`, `/index`, `/locate`,
-  `/manifests/<name>`, full/ranged `/slabs/<name>`, `/health`, and the
-  read-only WebDAV bridge at `/dav/`. `ALPN` advertises only `http/1.1`.
+  `/manifests/<name>`, full/ranged `/slabs/<name>`, the resumable
+  `/uploads` session routes, `/health`, and the read-only WebDAV bridge
+  at `/dav/`. `ALPN` advertises only `http/1.1`.
 - **Certificate files**: `--tls-cert` / `tls_cert` is a PEM certificate
   chain (end-entity certificate first, intermediates after);
   `--tls-key` / `tls_key` is exactly one PEM private key block in

@@ -195,6 +195,7 @@ struct MockState {
     next_upload_id: u64,
     requests: Vec<RecordedRequest>,
     fail_next: VecDeque<u16>,
+    part_failures: VecDeque<(u32, u16)>,
     bucket_lock: BTreeMap<String, MockBucketLock>,
     retentions: BTreeMap<(String, String), MockRetention>,
     legal_holds: BTreeMap<(String, String), bool>,
@@ -234,6 +235,7 @@ impl MockS3 {
             next_upload_id: 0,
             requests: Vec::new(),
             fail_next: VecDeque::new(),
+            part_failures: VecDeque::new(),
             bucket_lock: BTreeMap::new(),
             retentions: BTreeMap::new(),
             legal_holds: BTreeMap::new(),
@@ -351,6 +353,30 @@ impl MockS3 {
         for _ in 0..count {
             state.fail_next.push_back(status);
         }
+    }
+
+    /// Return `status` for the next `count` uploads of part `part_number`.
+    pub fn fail_part(&self, part_number: u32, status: u16, count: usize) {
+        let mut state = self.state.lock().expect("mock state");
+        for _ in 0..count {
+            state.part_failures.push_back((part_number, status));
+        }
+    }
+
+    /// Upload ids still in progress (not completed or aborted).
+    pub fn upload_ids(&self) -> Vec<String> {
+        let state = self.state.lock().expect("mock state");
+        state.uploads.keys().cloned().collect()
+    }
+
+    /// Completed part numbers recorded for an in-progress upload.
+    pub fn upload_part_numbers(&self, upload_id: &str) -> Vec<u32> {
+        let state = self.state.lock().expect("mock state");
+        state
+            .uploads
+            .get(upload_id)
+            .map(|upload| upload.parts.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     /// Remove an object (test setup/breakage).
@@ -588,6 +614,26 @@ fn dispatch(
                 .find(|(name, _)| name == "partNumber")
                 .and_then(|(_, value)| value.parse::<u32>().ok())
                 .unwrap_or(0);
+            if let Some(position) = state
+                .part_failures
+                .iter()
+                .position(|(failed_part, _)| *failed_part == part_number)
+            {
+                let (_, status) = state.part_failures.remove(position).expect("checked");
+                return respond(
+                    stream,
+                    status,
+                    vec![],
+                    &error_xml(
+                        if status == 503 {
+                            "SlowDown"
+                        } else {
+                            "InternalError"
+                        },
+                        "injected part failure",
+                    ),
+                );
+            }
             let Some(upload) = state.uploads.get_mut(&id) else {
                 return respond(
                     stream,
@@ -599,6 +645,37 @@ fn dispatch(
             upload.parts.insert(part_number, request.body.clone());
             let etag = format!("\"part-{part_number}-{}\"", request.body.len());
             respond(stream, 200, vec![("ETag".to_string(), etag)], &[])
+        }
+        "GET" if upload_id.is_some() => {
+            let id = upload_id.expect("checked");
+            let Some(upload) = state.uploads.get(&id) else {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml("NoSuchUpload", "unknown upload id"),
+                );
+            };
+            let mut parts = String::new();
+            for (part_number, bytes) in &upload.parts {
+                let _ = write!(
+                    parts,
+                    "<Part><PartNumber>{part_number}</PartNumber>\
+                     <ETag>&quot;part-{part_number}-{}&quot;</ETag><Size>{}</Size></Part>",
+                    bytes.len(),
+                    bytes.len()
+                );
+            }
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <ListPartsResult><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId>\
+                 <PartNumberMarker>0</PartNumberMarker><IsTruncated>false</IsTruncated>\
+                 {parts}</ListPartsResult>",
+                xml_escape(&upload.bucket),
+                xml_escape(&upload.key),
+                xml_escape(&id)
+            );
+            respond(stream, 200, vec![], body.as_bytes())
         }
         "POST" if upload_id.is_some() => {
             let id = upload_id.expect("checked");
@@ -1075,6 +1152,36 @@ fn dispatch_bucket(
                 );
             }
             body.push_str("</ObjectLockConfiguration>");
+            respond(stream, 200, vec![], body.as_bytes())
+        }
+        "GET" if request.query.iter().any(|(name, _)| name == "uploads") => {
+            if !state.buckets.contains(bucket) {
+                return respond(
+                    stream,
+                    404,
+                    vec![],
+                    &error_xml("NoSuchBucket", "The specified bucket does not exist."),
+                );
+            }
+            let prefix = request.query("prefix").unwrap_or("");
+            let mut uploads = String::new();
+            for (id, upload) in &state.uploads {
+                if upload.bucket != bucket || !upload.key.starts_with(prefix) {
+                    continue;
+                }
+                let _ = write!(
+                    uploads,
+                    "<Upload><Key>{}</Key><UploadId>{}</UploadId></Upload>",
+                    xml_escape(&upload.key),
+                    xml_escape(id)
+                );
+            }
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <ListMultipartUploadsResult><Bucket>{}</Bucket>\
+                 <IsTruncated>false</IsTruncated>{uploads}</ListMultipartUploadsResult>",
+                xml_escape(bucket)
+            );
             respond(stream, 200, vec![], body.as_bytes())
         }
         "PUT" => {

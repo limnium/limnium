@@ -731,6 +731,20 @@ impl HttpClient {
         self.request("PUT", path, headers, Some(body))
     }
 
+    /// PATCH with a body (used for resumable upload chunks, #249).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError`] on connection, protocol, or I/O failure.
+    pub fn patch(
+        &self,
+        path: &str,
+        body: &[u8],
+        headers: &[(String, String)],
+    ) -> Result<HttpResponse> {
+        self.request("PATCH", path, headers, Some(body))
+    }
+
     /// POST a JSON body.
     ///
     /// # Errors
@@ -1251,9 +1265,13 @@ fn read_response(
         Vec::new()
     } else if chunked {
         if let Some(limiter) = limiter {
-            read_chunked_body_with(reader, &mut |size| {
-                limiter.throttle(TransferDirection::Download, size as u64);
-            })?
+            read_chunked_body_with(
+                reader,
+                &mut |size| {
+                    limiter.throttle(TransferDirection::Download, size as u64);
+                },
+                None,
+            )?
         } else {
             read_chunked_body(reader)?
         }
@@ -1305,12 +1323,22 @@ fn read_response(
 ///
 /// Propagates I/O errors and rejects malformed chunk sizes.
 pub(crate) fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<Vec<u8>> {
-    read_chunked_body_with(reader, &mut |_| {})
+    read_chunked_body_with(reader, &mut |_| {}, None)
+}
+
+/// Like [`read_chunked_body`], refusing bodies larger than `limit`
+/// before allocating the oversized chunk.
+pub(crate) fn read_chunked_body_limited<R: BufRead>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    read_chunked_body_with(reader, &mut |_| {}, Some(limit))
 }
 
 fn read_chunked_body_with<R: BufRead>(
     reader: &mut R,
     on_chunk: &mut dyn FnMut(usize),
+    limit: Option<usize>,
 ) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
@@ -1338,6 +1366,14 @@ fn read_chunked_body_with<R: BufRead>(
                 }
             }
             return Ok(out);
+        }
+        if let Some(limit) = limit {
+            if out.len().saturating_add(size) > limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "request body too large",
+                ));
+            }
         }
         let mut chunk = vec![0u8; size];
         on_chunk(size);

@@ -668,6 +668,38 @@ pub struct S3ObjectInfo {
     pub size: u64,
 }
 
+/// One completed part of an in-progress S3 multipart upload
+/// (`ListParts`, #249).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3PartInfo {
+    /// 1-based part number.
+    pub part_number: u32,
+    /// Part `ETag` as returned by the provider (quotes included).
+    pub etag: String,
+    /// Part size in bytes.
+    pub size: u64,
+}
+
+/// One in-progress multipart upload (`ListMultipartUploads`, #249).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3MultipartUpload {
+    /// Full bucket key of the upload.
+    pub key: String,
+    /// Provider upload id.
+    pub upload_id: String,
+}
+
+struct MultipartHandle {
+    upload_id: String,
+    parts: Vec<(u32, String)>,
+}
+
+impl MultipartHandle {
+    fn into_parts(self) -> (String, Vec<(u32, String)>) {
+        (self.upload_id, self.parts)
+    }
+}
+
 /// State reported by `HeadObject`'s `x-amz-restore` header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreProgress {
@@ -992,6 +1024,115 @@ impl S3Client {
         Ok(out)
     }
 
+    /// List the completed parts of an in-progress multipart upload
+    /// (`ListParts`, `GET /bucket/key?uploadId=<id>`), following
+    /// `NextPartNumberMarker` pagination.
+    pub fn list_parts(&self, name: &str, upload_id: &str) -> Result<Vec<S3PartInfo>, S3Error> {
+        let uri = self.object_uri(name);
+        let mut parts = Vec::new();
+        let mut marker: Option<u32> = None;
+        for _ in 0..1_000 {
+            let mut query = vec![("uploadId".to_string(), upload_id.to_string())];
+            if let Some(marker) = marker {
+                query.push(("part-number-marker".to_string(), marker.to_string()));
+            }
+            let response = self.send_retrying("GET", &uri, &query, Vec::new(), None)?;
+            if response.status == 404 {
+                return Err(S3Error::NotFound);
+            }
+            if !is_success(response.status) {
+                return Err(response_error(&response));
+            }
+            let body = response.body_text();
+            let page = parse_list_parts(&body)?;
+            let last = page.iter().map(|part| part.part_number).max();
+            parts.extend(page);
+            let truncated = xml_tag(&body, "IsTruncated")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+            if !truncated {
+                break;
+            }
+            marker = xml_tag(&body, "NextPartNumberMarker")
+                .and_then(|value| value.parse::<u32>().ok())
+                .or(last);
+            if marker.is_none() {
+                break;
+            }
+        }
+        parts.sort_by_key(|part| part.part_number);
+        Ok(parts)
+    }
+
+    /// List in-progress multipart uploads under the transport prefix plus
+    /// `extra_prefix` (`ListMultipartUploads`, `GET /bucket?uploads`).
+    pub fn list_multipart_uploads(
+        &self,
+        extra_prefix: &str,
+    ) -> Result<Vec<S3MultipartUpload>, S3Error> {
+        let full_prefix = {
+            let base = self.transport.full_key("");
+            if extra_prefix.is_empty() {
+                base
+            } else {
+                format!("{base}{extra_prefix}")
+            }
+        };
+        let mut out = Vec::new();
+        let mut key_marker: Option<String> = None;
+        let mut upload_marker: Option<String> = None;
+        for _ in 0..100 {
+            let mut query = vec![
+                ("uploads".to_string(), String::new()),
+                ("prefix".to_string(), full_prefix.clone()),
+            ];
+            if let Some(marker) = &key_marker {
+                query.push(("key-marker".to_string(), marker.clone()));
+            }
+            if let Some(marker) = &upload_marker {
+                query.push(("upload-id-marker".to_string(), marker.clone()));
+            }
+            let response =
+                self.send_retrying("GET", &self.bucket_uri(), &query, Vec::new(), None)?;
+            if !is_success(response.status) {
+                return Err(response_error(&response));
+            }
+            let body = response.body_text();
+            out.extend(parse_list_uploads(&body)?);
+            let truncated = xml_tag(&body, "IsTruncated")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+            if !truncated {
+                break;
+            }
+            key_marker = xml_tag(&body, "NextKeyMarker");
+            upload_marker = xml_tag(&body, "NextUploadIdMarker");
+            if key_marker.is_none() && upload_marker.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Best-effort lookup of an in-progress multipart upload for `key`.
+    /// Providers that do not implement `ListMultipartUploads` fall back
+    /// to a fresh upload.
+    fn existing_multipart_upload(&self, key: &str) -> Result<Option<String>, S3Error> {
+        match self.list_multipart_uploads("") {
+            Ok(uploads) => Ok(uploads
+                .into_iter()
+                .filter(|upload| upload.key == key)
+                .map(|upload| upload.upload_id)
+                .next_back()),
+            Err(S3Error::Status {
+                code, code_name, ..
+            }) if matches!(code, 404 | 405 | 501)
+                || matches!(code_name.as_str(), "NotImplemented" | "MethodNotAllowed") =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Create the bucket (idempotent: an owned/existing bucket is OK).
     pub fn create_bucket(&self) -> Result<(), S3Error> {
         let region = self.transport.region.as_str();
@@ -1090,9 +1231,79 @@ impl S3Client {
         headers: Vec<(String, String)>,
     ) -> Result<(), S3Error> {
         let uri = self.object_uri(name);
+        let key = self.transport.full_key(name);
+        let part_size = usize::try_from(self.transport.part_size.max(1)).unwrap_or(usize::MAX);
+        let total_parts = bytes.chunks(part_size).count();
+        if total_parts > 10_000 {
+            return Err(S3Error::Protocol(
+                "multipart upload exceeds 10,000 parts; raise part_size".to_string(),
+            ));
+        }
+        let (upload_id, parts) = self
+            .resume_or_initiate_multi(&uri, name, &key, bytes.len(), part_size, headers)?
+            .into_parts();
+        let mut part_map: std::collections::BTreeMap<u32, String> = parts.into_iter().collect();
+        for (index, chunk) in bytes.chunks(part_size).enumerate() {
+            let part_number = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            if part_map.contains_key(&part_number) {
+                continue;
+            }
+            let etag = self
+                .upload_part(&uri, &upload_id, part_number, chunk)
+                .map_err(|(error, abort)| {
+                    if abort {
+                        let _ = self.abort_multipart(&uri, &upload_id);
+                    }
+                    error
+                })?;
+            part_map.insert(part_number, etag);
+        }
+        if part_map.len() != total_parts {
+            let _ = self.abort_multipart(&uri, &upload_id);
+            return Err(S3Error::Protocol(format!(
+                "multipart upload has {} of {total_parts} parts",
+                part_map.len()
+            )));
+        }
+        self.complete_multipart(&uri, &upload_id, &part_map)
+    }
+
+    fn resume_or_initiate_multi(
+        &self,
+        uri: &str,
+        name: &str,
+        key: &str,
+        total_len: usize,
+        part_size: usize,
+        headers: Vec<(String, String)>,
+    ) -> Result<MultipartHandle, S3Error> {
+        if let Some(upload_id) = self.existing_multipart_upload(key)? {
+            match self.list_parts(name, &upload_id) {
+                Ok(existing) if existing_parts_fit(&existing, total_len, part_size) => {
+                    let parts = existing
+                        .into_iter()
+                        .map(|part| (part.part_number, part.etag))
+                        .collect();
+                    return Ok(MultipartHandle { upload_id, parts });
+                }
+                Ok(_) => {
+                    let _ = self.abort_multipart(uri, &upload_id);
+                }
+                Err(error) if error.is_not_found() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.initiate_multipart(uri, headers)
+    }
+
+    fn initiate_multipart(
+        &self,
+        uri: &str,
+        headers: Vec<(String, String)>,
+    ) -> Result<MultipartHandle, S3Error> {
         let initiate = self.send_retrying(
             "POST",
-            &uri,
+            uri,
             &[("uploads".to_string(), String::new())],
             headers,
             Some(&[]),
@@ -1102,41 +1313,50 @@ impl S3Client {
         }
         let upload_id = xml_tag(&initiate.body_text(), "UploadId")
             .ok_or_else(|| S3Error::Protocol("CreateMultipartUpload missing UploadId".into()))?;
-        let part_size = usize::try_from(self.transport.part_size.max(1)).unwrap_or(usize::MAX);
-        let mut parts: Vec<(usize, String)> = Vec::new();
-        for (index, chunk) in bytes.chunks(part_size).enumerate() {
-            let part_number = index + 1;
-            if part_number > 10_000 {
-                let _ = self.abort_multipart(&uri, &upload_id);
-                return Err(S3Error::Protocol(
-                    "multipart upload exceeds 10,000 parts; raise part_size".to_string(),
-                ));
-            }
-            let query = vec![
-                ("partNumber".to_string(), part_number.to_string()),
-                ("uploadId".to_string(), upload_id.clone()),
-            ];
-            let response = self.send_retrying("PUT", &uri, &query, Vec::new(), Some(chunk));
-            let response = match response {
-                Ok(response) if is_success(response.status) => response,
-                Ok(response) => {
-                    let error = response_error(&response);
-                    let _ = self.abort_multipart(&uri, &upload_id);
-                    return Err(error);
-                }
-                Err(error) => {
-                    let _ = self.abort_multipart(&uri, &upload_id);
-                    return Err(error);
-                }
-            };
-            let etag = response.header("etag").map_or_else(
+        Ok(MultipartHandle {
+            upload_id,
+            parts: Vec::new(),
+        })
+    }
+
+    /// Upload one part. Returns `(error, abort)` where `abort` is true
+    /// only for a genuine (non-retryable) failure; transient failures
+    /// leave the multipart upload in place so a later attempt can resume
+    /// without re-sending completed parts.
+    fn upload_part(
+        &self,
+        uri: &str,
+        upload_id: &str,
+        part_number: u32,
+        chunk: &[u8],
+    ) -> std::result::Result<String, (S3Error, bool)> {
+        let query = vec![
+            ("partNumber".to_string(), part_number.to_string()),
+            ("uploadId".to_string(), upload_id.to_string()),
+        ];
+        let response = self.send_retrying("PUT", uri, &query, Vec::new(), Some(chunk));
+        match response {
+            Ok(response) if is_success(response.status) => Ok(response.header("etag").map_or_else(
                 || format!("\"{}\"", sigv4::sha256_hex(chunk)),
                 str::to_string,
-            );
-            parts.push((part_number, etag));
+            )),
+            Ok(response) if is_retryable_status(response.status) => {
+                Err((response_error(&response), false))
+            }
+            Ok(response) => Err((response_error(&response), true)),
+            Err(error) if error.retryable() => Err((error, false)),
+            Err(error) => Err((error, true)),
         }
+    }
+
+    fn complete_multipart(
+        &self,
+        uri: &str,
+        upload_id: &str,
+        parts: &std::collections::BTreeMap<u32, String>,
+    ) -> Result<(), S3Error> {
         let mut xml = String::from("<CompleteMultipartUpload>");
-        for (part_number, etag) in &parts {
+        for (part_number, etag) in parts {
             let trimmed = etag.trim().trim_matches('"');
             let _ = write!(
                 xml,
@@ -1147,20 +1367,22 @@ impl S3Client {
         xml.push_str("</CompleteMultipartUpload>");
         let complete = self.send_retrying(
             "POST",
-            &uri,
-            &[("uploadId".to_string(), upload_id.clone())],
+            uri,
+            &[("uploadId".to_string(), upload_id.to_string())],
             vec![("content-type".to_string(), "application/xml".to_string())],
             Some(xml.as_bytes()),
         );
         match complete {
             Ok(response) if is_success(response.status) => Ok(()),
+            Ok(response) if is_retryable_status(response.status) => Err(response_error(&response)),
             Ok(response) => {
                 let error = response_error(&response);
-                let _ = self.abort_multipart(&uri, &upload_id);
+                let _ = self.abort_multipart(uri, upload_id);
                 Err(error)
             }
+            Err(error) if error.retryable() => Err(error),
             Err(error) => {
-                let _ = self.abort_multipart(&uri, &upload_id);
+                let _ = self.abort_multipart(uri, upload_id);
                 Err(error)
             }
         }
@@ -1631,6 +1853,80 @@ fn parse_list_contents(
         cursor = start + close_rel + "</Contents>".len();
     }
     let _ = transport;
+    Ok(out)
+}
+
+/// Whether the parts already uploaded for an in-progress multipart
+/// upload match the expected part layout of `total_len` bytes split at
+/// `part_size`. A mismatch means the upload was for different bytes or
+/// part sizing and must be restarted.
+fn existing_parts_fit(existing: &[S3PartInfo], total_len: usize, part_size: usize) -> bool {
+    let total_parts = if total_len == 0 {
+        0
+    } else {
+        total_len.div_ceil(part_size)
+    };
+    let Ok(total_parts_u32) = u32::try_from(total_parts) else {
+        return false;
+    };
+    existing.iter().all(|part| {
+        if part.part_number == 0 || part.part_number > total_parts_u32 {
+            return false;
+        }
+        let start = (part.part_number as usize - 1).saturating_mul(part_size);
+        let expected = total_len.saturating_sub(start).min(part_size);
+        part.size == expected as u64
+    })
+}
+
+fn parse_list_parts(body: &str) -> Result<Vec<S3PartInfo>, S3Error> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = body[cursor..].find("<Part>") {
+        let start = cursor + rel + "<Part>".len();
+        let Some(close_rel) = body[start..].find("</Part>") else {
+            return Err(S3Error::Protocol(
+                "ListParts response has an unterminated <Part>".to_string(),
+            ));
+        };
+        let block = &body[start..start + close_rel];
+        let part_number = xml_tag(block, "PartNumber")
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or_else(|| S3Error::Protocol("ListParts Part missing PartNumber".into()))?;
+        let etag = xml_tag(block, "ETag")
+            .ok_or_else(|| S3Error::Protocol("ListParts Part missing ETag".into()))?;
+        let size = xml_tag(block, "Size")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        out.push(S3PartInfo {
+            part_number,
+            etag,
+            size,
+        });
+        cursor = start + close_rel + "</Part>".len();
+    }
+    Ok(out)
+}
+
+fn parse_list_uploads(body: &str) -> Result<Vec<S3MultipartUpload>, S3Error> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = body[cursor..].find("<Upload>") {
+        let start = cursor + rel + "<Upload>".len();
+        let Some(close_rel) = body[start..].find("</Upload>") else {
+            return Err(S3Error::Protocol(
+                "ListMultipartUploads response has an unterminated <Upload>".to_string(),
+            ));
+        };
+        let block = &body[start..start + close_rel];
+        let key = xml_tag(block, "Key")
+            .ok_or_else(|| S3Error::Protocol("ListMultipartUploads Upload missing Key".into()))?;
+        let upload_id = xml_tag(block, "UploadId").ok_or_else(|| {
+            S3Error::Protocol("ListMultipartUploads Upload missing UploadId".into())
+        })?;
+        out.push(S3MultipartUpload { key, upload_id });
+        cursor = start + close_rel + "</Upload>".len();
+    }
     Ok(out)
 }
 

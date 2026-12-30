@@ -8,6 +8,10 @@
 //! |---|---|---|
 //! | `GET` | `/slabs/<name>` | Full body (200) or `Range: bytes=a-b` (206/416) |
 //! | `PUT` | `/slabs/<name>` | Append-only content-addressed upload: same bytes → 200, different bytes → 409 |
+//! | `POST` | `/uploads` | Create a resumable upload session (kind/name/hash/length) |
+//! | `GET` | `/uploads/<id>` | Session status and last acknowledged offset |
+//! | `PATCH` | `/uploads/<id>` | Append bytes at an offset (idempotent; gaps/overwrites refused) |
+//! | `POST` | `/uploads/<id>/complete` | Verify length + hash, atomically store, update index/stats/quota |
 //! | `GET` | `/manifests/<name>` | Thin snapshot manifest bytes |
 //! | `PUT` | `/manifests/<name>` | Append-only CAS: same bytes → 200, different bytes → 409 |
 //! | `GET` | `/catalog` | Snapshot manifest catalog (name/seq/root/size) |
@@ -71,7 +75,7 @@ use limnifs_format::SlabId;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
-use crate::http::read_chunked_body;
+use crate::http::read_chunked_body_limited;
 use crate::ratelimit::{RateLimitConfig, RateLimiter, TransferDirection};
 use crate::vault::{now_ms, parse_manifest, SnapshotEntry};
 use crate::webdav::{DavResponse, WebDavBridge};
@@ -84,8 +88,16 @@ pub const SERVE_CONFIG_FILE: &str = "serve.json";
 pub const STATS_FILE: &str = "serve-stats.json";
 /// Persisted drop → slab index file inside the vault directory.
 pub const INDEX_FILE: &str = "serve-index.json";
+/// Hidden directory holding resumable upload session metadata and
+/// partially received part files (`<vault>/.uploads/`).
+pub const UPLOADS_DIR: &str = ".uploads";
 /// Default bind address when neither `--bind` nor `serve.json` sets one.
 pub const DEFAULT_BIND: &str = "127.0.0.1:7878";
+/// Abandoned resumable upload sessions expire after this idle interval
+/// (24 hours); expired sessions are cleaned up on startup and lazily.
+pub const UPLOAD_SESSION_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+/// Maximum bytes accepted in one `PATCH /uploads/<id>` request.
+pub const MAX_UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 
 const MAX_HEADER_LINE: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1 << 30;
@@ -593,6 +605,106 @@ pub struct LocateReply {
 }
 
 // ---------------------------------------------------------------------------
+// Resumable upload sessions (#249)
+// ---------------------------------------------------------------------------
+
+/// Object kind for a resumable upload session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UploadKind {
+    /// A content-addressed slab stored in the vault root.
+    #[serde(alias = "Slab", alias = "SLAB")]
+    Slab,
+    /// A thin snapshot manifest stored under `snapshots/`.
+    #[serde(alias = "Manifest", alias = "MANIFEST")]
+    Manifest,
+}
+
+/// `POST /uploads` request body.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UploadCreateRequest {
+    #[serde(alias = "object_kind")]
+    pub kind: UploadKind,
+    pub name: String,
+    /// Lowercase hex SHA-256 of the complete object (or, for slabs, the
+    /// embedded slab-id hash).
+    #[serde(alias = "sha256")]
+    pub hash: String,
+    /// Exact total object length in bytes.
+    #[serde(alias = "size", alias = "total_length")]
+    pub length: u64,
+}
+
+/// Session metadata returned by `POST /uploads` and `GET /uploads/<id>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadSessionInfo {
+    pub id: String,
+    pub kind: UploadKind,
+    pub name: String,
+    pub hash: String,
+    pub length: u64,
+    /// Next byte offset the server expects (`0` on create).
+    pub next_offset: u64,
+    /// True once the session has been completed and its bytes stored.
+    #[serde(default)]
+    pub completed: bool,
+}
+
+/// Progress reply from `PATCH /uploads/<id>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadProgressReply {
+    pub id: String,
+    pub next_offset: u64,
+    pub length: u64,
+    #[serde(default)]
+    pub completed: bool,
+}
+
+/// Persisted upload session record (`<vault>/.uploads/<id>.json`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct UploadSession {
+    id: String,
+    kind: UploadKind,
+    name: String,
+    hash: String,
+    length: u64,
+    #[serde(default)]
+    next_offset: u64,
+    #[serde(default)]
+    completed: bool,
+    /// Stats bucket key of the creating principal (`host` or `share:<label>`).
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    created_ms: u64,
+    #[serde(default)]
+    updated_ms: u64,
+}
+
+impl UploadSession {
+    fn info(&self) -> UploadSessionInfo {
+        UploadSessionInfo {
+            id: self.id.clone(),
+            kind: self.kind,
+            name: self.name.clone(),
+            hash: self.hash.clone(),
+            length: self.length,
+            next_offset: self.next_offset,
+            completed: self.completed,
+        }
+    }
+
+    fn progress(&self) -> UploadProgressReply {
+        UploadProgressReply {
+            id: self.id.clone(),
+            next_offset: self.next_offset,
+            length: self.length,
+            completed: self.completed,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
 
@@ -908,6 +1020,7 @@ struct State {
     stats: ServeStats,
     index: IndexState,
     catalog: LocalCatalog,
+    uploads: BTreeMap<String, UploadSession>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -957,6 +1070,9 @@ impl ServerCtx {
         }
         let index = load_index(vault_dir);
         let catalog = load_local_catalog(&manifests_dir)?;
+        let uploads_dir = vault_dir.join(UPLOADS_DIR);
+        fs::create_dir_all(&uploads_dir)?;
+        let uploads = load_upload_sessions(&uploads_dir, now_ms());
         let limiter = Arc::new(RateLimiter::from_config(&config.limits)?);
         let webdav = config
             .webdav
@@ -969,6 +1085,7 @@ impl ServerCtx {
                 stats,
                 index,
                 catalog,
+                uploads,
             }),
             limiter,
             webdav,
@@ -1075,6 +1192,109 @@ fn persist_index_files(vault_dir: &Path, index: &IndexState) -> Result<()> {
         );
     }
     atomic_write(&vault_dir.join("vault.idx"), &vi.serialize())
+}
+
+// ---------------------------------------------------------------------------
+// Resumable upload session persistence
+// ---------------------------------------------------------------------------
+
+fn upload_meta_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.json"))
+}
+
+fn upload_part_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.part"))
+}
+
+fn is_upload_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn normalize_upload_hash(text: &str) -> Option<String> {
+    let raw = text.trim();
+    let raw = raw.strip_prefix("sha256:").unwrap_or(raw);
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(raw.to_ascii_lowercase())
+}
+
+fn persist_upload_session(dir: &Path, session: &UploadSession) -> Result<()> {
+    let json = serde_json::to_vec_pretty(session)?;
+    atomic_write(&upload_meta_path(dir, &session.id), &json)
+}
+
+fn remove_upload_session_files(dir: &Path, id: &str) {
+    let _ = fs::remove_file(upload_meta_path(dir, id));
+    let _ = fs::remove_file(upload_part_path(dir, id));
+}
+
+fn load_upload_sessions(dir: &Path, now: u64) -> BTreeMap<String, UploadSession> {
+    let mut sessions = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return sessions;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(id) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !is_upload_id(id) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(mut session) = serde_json::from_slice::<UploadSession>(&bytes) else {
+            remove_upload_session_files(dir, id);
+            continue;
+        };
+        if session.id != id || now.saturating_sub(session.updated_ms) > UPLOAD_SESSION_TTL_MS {
+            remove_upload_session_files(dir, id);
+            continue;
+        }
+        if !session.completed {
+            let part = upload_part_path(dir, id);
+            let part_len = fs::metadata(&part).map_or(0, |m| m.len());
+            if part_len > session.length || (part_len == 0 && session.next_offset > 0) {
+                remove_upload_session_files(dir, id);
+                continue;
+            }
+            if session.next_offset != part_len {
+                session.next_offset = part_len;
+                let _ = persist_upload_session(dir, &session);
+            }
+        }
+        sessions.insert(id.to_string(), session);
+    }
+    // Drop orphan part files whose metadata is gone or expired.
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(id) = name.strip_suffix(".part") {
+                if !sessions.contains_key(id) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    sessions
+}
+
+fn expire_upload_sessions(state: &mut State, dir: &Path, now: u64) {
+    let expired: Vec<String> = state
+        .uploads
+        .iter()
+        .filter(|(_, session)| now.saturating_sub(session.updated_ms) > UPLOAD_SESSION_TTL_MS)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in expired {
+        state.uploads.remove(&id);
+        remove_upload_session_files(dir, &id);
+    }
 }
 
 fn load_index(vault_dir: &Path) -> IndexState {
@@ -1426,24 +1646,23 @@ fn read_request<S: Read + Write>(
         writer.flush()?;
     }
 
+    let body_limit = if method == "PATCH" && raw_path.starts_with("/uploads/") {
+        MAX_UPLOAD_CHUNK_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
     let body = if headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
     {
-        let body = read_chunked_body(reader)?;
-        if body.len() > MAX_BODY_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "request body too large",
-            ));
-        }
+        let body = read_chunked_body_limited(reader, body_limit)?;
         limiter.throttle(TransferDirection::Upload, body.len() as u64);
         body
     } else if let Some(len_text) = headers.get("content-length") {
         let len = len_text.parse::<usize>().map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid content-length")
         })?;
-        if len > MAX_BODY_BYTES {
+        if len > body_limit {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "request body too large",
@@ -1830,6 +2049,12 @@ fn route(req: &ParsedRequest, ctx: &Arc<ServerCtx>, auth: &AuthPrincipal) -> Res
             }
             put_object(ctx, &auth.host, ObjectKind::Manifest, name, &req.body)
         }
+        ("POST", ["uploads"]) => create_upload_session(ctx, auth, &req.body),
+        ("GET", ["uploads", id]) => upload_status(ctx, auth, id),
+        ("PATCH", ["uploads", id]) => patch_upload(ctx, auth, id, req),
+        ("POST", ["uploads", id, "complete"] | ["uploads", id]) => complete_upload(ctx, auth, id),
+        (_, ["uploads", ..]) => Response::text(405, "Method Not Allowed", "method not allowed")
+            .header("Allow", "GET, POST, PATCH"),
         (_, ["slabs" | "manifests", ..]) => {
             Response::text(405, "Method Not Allowed", "method not allowed")
                 .header("Allow", "GET, PUT")
@@ -2071,6 +2296,15 @@ enum ObjectKind {
     Manifest,
 }
 
+impl UploadKind {
+    fn object_kind(self) -> ObjectKind {
+        match self {
+            Self::Slab => ObjectKind::Slab,
+            Self::Manifest => ObjectKind::Manifest,
+        }
+    }
+}
+
 struct ParsedSlabInfo {
     ordinal: u64,
     hash: String,
@@ -2175,6 +2409,531 @@ fn write_temp(path: &Path, body: &[u8]) -> std::io::Result<()> {
     file.flush()?;
     file.sync_all()?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Resumable upload sessions (#249)
+// ---------------------------------------------------------------------------
+
+fn uploads_dir(ctx: &ServerCtx) -> PathBuf {
+    ctx.vault_dir.join(UPLOADS_DIR)
+}
+
+fn generate_upload_id() -> Option<String> {
+    let mut raw = [0u8; 32];
+    getrandom::getrandom(&mut raw).ok()?;
+    Some(hex_lower(&raw))
+}
+
+fn create_upload_session(ctx: &ServerCtx, auth: &AuthPrincipal, body: &[u8]) -> Response {
+    if !auth.can_write() {
+        return Response::text(403, "Forbidden", "token is read-only");
+    }
+    let request: UploadCreateRequest = match serde_json::from_slice(body) {
+        Ok(request) => request,
+        Err(error) => {
+            return Response::text(
+                400,
+                "Bad Request",
+                format!("invalid upload session request: {error}"),
+            );
+        }
+    };
+    if !is_safe_name(&request.name) {
+        return Response::text(
+            400,
+            "Bad Request",
+            format!("invalid object name: {}", request.name),
+        );
+    }
+    if request.kind == UploadKind::Slab && is_reserved_name(&request.name) {
+        return Response::text(
+            400,
+            "Bad Request",
+            format!("reserved object name: {}", request.name),
+        );
+    }
+    let Some(hash) = normalize_upload_hash(&request.hash) else {
+        return Response::text(
+            400,
+            "Bad Request",
+            "invalid upload hash: want 64 hex digits (sha256)",
+        );
+    };
+    let Some(id) = generate_upload_id() else {
+        return Response::text(500, "Internal Server Error", "csprng failed");
+    };
+    let now = now_ms();
+    let session = UploadSession {
+        id: id.clone(),
+        kind: request.kind,
+        name: request.name,
+        hash,
+        length: request.length,
+        next_offset: 0,
+        completed: false,
+        host: auth.host.clone(),
+        created_ms: now,
+        updated_ms: now,
+    };
+    let dir = uploads_dir(ctx);
+    if let Err(error) = fs::create_dir_all(&dir) {
+        return Response::text(500, "Internal Server Error", format!("upload dir: {error}"));
+    }
+    let part = upload_part_path(&dir, &id);
+    if let Err(error) = OpenOptions::new().write(true).create_new(true).open(&part) {
+        return Response::text(
+            500,
+            "Internal Server Error",
+            format!("stage upload: {error}"),
+        );
+    }
+    if let Err(error) = persist_upload_session(&dir, &session) {
+        let _ = fs::remove_file(&part);
+        return Response::text(
+            500,
+            "Internal Server Error",
+            format!("upload session: {error}"),
+        );
+    }
+    let mut state = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
+    expire_upload_sessions(&mut state, &dir, now);
+    let info = session.info();
+    state.uploads.insert(id, session);
+    Response::json(201, "Created", &info)
+}
+
+fn upload_status(ctx: &ServerCtx, auth: &AuthPrincipal, id: &str) -> Response {
+    if !auth.can_write() {
+        return Response::text(403, "Forbidden", "token is read-only");
+    }
+    if !is_upload_id(id) {
+        return Response::text(404, "Not Found", "no such upload session");
+    }
+    let dir = uploads_dir(ctx);
+    let now = now_ms();
+    let mut state = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
+    expire_upload_sessions(&mut state, &dir, now);
+    match state.uploads.get(id).filter(|s| s.host == auth.host) {
+        Some(session) => Response::json(200, "OK", &session.info()),
+        None => Response::text(404, "Not Found", "no such upload session"),
+    }
+}
+
+fn parse_upload_offset(
+    req: &ParsedRequest,
+    body_len: usize,
+    expected_len: u64,
+) -> std::result::Result<u64, String> {
+    if let Some(range) = req.headers.get("content-range") {
+        let spec = range.trim();
+        let spec = spec
+            .strip_prefix("bytes ")
+            .or_else(|| spec.strip_prefix("bytes="))
+            .ok_or_else(|| "invalid Content-Range (want bytes start-end/total)".to_string())?;
+        let (span, total) = spec
+            .split_once('/')
+            .ok_or_else(|| "invalid Content-Range (want bytes start-end/total)".to_string())?;
+        let (start_text, end_text) = span
+            .split_once('-')
+            .ok_or_else(|| "invalid Content-Range (want bytes start-end/total)".to_string())?;
+        let start = start_text
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "invalid Content-Range start".to_string())?;
+        let end = end_text
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "invalid Content-Range end".to_string())?;
+        let expected_end = if body_len == 0 {
+            start
+        } else {
+            start.saturating_add((body_len - 1) as u64)
+        };
+        if end != expected_end {
+            return Err("Content-Range end does not match body length".to_string());
+        }
+        if total.trim() != "*" {
+            let total_len = total
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "invalid Content-Range total".to_string())?;
+            if total_len != expected_len {
+                return Err(format!(
+                    "Content-Range total {total_len} does not match session length {expected_len}"
+                ));
+            }
+        }
+        return Ok(start);
+    }
+    for name in ["upload-offset", "x-upload-offset"] {
+        if let Some(value) = req.headers.get(name) {
+            return value
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid {name} header"));
+        }
+    }
+    if let Some((_, value)) = req.query.iter().find(|(key, _)| key == "offset") {
+        return value
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "invalid offset query".to_string());
+    }
+    Err("missing upload offset (send Content-Range or Upload-Offset)".to_string())
+}
+
+fn verify_upload_overlap(
+    path: &Path,
+    body: &[u8],
+    offset: u64,
+    len: u64,
+) -> std::result::Result<(), Response> {
+    let mut file = File::open(path).map_err(|error| {
+        Response::text(
+            500,
+            "Internal Server Error",
+            format!("open upload: {error}"),
+        )
+    })?;
+    file.seek(SeekFrom::Start(offset)).map_err(|error| {
+        Response::text(
+            500,
+            "Internal Server Error",
+            format!("seek upload: {error}"),
+        )
+    })?;
+    let len_us = usize::try_from(len).map_err(|_| {
+        Response::text(
+            500,
+            "Internal Server Error",
+            "overlap too large".to_string(),
+        )
+    })?;
+    let mut existing = vec![0u8; len_us];
+    file.read_exact(&mut existing).map_err(|error| {
+        Response::text(
+            500,
+            "Internal Server Error",
+            format!("read upload: {error}"),
+        )
+    })?;
+    let Some(body_bytes) = body.get(..len_us) else {
+        return Err(Response::text(
+            500,
+            "Internal Server Error",
+            "overlap exceeds body".to_string(),
+        ));
+    };
+    if existing.as_slice() != body_bytes {
+        return Err(Response::text(
+            409,
+            "Conflict",
+            format!("upload overwrite mismatch at offset {offset}"),
+        ));
+    }
+    Ok(())
+}
+
+fn append_upload_part(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().append(true).open(path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn patch_upload(ctx: &ServerCtx, auth: &AuthPrincipal, id: &str, req: &ParsedRequest) -> Response {
+    if !auth.can_write() {
+        return Response::text(403, "Forbidden", "token is read-only");
+    }
+    if !is_upload_id(id) {
+        return Response::text(404, "Not Found", "no such upload session");
+    }
+    if req.body.len() > MAX_UPLOAD_CHUNK_BYTES {
+        return Response::text(
+            413,
+            "Payload Too Large",
+            format!("upload chunk exceeds {MAX_UPLOAD_CHUNK_BYTES} bytes"),
+        );
+    }
+    let dir = uploads_dir(ctx);
+    let now = now_ms();
+    let mut state = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
+    expire_upload_sessions(&mut state, &dir, now);
+    let Some(session) = state.uploads.get_mut(id) else {
+        return Response::text(404, "Not Found", "no such upload session");
+    };
+    if session.host != auth.host {
+        return Response::text(404, "Not Found", "no such upload session");
+    }
+    let session_len = session.length;
+    let offset = match parse_upload_offset(req, req.body.len(), session_len) {
+        Ok(offset) => offset,
+        Err(message) => return Response::text(400, "Bad Request", message),
+    };
+    let body_len = req.body.len() as u64;
+    let Some(end) = offset.checked_add(body_len) else {
+        return Response::text(400, "Bad Request", "upload offset overflow");
+    };
+    if end > session_len {
+        return Response::text(
+            400,
+            "Bad Request",
+            format!("chunk exceeds declared upload length {session_len}"),
+        );
+    }
+    if session.completed {
+        if body_len == 0 && offset == session_len {
+            return Response::json(200, "OK", &session.progress());
+        }
+        return Response::text(409, "Conflict", "upload session already completed");
+    }
+    let part_path = upload_part_path(&dir, id);
+    let actual_len = fs::metadata(&part_path).map_or(0, |meta| meta.len());
+    if actual_len != session.next_offset {
+        session.next_offset = actual_len.min(session_len);
+    }
+    let next = session.next_offset;
+    if offset > next {
+        return Response::text(
+            409,
+            "Conflict",
+            format!("upload offset gap: expected {next}, got {offset}"),
+        )
+        .header("Upload-Offset", next.to_string());
+    }
+    let overlap_end = end.min(next);
+    if offset < overlap_end {
+        if let Err(response) =
+            verify_upload_overlap(&part_path, &req.body, offset, overlap_end - offset)
+        {
+            return response;
+        }
+    }
+    if end > next {
+        let body_start = usize::try_from(next - offset).unwrap_or(usize::MAX);
+        let Some(tail) = req.body.get(body_start..) else {
+            return Response::text(500, "Internal Server Error", "upload slice out of range");
+        };
+        if let Err(error) = append_upload_part(&part_path, tail) {
+            return Response::text(
+                500,
+                "Internal Server Error",
+                format!("append upload: {error}"),
+            );
+        }
+        session.next_offset = end;
+        session.updated_ms = now;
+        if let Err(error) = persist_upload_session(&dir, session) {
+            return Response::text(
+                500,
+                "Internal Server Error",
+                format!("upload session: {error}"),
+            );
+        }
+    }
+    Response::json(200, "OK", &session.progress())
+}
+
+fn upload_hash_matches(
+    session: &UploadSession,
+    body: &[u8],
+    parsed_slab: Option<&ParsedSlabInfo>,
+) -> bool {
+    if sha256_hex(body).eq_ignore_ascii_case(&session.hash) {
+        return true;
+    }
+    parsed_slab.is_some_and(|info| info.hash.eq_ignore_ascii_case(&session.hash))
+}
+
+fn mark_upload_completed(ctx: &ServerCtx, state: &mut State, session: &UploadSession) {
+    let mut done = session.clone();
+    done.completed = true;
+    done.next_offset = done.length;
+    done.updated_ms = now_ms();
+    let _ = persist_upload_session(&uploads_dir(ctx), &done);
+    state.uploads.insert(done.id.clone(), done);
+}
+
+fn complete_upload(ctx: &ServerCtx, auth: &AuthPrincipal, id: &str) -> Response {
+    if !auth.can_write() {
+        return Response::text(403, "Forbidden", "token is read-only");
+    }
+    if !is_upload_id(id) {
+        return Response::text(404, "Not Found", "no such upload session");
+    }
+    let dir = uploads_dir(ctx);
+    let now = now_ms();
+    let mut state = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
+    expire_upload_sessions(&mut state, &dir, now);
+    let Some(session) = state
+        .uploads
+        .get(id)
+        .filter(|session| session.host == auth.host)
+        .cloned()
+    else {
+        return Response::text(404, "Not Found", "no such upload session");
+    };
+    if session.completed {
+        let name = session.name.as_str();
+        return Response::json(
+            200,
+            "OK",
+            &serde_json::json!({"stored": name, "bytes": session.length, "created": false}),
+        );
+    }
+    let part_path = upload_part_path(&dir, id);
+    let file_len = fs::metadata(&part_path).map_or(0, |meta| meta.len());
+    if file_len != session.length || session.next_offset != session.length {
+        return Response::text(
+            409,
+            "Conflict",
+            format!(
+                "upload incomplete: received {file_len} of {} bytes",
+                session.length
+            ),
+        );
+    }
+    let Ok(body) = fs::read(&part_path) else {
+        return Response::text(500, "Internal Server Error", "read upload part failed");
+    };
+    if body.len() as u64 != session.length {
+        return Response::text(409, "Conflict", "upload length mismatch");
+    }
+    let parsed_slab = if session.kind == UploadKind::Slab {
+        parse_slab_index_info(&body)
+    } else {
+        None
+    };
+    if !upload_hash_matches(&session, &body, parsed_slab.as_ref()) {
+        return Response::text(400, "Bad Request", "upload content hash mismatch");
+    }
+    finalize_upload(
+        ctx,
+        auth,
+        &mut state,
+        &session,
+        &body,
+        parsed_slab,
+        &part_path,
+    )
+}
+
+fn register_catalog_entry(
+    ctx: &ServerCtx,
+    state: &mut State,
+    entry: Option<SnapshotEntry>,
+) -> Result<()> {
+    let Some(entry) = entry else {
+        return Ok(());
+    };
+    if state
+        .catalog
+        .snapshots
+        .iter()
+        .any(|existing| existing.manifest == entry.manifest)
+    {
+        return Ok(());
+    }
+    state.catalog.snapshots.push(entry);
+    state
+        .catalog
+        .snapshots
+        .sort_by(|a, b| (a.seq, &a.manifest).cmp(&(b.seq, &b.manifest)));
+    persist_local_catalog(&ctx.vault_dir, &state.catalog)
+}
+
+fn finalize_upload(
+    ctx: &ServerCtx,
+    auth: &AuthPrincipal,
+    state: &mut State,
+    session: &UploadSession,
+    body: &[u8],
+    parsed_slab: Option<ParsedSlabInfo>,
+    part_path: &Path,
+) -> Response {
+    let kind = session.kind.object_kind();
+    let name = session.name.as_str();
+    let dir = match kind {
+        ObjectKind::Slab => &ctx.vault_dir,
+        ObjectKind::Manifest => &ctx.manifests_dir,
+    };
+    let final_path = dir.join(name);
+    if final_path.exists() {
+        let existing = match fs::read(&final_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Response::text(
+                    500,
+                    "Internal Server Error",
+                    format!("read existing {name}: {error}"),
+                );
+            }
+        };
+        if existing == body {
+            let _ = fs::remove_file(part_path);
+            mark_upload_completed(ctx, state, session);
+            return Response::json(
+                200,
+                "OK",
+                &serde_json::json!({"stored": name, "bytes": session.length, "created": false}),
+            );
+        }
+        return Response::text(
+            409,
+            "Conflict",
+            format!("append-only: {name} already exists with different bytes"),
+        );
+    }
+    if let Some(quota) = ctx.config.quota_for(&auth.host) {
+        let used = state
+            .stats
+            .hosts
+            .get(&auth.host)
+            .map_or(0, |stats| stats.stored_bytes);
+        if used.saturating_add(session.length) > quota {
+            state.uploads.remove(&session.id);
+            remove_upload_session_files(&uploads_dir(ctx), &session.id);
+            return Response::text(
+                403,
+                "Forbidden",
+                format!(
+                    "quota exceeded for host {}: {used} + {} > {quota}",
+                    auth.host, session.length
+                ),
+            );
+        }
+    }
+    if let Err(error) = fs::rename(part_path, &final_path) {
+        return Response::text(
+            500,
+            "Internal Server Error",
+            format!("store {name}: {error}"),
+        );
+    }
+    {
+        let entry = state.stats.hosts.entry(auth.host.clone()).or_default();
+        entry.stored_bytes = entry.stored_bytes.saturating_add(session.length);
+    }
+    let payload = serde_json::json!({"stored": name, "bytes": session.length, "created": true});
+    match kind {
+        ObjectKind::Slab => {
+            if let Err(error) = apply_slab_index(ctx, state, name, parsed_slab) {
+                return Response::text(500, "Internal Server Error", format!("index: {error}"));
+            }
+            mark_upload_completed(ctx, state, session);
+            Response::json(201, "Created", &payload)
+        }
+        ObjectKind::Manifest => {
+            let entry = local_catalog_entry(name, body, now_ms());
+            if let Err(error) = register_catalog_entry(ctx, state, entry) {
+                return Response::text(500, "Internal Server Error", format!("catalog: {error}"));
+            }
+            mark_upload_completed(ctx, state, session);
+            Response::json(201, "Created", &payload)
+        }
+    }
 }
 
 fn existing_object_response(path: &Path, name: &str, body: &[u8]) -> Response {
