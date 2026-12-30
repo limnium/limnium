@@ -181,6 +181,7 @@
     "cli.cmd.snapshots.about": "Lista las instantáneas",
     "cli.cmd.versions.about": "Cada revisión registrada de una ruta entre instantáneas",
     "cli.cmd.find.about": "Busca nombres de archivo, rutas y metadatos (y opcionalmente contenido) en instantáneas y versiones (#113). Alias: `search`",
+    "cli.cmd.index.about": "Índice de búsqueda local persistente opcional: crea, consulta o borra la ruta rápida para `find` y `versions --history` (#255)",
     "cli.cmd.status.about": "Estado de la bóveda: recuentos, bytes en disco, la cifra de reducción",
     "cli.cmd.cancel.about": "Cancela la instantánea en curso del daemon, si existe (`--daemon`)",
     "cli.cmd.restore.about": "Restaura una instantánea (o un subárbol) en un destino",

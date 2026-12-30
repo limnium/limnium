@@ -181,6 +181,7 @@
     "cli.cmd.snapshots.about": "List snapshots",
     "cli.cmd.versions.about": "Every recorded revision of one path across snapshots",
     "cli.cmd.find.about": "Search filenames, paths, and metadata (and optionally file content) across snapshots and versions (#113). Alias: `search`",
+    "cli.cmd.index.about": "Optional persistent local search index: build, inspect, or clear the fast path for `find` and `versions --history` (#255)",
     "cli.cmd.status.about": "Vault status: counts, bytes on disk, the reduction figure",
     "cli.cmd.cancel.about": "Cancel the daemon's in-flight snapshot, if any (`--daemon`)",
     "cli.cmd.restore.about": "Restore a snapshot (or one subtree) into a destination",

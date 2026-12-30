@@ -853,6 +853,7 @@ pub mod keys {
         "snapshots",
         "versions",
         "find",
+        "index",
         "status",
         "cancel",
         "restore",

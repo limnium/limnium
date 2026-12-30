@@ -1026,7 +1026,9 @@ impl Vault {
             })
         })();
         let _ = session.finish();
-        result
+        result.inspect(|_| {
+            let _ = crate::search_index::update_index_after_change(self);
+        })
     }
 
     /// Unsealed snapshot write + commit path (upstream multi-host flow).
@@ -2839,6 +2841,11 @@ impl Vault {
         if worm_ledger.purge_expired_with_signer(now, signer.as_ref())? > 0 {
             worm_ledger.save(&self.dir)?;
         }
+        // Keep an existing persistent search index in sync (#255):
+        // pruned snapshot references and unreferenced root tables drop
+        // out incrementally. Best-effort (the next query falls back to
+        // streaming if the index is stale).
+        let _ = crate::search_index::update_index_after_change(self);
         Ok(PruneReport {
             pruned_snapshots: dead.len() as u64,
             pruned_manifests,

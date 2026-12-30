@@ -181,6 +181,7 @@
     "cli.cmd.snapshots.about": "스냅샷을 나열합니다",
     "cli.cmd.versions.about": "스냅샷 전반에 걸친 한 경로의 모든 기록된 리비전",
     "cli.cmd.find.about": "스냅샷과 버전을 가로질러 파일 이름, 경로, 메타데이터(및 선택적으로 내용)를 검색합니다 (#113). 별칭: `search`",
+    "cli.cmd.index.about": "선택적 영구 로컬 검색 인덱스: `find`와 `versions --history`의 빠른 경로를 구축, 확인 또는 지우기 (#255)",
     "cli.cmd.status.about": "볼트 상태: 개수, 디스크 바이트, 축소 수치",
     "cli.cmd.cancel.about": "데몬의 진행 중인 스냅샷이 있으면 취소합니다 (`--daemon`)",
     "cli.cmd.restore.about": "스냅샷(또는 하위 트리)을 대상으로 복원합니다",
