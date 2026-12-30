@@ -207,6 +207,7 @@
     "cli.cmd.provider.about": "Configure storage providers and replica placement (#20)",
     "cli.cmd.costs.about": "Project a vault's monthly cost from stored bytes × price config (#20, #59)",
     "cli.cmd.consolidate.about": "Multi-source consolidation & near-duplicate forensics (#28)",
+    "cli.cmd.copy.about": "Copy selected snapshots from one vault into another (cross-vault replication, #245)",
     "cli.cmd.space.about": "Space explorer: live scan, snapshot history, time-travel diff, snapshot tree, unified vault+live overview (#95, #110)",
     "cli.cmd.reclaim.about": "Reclaim simulator and safe cleanup: simulate, cleanup plan, confirmed Trash move, vault-backed undo (#110)",
     "cli.cmd.duplicates.about": "Duplicate and similarity discovery across live folders and vault snapshots (#96, #111)",

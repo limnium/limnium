@@ -207,6 +207,7 @@
     "cli.cmd.provider.about": "Configure les fournisseurs de stockage et le placement des réplicas (#20)",
     "cli.cmd.costs.about": "Projette le coût mensuel d'un coffre à partir des octets stockés × configuration tarifaire (#20, #59)",
     "cli.cmd.consolidate.about": "Consolidation multi-sources et forensique des quasi-doublons (#28)",
+    "cli.cmd.copy.about": "Copie les instantanés sélectionnés d'un vault vers un autre (réplication entre vaults, #245)",
     "cli.cmd.space.about": "Explorateur d'espace : analyse en direct, historique d'instantanés, diff avec voyage dans le temps, arbre d'instantané, vue unifiée coffre+direct (#95, #110)",
     "cli.cmd.reclaim.about": "Simulateur de récupération et nettoyage sûr : simuler, plan de nettoyage, déplacement confirmé vers la corbeille, annulation adossée au coffre (#110)",
     "cli.cmd.duplicates.about": "Découverte des doublons et similarités dans les dossiers en direct et les instantanés du coffre (#96, #111)",

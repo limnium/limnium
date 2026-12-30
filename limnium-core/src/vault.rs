@@ -1248,6 +1248,137 @@ impl Vault {
         Ok(Some(sig_name))
     }
 
+    /// Register a slab replicated from another vault (#245). Idempotent
+    /// per slab and drop, exactly like the snapshot write path: the
+    /// engine WAL frame is appended only when something is missing.
+    pub(crate) fn register_replicated_slab(
+        &mut self,
+        slab_id: SlabId,
+        record: VaultSlabRecord,
+        drop_ids: &[[u8; 32]],
+    ) -> Result<usize> {
+        Ok(self.store.register_slab(slab_id, record, drop_ids)?)
+    }
+
+    /// Record a snapshot copied from another vault (#245): writes the
+    /// preserved manifest bytes (and the target signer's sidecar when
+    /// configured) under the next target sequence number and commits
+    /// the catalog row. The manifest is keyed by its content root, so
+    /// an existing target snapshot with the same root is returned
+    /// unchanged — copying the same snapshot twice never duplicates a
+    /// catalog row or rewrites the manifest.
+    ///
+    /// Returns `(entry, already_present)`.
+    pub(crate) fn record_copied_snapshot(
+        &mut self,
+        source: &SnapshotEntry,
+        manifest_bytes: &[u8],
+        signing: Option<&crate::vaultkeys::SigningIdentity>,
+        staging_dir: &Path,
+    ) -> Result<(SnapshotEntry, bool)> {
+        let report = limnifs_core::verify::manifest_root(manifest_bytes)?;
+        let root_hex = hex(report.root.as_bytes());
+        if !source.root.eq_ignore_ascii_case(&root_hex) {
+            return Err(VaultError::Corrupt(format!(
+                "source snapshot #{} catalog root {} does not match manifest root {root_hex}",
+                source.seq, source.root
+            )));
+        }
+        let _catalog_lock = multihost::CatalogLock::acquire(&self.dir)?;
+        let mut catalog = multihost::load_catalog(&self.dir)?;
+        multihost::merge_catalog(&self.dir, &mut catalog, &self.catalog);
+        multihost::reconcile_collisions(&self.dir, &mut catalog)?;
+        if let Some(existing) = catalog
+            .snapshots
+            .iter()
+            .find(|entry| entry.root.eq_ignore_ascii_case(&root_hex))
+        {
+            let path = self.dir.join(SNAPSHOTS_DIR).join(&existing.manifest);
+            let bytes = fs::read(&path).map_err(|e| {
+                VaultError::Corrupt(format!(
+                    "target snapshot #{} manifest {} is unreadable: {e}",
+                    existing.seq, existing.manifest
+                ))
+            })?;
+            if bytes != manifest_bytes {
+                return Err(VaultError::Corrupt(format!(
+                    "target snapshot #{} has root {root_hex} but different manifest bytes",
+                    existing.seq
+                )));
+            }
+            let entry = existing.clone();
+            self.catalog = catalog;
+            return Ok((entry, true));
+        }
+        let seq = multihost::next_seq(&self.dir, &catalog);
+        let manifest_name = format!("{seq:08}-{root_hex}.lim");
+        let manifest_path = self.dir.join(SNAPSHOTS_DIR).join(&manifest_name);
+        if manifest_path.exists() {
+            let existing = fs::read(&manifest_path)?;
+            if existing != manifest_bytes {
+                let ledger = crate::worm::WormLedger::load(&self.dir)?;
+                ledger.check_delete(
+                    crate::worm::WormObjectKind::Manifest,
+                    &manifest_name,
+                    self.clock_ms(),
+                )?;
+            }
+        }
+        write_staged(staging_dir, &manifest_path, manifest_bytes)?;
+        let signature =
+            self.write_copy_signature(signing, &manifest_name, manifest_bytes, staging_dir)?;
+        let entry = SnapshotEntry {
+            seq,
+            root: root_hex,
+            created_ms: source.created_ms,
+            tag: source.tag.clone(),
+            source: source.source.clone(),
+            manifest: manifest_name,
+            new_slabs: source.new_slabs,
+            new_drops: source.new_drops,
+            logical_bytes: source.logical_bytes,
+            regular_files: source.regular_files,
+            duration_ms: source.duration_ms,
+            signature,
+            excluded_files: source.excluded_files,
+            excluded_bytes: source.excluded_bytes,
+            snapshot_session: source.snapshot_session.clone(),
+        };
+        catalog.snapshots.push(entry.clone());
+        catalog
+            .snapshots
+            .sort_by(|a, b| (a.seq, a.manifest.as_str()).cmp(&(b.seq, b.manifest.as_str())));
+        multihost::save_catalog(&self.dir, &catalog)?;
+        if let Some(identity) = signing {
+            crate::catalog_anchor::sign_catalog_anchor(&self.dir, identity, self.clock_ms())?;
+        }
+        self.catalog = catalog;
+        Ok((entry, false))
+    }
+
+    /// Sign a copied manifest with the target vault's signer via the
+    /// crash-safe staging directory and pin the signer as trusted.
+    fn write_copy_signature(
+        &self,
+        signing: Option<&crate::vaultkeys::SigningIdentity>,
+        manifest_name: &str,
+        manifest_bytes: &[u8],
+        staging_dir: &Path,
+    ) -> Result<Option<String>> {
+        let Some(identity) = signing else {
+            return Ok(None);
+        };
+        let bundle = crate::vaultkeys::sign_manifest(identity, manifest_bytes)?;
+        let sig_name = format!("{manifest_name}.sig");
+        write_staged(
+            staging_dir,
+            &self.dir.join(SNAPSHOTS_DIR).join(&sig_name),
+            &bundle.to_limsig(),
+        )?;
+        crate::vaultkeys::register_signer(self.dir(), &identity.public_key())?;
+        Ok(Some(sig_name))
+    }
+
     /// Sealed snapshot write path (encrypted vault): the engine seals
     /// every local drop payload with `key` via
     /// `commit_vault_snapshot_with_key` (seekable containers disabled
@@ -4180,6 +4311,28 @@ fn write_content_addressed(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     fs::rename(&tmp, path)?;
     if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Write `bytes` to a unique temp file inside `staging_dir`, fsync,
+/// and atomically rename it onto `final_path`. Cross-vault copy uses
+/// this so an interrupted run leaves only files in its own staging
+/// directory (cleaned on the next run), never a partial manifest or
+/// slab at a vault path.
+pub(crate) fn write_staged(staging_dir: &Path, final_path: &Path, bytes: &[u8]) -> Result<()> {
+    fs::create_dir_all(staging_dir)?;
+    let tmp = unique_temp_sibling(&staging_dir.join("staged"));
+    {
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, final_path)?;
+    if let Some(parent) = final_path.parent() {
         if let Ok(dir) = File::open(parent) {
             let _ = dir.sync_all();
         }

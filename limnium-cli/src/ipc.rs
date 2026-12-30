@@ -243,6 +243,22 @@ pub enum Request {
         policy: String,
         to: String,
     },
+    /// Cross-vault snapshot copy (#245): copy selected snapshots from
+    /// `from_vault` into the target vault (`to`). When the target is
+    /// the daemon's own vault the resident handle is used; otherwise
+    /// the target is opened exclusively for the duration of the copy.
+    Copy {
+        from_vault: String,
+        to: String,
+        #[serde(default)]
+        snapshots: Vec<String>,
+        #[serde(default)]
+        dry_run: bool,
+        /// Optional Ed25519 signing identity path overriding the target
+        /// vault's configured signing key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signing_key: Option<String>,
+    },
     /// Run a resumable slab sync to configured cloud providers now
     /// (#90): dry-run previews cost without uploading; failures are
     /// reported per slab.
@@ -1235,6 +1251,53 @@ mod tests {
                 assert!(!repair, "repair defaults to false");
             }
             other => panic!("expected Verify, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copy_request_serializes_kebab_case_with_defaults() {
+        let request: Request =
+            serde_json::from_str(r#"{"cmd":"copy","from_vault":"/a","to":"/b"}"#)
+                .expect("minimal copy request");
+        match request {
+            Request::Copy {
+                from_vault,
+                to,
+                snapshots,
+                dry_run,
+                signing_key,
+            } => {
+                assert_eq!(from_vault, "/a");
+                assert_eq!(to, "/b");
+                assert_eq!(snapshots.len(), 0);
+                assert!(!dry_run);
+                assert!(signing_key.is_none());
+            }
+            other => panic!("expected Copy, got {other:?}"),
+        }
+        let full = Request::Copy {
+            from_vault: "/a".to_string(),
+            to: "/b".to_string(),
+            snapshots: vec!["latest".to_string()],
+            dry_run: true,
+            signing_key: Some("/keys/sign.pem".to_string()),
+        };
+        let text = serde_json::to_string(&full).expect("serialize copy");
+        assert!(text.contains(r#""cmd":"copy""#), "{text}");
+        assert!(text.contains(r#""dry_run":true"#), "{text}");
+        let again: Request = serde_json::from_str(&text).expect("roundtrip copy");
+        match again {
+            Request::Copy {
+                snapshots,
+                dry_run,
+                signing_key,
+                ..
+            } => {
+                assert_eq!(snapshots, vec!["latest".to_string()]);
+                assert!(dry_run);
+                assert_eq!(signing_key.as_deref(), Some("/keys/sign.pem"));
+            }
+            other => panic!("expected Copy, got {other:?}"),
         }
     }
 

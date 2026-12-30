@@ -207,6 +207,7 @@
     "cli.cmd.provider.about": "Configura proveedores de almacenamiento y colocación de réplicas (#20)",
     "cli.cmd.costs.about": "Proyecta el costo mensual de una bóveda a partir de bytes almacenados × configuración de precios (#20, #59)",
     "cli.cmd.consolidate.about": "Consolidación multi-origen y forense de casi duplicados (#28)",
+    "cli.cmd.copy.about": "Copia instantáneas seleccionadas de un vault a otro (replicación entre vaults, #245)",
     "cli.cmd.space.about": "Explorador de espacio: escaneo en vivo, historial de instantáneas, diff con viaje en el tiempo, árbol de instantánea, resumen unificado bóveda+en vivo (#95, #110)",
     "cli.cmd.reclaim.about": "Simulador de recuperación y limpieza segura: simular, plan de limpieza, movimiento confirmado a la papelera, deshacer respaldado por la bóveda (#110)",
     "cli.cmd.duplicates.about": "Descubrimiento de duplicados y similitudes en carpetas en vivo e instantáneas de la bóveda (#96, #111)",

@@ -686,6 +686,65 @@ fn handle_cat_request(shared: &Arc<Mutex<Shared>>, seq: u64, path: &str) -> Repl
     }
 }
 
+/// Cross-vault snapshot copy (#245). When the target is the daemon's
+/// own vault, apply through the resident handle (the daemon holds the
+/// exclusive lock); any other target vault is opened exclusively by the
+/// core copy path. The source vault is only read.
+fn handle_copy_request(
+    shared: &Arc<Mutex<Shared>>,
+    from_vault: &str,
+    to: &str,
+    snapshots: &[String],
+    dry_run: bool,
+    signing_key: Option<&str>,
+) -> Reply {
+    let signing = match signing_key {
+        Some(path) => match limnium_core::vaultkeys::SigningIdentity::load(Path::new(path)) {
+            Ok(identity) => Some(identity),
+            Err(error) => return Reply::err(error.to_string()),
+        },
+        None => None,
+    };
+    let options = limnium_core::replicate::CopyOptions {
+        snapshots: snapshots.to_vec(),
+        dry_run,
+        signing,
+    };
+    let target_dir = PathBuf::from(to);
+    let daemon_vault = vault_arc(shared)
+        .ok()
+        .and_then(|vault| vault.lock().ok().map(|guard| guard.dir().to_path_buf()));
+    let same_as_daemon = daemon_vault.as_deref().is_some_and(|dir| {
+        match (
+            std::fs::canonicalize(dir),
+            std::fs::canonicalize(&target_dir),
+        ) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => dir == target_dir.as_path(),
+        }
+    });
+    let result = if same_as_daemon {
+        with_vault(shared, |vault| {
+            limnium_core::replicate::copy_snapshots_into_vault(
+                Path::new(from_vault),
+                vault,
+                &options,
+            )
+            .map_err(|error| error.to_string())
+        })
+    } else {
+        limnium_core::replicate::copy_snapshots(Path::new(from_vault), &target_dir, &options)
+            .map_err(|error| Reply::err(error.to_string()))
+    };
+    match result {
+        Ok(report) => match serde_json::to_value(&report) {
+            Ok(value) => Reply::ok(value),
+            Err(error) => Reply::err(error.to_string()),
+        },
+        Err(reply) => reply,
+    }
+}
+
 fn handle_sync_request(
     shared: &Arc<Mutex<Shared>>,
     from: u64,
@@ -2209,6 +2268,20 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
         Request::ConsolidateMerge { policy, to } => {
             with_vault_json(shared, |vault| consolidate_merge(vault, policy, to))
         }
+        Request::Copy {
+            from_vault,
+            to,
+            snapshots,
+            dry_run,
+            signing_key,
+        } => handle_copy_request(
+            shared,
+            from_vault,
+            to,
+            snapshots,
+            *dry_run,
+            signing_key.as_deref(),
+        ),
         Request::CloudSync {
             providers,
             dry_run,

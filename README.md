@@ -91,8 +91,9 @@ retention + per-path rules + tier schedules (#18), point-in-time access
 + metadata fidelity (#19/#23), snapshot-wide search + time travel
 (#113), declarative policy engine + scheduled orchestration (#114),
 provider cost model/routing (#20/#24),
-redundancy + PoR audits (#21/#22), consolidation (#28), serve/agent
-(#30) and the GPUI desktop app (#26).
+redundancy + PoR audits (#21/#22), consolidation (#28), cross-vault
+snapshot copy/replication (#245, [`docs/replication.md`](docs/replication.md)),
+serve/agent (#30) and the GPUI desktop app (#26).
 
 ## Releases and installation
 

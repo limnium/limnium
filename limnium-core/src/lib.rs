@@ -59,6 +59,7 @@ pub mod recovery;
 pub mod recovery_media;
 pub mod redundancy;
 pub mod remote;
+pub mod replicate;
 pub mod restic;
 pub mod restore;
 pub mod retention;
@@ -234,6 +235,10 @@ pub use redundancy::{
     RedundancyConfig, RestorePlan, Topology,
 };
 pub use remote::{restore_remote, restore_remote_with_tls, RemoteRestoreReport};
+pub use replicate::{
+    copy_snapshots, copy_snapshots_into_vault, target_signing_identity, CopyAction, CopyConflict,
+    CopyOptions, CopyReport, CopySnapshotReport, COPY_STAGING_DIR,
+};
 pub use restore::{FidelityMode, RestoreOptions, RestoreReport};
 pub use retention::{keep_set, path_matches, PathRule, RetentionPolicy};
 pub use s3::{

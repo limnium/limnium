@@ -207,6 +207,7 @@
     "cli.cmd.provider.about": "Speicheranbieter und Replikatplatzierung konfigurieren (#20)",
     "cli.cmd.costs.about": "Die Monatskosten eines Vaults aus gespeicherten Bytes × Preiskonfiguration prognostizieren (#20, #59)",
     "cli.cmd.consolidate.about": "Multi-Quellen-Konsolidierung & Forensik für Beinah-Duplikate (#28)",
+    "cli.cmd.copy.about": "Ausgewählte Snapshots von einem Vault in einen anderen kopieren (vaultübergreifende Replikation, #245)",
     "cli.cmd.space.about": "Speicher-Explorer: Live-Scan, Snapshot-Verlauf, Zeitreise-Diff, Snapshot-Baum, vereinfachte Vault+Live-Übersicht (#95, #110)",
     "cli.cmd.reclaim.about": "Reclaim-Simulator und sichere Bereinigung: simulieren, Bereinigungsplan, bestätigte Papierkorbverschiebung, Vault-gestütztes Undo (#110)",
     "cli.cmd.duplicates.about": "Duplikat- und Ähnlichkeitserkennung in Live-Ordnern und Vault-Snapshots (#96, #111)",
