@@ -47,11 +47,23 @@ the two-Mac recovery workflow (`consolidate analyze` / `reconstruct` /
 applies the configured retention policy after each one, and serves the
 CLI and GUI over local IPC — the GUI's timeline, explorer, restore
 browser, duplicate-review, and policy screens are live over IPC. Builds on
-engine v0.4.0 (crates.io) — the 2027-roadmap release adding HTTPS
+engine v0.4.9 (crates.io) — the 2027-roadmap 0.4 line adding HTTPS
 network-first manifest reads (`http-tls`), verifiable storage (per-drop
 key envelopes, erase/verify-erasure, PoR, selective disclosure, anchor
 timestamp proofs, opt-in ML-DSA manifest signatures, `verify --deep
---repair`), and the web/archive/embedded/max-ratio-seekable profiles —
+--repair`), and the web/archive/embedded/max-ratio-seekable profiles.
+0.4.1–0.4.6 add vault remote locators, EC/DMS Merkle parity,
+content-addressed dictionary section v2, 64 MiB solid groups,
+proof-carrying range reads, the max-ratio text/XML/shuffle transforms
+and extra profiles (`max-ratio-ultra`, `max-ratio-blocks`,
+`balanced-solid`), `metadata-xform` and lazy-pull TOC; 0.4.7 adds the
+PoR/erasure/proof/anchor JSON schemas, `deep_verify_and_repair`,
+`erase_drops`, `Locator`/`MultiLocator`, hybrid X25519+ML-KEM-768 key
+wrap (`key-wrap-pq`, opt-in), external-key custody, the EROFS
+reader/verifier, `ml-xform` and `precomp-deflate`/`precomp-jpeg`; 0.4.8
+adds precomp v2 (PCJ2/PCD2), multi-locator failover, HTTP/1.1
+keep-alive + TLS session resumption + readahead prefetch and
+limnifs-wasm; 0.4.9 adds the persistent bounded remote slab disk cache —
 plus the 0.3.70–0.3.86 releases that add platform
 metadata capture (macOS ACLs, Linux POSIX ACLs + capabilities + inode
 flags, Windows ADS + security descriptors), the max-ratio archive create

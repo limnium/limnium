@@ -1,0 +1,10 @@
+[package]
+name = "xattr"
+version = "0.2.3"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Compatibility shim forwarding the xattr 0.2 API to xattr 1.x"
+publish = false
+
+[dependencies]
+xattr_latest = { package = "xattr", version = "1.7" }

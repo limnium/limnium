@@ -9,7 +9,7 @@ to executable proof.
 
 Limnium reads **every released vault format version since `0.1.0`**. The
 engine's default writer output has been byte-identical across 0.3.93 →
-0.4.0 (pinned by the engine's `v1_freeze_pin` test and its frozen-v1
+0.4.9 (pinned by the engine's `v1_freeze_pin` test and its frozen-v1
 declaration), so `0.1.0` is the first and, so far, only captured version.
 
 | Format version | Fixture | Captured with | Status |
