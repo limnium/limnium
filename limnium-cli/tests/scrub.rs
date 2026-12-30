@@ -410,3 +410,86 @@ fn daemon_scrub_modes_over_ipc() {
     let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
     let _ = child.wait();
 }
+
+#[test]
+fn cli_verify_deep_repair_emits_engine_deep_report() {
+    let work = workdir("deep");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    backup_source(&work, &vault, "src", &[2, 5]);
+
+    run_bin(&["parity", "create", "--k", "4", "--m", "2"], &vault);
+    let mut slabs = slab_files(&vault);
+    slabs.sort();
+    let target = slabs.first().expect("vault slab");
+    let original = std::fs::read(target).expect("read slab");
+    let mut damaged = original.clone();
+    let mid = damaged.len() / 2;
+    damaged[mid] ^= 0xFF;
+    std::fs::write(target, &damaged).expect("corrupt slab");
+
+    // Read-only deep verify: detected, planned, slab untouched, engine
+    // report shape present.
+    let report = run_json(&["verify", "--deep", "--json"], &vault);
+    assert_eq!(report["mode"], "full", "{report}");
+    let deep = &report["deep"];
+    assert_eq!(deep["version"], 1, "{report}");
+    assert_eq!(deep["mode"], "full", "{report}");
+    assert_eq!(deep["read_only"], true, "{report}");
+    assert_eq!(deep["slabs_repaired"], 0, "{report}");
+    assert_eq!(deep["slabs_unrepairable"], 0, "{report}");
+    assert_eq!(deep["issues"].as_array().map(Vec::len), Some(1), "{report}");
+    assert_eq!(deep["issues"][0]["problem"], "corrupt", "{report}");
+    assert_eq!(deep["issues"][0]["status"], "planned", "{report}");
+    assert_eq!(
+        std::fs::read(target).expect("slab"),
+        damaged,
+        "read-only deep verify must not write"
+    );
+    assert!(
+        report["failed"].as_array().is_some_and(|f| !f.is_empty()),
+        "bitrot reported: {report}"
+    );
+
+    // Deep repair: engine rebuilds the slab byte-identically.
+    let fixed = run_json(&["verify", "--deep", "--repair", "--json"], &vault);
+    let deep = &fixed["deep"];
+    assert_eq!(deep["read_only"], false, "{fixed}");
+    assert_eq!(deep["slabs_repaired"], 1, "{fixed}");
+    assert_eq!(deep["slabs_unrepairable"], 0, "{fixed}");
+    assert_eq!(deep["issues"][0]["status"], "repaired", "{fixed}");
+    assert_eq!(
+        std::fs::read(target).expect("repaired slab"),
+        original,
+        "repaired slab is byte-identical"
+    );
+    assert_eq!(fixed["repaired"]["repaired"], 1, "{fixed}");
+    assert_eq!(
+        fixed["repaired"]["failed"].as_array().map(Vec::len),
+        Some(0),
+        "{fixed}"
+    );
+
+    // Deterministic sampled deep pass reports engine sampled mode.
+    let sampled = run_json(
+        &[
+            "verify", "--deep", "--sample", "1", "--seed", "42", "--json",
+        ],
+        &vault,
+    );
+    let deep = &sampled["deep"];
+    assert_eq!(deep["mode"], "sampled", "{sampled}");
+    assert_eq!(deep["sample_seed"], 42, "{sampled}");
+    assert_eq!(deep["sample_count"], 1, "{sampled}");
+    assert_eq!(deep["drops_verified"], 1, "{sampled}");
+    assert_eq!(
+        deep["issues"].as_array().map(Vec::len),
+        Some(0),
+        "{sampled}"
+    );
+
+    // Human output mentions the deep summary.
+    let out = run_bin(&["verify", "--deep"], &vault);
+    let text = String::from_utf8_lossy(out.stdout.as_slice()).to_string();
+    assert!(text.contains("deep:"), "human deep output: {text}");
+}

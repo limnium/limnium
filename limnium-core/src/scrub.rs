@@ -12,12 +12,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use limnifs_core::deep_repair::{RepairStatus, SlabProblem};
 use limnifs_core::drop_registry::DropRegistry;
 use limnifs_core::vault::VaultIndex;
 use limnifs_core::verify::{self, sample_plan};
 use limnifs_core::{
-    hash_section, parse_feature_flags_section, parse_manifest_header, parse_metadata_reference,
-    parse_slab_index, CoreError, ManifestCursor, MetadataReference, SlabIndex,
+    encode_feature_flags, encode_history, hash_section, parse_feature_flags_section,
+    parse_manifest_header, parse_metadata_reference, parse_slab, parse_slab_index, CoreError,
+    FeatureFlags, History, HistoryEntry, HistoryOp, ManifestCursor, ManifestHeader,
+    MetadataReference, SlabIndex, SlabIndexEntry, METADATA_REFERENCE_SECTION_VERSION,
+    SLAB_INDEX_SECTION_VERSION,
 };
 use limnifs_format::{DropId, SlabId};
 use serde::{Deserialize, Serialize};
@@ -25,6 +29,8 @@ use serde::{Deserialize, Serialize};
 use crate::cost::PriceTable;
 use crate::tierpolicy::TierClass;
 use crate::{Result, VaultError};
+
+pub use limnifs_core::deep_repair::DeepRepairReport;
 
 /// File under the vault directory holding per-drop/per-slab
 /// last-verified timestamps (backward compatible: a missing file is
@@ -142,6 +148,13 @@ pub struct ScrubReport {
     pub journal_updated: usize,
     /// Repair outcome when `--repair` ran after sampled failures.
     pub repaired: Option<crate::parity::RepairReport>,
+    /// Engine deep-verify/repair report (`limnifs_core::deep_repair::
+    /// DeepRepairReport`), following the published `deep-repair-v1`
+    /// JSON schema. Present for `full` / `sample` scrubs that ran
+    /// through the engine orchestrator; absent for `hashes` mode,
+    /// dry-run projections, and encrypted/remote-locator fallbacks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deep: Option<DeepRepairReport>,
     /// Manifests checked in hashes mode.
     pub manifests_checked: usize,
     /// Recomputed manifest root (hashes mode).
@@ -542,6 +555,240 @@ pub fn check_manifest_chain(
         universe,
         manifest_root,
     }
+}
+
+/// Encode a slab-index section in the engine's wire form
+/// (spec §5.4): version byte, `u32` LE entry count, then for every
+/// entry the 40-byte slab id, `u32` LE locator count, and
+/// length-prefixed locator URIs.
+pub(crate) fn encode_slab_index(entries: &[SlabIndexEntry], out: &mut Vec<u8>) -> Result<()> {
+    out.push(SLAB_INDEX_SECTION_VERSION);
+    let count = u32::try_from(entries.len())
+        .map_err(|_| VaultError::Corrupt("too many slabs for a slab index".to_string()))?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for entry in entries {
+        out.extend_from_slice(&entry.slab_id.to_bytes());
+        let locators = u32::try_from(entry.locators.len()).map_err(|_| {
+            VaultError::Corrupt("too many locators for a slab index entry".to_string())
+        })?;
+        out.extend_from_slice(&locators.to_le_bytes());
+        for locator in &entry.locators {
+            let len = u32::try_from(locator.uri.len()).map_err(|_| {
+                VaultError::Corrupt("locator URI exceeds the u32 length prefix".to_string())
+            })?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(locator.uri.as_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// Copy a snapshot manifest (thin or standalone), replacing its slab
+/// index with `entries`, so the engine `deep_verify_and_repair`
+/// orchestrator can walk the vault's local slab sidecars. All other
+/// sections (header, flags, metadata reference, history and trailer
+/// sections such as dictionaries) are preserved verbatim.
+pub(crate) fn standalone_manifest(manifest: &[u8], entries: &[SlabIndexEntry]) -> Result<Vec<u8>> {
+    let mut cursor = ManifestCursor::new(manifest);
+    parse_manifest_header(&mut cursor)?;
+    parse_feature_flags_section(&mut cursor)?;
+    parse_metadata_reference(&mut cursor)?;
+    let index_start = cursor.position();
+    parse_slab_index(&mut cursor)?;
+    let index_end = cursor.position();
+    let mut out = Vec::with_capacity(manifest.len() + entries.len() * 96);
+    out.extend_from_slice(&manifest[..index_start]);
+    encode_slab_index(entries, &mut out)?;
+    out.extend_from_slice(&manifest[index_end..]);
+    Ok(out)
+}
+
+/// Build a minimal standalone manifest carrying only the sections the
+/// engine deep orchestrator needs (header, empty flags, an inline
+/// metadata reference, the slab index and a single history entry).
+/// Used for parity-only repair directories that have no snapshot
+/// manifest.
+pub(crate) fn minimal_manifest(entries: &[SlabIndexEntry]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&ManifestHeader::current().to_bytes());
+    encode_feature_flags(&FeatureFlags::default(), &mut out);
+    // Metadata reference v1: zero hash, no locators, one inline byte
+    // (an inline blob is required so the section is reachable).
+    out.push(METADATA_REFERENCE_SECTION_VERSION);
+    out.extend_from_slice(&[0u8; 32]);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.push(0);
+    encode_slab_index(entries, &mut out)?;
+    let history = History {
+        entries: vec![HistoryEntry {
+            op: HistoryOp::Build,
+            timestamp_ns: 0,
+            inputs: Vec::new(),
+            params: Vec::new(),
+        }],
+    };
+    encode_history(&history, &mut out);
+    Ok(out)
+}
+
+/// Transient manifest written into the vault directory for the
+/// duration of a `deep_verify_and_repair` call; removed on drop.
+pub(crate) struct TempManifest {
+    path: PathBuf,
+}
+
+impl TempManifest {
+    pub(crate) fn write(dir: &Path, bytes: &[u8]) -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".deep-verify-{}-{seq}.lim", std::process::id()));
+        fs::write(&path, bytes)?;
+        Ok(Self { path })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempManifest {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Drops the engine deep pass verified (and failed) for a scrub run,
+/// derived from the engine report plus the healthy slabs it reports.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeepOutcome {
+    pub verified: Vec<DropId>,
+    pub failed: Vec<DropId>,
+    pub plaintext_bytes: u64,
+    pub prefixes: Vec<u64>,
+}
+
+fn slab_healthy_in_report(ordinal: u64, report: &DeepRepairReport) -> bool {
+    report
+        .issues
+        .iter()
+        .filter(|issue| issue.ordinal == ordinal)
+        .all(|issue| {
+            issue.problem == SlabProblem::DropCorrupt || issue.status == RepairStatus::Repaired
+        })
+}
+
+/// Enumerate the drops the engine deep pass selected over the healthy
+/// slabs listed in `entries`, in the same slab-ordinal / record order
+/// the engine uses, and split them into verified and failed sets.
+pub(crate) fn derive_deep_outcome(
+    dir: &Path,
+    entries: &[SlabIndexEntry],
+    report: &DeepRepairReport,
+    sample: Option<(u64, usize)>,
+) -> Result<DeepOutcome> {
+    let mut records: Vec<(DropId, u32)> = Vec::new();
+    for entry in entries {
+        if !slab_healthy_in_report(entry.slab_id.ordinal, report) {
+            continue;
+        }
+        let Some(locator) = entry.locators.first() else {
+            continue;
+        };
+        let name = limnifs_core::locator::local_sidecar_name(&locator.uri)?;
+        let bytes = fs::read(dir.join(name)).map_err(|e| {
+            VaultError::Corrupt(format!(
+                "deep verify: read slab {} sidecar: {e}",
+                entry.slab_id.ordinal
+            ))
+        })?;
+        let view = parse_slab(&bytes).map_err(|e| {
+            VaultError::Corrupt(format!(
+                "deep verify: parse slab {} sidecar: {e}",
+                entry.slab_id.ordinal
+            ))
+        })?;
+        for record in view.drop_records() {
+            records.push((record.drop_id, record.plaintext_len));
+        }
+    }
+    let selected: Vec<usize> = match sample {
+        None => (0..records.len()).collect(),
+        Some((seed, count)) => sample_plan(seed, records.len(), count),
+    };
+    let mut failed_ids: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for issue in &report.issues {
+        for raw in &issue.failed_drops {
+            failed_ids.insert(*raw);
+        }
+    }
+    let mut outcome = DeepOutcome::default();
+    for index in selected {
+        let (drop_id, plaintext_len) = records[index];
+        if failed_ids.contains(drop_id.as_bytes()) {
+            outcome.failed.push(drop_id);
+        } else {
+            outcome.verified.push(drop_id);
+            outcome.plaintext_bytes = outcome
+                .plaintext_bytes
+                .saturating_add(u64::from(plaintext_len));
+        }
+    }
+    let mut prefixes: Vec<u64> = outcome
+        .verified
+        .iter()
+        .map(crate::vault::drop_prefix)
+        .collect();
+    prefixes.sort_unstable();
+    prefixes.dedup();
+    outcome.prefixes = prefixes;
+    Ok(outcome)
+}
+
+fn problem_label(problem: SlabProblem) -> &'static str {
+    match problem {
+        SlabProblem::Missing => "missing",
+        SlabProblem::Truncated => "truncated",
+        SlabProblem::Corrupt => "corrupt",
+        SlabProblem::DropCorrupt => "drop_corrupt",
+    }
+}
+
+/// Render engine deep-repair issues as findable scrub failure lines,
+/// naming the slab (and failed drops when the engine reported them).
+pub(crate) fn format_deep_failures(
+    entries: &[SlabIndexEntry],
+    report: &DeepRepairReport,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for issue in &report.issues {
+        let slab_id = entries
+            .iter()
+            .find(|entry| entry.slab_id.ordinal == issue.ordinal)
+            .map_or(SlabId::new(issue.ordinal, issue.slab_hash), |entry| {
+                entry.slab_id
+            });
+        let label = problem_label(issue.problem);
+        if issue.failed_drops.is_empty() {
+            let detail = issue.detail.as_deref().unwrap_or(label);
+            out.push(format!(
+                "slab {}: {label}: {detail}",
+                crate::tombstone::encode_slab_id(&slab_id)
+            ));
+        } else {
+            let reason = issue.detail.as_deref().unwrap_or(label);
+            for raw in &issue.failed_drops {
+                let drop = DropId::from_bytes(*raw);
+                out.push(crate::vault::format_verify_failure(
+                    &drop,
+                    Some(slab_id),
+                    reason,
+                ));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

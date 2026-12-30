@@ -263,7 +263,8 @@ pub use s3::{
     S3ObjectLockConfiguration, S3ObjectRetention, S3RestoreConfig, S3Transport,
 };
 pub use scrub::{
-    select_sample, RetrievalVolume, ScrubMode, ScrubOptions, ScrubReport, VerifiedJournal,
+    select_sample, DeepRepairReport, RetrievalVolume, ScrubMode, ScrubOptions, ScrubReport,
+    VerifiedJournal,
 };
 pub use sealmeta::MetadataKey;
 pub use search::{

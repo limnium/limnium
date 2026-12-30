@@ -372,7 +372,7 @@ fn verify_with_reasons(
 }
 
 /// Render one verify failure naming the drop and its slab id.
-fn format_verify_failure(drop: &DropId, slab: Option<SlabId>, reason: &str) -> String {
+pub(crate) fn format_verify_failure(drop: &DropId, slab: Option<SlabId>, reason: &str) -> String {
     let drop_text = drop.to_text();
     match slab {
         Some(slab) => {
@@ -3021,19 +3021,59 @@ impl Vault {
     }
 
     /// Repair only the listed slabs against their `.ec` parity
-    /// sidecars (used by `scrub --repair`: the failing slabs from the
-    /// sampled findings, without a full-vault parity pass).
+    /// sidecars, through the engine `deep_verify_and_repair`
+    /// orchestrator (slab classification and parity rebuild are the
+    /// engine's; Limnium only selects the slabs and maps the report).
     pub fn repair_slabs(
         &self,
         slabs: &std::collections::BTreeSet<SlabId>,
     ) -> Result<crate::parity::RepairReport> {
-        let paths: Vec<PathBuf> = self
-            .slab_paths()?
-            .into_iter()
-            .filter(|(id, _)| slabs.contains(id))
-            .map(|(_, path)| path)
-            .collect();
-        Ok(crate::parity::repair_slab_paths(&paths))
+        let entries = self.local_slab_entries(slabs);
+        if entries.is_empty() {
+            return Ok(crate::parity::RepairReport::default());
+        }
+        let manifest = crate::scrub::minimal_manifest(&entries)?;
+        let temp = crate::scrub::TempManifest::write(&self.dir, &manifest)?;
+        let deep = limnifs_core::deep_repair::deep_verify_and_repair(
+            temp.path(),
+            &limnifs_core::deep_repair::DeepVerifyOptions {
+                sample: Some((0, 0)),
+                repair: true,
+            },
+        )?;
+        let _ = self.hydration.clear();
+        Ok(crate::parity::RepairReport::from_deep(&deep))
+    }
+
+    /// Engine-format slab-index entries for `slabs` that have a local
+    /// `file:` sidecar locator, in ascending slab-id order.
+    fn local_slab_entries(
+        &self,
+        slabs: &std::collections::BTreeSet<SlabId>,
+    ) -> Vec<SlabIndexEntry> {
+        let mut entries = Vec::new();
+        for slab_id in self.store.index.slab_ids() {
+            if !slabs.contains(&slab_id) {
+                continue;
+            }
+            let Some(record) = self.store.index.slab_record(&slab_id) else {
+                continue;
+            };
+            let Some(locator) = record
+                .locators
+                .iter()
+                .find(|uri| limnifs_core::locator::local_sidecar_name(uri).is_ok())
+            else {
+                continue;
+            };
+            entries.push(SlabIndexEntry {
+                slab_id,
+                locators: vec![LocatorEntry {
+                    uri: locator.clone(),
+                }],
+            });
+        }
+        entries
     }
 
     fn slab_sizes(&self) -> Result<std::collections::BTreeMap<SlabId, u64>> {
@@ -3267,6 +3307,7 @@ impl Vault {
                 slabs_read: 0,
                 journal_updated: 0,
                 repaired: None,
+                deep: None,
                 manifests_checked: 1,
                 manifest_root: check.manifest_root,
             });
@@ -3324,6 +3365,7 @@ impl Vault {
             slabs_read: 0,
             journal_updated: 0,
             repaired: None,
+            deep: None,
             manifests_checked: 0,
             manifest_root: None,
         };
@@ -3331,6 +3373,9 @@ impl Vault {
             return Ok(report);
         }
         self.require_key_for_encrypted("scrub")?;
+        if self.scrub_via_deep(manifest, opts, selected.len(), &plan.drops, &mut report)? {
+            return Ok(report);
+        }
         let mut verify_ids = plan.drops;
         verify_ids.sort_unstable();
         let slabs_read: std::collections::BTreeSet<SlabId> = verify_ids
@@ -3370,6 +3415,76 @@ impl Vault {
             }
         }
         Ok(report)
+    }
+
+    /// Route a full/sample scrub through the engine
+    /// `deep_verify_and_repair` orchestrator when the vault is
+    /// unencrypted and every planned slab has a local `file:` sidecar
+    /// (the orchestrator is local-only). Encrypted vaults and
+    /// remote-only slabs return `Ok(false)` so the locator-backed
+    /// per-drop path keeps the tier-aware retrieval gate and key
+    /// handling intact.
+    fn scrub_via_deep(
+        &self,
+        manifest: &[u8],
+        opts: &crate::scrub::ScrubOptions,
+        sample_count: usize,
+        plan_drops: &[DropId],
+        report: &mut crate::scrub::ScrubReport,
+    ) -> Result<bool> {
+        use crate::scrub::ScrubMode;
+        if self.has_encryption_keys() || self.master_key.is_some() {
+            return Ok(false);
+        }
+        let mut needed_slabs: std::collections::BTreeSet<SlabId> =
+            std::collections::BTreeSet::new();
+        for id in plan_drops {
+            let Some(slab) = DropRegistry::slab_of(&self.store.index, id.as_bytes()) else {
+                return Ok(false);
+            };
+            needed_slabs.insert(slab);
+        }
+        if needed_slabs.is_empty() {
+            return Ok(false);
+        }
+        let entries = self.local_slab_entries(&needed_slabs);
+        if entries.len() != needed_slabs.len() {
+            return Ok(false);
+        }
+        let standalone = crate::scrub::standalone_manifest(manifest, &entries)?;
+        let temp = crate::scrub::TempManifest::write(&self.dir, &standalone)?;
+        let sample = match opts.mode {
+            ScrubMode::Sample => Some((opts.seed, sample_count)),
+            _ => None,
+        };
+        let deep = limnifs_core::deep_repair::deep_verify_and_repair(
+            temp.path(),
+            &limnifs_core::deep_repair::DeepVerifyOptions {
+                sample,
+                repair: opts.repair,
+            },
+        )?;
+        let outcome = crate::scrub::derive_deep_outcome(&self.dir, &entries, &deep, sample)?;
+        report.verified = deep.drops_verified;
+        report.plaintext_bytes = outcome.plaintext_bytes;
+        report.failed = crate::scrub::format_deep_failures(&entries, &deep);
+        report.drops = outcome.prefixes;
+        report.slabs_read = entries.len();
+        report.journal_updated = crate::scrub::record_journal(
+            &self.dir,
+            &self.store.index,
+            &outcome.verified,
+            &outcome.failed,
+            now_ms(),
+        );
+        if opts.repair && !deep.issues.is_empty() {
+            report.repaired = Some(crate::parity::RepairReport::from_deep(&deep));
+        }
+        if deep.slabs_repaired > 0 {
+            let _ = self.hydration.clear();
+        }
+        report.deep = Some(deep);
+        Ok(true)
     }
 
     fn plan_budget(&self, ordered: &[DropId], max_retrieval_gb: Option<f64>) -> Result<BudgetPlan> {

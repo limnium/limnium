@@ -10,7 +10,7 @@ what waits on engine work.
 | Storage timestamp anchors: `limnium storage-anchor` / `limnium storage-anchor-verify` (OTS-compatible pending proofs + Bitcoin block-header verification) | **surfaced** (distinct from the catalog `anchor`; JSON + `.ots`) | `limnifs_core::anchor` |
 | Profiles (`--profile max-speed\|balanced\|competitive\|web\|embedded\|max-ratio-fast\|balanced-solid\|max-ratio-seekable\|archive\|max-ratio-blocks\|max-ratio\|max-ratio-ultra\|max-read\|max-write\|max-write-rw\|max-read-rw\|balanced-rw`) | pass-through on `backup`; tier defaults: `balanced` active / `archive` cold (#273) | `limnifs-write` |
 | PoR challenge/respond/verify (`por challenge|respond|verify`) | pending engine serde/JSON contracts | limnifs#591 |
-| `verify --deep --repair` (self-healing EC repair) | pending engine orchestrator API | limnifs#592 |
+| `verify --deep --repair` (self-healing EC repair) | **surfaced** (scrub `full`/`sample` route through the engine; JSON `deep` report follows `deep-repair-v1.schema.json`) | `limnifs_core::deep_repair` (0.4.7+) |
 | `erase --drops <ids>` (per-drop key destruction) | pending engine `erase_drops` API | limnifs#593 |
 | Network-first reads via remote locators in `sync` | **surfaced** (engine `Locator` over Limnium providers, failover, prefetch, disk cache, budgets; JSON + logs + alerts) | `limnifs_core::fetch::Locator`, `open_manifest_only_store_with_locator_and_cache` |
 | Signature verification / signing-mldsa | opt-in per owner policy (never default) | `signing-mldsa` feature |
@@ -141,6 +141,46 @@ the engine's manifest-only store does not open vault-sealed drops. The
 retrieval-tier ceiling is still enforced: locators above the ceiling
 are dropped, and a slab left with no allowed locator fails closed with
 `TierCeiling`.
+## Deep verify and repair (`verify --deep [--repair]`)
+
+`limnium verify --deep --repair` — and every `--scrub full` /
+`--scrub sample` run, with or without `--repair` — delegates slab
+classification, drop verification and `.ec` parity repair to
+`limnifs_core::deep_repair::deep_verify_and_repair`:
+
+```sh
+limnium verify --deep --json                    # read-only: issues are "planned"
+limnium verify --deep --repair --json           # repair from .ec parity
+limnium verify --deep --sample 8 --seed 42 --json  # deterministic sampled pass
+limnium verify --scrub full --json              # same engine path
+```
+
+The JSON output keeps Limnium's report fields (scrub mode, tier-aware
+retrieval gate projection, journal/coverage updates, the mapped
+`repaired` report) and adds the engine report under `deep`. That
+object follows the published `deep-repair-v1.schema.json` contract
+(version 1, `mode` `full`|`sampled`, `sample_seed`/`sample_count`,
+`read_only`, `slabs_total`/`slabs_ok`, `drops_verified`,
+`frames_verified`, `slabs_repaired`/`slabs_unrepairable`, and
+`issues` with `ordinal`, `slab_hash`, `problem`
+(`missing`|`truncated`|`corrupt`|`drop_corrupt`), `status`
+(`planned`|`repaired`|`unrepairable`), `reconstructed`,
+`failed_drops` and `detail`).
+
+- `parity::RepairReport` is the product-facing mapping of the engine
+  `DeepRepairReport` (`sidecars`, `repaired`, `shards_reconstructed`,
+  `healthy`, `failed`); Limnium no longer classifies slabs or
+  orchestrates parity rebuilds itself.
+- Limnium keeps the verify-coverage journal (`verified.json`), the
+  coverage ledger (`coverage.json`) and the tier-aware retrieval cost
+  gate (`--max-retrieval-gb`, `--dry-run`, `--max-retrieval-tier`):
+  the plan is computed by Limnium, then verification/repair runs in
+  the engine.
+- The engine orchestrator is local-`file:`-only and does not open
+  sealed (encrypted) drops; encrypted vaults and remote-only slabs
+  fall back to the locator-backed per-drop verification with the same
+  journal and cost gate. `--scrub hashes` and `--dry-run` do not call
+  the engine.
 
 ## Tests
 
@@ -160,6 +200,13 @@ are dropped, and a slab left with no allowed locator fails closed with
   detection, wrong-root failure, `.ots` and JSON anchor round-trips,
   Bitcoin header verification (embedded and `--header`), header conflict
   refusal, and human output.
+- `limnium-core/tests/deep_verify.rs`: healthy vault clean; corrupt
+  slab detected read-only then repaired byte-identically; unrepairable
+  damage reported without touching the slab; deterministic sampled
+  mode; the JSON `deep` report validates against the published
+  `deep-repair-v1.schema.json`.
+- `limnium-cli/tests/scrub.rs`: `verify --deep [--repair] [--sample]`
+  JSON and human output.
 - Engine work tracked in limnifs/limnifs#591–#596 (serde/JSON
   contracts, deep verify/repair, `erase_drops`, locator extension,
   hardware-key custody, EROFS verifier); remote transport upgrades in
