@@ -905,6 +905,7 @@ pub mod keys {
         "storage-anchor-verify",
         "compliance",
         "device",
+        "disk",
         "photos",
         "recovery",
         "target",

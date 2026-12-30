@@ -227,6 +227,7 @@
     "cli.cmd.anchor.about": "Ancla firmada del catálogo: mostrar, firmar o verificar la cabecera del catálogo (detección de reversión para `catalog.json`)",
     "cli.cmd.compliance.about": "Informe de cumplimiento firmado: reúne evidencias de retención, integridad, retenciones legales y RPO, fírmalo, verifícalo y marca desviaciones (#210)",
     "cli.cmd.device.about": "Copia de seguridad de dispositivos iPhone/iPad: inspeccionar o importar una copia local; verificar instantáneas del dispositivo (#94)",
+    "cli.cmd.disk.about": "Copia de seguridad de dispositivos de bloque e imágenes de disco de VM: crear instantáneas de imágenes raw o qcow2, restaurar y exportar (#251)",
     "cli.cmd.photos.about": "Inspeccionar, crear copia de seguridad y exportar una fototeca (`.photoslibrary`) (#94)",
     "cli.cmd.recovery.about": "Bootable recovery orchestration (#93): recovery plan, self-contained recovery kit (binaries, runbook, checksums, restore scripts), kit verification, and the explicit macOS APFS local-snapshot hook",
     "cli.cmd.target.about": "Guided network / Time-Capsule-class target pairing (#93): local mounted volumes (registered as `local-dir` provider endpoints) and `limnium serve` endpoints (credential references only)",

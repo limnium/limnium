@@ -227,6 +227,7 @@
     "cli.cmd.anchor.about": "已签名目录锚点：显示、签名或验证目录头（对 `catalog.json` 的回滚检测）",
     "cli.cmd.compliance.about": "签名合规报告：汇总保留期、完整性、合法保留与 RPO 证据，签名、验证并标记漂移 (#210)",
     "cli.cmd.device.about": "iPhone/iPad 设备备份：检查或导入本地备份；校验设备快照 (#94)",
+    "cli.cmd.disk.about": "块设备与虚拟机磁盘映像备份：对 raw 或 qcow2 映像进行快照、还原和导出 (#251)",
     "cli.cmd.photos.about": "检查、备份并导出照片图库（`.photoslibrary`）(#94)",
     "cli.cmd.recovery.about": "Bootable recovery orchestration (#93): recovery plan, self-contained recovery kit (binaries, runbook, checksums, restore scripts), kit verification, and the explicit macOS APFS local-snapshot hook",
     "cli.cmd.target.about": "Guided network / Time-Capsule-class target pairing (#93): local mounted volumes (registered as `local-dir` provider endpoints) and `limnium serve` endpoints (credential references only)",

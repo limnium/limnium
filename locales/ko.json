@@ -227,6 +227,7 @@
     "cli.cmd.anchor.about": "서명된 카탈로그 앵커: 카탈로그 헤드 표시, 서명 또는 검증(`catalog.json` 롤백 감지)",
     "cli.cmd.compliance.about": "서명된 컴플라이언스 보고서: 보존 기간·무결성·리걸 홀드·RPO 증거를 수집해 서명·검증하고 드리프트를 표시 (#210)",
     "cli.cmd.device.about": "iPhone/iPad 기기 백업: 로컬 백업 검사 또는 가져오기, 기기 스냅샷 검증 (#94)",
+    "cli.cmd.disk.about": "블록 장치 및 VM 디스크 이미지 백업: raw 또는 qcow2 이미지 스냅샷, 복원 및 내보내기 (#251)",
     "cli.cmd.photos.about": "사진 라이브러리(`.photoslibrary`) 검사, 스냅샷, 내보내기 (#94)",
     "cli.cmd.recovery.about": "Bootable recovery orchestration (#93): recovery plan, self-contained recovery kit (binaries, runbook, checksums, restore scripts), kit verification, and the explicit macOS APFS local-snapshot hook",
     "cli.cmd.target.about": "Guided network / Time-Capsule-class target pairing (#93): local mounted volumes (registered as `local-dir` provider endpoints) and `limnium serve` endpoints (credential references only)",

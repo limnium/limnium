@@ -2868,6 +2868,7 @@ impl VaultClient for MockClient {
             excluded_files: 0,
             excluded_bytes: 0,
             snapshot_session: None,
+            device: None,
         })
         .collect()
     }

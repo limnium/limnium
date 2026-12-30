@@ -227,6 +227,7 @@
     "cli.cmd.anchor.about": "已簽署目錄錨點：顯示、簽署或驗證目錄頭（對 `catalog.json` 的回滾偵測）",
     "cli.cmd.compliance.about": "簽署合規報告：彙總保留期、完整性、合法保留與 RPO 證據，簽署、驗證並標記漂移 (#210)",
     "cli.cmd.device.about": "iPhone/iPad 裝置備份：檢查或匯入本機備份；驗證裝置快照 (#94)",
+    "cli.cmd.disk.about": "區塊裝置與虛擬機磁碟映像備份：對 raw 或 qcow2 映像進行快照、還原與匯出 (#251)",
     "cli.cmd.photos.about": "檢查、備份並匯出照片圖庫（`.photoslibrary`）(#94)",
     "cli.cmd.recovery.about": "Bootable recovery orchestration (#93): recovery plan, self-contained recovery kit (binaries, runbook, checksums, restore scripts), kit verification, and the explicit macOS APFS local-snapshot hook",
     "cli.cmd.target.about": "Guided network / Time-Capsule-class target pairing (#93): local mounted volumes (registered as `local-dir` provider endpoints) and `limnium serve` endpoints (credential references only)",
