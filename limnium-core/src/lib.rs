@@ -65,6 +65,7 @@ pub mod restore;
 pub mod retention;
 pub mod s3;
 pub mod scrub;
+pub mod sealmeta;
 pub mod search;
 pub mod search_index;
 pub mod serve;
@@ -99,7 +100,8 @@ pub mod witness;
 pub mod worm;
 
 pub use agent::{
-    push_vault_to_serve, push_vault_to_serve_with_tls, run_agent, AgentOptions, AgentReport,
+    push_vault_to_serve, push_vault_to_serve_with_identity, push_vault_to_serve_with_tls,
+    run_agent, AgentOptions, AgentReport,
 };
 pub use ai::{
     answer_question, ask_space_context, ask_vault_context, build_ask_prompt,
@@ -115,8 +117,9 @@ pub use anomaly::{
     DeltaAssessment, Evidence as AnomalyEvidence, Severity as AnomalySeverity,
 };
 pub use catalog_anchor::{
-    load_catalog_anchor, parse_catalog_anchor, read_catalog_head, sign_catalog_anchor,
-    verify_catalog_anchor, CatalogAnchor, CatalogAnchorStatus, CatalogAnchorVerification,
+    load_catalog_anchor, parse_catalog_anchor, read_catalog_head, read_catalog_head_with_key,
+    sign_catalog_anchor, sign_catalog_anchor_with_key, verify_catalog_anchor,
+    verify_catalog_anchor_with_key, CatalogAnchor, CatalogAnchorStatus, CatalogAnchorVerification,
     CatalogHead, CATALOG_ANCHOR_FILE, CATALOG_ANCHOR_VERSION,
 };
 pub use civil_time::{civil_from_ms, compact_utc, iso8601_utc, CivilTime};
@@ -248,6 +251,7 @@ pub use s3::{
 pub use scrub::{
     select_sample, RetrievalVolume, ScrubMode, ScrubOptions, ScrubReport, VerifiedJournal,
 };
+pub use sealmeta::MetadataKey;
 pub use search::{
     path_history, path_history_streaming, path_history_with_usage, search_vault,
     search_vault_streaming, search_vault_with_usage, HistoryOptions, MatchField, PathHistoryReport,

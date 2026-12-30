@@ -753,6 +753,17 @@ enum KeyAction {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Seal (or roll back) path-confidential metadata (#253): wrap
+    /// `snapshots/*.lim` and `catalog.json` in AEAD envelopes keyed
+    /// from the vault master key. Crash-safe and resumable.
+    SealMetadata {
+        /// Report what would change without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Decrypt sealed metadata back to plaintext (rollback).
+        #[arg(long)]
+        rollback: bool,
+    },
 }
 
 #[derive(Clone, Subcommand)]
@@ -3331,6 +3342,7 @@ fn run_cli() -> ExitCode {
             tls_key: tls_key.as_deref(),
             tls_client_ca: tls_client_ca.as_deref(),
             tls_require_client_cert,
+            identity: identity.as_deref(),
         };
         return match limnium_cli::serve::serve_blocking(&args) {
             Ok(()) => ExitCode::SUCCESS,
@@ -3707,6 +3719,7 @@ fn versions_cmd(
     history: bool,
     source: Option<&str>,
     tag: Option<&str>,
+    identity: Option<&Path>,
 ) -> CmdResult {
     if !history && (source.is_some() || tag.is_some()) {
         return Err(limnium_core::VaultError::InvalidSearch(error_text(
@@ -3714,6 +3727,7 @@ fn versions_cmd(
         )));
     }
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
         if history {
             let (report, usage) = limnium_core::search::path_history_with_usage(
                 vault,
@@ -4018,8 +4032,10 @@ fn print_index(value: &serde_json::Value) {
     }
 }
 
-fn snapshots_cmd(vault_dir: &Path) -> CmdResult {
+fn snapshots_cmd(vault_dir: &Path, identity: Option<&Path>) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
+        vault.ensure_catalog_unlocked()?;
         serde_json::to_value(vault.snapshots())
             .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
     })
@@ -4150,8 +4166,9 @@ fn parity_cmd(vault_dir: &Path, action: ParityAction) -> CmdResult {
     }
 }
 
-fn repair_cmd(vault_dir: &Path) -> CmdResult {
+fn repair_cmd(vault_dir: &Path, identity: Option<&Path>) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
         let report = vault.repair()?;
         serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
     })
@@ -4728,18 +4745,26 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         cmd @ Cmd::Backup { .. } => backup_dispatch(vault_dir, cmd, identity),
         Cmd::Key { action } => key_cmd(vault_dir, action, identity),
         Cmd::Rewrap => rewrap_cmd(vault_dir, identity),
-        Cmd::Snapshots => snapshots_cmd(vault_dir),
+        Cmd::Snapshots => snapshots_cmd(vault_dir, identity),
         Cmd::Versions {
             path,
             history,
             source,
             tag,
-        } => versions_cmd(vault_dir, &path, history, source.as_deref(), tag.as_deref()),
+        } => versions_cmd(
+            vault_dir,
+            &path,
+            history,
+            source.as_deref(),
+            tag.as_deref(),
+            identity,
+        ),
         Cmd::Find { .. } => Err(limnium_core::VaultError::Corrupt(
             "internal: find is dispatched directly from main".to_string(),
         )),
         Cmd::Index { action } => index_cmd(vault_dir, identity, action),
-        Cmd::Status => status_cmd(vault_dir),
+        Cmd::Status => status_cmd(vault_dir, identity),
+
         Cmd::Cancel => cancel_cmd(),
         Cmd::Restore {
             seq,
@@ -4812,7 +4837,9 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
                 tls: tls.to_options(),
             },
         ),
-        Cmd::Prune { policy, dry_run } => prune_cmd(vault_dir, policy.into_policy(), dry_run),
+        Cmd::Prune { policy, dry_run } => {
+            prune_cmd(vault_dir, policy.into_policy(), dry_run, identity)
+        }
         Cmd::Gc { execute } => gc_cmd(vault_dir, execute),
         Cmd::Cache { action } => cache_cmd(vault_dir, action),
         Cmd::Compact { dry_run } => compact_cmd(vault_dir, dry_run, identity),
@@ -4824,20 +4851,28 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             path,
             clear_paths,
         } => retention_cmd(vault_dir, policy, show, clear, path, clear_paths),
-        Cmd::Tier { action } => tier_cmd(vault_dir, action),
+        Cmd::Tier { action } => tier_cmd(vault_dir, action, identity),
         Cmd::WarmBack {
             all,
             slabs,
             execute,
             dry_run,
             keep_remote_copy,
-        } => warm_back_cmd(vault_dir, all, slabs, execute, dry_run, keep_remote_copy),
+        } => warm_back_cmd(
+            vault_dir,
+            all,
+            slabs,
+            execute,
+            dry_run,
+            keep_remote_copy,
+            identity,
+        ),
         Cmd::Export { action } => export_cmd(vault_dir, json, identity, &action),
         command @ Cmd::Verify { .. } => verify_cmd_args(vault_dir, &command, identity),
         Cmd::Providers(args) => providers_cmd(&args),
         Cmd::Provider { action } => provider_cmd(vault_dir, action, json),
-        Cmd::Costs => costs_cmd(vault_dir),
-        Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action),
+        Cmd::Costs => costs_cmd(vault_dir, identity),
+        Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action, identity),
         Cmd::Copy {
             from_vault,
             to,
@@ -4850,8 +4885,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Duplicates { action } => duplicates_cmd(vault_dir, action, identity),
         Cmd::Ai { action } => ai_cmd(vault_dir, identity, json, action),
         Cmd::Parity { action } => parity_cmd(vault_dir, action),
-        Cmd::Repair => repair_cmd(vault_dir),
-        Cmd::Redundancy { action } => redundancy_cmd(vault_dir, &action),
+        Cmd::Repair => repair_cmd(vault_dir, identity),
+        Cmd::Redundancy { action } => redundancy_cmd(vault_dir, &action, identity),
         Cmd::Audit { args } => audit_cmd(vault_dir, &args),
         cmd @ Cmd::Drill { .. } => drill_cmd_args(vault_dir, identity, &cmd),
         cmd @ Cmd::Diagnostics { .. } => diagnostics_cmd_args(vault_dir, identity, &cmd),
@@ -5023,7 +5058,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Anomalies(args) => anomalies_cmd(vault_dir, identity, &args),
         Cmd::Hold { action } => hold_cmd(vault_dir, identity, action.as_ref()),
         Cmd::Worm { action } => worm_cmd(vault_dir, identity, &action),
-        Cmd::Anchor { action } => anchor_cmd(vault_dir, &action),
+        Cmd::Anchor { action } => anchor_cmd(vault_dir, &action, identity),
         Cmd::Prove {
             seq,
             path,
@@ -6481,7 +6516,9 @@ fn pit_direct_cmd(vault_dir: &Path, cmd: &Cmd, identity: Option<&Path>) -> Optio
             path.as_deref(),
             identity,
         )),
-        Cmd::Diff { from, to, path } => Some(diff_cmd(vault_dir, *from, *to, path.as_deref())),
+        Cmd::Diff { from, to, path } => {
+            Some(diff_cmd(vault_dir, *from, *to, path.as_deref(), identity))
+        }
         Cmd::Sync {
             from,
             to,
@@ -7221,8 +7258,15 @@ fn ls_cmd(vault_dir: &Path, seq: u64, path: Option<&str>, identity: Option<&Path
     })
 }
 
-fn diff_cmd(vault_dir: &Path, from: u64, to: u64, path: Option<&str>) -> CmdResult {
+fn diff_cmd(
+    vault_dir: &Path,
+    from: u64,
+    to: u64,
+    path: Option<&str>,
+    identity: Option<&Path>,
+) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
         let report = vault.diff(from, to, path)?;
         serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
     })
@@ -7342,6 +7386,23 @@ fn unlock_vault(
     match identity {
         Some(path) => vault.unlock_with_identity_path(path),
         None => Ok(()),
+    }
+}
+
+/// Derive the metadata sealing key (#253) from a recipient identity for
+/// read paths that do not open a full [`Vault`] (anchor, recovery).
+fn metadata_key_for_identity(
+    vault_dir: &Path,
+    identity: Option<&Path>,
+) -> Result<Option<limnium_core::MetadataKey>, limnium_core::VaultError> {
+    match identity {
+        Some(path) if limnium_core::snapshot_fs::vault_has_encryption_keys(vault_dir) => {
+            let identity = RecipientIdentity::load(path)?;
+            Ok(Some(
+                VaultKeyStore::new(vault_dir).derive_metadata_key(&identity)?,
+            ))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -7475,6 +7536,18 @@ fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdR
             share_files,
             out,
         } => key_recover_cmd(vault_dir, share, &share_files, &out),
+        KeyAction::SealMetadata { dry_run, rollback } => {
+            ensure_vault_dir(vault_dir)?;
+            let identity =
+                RecipientIdentity::load(require_identity(identity, "key seal-metadata")?)?;
+            let now = limnium_core::now_ms();
+            let report = if rollback {
+                limnium_core::sealmeta::rollback_vault_metadata(vault_dir, &identity, dry_run, now)?
+            } else {
+                limnium_core::sealmeta::seal_vault_metadata(vault_dir, &identity, dry_run, now)?
+            };
+            to_json(report)
+        }
     }
 }
 
@@ -8563,7 +8636,12 @@ fn schedule(
     }))
 }
 
-fn prune_cmd(vault_dir: &Path, mut policy: RetentionPolicy, dry_run: bool) -> CmdResult {
+fn prune_cmd(
+    vault_dir: &Path,
+    mut policy: RetentionPolicy,
+    dry_run: bool,
+    identity: Option<&Path>,
+) -> CmdResult {
     if policy.is_empty() {
         policy = config::DaemonConfig::load(vault_dir)?
             .retention
@@ -8573,6 +8651,7 @@ fn prune_cmd(vault_dir: &Path, mut policy: RetentionPolicy, dry_run: bool) -> Cm
             });
     }
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
         if dry_run {
             let preview = vault.prune_preview(&policy)?;
             serde_json::to_value(preview)
@@ -8637,9 +8716,10 @@ fn retention_cmd(
         .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
 }
 
-fn tier_cmd(vault_dir: &Path, action: TierAction) -> CmdResult {
+fn tier_cmd(vault_dir: &Path, action: TierAction, identity: Option<&Path>) -> CmdResult {
     match action {
         TierAction::Plan => with_vault(vault_dir, |vault| -> CmdResult {
+            unlock_vault(vault, identity)?;
             let plan = vault.tier_plan()?;
             serde_json::to_value(plan).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
         }),
@@ -8648,6 +8728,7 @@ fn tier_cmd(vault_dir: &Path, action: TierAction) -> CmdResult {
             dry_run,
             keep_hot_copy,
         } => with_vault(vault_dir, |vault| -> CmdResult {
+            unlock_vault(vault, identity)?;
             if keep_hot_copy && !execute {
                 return Err(limnium_core::VaultError::InvalidInput(
                     "tier apply: --keep-hot-copy requires --execute".to_string(),
@@ -8677,6 +8758,7 @@ fn warm_back_cmd(
     execute: bool,
     dry_run: bool,
     keep_remote_copy: bool,
+    identity: Option<&Path>,
 ) -> CmdResult {
     let select = match (all, slabs.is_empty()) {
         (true, true) => WarmBackSelect::All,
@@ -8698,6 +8780,7 @@ fn warm_back_cmd(
         ));
     }
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
         let report = if execute && !dry_run {
             vault.warm_back_execute(&select, keep_remote_copy)?
         } else {
@@ -9845,8 +9928,9 @@ fn print_sync_preview_stderr(report: &limnium_core::cloud::CloudSyncReport) {
     eprintln!("  total projected: ${:.4}", report.cost_preview_total_usd);
 }
 
-fn costs_cmd(vault_dir: &Path) -> CmdResult {
+fn costs_cmd(vault_dir: &Path, identity: Option<&Path>) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
         let mut report = vault.costs()?;
         limnium_cli::health::attach_costs_audit(vault.dir(), &mut report);
         serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
@@ -10035,8 +10119,9 @@ fn verify_cmd(
     })
 }
 
-fn status_cmd(vault_dir: &Path) -> CmdResult {
+fn status_cmd(vault_dir: &Path, identity: Option<&Path>) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
         let mut value = serde_json::to_value(vault.status()?)
             .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
         let paused = DaemonConfig::load(vault.dir()).is_ok_and(|cfg| cfg.paused);
@@ -10162,8 +10247,13 @@ fn load_redundancy(
     })
 }
 
-fn redundancy_cmd(vault_dir: &Path, action: &RedundancyAction) -> CmdResult {
+fn redundancy_cmd(
+    vault_dir: &Path,
+    action: &RedundancyAction,
+    identity: Option<&Path>,
+) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
+        unlock_vault(vault, identity)?;
         let keys = slab_keys(vault)?;
         match action {
             RedundancyAction::Set {
@@ -10418,10 +10508,15 @@ fn diagnostics_cmd(
     Ok(value)
 }
 
-fn consolidate_cmd(vault_dir: &Path, action: ConsolidateAction) -> CmdResult {
+fn consolidate_cmd(
+    vault_dir: &Path,
+    action: ConsolidateAction,
+    identity: Option<&Path>,
+) -> CmdResult {
     match action {
         ConsolidateAction::Analyze { seqs, min_jaccard } => {
             with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
                 let report = limnium_core::analyze(vault, &seqs, min_jaccard)?;
                 serde_json::to_value(report)
                     .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
@@ -10432,6 +10527,7 @@ fn consolidate_cmd(vault_dir: &Path, action: ConsolidateAction) -> CmdResult {
             oracles,
             min_jaccard,
         } => with_vault(vault_dir, |vault| -> CmdResult {
+            unlock_vault(vault, identity)?;
             let plan = limnium_core::reconstruct(vault, recovered, &oracles, min_jaccard)?;
             serde_json::to_value(plan).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
         }),
@@ -10452,6 +10548,7 @@ fn consolidate_cmd(vault_dir: &Path, action: ConsolidateAction) -> CmdResult {
                 }
             };
             with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
                 let report = limnium_core::merge(vault, &seqs, policy, &to, min_jaccard)?;
                 serde_json::to_value(report)
                     .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
@@ -12316,6 +12413,27 @@ fn print_snapshot_table(value: &serde_json::Value) {
 }
 
 fn print_key_report(value: &serde_json::Value) {
+    if let Some(sealed) = value["sealed_after"].as_bool() {
+        let mode = if value["rollback"].as_bool().unwrap_or(false) {
+            "rollback"
+        } else {
+            "seal"
+        };
+        let prefix = if value["dry_run"].as_bool().unwrap_or(false) {
+            "dry run: "
+        } else {
+            ""
+        };
+        println!(
+            "{prefix}metadata {mode}: sealed_after={sealed} · manifests {} ({} changed, {} skipped) · catalog_changed={} · state_changed={}",
+            value["manifests_total"],
+            value["manifests_changed"],
+            value["manifests_skipped"],
+            value["catalog_changed"].as_bool().unwrap_or(false),
+            value["state_changed"].as_bool().unwrap_or(false),
+        );
+        return;
+    }
     if let Some(key) = value["master_key"].as_str() {
         println!(
             "master key for {} (generation {}): {key}",
@@ -15617,8 +15735,9 @@ fn print_compliance_verify(value: &serde_json::Value) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn anchor_cmd(vault_dir: &Path, action: &AnchorAction) -> CmdResult {
+fn anchor_cmd(vault_dir: &Path, action: &AnchorAction, identity: Option<&Path>) -> CmdResult {
     ensure_vault_dir(vault_dir)?;
+    let metadata_key = metadata_key_for_identity(vault_dir, identity)?;
     match action {
         AnchorAction::Show => {
             let anchor = limnium_core::load_catalog_anchor(vault_dir)?.ok_or_else(|| {
@@ -15639,8 +15758,12 @@ fn anchor_cmd(vault_dir: &Path, action: &AnchorAction) -> CmdResult {
                     )
                 })?;
             let identity = SigningIdentity::load(&key_path)?;
-            let anchor =
-                limnium_core::sign_catalog_anchor(vault_dir, &identity, limnium_core::now_ms())?;
+            let anchor = limnium_core::sign_catalog_anchor_with_key(
+                vault_dir,
+                &identity,
+                limnium_core::now_ms(),
+                metadata_key.as_ref(),
+            )?;
             if let Some(out_path) = out {
                 let text = serde_json::to_string_pretty(&anchor)
                     .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
@@ -15675,7 +15798,11 @@ fn anchor_cmd(vault_dir: &Path, action: &AnchorAction) -> CmdResult {
                         .to_string(),
                 )
             };
-            let verification = limnium_core::verify_catalog_anchor(vault_dir, &anchor)?;
+            let verification = limnium_core::verify_catalog_anchor_with_key(
+                vault_dir,
+                &anchor,
+                metadata_key.as_ref(),
+            )?;
             let mut value = to_json(&verification)?;
             value["source"] = serde_json::Value::String(source.clone());
             if !verification.ok {

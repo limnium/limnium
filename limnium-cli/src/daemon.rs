@@ -1000,12 +1000,16 @@ fn run_scheduled_serve_sync(shared: &Arc<Mutex<Shared>>) {
             },
             None => None,
         };
-        match limnium_core::agent::push_vault_to_serve_with_tls(
+        let identity = crate::config::DaemonConfig::load(&vault_dir)
+            .ok()
+            .and_then(|cfg| cfg.identity_key);
+        match limnium_core::agent::push_vault_to_serve_with_identity(
             &vault_dir,
             url,
             token.as_deref(),
             &tls,
             &limnium_core::RateLimitConfig::default(),
+            identity.as_deref(),
         ) {
             Ok(report) => telemetry(
                 "serve-sync",

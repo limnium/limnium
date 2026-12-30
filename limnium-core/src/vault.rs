@@ -64,6 +64,7 @@ use crate::multihost::{self, Catalog, CATALOG_FILE, SNAPSHOTS_DIR};
 use crate::parity::PARITY_EXT;
 use crate::restore::{materialize, RestoreOptions, RestoreReport};
 use crate::retention::{keep_set, RetentionPolicy};
+use crate::sealmeta::MetadataKey;
 use crate::tier::{effective_class, CostEstimate, RetrievalTier, TierConfig};
 use crate::tierpolicy::{
     self, HotCopyPolicy, TierApplyReport, TierClass, TierPlan, TierPolicy, TierSlab, TierState,
@@ -296,6 +297,17 @@ pub struct Vault {
     /// unencrypted vault or an encrypted vault that has not been
     /// unlocked with a recipient identity yet.
     master_key: Option<VaultKey>,
+    /// Master-key-derived metadata key (#253) used to seal/read
+    /// `snapshots/*.lim` and `catalog.json` when metadata sealing is
+    /// enabled; set by [`Vault::unlock_with_identity`] or
+    /// [`Vault::set_metadata_key`].
+    metadata_key: Option<MetadataKey>,
+    /// Cached `keys/state.json` `metadata_sealed` flag (#253).
+    metadata_sealed: bool,
+    /// True when `catalog.json` is a sealed envelope that has not been
+    /// decrypted yet (opened without a recipient identity). Reads fail
+    /// closed until [`Vault::unlock_with_identity`] supplies the key.
+    catalog_locked: bool,
 }
 
 /// Outcome of a BLAKE3 drop verification: run stats plus the
@@ -491,15 +503,37 @@ impl Vault {
             lock
         };
         let store = VaultStore::open(dir)?;
-        let mut catalog = multihost::load_catalog(dir)?;
-        if !dir.join(CATALOG_FILE).exists() {
+        let sealed_state = crate::vaultkeys::vault_metadata_sealed(dir)?;
+        let catalog_envelope = multihost::catalog_is_sealed(dir)?;
+        let catalog_present = dir.join(CATALOG_FILE).exists();
+        if sealed_state && catalog_present && !catalog_envelope {
+            return Err(VaultError::Corrupt(
+                "vault metadata is sealed but catalog.json is plaintext (tampered or downgraded)"
+                    .to_string(),
+            ));
+        }
+        if sealed_state && !catalog_present {
+            return Err(VaultError::Corrupt(
+                "vault metadata is sealed but catalog.json is missing".to_string(),
+            ));
+        }
+        // A sealed catalog envelope cannot be decrypted until a
+        // recipient identity is supplied via `unlock_with_identity`;
+        // defer it rather than failing `Vault::open` before unlock.
+        let catalog_locked = catalog_envelope;
+        let mut catalog = if catalog_locked {
+            Catalog::empty()
+        } else {
+            multihost::load_catalog_with_key(dir, None)?
+        };
+        if !catalog_present && !sealed_state {
             // First open creates the catalog under the short catalog
             // lock, re-reading first so a concurrent first open (or a
             // commit that raced the initial probe) is never
             // overwritten with an empty catalog.
             let _guard = multihost::CatalogLock::acquire(dir)?;
             if dir.join(CATALOG_FILE).exists() {
-                catalog = multihost::load_catalog(dir)?;
+                catalog = multihost::load_catalog_with_key(dir, None)?;
             } else {
                 multihost::save_catalog(dir, &catalog)?;
             }
@@ -522,9 +556,12 @@ impl Vault {
             hydration,
             clock: Arc::new(now_ms),
             master_key: None,
+            metadata_key: None,
+            metadata_sealed: sealed_state,
+            catalog_locked,
         };
         vault.sync_provider_ledger();
-        if !multi_host {
+        if !multi_host && !vault.catalog_locked {
             // Crash recovery (#4): a manifest file written before the
             // catalog commit is an uncommitted snapshot — drop it so
             // the vault's on-disk state matches the committed catalog.
@@ -552,14 +589,51 @@ impl Vault {
     /// hosts; `snapshot` and the read paths (`verify`, `restore`,
     /// `cat`, `sync`, `scrub`) do it automatically in shared mode.
     pub fn refresh(&mut self) -> Result<()> {
+        self.ensure_catalog_unlocked()?;
         self.store.refresh()?;
-        multihost::refresh_catalog(&self.dir, &mut self.catalog)?;
+        multihost::refresh_catalog_with_key(
+            &self.dir,
+            &mut self.catalog,
+            self.metadata_key.as_ref(),
+        )?;
         Ok(())
+    }
+
+    /// Fail closed when `catalog.json` is sealed and no metadata key has
+    /// been supplied yet (vault opened without a recipient identity).
+    ///
+    /// # Errors
+    ///
+    /// Returns a clear [`VaultError::Corrupt`] when the sealed catalog
+    /// has not been unlocked.
+    pub fn ensure_catalog_unlocked(&self) -> Result<()> {
+        if self.catalog_locked {
+            return Err(VaultError::Corrupt(
+                "vault metadata is sealed: provide a recipient identity (--identity or $LIMNIUM_IDENTITY) to read snapshot metadata"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the vault's sealed catalog is still awaiting a key.
+    #[must_use]
+    pub const fn is_catalog_locked(&self) -> bool {
+        self.catalog_locked
+    }
+
+    /// Whether this vault has opt-in sealed metadata (#253).
+    #[must_use]
+    pub const fn metadata_sealed(&self) -> bool {
+        self.metadata_sealed
     }
 
     /// Remove `.lim` manifest files under `snapshots/` that no catalog
     /// entry references (crash remnants from an uncommitted snapshot).
     fn remove_unreferenced_manifests(&self) {
+        if self.catalog_locked {
+            return;
+        }
         let Ok(entries) = fs::read_dir(self.dir.join(SNAPSHOTS_DIR)) else {
             return;
         };
@@ -754,6 +828,57 @@ impl Vault {
         self
     }
 
+    /// The metadata sealing key (#253), if the vault was unlocked with
+    /// a recipient identity or one was attached explicitly.
+    #[must_use]
+    pub fn metadata_key(&self) -> Option<&MetadataKey> {
+        self.metadata_key.as_ref()
+    }
+
+    /// Attach (or clear) the metadata sealing key (#253) explicitly.
+    pub fn set_metadata_key(&mut self, key: Option<MetadataKey>) {
+        self.metadata_key = key;
+    }
+
+    /// Attach the metadata sealing key (builder form).
+    #[must_use]
+    pub fn with_metadata_key(mut self, key: MetadataKey) -> Self {
+        self.metadata_key = Some(key);
+        self
+    }
+
+    /// Attach the metadata sealing key and reload a deferred sealed
+    /// catalog (or refresh the catalog once the vault is known sealed).
+    /// Unlike [`Vault::unlock_with_identity`] this does not need the
+    /// engine vault key. Used by read paths that already hold the
+    /// metadata key (e.g. the serve browser portal).
+    ///
+    /// # Errors
+    ///
+    /// Returns a sealed-metadata error when the catalog cannot be
+    /// decrypted (wrong key or tampered envelope).
+    pub fn unlock_with_metadata_key(&mut self, key: MetadataKey) -> Result<()> {
+        self.metadata_key = Some(key);
+        self.metadata_sealed = crate::vaultkeys::vault_metadata_sealed(&self.dir)?;
+        if self.catalog_locked || self.metadata_sealed {
+            self.catalog = multihost::load_catalog_with_key(&self.dir, self.metadata_key.as_ref())?;
+            self.catalog_locked = false;
+            if !self.multi_host {
+                self.remove_unreferenced_manifests();
+            }
+        }
+        Ok(())
+    }
+
+    /// Derive the metadata key from a raw 32-byte master key and attach
+    /// it (builder form) — convenience for callers that construct the
+    /// engine [`VaultKey`] from known master bytes.
+    #[must_use]
+    pub fn with_metadata_master_key(mut self, master_key: &[u8; 32]) -> Self {
+        self.metadata_key = Some(MetadataKey::derive_from_master(master_key));
+        self
+    }
+
     /// Whether the vault has configured encryption keys (engine
     /// `vault.key` envelope file or legacy `keys/state.json`).
     #[must_use]
@@ -784,8 +909,18 @@ impl Vault {
         let store = crate::vaultkeys::VaultKeyStore::new(&self.dir);
         let key = store.load_vault_key(identity)?;
         let master = store.unwrap(identity)?.master_key;
+        let metadata_key = store.derive_metadata_key(identity)?;
         self.master_key = Some(key);
         self.hydration.set_seal_key(Some(&master));
+        self.metadata_key = Some(metadata_key);
+        self.metadata_sealed = store.metadata_sealed()?;
+        if self.catalog_locked || self.metadata_sealed {
+            self.catalog = multihost::load_catalog_with_key(&self.dir, self.metadata_key.as_ref())?;
+            self.catalog_locked = false;
+            if !self.multi_host {
+                self.remove_unreferenced_manifests();
+            }
+        }
         Ok(())
     }
 
@@ -915,6 +1050,7 @@ impl Vault {
     /// cancel. A cancelled run returns [`VaultError::Cancelled`] and
     /// leaves the vault untouched — no manifest, no catalog entry, no
     /// new slab; prior snapshots remain restorable.
+    #[allow(clippy::too_many_lines)] // lock/sealing checks keep the snapshot flow in one place
     pub fn snapshot_with_progress(
         &mut self,
         source: &Path,
@@ -922,6 +1058,7 @@ impl Vault {
         opts: &SnapshotOptions,
         on_progress: &mut dyn FnMut(SnapshotProgress) -> bool,
     ) -> Result<SnapshotEntry> {
+        self.ensure_catalog_unlocked()?;
         let started = self.clock_ms();
         self.require_key_for_encrypted("snapshot")?;
         // Multi-host (#7): merge other writers' index entries and
@@ -1189,14 +1326,20 @@ impl Vault {
         let (blob, root_inode) = parse_manifest(&written.thin_manifest)?;
         let summary = query::size_summary(&blob, root_inode)?;
 
-        let mut catalog = multihost::load_catalog(&self.dir)?;
+        self.ensure_catalog_unlocked()?;
+        let mut catalog = multihost::load_catalog_with_key(&self.dir, self.metadata_key.as_ref())?;
         multihost::merge_catalog(&self.dir, &mut catalog, &self.catalog);
         multihost::reconcile_collisions(&self.dir, &mut catalog)?;
         let seq = multihost::next_seq(&self.dir, &catalog);
         let manifest_name = format!("{seq:08}-{root_hex}.lim");
+        let stored_manifest = crate::sealmeta::encode_manifest_for_write(
+            self.metadata_key.as_ref(),
+            &written.thin_manifest,
+            self.metadata_sealed,
+        )?;
         atomic_write(
             &self.dir.join(SNAPSHOTS_DIR).join(&manifest_name),
-            &written.thin_manifest,
+            &stored_manifest,
         )?;
         let signature = self.write_signature(opts, &manifest_name, &written.thin_manifest)?;
         let entry = SnapshotEntry {
@@ -1220,9 +1363,14 @@ impl Vault {
         catalog
             .snapshots
             .sort_by(|a, b| (a.seq, a.manifest.as_str()).cmp(&(b.seq, b.manifest.as_str())));
-        multihost::save_catalog(&self.dir, &catalog)?;
+        multihost::save_catalog_with_key(&self.dir, &catalog, self.metadata_key.as_ref())?;
         if let Some(identity) = &opts.signing {
-            crate::catalog_anchor::sign_catalog_anchor(&self.dir, identity, self.clock_ms())?;
+            crate::catalog_anchor::sign_catalog_anchor_with_key(
+                &self.dir,
+                identity,
+                self.clock_ms(),
+                self.metadata_key.as_ref(),
+            )?;
         }
         self.catalog = catalog;
         Ok(entry)
@@ -1528,7 +1676,15 @@ impl Vault {
     pub fn manifest_bytes(&self, seq: u64) -> Result<Vec<u8>> {
         let entry = self.entry_owned(seq)?;
         let manifest_dir = self.dir.join(SNAPSHOTS_DIR);
-        let bytes = fs::read(manifest_dir.join(&entry.manifest))?;
+        let raw = fs::read(manifest_dir.join(&entry.manifest))?;
+        // Sealed manifests (#253) are unwrapped before signature
+        // verification: signatures always cover the plaintext bytes.
+        let bytes = crate::sealmeta::open_manifest(
+            self.metadata_key.as_ref(),
+            &raw,
+            self.metadata_sealed,
+            &format!("snapshot {seq} manifest"),
+        )?;
         if let Some(sig_name) = &entry.signature {
             let sig_bytes = fs::read(manifest_dir.join(sig_name)).map_err(|e| {
                 VaultError::Corrupt(format!(
@@ -1545,11 +1701,12 @@ impl Vault {
     /// on-disk catalog for a snapshot another host committed after our
     /// last in-memory refresh (#7).
     fn entry_owned(&self, seq: u64) -> Result<SnapshotEntry> {
+        self.ensure_catalog_unlocked()?;
         if let Some(entry) = self.catalog.snapshots.iter().find(|e| e.seq == seq) {
             return Ok(entry.clone());
         }
         if self.multi_host {
-            let disk = multihost::load_catalog(&self.dir)?;
+            let disk = multihost::load_catalog_with_key(&self.dir, self.metadata_key.as_ref())?;
             if let Some(entry) = disk.snapshots.into_iter().find(|e| e.seq == seq) {
                 return Ok(entry);
             }
@@ -1561,6 +1718,7 @@ impl Vault {
     /// pending-reclaim bytes from tombstones, the parsed `vault.toml`,
     /// and the tier schedule summary.
     pub fn status(&self) -> Result<VaultStatusReport> {
+        self.ensure_catalog_unlocked()?;
         let mut slab_bytes = 0u64;
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -2221,6 +2379,7 @@ impl Vault {
     /// `costs` at an explicit clock — deterministic for tests (drives
     /// the month-to-date projection).
     pub fn costs_at(&self, now_ms: u64) -> Result<CostsReport> {
+        self.ensure_catalog_unlocked()?;
         let config = CostConfig::load(&self.dir)?;
         let Some(entry) = self.latest() else {
             return Ok(CostsReport::default());
@@ -2580,6 +2739,7 @@ impl Vault {
         frames_per_drop: usize,
     ) -> Result<VerifyFramesReport> {
         use limnifs_core::seekable::DROP_FLAG_SEEKABLE;
+        self.ensure_catalog_unlocked()?;
 
         self.require_key_for_encrypted("verify frames")?;
         let seq = seq.or_else(|| self.latest().map(|e| e.seq)).unwrap_or(0);
@@ -2686,6 +2846,7 @@ impl Vault {
         seq: Option<u64>,
         sample: Option<(u64, usize)>,
     ) -> Result<VerifyOutcome> {
+        self.ensure_catalog_unlocked()?;
         self.require_key_for_encrypted("verify")?;
         if self.multi_host {
             self.refresh()?;
@@ -2755,6 +2916,7 @@ impl Vault {
         opts: &crate::scrub::ScrubOptions,
     ) -> Result<crate::scrub::ScrubReport> {
         use crate::scrub::ScrubMode;
+        self.ensure_catalog_unlocked()?;
         if self.multi_host {
             self.refresh()?;
         }
@@ -3013,6 +3175,7 @@ impl Vault {
         &mut self,
         seq: Option<u64>,
     ) -> Result<std::collections::BTreeSet<u64>> {
+        self.ensure_catalog_unlocked()?;
         let seq = seq.or_else(|| self.latest().map(|e| e.seq)).unwrap_or(0);
         let manifest = self.manifest_bytes(seq)?;
         let (blob, root_inode) = parse_manifest(&manifest)?;
@@ -3066,6 +3229,7 @@ impl Vault {
         dest: &Path,
         opts: &RestoreOptions,
     ) -> Result<RestoreReport> {
+        self.ensure_catalog_unlocked()?;
         self.require_key_for_encrypted("restore")?;
         if self.multi_host {
             self.refresh()?;
@@ -3084,6 +3248,7 @@ impl Vault {
     /// List one level of a snapshot's tree (or a single file), reusing
     /// the restore listing (#19).
     pub fn ls(&self, seq: u64, path: Option<&str>) -> Result<crate::pit::LsReport> {
+        self.ensure_catalog_unlocked()?;
         let listing = self.restore_listing(seq)?;
         crate::pit::filter_listing(&listing, path)
     }
@@ -3121,6 +3286,7 @@ impl Vault {
         to: u64,
         subpath: Option<&str>,
     ) -> Result<crate::pit::DiffReport> {
+        self.ensure_catalog_unlocked()?;
         let from_manifest = self.manifest_bytes(from)?;
         let (from_blob, from_root) = parse_manifest(&from_manifest)?;
         let from_paths = query::path_map(&from_blob, from_root)?;
@@ -3178,6 +3344,7 @@ impl Vault {
     /// before any bytes are fetched. Manifests and the vault index are
     /// hot-tier and never contribute cost.
     pub fn restore_estimate(&self, seq: u64, subpath: Option<&str>) -> Result<RestoreCostPlan> {
+        self.ensure_catalog_unlocked()?;
         let manifest = self.manifest_bytes(seq)?;
         let (blob, root_inode) = parse_manifest(&manifest)?;
         let paths = query::path_map(&blob, root_inode)?;
@@ -3223,6 +3390,7 @@ impl Vault {
         offset: u64,
         length: u64,
     ) -> Result<SlabWindowReport> {
+        self.ensure_catalog_unlocked()?;
         let record = self
             .store
             .index
@@ -3258,6 +3426,7 @@ impl Vault {
     /// slabs from the index, deletes dead slab files and manifests.
     /// Prune to the newest `keep` snapshots (retention-free prune).
     pub fn prune_keep_latest(&mut self, keep: usize) -> Result<PruneReport> {
+        self.ensure_catalog_unlocked()?;
         let keep_set: std::collections::BTreeSet<u64> = self
             .catalog
             .snapshots
@@ -3272,6 +3441,7 @@ impl Vault {
     /// Prune under a GFS retention policy (#18). An empty policy is a
     /// no-op — a misconfigured prune must never wipe a vault.
     pub fn prune_with_policy(&mut self, policy: &RetentionPolicy) -> Result<PruneReport> {
+        self.ensure_catalog_unlocked()?;
         if policy.is_empty() {
             return Ok(PruneReport::default());
         }
@@ -3282,6 +3452,7 @@ impl Vault {
     /// The exact deletion set a policy would produce — nothing is
     /// touched. Refcounts walk parsed manifests only (zero slab reads).
     pub fn prune_preview(&self, policy: &RetentionPolicy) -> Result<PrunePreview> {
+        self.ensure_catalog_unlocked()?;
         let keep = keep_set(&self.catalog.snapshots, policy, self.clock_ms());
         let mut rev = VaultReverseIndex::default();
         let mut keep_roots: Vec<[u8; 32]> = Vec::new();
@@ -3430,7 +3601,12 @@ impl Vault {
         let signer = crate::worm::vault_audit_signer(&self.dir);
         if let Some(identity) = signer.as_ref() {
             if crate::catalog_anchor::load_catalog_anchor(&self.dir)?.is_some() {
-                crate::catalog_anchor::sign_catalog_anchor(&self.dir, identity, now)?;
+                crate::catalog_anchor::sign_catalog_anchor_with_key(
+                    &self.dir,
+                    identity,
+                    now,
+                    self.metadata_key.as_ref(),
+                )?;
             }
         }
         self.store.checkpoint()?;
@@ -4049,7 +4225,8 @@ impl Vault {
     }
 
     fn write_catalog(&self) -> Result<()> {
-        multihost::save_catalog(&self.dir, &self.catalog)
+        self.ensure_catalog_unlocked()?;
+        multihost::save_catalog_with_key(&self.dir, &self.catalog, self.metadata_key.as_ref())
     }
 }
 
@@ -4484,6 +4661,7 @@ impl Vault {
         &mut self,
         query: &crate::search::SearchQuery,
     ) -> Result<crate::search::SearchReport> {
+        self.ensure_catalog_unlocked()?;
         crate::search::search_vault(self, query)
     }
 
@@ -4501,11 +4679,13 @@ impl Vault {
         path: &str,
         options: &crate::search::HistoryOptions,
     ) -> Result<crate::search::PathHistoryReport> {
+        self.ensure_catalog_unlocked()?;
         crate::search::path_history(self, path, options)
     }
 
     /// Every revision of `path` across all snapshots, oldest first.
     pub fn file_versions(&self, path: &str) -> Result<Vec<FileVersion>> {
+        self.ensure_catalog_unlocked()?;
         let target = Path::new(path);
         let mut versions: Vec<FileVersion> = Vec::new();
         for entry in &self.catalog.snapshots {
@@ -4534,6 +4714,7 @@ impl Vault {
     /// content last changed. One pass over the catalog's manifests —
     /// zero slab reads.
     pub fn restore_listing(&self, seq: u64) -> Result<RestoreListingReport> {
+        self.ensure_catalog_unlocked()?;
         self.require_key_for_encrypted("list snapshot contents")?;
         if !self.catalog.snapshots.iter().any(|e| e.seq == seq) {
             return Err(VaultError::SnapshotNotFound(seq));
@@ -5226,5 +5407,312 @@ mod compact_crash_tests {
         assert!(fx.vault_dir.join(&new_name).exists());
         assert_restores_keep(&mut vault, &fx.work, &fx.keep);
         let _ = fs::remove_dir_all(&fx.work);
+    }
+}
+
+#[cfg(test)]
+mod sealed_metadata_tests {
+    use super::*;
+    use crate::vaultkeys::{RecipientIdentity, SigningIdentity, VaultKeyStore};
+
+    fn workdir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("limnium-sealed-meta-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("workdir");
+        dir
+    }
+
+    fn init_encrypted(vault_dir: &Path) -> RecipientIdentity {
+        let identity = RecipientIdentity::generate().expect("identity");
+        VaultKeyStore::new(vault_dir)
+            .init(&[identity.public_key()], 1_700_000_000_000)
+            .expect("init keys");
+        identity
+    }
+
+    fn snapshot_dir_bytes(vault_dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let snapshots = vault_dir.join(SNAPSHOTS_DIR);
+        if let Ok(entries) = fs::read_dir(&snapshots) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lim"))
+                {
+                    out.push((
+                        format!("snapshots/{name}"),
+                        fs::read(entry.path()).expect("manifest bytes"),
+                    ));
+                }
+            }
+        }
+        let catalog = vault_dir.join(CATALOG_FILE);
+        if catalog.exists() {
+            out.push((
+                "catalog.json".to_string(),
+                fs::read(&catalog).expect("catalog bytes"),
+            ));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    fn contains_bytes(haystack: &[u8], needle: &str) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sealed_metadata_hides_paths_and_round_trips_reads_and_restore() {
+        let work = workdir("roundtrip");
+        let vault_dir = work.join("vault");
+        let src = work.join("secret-project");
+        fs::create_dir_all(src.join("private")).expect("src dirs");
+        let secret_content = b"top secret document contents\n".repeat(20);
+        fs::write(src.join("passwords.txt"), &secret_content).expect("file 1");
+        fs::write(src.join("private").join("notes.txt"), b"notes").expect("file 2");
+
+        let identity = init_encrypted(&vault_dir);
+        let signing = SigningIdentity::generate().expect("signing identity");
+        let plaintext_manifest;
+        {
+            let mut vault = Vault::open(&vault_dir).expect("open");
+            vault.unlock_with_identity(&identity).expect("unlock");
+            let opts = SnapshotOptions {
+                signing: Some(signing.clone()),
+                ..SnapshotOptions::default()
+            };
+            vault.snapshot(&src, "s1", &opts).expect("snapshot 1");
+            plaintext_manifest = vault.manifest_bytes(1).expect("manifest plaintext");
+            drop(vault);
+        }
+
+        let report = crate::sealmeta::seal_vault_metadata(&vault_dir, &identity, false, 2_000)
+            .expect("seal metadata");
+        assert_eq!(report.manifests_changed, 1);
+        assert!(report.catalog_changed);
+        assert!(report.state_changed);
+        assert!(report.sealed_after);
+        assert!(crate::vaultkeys::vault_metadata_sealed(&vault_dir).expect("state"));
+
+        // No plaintext path or file name appears in product-owned metadata.
+        for (rel, bytes) in snapshot_dir_bytes(&vault_dir) {
+            for needle in ["secret-project", "passwords.txt", "notes.txt", "private"] {
+                assert!(
+                    !contains_bytes(&bytes, needle),
+                    "{rel} leaks plaintext `{needle}`"
+                );
+            }
+            if Path::new(&rel)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lim"))
+            {
+                assert_eq!(bytes.len() % crate::sealmeta::PAD_BLOCK, 0);
+            }
+        }
+
+        // Reopen without the identity: sealed catalog must fail closed.
+        {
+            let vault = Vault::open(&vault_dir).expect("open sealed");
+            assert!(vault.is_catalog_locked());
+            let err = vault.manifest_bytes(1).unwrap_err();
+            assert!(
+                format!("{err}").contains("provide a recipient identity"),
+                "{err}"
+            );
+            let err = vault.status().unwrap_err();
+            assert!(format!("{err}").contains("sealed"), "{err}");
+        }
+
+        // Reopen with the identity: reads, signature verification, restore.
+        let mut vault = Vault::open(&vault_dir).expect("reopen sealed");
+        vault
+            .unlock_with_identity(&identity)
+            .expect("unlock sealed");
+        assert!(!vault.is_catalog_locked());
+        assert!(vault.metadata_sealed());
+        assert_eq!(
+            vault.manifest_bytes(1).expect("manifest 1"),
+            plaintext_manifest
+        );
+        let restore_dir = work.join("restored");
+        vault
+            .restore(1, None, &restore_dir, false)
+            .expect("restore sealed");
+        assert_eq!(
+            fs::read(restore_dir.join("passwords.txt")).expect("restored file"),
+            secret_content
+        );
+        assert_eq!(
+            fs::read(restore_dir.join("private").join("notes.txt")).expect("restored nested"),
+            b"notes".as_slice()
+        );
+
+        // Wrong metadata key is rejected clearly, then the right key restores reads.
+        let good_key = VaultKeyStore::new(&vault_dir)
+            .derive_metadata_key(&identity)
+            .expect("metadata key");
+        vault.set_metadata_key(Some(MetadataKey::derive_from_master(&[0xAA; 32])));
+        let err = vault.manifest_bytes(1).unwrap_err();
+        assert!(
+            format!("{err}").contains("wrong key or tampered envelope"),
+            "{err}"
+        );
+        vault.set_metadata_key(Some(good_key));
+        assert_eq!(
+            vault.manifest_bytes(1).expect("manifest with good key"),
+            plaintext_manifest
+        );
+
+        // New snapshots in a sealed vault store sealed manifests and do
+        // not leak the new path through the rewritten catalog.
+        fs::write(src.join("post-seal-secret.txt"), b"new").expect("post-seal file");
+        let opts = SnapshotOptions {
+            signing: Some(signing),
+            ..SnapshotOptions::default()
+        };
+        vault.snapshot(&src, "s2", &opts).expect("snapshot 2");
+        let manifest2 = vault.manifest_bytes(2).expect("manifest 2");
+        let (blob, root) = parse_manifest(&manifest2).expect("parse manifest 2");
+        assert!(query::size_summary(&blob, root).is_ok());
+        drop(vault);
+        for (rel, bytes) in snapshot_dir_bytes(&vault_dir) {
+            assert!(
+                !contains_bytes(&bytes, "post-seal-secret.txt"),
+                "{rel} leaks post-seal path"
+            );
+        }
+
+        // Tampered sealed manifest is rejected with a clear error.
+        let snapshots_dir = vault_dir.join(SNAPSHOTS_DIR);
+        let manifest_path = fs::read_dir(&snapshots_dir)
+            .expect("snapshots dir")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("00000001-")
+                            && Path::new(name)
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("lim"))
+                    })
+            })
+            .expect("manifest 1 file");
+        let mut raw = fs::read(&manifest_path).expect("manifest 1 raw");
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        fs::write(&manifest_path, &raw).expect("tamper manifest");
+
+        let mut vault = Vault::open(&vault_dir).expect("reopen after tamper");
+        vault.unlock_with_identity(&identity).expect("unlock");
+        let err = vault.manifest_bytes(1).unwrap_err();
+        assert!(
+            format!("{err}").contains("wrong key or tampered envelope"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn legacy_unsealed_vault_opens_unchanged() {
+        let work = workdir("legacy");
+        let vault_dir = work.join("vault");
+        let src = work.join("src");
+        fs::create_dir_all(&src).expect("src");
+        fs::write(src.join("plain.txt"), b"legacy data").expect("file");
+        let identity = init_encrypted(&vault_dir);
+        {
+            let mut vault = Vault::open(&vault_dir).expect("open");
+            vault.unlock_with_identity(&identity).expect("unlock");
+            vault
+                .snapshot(&src, "legacy", &SnapshotOptions::default())
+                .expect("snapshot");
+        }
+        assert!(!crate::vaultkeys::vault_metadata_sealed(&vault_dir).expect("state"));
+        let mut vault = Vault::open(&vault_dir).expect("reopen");
+        assert!(!vault.is_catalog_locked());
+        vault.unlock_with_identity(&identity).expect("unlock");
+        assert!(!vault.metadata_sealed());
+        let manifest = vault.manifest_bytes(1).expect("plaintext manifest");
+        let (blob, root) = parse_manifest(&manifest).expect("parse");
+        assert!(query::size_summary(&blob, root).is_ok());
+    }
+
+    #[test]
+    fn seal_migration_dry_run_resume_and_rollback() {
+        let work = workdir("migration");
+        let vault_dir = work.join("vault");
+        let src = work.join("src");
+        fs::create_dir_all(&src).expect("src");
+        fs::write(src.join("a.txt"), b"one").expect("a");
+        let identity = init_encrypted(&vault_dir);
+        {
+            let mut vault = Vault::open(&vault_dir).expect("open");
+            vault.unlock_with_identity(&identity).expect("unlock");
+            vault
+                .snapshot(&src, "s1", &SnapshotOptions::default())
+                .expect("snap 1");
+            fs::write(src.join("b.txt"), b"two").expect("b");
+            vault
+                .snapshot(&src, "s2", &SnapshotOptions::default())
+                .expect("snap 2");
+        }
+        let before = snapshot_dir_bytes(&vault_dir);
+
+        let dry = crate::sealmeta::seal_vault_metadata(&vault_dir, &identity, true, 10)
+            .expect("dry seal");
+        assert!(dry.dry_run);
+        assert_eq!(dry.manifests_changed, 2);
+        assert!(dry.catalog_changed);
+        assert!(dry.state_changed);
+        assert!(!dry.sealed_after);
+        assert_eq!(snapshot_dir_bytes(&vault_dir), before);
+
+        let sealed =
+            crate::sealmeta::seal_vault_metadata(&vault_dir, &identity, false, 11).expect("seal");
+        assert_eq!(sealed.manifests_changed, 2);
+        assert!(sealed.sealed_after);
+        assert!(crate::vaultkeys::vault_metadata_sealed(&vault_dir).expect("state"));
+        assert_ne!(snapshot_dir_bytes(&vault_dir), before);
+
+        // Resume is a no-op once complete.
+        let again = crate::sealmeta::seal_vault_metadata(&vault_dir, &identity, false, 12)
+            .expect("resume seal");
+        assert_eq!(again.manifests_changed, 0);
+        assert_eq!(again.manifests_skipped, 2);
+        assert!(!again.catalog_changed);
+        assert!(!again.state_changed);
+
+        let sealed_bytes = snapshot_dir_bytes(&vault_dir);
+        let dry_rollback =
+            crate::sealmeta::rollback_vault_metadata(&vault_dir, &identity, true, 13)
+                .expect("dry rollback");
+        assert!(dry_rollback.rollback);
+        assert_eq!(dry_rollback.manifests_changed, 2);
+        assert!(dry_rollback.catalog_changed);
+        assert!(dry_rollback.state_changed);
+        assert_eq!(snapshot_dir_bytes(&vault_dir), sealed_bytes);
+
+        let rolled = crate::sealmeta::rollback_vault_metadata(&vault_dir, &identity, false, 14)
+            .expect("rollback");
+        assert!(!rolled.sealed_after);
+        assert_eq!(rolled.manifests_changed, 2);
+        assert!(rolled.catalog_changed);
+        assert!(rolled.state_changed);
+        assert!(!crate::vaultkeys::vault_metadata_sealed(&vault_dir).expect("state"));
+        assert_eq!(snapshot_dir_bytes(&vault_dir), before);
+
+        // Rolled back metadata reads without the identity (legacy path).
+        let vault = Vault::open(&vault_dir).expect("reopen rolled back");
+        assert!(!vault.is_catalog_locked());
+        assert_eq!(vault.snapshots().len(), 2);
+        let manifest = vault.manifest_bytes(1).expect("manifest 1");
+        let (blob, root) = parse_manifest(&manifest).expect("parse manifest 1");
+        assert!(query::size_summary(&blob, root).is_ok());
     }
 }

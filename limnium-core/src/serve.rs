@@ -152,6 +152,13 @@ pub struct ServeConfig {
     /// unrestricted admin tokens.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tokens: BTreeMap<String, ServeToken>,
+    /// X25519 recipient identity file used to derive the metadata key
+    /// for a sealed-metadata vault (#253). Required when the vault has
+    /// `metadata_sealed: true`: the server transparently decrypts
+    /// sealed manifests on `GET /manifests` and seals stored manifests
+    /// and `catalog.json` on disk. `--identity` overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<PathBuf>,
 }
 
 /// Capability scope for a scoped share token (#250).
@@ -1014,6 +1021,11 @@ struct ServerCtx {
     webdav: Option<WebDavBridge>,
     /// TLS listener runtime when in-process HTTPS is enabled.
     tls: Option<Arc<TlsRuntime>>,
+    /// Metadata key derived from the configured identity (#253) for
+    /// sealed-metadata vaults.
+    metadata_key: Option<crate::sealmeta::MetadataKey>,
+    /// Whether the vault's key state has sealed metadata enabled.
+    metadata_sealed: bool,
 }
 
 struct State {
@@ -1069,14 +1081,34 @@ impl ServerCtx {
             stats.hosts.entry(name.clone()).or_default();
         }
         let index = load_index(vault_dir);
-        let catalog = load_local_catalog(&manifests_dir)?;
+        let metadata_sealed = crate::vaultkeys::vault_metadata_sealed(vault_dir)?;
+        let metadata_key = match config.identity.as_deref() {
+            Some(path) if crate::snapshot_fs::vault_has_encryption_keys(vault_dir) => {
+                let identity = crate::vaultkeys::RecipientIdentity::load(path)?;
+                Some(
+                    crate::vaultkeys::VaultKeyStore::new(vault_dir)
+                        .derive_metadata_key(&identity)?,
+                )
+            }
+            _ => None,
+        };
+        if metadata_sealed && metadata_key.is_none() {
+            return Err(VaultError::Corrupt(format!(
+                "vault metadata is sealed: configure an identity file in serve.json (`identity`) or pass --identity to serve ({})",
+                vault_dir.display()
+            )));
+        }
+        let catalog = load_local_catalog(&manifests_dir, metadata_key.as_ref(), metadata_sealed)?;
         let uploads_dir = vault_dir.join(UPLOADS_DIR);
         fs::create_dir_all(&uploads_dir)?;
         let uploads = load_upload_sessions(&uploads_dir, now_ms());
         let limiter = Arc::new(RateLimiter::from_config(&config.limits)?);
-        let webdav = config
-            .webdav
-            .then(|| WebDavBridge::new(vault_dir.to_path_buf()));
+        let webdav = config.webdav.then(|| {
+            metadata_key.map_or_else(
+                || WebDavBridge::new(vault_dir.to_path_buf()),
+                |key| WebDavBridge::with_metadata_key(vault_dir.to_path_buf(), key),
+            )
+        });
         let ctx = Self {
             vault_dir: vault_dir.to_path_buf(),
             manifests_dir,
@@ -1090,12 +1122,19 @@ impl ServerCtx {
             limiter,
             webdav,
             tls,
+            metadata_key,
+            metadata_sealed,
         };
         {
             let guard = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
             persist_stats(vault_dir, &guard.stats)?;
             persist_index_files(vault_dir, &guard.index)?;
-            persist_local_catalog(vault_dir, &guard.catalog)?;
+            persist_local_catalog(
+                vault_dir,
+                &guard.catalog,
+                ctx.metadata_key.as_ref(),
+                ctx.metadata_sealed,
+            )?;
         }
         Ok(ctx)
     }
@@ -1163,9 +1202,15 @@ fn persist_stats(vault_dir: &Path, stats: &ServeStats) -> Result<()> {
     atomic_write(&vault_dir.join(STATS_FILE), &json)
 }
 
-fn persist_local_catalog(vault_dir: &Path, catalog: &LocalCatalog) -> Result<()> {
+fn persist_local_catalog(
+    vault_dir: &Path,
+    catalog: &LocalCatalog,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
+    metadata_sealed: bool,
+) -> Result<()> {
     let json = serde_json::to_vec_pretty(catalog)?;
-    atomic_write(&vault_dir.join("catalog.json"), &json)
+    let bytes = crate::sealmeta::encode_catalog_for_write(metadata_key, &json, metadata_sealed)?;
+    atomic_write(&vault_dir.join("catalog.json"), &bytes)
 }
 
 fn persist_index_files(vault_dir: &Path, index: &IndexState) -> Result<()> {
@@ -1389,11 +1434,17 @@ fn derive_vault_id(vault_dir: &Path) -> [u8; 32] {
     out
 }
 
-fn load_local_catalog(manifests_dir: &Path) -> Result<LocalCatalog> {
+fn load_local_catalog(
+    manifests_dir: &Path,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
+    metadata_sealed: bool,
+) -> Result<LocalCatalog> {
     let vault_dir = manifests_dir.parent().unwrap_or_else(|| Path::new("."));
     let path = vault_dir.join("catalog.json");
     let mut catalog: LocalCatalog = if path.exists() {
-        serde_json::from_slice(&fs::read(&path)?).unwrap_or_default()
+        let raw = fs::read(&path)?;
+        let plaintext = crate::sealmeta::open_catalog(metadata_key, &raw, metadata_sealed)?;
+        serde_json::from_slice(&plaintext).unwrap_or_default()
     } else {
         LocalCatalog::default()
     };
@@ -1421,8 +1472,13 @@ fn load_local_catalog(manifests_dir: &Path) -> Result<LocalCatalog> {
     names.sort();
     for name in names {
         let path = manifests_dir.join(&name);
-        let Ok(bytes) = fs::read(&path) else {
+        let Ok(raw) = fs::read(&path) else {
             continue;
+        };
+        let bytes = if crate::sealmeta::is_sealed_manifest(&raw) || metadata_sealed {
+            crate::sealmeta::open_manifest(metadata_key, &raw, metadata_sealed, &name)?
+        } else {
+            raw
         };
         let created_ms = file_mtime_ms(&path).unwrap_or_else(now_ms);
         if let Some(entry) = local_catalog_entry(&name, &bytes, created_ms) {
@@ -1821,6 +1877,7 @@ fn process(req: &ParsedRequest, ctx: &Arc<ServerCtx>) -> Response {
                 &auth.label,
                 &ctx.vault_dir,
                 scope,
+                ctx.metadata_key.as_ref(),
             ))
         };
         record_request(ctx, &auth.host, &resp);
@@ -2035,7 +2092,7 @@ fn route(req: &ParsedRequest, ctx: &Arc<ServerCtx>, auth: &AuthPrincipal) -> Res
             if !is_safe_name(name) {
                 return Response::text(404, "Not Found", "not found");
             }
-            serve_static_file(&ctx.manifests_dir.join(name), &req.headers)
+            serve_manifest(ctx, name, &req.headers)
         }
         ("PUT", ["slabs", name]) => {
             if !auth.can_write() {
@@ -2266,6 +2323,53 @@ fn serve_static_file(path: &Path, headers: &BTreeMap<String, String>) -> Respons
     Response::new(200, "OK", "application/octet-stream", body).header("Accept-Ranges", "bytes")
 }
 
+/// Serve a manifest, transparently unwrapping a sealed envelope (#253)
+/// so authenticated remote restores always receive plaintext manifest
+/// bytes (the server holds the metadata key from `serve.json` or
+/// `--identity`).
+fn serve_manifest(ctx: &ServerCtx, name: &str, headers: &BTreeMap<String, String>) -> Response {
+    let path = ctx.manifests_dir.join(name);
+    let Ok(raw) = fs::read(&path) else {
+        return Response::text(404, "Not Found", "not found");
+    };
+    let plaintext = match crate::sealmeta::open_manifest(
+        ctx.metadata_key.as_ref(),
+        &raw,
+        ctx.metadata_sealed,
+        name,
+    ) {
+        Ok(bytes) => bytes,
+        Err(e) => return Response::text(500, "Internal Server Error", format!("manifest: {e}")),
+    };
+    serve_bytes(&plaintext, headers)
+}
+
+fn serve_bytes(bytes: &[u8], headers: &BTreeMap<String, String>) -> Response {
+    let total = bytes.len() as u64;
+    if let Some(range_header) = headers.get("range") {
+        match parse_range_header(range_header, total) {
+            RangeParse::Range(start, end) => {
+                let slice = &bytes[start as usize..=end as usize];
+                return Response::new(
+                    206,
+                    "Partial Content",
+                    "application/octet-stream",
+                    slice.to_vec(),
+                )
+                .header("Accept-Ranges", "bytes")
+                .header("Content-Range", format!("bytes {start}-{end}/{total}"));
+            }
+            RangeParse::Unsatisfiable => {
+                return Response::text(416, "Range Not Satisfiable", "range not satisfiable")
+                    .header("Content-Range", format!("bytes */{total}"));
+            }
+            RangeParse::Ignore => {}
+        }
+    }
+    Response::new(200, "OK", "application/octet-stream", bytes.to_vec())
+        .header("Accept-Ranges", "bytes")
+}
+
 fn read_range_response(path: &Path, start: u64, end: u64, total: u64) -> Response {
     let len = end - start + 1;
     let Ok(len_us) = usize::try_from(len) else {
@@ -2326,6 +2430,7 @@ fn parse_slab_index_info(body: &[u8]) -> Option<ParsedSlabInfo> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn put_object(ctx: &ServerCtx, host: &str, kind: ObjectKind, name: &str, body: &[u8]) -> Response {
     if !is_safe_name(name) {
         return Response::text(400, "Bad Request", format!("invalid object name: {name}"));
@@ -2338,8 +2443,58 @@ fn put_object(ctx: &ServerCtx, host: &str, kind: ObjectKind, name: &str, body: &
         ObjectKind::Manifest => &ctx.manifests_dir,
     };
     let final_path = dir.join(name);
+    // Sealed-metadata vaults (#253) store manifests and the catalog as
+    // AEAD envelopes; remote clients still speak plaintext manifests on
+    // the wire. A client may also push an already-sealed envelope that
+    // opens under this vault's metadata key.
+    let (plaintext_body, stored_body) = match kind {
+        ObjectKind::Manifest => {
+            let incoming_sealed = crate::sealmeta::is_sealed_manifest(body);
+            if ctx.metadata_sealed {
+                let Some(key) = ctx.metadata_key.as_ref() else {
+                    return Response::text(
+                        500,
+                        "Internal Server Error",
+                        "sealed vault has no metadata key".to_string(),
+                    );
+                };
+                if incoming_sealed {
+                    match crate::sealmeta::open_manifest(Some(key), body, true, name) {
+                        Ok(plain) => (plain, body.to_vec()),
+                        Err(e) => {
+                            return Response::text(
+                                400,
+                                "Bad Request",
+                                format!("sealed manifest rejected: {e}"),
+                            );
+                        }
+                    }
+                } else {
+                    match crate::sealmeta::seal_manifest(key, body) {
+                        Ok(stored) => (body.to_vec(), stored),
+                        Err(e) => {
+                            return Response::text(
+                                500,
+                                "Internal Server Error",
+                                format!("seal manifest: {e}"),
+                            );
+                        }
+                    }
+                }
+            } else if incoming_sealed {
+                return Response::text(
+                    400,
+                    "Bad Request",
+                    "sealed manifest envelope requires a sealed-metadata vault".to_string(),
+                );
+            } else {
+                (body.to_vec(), body.to_vec())
+            }
+        }
+        ObjectKind::Slab => (body.to_vec(), body.to_vec()),
+    };
     let tmp = unique_temp_path(&final_path);
-    if let Err(e) = write_temp(&tmp, body) {
+    if let Err(e) = write_temp(&tmp, &stored_body) {
         let _ = fs::remove_file(&tmp);
         return Response::text(500, "Internal Server Error", format!("stage {name}: {e}"));
     }
@@ -2348,16 +2503,52 @@ fn put_object(ctx: &ServerCtx, host: &str, kind: ObjectKind, name: &str, body: &
         ObjectKind::Manifest => None,
     };
     let catalog_entry = match kind {
-        ObjectKind::Manifest => local_catalog_entry(name, body, now_ms()),
+        ObjectKind::Manifest => local_catalog_entry(name, &plaintext_body, now_ms()),
         ObjectKind::Slab => None,
     };
 
     let mut state = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
     if final_path.exists() {
         let _ = fs::remove_file(&tmp);
-        return existing_object_response(&final_path, name, body);
+        if matches!(kind, ObjectKind::Manifest) {
+            let existing_plain =
+                match fs::read(&final_path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| {
+                        crate::sealmeta::open_manifest(
+                            ctx.metadata_key.as_ref(),
+                            &raw,
+                            ctx.metadata_sealed,
+                            name,
+                        )
+                        .map_err(|e| e.to_string())
+                    }) {
+                    Ok(plain) => plain,
+                    Err(e) => {
+                        return Response::text(
+                            500,
+                            "Internal Server Error",
+                            format!("read existing {name}: {e}"),
+                        );
+                    }
+                };
+            return if existing_plain == plaintext_body {
+                Response::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({"stored": name, "created": false}),
+                )
+            } else {
+                Response::text(
+                    409,
+                    "Conflict",
+                    format!("append-only: {name} already exists with different bytes"),
+                )
+            };
+        }
+        return existing_object_response(&final_path, name, &stored_body);
     }
-    if let Some(resp) = quota_response(ctx, &state, host, body.len(), &tmp) {
+    if let Some(resp) = quota_response(ctx, &state, host, stored_body.len(), &tmp) {
         return resp;
     }
     if let Err(e) = fs::rename(&tmp, &final_path) {
@@ -2366,9 +2557,9 @@ fn put_object(ctx: &ServerCtx, host: &str, kind: ObjectKind, name: &str, body: &
     }
     {
         let entry = state.stats.hosts.entry(host.to_string()).or_default();
-        entry.stored_bytes = entry.stored_bytes.saturating_add(body.len() as u64);
+        entry.stored_bytes = entry.stored_bytes.saturating_add(stored_body.len() as u64);
     }
-    let payload = serde_json::json!({"stored": name, "bytes": body.len(), "created": true});
+    let payload = serde_json::json!({"stored": name, "bytes": stored_body.len(), "created": true});
     match kind {
         ObjectKind::Slab => {
             if let Err(e) = apply_slab_index(ctx, &mut state, name, parsed_slab) {
@@ -2389,7 +2580,12 @@ fn put_object(ctx: &ServerCtx, host: &str, kind: ObjectKind, name: &str, body: &
                         .catalog
                         .snapshots
                         .sort_by(|a, b| (a.seq, &a.manifest).cmp(&(b.seq, &b.manifest)));
-                    if let Err(e) = persist_local_catalog(&ctx.vault_dir, &state.catalog) {
+                    if let Err(e) = persist_local_catalog(
+                        &ctx.vault_dir,
+                        &state.catalog,
+                        ctx.metadata_key.as_ref(),
+                        ctx.metadata_sealed,
+                    ) {
                         return Response::text(
                             500,
                             "Internal Server Error",
@@ -2841,7 +3037,12 @@ fn register_catalog_entry(
         .catalog
         .snapshots
         .sort_by(|a, b| (a.seq, &a.manifest).cmp(&(b.seq, &b.manifest)));
-    persist_local_catalog(&ctx.vault_dir, &state.catalog)
+    persist_local_catalog(
+        &ctx.vault_dir,
+        &state.catalog,
+        ctx.metadata_key.as_ref(),
+        ctx.metadata_sealed,
+    )
 }
 
 fn finalize_upload(

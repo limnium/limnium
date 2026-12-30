@@ -189,15 +189,16 @@ pub fn handle_api(
     host: &str,
     vault_dir: &Path,
     scope: Option<&TokenScope>,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
 ) -> UiResponse {
     let result = match path {
-        "/ui/api/snapshots" => api_snapshots(vault_dir, scope),
-        "/ui/api/tree" => api_tree(vault_dir, query, scope),
-        "/ui/api/search" => api_search(vault_dir, query, scope),
-        "/ui/api/versions" => api_versions(vault_dir, query, scope),
-        "/ui/api/text" => api_text(vault_dir, query, scope),
-        "/ui/api/file" => api_file(vault_dir, query, host, scope),
-        "/ui/api/download" => api_download(vault_dir, query, host, scope),
+        "/ui/api/snapshots" => api_snapshots(vault_dir, scope, metadata_key),
+        "/ui/api/tree" => api_tree(vault_dir, query, scope, metadata_key),
+        "/ui/api/search" => api_search(vault_dir, query, scope, metadata_key),
+        "/ui/api/versions" => api_versions(vault_dir, query, scope, metadata_key),
+        "/ui/api/text" => api_text(vault_dir, query, scope, metadata_key),
+        "/ui/api/file" => api_file(vault_dir, query, host, scope, metadata_key),
+        "/ui/api/download" => api_download(vault_dir, query, host, scope, metadata_key),
         _ => Err(UiResponse::error(404, "Not Found", "no such endpoint")),
     };
     result.unwrap_or_else(|response| response)
@@ -285,7 +286,10 @@ fn vault_error(error: VaultError) -> UiResponse {
     }
 }
 
-fn open_vault(vault_dir: &Path) -> Result<Vault, UiResponse> {
+fn open_vault(
+    vault_dir: &Path,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
+) -> Result<Vault, UiResponse> {
     if !vault_dir.join("catalog.json").exists() && !vault_dir.join("vault.idx").exists() {
         return Err(UiResponse::error(
             404,
@@ -293,13 +297,17 @@ fn open_vault(vault_dir: &Path) -> Result<Vault, UiResponse> {
             "the served directory has no vault yet",
         ));
     }
-    Vault::open_shared(vault_dir).map_err(|error| {
+    let mut vault = Vault::open_shared(vault_dir).map_err(|error| {
         UiResponse::error(
             503,
             "Service Unavailable",
             format!("vault is busy or unavailable: {error}"),
         )
-    })
+    })?;
+    if let Some(key) = metadata_key {
+        vault.unlock_with_metadata_key(*key).map_err(vault_error)?;
+    }
+    Ok(vault)
 }
 
 fn require_u64(query: &[(String, String)], key: &str) -> Result<u64, UiResponse> {
@@ -321,8 +329,12 @@ fn normalize_subpath(raw: Option<&str>) -> Result<String, UiResponse> {
     Ok(trimmed.to_string())
 }
 
-fn api_snapshots(vault_dir: &Path, scope: Option<&TokenScope>) -> Result<UiResponse, UiResponse> {
-    let vault = open_vault(vault_dir)?;
+fn api_snapshots(
+    vault_dir: &Path,
+    scope: Option<&TokenScope>,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
+) -> Result<UiResponse, UiResponse> {
+    let vault = open_vault(vault_dir, metadata_key)?;
     let snapshots: Vec<_> = vault
         .snapshots()
         .iter()
@@ -341,18 +353,19 @@ fn api_tree(
     vault_dir: &Path,
     query: &[(String, String)],
     scope: Option<&TokenScope>,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
 ) -> Result<UiResponse, UiResponse> {
     let seq = require_u64(query, "seq")?;
     check_scope_snapshot(scope, seq)?;
     let path = normalize_subpath(query_get(query, "path"))?;
     let Some(scope) = scope else {
-        return api_tree_inner(vault_dir, seq, &path, None);
+        return api_tree_inner(vault_dir, seq, &path, None, metadata_key);
     };
     let prefix = scope.normalized_prefix();
     if !within_or_ancestor(&path, &prefix) {
         return Err(scope_forbidden("path is outside this token's scope"));
     }
-    api_tree_inner(vault_dir, seq, &path, Some(&prefix))
+    api_tree_inner(vault_dir, seq, &path, Some(&prefix), metadata_key)
 }
 
 fn api_tree_inner(
@@ -360,8 +373,9 @@ fn api_tree_inner(
     seq: u64,
     path: &str,
     prefix: Option<&str>,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
 ) -> Result<UiResponse, UiResponse> {
-    let vault = open_vault(vault_dir)?;
+    let vault = open_vault(vault_dir, metadata_key)?;
     let mut report = vault
         .ls(seq, if path.is_empty() { None } else { Some(path) })
         .map_err(vault_error)?;
@@ -381,6 +395,7 @@ fn api_search(
     vault_dir: &Path,
     query: &[(String, String)],
     scope: Option<&TokenScope>,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
 ) -> Result<UiResponse, UiResponse> {
     let text = query_get(query, "q").unwrap_or("").trim().to_string();
     if text.is_empty() {
@@ -415,7 +430,7 @@ fn api_search(
             }
         }
     }
-    let mut vault = open_vault(vault_dir)?;
+    let mut vault = open_vault(vault_dir, metadata_key)?;
     let mut report = vault.search(&search).map_err(vault_error)?;
     if let Some(scope) = scope {
         let times = snapshot_times(&vault, Some(scope));
@@ -450,13 +465,14 @@ fn api_versions(
     vault_dir: &Path,
     query: &[(String, String)],
     scope: Option<&TokenScope>,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
 ) -> Result<UiResponse, UiResponse> {
     let path = query_get(query, "path").unwrap_or("").trim().to_string();
     if path.is_empty() {
         return Err(UiResponse::error(400, "Bad Request", "missing `path`"));
     }
     check_scope_path(scope, &path)?;
-    let vault = open_vault(vault_dir)?;
+    let vault = open_vault(vault_dir, metadata_key)?;
     let mut report = vault
         .path_history_with(&path, &crate::search::HistoryOptions::default())
         .map_err(vault_error)?;
@@ -509,6 +525,7 @@ fn api_text(
     vault_dir: &Path,
     query: &[(String, String)],
     scope: Option<&TokenScope>,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
 ) -> Result<UiResponse, UiResponse> {
     let seq = require_u64(query, "seq")?;
     check_scope_snapshot(scope, seq)?;
@@ -517,7 +534,7 @@ fn api_text(
         return Err(UiResponse::error(400, "Bad Request", "missing `path`"));
     }
     check_scope_path(scope, &path)?;
-    let mut vault = open_vault(vault_dir)?;
+    let mut vault = open_vault(vault_dir, metadata_key)?;
     let mut buffer = CappedBuffer {
         cap: MAX_TEXT_PREVIEW_BYTES,
         data: Vec::new(),
@@ -651,6 +668,7 @@ fn api_file(
     query: &[(String, String)],
     host: &str,
     scope: Option<&TokenScope>,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
 ) -> Result<UiResponse, UiResponse> {
     let seq = require_u64(query, "seq")?;
     check_scope_snapshot(scope, seq)?;
@@ -660,7 +678,7 @@ fn api_file(
     }
     check_scope_path(scope, &subpath)?;
     let listing = {
-        let vault = open_vault(vault_dir)?;
+        let vault = open_vault(vault_dir, metadata_key)?;
         vault.restore_listing(seq).map_err(vault_error)?
     };
     let row = listing
@@ -675,7 +693,7 @@ fn api_file(
             format!("file is larger than the {MAX_ARCHIVE_BYTES}-byte download limit"),
         ));
     }
-    let mut vault = open_vault(vault_dir)?;
+    let mut vault = open_vault(vault_dir, metadata_key)?;
     let mut bytes = Vec::new();
     vault.cat(seq, &subpath, &mut bytes).map_err(vault_error)?;
     let length = bytes.len() as u64;
@@ -734,6 +752,7 @@ fn api_download(
     query: &[(String, String)],
     host: &str,
     scope: Option<&TokenScope>,
+    metadata_key: Option<&crate::sealmeta::MetadataKey>,
 ) -> Result<UiResponse, UiResponse> {
     let seq = require_u64(query, "seq")?;
     check_scope_snapshot(scope, seq)?;
@@ -761,7 +780,7 @@ fn api_download(
             "`format` must be `zip` or `tar`",
         ));
     }
-    let mut vault = open_vault(vault_dir)?;
+    let mut vault = open_vault(vault_dir, metadata_key)?;
     let files = selected_files(&vault, seq, &subpath)?;
     if files.is_empty() {
         return Err(UiResponse::error(

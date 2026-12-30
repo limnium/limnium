@@ -42,6 +42,9 @@ pub struct ServeCli<'a> {
     /// Explicitly require a client certificate (implied when
     /// `tls_client_ca` is set).
     pub tls_require_client_cert: bool,
+    /// X25519 recipient identity file for sealed-metadata vaults (#253);
+    /// overrides `serve.json` `identity`.
+    pub identity: Option<&'a Path>,
 }
 
 /// Build a [`RateLimitConfig`] from CLI bandwidth flags, layered over
@@ -156,6 +159,9 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
     }
     if args.tls_require_client_cert {
         config.require_client_cert = true;
+    }
+    if let Some(identity) = args.identity {
+        config.identity = Some(identity.to_path_buf());
     }
     config.limits = merge_limit_flags(
         &config.limits,

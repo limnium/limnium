@@ -93,14 +93,35 @@ Secrets in process memory are not locked or zeroized by the product.
   identity is supplied (`require_key_for_encrypted` covers snapshot,
   restore, verify, cat, sync, scrub, listing); without keys configured,
   data is plaintext on disk.
-- **Plaintext metadata (known limitation, engine-side).** Thin
-  manifests (`snapshots/*.lim` — paths, sizes, modes, timestamps, drop
-  ids, Merkle root), `catalog.json`, `vault.idx` / `vault.wal`,
-  `keys/state.json`, `serve.json`, `providers.json`, and daemon config
-  are plaintext. Drop ids are hashes of plaintext and leak content
-  equality. Manifest/index encryption and sealed slab-index sections
-  are future engine work; do not claim full zero-knowledge of metadata
-  today.
+- **Sealed product metadata (opt-in, #253).** `limnium key seal-metadata`
+  wraps product-owned snapshot metadata — every `snapshots/*.lim` thin
+  manifest and `catalog.json` — in AEAD envelopes keyed by
+  `BLAKE3("limnium vault metadata key v1" || master_key)`, so paths,
+  sizes, modes, timestamps, tags, source paths, and drop ids are not
+  visible at rest. The key is derived on unlock from the recipient
+  identity (never stored); envelope-only rotation preserves the master
+  key, so sealed metadata stays readable across `rewrap`/`key remove`.
+  Plaintext is padded to 4 KiB blocks (sealed manifest size is a
+  multiple of the block) so exact path-list/catalog lengths are not
+  exposed. Manifest signatures still cover the plaintext bytes: readers
+  decrypt first and verify the Ed25519 signature afterwards. Once the
+  key state records `metadata_sealed: true`, a plaintext manifest or
+  catalog is rejected (downgrade guard); sealed envelopes fail closed on
+  a missing key, wrong key, or tampered bytes. Unsealed (legacy) vaults
+  keep plaintext metadata and remain readable unchanged. Migration is
+  crash-safe and resumable (`--dry-run`, `--rollback`): the seal flag is
+  written last, and rollback authenticates every file before writing
+  plaintext.
+- **Metadata still plaintext (engine-side).** The engine-owned
+  `vault.idx` / `vault.wal` (slab ids, drop ids, locators, storage
+  class) stay plaintext — sealing the slab index requires an engine
+  format change (`limnifs/limnifs#369` follow-on). `keys/state.json`,
+  `keys/signers.json`, `serve.json`, `providers.json`, `journal.log`,
+  daemon config, and the catalog anchor (digest/counts, no paths) are
+  operational/key metadata and remain plaintext. Drop ids are hashes of
+  plaintext and leak content equality. Slab bytes are sealed only when
+  the engine key is configured; metadata sealing does not encrypt
+  unkeyed slab bytes.
 - **Metadata preservation is not confidentiality.** Cross-OS restoration
   keeps unknown `limnifs.meta.*` fields opaquely in the vault so a later
   restore on the source OS can be lossless; this is an integrity
@@ -273,8 +294,12 @@ Secrets in process memory are not locked or zeroized by the product.
   service, not key disclosure (AEAD protects the wrapped key).
 - **Same master key for all sealed drops** — per-slab/subkey rotation
   is future engine work; rewrap is envelope-only today.
-- **Unencrypted metadata** (see §2) and **process memory**: secrets are
-  held in normal process memory (no mlock/zeroize guarantee).
+- **Unencrypted metadata** (engine `vault.idx`/`vault.wal`, operational
+  config; see §2) and **process memory**: secrets are held in normal
+  process memory (no mlock/zeroize guarantee). The metadata key is
+  derived from the master key in memory on unlock and never written to
+  disk; `keys/state.json` stores only the public `metadata_sealed`
+  flag.
 - **Witness availability and first-use pinning.** An unreachable
   witness blocks `anchor verify --witness` (it fails closed); a
   malicious witness can refuse submissions or show split views across
@@ -441,6 +466,19 @@ Secrets in process memory are not locked or zeroized by the product.
   the public internet without TLS (in-process or reverse proxy) and
   access controls in front.
 - `serve-stats.json` and upload names leak host activity metadata.
+- **Sealed-metadata vaults over `serve` (#253).** A sealed vault requires
+  the server's recipient identity (`serve.json` `identity` or
+  `--identity`); `serve` refuses to start without it rather than
+  exposing plaintext or returning undecryptable manifests. With the key
+  configured, `GET /manifests/<name>` returns plaintext to authenticated
+  clients and `PUT /manifests/<name>` stores the sealed envelope
+  (plaintext wire bytes are sealed on disk; already-sealed envelopes
+  that open under the vault key are accepted), and `catalog.json` is
+  sealed on disk. Remote clients therefore still receive plaintext
+  manifest bytes over the wire — use TLS/loopback; the bearer token is
+  unchanged. An unsealed server rejects sealed manifest envelopes. The
+  agent staging vault must stay unsealed (it pushes plaintext manifests
+  that the sealed serve endpoint seals).
 - **OTLP export (#202)** is off by default and sends nothing unless
   `daemon.json` configures `otlp`. When enabled it pushes counts,
   bytes, seconds, and fixed-label enums (never paths, hostnames, or
@@ -913,7 +951,8 @@ corrupt, tampered with, or deliberately crafted.
 
 | Area | Gap | Status / mitigation |
 |---|---|---|
-| Metadata confidentiality | Manifests, catalog, index, drop ids plaintext; slab-index encryption future | Engine work (#369 follow-on); claim only data confidentiality, not metadata zero-knowledge |
+| Metadata confidentiality | Product-owned manifests and catalog opt-in sealed (`limnium key seal-metadata`); engine `vault.idx`/`vault.wal`, journal, and operational config remain plaintext; drop ids leak equality | Seal metadata + vault encryption for paths/sizes; engine slab-index encryption future (#369 follow-on); claim only data confidentiality, not full metadata zero-knowledge |
+| Sealed metadata coverage | `vault.idx`/`vault.wal` (engine-owned), `journal.log`, locator files, `serve-stats.json`, and `serve-index.json` remain plaintext; anchor witness verify, compliance report, and recovery plan have no identity flag yet for sealed catalogs | Documented; seal product-owned manifests + catalog now; engine/index work tracked under #369 follow-on |
 | Unencrypted default | `limnium init` without `--recipient` stores unencrypted slabs | Explicit opt-in; document and use `--recipient` for encryption |
 | Key recovery | No escrow; lost identities lose sealed data | By design; offline identity backups |
 | Key freshness | `vault.key`/`state.json` rollback/replay not authenticated | Offline/immutable key-state backups; future signed state |

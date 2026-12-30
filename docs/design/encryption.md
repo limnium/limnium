@@ -25,6 +25,13 @@ envelopes). Disclosure process: [`SECURITY.md`](../../SECURITY.md).
   Blocked on the engine writer accepting key material and sealing slabs
   (`limnifs/limnifs#369`); the current writer emits `aead=0x00` and
   unsealed slabs.
+- **Metadata key** — opt-in sealed snapshot metadata (#253):
+  `metadata_key = BLAKE3("limnium vault metadata key v1" || master_key)`.
+  It is derived in memory on unlock from any recipient identity and is
+  never stored. `keys/state.json` records only the public
+  `metadata_sealed: true` flag. Envelope-only rotation (`rewrap`, `key
+  remove`, `key add`) preserves the master key, so the metadata key is
+  stable across rotation — no metadata file is re-sealed.
 - **Manifest signatures** — when a signing identity is configured
   (`--signing-key` / daemon `schedule --signing-key`), the thin manifest
   bytes are hashed with BLAKE3 and signed with Ed25519
@@ -64,6 +71,91 @@ each share separately with the same care as an identity file. Rotating
 recipients does not invalidate shares for the same master key; a future
 master-key rotation would require splitting again.
 
+## Path-confidential sealed metadata (#253)
+
+Product-owned snapshot metadata is plaintext by default. Opting in with
+`limnium key seal-metadata --identity <file>` wraps every
+`snapshots/*.lim` thin manifest and `catalog.json` in an AEAD envelope
+under the metadata key:
+
+| File | Envelope | AAD domain |
+|---|---|---|
+| `snapshots/*.lim` | binary `LMSM` magic (4) ‖ version (1) ‖ AEAD id (1) ‖ nonce (24) ‖ XChaCha20-Poly1305 ciphertext+tag | `limnium/metadata/manifest/v1` |
+| `catalog.json` | JSON object `{format:"limnium-sealed-metadata", version, aead, nonce, ciphertext}` (hex), no plaintext fields | `limnium/metadata/catalog/v1` |
+
+Plaintext is prefixed with a u32 length and zero-padded so the sealed
+manifest envelope is a whole number of 4 KiB blocks (the catalog is
+padded the same way inside its ciphertext), hiding exact path-list and
+catalog sizes. Different AAD domains prevent swapping a catalog envelope
+into a manifest slot or vice versa.
+
+Read and write semantics:
+
+- **Transparent unwrap.** `Vault::manifest_bytes`, catalog load/save,
+  search, restore, verify, prune/scrub, snapshot writes, `serve`,
+  `WebDAV`, `snapshot_fs` mount, and agent push all go through the
+  shared `sealmeta` helpers. A sealed envelope is decrypted with the
+  metadata key; legacy plaintext passes through while the vault is
+  unsealed.
+- **Signatures over plaintext.** Writers seal the manifest file and
+  sign the plaintext thin-manifest bytes; readers decrypt first and
+  verify the Ed25519 signature over the plaintext afterwards.
+- **Fail closed.** Reading a sealed envelope without an identity/key,
+  with the wrong key, or after tampering returns a clear
+  `VaultError::Corrupt` ("provide a recipient identity …", "sealed
+  metadata authentication failed … wrong key or tampered envelope").
+  Once `metadata_sealed: true` is recorded, a plaintext manifest or
+  catalog is rejected as a downgrade.
+- **Legacy unchanged.** Vaults that never opt in store and read
+  plaintext manifests/catalog exactly as before; `Vault::open` on a
+  sealed vault defers catalog decryption until `unlock_with_identity`
+  (or `set_metadata_key`) so the existing open-then-unlock CLI/daemon
+  flow is unchanged, and a sealed catalog read before unlock fails
+  closed.
+- **Unlock.** `--identity` / `$LIMNIUM_IDENTITY` unlocks both the
+  engine vault key and the metadata key (daemon `identity_key` works the
+  same way). The CLI `limnium key seal-metadata` requires an identity.
+
+### Migration and rollback
+
+`limnium key seal-metadata [--dry-run] [--rollback] --identity <file>`:
+
+- **Seal** wraps every plaintext manifest, seals `catalog.json`, and
+  writes `metadata_sealed: true` **last**. A crash mid-migration leaves
+  a mixed unsealed vault (readers accept both forms with the key);
+  re-running skips already-sealed files and finishes the rest.
+- **Rollback** decrypts and authenticates every sealed file in a first
+  pass (a wrong key or tampered envelope aborts with the vault
+  untouched), then clears `metadata_sealed` and rewrites plaintext.
+  Re-running resumes any interrupted rollback.
+- `--dry-run` reports the same plan without writing.
+
+### Serve / agent
+
+`limnium serve` on a sealed vault requires the vault identity in
+`serve.json` (`identity`) or `--identity` and refuses to start without
+it. Authenticated clients keep speaking plaintext manifest bytes on the
+wire: `GET /manifests/<name>` decrypts, `PUT /manifests/<name>` seals on
+disk (and accepts an already-sealed envelope that opens under the vault
+key), and `catalog.json` is rewritten sealed. Remote clients still need
+TLS/loopback for transport confidentiality. `WebDAV` and the read-only
+portal use the same server key. The agent staging vault must be
+unsealed; `push_vault_to_serve_with_identity` reads a sealed staging
+vault when an identity is supplied.
+
+### What is not sealed
+
+- `vault.idx` / `vault.wal` (engine-owned slab index/WAL: slab ids,
+  drop ids, locators, storage class) — requires an engine format change
+  (`limnifs/limnifs#369` follow-on).
+- `journal.log`, locator/provider state, `serve-stats.json`,
+  `serve-index.json`, `keys/*`, `serve.json`, `providers.json`, daemon
+  config — operational metadata, kept free of paths/sizes; not sealed.
+- Slab bytes are sealed only when the engine vault key is configured
+  (above); sealing metadata does not encrypt unkeyed slab bytes.
+- The catalog anchor (`catalog.anchor.json`) holds only a digest/counts
+  (digest covers the sealed catalog bytes when sealed).
+
 ## Cheap rotation
 
 `limnium rewrap --identity <file>`, `limnium key remove --recipient <pub>
@@ -90,10 +182,10 @@ zero-knowledge claims):
 | Class | Where | Status |
 |---|---|---|
 | Slab bytes | slab files (`.bin`/`.slab`) | **Plaintext** until engine sealing (#369); must become AEAD-sealed with HKDF(master, slab_id). |
-| Thin manifests | `snapshots/*.lim` | **Plaintext**: file paths, sizes, mtimes, modes, drop ids, Merkle root. Integrity via Ed25519 signature; confidentiality (optional manifest encryption) is future work. |
-| Vault index | `vault.idx`, `vault.wal` | **Plaintext**: slab ids, drop ids (BLAKE3 of plaintext — leaks content equality), locators, storage class. Plan: encrypt slab-index entries (or store only opaque ids) once the engine supports sealed slabs and encrypted metadata. |
-| Catalog | `catalog.json` | **Plaintext**: snapshot seq/root, timestamps, tag, source path, counts, sizes, signature sidecar name. Integrity via the Ed25519-signed catalog anchor (`catalog.anchor.json`) when signing is configured. |
-| Key metadata | `keys/state.json`, keys/`<recipient>.json`, keys/`signers.json` | **Plaintext by design**: algorithm names, generation, timestamps, recipient public keys/ids, ephemeral public key, wrapped-key ciphertext, pinned signer public keys. No secret key material. |
+| Thin manifests | `snapshots/*.lim` | **Plaintext by default; sealed when `metadata_sealed` (#253)**: paths, sizes, mtimes, modes, drop ids, Merkle root are hidden inside an `LMSM` AEAD envelope. Integrity via Ed25519 signature over the plaintext manifest. |
+| Vault index | `vault.idx`, `vault.wal` | **Plaintext (engine-owned)**: slab ids, drop ids (BLAKE3 of plaintext — leaks content equality), locators, storage class. Sealing requires engine work (#369 follow-on). |
+| Catalog | `catalog.json` | **Plaintext by default; sealed when `metadata_sealed` (#253)**: seq/root, timestamps, tag, source path, counts, sizes are hidden inside a sealed JSON envelope. Integrity via the Ed25519-signed catalog anchor (`catalog.anchor.json`, digest over the on-disk sealed bytes) when signing is configured. |
+| Key metadata | `keys/state.json`, keys/`<recipient>.json`, keys/`signers.json` | **Plaintext by design**: algorithm names, generation, timestamps, `metadata_sealed` flag, recipient public keys/ids, ephemeral public key, wrapped-key ciphertext, pinned signer public keys. No secret key material. |
 | Journal / lock / daemon config | `journal.log`, `limnium.lock`, `vault.lock`, `catalog.lock`, `daemon.json` | Operational metadata; keep free of file contents. |
 
 Minimization already enforced:
@@ -105,8 +197,12 @@ Minimization already enforced:
   signature (no key secrets).
 - Key listings expose metadata only.
 
-Remaining zero-knowledge gaps are engine-side: slab sealing + writer key
-material, reader key hook, encrypted manifest/slab-index sections, and
-per-generation keyring support (`limnifs/limnifs#369`). Product key
-model, rotation, envelope storage, and manifest signing are wired and
-tested now so the engine work can slot in without redesign.
+Product-owned manifests and the catalog can now be sealed end-to-end
+(`limnium key seal-metadata`, #253), including migration, rollback,
+wrong-key/tamper rejection, and transparent reads across Vault, serve,
+WebDAV, mount, and agent paths. Remaining zero-knowledge gaps are
+engine-side: slab sealing + writer key material, reader key hook, and
+encrypted `vault.idx`/`vault.wal` sections and per-generation keyring
+support (`limnifs/limnifs#369`). Product key model, rotation, envelope
+storage, sealed metadata, and manifest signing are wired and tested now
+so the engine work can slot in without redesign.

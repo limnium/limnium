@@ -397,9 +397,33 @@ impl SnapshotFs {
         selector: SnapshotSelector,
         prefix: Option<&str>,
     ) -> Result<Self> {
+        Self::load_with_metadata_key(vault_dir, selector, prefix, None)
+    }
+
+    /// Like [`SnapshotFs::load`], transparently unwrapping a sealed
+    /// manifest envelope (#253) with `metadata_key`. Reads of a sealed
+    /// vault without the key fail closed with a clear error.
+    ///
+    /// # Errors
+    ///
+    /// As [`SnapshotFs::load`], plus sealed-metadata errors (missing
+    /// key, wrong key, tampered envelope).
+    pub fn load_with_metadata_key(
+        vault_dir: &Path,
+        selector: SnapshotSelector,
+        prefix: Option<&str>,
+        metadata_key: Option<&crate::sealmeta::MetadataKey>,
+    ) -> Result<Self> {
         let choice = resolve_snapshot(vault_dir, selector)?;
         let manifest_path = vault_dir.join(SNAPSHOTS_DIR).join(&choice.name);
-        let bytes = fs::read(&manifest_path)?;
+        let raw = fs::read(&manifest_path)?;
+        let sealed_state = crate::vaultkeys::vault_metadata_sealed(vault_dir)?;
+        let bytes = crate::sealmeta::open_manifest(
+            metadata_key,
+            &raw,
+            sealed_state,
+            &format!("snapshot {} manifest", choice.seq),
+        )?;
         let (blob, root_inode) = parse_manifest(&bytes)?;
         Self::from_manifest(
             choice.seq,
@@ -1219,7 +1243,15 @@ pub fn load_mount_source(
     identity: Option<&Path>,
 ) -> Result<SnapshotMountSource> {
     let key = load_master_key(vault_dir, identity)?;
-    let fs = SnapshotFs::load(vault_dir, selector, prefix)?;
+    let metadata_key = match (identity, vault_has_encryption_keys(vault_dir)) {
+        (Some(path), true) => {
+            let identity = RecipientIdentity::load(path)?;
+            Some(VaultKeyStore::new(vault_dir).derive_metadata_key(&identity)?)
+        }
+        _ => None,
+    };
+    let fs =
+        SnapshotFs::load_with_metadata_key(vault_dir, selector, prefix, metadata_key.as_ref())?;
     let source = build_slab_source(vault_dir, key.as_ref())?;
     Ok(SnapshotMountSource { fs, source })
 }

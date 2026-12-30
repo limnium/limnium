@@ -152,12 +152,6 @@ pub struct RecoveryPlan {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct CatalogFile {
-    #[serde(default)]
-    snapshots: Vec<SnapshotEntry>,
-}
-
 fn load_catalog_readonly(vault_dir: &Path) -> Result<Vec<SnapshotEntry>> {
     let path = vault_dir.join("catalog.json");
     if !path.is_file() {
@@ -165,8 +159,9 @@ fn load_catalog_readonly(vault_dir: &Path) -> Result<Vec<SnapshotEntry>> {
             vault_dir.to_string_lossy().to_string(),
         ));
     }
-    let text = fs::read_to_string(&path)?;
-    let catalog: CatalogFile = serde_json::from_str(&text)?;
+    // `load_catalog` reads plaintext catalogs unchanged and fails with a
+    // clear missing-identity error for sealed catalogs (#253).
+    let catalog = crate::multihost::load_catalog(vault_dir)?;
     Ok(catalog.snapshots)
 }
 
