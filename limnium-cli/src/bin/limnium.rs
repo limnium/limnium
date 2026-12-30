@@ -862,6 +862,30 @@ enum ExportAction {
         #[arg(long, value_name = "DIR")]
         to: PathBuf,
     },
+    /// Serve a snapshot as a read-only NBD block device (#252): the
+    /// on-the-fly GPT + EROFS image over TCP or a Unix socket.
+    Nbd {
+        /// Snapshot sequence number to export.
+        #[arg(long, value_name = "ID")]
+        snapshot: u64,
+        /// Listen address: `host:port` for TCP (e.g. `127.0.0.1:10809`)
+        /// or `unix:/path` for a Unix-domain socket.
+        #[arg(long, value_name = "ADDR")]
+        listen: String,
+        /// Credential reference for the TCP bearer token
+        /// (`env:VAR`, `file:PATH`, or `keychain:SERVICE/ACCOUNT`):
+        /// clients must send `Bearer <token>\n` before the NBD handshake.
+        #[arg(long = "auth-token-ref", value_name = "REF")]
+        auth_token_ref: Option<String>,
+        /// Refuse reads requiring a retrieval tier above this ceiling
+        /// (`hot` | `warm` | `cold` | `deep`).
+        #[arg(long = "max-retrieval-tier", value_name = "TIER")]
+        max_retrieval_tier: Option<String>,
+        /// Dry-run cost gate: refuse reads of slabs above the hot tier
+        /// and report the projected retrieval cost.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
 }
 
 #[derive(Clone, Copy, Subcommand)]
@@ -3359,7 +3383,8 @@ fn run_cli() -> ExitCode {
                     action: ExportAction::Init { .. }
                         | ExportAction::Verify { .. }
                         | ExportAction::List { .. }
-                        | ExportAction::Sparsebundle { .. },
+                        | ExportAction::Sparsebundle { .. }
+                        | ExportAction::Nbd { .. },
                 }
                 | Cmd::Device { .. }
                 | Cmd::Photos { .. }
@@ -4745,7 +4770,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         } => retention_cmd(vault_dir, policy, show, clear, path, clear_paths),
         Cmd::Tier { action } => tier_cmd(vault_dir, action),
         Cmd::WarmBack { all, slabs } => warm_back_cmd(vault_dir, all, slabs),
-        Cmd::Export { action } => export_cmd(vault_dir, identity, &action),
+        Cmd::Export { action } => export_cmd(vault_dir, json, identity, &action),
         command @ Cmd::Verify { .. } => verify_cmd_args(vault_dir, &command, identity),
         Cmd::Providers(args) => providers_cmd(&args),
         Cmd::Provider { action } => provider_cmd(vault_dir, action, json),
@@ -8563,7 +8588,13 @@ fn warm_back_cmd(vault_dir: &Path, all: bool, slabs: Vec<String>) -> CmdResult {
     })
 }
 
-fn export_cmd(vault_dir: &Path, identity: Option<&Path>, action: &ExportAction) -> CmdResult {
+#[allow(clippy::too_many_lines)]
+fn export_cmd(
+    vault_dir: &Path,
+    json: bool,
+    identity: Option<&Path>,
+    action: &ExportAction,
+) -> CmdResult {
     use limnium_core::airgap;
     match action {
         ExportAction::Sparsebundle { out } => with_vault(vault_dir, |vault| -> CmdResult {
@@ -8616,6 +8647,58 @@ fn export_cmd(vault_dir: &Path, identity: Option<&Path>, action: &ExportAction) 
             let media = airgap::media(to)?;
             let sets = airgap::list_sets(to)?;
             Ok(serde_json::json!({ "media": media, "sets": sets }))
+        }
+        ExportAction::Nbd {
+            snapshot,
+            listen,
+            auth_token_ref,
+            max_retrieval_tier,
+            dry_run,
+        } => {
+            let listen = limnium_core::nbd::NbdListen::parse(listen)?;
+            let auth_token = auth_token_ref
+                .as_deref()
+                .map(limnium_core::target::resolve_token_ref)
+                .transpose()?
+                .map(limnium_core::credentials::SecretString::new);
+            let ceiling = parse_ceiling(max_retrieval_tier.as_deref())?;
+            let options = limnium_core::nbd::NbdOptions {
+                snapshot: *snapshot,
+                listen,
+                export_name: limnium_core::nbd::NBD_DEFAULT_EXPORT_NAME.to_string(),
+                auth_token,
+                max_retrieval_tier: ceiling,
+                dry_run: *dry_run,
+                identity: identity.map(Path::to_path_buf),
+            };
+            let server = limnium_core::nbd::NbdServer::start(vault_dir, &options)?;
+            let info = serde_json::to_value(server.info())
+                .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+            if json {
+                println!("{info}");
+            } else {
+                println!("{}", server.info().projected_cost.render());
+                println!(
+                    "limnium NBD export: snapshot {} · export {} · {} bytes · listen {} (read-only{}{})",
+                    server.info().snapshot,
+                    server.info().export_name,
+                    server.info().size,
+                    server.info().listen,
+                    if server.info().auth_required {
+                        " · bearer auth"
+                    } else {
+                        ""
+                    },
+                    if server.info().dry_run {
+                        " · dry-run cost gate"
+                    } else {
+                        ""
+                    },
+                );
+            }
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            server.wait();
+            Ok(info)
         }
     }
 }
@@ -13510,6 +13593,14 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "photos-export" => print_photos_export(value),
         "warm-back" => print_warm_back(value),
         "export" => print_export(value),
+        "export-nbd" => {
+            println!(
+                "NBD export: snapshot {} · {} bytes · listen {}",
+                value["snapshot"],
+                value["size"],
+                value["listen"].as_str().unwrap_or("?")
+            );
+        }
         "export-init" => print_export_init(value),
         "export-run" => print_export_run(value),
         "export-verify" => print_export_verify(value),
@@ -16305,6 +16396,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             ExportAction::Verify { .. } => "export-verify",
             ExportAction::List { .. } => "export-list",
             ExportAction::Sparsebundle { .. } => "export",
+            ExportAction::Nbd { .. } => "export-nbd",
         },
         Cmd::Compliance { action } => match action {
             ComplianceAction::Report { .. } => "compliance-report",

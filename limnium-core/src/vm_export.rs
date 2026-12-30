@@ -181,8 +181,6 @@ pub fn export_vm_image(
 
     let manifest = vault.manifest_bytes(seq)?;
     let manifest_digest = Sha256::digest(&manifest);
-    let disk_guid = derive_guid(&manifest_digest, "disk");
-    let partition_guid = derive_guid(&manifest_digest, "partition");
     let data_write_guid = derive_guid(&manifest_digest, "vhdx-data-write");
     let file_write_guid = derive_guid(&manifest_digest, "vhdx-file-write");
     let page83_guid = derive_guid(&manifest_digest, "vhdx-page83");
@@ -209,21 +207,15 @@ pub fn export_vm_image(
     }
 
     let partition_bytes = erofs_bytes.div_ceil(4096) * 4096;
-    let disk_bytes = disk_size_for(partition_bytes);
-    let (primary, backup) = build_gpt(
-        disk_bytes,
-        partition_bytes,
-        gpt_storage_guid(&disk_guid),
-        gpt_storage_guid(&partition_guid),
-    )?;
-    let backup_offset = disk_bytes - backup.len() as u64;
+    let layout = disk_layout(&manifest_digest, partition_bytes)?;
+    let disk_bytes = layout.disk_bytes;
     let mut disk = VirtualDisk {
         size: disk_bytes,
         segments: vec![
             Segment {
                 offset: 0,
-                len: primary.len() as u64,
-                source: SegmentSource::Bytes(primary),
+                len: layout.primary.len() as u64,
+                source: SegmentSource::Bytes(layout.primary),
             },
             Segment {
                 offset: PARTITION_OFFSET,
@@ -231,9 +223,9 @@ pub fn export_vm_image(
                 source: SegmentSource::File(erofs_file),
             },
             Segment {
-                offset: backup_offset,
-                len: backup.len() as u64,
-                source: SegmentSource::Bytes(backup),
+                offset: layout.backup_offset,
+                len: layout.backup.len() as u64,
+                source: SegmentSource::Bytes(layout.backup),
             },
         ],
     };
@@ -294,8 +286,8 @@ pub fn export_vm_image(
         erofs_bytes,
         files,
         logical_bytes,
-        disk_guid: format_guid(&disk_guid),
-        partition_guid: format_guid(&partition_guid),
+        disk_guid: layout.disk_guid,
+        partition_guid: layout.partition_guid,
         sha256,
         initramfs: initramfs_out,
         initramfs_sha256,
@@ -325,6 +317,44 @@ fn hex(bytes: &[u8]) -> String {
         out.push(DIGITS[(byte & 0x0F) as usize] as char);
     }
     out
+}
+
+/// Geometry and GPT tables of the deterministic virtual disk shared by
+/// the QCOW2/VHDX export and the read-only NBD export (#207, #252).
+pub(crate) struct VmDiskLayout {
+    pub(crate) disk_bytes: u64,
+    pub(crate) partition_offset: u64,
+    pub(crate) partition_bytes: u64,
+    pub(crate) backup_offset: u64,
+    pub(crate) disk_guid: String,
+    pub(crate) partition_guid: String,
+    pub(crate) primary: Vec<u8>,
+    pub(crate) backup: Vec<u8>,
+}
+
+/// Build the GPT disk layout for `partition_bytes` of EROFS payload,
+/// deriving the fixed disk/partition GUIDs from the manifest digest.
+pub(crate) fn disk_layout(manifest_digest: &[u8], partition_bytes: u64) -> Result<VmDiskLayout> {
+    let disk_guid = derive_guid(manifest_digest, "disk");
+    let partition_guid = derive_guid(manifest_digest, "partition");
+    let disk_bytes = disk_size_for(partition_bytes);
+    let (primary, backup) = build_gpt(
+        disk_bytes,
+        partition_bytes,
+        gpt_storage_guid(&disk_guid),
+        gpt_storage_guid(&partition_guid),
+    )?;
+    let backup_offset = disk_bytes - backup.len() as u64;
+    Ok(VmDiskLayout {
+        disk_bytes,
+        partition_offset: PARTITION_OFFSET,
+        partition_bytes,
+        backup_offset,
+        disk_guid: format_guid(&disk_guid),
+        partition_guid: format_guid(&partition_guid),
+        primary,
+        backup,
+    })
 }
 
 /// Total virtual disk size: partition end plus the backup GPT (33

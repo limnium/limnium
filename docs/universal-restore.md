@@ -154,3 +154,82 @@ QCOW2 and a VHDX export under `qemu-system-x86_64` this way.
 - Like phase 1, `--export` runs locally (not through the daemon) and
   exports the whole snapshot.
 
+
+## Boot or attach a snapshot without a full restore
+
+`limnium export nbd` serves the same deterministic GPT + EROFS virtual
+disk as `--export qcow2|vhdx` over the Network Block Device protocol
+(#252). The image is assembled on the fly: GPT tables, the EROFS
+superblock, inode table, and directory blocks come from the snapshot
+metadata at startup, and file data blocks are decoded lazily from the
+vault's slabs with ranged reads — nothing is materialized on disk and
+no full restore is awaited before a client can attach.
+
+```sh
+# TCP loopback listener (reads only)
+limnium export nbd --snapshot 1 --listen 127.0.0.1:10809
+
+# TCP with a bearer-token preamble: clients must send `Bearer <token>\n`
+# before the NBD handshake; the token itself lives behind a credential
+# reference (env:VAR, file:PATH, keychain:SERVICE/ACCOUNT)
+limnium export nbd --snapshot 1 --listen 0.0.0.0:10809 \
+  --auth-token-ref env:LIMNIUM_NBD_TOKEN
+
+# Unix-domain socket (owner-only 0600 permissions)
+limnium export nbd --snapshot 1 --listen unix:/run/limnium-nbd.sock
+
+# Cost gate: refuse any read that would touch a slab above the hot
+# tier (dry-run), or above an explicit retrieval ceiling
+limnium export nbd --snapshot 1 --listen 127.0.0.1:10809 --dry-run
+limnium export nbd --snapshot 1 --listen 127.0.0.1:10809 \
+  --max-retrieval-tier warm
+```
+
+The command prints the projected retrieval cost and the bound listener
+(use `--listen 127.0.0.1:0` to pick a free port and read the actual
+address from the JSON output with `--json`), then serves until
+terminated. Attach the export to QEMU with the `nbd` block driver:
+
+```sh
+qemu-system-x86_64 -m 512 -nographic \
+  -kernel /boot/vmlinuz-$(uname -r) -initrd initramfs.cpio.gz \
+  -append "console=ttyS0 root=/dev/vda1 ro rootfstype=erofs" \
+  -drive file=nbd://127.0.0.1:10809/limnium,format=raw,if=virtio
+```
+
+or attach the raw block device locally with `nbd-client` / `qemu-nbd`.
+
+### Protocol and layout
+
+- The block device contains the exact bytes of the Phase 2 GPT disk:
+  protective MBR + primary GPT at offset 0, the `limnium-root` EROFS
+  partition at 1 MiB, and the backup GPT in the last 33 sectors. The
+  export is byte-identical to the EROFS partition of a QCOW2/VHDX
+  export of the same snapshot and is deterministic.
+- Standard fixed newstyle handshake with `NBD_OPT_GO`,
+  `NBD_OPT_INFO`, `NBD_OPT_EXPORT_NAME`, `NBD_OPT_LIST`,
+  `NBD_OPT_ABORT`, and `NBD_OPT_STRUCTURED_REPLY`. The export name is
+  `limnium` (the empty export name and `snapshot-<seq>` are also
+  accepted). Transmission supports `NBD_CMD_READ` (up to 32 MiB per
+  request), `NBD_CMD_FLUSH`, `NBD_CMD_CACHE`, and `NBD_CMD_DISC`;
+  out-of-range or zero-length reads return `EINVAL` without reading
+  past the image.
+- The export is read-only: the transmission flags advertise
+  `NBD_FLAG_READ_ONLY`, and `NBD_CMD_WRITE`, `NBD_CMD_TRIM`, and
+  `NBD_CMD_WRITE_ZEROES` are refused with `EPERM` (after draining any
+  write payload so the connection stays in sync).
+- Structured errors are returned as `NBD_REPLY_TYPE_ERROR` chunks
+  when structured replies are negotiated (simple replies otherwise).
+- TCP bearer auth is checked before the handshake: an absent, malformed
+  or wrong preamble (`Bearer <token>\n`) disconnects the client without
+  sending `NBDMAGIC`. Unix sockets rely on owner-only (`0600`)
+  permissions instead.
+- Cost honesty: the startup report (`projected_cost`) projects the
+  retrieval cost of every slab the snapshot references before serving.
+  Each read that touches a retrieval-tier slab is checked against the
+  configured ceiling (`--max-retrieval-tier` / `tier.json`) and the
+  `--dry-run` gate before any byte is fetched; refusals return a
+  structured error naming the tier and projected retrieval cost.
+- Like the other `export` subcommands, `export nbd` runs locally (not
+  through the daemon) and exports the whole snapshot. Encrypted vaults
+  need `--identity` (or `$LIMNIUM_IDENTITY`).
