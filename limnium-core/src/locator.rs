@@ -513,6 +513,17 @@ impl LocatorRegistry {
         self.provider_route.write_object(provider_id, name, bytes)
     }
 
+    /// Read a provider object directly from the named provider
+    /// transport (no replica ranking/fallback), recording the read in
+    /// the provider usage ledger.
+    pub fn read_provider_object(
+        &self,
+        provider_id: &str,
+        name: &str,
+    ) -> std::result::Result<Vec<u8>, LocateError> {
+        self.provider_route.read_object(provider_id, name)
+    }
+
     /// List objects on a provider transport under `prefix`.
     pub fn list_provider_objects(
         &self,

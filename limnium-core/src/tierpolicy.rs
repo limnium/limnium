@@ -20,8 +20,9 @@ use std::path::{Path, PathBuf};
 use limnifs_format::SlabId;
 use serde::{Deserialize, Serialize};
 
-use crate::cost::PriceTable;
+use crate::cost::{CostConfig, PriceBook, PriceTable, StorageClass};
 use crate::error::{Result, VaultError};
+use crate::provider_route::{ProviderConfig, ProviderEndpoint};
 use crate::vault::{atomic_write, hex};
 
 /// Product-side tier state file inside the vault directory. `.json`
@@ -288,6 +289,75 @@ pub enum WarmBackSelect {
     Slabs(Vec<String>),
 }
 
+/// Effective storage class of a configured provider endpoint: the
+/// endpoint's explicit `storage_class` override, else its price row's
+/// tier in `cost.json` / the default 2026 table. `None` when neither
+/// names a class.
+#[must_use]
+pub fn provider_storage_class(
+    endpoint: &ProviderEndpoint,
+    book: &PriceBook,
+) -> Option<StorageClass> {
+    endpoint
+        .storage_class
+        .or_else(|| book.provider(&endpoint.id).map(|pricing| pricing.tier))
+}
+
+/// Deterministically resolve the configured provider for a target tier
+/// class from `providers.json` and the price book (`cost.json`).
+///
+/// Matching providers are those whose effective storage class (the
+/// endpoint's `storage_class` override, else its price row tier) equals
+/// `target`. A provider named by `cost.json`'s `tier_providers` map is
+/// preferred when it matches; otherwise the first matching endpoint in
+/// `providers.json` declaration order wins.
+#[must_use]
+pub fn target_provider(
+    target: TierClass,
+    providers: &ProviderConfig,
+    cost: &CostConfig,
+    book: &PriceBook,
+) -> Option<String> {
+    let want = match target {
+        TierClass::Hot => StorageClass::Hot,
+        TierClass::Warm => StorageClass::Warm,
+        TierClass::Cold => StorageClass::Cold,
+    };
+    let matching: Vec<&ProviderEndpoint> = providers
+        .providers
+        .iter()
+        .filter(|endpoint| provider_storage_class(endpoint, book) == Some(want))
+        .collect();
+    let preferred = cost.tier_providers.get(want.as_str()).map(String::as_str);
+    if let Some(preferred) = preferred {
+        if matching
+            .iter()
+            .any(|endpoint| endpoint.id.as_str() == preferred)
+        {
+            return Some(preferred.to_string());
+        }
+    }
+    matching.first().map(|endpoint| endpoint.id.clone())
+}
+
+impl TierState {
+    /// Record one successful warm-back: drop the override when the slab
+    /// is back at its base class, otherwise step it back.
+    pub fn record_warm_back(&mut self, slab: &TierSlab, to: TierClass) {
+        if to == slab.base_class {
+            self.overrides.remove(&slab.key);
+        } else {
+            self.overrides.insert(
+                slab.key.clone(),
+                TierOverride {
+                    class: to,
+                    previous: slab.base_class,
+                },
+            );
+        }
+    }
+}
+
 /// One slab restored by warm-back.
 #[derive(Clone, Debug, Serialize)]
 pub struct WarmBackEntry {
@@ -298,36 +368,56 @@ pub struct WarmBackEntry {
     pub to: TierClass,
 }
 
+/// One failed warm-back transfer (prior placement left intact).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WarmBackFailure {
+    pub slab: String,
+    pub label: String,
+    pub from: TierClass,
+    pub to: TierClass,
+    pub error: String,
+}
+
 /// Outcome of a warm-back with its cost estimate.
 #[derive(Clone, Debug, Serialize)]
 pub struct WarmBackReport {
     pub restored: usize,
+    pub planned: usize,
+    pub dry_run: bool,
+    pub complete: bool,
     pub slabs: Vec<WarmBackEntry>,
+    pub failures: Vec<WarmBackFailure>,
+    pub warnings: Vec<String>,
     /// Estimated retrieval cost (USD) of pulling these slabs back.
     pub estimated_retrieval_cost_usd: f64,
 }
 
-/// Restore selected tiered slabs to the class they had before tiering.
+/// Pure warm-back selection plan: which slabs would be restored, in
+/// deterministic slab-key order, and the estimated retrieval cost.
+#[derive(Clone, Debug)]
+pub struct WarmBackPlan {
+    pub entries: Vec<WarmBackEntry>,
+    pub estimated_retrieval_cost_usd: f64,
+}
+
+/// Select the slabs `warm-back` restores and price the retrieval.
 ///
-/// When the previous class equals the slab's base class the override
-/// is removed entirely; otherwise the override steps back one level.
 /// A selector that matches no slab, or a slab with no tier override,
-/// is an error — warm-back never silently no-ops.
-pub fn warm_back(
-    state: &mut TierState,
+/// is an error — warm-back never silently no-ops. The plan is pure:
+/// `state` is only read.
+pub fn plan_warm_back(
+    state: &TierState,
     slabs: &[TierSlab],
     select: &WarmBackSelect,
     prices: &PriceTable,
-) -> Result<WarmBackReport> {
+) -> Result<WarmBackPlan> {
     let keys: Vec<String> = match select {
-        WarmBackSelect::All => {
-            // Drop overrides for slabs that no longer exist (pruned):
-            // their tier state is dead weight.
-            state
-                .overrides
-                .retain(|key, _| slabs.iter().any(|slab| &slab.key == key));
-            state.overrides.keys().cloned().collect()
-        }
+        WarmBackSelect::All => state
+            .overrides
+            .keys()
+            .filter(|key| slabs.iter().any(|slab| &slab.key == *key))
+            .cloned()
+            .collect(),
         WarmBackSelect::Slabs(selectors) => {
             let mut keys = Vec::new();
             for selector in selectors {
@@ -351,30 +441,19 @@ pub fn warm_back(
         }
     };
 
-    let mut restored = Vec::new();
+    let mut entries = Vec::with_capacity(keys.len());
     let mut cost = 0.0f64;
     for key in keys {
         let Some(slab) = slabs.iter().find(|slab| slab.key == key) else {
             continue;
         };
-        let Some(override_state) = state.overrides.get(&key).cloned() else {
+        let Some(override_state) = state.overrides.get(&key) else {
             continue;
         };
         let from = override_state.class;
         let to = override_state.previous;
         cost += prices.retrieval_usd(from, slab.bytes, 1);
-        if to == slab.base_class {
-            state.overrides.remove(&key);
-        } else {
-            state.overrides.insert(
-                key.clone(),
-                TierOverride {
-                    class: to,
-                    previous: slab.base_class,
-                },
-            );
-        }
-        restored.push(WarmBackEntry {
+        entries.push(WarmBackEntry {
             slab: key,
             label: slab.label.clone(),
             bytes: slab.bytes,
@@ -382,11 +461,52 @@ pub fn warm_back(
             to,
         });
     }
-    restored.sort_by(|a, b| a.slab.cmp(&b.slab));
+    entries.sort_by(|a, b| a.slab.cmp(&b.slab));
+    Ok(WarmBackPlan {
+        entries,
+        estimated_retrieval_cost_usd: cost,
+    })
+}
+
+/// Restore selected tiered slabs to the class they had before tiering.
+///
+/// When the previous class equals the slab's base class the override
+/// is removed entirely; otherwise the override steps back one level.
+/// A selector that matches no slab, or a slab with no tier override,
+/// is an error — warm-back never silently no-ops.
+pub fn warm_back(
+    state: &mut TierState,
+    slabs: &[TierSlab],
+    select: &WarmBackSelect,
+    prices: &PriceTable,
+) -> Result<WarmBackReport> {
+    if matches!(select, WarmBackSelect::All) {
+        // Drop overrides for slabs that no longer exist (pruned):
+        // their tier state is dead weight.
+        state
+            .overrides
+            .retain(|key, _| slabs.iter().any(|slab| &slab.key == key));
+    }
+    let WarmBackPlan {
+        entries,
+        estimated_retrieval_cost_usd,
+    } = plan_warm_back(state, slabs, select, prices)?;
+    let mut restored = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(slab) = slabs.iter().find(|slab| slab.key == entry.slab) {
+            state.record_warm_back(slab, entry.to);
+        }
+        restored.push(entry);
+    }
     Ok(WarmBackReport {
         restored: restored.len(),
+        planned: restored.len(),
+        dry_run: false,
+        complete: true,
         slabs: restored,
-        estimated_retrieval_cost_usd: cost,
+        failures: Vec::new(),
+        warnings: Vec::new(),
+        estimated_retrieval_cost_usd,
     })
 }
 
@@ -507,12 +627,105 @@ pub fn plan_tiering(
     }
 }
 
-/// Outcome of applying a tier plan.
+/// Policy for the source hot copy of an executed tier transition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HotCopyPolicy {
+    /// Remove the local hot copy once the target replica is verified
+    /// durable (the default: the slab is placed only on the target).
+    #[default]
+    Remove,
+    /// Keep the local hot copy alongside the target replica.
+    Retain,
+}
+
+impl HotCopyPolicy {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Remove => "remove",
+            Self::Retain => "retain",
+        }
+    }
+}
+
+/// One planned slab transfer for a tier transition.
+#[derive(Clone, Debug, Serialize)]
+pub struct TierTransferPlan {
+    pub slab: String,
+    pub label: String,
+    pub bytes: u64,
+    pub from: TierClass,
+    pub to: TierClass,
+    /// Target provider id resolved from `providers.json` + the price
+    /// book; `None` when no configured provider matches the target
+    /// class.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Provider object name for the slab replica.
+    pub object: String,
+    /// Projected first-month storage at the target provider, USD.
+    pub storage_usd: f64,
+    /// Projected transfer/request cost (PUT-class requests), USD.
+    pub transfer_usd: f64,
+    /// `storage_usd + transfer_usd`, USD.
+    pub total_usd: f64,
+    /// Why the transition cannot be transferred, when planning failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// One failed executed tier transition (prior placement left intact).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TierTransferFailure {
+    pub slab: String,
+    pub label: String,
+    pub from: TierClass,
+    pub to: TierClass,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub error: String,
+}
+
+/// Projected cost of applying a tier plan: provider transfer fees,
+/// first-month target storage, and class-level monthly storage before
+/// and after the plan.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TierTransferCostProjection {
+    pub bytes: u64,
+    pub objects: u64,
+    /// Projected PUT/request fees for the target copies, USD.
+    pub transfer_usd: f64,
+    /// Projected first-month storage at the target providers, USD.
+    pub target_storage_usd: f64,
+    /// `transfer_usd + target_storage_usd`, USD.
+    pub total_usd: f64,
+    /// Class-level monthly storage before the plan (indicative table).
+    pub storage_before_monthly_usd: f64,
+    /// Class-level monthly storage after the plan (indicative table).
+    pub storage_after_monthly_usd: f64,
+}
+
+/// Outcome of applying (or dry-run planning) a tier plan.
 #[derive(Clone, Debug, Serialize)]
 pub struct TierApplyReport {
-    /// How many slab overrides changed.
+    /// How many transitions were applied: overrides recorded (metadata
+    /// path) or transfers completed (execute path).
     pub applied: usize,
+    /// Number of proposed transitions in the plan.
+    pub planned: usize,
+    /// True when this was a dry-run plan (no vault state mutated).
+    pub dry_run: bool,
+    pub hot_copy_policy: HotCopyPolicy,
     pub plan: TierPlan,
+    /// Per-transition target provider, object name, and projected cost.
+    pub transfers: Vec<TierTransferPlan>,
+    /// Aggregate projected transfer + storage cost.
+    pub projected: TierTransferCostProjection,
+    /// Transitions that failed during execution (prior placement intact).
+    pub failures: Vec<TierTransferFailure>,
+    pub complete: bool,
+    pub warnings: Vec<String>,
 }
 
 /// Current effective tier summary for `vault status`.

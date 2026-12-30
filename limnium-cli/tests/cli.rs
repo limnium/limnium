@@ -1402,13 +1402,17 @@ fn retention_per_path_rule_configured_and_applied_by_prune() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn tier_plan_apply_and_warm_back_cli_round_trip() {
     let work = workdir("tiers");
     let _guard = BinGuard(work.clone());
     let vault = work.join("vault");
     let src = work.join("src");
+    let hot_root = work.join("provider-hot");
+    let cold_root = work.join("provider-cold");
     std::fs::create_dir_all(&src).expect("src");
-    std::fs::write(src.join("data.bin"), payload(200_000, 8)).expect("write");
+    let contents = payload(200_000, 8);
+    std::fs::write(src.join("data.bin"), &contents).expect("write");
 
     run_bin(&["init"], &vault, None);
     run_bin(&["backup", src.to_str().expect("utf8")], &vault, None);
@@ -1421,6 +1425,21 @@ fn tier_plan_apply_and_warm_back_cli_round_trip() {
          encryption_profile = \"none\"\n\n[tiers]\nhot_days = 0\nwarm_days = 0\n",
     )
     .expect("write vault.toml");
+
+    // Two local-dir providers: a hot endpoint and a cold (archive) endpoint.
+    // `allow_archive` lets restores read the cold provider replica.
+    let providers = serde_json::json!({
+        "allow_archive": true,
+        "providers": [
+            { "id": "b2", "transport": { "local-dir": { "root": hot_root.to_string_lossy() } } },
+            { "id": "glacier-deep", "transport": { "local-dir": { "root": cold_root.to_string_lossy() } } }
+        ]
+    });
+    std::fs::write(
+        vault.join("providers.json"),
+        serde_json::to_string_pretty(&providers).expect("providers json"),
+    )
+    .expect("write providers.json");
 
     let out = run_bin(&["tier", "plan", "--json"], &vault, None);
     let plan: serde_json::Value =
@@ -1449,12 +1468,104 @@ fn tier_plan_apply_and_warm_back_cli_round_trip() {
     assert!(text.contains("tier schedule:"), "{text}");
     assert!(text.contains("projected monthly storage:"), "{text}");
 
+    // Default `tier apply` is a dry-run: projected transfer/storage costs,
+    // no transfer, no placement change, no tier state written.
     let out = run_bin(&["tier", "apply", "--json"], &vault, None);
+    let dry: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("tier apply dry-run json");
+    assert_eq!(dry["dry_run"], true, "{dry}");
+    assert_eq!(dry["applied"], 0, "{dry}");
+    assert_eq!(
+        dry["planned"].as_u64().unwrap_or(0),
+        transitions.len() as u64,
+        "{dry}"
+    );
+    assert!(dry["complete"].as_bool().unwrap_or(false), "{dry}");
+    assert_eq!(dry["failures"].as_array().map(Vec::len), Some(0), "{dry}");
+    assert!(
+        dry["projected"]["transfer_usd"].as_f64().unwrap_or(0.0) > 0.0,
+        "projected transfer cost: {dry}"
+    );
+    assert!(
+        dry["projected"]["target_storage_usd"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 0.0,
+        "projected target storage cost: {dry}"
+    );
+    assert_eq!(
+        dry["transfers"][0]["provider"].as_str(),
+        Some("glacier-deep"),
+        "{dry}"
+    );
+    assert!(
+        !vault.join("tiers.json").exists(),
+        "dry-run wrote tiers.json"
+    );
+    assert!(
+        !cold_root.exists()
+            || std::fs::read_dir(&cold_root)
+                .expect("cold root")
+                .next()
+                .is_none(),
+        "dry-run uploaded objects"
+    );
+    let out = run_bin(&["status", "--json"], &vault, None);
+    let status: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("status json");
+    assert_eq!(
+        status["tiers"]["totals"]["cold_slabs"].as_u64(),
+        Some(0),
+        "dry-run changed effective classes: {status}"
+    );
+
+    let out = run_bin(&["tier", "apply", "--dry-run"], &vault, None);
+    let text = String::from_utf8_lossy(out.stdout.as_slice());
+    assert!(text.contains("mode: dry-run"), "{text}");
+    assert!(text.contains("projected transfer:"), "{text}");
+
+    // Execute: bytes move to the cold provider, verified read-back,
+    // cold placement only, local hot copies removed.
+    let out = run_bin(&["tier", "apply", "--execute", "--json"], &vault, None);
     let applied: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
-            .expect("tier apply json");
-    let moved = applied["applied"].as_u64().unwrap_or(0);
-    assert_eq!(moved, transitions.len() as u64, "{applied}");
+            .expect("tier apply execute json");
+    assert_eq!(applied["dry_run"], false, "{applied}");
+    assert_eq!(
+        applied["applied"].as_u64().unwrap_or(0),
+        transitions.len() as u64,
+        "{applied}"
+    );
+    assert!(applied["complete"].as_bool().unwrap_or(false), "{applied}");
+    assert_eq!(
+        applied["failures"].as_array().map(Vec::len),
+        Some(0),
+        "{applied}"
+    );
+    let cold_objects: Vec<String> = std::fs::read_dir(&cold_root)
+        .expect("cold root")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(cold_objects.len(), transitions.len(), "{cold_objects:?}");
+    let hot_slab_files: Vec<String> = std::fs::read_dir(&vault)
+        .expect("vault dir")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| {
+            name.starts_with("slab-")
+                && std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+        })
+        .collect();
+    assert!(
+        hot_slab_files.is_empty(),
+        "hot copies removed after durable transfer: {hot_slab_files:?}"
+    );
+    assert!(vault.join("tiers.json").is_file(), "tier state written");
 
     // Status exposes the tier schedule and effective class totals.
     let out = run_bin(&["status", "--json"], &vault, None);
@@ -1473,15 +1584,67 @@ fn tier_plan_apply_and_warm_back_cli_round_trip() {
     let text = String::from_utf8_lossy(out.stdout.as_slice());
     assert!(text.contains("tiers:"), "{text}");
 
-    // Warm-back restores the previous class and prints the estimate.
+    // Restores are byte-identical from cold placement only.
+    let restored = work.join("restored-cold");
+    run_bin(
+        &["restore", "1", "--to", restored.to_str().expect("utf8")],
+        &vault,
+        None,
+    );
+    assert_eq!(
+        std::fs::read(restored.join("data.bin")).expect("restored"),
+        contents
+    );
+
+    // Warm-back defaults to a dry-run retrieval-cost estimate.
+    let out = run_bin(&["warm-back", "--all", "--json"], &vault, None);
+    let warm_dry: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("warm-back dry json");
+    assert_eq!(warm_dry["dry_run"], true, "{warm_dry}");
+    assert_eq!(warm_dry["restored"], 0, "{warm_dry}");
+    assert_eq!(
+        warm_dry["planned"].as_u64().unwrap_or(0),
+        transitions.len() as u64,
+        "{warm_dry}"
+    );
+    assert!(
+        warm_dry["estimated_retrieval_cost_usd"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 0.0,
+        "{warm_dry}"
+    );
+    let out = run_bin(&["status", "--json"], &vault, None);
+    let status: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("status json");
+    assert_eq!(
+        status["tiers"]["totals"]["cold_slabs"]
+            .as_u64()
+            .unwrap_or(0),
+        status["slabs"].as_u64().unwrap_or(0),
+        "warm-back dry-run changed placement: {status}"
+    );
+
+    // Warm-back execute performs the inverse fetch and prints the estimate.
     let out = run_bin(&["warm-back", "--all"], &vault, None);
     let text = String::from_utf8_lossy(out.stdout.as_slice());
     assert!(text.contains("estimated retrieval cost $"), "{text}");
-    let out = run_bin(&["warm-back", "--all", "--json"], &vault, None);
+    assert!(text.contains("planned"), "{text}");
+    let out = run_bin(&["warm-back", "--all", "--execute", "--json"], &vault, None);
     let warm: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
-            .expect("warm-back json");
-    assert_eq!(warm["restored"].as_u64(), Some(0), "already warmed back");
+            .expect("warm-back execute json");
+    assert_eq!(warm["dry_run"], false, "{warm}");
+    assert_eq!(
+        warm["restored"].as_u64().unwrap_or(0),
+        transitions.len() as u64,
+        "{warm}"
+    );
+    assert!(warm["complete"].as_bool().unwrap_or(false), "{warm}");
+    assert_eq!(warm["failures"].as_array().map(Vec::len), Some(0), "{warm}");
+    assert!(warm["estimated_retrieval_cost_usd"].as_f64().unwrap_or(0.0) > 0.0);
     let out = run_bin(&["status", "--json"], &vault, None);
     let status: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
@@ -1491,6 +1654,22 @@ fn tier_plan_apply_and_warm_back_cli_round_trip() {
         status["slabs"].as_u64(),
         "warm-back restores hot: {status}"
     );
+    assert!(
+        !cold_root.exists()
+            || std::fs::read_dir(&cold_root)
+                .expect("cold root")
+                .next()
+                .is_none(),
+        "warm-back removed remote cold copies"
+    );
+
+    // A second warm-back finds no tiered slabs.
+    let out = run_bin(&["warm-back", "--all", "--json"], &vault, None);
+    let warm: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("warm-back json");
+    assert_eq!(warm["planned"], 0, "already warmed back: {warm}");
+    assert_eq!(warm["restored"], 0, "already warmed back: {warm}");
 
     // Reversible: the plan is available again after warm-back.
     let out = run_bin(&["tier", "plan", "--json"], &vault, None);
@@ -1502,13 +1681,126 @@ fn tier_plan_apply_and_warm_back_cli_round_trip() {
         Some(transitions.len())
     );
 
-    // Warm-back requires a selection.
+    // Warm-back requires a selection; flags validate their pairing.
     let bad = Command::new(env!("CARGO_BIN_EXE_limnium"))
         .args(["warm-back"])
         .env("LIMNIUM_VAULT", &vault)
         .output()
         .expect("spawn");
     assert!(!bad.status.success(), "warm-back without selection fails");
+    let bad = Command::new(env!("CARGO_BIN_EXE_limnium"))
+        .args(["warm-back", "--all", "--keep-remote-copy"])
+        .env("LIMNIUM_VAULT", &vault)
+        .output()
+        .expect("spawn");
+    assert!(
+        !bad.status.success(),
+        "--keep-remote-copy requires --execute"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tier_apply_execute_failure_reports_transition_and_keeps_original_placement() {
+    let work = workdir("tier-fail");
+    let _guard = BinGuard(work.clone());
+    let vault = work.join("vault");
+    let src = work.join("src");
+    let hot_root = work.join("provider-hot");
+    let blocked_root = work.join("provider-cold-blocked");
+    std::fs::create_dir_all(&src).expect("src");
+    let contents = payload(120_000, 5);
+    std::fs::write(src.join("data.bin"), &contents).expect("write");
+    std::fs::write(&blocked_root, b"not a directory").expect("blocked root");
+
+    run_bin(&["init"], &vault, None);
+    run_bin(&["backup", src.to_str().expect("utf8")], &vault, None);
+    std::fs::write(
+        vault.join("vault.toml"),
+        "[vault]\nband_target_bytes = 62914560\nlocator_class = \"local\"\n\
+         encryption_profile = \"none\"\n\n[tiers]\nhot_days = 0\nwarm_days = 0\n",
+    )
+    .expect("write vault.toml");
+    let providers = serde_json::json!({
+        "allow_archive": true,
+        "providers": [
+            { "id": "b2", "transport": { "local-dir": { "root": hot_root.to_string_lossy() } } },
+            { "id": "glacier-deep", "transport": { "local-dir": { "root": blocked_root.to_string_lossy() } } }
+        ]
+    });
+    std::fs::write(
+        vault.join("providers.json"),
+        serde_json::to_string_pretty(&providers).expect("providers json"),
+    )
+    .expect("write providers.json");
+
+    let hot_before: Vec<(String, Vec<u8>)> = std::fs::read_dir(&vault)
+        .expect("vault dir")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| {
+            name.starts_with("slab-")
+                && std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+        })
+        .map(|name| {
+            let bytes = std::fs::read(vault.join(&name)).expect("hot slab");
+            (name, bytes)
+        })
+        .collect();
+    assert_ne!(hot_before.len(), 0);
+
+    let out = run_bin(&["tier", "apply", "--execute", "--json"], &vault, None);
+    let report: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("tier apply failure json");
+    assert_eq!(report["dry_run"], false, "{report}");
+    assert_eq!(report["applied"], 0, "{report}");
+    assert_eq!(report["complete"], false, "{report}");
+    let failures = report["failures"].as_array().expect("failures");
+    assert!(!failures.is_empty(), "{report}");
+    assert!(
+        failures
+            .iter()
+            .all(|failure| failure["provider"] == "glacier-deep"),
+        "{report}"
+    );
+    assert!(
+        failures.iter().all(|failure| failure["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("glacier-deep")),
+        "{report}"
+    );
+    assert!(!vault.join("tiers.json").exists());
+
+    // Original local placement and bytes remain intact.
+    for (name, bytes) in &hot_before {
+        assert_eq!(
+            std::fs::read(vault.join(name)).expect("hot slab intact"),
+            *bytes
+        );
+    }
+    let out = run_bin(&["status", "--json"], &vault, None);
+    let status: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(out.stdout.as_slice()).trim())
+            .expect("status json");
+    assert_eq!(
+        status["tiers"]["totals"]["hot_slabs"].as_u64(),
+        status["slabs"].as_u64(),
+        "failed target leaves hot placement: {status}"
+    );
+    let restored = work.join("restored");
+    run_bin(
+        &["restore", "1", "--to", restored.to_str().expect("utf8")],
+        &vault,
+        None,
+    );
+    assert_eq!(
+        std::fs::read(restored.join("data.bin")).expect("restored"),
+        contents
+    );
 }
 
 #[test]
