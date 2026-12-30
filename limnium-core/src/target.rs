@@ -1045,6 +1045,7 @@ mod tests {
                 tls_key: Some(server_key),
                 tls_client_ca: Some(client_ca),
                 require_client_cert: true,
+                tokens: BTreeMap::new(),
             },
         )
         .expect("start mTLS server");
@@ -1395,6 +1396,7 @@ mod tests {
             tls_key: None,
             tls_client_ca: None,
             require_client_cert: false,
+            tokens: BTreeMap::new(),
         };
         let mut server = Server::start(&serve_vault, "127.0.0.1:0", config).expect("start server");
         let url = server.url();

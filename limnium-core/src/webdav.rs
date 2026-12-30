@@ -54,6 +54,7 @@ use limnifs_core::vault::VaultIndex;
 
 use crate::hydrate::HydrationCache;
 use crate::locator::{LocatorRegistry, LocatorSlabSource};
+use crate::serve::TokenScope;
 use crate::vault::parse_manifest;
 
 /// URL prefix of the `WebDAV` bridge.
@@ -176,6 +177,63 @@ impl DavCatalog {
             })
             .collect()
     }
+
+    /// A catalog narrowed to a scoped token: only allowed snapshot
+    /// sequence numbers and, when a path prefix is set, only paths at or
+    /// below that prefix. Ancestor directories still resolve implicitly
+    /// from their filtered descendants.
+    fn scoped(&self, scope: &TokenScope) -> Self {
+        let prefix = scope.normalized_prefix();
+        let mut manifests = BTreeMap::new();
+        let mut seq_lookup = BTreeMap::new();
+        for (seq, name) in &self.seq_lookup {
+            if !scope.allows_snapshot(*seq) {
+                continue;
+            }
+            let Some(cached) = self.manifests.get(name) else {
+                continue;
+            };
+            let snapshot = if prefix.is_empty() {
+                Arc::clone(&cached.snapshot)
+            } else {
+                let paths = cached
+                    .snapshot
+                    .paths
+                    .iter()
+                    .filter(|(path, _)| {
+                        let display = path.to_string_lossy().replace('\\', "/");
+                        let display = display.trim_matches('/');
+                        display == prefix
+                            || display
+                                .strip_prefix(&prefix)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    })
+                    .map(|(path, entry)| (path.clone(), entry.clone()))
+                    .collect();
+                Arc::new(DavSnapshot {
+                    seq: cached.snapshot.seq,
+                    created_ms: cached.snapshot.created_ms,
+                    blob: cached.snapshot.blob.clone(),
+                    paths,
+                })
+            };
+            manifests.insert(
+                name.clone(),
+                CachedManifest {
+                    stamp: cached.stamp,
+                    snapshot,
+                },
+            );
+            seq_lookup.insert(*seq, name.clone());
+        }
+        Self {
+            manifests,
+            seq_lookup,
+            index_stamp: self.index_stamp,
+            source: self.source.clone(),
+            source_error: self.source_error.clone(),
+        }
+    }
 }
 
 /// Read-only `WebDAV` view over a Limnium vault directory.
@@ -211,6 +269,21 @@ impl WebDavBridge {
         headers: &BTreeMap<String, String>,
         body: &[u8],
     ) -> DavResponse {
+        self.handle_scoped(method, raw_path, headers, body, None)
+    }
+
+    /// Handle one `WebDAV` request narrowed to an optional token scope
+    /// (#250): out-of-scope snapshots return 403 and out-of-scope paths
+    /// are absent from the filtered catalog (404), including listings.
+    #[allow(clippy::too_many_lines)]
+    pub fn handle_scoped(
+        &self,
+        method: &str,
+        raw_path: &str,
+        headers: &BTreeMap<String, String>,
+        body: &[u8],
+        scope: Option<&TokenScope>,
+    ) -> DavResponse {
         let Some(rest) = raw_path.strip_prefix(DAV_PREFIX) else {
             return DavResponse::text(404, "Not Found", "not found");
         };
@@ -227,11 +300,20 @@ impl WebDavBridge {
             Ok(segments) => segments,
             Err(failure) => return failure,
         };
+        if let Some(scope) = scope {
+            if let Some(denied) = scope_snapshot_denied(scope, &segments) {
+                return denied;
+            }
+        }
 
-        let mut catalog = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
-        self.refresh_locked(&mut catalog);
+        let mut catalog_guard = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        self.refresh_locked(&mut catalog_guard);
+        let scoped_catalog = scope
+            .filter(|scope| scope.restricts_reads())
+            .map(|scope| catalog_guard.scoped(scope));
+        let catalog: &DavCatalog = scoped_catalog.as_ref().unwrap_or(&catalog_guard);
 
-        let Some(resolved) = resolve(&catalog, &segments) else {
+        let Some(resolved) = resolve(catalog, &segments) else {
             return DavResponse::text(404, "Not Found", "not found");
         };
         let is_collection = is_collection(&resolved);
@@ -243,14 +325,14 @@ impl WebDavBridge {
             };
             let requested = requested_props(body);
             let href = canonical_href(&segments, is_collection);
-            let Some(target) = target_info(&catalog, &resolved, &href) else {
+            let Some(target) = target_info(catalog, &resolved, &href) else {
                 return DavResponse::text(404, "Not Found", "not found");
             };
             let mut nodes = vec![target];
             if depth == Depth::One && is_collection {
-                nodes.extend(child_infos(&catalog, &resolved, &href));
+                nodes.extend(child_infos(catalog, &resolved, &href));
             }
-            drop(catalog);
+            drop(catalog_guard);
             return propfind_response(&nodes, requested.as_deref());
         }
 
@@ -268,7 +350,7 @@ impl WebDavBridge {
                 }
                 let source = catalog.source.clone();
                 let source_error = catalog.source_error.clone();
-                drop(catalog);
+                drop(catalog_guard);
                 let Some(source) = source else {
                     let message = source_error.unwrap_or_else(|| "vault index unavailable".into());
                     return DavResponse::text(
@@ -291,11 +373,11 @@ impl WebDavBridge {
             }
             other => {
                 let href = canonical_href(&segments, true);
-                let Some(target) = target_info(&catalog, &other, &href) else {
+                let Some(target) = target_info(catalog, &other, &href) else {
                     return DavResponse::text(404, "Not Found", "not found");
                 };
-                let children = child_infos(&catalog, &other, &href);
-                drop(catalog);
+                let children = child_infos(catalog, &other, &href);
+                drop(catalog_guard);
                 let html = directory_html(&target.display, &children);
                 let len = html.len();
                 DavResponse::new(
@@ -415,6 +497,41 @@ impl WebDavBridge {
 
 fn parse_seq_name(name: &str) -> Option<u64> {
     crate::snapshot_fs::parse_snapshot_manifest_seq(name)
+}
+
+/// Explicit out-of-scope snapshot sequence numbers return 403 before
+/// resolution. Path-level filtering happens through
+/// [`DavCatalog::scoped`] (out-of-scope paths are absent, 404).
+fn scope_snapshot_denied(scope: &TokenScope, segments: &[String]) -> Option<DavResponse> {
+    let denied = || {
+        Some(DavResponse::text(
+            403,
+            "Forbidden",
+            "snapshot is outside this token's scope",
+        ))
+    };
+    match segments.first().map(String::as_str) {
+        Some("snapshots") => {
+            if let Some(seq) = segments.get(1).and_then(|text| text.parse::<u64>().ok()) {
+                if !scope.allows_snapshot(seq) {
+                    return denied();
+                }
+            }
+            None
+        }
+        Some("versions") => {
+            let rest = &segments[1..];
+            if rest.len() >= 2 {
+                if let Some(seq) = rest.last().and_then(|text| text.parse::<u64>().ok()) {
+                    if !scope.allows_snapshot(seq) {
+                        return denied();
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {

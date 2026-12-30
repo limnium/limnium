@@ -66,6 +66,45 @@ line to `<vault>/serve-audit.jsonl`:
 If the audit line cannot be written the request fails (`500`) instead
 of serving unaudited bytes.
 
+## Scoped, expiring share tokens (#250)
+
+Legacy `hosts` in `<vault>/serve.json` (and `--token name=secret`) remain
+unrestricted admin tokens. For sharing, create scoped share tokens whose
+secrets are stored only as SHA-256 hashes:
+
+```sh
+limnium --vault /srv/vault serve token add --label reader-docs \
+  --snapshot 1 --path-prefix docs --expires-in-hours 24
+limnium --vault /srv/vault serve token list
+limnium --vault /srv/vault serve token revoke --label reader-docs
+```
+
+`add` prints the `lms_…` bearer secret once (`--json` includes it as
+`token`); `list` and the at-rest `serve.json` never expose it. Each
+token has a scope:
+
+- `--write` permits `PUT /slabs/<name>` and `PUT /manifests/<name>`;
+  without it the token is read-only (`403`).
+- `--snapshot N` (repeatable) restricts the token to those snapshot
+  sequence numbers; omitted means all snapshots.
+- `--path-prefix P` restricts the token to the subtree `P` inside each
+  snapshot; omitted means the whole tree.
+- `--expires-in-hours H` sets `expires_ms`; expired tokens return `403`.
+
+Enforcement applies to the browser portal API (`/ui/api/*`: snapshot
+list, tree, search, versions, text, file and archive downloads are
+filtered to the scope; out-of-scope paths/snapshots return `403`), the
+WebDAV bridge (`/dav/*`: out-of-scope snapshots return `403`, paths are
+absent from files and listings, `/latest` and `/versions` use the
+scoped view), and `/catalog` (filtered to allowed manifest sequences).
+Scoped tokens with snapshot or path restrictions are refused on raw
+vault protocol routes (`/index`, `/locate`, `/slabs/*`, `/manifests/*`).
+Revocation and expiry take effect immediately without restarting the
+server: token records are reloaded from `serve.json` per request.
+Audit log entries use the token label as `host`. The same management is
+available over daemon IPC via `Request::ServeTokens` and
+`Request::ServeTokenUpdate`.
+
 ## Accessibility and mobile
 
 The embedded SPA uses semantic landmarks, a skip link, visible

@@ -573,6 +573,22 @@ pub enum Request {
         #[serde(default)]
         kind: Option<String>,
     },
+    /// List scoped share token metadata (#250); never secrets or hashes.
+    ServeTokens,
+    /// Create (`add`) or revoke (`revoke`) a scoped share token (#250).
+    ServeTokenUpdate {
+        /// `add` or `revoke`.
+        action: String,
+        label: String,
+        #[serde(default)]
+        write: bool,
+        #[serde(default)]
+        snapshots: Vec<u64>,
+        #[serde(default)]
+        path_prefix: Option<String>,
+        #[serde(default)]
+        expires_ms: Option<u64>,
+    },
     /// Resolved declarative policy view (#114): source, sections,
     /// what-if projection, guardrail status, and maintenance state. All
     /// fields are serde-defaulted for forward/backward compatibility.

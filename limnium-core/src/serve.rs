@@ -135,6 +135,152 @@ pub struct ServeConfig {
     /// client CA.
     #[serde(default)]
     pub require_client_cert: bool,
+    /// Scoped, optionally expiring share tokens keyed by label (#250).
+    /// Secrets are stored only as SHA-256 hashes; legacy `hosts` remain
+    /// unrestricted admin tokens.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tokens: BTreeMap<String, ServeToken>,
+}
+
+/// Capability scope for a scoped share token (#250).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenScope {
+    /// Allow write routes (`PUT /slabs/<name>`, `PUT /manifests/<name>`).
+    #[serde(default)]
+    pub write: bool,
+    /// Allowed snapshot sequence numbers (empty = all snapshots).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshots: Vec<u64>,
+    /// Snapshot-relative path prefix (empty = whole tree).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path_prefix: String,
+}
+
+impl TokenScope {
+    /// Unrestricted read-write scope (legacy admin hosts).
+    #[must_use]
+    pub fn unrestricted() -> Self {
+        Self {
+            write: true,
+            ..Self::default()
+        }
+    }
+
+    /// Normalized path prefix without leading/trailing slashes.
+    #[must_use]
+    pub fn normalized_prefix(&self) -> String {
+        self.path_prefix
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_string()
+    }
+
+    /// Whether this scope restricts anything beyond what a token label shows.
+    #[must_use]
+    pub fn restricts_reads(&self) -> bool {
+        !self.snapshots.is_empty() || !self.normalized_prefix().is_empty()
+    }
+
+    /// Whether a snapshot sequence number is inside this scope.
+    #[must_use]
+    pub fn allows_snapshot(&self, seq: u64) -> bool {
+        self.snapshots.is_empty() || self.snapshots.contains(&seq)
+    }
+
+    /// Whether a snapshot-relative path is inside this scope.
+    #[must_use]
+    pub fn allows_path(&self, path: &str) -> bool {
+        let prefix = self.normalized_prefix();
+        if prefix.is_empty() {
+            return true;
+        }
+        let path = path.replace('\\', "/");
+        let path = path.trim_matches('/');
+        if path.split('/').any(|part| part == "..") {
+            return false;
+        }
+        path == prefix
+            || path
+                .strip_prefix(&prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+/// A scoped, optionally expiring bearer token record stored in
+/// `serve.json`. Only the SHA-256 hash of the secret is persisted.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServeToken {
+    pub label: String,
+    /// `sha256:<lowercase hex>` of the bearer secret.
+    pub token_hash: String,
+    #[serde(default)]
+    pub scope: TokenScope,
+    /// Unix milliseconds after which the token is refused (`None` = never).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<u64>,
+    #[serde(default)]
+    pub created_ms: u64,
+}
+
+/// Public token metadata for `serve token list` (never the secret or hash).
+#[derive(Clone, Debug, Serialize)]
+pub struct TokenListing {
+    pub label: String,
+    pub write: bool,
+    pub snapshots: Vec<u64>,
+    pub path_prefix: String,
+    pub expires_ms: Option<u64>,
+    pub created_ms: u64,
+    pub expired: bool,
+}
+
+/// Authenticated principal for one request.
+#[derive(Clone, Debug)]
+pub struct AuthPrincipal {
+    /// Stats bucket key (`<host>` or `share:<label>`).
+    pub host: String,
+    /// Audit-log label (host name or share label; never the secret).
+    pub label: String,
+    /// True for scoped share tokens (legacy hosts are unrestricted).
+    pub scoped: bool,
+    pub scope: TokenScope,
+}
+
+impl AuthPrincipal {
+    /// Whether write routes are permitted.
+    #[must_use]
+    pub fn can_write(&self) -> bool {
+        !self.scoped || self.scope.write
+    }
+
+    /// Whether raw vault protocol reads (slabs/manifests/index/locate)
+    /// are permitted; scoped tokens with snapshot or path restrictions
+    /// use the scoped portal/WebDAV routes instead.
+    #[must_use]
+    pub fn can_read_raw(&self) -> bool {
+        !self.scoped || !self.scope.restricts_reads()
+    }
+}
+
+/// Outcome of bearer-token authentication.
+#[derive(Clone, Debug)]
+pub enum TokenAuthError {
+    Unauthorized,
+    Expired,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn hash_token_secret(secret: &str) -> String {
+    format!("sha256:{}", sha256_hex(secret.as_bytes()))
 }
 
 /// One client host: bearer token plus optional byte quota.
@@ -217,6 +363,148 @@ impl ServeConfig {
     #[must_use]
     pub fn quota_for(&self, host: &str) -> Option<u64> {
         self.hosts.get(host).and_then(|h| h.quota_bytes)
+    }
+
+    /// Authenticate a bearer token against legacy hosts and scoped
+    /// share tokens. Legacy hosts stay unrestricted; share tokens are
+    /// compared by SHA-256 hash in constant time and checked for expiry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenAuthError::Expired`] for an expired share token
+    /// and [`TokenAuthError::Unauthorized`] for an unknown/empty token.
+    pub fn resolve_token(
+        &self,
+        token: &str,
+        now: u64,
+    ) -> std::result::Result<AuthPrincipal, TokenAuthError> {
+        if token.is_empty() {
+            return Err(TokenAuthError::Unauthorized);
+        }
+        let candidate = token.as_bytes();
+        let mut matched_host: Option<&String> = None;
+        for (name, host) in &self.hosts {
+            if constant_time_eq(host.token.as_bytes(), candidate) && matched_host.is_none() {
+                matched_host = Some(name);
+            }
+        }
+        let candidate_hash = hash_token_secret(token);
+        let hash_bytes = candidate_hash.as_bytes();
+        let mut matched_share: Option<(&String, &ServeToken, bool)> = None;
+        for (label, record) in &self.tokens {
+            if constant_time_eq(record.token_hash.as_bytes(), hash_bytes) && matched_share.is_none()
+            {
+                let expired = record.expires_ms.is_some_and(|expiry| now >= expiry);
+                matched_share = Some((label, record, expired));
+            }
+        }
+        if let Some((label, record, expired)) = matched_share {
+            if expired {
+                return Err(TokenAuthError::Expired);
+            }
+            return Ok(AuthPrincipal {
+                host: format!("share:{label}"),
+                label: label.clone(),
+                scoped: true,
+                scope: record.scope.clone(),
+            });
+        }
+        if let Some(name) = matched_host {
+            return Ok(AuthPrincipal {
+                host: name.clone(),
+                label: name.clone(),
+                scoped: false,
+                scope: TokenScope::unrestricted(),
+            });
+        }
+        Err(TokenAuthError::Unauthorized)
+    }
+
+    /// Create a scoped share token. Returns the bearer secret once;
+    /// only its SHA-256 hash is stored in `serve.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid/duplicate label, an expiry in
+    /// the past, a `..` path prefix, or CSRNG failure.
+    pub fn add_token(
+        &mut self,
+        label: &str,
+        mut scope: TokenScope,
+        expires_ms: Option<u64>,
+        now: u64,
+    ) -> Result<String> {
+        let label = label.trim();
+        if label.is_empty()
+            || label.len() > 64
+            || !label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(VaultError::Corrupt(
+                "token label must be 1-64 characters of [A-Za-z0-9._-]".to_string(),
+            ));
+        }
+        if self.tokens.contains_key(label) || self.hosts.contains_key(label) {
+            return Err(VaultError::Corrupt(format!(
+                "token label `{label}` already exists"
+            )));
+        }
+        if let Some(expiry) = expires_ms {
+            if expiry <= now {
+                return Err(VaultError::Corrupt(
+                    "token expiry must be in the future".to_string(),
+                ));
+            }
+        }
+        scope.snapshots.sort_unstable();
+        scope.snapshots.dedup();
+        let prefix = scope.normalized_prefix();
+        if prefix.split('/').any(|part| part == "..") {
+            return Err(VaultError::Corrupt(
+                "token path prefix must not contain `..`".to_string(),
+            ));
+        }
+        scope.path_prefix = prefix;
+        let mut raw = [0u8; 32];
+        getrandom::getrandom(&mut raw).map_err(|e| VaultError::Corrupt(format!("csprng: {e}")))?;
+        let mut secret = String::from("lms_");
+        for byte in raw {
+            let _ = write!(secret, "{byte:02x}");
+        }
+        let record = ServeToken {
+            label: label.to_string(),
+            token_hash: hash_token_secret(&secret),
+            scope,
+            expires_ms,
+            created_ms: now,
+        };
+        self.tokens.insert(label.to_string(), record);
+        Ok(secret)
+    }
+
+    /// Remove a scoped share token by label. Returns true when one was
+    /// removed.
+    pub fn revoke_token(&mut self, label: &str) -> bool {
+        self.tokens.remove(label).is_some()
+    }
+
+    /// Public metadata for every scoped share token (never secrets or
+    /// hashes), sorted by label.
+    #[must_use]
+    pub fn token_listing(&self, now: u64) -> Vec<TokenListing> {
+        self.tokens
+            .values()
+            .map(|record| TokenListing {
+                label: record.label.clone(),
+                write: record.scope.write,
+                snapshots: record.scope.snapshots.clone(),
+                path_prefix: record.scope.normalized_prefix(),
+                expires_ms: record.expires_ms,
+                created_ms: record.created_ms,
+                expired: record.expires_ms.is_some_and(|expiry| now >= expiry),
+            })
+            .collect()
     }
 
     /// Whether in-process TLS is configured (`tls_cert`/`tls_key`).
@@ -1273,14 +1561,27 @@ fn process(req: &ParsedRequest, ctx: &Arc<ServerCtx>) -> Response {
         );
     }
     let is_dav = req.path == "/dav" || req.path.starts_with("/dav/");
-    let host = if is_dav && ctx.config.webdav && ctx.config.hosts.is_empty() {
+    let live_config = live_config(ctx);
+    let auth = if is_dav
+        && live_config.webdav
+        && live_config.hosts.is_empty()
+        && live_config.tokens.is_empty()
+    {
         // Anonymous read-only WebDAV mode (the CLI enforces a loopback
         // bind for it; write routes are never reachable anonymously).
-        "anonymous".to_string()
+        AuthPrincipal {
+            host: "anonymous".to_string(),
+            label: "anonymous".to_string(),
+            scoped: false,
+            scope: TokenScope::unrestricted(),
+        }
     } else {
-        match authenticate(req, &ctx.config) {
-            Some(host) => host,
-            None => {
+        match authenticate(req, &live_config, now_ms()) {
+            Ok(auth) => auth,
+            Err(TokenAuthError::Expired) => {
+                return Response::text(403, "Forbidden", "token expired");
+            }
+            Err(TokenAuthError::Unauthorized) => {
                 return Response::text(401, "Unauthorized", "authentication required")
                     .header("WWW-Authenticate", "Bearer realm=\"limnium\"")
                     .header("WWW-Authenticate", "Basic realm=\"limnium\"");
@@ -1294,29 +1595,33 @@ fn process(req: &ParsedRequest, ctx: &Arc<ServerCtx>) -> Response {
             Response::text(405, "Method Not Allowed", "the browser portal is read-only")
                 .header("Allow", "GET")
         } else {
+            let scope = auth.scoped.then_some(&auth.scope);
             ui_to_response(crate::serve_ui::handle_api(
                 &req.path,
                 &req.query,
-                &host,
+                &auth.label,
                 &ctx.vault_dir,
+                scope,
             ))
         };
-        record_request(ctx, &host, &resp);
+        record_request(ctx, &auth.host, &resp);
         return resp;
     }
     if is_dav {
         let resp = match &ctx.webdav {
             Some(bridge) => {
-                let dav = bridge.handle(&req.method, &req.path, &req.headers, &req.body);
+                let scope = auth.scoped.then_some(&auth.scope);
+                let dav =
+                    bridge.handle_scoped(&req.method, &req.path, &req.headers, &req.body, scope);
                 dav_to_response(dav)
             }
             None => Response::text(404, "Not Found", "no such endpoint"),
         };
-        record_request(ctx, &host, &resp);
+        record_request(ctx, &auth.host, &resp);
         return resp;
     }
-    let resp = route(req, ctx, &host);
-    record_request(ctx, &host, &resp);
+    let resp = route(req, ctx, &auth);
+    record_request(ctx, &auth.host, &resp);
     resp
 }
 
@@ -1340,21 +1645,46 @@ fn dav_to_response(dav: DavResponse) -> Response {
     }
 }
 
-fn authenticate(req: &ParsedRequest, config: &ServeConfig) -> Option<String> {
-    let header = req.headers.get("authorization")?;
-    let (scheme, value) = header.trim().split_once(' ')?;
+/// The effective auth config for one request: the startup config with
+/// `tokens` refreshed from `<vault>/serve.json` when that file exists,
+/// so `serve token add|revoke` takes effect without a restart (#250).
+fn live_config(ctx: &ServerCtx) -> ServeConfig {
+    let path = ctx.vault_dir.join(SERVE_CONFIG_FILE);
+    if path.exists() {
+        if let Ok(disk) = ServeConfig::load_file(&path) {
+            let mut merged = ctx.config.clone();
+            merged.tokens = disk.tokens;
+            return merged;
+        }
+    }
+    ctx.config.clone()
+}
+
+fn authenticate(
+    req: &ParsedRequest,
+    config: &ServeConfig,
+    now: u64,
+) -> std::result::Result<AuthPrincipal, TokenAuthError> {
+    let header = req
+        .headers
+        .get("authorization")
+        .ok_or(TokenAuthError::Unauthorized)?;
+    let (scheme, value) = header
+        .trim()
+        .split_once(' ')
+        .ok_or(TokenAuthError::Unauthorized)?;
     if scheme.eq_ignore_ascii_case("bearer") {
-        return config.host_for_token(value.trim());
+        return config.resolve_token(value.trim(), now);
     }
     if scheme.eq_ignore_ascii_case("basic") {
         // WebDAV clients (Finder, curl --user) send Basic auth: the
         // password is a configured host token, the user name is free.
-        let decoded = decode_base64(value.trim())?;
-        let text = String::from_utf8(decoded).ok()?;
-        let (_, password) = text.split_once(':')?;
-        return config.host_for_token(password);
+        let decoded = decode_base64(value.trim()).ok_or(TokenAuthError::Unauthorized)?;
+        let text = String::from_utf8(decoded).map_err(|_| TokenAuthError::Unauthorized)?;
+        let (_, password) = text.split_once(':').ok_or(TokenAuthError::Unauthorized)?;
+        return config.resolve_token(password, now);
     }
-    None
+    Err(TokenAuthError::Unauthorized)
 }
 
 fn decode_base64(text: &str) -> Option<Vec<u8>> {
@@ -1422,7 +1752,7 @@ fn record_request(ctx: &ServerCtx, host: &str, resp: &Response) {
     let _ = persist_stats(&ctx.vault_dir, &state.stats);
 }
 
-fn route(req: &ParsedRequest, ctx: &Arc<ServerCtx>, host: &str) -> Response {
+fn route(req: &ParsedRequest, ctx: &Arc<ServerCtx>, auth: &AuthPrincipal) -> Response {
     if req.method == "DELETE" {
         return Response::text(
             405,
@@ -1438,36 +1768,67 @@ fn route(req: &ParsedRequest, ctx: &Arc<ServerCtx>, host: &str) -> Response {
         trimmed.split('/').collect()
     };
     match (req.method.as_str(), parts.as_slice()) {
-        ("GET", ["catalog"]) => catalog_response(ctx),
-        ("GET", ["index"]) => index_response(ctx),
-        ("GET", ["locate"]) => {
-            let drops: Vec<String> = req
-                .query
-                .iter()
-                .filter(|(k, _)| k == "drop")
-                .map(|(_, v)| v.clone())
-                .collect();
-            locate_response(ctx, &drops)
+        ("GET", ["catalog"]) => catalog_response(ctx, auth),
+        ("GET", ["index"]) | ("GET" | "POST", ["locate"]) => {
+            if !auth.can_read_raw() {
+                return Response::text(
+                    403,
+                    "Forbidden",
+                    "scoped token may not access raw vault protocol routes",
+                );
+            }
+            if parts[0] == "index" {
+                index_response(ctx)
+            } else if req.method == "GET" {
+                let drops: Vec<String> = req
+                    .query
+                    .iter()
+                    .filter(|(k, _)| k == "drop")
+                    .map(|(_, v)| v.clone())
+                    .collect();
+                locate_response(ctx, &drops)
+            } else {
+                match parse_locate_request(&req.body) {
+                    Ok(drops) => locate_response(ctx, &drops),
+                    Err(e) => {
+                        Response::text(400, "Bad Request", format!("invalid locate request: {e}"))
+                    }
+                }
+            }
         }
-        ("POST", ["locate"]) => match parse_locate_request(&req.body) {
-            Ok(drops) => locate_response(ctx, &drops),
-            Err(e) => Response::text(400, "Bad Request", format!("invalid locate request: {e}")),
-        },
         ("GET", ["slabs", name]) => {
+            if !auth.can_read_raw() {
+                return Response::text(403, "Forbidden", "scoped token may not fetch raw slabs");
+            }
             if !is_safe_name(name) || is_reserved_name(name) {
                 return Response::text(404, "Not Found", "not found");
             }
             serve_static_file(&ctx.vault_dir.join(name), &req.headers)
         }
         ("GET", ["manifests", name]) => {
+            if !auth.can_read_raw() {
+                return Response::text(
+                    403,
+                    "Forbidden",
+                    "scoped token may not fetch raw manifests",
+                );
+            }
             if !is_safe_name(name) {
                 return Response::text(404, "Not Found", "not found");
             }
             serve_static_file(&ctx.manifests_dir.join(name), &req.headers)
         }
-        ("PUT", ["slabs", name]) => put_object(ctx, host, ObjectKind::Slab, name, &req.body),
+        ("PUT", ["slabs", name]) => {
+            if !auth.can_write() {
+                return Response::text(403, "Forbidden", "token is read-only");
+            }
+            put_object(ctx, &auth.host, ObjectKind::Slab, name, &req.body)
+        }
         ("PUT", ["manifests", name]) => {
-            put_object(ctx, host, ObjectKind::Manifest, name, &req.body)
+            if !auth.can_write() {
+                return Response::text(403, "Forbidden", "token is read-only");
+            }
+            put_object(ctx, &auth.host, ObjectKind::Manifest, name, &req.body)
         }
         (_, ["slabs" | "manifests", ..]) => {
             Response::text(405, "Method Not Allowed", "method not allowed")
@@ -1504,16 +1865,22 @@ fn is_reserved_name(name: &str) -> bool {
         || name.starts_with("vault.")
 }
 
-fn catalog_response(ctx: &ServerCtx) -> Response {
+fn catalog_response(ctx: &ServerCtx, auth: &AuthPrincipal) -> Response {
     match read_catalog_entries(&ctx.manifests_dir) {
-        Ok(manifests) => Response::json(
-            200,
-            "OK",
-            &CatalogReply {
-                version: 1,
-                manifests,
-            },
-        ),
+        Ok(mut manifests) => {
+            if auth.scoped && !auth.scope.snapshots.is_empty() {
+                manifests
+                    .retain(|entry| entry.seq.is_some_and(|seq| auth.scope.allows_snapshot(seq)));
+            }
+            Response::json(
+                200,
+                "OK",
+                &CatalogReply {
+                    version: 1,
+                    manifests,
+                },
+            )
+        }
         Err(e) => Response::text(500, "Internal Server Error", format!("catalog: {e}")),
     }
 }
@@ -2053,12 +2420,20 @@ mod tests {
     fn bearer_auth_accepts_only_exact_bearer_tokens() {
         let config = auth_config();
         assert_eq!(
-            authenticate(&request_with_auth(Some("Bearer tok-laptop")), &config).as_deref(),
-            Some("laptop")
+            authenticate(&request_with_auth(Some("Bearer tok-laptop")), &config, 0)
+                .expect("auth")
+                .host,
+            "laptop"
         );
         assert_eq!(
-            authenticate(&request_with_auth(Some("bEaReR   tok-laptop  ")), &config).as_deref(),
-            Some("laptop"),
+            authenticate(
+                &request_with_auth(Some("bEaReR   tok-laptop  ")),
+                &config,
+                0
+            )
+            .expect("auth")
+            .host,
+            "laptop",
             "scheme is case-insensitive and surrounding whitespace is trimmed"
         );
         // Rejections: missing header, other schemes, empty/missing
@@ -2075,9 +2450,8 @@ mod tests {
             Some("Bearer  "),
             Some("tok-laptop"),
         ] {
-            assert_eq!(
-                authenticate(&request_with_auth(header), &config),
-                None,
+            assert!(
+                authenticate(&request_with_auth(header), &config, 0).is_err(),
                 "header {header:?} must not authenticate"
             );
         }
@@ -2090,6 +2464,126 @@ mod tests {
         );
         assert!(config.host_for_token("tok-").is_none());
         assert!(config.host_for_token("tok-laptop ").is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn scoped_tokens_hash_secrets_expire_revoke_and_enforce_scope() {
+        let mut config = auth_config();
+        let secret = config
+            .add_token(
+                "reader",
+                TokenScope {
+                    write: false,
+                    snapshots: vec![2, 1, 1],
+                    path_prefix: "/docs/".to_string(),
+                },
+                None,
+                1_000,
+            )
+            .expect("add token");
+        assert!(secret.starts_with("lms_"), "{secret}");
+        let record = config.tokens.get("reader").expect("record");
+        assert_eq!(record.scope.snapshots, vec![1, 2]);
+        assert_eq!(record.scope.path_prefix, "docs");
+        assert!(record.token_hash.starts_with("sha256:"));
+        assert!(!record.token_hash.contains(&secret));
+        assert!(!serde_json::to_string(&config)
+            .expect("json")
+            .contains(&secret));
+
+        let auth = config.resolve_token(&secret, 2_000).expect("resolve");
+        assert!(auth.scoped);
+        assert_eq!(auth.label, "reader");
+        assert_eq!(auth.host, "share:reader");
+        assert!(!auth.can_write());
+        assert!(!auth.can_read_raw());
+        assert!(auth.scope.allows_snapshot(1));
+        assert!(auth.scope.allows_snapshot(2));
+        assert!(!auth.scope.allows_snapshot(3));
+        assert!(auth.scope.allows_path("docs/notes.txt"));
+        assert!(auth.scope.allows_path("docs"));
+        assert!(auth.scope.allows_path("/docs/sub/file"));
+        assert!(!auth.scope.allows_path("docs2/notes.txt"));
+        assert!(!auth.scope.allows_path("secret.txt"));
+        assert!(!auth.scope.allows_path("../docs/notes.txt"));
+
+        // Legacy host tokens remain unrestricted.
+        let legacy = config.resolve_token("tok-laptop", 2_000).expect("legacy");
+        assert!(!legacy.scoped);
+        assert_eq!(legacy.host, "laptop");
+        assert!(legacy.can_write());
+        assert!(legacy.can_read_raw());
+
+        // Expiry is enforced at the exact millisecond.
+        let expiring = config
+            .add_token(
+                "temp",
+                TokenScope {
+                    write: true,
+                    ..TokenScope::default()
+                },
+                Some(5_000),
+                1_000,
+            )
+            .expect("add expiring");
+        assert!(config.resolve_token(&expiring, 4_999).is_ok());
+        assert!(matches!(
+            config.resolve_token(&expiring, 5_000),
+            Err(TokenAuthError::Expired)
+        ));
+        assert!(config
+            .resolve_token(
+                "lms_0000000000000000000000000000000000000000000000000000000000000000",
+                2_000
+            )
+            .is_err());
+
+        // Listing never exposes secrets or hashes.
+        let listing = config.token_listing(5_000);
+        assert_eq!(listing.len(), 2);
+        let listing_json = serde_json::to_string(&listing).expect("listing json");
+        assert!(!listing_json.contains(&secret));
+        assert!(!listing_json.contains(&expiring));
+        assert!(!listing_json.contains("sha256:"));
+        let temp = listing
+            .iter()
+            .find(|token| token.label == "temp")
+            .expect("temp listed");
+        assert!(temp.expired);
+        assert!(temp.write);
+        assert_eq!(temp.snapshots, Vec::<u64>::new());
+
+        // Revocation removes the record immediately.
+        assert!(config.revoke_token("reader"));
+        assert!(!config.revoke_token("reader"));
+        assert!(matches!(
+            config.resolve_token(&secret, 2_000),
+            Err(TokenAuthError::Unauthorized)
+        ));
+
+        // Invalid labels, duplicate labels, past expiries, and `..`
+        // prefixes are rejected.
+        assert!(config
+            .add_token("bad label", TokenScope::default(), None, 1_000)
+            .is_err());
+        assert!(config
+            .add_token("temp", TokenScope::default(), None, 1_000)
+            .is_err());
+        assert!(config
+            .add_token("past", TokenScope::default(), Some(1_000), 1_000)
+            .is_err());
+        assert!(config
+            .add_token(
+                "dots",
+                TokenScope {
+                    path_prefix: "docs/../secret".to_string(),
+                    ..TokenScope::default()
+                },
+                None,
+                1_000
+            )
+            .is_err());
     }
 
     #[test]
