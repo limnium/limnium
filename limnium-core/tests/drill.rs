@@ -99,6 +99,17 @@ fn drill_restores_samples_verifies_and_cleans_scratch() {
     assert!(report.bytes_verified > 0);
     assert_eq!(report.drops_verified, report.drops_total);
     assert!(report.drops_total > 0);
+    assert!(
+        report.erofs_verification.verified,
+        "EROFS export must self-verify: {report:?}"
+    );
+    assert!(report.erofs_verification.error.is_none(), "{report:?}");
+    assert!(report.erofs_verification.entries >= 3, "{report:?}");
+    assert_eq!(
+        report.erofs_verification.sha256.as_deref().map(str::len),
+        Some(64),
+        "{report:?}"
+    );
     assert!(report.scratch_cleaned);
     assert!(report.scratch_path.is_none());
     assert!(report.error.is_none());
@@ -151,6 +162,10 @@ fn drill_restores_samples_verifies_and_cleans_scratch() {
         "same seed selects the same files"
     );
     assert!(a.passed && b.passed, "{a:?} {b:?}");
+    assert_eq!(
+        a.erofs_verification.sha256, b.erofs_verification.sha256,
+        "EROFS export checksum must be deterministic"
+    );
 
     // Drill never mutates vault state or the source tree.
     let after_snapshots: Vec<u64> = vault.snapshots().iter().map(|s| s.seq).collect();
@@ -176,6 +191,17 @@ fn drill_restores_samples_verifies_and_cleans_scratch() {
     assert!(json["rto_ms"].is_u64(), "{json}");
     assert!(json["files"].is_array(), "{json}");
     assert!(json["scratch_cleaned"].is_boolean(), "{json}");
+    assert_eq!(json["erofs_verification"]["verified"], true, "{json}");
+    assert_eq!(json["erofs_verified"], true, "{json}");
+    assert_eq!(
+        json["erofs_verification"]["sha256"].as_str().map(str::len),
+        Some(64),
+        "{json}"
+    );
+    assert!(
+        json["erofs_verification"]["bytes"].as_u64().unwrap_or(0) > 0,
+        "{json}"
+    );
 
     let _ = std::fs::remove_dir_all(&work);
 }
@@ -270,9 +296,62 @@ fn drill_detects_corrupted_and_missing_slabs() {
     );
     assert!(missing.scratch_cleaned);
     assert!(
+        !missing.erofs_verification.verified,
+        "EROFS self-verification must also fail on the missing slab: {missing:?}"
+    );
+    assert!(missing.erofs_verification.error.is_some(), "{missing:?}");
+    assert!(
         scratch_entries(&scratch_parent).is_empty(),
         "expected empty"
     );
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[cfg(unix)]
+#[test]
+fn drill_erofs_verification_covers_nested_symlinks_and_hardlinks() {
+    let work = workdir("erofs-links");
+    let vault_dir = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(src.join("nested/deep")).expect("tree");
+    std::fs::write(src.join("nested/deep/file.bin"), noise(24_000, 21)).expect("file");
+    std::os::unix::fs::symlink("deep/file.bin", src.join("nested/link.bin")).expect("symlink");
+    std::fs::hard_link(
+        src.join("nested/deep/file.bin"),
+        src.join("nested/hard.bin"),
+    )
+    .expect("hardlink");
+
+    let mut vault = Vault::open(&vault_dir).expect("open");
+    vault
+        .snapshot(&src, "links", &SnapshotOptions::default())
+        .expect("snapshot");
+    let scratch_parent = work.join("scratch");
+    let options = DrillOptions {
+        seq: Some(1),
+        seed: 3,
+        sample_count: 10,
+        scratch_parent: Some(scratch_parent),
+        ..DrillOptions::default()
+    };
+    let first = run_drill(&mut vault, &options).expect("drill");
+    assert!(first.passed, "{first:?}");
+    let erofs = &first.erofs_verification;
+    assert!(erofs.verified, "{erofs:?}");
+    assert!(erofs.error.is_none(), "{erofs:?}");
+    assert_eq!(erofs.entries, 6, "{erofs:?}");
+    assert_eq!(erofs.inodes, 5, "the hard link shares one inode: {erofs:?}");
+    assert_eq!(erofs.sha256.as_deref().map(str::len), Some(64));
+    let json = serde_json::to_value(&first).expect("serialize report");
+    assert_eq!(json["erofs_verification"]["verified"], true, "{json}");
+    assert_eq!(json["erofs_verified"], true, "{json}");
+    assert_eq!(json["erofs_verification"]["entries"], 6, "{json}");
+
+    // Re-running the drill produces the same EROFS image checksum.
+    let second = run_drill(&mut vault, &options).expect("drill again");
+    assert!(second.passed, "{second:?}");
+    assert_eq!(second.erofs_verification.sha256, erofs.sha256);
 
     let _ = std::fs::remove_dir_all(&work);
 }

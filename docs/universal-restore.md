@@ -117,6 +117,25 @@ The JSON report includes `virtual_size`, `partition_offset`,
 `file_size`, `sha256`, `projected_cost`, and (with `--initramfs-to`)
 `initramfs`, `initramfs_sha256`, `busybox`.
 
+### EROFS self-verification
+
+Before the QCOW2/VHDX container is written, the export reads back the
+staged EROFS image and runs the engine's `verify_erofs` against the
+snapshot's metadata blob and slab store: superblock magic and CRC32-C,
+extended inodes, directory blocks, data-block bounds, and every entry's
+path, mode/uid/gid/mtime/nlink/size, BLAKE3 content, symlink target,
+device number, and hard-link NID bijection. A malformed, truncated, or
+mismatched image fails the export, and no target is renamed into place.
+The report carries the result as `erofs_verification`: `verified`,
+`entries`, `inodes`, `blocks`, `bytes`, and the deterministic `sha256`
+of the EROFS image (with a top-level `erofs_verified` boolean mirror).
+
+`limnium drill` performs the same self-verification on every run: it
+writes the snapshot tree to an EROFS image, runs `verify_erofs`, records
+the EROFS checksum, and marks the drill failed on any mismatch
+(`erofs_verification` in `limnium drill --json`). EROFS export tests
+also run `fsck.erofs` on the image when the tool is installed.
+
 ### Booting
 
 The image contains no kernel or bootloader (file-level payload only).

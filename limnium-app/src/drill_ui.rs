@@ -564,6 +564,8 @@ mod tests {
             bytes_verified: 8192,
             drops_total: 4,
             drops_verified: if passed { 4 } else { 3 },
+            erofs_verification: limnium_core::vm_export::ErofsVerificationReport::default(),
+            erofs_verified: false,
             passed,
             files: vec![
                 file("docs/thesis.ch", true),

@@ -150,6 +150,68 @@ fn exports_deterministic_qcow2_and_vhdx_images() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn nested_symlink_hardlink_export_passes_erofs_self_verification() {
+    let work = workdir("links");
+    let _guard = Guard(work.clone());
+    let source = work.join("src");
+    std::fs::create_dir_all(source.join("docs")).expect("docs dir");
+    std::fs::create_dir_all(source.join("data")).expect("data dir");
+    std::fs::create_dir_all(source.join("nested/deep")).expect("nested dirs");
+    std::fs::write(
+        source.join("docs/hello.txt"),
+        b"hello from limnium snapshot\n",
+    )
+    .expect("hello");
+    std::fs::write(source.join("nested/deep/note.txt"), b"nested note\n").expect("note");
+    std::fs::write(source.join("data/blob.bin"), vec![0x5Au8; 96 * 1024]).expect("blob");
+    std::os::unix::fs::symlink("docs/hello.txt", source.join("link.txt")).expect("symlink");
+    std::fs::hard_link(source.join("data/blob.bin"), source.join("data/hard.bin"))
+        .expect("hardlink");
+    let mut vault = Vault::open(&work.join("vault")).expect("open vault");
+    vault
+        .snapshot(&source, "links", &SnapshotOptions::default())
+        .expect("snapshot");
+
+    let first = work.join("first.qcow2");
+    let second = work.join("second.qcow2");
+    let options = VmExportOptions {
+        format: VmImageFormat::Qcow2,
+        initramfs: None,
+        busybox: None,
+        overwrite: false,
+    };
+    let report = export_vm_image(&mut vault, 1, &first, &options).expect("export");
+    let verification = &report.erofs_verification;
+    assert!(verification.verified, "{verification:?}");
+    assert!(verification.error.is_none(), "{verification:?}");
+    assert_eq!(verification.bytes, report.erofs_bytes);
+    assert_eq!(verification.sha256.as_deref().map(str::len), Some(64));
+    assert_eq!(verification.entries, 10, "{verification:?}");
+    assert_eq!(verification.inodes, 9, "{verification:?}");
+    assert!(
+        verification.entries > verification.inodes,
+        "the hard link must share its inode: {verification:?}"
+    );
+    let json = serde_json::to_value(&report).expect("serialize report");
+    assert_eq!(json["erofs_verification"]["verified"], true, "{json}");
+    assert_eq!(json["erofs_verified"], true, "{json}");
+    assert_eq!(
+        json["erofs_verification"]["sha256"].as_str().map(str::len),
+        Some(64),
+        "{json}"
+    );
+
+    // Determinism: same snapshot + format => identical EROFS bytes.
+    let again = export_vm_image(&mut vault, 1, &second, &options).expect("export again");
+    assert_eq!(again.sha256, report.sha256);
+    assert_eq!(
+        again.erofs_verification.sha256, verification.sha256,
+        "EROFS checksum must be deterministic"
+    );
+}
+
 #[test]
 fn missing_initramfs_busybox_fails_cleanly() {
     let work = workdir("initramfs");
