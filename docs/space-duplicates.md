@@ -660,8 +660,11 @@ below). Configuration, privacy scope, cost reporting and gaps live in
   committed by all hosts.
 - **Chunking caveat (honest scope):** matching a live file to a vault
   drop list relies on identical content-defined chunk boundaries. Pass
-  the same `--chunk-kb` used for `backup` (defaults match: 256 KiB
-  average), and avoid snapshot profiles whose whole-file/segmented
+  the same `--chunk-kb` used for `backup` (a profile's own chunker
+  applies when `--chunk-kb` is omitted: 64 KiB average for the
+  `balanced` active-tier default, 128 KiB for the `archive`/`max-ratio`
+  ratio tier, 256 KiB for `max-speed` and the live duplicates scan
+  default), and avoid snapshot profiles whose whole-file/segmented
   categorizers bypass the normal chunker if you expect drop-id overlap.
   Vault-only exact grouping compares the recorded ordered drop lists
   exactly; snapshots written with different chunk sizes will not be

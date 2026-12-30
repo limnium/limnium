@@ -64,19 +64,24 @@ fn source(work: &Path, files: &[(&str, &[u8])]) -> PathBuf {
 }
 
 fn signed_vault(work: &Path, files: &[(&str, &[u8])]) -> (PathBuf, SigningIdentity) {
+    signed_vault_with(work, files, SnapshotOptions::default())
+}
+
+fn signed_vault_with(
+    work: &Path,
+    files: &[(&str, &[u8])],
+    opts: SnapshotOptions,
+) -> (PathBuf, SigningIdentity) {
     let vault_dir = work.join("vault");
     let src = source(work, files);
     let signer = SigningIdentity::generate().expect("signer");
     let mut vault = Vault::open(&vault_dir).expect("open vault");
+    let opts = SnapshotOptions {
+        signing: Some(signer.clone()),
+        ..opts
+    };
     vault
-        .snapshot(
-            &src,
-            "fault",
-            &SnapshotOptions {
-                signing: Some(signer.clone()),
-                ..SnapshotOptions::default()
-            },
-        )
+        .snapshot(&src, "fault", &opts)
         .expect("signed snapshot");
     (vault_dir, signer)
 }
@@ -418,7 +423,17 @@ fn torn_slab_is_detected_by_frame_commitments() {
     let work = workdir("slab");
     let _guard = Guard(work.clone());
     let big = payload(1_500_000, 3);
-    let (vault_dir, _signer) = signed_vault(&work, &[("big.bin", &big), ("small.txt", b"tiny")]);
+    // The active-tier default (`balanced`, 64 KiB chunks) keeps drops
+    // below the LMSK v2 seekable-frame threshold; a larger chunk target
+    // produces the framable drop this test tears.
+    let (vault_dir, _signer) = signed_vault_with(
+        &work,
+        &[("big.bin", &big), ("small.txt", b"tiny")],
+        SnapshotOptions {
+            avg_chunk_size: Some(1024 * 1024),
+            ..SnapshotOptions::default()
+        },
+    );
 
     // Baseline: frame commitments are auditable and the vault is healthy.
     let slab = {

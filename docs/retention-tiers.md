@@ -151,3 +151,105 @@ limnium warm-back --slab slab-2-abcd1234 --execute
   `Vault::tier_apply_at` path remain metadata-only overrides; the
   CLI's `tier apply --execute` / `warm-back --execute` paths are the
   executed transfer modes.
+
+## Compression profiles per tier (#273)
+
+`limnium backup --profile NAME` accepts every compression profile the
+LimniFS 0.4.9 engine defines (`limnifs_write::config::profile::select`),
+and `limnium backup --help` lists them all.
+`limnium_core::profile::PROFILES` is the single catalog the CLI
+validates against; a unit test pins it to the engine's profile set so
+drift fails CI.
+
+| profile | family | summary |
+|---|---|---|
+| `max-speed` | fast | fastest create (LZ4, no tournament) |
+| `balanced` | fast / **active-tier default** | ZSTD text / LZ4 binary, fast create with good ratio |
+| `competitive` | fast | fast create with ratio competitive against SquashFS and DwarFS |
+| `web` | fast | static-site serving: 32 KiB chunks and 64 KiB decode frames |
+| `embedded` | fast | constrained readers: 16 KiB chunks, bounded decode, no categorizers |
+| `max-ratio-fast` | ratio | ZSTD-19 over 8 MiB solid-window groups |
+| `balanced-solid` | ratio | `max-ratio-fast` + `max-ratio` metadata encoding |
+| `max-ratio-seekable` | ratio | ratio tier with 4 MiB LMSK frames for bounded random reads |
+| `archive` | ratio / **archive-tier default** | `max-ratio` ratio with 4 MiB LMSK frames |
+| `max-ratio-blocks` | ratio | block-indexed archive: `max-ratio` with 32 MiB LMSK frames |
+| `max-ratio` | ratio | smallest output: xz-5 + zstd-19 tournament, 64 MiB solid groups, word/XML/shuffle transforms, dictionaries |
+| `max-ratio-ultra` | ratio | maximum ratio: `max-ratio` with xz `-9e`-class encoder effort |
+| `max-read` | read/write image | read-optimized read-only image |
+| `max-write` | read/write image | write-optimized read-only image |
+| `max-write-rw` | read/write image | write-optimized read-write image |
+| `max-read-rw` | read/write image | read-optimized read-write image |
+| `balanced-rw` | read/write image | balanced read-write image |
+
+### Tier defaults
+
+When `--profile` is omitted, the snapshot takes a tier default (#273):
+
+* **active tier** (hot placement, the default): `balanced`;
+* **archive tier / cold snapshot**: `archive`.
+
+A snapshot is archive-tier when it explicitly writes cold slabs
+(`SnapshotOptions.slab_storage_class = STORAGE_CLASS_COLD`) or when the
+vault's placement policy makes every freshly written slab cold
+(`tier.json`: `hot_slabs = 0` with `cold_class = cold`). An explicit
+`--profile` always wins over the tier default.
+
+`archive` is the engine's role preset for cold storage: `max-ratio`'s
+ratio-tier policy (xz-5 + zstd-19 tournament, 64 MiB solid groups,
+`metadata-xform`, `ml-xform`, precomp-deflate/jpeg v2, word/XML/shuffle
+transforms, corpus dictionary) with each solid group emitted as 4 MiB
+LMSK frames, so a cold random read decodes one 4 MiB frame instead of a
+64 MiB group. `max-ratio` is the alternative for absolute smallest
+output when whole-group decode cost is acceptable;
+`max-ratio-blocks` (32 MiB frames) and `max-ratio-seekable` (4 MiB
+frames without the role name) are the intermediate read bounds.
+
+### Workload / tier map
+
+| workload / tier | profile |
+|---|---|
+| active tier, frequent incremental snapshots | `balanced` (default) |
+| ephemeral / high-churn trees, fastest create | `max-speed` |
+| static-site / web asset trees with small cold reads | `web` |
+| constrained readers (small decode footprint) | `embedded` |
+| archive tier / cold snapshots (default) | `archive` |
+| cold snapshots needing the absolute smallest output | `max-ratio` |
+| cold snapshots with 32 MiB bounded decode groups | `max-ratio-blocks` |
+| intermediate ratio between `balanced` and `max-ratio` | `max-ratio-fast` / `balanced-solid` |
+| maximum ratio, create CPU is not a constraint | `max-ratio-ultra` |
+| read-write image presets (not vault snapshots) | `max-read`, `max-write`, `max-write-rw`, `max-read-rw`, `balanced-rw` |
+
+### Measured CPU / ratio trade-off
+
+Measured by the vault benchmark (`bench/results/2026-12-30.json`, engine
+0.4.9, the `limnium[balanced]` / `limnium[archive]` rows on the 16 MiB
+deterministic profile-comparison corpus — half repetitive text, half
+incompressible noise — with 2 incremental mutation rounds):
+
+| profile | cold backup wall / CPU-s | cold image bytes | incr Δ bytes (2 rounds) | restore latest wall / CPU-s |
+|---|---|---|---|---|
+| `balanced` (active-tier default) | 0.28 / 0.07 | 8,426,045 | 586,045 | 0.05 / 0.02 |
+| `archive` (archive-tier default) | 0.34 / 0.64 | 8,393,335 | 1,385,129 | 0.06 / 0.03 |
+
+Two measured costs matter for the daemon maintenance window:
+
+* **Create CPU.** `archive` (the ratio-tier tournament) used ~9× the
+  create CPU of `balanced` (0.64 s vs 0.07 s) on this mixed corpus;
+  wall time was 0.34 s vs 0.28 s because the incompressible half is
+  stored verbatim. The 0.4% image-size gain here is muted because half
+  the corpus is incompressible noise; the create CPU gap is the cost
+  to budget for. If an archive-tier snapshot would exceed the
+  maintenance window, keep it on `balanced`/`max-ratio-fast`, or
+  schedule the archive-tier snapshot off-peak — the tier default only
+  applies when `--profile` is omitted, so a `max-ratio-fast` override
+  is a one-flag mitigation.
+* **Incremental update transfer.** `archive`'s 128 KiB chunks and
+  4 MiB incompressible-drop coalescing re-upload more on small updates
+  (1.32 MiB vs 572 KiB across the two rounds on noise files); the
+  active tier stays on `balanced`'s 64 KiB chunks for this reason.
+
+Warm-start, `ml-xform`, `precomp-deflate`/`precomp-jpeg` v2 and the
+corpus dictionary are engine 0.4.7+ wins that apply to real workloads
+(PDFs, deflate/JPEG containers, ML checkpoints, source trees) and are
+not exercised by the synthetic corpus; the benchmark numbers above are
+what the harness measured, not extrapolations.
