@@ -84,6 +84,8 @@ limnium --vault /srv/vault serve token revoke --label reader-docs
 token has a scope:
 
 - `--write` permits `PUT /slabs/<name>` and `PUT /manifests/<name>`;
+  read-only scoped tokens are refused on resumable upload session
+  routes (`/uploads`) as well as the one-shot write routes.
   without it the token is read-only (`403`).
 - `--snapshot N` (repeatable) restricts the token to those snapshot
   sequence numbers; omitted means all snapshots.

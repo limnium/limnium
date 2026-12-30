@@ -381,6 +381,105 @@ fn multipart_upload_assembles_large_slab() {
 }
 
 #[test]
+fn interrupted_multipart_upload_resumes_via_list_parts() {
+    let mock = MockS3::start();
+    mock.create_bucket("limnium-test");
+    let (access, secret) = set_credentials("MPU_RESUME");
+    let mut transport = transport(&mock, "limnium-test", "slabs/", &access, &secret);
+    transport.multipart_threshold = 32;
+    transport.part_size = 16;
+    transport.max_attempts = 1;
+    let payload: Vec<u8> = (0..41u8).map(|b| b.wrapping_mul(3)).collect();
+
+    // Part 2 fails transiently: the upload must stay open (no abort) so a
+    // later attempt can resume it.
+    mock.fail_part(2, 503, 1);
+    let client = S3Client::from_transport(&transport).expect("client");
+    let error = client
+        .put_object("big.bin", &payload)
+        .expect_err("part 2 fails");
+    assert!(error.to_string().contains("503"), "{error}");
+    let upload_ids = mock.upload_ids();
+    assert_eq!(upload_ids.len(), 1, "multipart upload kept open");
+    assert_eq!(
+        mock.upload_part_numbers(&upload_ids[0]),
+        vec![1],
+        "only part 1 completed"
+    );
+    assert!(
+        mock.requests()
+            .iter()
+            .all(|request| request.method != "DELETE"),
+        "transient failure must not abort the upload"
+    );
+
+    // A fresh client instance (simulating a daemon/CLI restart) resumes
+    // the existing upload id and ListParts skips part 1.
+    mock.reset_requests();
+    let resumed = S3Client::from_transport(&transport).expect("client 2");
+    resumed
+        .put_object("big.bin", &payload)
+        .expect("resumed put");
+    assert_eq!(
+        mock.get_object("limnium-test", "slabs/big.bin"),
+        Some(payload.clone())
+    );
+    let requests = mock.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method == "GET" && request.query("uploadId").is_some()),
+        "resume consults ListParts"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !(request.method == "POST" && request.query("uploads").is_some())),
+        "resume does not initiate a new upload"
+    );
+    let parts: Vec<&common::RecordedRequest> = requests
+        .iter()
+        .filter(|request| request.method == "PUT" && request.query("partNumber").is_some())
+        .collect();
+    let part_numbers: Vec<Option<&str>> = parts
+        .iter()
+        .map(|request| request.query("partNumber"))
+        .collect();
+    assert_eq!(part_numbers, vec![Some("2"), Some("3")]);
+    assert!(
+        requests.iter().all(|request| request.method != "DELETE"),
+        "resume completes without aborting"
+    );
+    assert!(mock.upload_ids().is_empty(), "upload completed");
+}
+
+#[test]
+fn multipart_genuine_failure_aborts_upload() {
+    let mock = MockS3::start();
+    mock.create_bucket("limnium-test");
+    let (access, secret) = set_credentials("MPU_ABORT");
+    let mut transport = transport(&mock, "limnium-test", "slabs/", &access, &secret);
+    transport.multipart_threshold = 32;
+    transport.part_size = 16;
+    transport.max_attempts = 1;
+    let payload: Vec<u8> = (0..41u8).collect();
+    mock.fail_part(2, 403, 1);
+    let client = S3Client::from_transport(&transport).expect("client");
+    let error = client
+        .put_object("abort.bin", &payload)
+        .expect_err("403 part failure");
+    assert!(error.to_string().contains("403"), "{error}");
+    assert!(
+        mock.upload_ids().is_empty(),
+        "genuine failure aborts upload"
+    );
+    assert!(mock
+        .requests()
+        .iter()
+        .any(|request| { request.method == "DELETE" && request.query("uploadId").is_some() }));
+}
+
+#[test]
 fn retries_transient_errors_and_reports_exhaustion() {
     let mock = MockS3::start();
     mock.create_bucket("limnium-test");
