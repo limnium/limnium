@@ -842,3 +842,188 @@ fn daemon_unlocks_encrypted_vault_with_identity() {
     );
     assert_eq!(std::fs::read(dest.join("data.bin")).expect("data"), data);
 }
+
+fn setup_threshold_shares(work: &Path) -> (PathBuf, PathBuf, Vec<String>, String) {
+    let vault = work.join("vault");
+    let src = work.join("src");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::write(src.join("doc.txt"), b"threshold recovery\n").expect("doc");
+    let alice = work.join("alice.id");
+    let alice_pub = gen_identity(&alice, &vault);
+    run_ok(&["init", "--recipient", &alice_pub, "--json"], &vault);
+    run_ok(
+        &[
+            "backup",
+            src.to_str().expect("utf8"),
+            "--tag",
+            "day1",
+            "--identity",
+            alice.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+    );
+    let (master, _) = unwrap_master(&alice, &vault);
+    let shares_dir = work.join("shares");
+    let split = run_ok(
+        &[
+            "key",
+            "split",
+            "--threshold",
+            "2",
+            "--shares",
+            "3",
+            "--identity",
+            alice.to_str().expect("utf8"),
+            "--out-dir",
+            shares_dir.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+    );
+    let shares: Vec<String> = split["shares"]
+        .as_array()
+        .expect("shares")
+        .iter()
+        .map(|v| v.as_str().expect("share").to_string())
+        .collect();
+    assert_eq!(shares.len(), 3);
+    assert_eq!(split["threshold"].as_u64(), Some(2));
+    assert_eq!(split["shares_total"].as_u64(), Some(3));
+    for share in &shares {
+        assert!(share.starts_with("LIMNIUM-SHARE-V1:"), "{share}");
+        assert!(!share.contains(&master), "share leaked the master key");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for index in 1..=3 {
+            let path = shares_dir.join(format!("share-{index}.txt"));
+            let text = std::fs::read_to_string(&path).expect("share file");
+            assert_eq!(text.trim(), shares[index - 1]);
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "share file owner-only");
+        }
+    }
+    (vault, alice, shares, master)
+}
+
+#[test]
+fn threshold_key_split_and_recover_cli_journey() {
+    let work = workdir("threshold");
+    let _guard = Guard(work.clone());
+    let (vault, alice, shares, master) = setup_threshold_shares(&work);
+
+    // Recovering with fewer than the threshold fails and writes no identity.
+    let short_out = work.join("short.id");
+    let short = run_fail(
+        &[
+            "key",
+            "recover",
+            "--share",
+            &shares[0],
+            "--out",
+            short_out.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+    );
+    let short_text = String::from_utf8_lossy(&short.stdout);
+    assert!(
+        short_text.contains("threshold is 2"),
+        "{short_text} {}",
+        String::from_utf8_lossy(&short.stderr)
+    );
+    assert!(!short_out.exists());
+
+    // Recovering with two shares wraps the key to a fresh identity.
+    let rescued = work.join("rescued.id");
+    let recovered = run_ok(
+        &[
+            "key",
+            "recover",
+            "--share",
+            &shares[0],
+            "--share",
+            &shares[2],
+            "--out",
+            rescued.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+    );
+    let rescued_pub = recovered["public_key"].as_str().expect("public key");
+    assert_eq!(recovered["recipient"].as_str(), Some(rescued_pub));
+    assert_eq!(recovered["threshold"].as_u64(), Some(2));
+    assert_eq!(recovered["shares_used"].as_u64(), Some(2));
+    assert!(rescued.exists());
+    let (rescued_master, _) = unwrap_master(&rescued, &vault);
+    assert_eq!(rescued_master, master, "recovered key unwraps same master");
+    let (alice_master, _) = unwrap_master(&alice, &vault);
+    assert_eq!(alice_master, master, "original recipient still unwraps");
+    let listed = run_ok(&["key", "list", "--json"], &vault);
+    assert_eq!(listed["recipients"].as_array().map_or(0, Vec::len), 2);
+
+    // The rescued identity restores the snapshot.
+    let restored = work.join("restored");
+    run_ok(
+        &[
+            "restore",
+            "1",
+            "--to",
+            restored.to_str().expect("utf8"),
+            "--identity",
+            rescued.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+    );
+    assert_eq!(
+        std::fs::read(restored.join("doc.txt")).expect("restored"),
+        b"threshold recovery\n"
+    );
+}
+
+#[test]
+fn threshold_key_recover_from_share_files_and_refuses_overwrite() {
+    let work = workdir("threshold-files");
+    let _guard = Guard(work.clone());
+    let (vault, _alice, shares, _master) = setup_threshold_shares(&work);
+    let shares_dir = work.join("shares");
+    let rescued_file = work.join("rescued-file.id");
+    let via_file = run_ok(
+        &[
+            "key",
+            "recover",
+            "--share-file",
+            shares_dir.join("share-1.txt").to_str().expect("utf8"),
+            "--share-file",
+            shares_dir.join("share-2.txt").to_str().expect("utf8"),
+            "--out",
+            rescued_file.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+    );
+    assert_eq!(via_file["shares_used"].as_u64(), Some(2));
+    let existing = run_fail(
+        &[
+            "key",
+            "recover",
+            "--share",
+            &shares[0],
+            "--share",
+            &shares[1],
+            "--out",
+            rescued_file.to_str().expect("utf8"),
+            "--json",
+        ],
+        &vault,
+    );
+    let existing_text = String::from_utf8_lossy(&existing.stdout);
+    assert!(
+        existing_text.contains("refusing to overwrite"),
+        "{existing_text} {}",
+        String::from_utf8_lossy(&existing.stderr)
+    );
+}

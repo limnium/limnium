@@ -4,8 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use limnium_core::vaultkeys::{
-    parse_public_key, trusted_signers, RecipientIdentity, SigningIdentity, VaultKeyStore,
-    MASTER_KEY_LEN, WRAP_ALGORITHM,
+    parse_public_key, parse_threshold_share, recover_threshold_key, split_threshold_shares,
+    trusted_signers, RecipientIdentity, SigningIdentity, VaultKeyStore, MASTER_KEY_LEN,
+    WRAP_ALGORITHM,
 };
 use limnium_core::{SnapshotOptions, Vault};
 
@@ -908,5 +909,148 @@ fn key_material_files_are_owner_only() {
         0o600,
         "vault.key after rewrap"
     );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn threshold_shares_recover_master_key_with_any_k_of_n_and_reject_bad_sets() {
+    let work = workdir("threshold");
+    let vault_dir = work.join("vault");
+    let mut vault = Vault::open(&vault_dir).expect("open vault");
+    vault.checkpoint().expect("checkpoint");
+    let store = VaultKeyStore::new(&vault_dir);
+
+    let alice = RecipientIdentity::generate().expect("alice");
+    store.init(&[alice.public_key()], 1_000).expect("init");
+    let master = store.unwrap(&alice).expect("unwrap").master_key;
+
+    let report = store
+        .split_recovery_shares(&alice, 3, 5)
+        .expect("split recovery shares");
+    assert_eq!(report.threshold, 3);
+    assert_eq!(report.shares_total, 5);
+    assert_eq!(report.shares.len(), 5);
+    assert_eq!(report.vault_id.len(), 64);
+    for (index, text) in report.shares.iter().enumerate() {
+        let parsed = parse_threshold_share(text).expect("parse share");
+        assert_eq!(parsed.threshold, 3);
+        assert_eq!(parsed.shares, 5);
+        assert_eq!(usize::from(parsed.index), index + 1);
+        assert_eq!(
+            limnium_core::vaultkeys::hex_encode(&parsed.vault_id),
+            report.vault_id
+        );
+        assert!(!text.contains(&limnium_core::vaultkeys::hex_encode(&master)));
+    }
+
+    // Any 3 of the 5 shares recover the exact master key.
+    let picks = [[0usize, 1, 2], [0, 2, 4], [1, 3, 4], [2, 3, 4]];
+    for pick in picks {
+        let subset: Vec<String> = pick.iter().map(|i| report.shares[*i].clone()).collect();
+        let recovered = recover_threshold_key(&subset).expect("recover");
+        assert_eq!(recovered.master_key, master);
+        assert_eq!(recovered.shares_used, 3);
+        assert_eq!(recovered.threshold, 3);
+        assert_eq!(
+            limnium_core::vaultkeys::hex_encode(&recovered.vault_id),
+            report.vault_id
+        );
+    }
+    // All five also recover (first threshold deterministically used).
+    let all = recover_threshold_key(&report.shares).expect("recover all");
+    assert_eq!(all.master_key, master);
+    assert_eq!(all.shares_used, 3);
+
+    // Two shares are below the threshold.
+    assert!(recover_threshold_key(&report.shares[..2]).is_err());
+    // Duplicate indices do not count twice.
+    let dup = vec![
+        report.shares[0].clone(),
+        report.shares[0].clone(),
+        report.shares[1].clone(),
+    ];
+    assert!(recover_threshold_key(&dup).is_err());
+    // Tampering with the share body is caught by the checksum.
+    let mut chars: Vec<char> = report.shares[1].chars().collect();
+    let pos = chars.len() / 2;
+    chars[pos] = if chars[pos] == '0' { '1' } else { '0' };
+    let tampered: String = chars.into_iter().collect();
+    assert!(
+        recover_threshold_key(&[report.shares[0].clone(), tampered, report.shares[2].clone()])
+            .is_err()
+    );
+    // Shares from a different vault id are rejected.
+    let other = split_threshold_shares(&master, &[0x77; 32], 3, 5).expect("other split");
+    assert!(recover_threshold_key(&[
+        report.shares[0].clone(),
+        report.shares[1].clone(),
+        other[2].clone()
+    ])
+    .is_err());
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn threshold_recover_rewraps_key_to_new_identity_without_existing_identity() {
+    let work = workdir("threshold-recover");
+    let vault_dir = work.join("vault");
+    let mut vault = Vault::open(&vault_dir).expect("open vault");
+    vault.checkpoint().expect("checkpoint");
+    let store = VaultKeyStore::new(&vault_dir);
+
+    let alice = RecipientIdentity::generate().expect("alice");
+    store.init(&[alice.public_key()], 1_000).expect("init");
+    let master = store.unwrap(&alice).expect("unwrap").master_key;
+    let shares = store
+        .split_recovery_shares(&alice, 2, 3)
+        .expect("split")
+        .shares;
+
+    // Recover with a brand-new recipient using only two shares.
+    let rescued = RecipientIdentity::generate().expect("rescued");
+    let report = store
+        .recover_with_shares(
+            &[shares[0].clone(), shares[2].clone()],
+            &rescued.public_key(),
+            5_000,
+        )
+        .expect("recover_with_shares");
+    assert_eq!(report.threshold, 2);
+    assert_eq!(report.shares_used, 2);
+    assert_eq!(report.recipient, rescued.public_key_hex());
+    assert!(report.recipients.contains(&alice.public_key_hex()));
+    assert!(report.recipients.contains(&rescued.public_key_hex()));
+
+    // Both the original and newly wrapped recipients unwrap the same master key.
+    assert_eq!(store.unwrap(&alice).expect("alice").master_key, master);
+    assert_eq!(store.unwrap(&rescued).expect("rescued").master_key, master);
+
+    // Insufficient shares leave the vault untouched.
+    let bob = RecipientIdentity::generate().expect("bob");
+    let before = std::fs::read(store.vault_key_path()).expect("vault.key");
+    assert!(store
+        .recover_with_shares(&[shares[0].clone()], &bob.public_key(), 6_000)
+        .is_err());
+    assert!(store.unwrap(&bob).is_err());
+    assert_eq!(
+        std::fs::read(store.vault_key_path()).expect("vault.key"),
+        before
+    );
+
+    // Shares from another vault are rejected.
+    let other_vault = work.join("other-vault");
+    let mut other = Vault::open(&other_vault).expect("open other");
+    other.checkpoint().expect("checkpoint other");
+    let other_store = VaultKeyStore::new(&other_vault);
+    let carol = RecipientIdentity::generate().expect("carol");
+    other_store
+        .init(&[carol.public_key()], 1_000)
+        .expect("init other");
+    let other_master = other_store.unwrap(&carol).expect("unwrap other").master_key;
+    let other_shares = split_threshold_shares(&other_master, &[0x33; 32], 2, 3).expect("split");
+    let dave = RecipientIdentity::generate().expect("dave");
+    assert!(store
+        .recover_with_shares(&other_shares[..2], &dave.public_key(), 7_000)
+        .is_err());
     let _ = std::fs::remove_dir_all(&work);
 }

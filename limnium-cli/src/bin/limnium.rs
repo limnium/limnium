@@ -729,6 +729,30 @@ enum KeyAction {
     },
     /// List recipients and envelope metadata (never key material).
     List,
+    /// Split the vault master key into threshold recovery shares (Shamir over GF(256)).
+    Split {
+        /// Minimum shares required to recover the master key.
+        #[arg(long)]
+        threshold: u8,
+        /// Total number of shares to generate.
+        #[arg(long)]
+        shares: u8,
+        /// Also write each share to `DIR/share-<index>.txt` (owner-only).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Reconstruct the vault master key from threshold shares and wrap it to a new recipient identity.
+    Recover {
+        /// Recovery share token (repeatable).
+        #[arg(long = "share")]
+        share: Vec<String>,
+        /// File containing one share token per line (repeatable).
+        #[arg(long = "share-file")]
+        share_files: Vec<PathBuf>,
+        /// Write a newly generated recipient identity here (owner-only) and wrap the recovered key to it.
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Clone, Subcommand)]
@@ -7248,6 +7272,16 @@ fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdR
             ensure_vault_dir(vault_dir)?;
             to_json(VaultKeyStore::new(vault_dir).list()?)
         }
+        KeyAction::Split {
+            threshold,
+            shares,
+            out_dir,
+        } => key_split_cmd(vault_dir, identity, threshold, shares, out_dir),
+        KeyAction::Recover {
+            share,
+            share_files,
+            out,
+        } => key_recover_cmd(vault_dir, share, &share_files, &out),
     }
 }
 
@@ -7365,6 +7399,78 @@ fn print_serve_token(value: &serde_json::Value) {
             );
         }
     }
+}
+
+fn key_split_cmd(
+    vault_dir: &Path,
+    identity: Option<&Path>,
+    threshold: u8,
+    shares: u8,
+    out_dir: Option<PathBuf>,
+) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    let identity = RecipientIdentity::load(require_identity(identity, "key split")?)?;
+    let report =
+        VaultKeyStore::new(vault_dir).split_recovery_shares(&identity, threshold, shares)?;
+    if let Some(dir) = out_dir {
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        for (index, text) in report.shares.iter().enumerate() {
+            let path = dir.join(format!("share-{}.txt", index + 1));
+            limnium_core::vaultkeys::atomic_write_private(&path, format!("{text}\n").as_bytes())?;
+        }
+    }
+    to_json(report)
+}
+
+fn key_recover_cmd(
+    vault_dir: &Path,
+    share: Vec<String>,
+    share_files: &[PathBuf],
+    out: &Path,
+) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    if out.exists() {
+        return Err(limnium_core::VaultError::Corrupt(format!(
+            "refusing to overwrite existing identity file {}",
+            out.display()
+        )));
+    }
+    let mut texts = share;
+    for path in share_files {
+        let content = std::fs::read_to_string(path)?;
+        texts.extend(
+            content
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string),
+        );
+    }
+    let new_identity = RecipientIdentity::generate()?;
+    let public = new_identity.public_key();
+    let report = VaultKeyStore::new(vault_dir).recover_with_shares(
+        &texts,
+        &public,
+        limnium_core::now_ms(),
+    )?;
+    new_identity.save(out)?;
+    to_json(serde_json::json!({
+        "vault_id": report.vault_id,
+        "threshold": report.threshold,
+        "shares_used": report.shares_used,
+        "recipient": report.recipient,
+        "recipient_id": report.recipient_id,
+        "generation": report.generation,
+        "recipients": report.recipients,
+        "bytes_written": report.bytes_written,
+        "public_key": new_identity.public_key_hex(),
+        "identity_file": out.to_string_lossy(),
+    }))
 }
 
 fn rewrap_cmd(vault_dir: &Path, identity: Option<&Path>) -> CmdResult {

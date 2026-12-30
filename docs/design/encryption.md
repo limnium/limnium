@@ -35,6 +35,35 @@ envelopes). Disclosure process: [`SECURITY.md`](../../SECURITY.md).
   `.sig` / no `signature` catalog field) remain readable for backward
   compatibility.
 
+## Threshold recovery shares
+
+Losing every recipient identity file loses the vault. `limnium key split
+--threshold K --shares N --identity <file>` unwraps the master key and
+splits it with Shamir secret sharing over GF(256) (the AES field,
+`x^8 + x^4 + x^3 + x + 1`) into `N` shares; any `K` distinct shares
+reconstruct the exact master key and `K-1` shares reveal nothing. Shares
+are printed as self-describing, checksummed tokens and can also be
+written to owner-only `share-<index>.txt` files:
+
+```text
+LIMNIUM-SHARE-V1:<vault-id>:<k>:<n>:<index>:<share-value>:<verifier>:<checksum>
+```
+
+Each share carries the vault index id, the threshold parameters, a
+16-byte HMAC-SHA256 verifier keyed by the master key (computed over the
+vault id), and a BLAKE3 checksum over the token body. Secrets are
+validated before use; tampered, duplicated, mismatched, or foreign-vault
+shares are rejected.
+
+`limnium key recover --share <token> ... [--share-file <path>]...
+--out <new-identity>` reconstructs the master key without any existing
+identity, generates a fresh recipient identity file (owner-only,
+refusing to overwrite an existing path), and rewraps `vault.key` to the
+existing recipients plus the new one. Shares are secret material: store
+each share separately with the same care as an identity file. Rotating
+recipients does not invalidate shares for the same master key; a future
+master-key rotation would require splitting again.
+
 ## Cheap rotation
 
 `limnium rewrap --identity <file>`, `limnium key remove --recipient <pub>
