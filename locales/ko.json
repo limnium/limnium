@@ -196,6 +196,7 @@
     "cli.cmd.prune.about": "GFS 보존 정책(또는 `--keep-latest`)에 따라 오래된 스냅샷을 정리합니다",
     "cli.cmd.gc.about": "만료된 톰스톤 슬래브를 삭제합니다 (`--execute` 없으면 미리보기)",
     "cli.cmd.cache.about": "디스크 하이드레이션 캐시를 검사하거나 제거합니다",
+    "cli.cmd.compact.about": "부분적으로 살아 있는 슬랩 컴팩트: 생존 드롭을 새 슬랩으로 다시 쓰고 죽은 바이트를 회수",
     "cli.cmd.placement.about": "티어 배치 구성 (`<vault>/tier.json`)을 보거나 설정합니다",
     "cli.cmd.retention.about": "데몬의 자동 보존 정책 (`<vault>/daemon.json`)을 보거나 설정합니다",
     "cli.cmd.tier.about": "보존 레버로서의 티어 전환: hot → warm → cold 전환을 비용 예측과 함께 계획하거나 적용합니다 (#18)",

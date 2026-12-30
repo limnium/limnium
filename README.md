@@ -238,8 +238,9 @@ content-addressed (`slab-<ordinal>-<hash8>.bin`) and immutable, so the
 rsync/upload story is trivial: **upload only slab files whose names the
 remote lacks** — unchanged slabs cost zero bytes even when other slabs
 changed (unlike sparse bundles, where touching one band re-uploads the
-whole band). Prune deletes exactly the unreferenced slabs, never
-repacks, and `limnium export sparsebundle` writes a sparsebundle-shaped
+whole band). Prune deletes exactly the unreferenced slabs; `limnium
+compact` repacks the dead drops left inside partially-live slabs, and
+`limnium export sparsebundle` writes a sparsebundle-shaped
 bundle (`Info.plist` + `bands/` + `bands.json` + `token`) of raw slab
 bands — sparsebundle-shaped, not hdiutil-mountable. Details:
 [`docs/sparse-container.md`](docs/sparse-container.md).

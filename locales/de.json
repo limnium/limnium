@@ -196,6 +196,7 @@
     "cli.cmd.prune.about": "Alte Snapshots unter einer GFS-Aufbewahrungsrichtlinie (oder `--keep-latest`) entfernen",
     "cli.cmd.gc.about": "Fällige mit Tombstone markierte Slabs löschen (Probelauf ohne `--execute`)",
     "cli.cmd.cache.about": "Festplatten-Hydratations-Cache prüfen oder leeren",
+    "cli.cmd.compact.about": "Teilweise lebende Slabs kompaktieren: überlebende Drops in neue Slabs umschreiben und tote Bytes zurückgewinnen",
     "cli.cmd.placement.about": "Tier-Platzierungskonfiguration (`<vault>/tier.json`) anzeigen oder setzen",
     "cli.cmd.retention.about": "Die automatische Aufbewahrungsrichtlinie des Daemons (`<vault>/daemon.json`) anzeigen oder setzen",
     "cli.cmd.tier.about": "Tier-Übergänge als Aufbewahrungshebel: hot → warm → cold planen oder anwenden mit Kostenprognose (#18)",

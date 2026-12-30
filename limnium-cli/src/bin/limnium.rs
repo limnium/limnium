@@ -2235,6 +2235,12 @@ enum Cmd {
         #[command(subcommand)]
         action: CacheAction,
     },
+    /// Compact partially-live slabs: rewrite surviving drops into fresh slabs and reclaim dead bytes
+    Compact {
+        /// Show the repack plan, projected reclaimed bytes, and retrieval cost without touching the vault.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// View or set tier placement config (`<vault>/tier.json`).
     Placement {
         #[command(flatten)]
@@ -3369,6 +3375,7 @@ fn run_cli() -> ExitCode {
                 | Cmd::Serve { .. }
                 | Cmd::Agent { .. }
                 | Cmd::Gc { .. }
+                | Cmd::Compact { .. }
                 | Cmd::Placement { .. }
                 | Cmd::Diagnostics { .. }
                 | Cmd::Anomalies(_)
@@ -4760,6 +4767,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Prune { policy, dry_run } => prune_cmd(vault_dir, policy.into_policy(), dry_run),
         Cmd::Gc { execute } => gc_cmd(vault_dir, execute),
         Cmd::Cache { action } => cache_cmd(vault_dir, action),
+        Cmd::Compact { dry_run } => compact_cmd(vault_dir, dry_run, identity),
         Cmd::Placement { args } => placement_cmd(vault_dir, &args),
         Cmd::Retention {
             policy,
@@ -9850,6 +9858,19 @@ fn cache_cmd(vault_dir: &Path, action: CacheAction) -> CmdResult {
     }
 }
 
+fn compact_cmd(vault_dir: &Path, dry_run: bool, identity: Option<&Path>) -> CmdResult {
+    let mut vault = Vault::open(vault_dir)?;
+    unlock_vault(&mut vault, identity)?;
+    let report = if dry_run {
+        vault.compact_dry_run()?
+    } else {
+        let report = vault.compact()?;
+        vault.checkpoint()?;
+        report
+    };
+    serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+}
+
 fn verify_frames_cmd(
     vault_dir: &Path,
     seq: Option<u64>,
@@ -12514,6 +12535,59 @@ fn print_gc_report(value: &serde_json::Value) {
     }
 }
 
+fn print_compact_report(value: &serde_json::Value) {
+    let dry_run = value["dry_run"].as_bool() == Some(true);
+    let verb = if dry_run {
+        "would be rewritten"
+    } else {
+        "rewritten"
+    };
+    println!(
+        "compact{}: {} slab(s) {} · reclaimed {} · {} skipped",
+        if dry_run { " dry-run" } else { "" },
+        value["compacted_slabs"],
+        verb,
+        fmt_bytes(value["reclaimed_bytes"].as_u64().unwrap_or(0)),
+        value["skipped_slabs"],
+    );
+    let retrieval = &value["retrieval"];
+    println!(
+        "  projected retrieval cost: ${:.6} ({} byte(s), {} request(s))",
+        retrieval["total_usd"].as_f64().unwrap_or(0.0),
+        retrieval["bytes"],
+        retrieval["requests"],
+    );
+    for line in retrieval["lines"].as_array().into_iter().flatten() {
+        println!(
+            "    tier {}: {} slab(s) · {} · ${:.6}",
+            line["tier"].as_str().unwrap_or("?"),
+            line["slabs"],
+            fmt_bytes(line["bytes"].as_u64().unwrap_or(0)),
+            line["usd"].as_f64().unwrap_or(0.0),
+        );
+    }
+    if value["tombstoned_slabs"].as_u64().unwrap_or(0) > 0 {
+        println!(
+            "  tombstoned {} slab(s) ({} pending reclaim)",
+            value["tombstoned_slabs"],
+            fmt_bytes(value["pending_reclaim_bytes"].as_u64().unwrap_or(0)),
+        );
+    }
+    if value["recovered_entries"].as_u64().unwrap_or(0) > 0 {
+        println!(
+            "  resumed {} interrupted compaction entry/entries",
+            value["recovered_entries"],
+        );
+    }
+    for skip in value["skipped"].as_array().into_iter().flatten() {
+        println!(
+            "  skipped {}: {}",
+            skip["slab_id"].as_str().unwrap_or("?"),
+            skip["reason"].as_str().unwrap_or("?"),
+        );
+    }
+}
+
 fn print_signed_bytes(delta: i64) -> String {
     if delta >= 0 {
         format!("+{}", fmt_bytes(delta.unsigned_abs()))
@@ -13555,6 +13629,7 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
                 );
             }
         }
+        "compact" => print_compact_report(value),
         "placement" => println!("placement config: {value}"),
         "provider" => print_provider(value),
         "retention" => {
@@ -16309,6 +16384,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Prune { .. } => "prune",
         Cmd::Gc { .. } => "gc",
         Cmd::Cache { .. } => "cache",
+        Cmd::Compact { .. } => "compact",
         Cmd::Placement { .. } => "placement",
         Cmd::Retention { .. } => "retention",
         Cmd::Verify { .. } => "verify",

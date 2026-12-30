@@ -51,6 +51,10 @@ use limnifs_format::{DropId, SlabId};
 use limnifs_write::{WriteConfig, WriteProgress};
 use serde::{Deserialize, Serialize};
 
+use crate::compact::{
+    encode_drop_id, CompactJournal, CompactJournalEntry, CompactReport, CompactSlab,
+    OldSlabRemoval, RebuildOutcome,
+};
 use crate::cost::{self, CostConfig, CostsReport, PriceTable, StorageClass};
 use crate::error::{Result, VaultError};
 use crate::hydrate::HydrationCache;
@@ -129,7 +133,7 @@ impl SnapshotEntry {
     }
 }
 
-fn decode_hex(text: &str) -> Result<Vec<u8>> {
+pub(crate) fn decode_hex(text: &str) -> Result<Vec<u8>> {
     let bytes = text.as_bytes();
     if bytes.len() % 2 != 0 || !bytes.iter().all(u8::is_ascii_hexdigit) {
         return Err(VaultError::Corrupt("malformed root hex".to_string()));
@@ -2923,6 +2927,488 @@ impl Vault {
         })
     }
 
+    /// Dry-run slab compaction (#247): report partially-live slabs,
+    /// projected reclaimed bytes, and the tier/retrieval cost of
+    /// hydrating them, without mutating the vault.
+    pub fn compact_dry_run(&mut self) -> Result<CompactReport> {
+        self.compact_inner(true)
+    }
+
+    /// Alias for [`Vault::compact_dry_run`] (mirrors `prune_preview` /
+    /// `gc_preview` naming).
+    pub fn compact_preview(&mut self) -> Result<CompactReport> {
+        self.compact_inner(true)
+    }
+
+    /// Compact partially-live slabs (#247): rewrite surviving drops of
+    /// every partially-live slab into a fresh slab, swap the drop
+    /// mappings in the index, and delete (or horizon-tombstone) the
+    /// old slab. Crash-safe and resumable.
+    pub fn compact(&mut self) -> Result<CompactReport> {
+        self.compact_inner(false)
+    }
+
+    #[allow(clippy::too_many_lines)] // plan/rewrite/finalize orchestration kept together
+    fn compact_inner(&mut self, dry_run: bool) -> Result<CompactReport> {
+        if self.multi_host {
+            // Shared multi-host mode expects quiescent writers for
+            // destructive maintenance (same as prune/gc): refresh so
+            // the live set and index reflect the committed catalog.
+            self.refresh()?;
+        }
+        let now = self.clock_ms();
+        let mut report = CompactReport {
+            dry_run,
+            ..CompactReport::default()
+        };
+        let mut usage: Vec<(RetrievalTier, u64, u64)> = Vec::new();
+        if dry_run {
+            report.resume_pending = crate::compact::load_journal(&self.dir)?.is_some();
+        } else {
+            self.store.refresh()?;
+            self.recover_compaction(now, &mut report, &mut usage)?;
+            self.store.refresh()?;
+        }
+        let live = self.compact_live_drops()?;
+        let mut mapped: std::collections::BTreeMap<SlabId, Vec<[u8; 32]>> =
+            std::collections::BTreeMap::new();
+        self.store.index.for_each_drop(&mut |drop_id, slab_id| {
+            mapped.entry(slab_id).or_default().push(*drop_id);
+        });
+        let worm_ledger = crate::worm::WormLedger::load(&self.dir)?;
+        let slab_ids = self.store.index.slab_ids();
+        let mut next_ordinal = self.next_slab_ordinal()?;
+        for slab_id in slab_ids {
+            let Some(record) = self.store.index.slab_record(&slab_id).cloned() else {
+                continue;
+            };
+            let Some(slab_drops) = mapped.get(&slab_id) else {
+                continue;
+            };
+            let live_here: std::collections::BTreeSet<[u8; 32]> = slab_drops
+                .iter()
+                .copied()
+                .filter(|drop_id| live.contains(drop_id))
+                .collect();
+            if live_here.is_empty() {
+                continue;
+            }
+            let old_text = encode_slab_id(&slab_id);
+            let local_path = self.local_slab_path(&record.locators);
+            let (old_bytes, local) = if let Some(path) = local_path {
+                match fs::read(&path) {
+                    Ok(bytes) => (bytes, true),
+                    Err(error) => {
+                        report.record_skip(old_text, format!("unreadable local slab: {error}"));
+                        continue;
+                    }
+                }
+            } else {
+                if let Some(reason) = compact_worm_refusal(&worm_ledger, &slab_id, now) {
+                    report.record_skip(old_text, reason);
+                    continue;
+                }
+                if dry_run {
+                    let size = self.slab_size_bytes(&slab_id, Some(&record));
+                    let tier = self.compact_slab_tier(&record.locators, record.storage_class);
+                    usage.push((tier, size, 1));
+                    report.record_skip(
+                        old_text,
+                        format!(
+                            "remote-only slab (no local copy): dry-run does not hydrate; \
+                             projected retrieval tier {tier} for {size} byte(s)"
+                        ),
+                    );
+                    continue;
+                }
+                let fetched = self.with_slab_source(|source| {
+                    Ok(source
+                        .fetch_slab_full(&slab_id)
+                        .map_err(|error| error.to_string()))
+                })?;
+                match fetched {
+                    Ok(bytes) => (bytes, false),
+                    Err(reason) => {
+                        report.record_skip(old_text, format!("hydrate failed: {reason}"));
+                        continue;
+                    }
+                }
+            };
+            let plan = match crate::compact::rebuild_slab(&old_bytes, &live_here, next_ordinal) {
+                Ok(RebuildOutcome::NoDeadDrops) => continue,
+                Ok(RebuildOutcome::Built(plan)) => plan,
+                Err(reason) => {
+                    report.record_skip(old_text, reason);
+                    continue;
+                }
+            };
+            if local {
+                if let Some(reason) = compact_worm_refusal(&worm_ledger, &slab_id, now) {
+                    report.record_skip(old_text, reason);
+                    continue;
+                }
+            }
+            next_ordinal = next_ordinal.saturating_add(1);
+            report.candidate_slabs += 1;
+            let old_size = u64::try_from(old_bytes.len()).unwrap_or(u64::MAX);
+            let new_size = u64::try_from(plan.bytes.len()).unwrap_or(u64::MAX);
+            let tier = self.compact_slab_tier(&record.locators, record.storage_class);
+            usage.push((tier, old_size, 1));
+            let tombstoned = self.tier.horizon_ms(record.storage_class) > 0;
+            let slab_report = CompactSlab {
+                old_slab_id: old_text,
+                new_slab_id: encode_slab_id(&plan.new_slab_id),
+                old_bytes: old_size,
+                new_bytes: new_size,
+                reclaimed_bytes: old_size.saturating_sub(new_size),
+                live_drops: u64::try_from(plan.live_drop_ids.len()).unwrap_or(u64::MAX),
+                dead_drops: plan.dead_drops,
+                tier,
+                tombstoned,
+            };
+            if dry_run {
+                report.record_slab(slab_report);
+                continue;
+            }
+            let entry = CompactJournalEntry {
+                old_slab_id: encode_slab_id(&slab_id),
+                old_locators: record.locators.clone(),
+                old_storage_class: record.storage_class,
+                old_size_bytes: old_size,
+                new_slab_id: encode_slab_id(&plan.new_slab_id),
+                new_locator: plan.new_locator.clone(),
+                new_size_bytes: new_size,
+                live_drop_ids: plan.live_drop_ids.iter().map(encode_drop_id).collect(),
+                old_drop_ids: plan.old_drop_ids.iter().map(encode_drop_id).collect(),
+            };
+            crate::compact::save_journal(&self.dir, &CompactJournal::with_entry(entry))?;
+            let new_name = limnifs_core::locator::local_sidecar_name(&plan.new_locator)
+                .map_err(|error| VaultError::Corrupt(format!("new slab locator: {error}")))?;
+            write_content_addressed(&self.dir.join(new_name), &plan.bytes)?;
+            self.compact_swap_index(
+                &slab_id,
+                &plan.new_slab_id,
+                &plan.new_locator,
+                record.storage_class,
+                &plan.live_drop_ids,
+            )?;
+            let removal = self.compact_finish_old(
+                &slab_id,
+                &record.locators,
+                record.storage_class,
+                old_size,
+                now,
+            )?;
+            crate::compact::remove_journal(&self.dir)?;
+            match removal {
+                OldSlabRemoval::ProtectedWorm => {
+                    report.candidate_slabs -= 1;
+                    report.record_skip(
+                        slab_report.old_slab_id,
+                        "old slab is WORM-protected; replacement committed, old bytes left in place"
+                            .to_string(),
+                    );
+                }
+                OldSlabRemoval::Deleted | OldSlabRemoval::Tombstoned => {
+                    let mut slab_report = slab_report;
+                    slab_report.tombstoned = removal == OldSlabRemoval::Tombstoned;
+                    report.record_slab(slab_report);
+                }
+            }
+        }
+        report.skipped_slabs = u64::try_from(report.skipped.len()).unwrap_or(u64::MAX);
+        report.retrieval = self.registry.cost_model().estimate(&usage);
+        Ok(report)
+    }
+
+    /// Drop ids referenced by at least one surviving catalog snapshot
+    /// manifest.
+    fn compact_live_drops(&self) -> Result<std::collections::BTreeSet<[u8; 32]>> {
+        let mut live = std::collections::BTreeSet::new();
+        for entry in &self.catalog.snapshots {
+            let manifest = self.manifest_bytes(entry.seq)?;
+            let (blob, root_inode) = parse_manifest(&manifest)?;
+            for drop in crate::restore::drop_universe(&blob, root_inode)? {
+                live.insert(*drop.as_bytes());
+            }
+        }
+        Ok(live)
+    }
+
+    /// Local slab file path for a slab's locators, when a `file:`
+    /// locator resolves to an existing file in the vault directory.
+    fn local_slab_path(&self, locators: &[String]) -> Option<PathBuf> {
+        for uri in locators {
+            if let Ok(name) = limnifs_core::locator::local_sidecar_name(uri) {
+                let path = self.dir.join(name);
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
+    /// Retrieval tier for a slab: the cheapest registered locator, or
+    /// the storage class when no locator scheme is registered.
+    fn compact_slab_tier(&self, locators: &[String], storage_class: Option<u8>) -> RetrievalTier {
+        self.registry.pick_locator(locators).map_or_else(
+            || RetrievalTier::from_storage_class(storage_class),
+            |(_, tier)| tier,
+        )
+    }
+
+    /// Next free slab ordinal, above every indexed slab and every
+    /// `slab-<ordinal>-*.bin` file already in the vault directory
+    /// (including tombstoned and orphaned slabs).
+    fn next_slab_ordinal(&self) -> Result<u64> {
+        let mut max_ordinal = 0u64;
+        let mut any = false;
+        for slab_id in self.store.index.slab_ids() {
+            max_ordinal = max_ordinal.max(slab_id.ordinal);
+            any = true;
+        }
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(rest) = name.strip_prefix("slab-") else {
+                continue;
+            };
+            let Some((ordinal_text, _)) = rest.split_once('-') else {
+                continue;
+            };
+            let Ok(ordinal) = ordinal_text.parse::<u64>() else {
+                continue;
+            };
+            max_ordinal = max_ordinal.max(ordinal);
+            any = true;
+        }
+        Ok(if any {
+            max_ordinal.saturating_add(1)
+        } else {
+            0
+        })
+    }
+
+    /// Swap one slab's drop mappings in the in-memory index and commit
+    /// the index atomically through the engine checkpoint: live drops
+    /// move from `old_id` to `new_id`, dead drops and the old slab
+    /// record are removed.
+    fn compact_swap_index(
+        &mut self,
+        old_id: &SlabId,
+        new_id: &SlabId,
+        new_locator: &str,
+        storage_class: Option<u8>,
+        live_drops: &[[u8; 32]],
+    ) -> Result<()> {
+        self.store.refresh()?;
+        let mut remove: Vec<[u8; 32]> = Vec::new();
+        self.store.index.for_each_drop(&mut |drop_id, owner| {
+            if owner == *old_id {
+                remove.push(*drop_id);
+            }
+        });
+        for drop_id in live_drops {
+            match self.store.index.slab_of(drop_id) {
+                Some(owner) if owner == *new_id => {}
+                Some(_) => remove.push(*drop_id),
+                None => {}
+            }
+        }
+        remove.sort_unstable();
+        remove.dedup();
+        let old_registered = self.store.index.slab_record(old_id).is_some();
+        if !remove.is_empty() || old_registered {
+            self.store.index.apply_prune(&remove, &[*old_id]);
+        }
+        self.store.index.register_slab(
+            *new_id,
+            VaultSlabRecord {
+                locators: vec![new_locator.to_string()],
+                storage_class,
+            },
+            live_drops,
+        );
+        self.store.checkpoint()?;
+        Ok(())
+    }
+
+    /// Retire an old slab after its replacement index commit: delete
+    /// it immediately when there is no billable horizon, or stage a
+    /// tombstone when the storage class still carries one. WORM locks
+    /// refuse deletion.
+    fn compact_finish_old(
+        &mut self,
+        old_id: &SlabId,
+        old_locators: &[String],
+        storage_class: Option<u8>,
+        old_size: u64,
+        now: u64,
+    ) -> Result<OldSlabRemoval> {
+        let worm_ledger = crate::worm::WormLedger::load(&self.dir)?;
+        if worm_ledger
+            .check_delete(
+                crate::worm::WormObjectKind::Slab,
+                &crate::tierpolicy::slab_key(old_id),
+                now,
+            )
+            .is_err()
+        {
+            return Ok(OldSlabRemoval::ProtectedWorm);
+        }
+        let horizon = self.tier.horizon_ms(storage_class);
+        if horizon == 0 {
+            self.delete_old_slab_artifacts(old_locators)?;
+            return Ok(OldSlabRemoval::Deleted);
+        }
+        let mut manifest = TombstoneManifest::load(&self.dir)?;
+        let slab_text = encode_slab_id(old_id);
+        if !manifest
+            .tombstones
+            .iter()
+            .any(|tombstone| tombstone.slab_id == slab_text)
+        {
+            manifest.insert(Tombstone {
+                slab_id: slab_text,
+                storage_class: effective_class(storage_class),
+                eligible_at_ms: now.saturating_add(horizon),
+                size_bytes: old_size,
+                created_ms: now,
+                locators: old_locators.to_vec(),
+            });
+            manifest.save(&self.dir)?;
+        }
+        Ok(OldSlabRemoval::Tombstoned)
+    }
+
+    /// Delete an old slab's local file (and parity sidecar) and ask the
+    /// locator registry to delete any remote copies.
+    fn delete_old_slab_artifacts(&mut self, locators: &[String]) -> Result<()> {
+        for uri in locators {
+            if let Ok(name) = limnifs_core::locator::local_sidecar_name(uri) {
+                let path = self.dir.join(name);
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                let sidecar = self.dir.join(format!("{name}.ec"));
+                let _ = fs::remove_file(sidecar);
+            } else {
+                let _ = self.registry.delete(uri);
+            }
+        }
+        Ok(())
+    }
+
+    /// Roll any interrupted compaction journal forward (or roll back a
+    /// staging entry whose replacement file never landed), folding the
+    /// completed rewrites into `report` and `usage`.
+    fn recover_compaction(
+        &mut self,
+        now: u64,
+        report: &mut CompactReport,
+        usage: &mut Vec<(RetrievalTier, u64, u64)>,
+    ) -> Result<()> {
+        let Some(journal) = crate::compact::load_journal(&self.dir)? else {
+            return Ok(());
+        };
+        report.resume_pending = true;
+        let mut processed = 0u64;
+        for entry in &journal.entries {
+            processed += 1;
+            if let Some(slab) = self.recover_compaction_entry(entry, now)? {
+                usage.push((slab.tier, slab.old_bytes, 1));
+                report.candidate_slabs += 1;
+                report.record_slab(slab);
+            }
+        }
+        report.recovered_entries = processed;
+        crate::compact::remove_journal(&self.dir)?;
+        Ok(())
+    }
+
+    /// Resolve one compact journal entry against the on-disk slab and
+    /// index state.
+    fn recover_compaction_entry(
+        &mut self,
+        entry: &CompactJournalEntry,
+        now: u64,
+    ) -> Result<Option<CompactSlab>> {
+        let old_id = crate::tombstone::decode_slab_id(&entry.old_slab_id)?;
+        let new_id = crate::tombstone::decode_slab_id(&entry.new_slab_id)?;
+        let live_drops: Vec<[u8; 32]> = entry
+            .live_drop_ids
+            .iter()
+            .map(|text| crate::compact::decode_drop_id(text))
+            .collect::<Result<Vec<_>>>()?;
+        let new_name = limnifs_core::locator::local_sidecar_name(&entry.new_locator)
+            .map_err(|error| VaultError::Corrupt(format!("compact journal locator: {error}")))?;
+        let new_path = self.dir.join(new_name);
+        let new_valid = crate::compact::validate_replacement_slab(&new_path, &new_id, &live_drops);
+        let new_registered = self.store.index.slab_record(&new_id).is_some();
+        let new_mapped = live_drops
+            .iter()
+            .all(|drop_id| self.store.index.slab_of(drop_id) == Some(new_id));
+        let old_registered = self.store.index.slab_record(&old_id).is_some();
+        let mut any_mapped_old = false;
+        self.store.index.for_each_drop(&mut |_, owner| {
+            if owner == old_id {
+                any_mapped_old = true;
+            }
+        });
+        if !new_valid {
+            if new_registered || new_mapped {
+                return Err(VaultError::Corrupt(format!(
+                    "compact journal: replacement slab {new_name} is missing or invalid \
+                     while the index references it"
+                )));
+            }
+            match fs::remove_file(&new_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            return Ok(None);
+        }
+        if !(new_registered && new_mapped) || old_registered || any_mapped_old {
+            self.compact_swap_index(
+                &old_id,
+                &new_id,
+                &entry.new_locator,
+                entry.old_storage_class,
+                &live_drops,
+            )?;
+        }
+        let removal = self.compact_finish_old(
+            &old_id,
+            &entry.old_locators,
+            entry.old_storage_class,
+            entry.old_size_bytes,
+            now,
+        )?;
+        if removal == OldSlabRemoval::ProtectedWorm {
+            return Ok(None);
+        }
+        let tier = self.compact_slab_tier(&entry.old_locators, entry.old_storage_class);
+        let dead_drops = entry
+            .old_drop_ids
+            .len()
+            .saturating_sub(entry.live_drop_ids.len());
+        Ok(Some(CompactSlab {
+            old_slab_id: entry.old_slab_id.clone(),
+            new_slab_id: entry.new_slab_id.clone(),
+            old_bytes: entry.old_size_bytes,
+            new_bytes: entry.new_size_bytes,
+            reclaimed_bytes: entry.old_size_bytes.saturating_sub(entry.new_size_bytes),
+            live_drops: u64::try_from(entry.live_drop_ids.len()).unwrap_or(u64::MAX),
+            dead_drops: u64::try_from(dead_drops).unwrap_or(u64::MAX),
+            tier,
+            tombstoned: removal == OldSlabRemoval::Tombstoned,
+        }))
+    }
+
     /// The current tombstone manifest (read-only view).
     pub fn tombstones(&self) -> Result<TombstoneManifest> {
         TombstoneManifest::load(&self.dir)
@@ -3140,6 +3626,22 @@ fn is_vault_metadata(name: &str) -> bool {
     matches!(ext.as_str(), "json" | "lim" | "log" | "sock" | "tmp" | "ec")
 }
 
+/// WORM refusal message for one slab, if an active lock covers it.
+fn compact_worm_refusal(
+    ledger: &crate::worm::WormLedger,
+    slab_id: &SlabId,
+    now: u64,
+) -> Option<String> {
+    ledger
+        .check_delete(
+            crate::worm::WormObjectKind::Slab,
+            &crate::tierpolicy::slab_key(slab_id),
+            now,
+        )
+        .err()
+        .map(|error| error.to_string())
+}
+
 /// WORM / Object Lock refusal path (#115): a locked manifest or slab
 /// may not be deleted before its write-once window expires.
 fn check_worm_delete_guards(
@@ -3213,8 +3715,14 @@ fn write_content_addressed(path: &Path, bytes: &[u8]) -> Result<()> {
     {
         let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
         file.write_all(bytes)?;
+        file.sync_all()?;
     }
     fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -3712,5 +4220,243 @@ mod frame_audit_tests {
             audit_container(CODEC_LZ4, b"not a seekable container", 1, 4),
             ContainerAudit::Corrupt(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod compact_crash_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn workdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-compact-crash-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("workdir");
+        dir
+    }
+
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            for byte in z.to_le_bytes() {
+                if out.len() == len {
+                    break;
+                }
+                out.push(byte);
+            }
+        }
+        out
+    }
+
+    struct Partial {
+        work: PathBuf,
+        vault_dir: PathBuf,
+        vault: Vault,
+        old_slab: SlabId,
+        old_bytes: Vec<u8>,
+        keep: Vec<u8>,
+    }
+
+    fn partial(name: &str) -> Partial {
+        let work = workdir(name);
+        let vault_dir = work.join("vault");
+        let src = work.join("src");
+        fs::create_dir_all(&src).expect("src");
+        fs::write(src.join("a.bin"), noise(400_000, 5)).expect("a");
+        let keep = noise(200_000, 9);
+        fs::write(src.join("b.bin"), &keep).expect("b");
+        let opts = SnapshotOptions {
+            avg_chunk_size: Some(131_072),
+            ..SnapshotOptions::default()
+        };
+        let mut vault = Vault::open(&vault_dir).expect("open");
+        vault.snapshot(&src, "s1", &opts).expect("s1");
+        let slabs = vault.slab_ids();
+        assert_eq!(slabs.len(), 1, "fixture expects one slab");
+        let old_slab = slabs[0];
+        let old_bytes = fs::read(
+            vault
+                .slab_paths()
+                .expect("paths")
+                .into_iter()
+                .find(|(id, _)| *id == old_slab)
+                .map(|(_, path)| path)
+                .expect("path"),
+        )
+        .expect("read slab");
+        fs::remove_file(src.join("a.bin")).expect("delete a");
+        vault.snapshot(&src, "s2", &opts).expect("s2");
+        vault.snapshot(&src, "s3", &opts).expect("s3");
+        let prune = vault.prune_keep_latest(2).expect("prune");
+        assert_eq!(prune.dead_slabs, 0);
+        assert!(prune.dead_drops > 0);
+        Partial {
+            work,
+            vault_dir,
+            vault,
+            old_slab,
+            old_bytes,
+            keep,
+        }
+    }
+
+    fn stage(fx: &mut Partial, ordinal: u64) -> (CompactJournalEntry, Vec<u8>, String) {
+        let live = fx.vault.compact_live_drops().expect("live");
+        let record = fx
+            .vault
+            .store
+            .index
+            .slab_record(&fx.old_slab)
+            .cloned()
+            .expect("record");
+        let mut mapped = Vec::new();
+        fx.vault.store.index.for_each_drop(&mut |drop_id, slab| {
+            if slab == fx.old_slab {
+                mapped.push(*drop_id);
+            }
+        });
+        let live_here: BTreeSet<[u8; 32]> = mapped
+            .into_iter()
+            .filter(|drop_id| live.contains(drop_id))
+            .collect();
+        let RebuildOutcome::Built(plan) =
+            crate::compact::rebuild_slab(&fx.old_bytes, &live_here, ordinal).expect("plan")
+        else {
+            panic!("expected a partially-live slab");
+        };
+        let entry = CompactJournalEntry {
+            old_slab_id: encode_slab_id(&fx.old_slab),
+            old_locators: record.locators.clone(),
+            old_storage_class: record.storage_class,
+            old_size_bytes: fx.old_bytes.len() as u64,
+            new_slab_id: encode_slab_id(&plan.new_slab_id),
+            new_locator: plan.new_locator.clone(),
+            new_size_bytes: plan.bytes.len() as u64,
+            live_drop_ids: plan.live_drop_ids.iter().map(encode_drop_id).collect(),
+            old_drop_ids: plan.old_drop_ids.iter().map(encode_drop_id).collect(),
+        };
+        let name = limnifs_core::locator::local_sidecar_name(&plan.new_locator)
+            .expect("local")
+            .to_string();
+        (entry, plan.bytes, name)
+    }
+
+    fn assert_restores_keep(vault: &mut Vault, work: &Path, keep: &[u8]) {
+        let dest = work.join(format!("restore-{}", now_ms()));
+        vault.restore(2, None, &dest, false).expect("restore");
+        assert_eq!(fs::read(dest.join("b.bin")).expect("b"), keep);
+    }
+
+    #[test]
+    fn crash_before_replacement_file_rolls_back_and_resumes() {
+        let mut fx = partial("before-file");
+        let projected = fx.vault.compact_dry_run().expect("dry");
+        let (entry, _new_bytes, new_name) = stage(&mut fx, 1);
+        let new_id = crate::tombstone::decode_slab_id(&entry.new_slab_id).expect("id");
+        crate::compact::save_journal(&fx.vault_dir, &CompactJournal::with_entry(entry.clone()))
+            .expect("journal");
+        // No replacement file was written before the crash.
+        drop(fx.vault);
+        let mut vault = Vault::open(&fx.vault_dir).expect("reopen");
+        assert_restores_keep(&mut vault, &fx.work, &fx.keep);
+        let report = vault.compact().expect("resume compact");
+        assert!(report.resume_pending || report.recovered_entries == 1);
+        assert_eq!(report.compacted_slabs, 1);
+        assert_eq!(report.reclaimed_bytes, projected.reclaimed_bytes);
+        assert!(!vault.slab_ids().contains(&fx.old_slab));
+        assert!(vault.slab_ids().contains(&new_id));
+        assert!(fx.vault_dir.join(&new_name).exists());
+        assert!(!fx
+            .vault_dir
+            .join(crate::compact::COMPACT_JOURNAL_FILE)
+            .exists());
+        assert_restores_keep(&mut vault, &fx.work, &fx.keep);
+        let outcome = vault.verify(None, None).expect("verify");
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        let _ = fs::remove_dir_all(&fx.work);
+    }
+
+    #[test]
+    fn crash_after_index_swap_resumes_old_slab_cleanup() {
+        let mut fx = partial("after-swap");
+        let projected = fx.vault.compact_dry_run().expect("dry");
+        let (entry, new_bytes, new_name) = stage(&mut fx, 1);
+        let new_id = crate::tombstone::decode_slab_id(&entry.new_slab_id).expect("id");
+        let live_ids: Vec<[u8; 32]> = entry
+            .live_drop_ids
+            .iter()
+            .map(|text| crate::compact::decode_drop_id(text).expect("drop"))
+            .collect();
+        crate::compact::save_journal(&fx.vault_dir, &CompactJournal::with_entry(entry.clone()))
+            .expect("journal");
+        write_content_addressed(&fx.vault_dir.join(&new_name), &new_bytes).expect("write new");
+        fx.vault
+            .compact_swap_index(
+                &fx.old_slab,
+                &new_id,
+                &entry.new_locator,
+                entry.old_storage_class,
+                &live_ids,
+            )
+            .expect("swap");
+        // Crash before the old slab is deleted and the journal removed.
+        let old_path = fx
+            .vault_dir
+            .join(limnifs_core::locator::local_sidecar_name(&entry.old_locators[0]).expect("old"));
+        assert!(old_path.exists(), "old slab still present at crash point");
+        drop(fx.vault);
+
+        // Reopen: the committed index points at the complete new slab,
+        // so the vault is readable before recovery runs.
+        let mut vault = Vault::open(&fx.vault_dir).expect("reopen");
+        assert_restores_keep(&mut vault, &fx.work, &fx.keep);
+        let report = vault.compact().expect("resume compact");
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.compacted_slabs, 1);
+        assert_eq!(report.reclaimed_bytes, projected.reclaimed_bytes);
+        assert!(!old_path.exists(), "old slab deleted by recovery");
+        assert!(!fx
+            .vault_dir
+            .join(crate::compact::COMPACT_JOURNAL_FILE)
+            .exists());
+        assert_eq!(vault.slab_ids(), vec![new_id]);
+        assert_restores_keep(&mut vault, &fx.work, &fx.keep);
+        let _ = fs::remove_dir_all(&fx.work);
+    }
+
+    #[test]
+    fn corrupted_replacement_file_rolls_back_and_compacts_fresh() {
+        let mut fx = partial("corrupt-new");
+        let (entry, new_bytes, new_name) = stage(&mut fx, 1);
+        crate::compact::save_journal(&fx.vault_dir, &CompactJournal::with_entry(entry.clone()))
+            .expect("journal");
+        fs::write(
+            fx.vault_dir.join(&new_name),
+            &new_bytes[..new_bytes.len() / 2],
+        )
+        .expect("truncated new slab");
+        let old_path = fx
+            .vault_dir
+            .join(limnifs_core::locator::local_sidecar_name(&entry.old_locators[0]).expect("old"));
+        drop(fx.vault);
+        let mut vault = Vault::open(&fx.vault_dir).expect("reopen");
+        assert_restores_keep(&mut vault, &fx.work, &fx.keep);
+        let report = vault.compact().expect("compact after corrupt stage");
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.compacted_slabs, 1);
+        assert!(!vault.slab_ids().contains(&fx.old_slab));
+        assert!(!old_path.exists());
+        assert!(fx.vault_dir.join(&new_name).exists());
+        assert_restores_keep(&mut vault, &fx.work, &fx.keep);
+        let _ = fs::remove_dir_all(&fx.work);
     }
 }

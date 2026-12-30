@@ -37,16 +37,69 @@ silently ignored. `vault.toml` and the other metadata files (`*.json`,
 `*.lim`, `*.log`, `*.tmp`, `*.ec`, `vault.idx`, `vault.wal`,
 `limnium.lock`, `vault.lock`, `catalog.lock`, `vault.sock`) are excluded from `slab_bytes` accounting.
 
-## Reclaim: exact slab deletes, no repack
+## Reclaim: exact slab deletes, then compaction for live slabs
 
 Slabs are content-addressed and immutable, so prune never rewrites a
 live slab. Deleting a snapshot walks the retained manifests (zero slab
 reads), finds the drops that only dead snapshots referenced, and
 deletes exactly the slabs that hold none of the surviving drops — no
-"fully-empty band only" limitation, and no restic-style repack. After
-deleting 80% of the files and pruning to the surviving snapshot the
-reclaim is slab-exact (pinned by
+"fully-empty band only" limitation. After deleting 80% of the files and
+pruning to the surviving snapshot the reclaim is slab-exact (pinned by
 `limnium-core/tests/sparse_container.rs`).
+
+Dead drops that share a slab with surviving drops keep their bytes
+after prune (the drop is gone from the index, the bytes are not).
+`limnium compact` repacks those partially-live slabs:
+
+```sh
+limnium compact --dry-run   # projection only: reclaimed bytes + retrieval cost
+limnium compact             # rewrite, swap index, retire old slabs
+```
+
+* **Detection.** Live drops are the union of drops referenced by the
+  surviving catalog manifests (the reverse-index view); every other
+  drop record physically present in a slab is dead. A slab is a
+  candidate when it has at least one live drop and at least one dead
+  record.
+* **Rewrite.** Surviving drop records and their stored payload bytes
+  are copied verbatim into a fresh slab (a new `slab-<ordinal>-<hash8>.bin`
+  with the engine's slab id over the new content): codec, AEAD
+  ciphertext, dictionary id, seekable flag, and the slab crypto hint
+  are preserved, so drop ids and thin manifests do not change.
+  Encrypted (sealed) vaults stay sealed — the deterministic per-drop
+  nonce derives from the drop id, so no re-seal or master key is
+  needed. Erasure-coded or multi-window slabs are reported and left
+  untouched.
+* **Durability.** The replacement slab is written and fsynced first;
+  the drop→slab mapping and locator update commit atomically through
+  the engine checkpoint (`vault.idx` temp + fsync + rename, WAL reset);
+  only after that is the old slab deleted (or staged as a billable
+  horizon tombstone when its storage class carries one). A JSON journal
+  (`compact.journal.json`) stages each rewrite, so a `kill -9` at any
+  point leaves the vault readable — the index points at either the old
+  slab or the complete replacement — and the next `limnium compact`
+  resumes: it rolls the staged entry forward when the replacement slab
+  landed, or rolls it back when it did not.
+* **Dry run mutates nothing.** `--dry-run` reads local slabs only,
+  reports the per-slab rewrite plan, the projected reclaimed bytes
+  (`before − after`, matching the real run exactly), and the projected
+  tier/retrieval cost from the locator registry's cost model. A
+  remote-only slab is reported as requiring hydration rather than
+  fetched during a dry run.
+* **Cold / remote locators.** A real run hydrates a remote-only slab
+  through the locator registry and hydration cache (deep-archive
+  restore workflow included), rewrites locally, then removes the old
+  remote copies via the registry (or stages a billable-horizon tombstone
+  first when its storage class carries one, exactly like prune). A slab
+  whose locator is unreachable
+  or above the retrieval ceiling is reported as skipped and left
+  untouched.
+* **WORM and holds.** A slab covered by an active WORM/Object Lock is
+  skipped with an explicit reason in the report; legal holds on
+  snapshots do not block compaction because snapshots, manifests, and
+  their drops are preserved. Tombstoned old slabs follow the same
+  billable-horizon and GC rules as prune. Like prune/gc, compaction
+  assumes quiescent writers in shared multi-host mode.
 
 ## Growth: append-only
 
