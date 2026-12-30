@@ -199,6 +199,14 @@ pub fn borg_untrusted_parsers(bytes: &[u8]) -> usize {
     crate::borg::parse_items_for_fuzz(bytes).unwrap_or(0)
 }
 
+/// Drive the QCOW2 header/L1/L2 parser and cluster reader (#251) over
+/// arbitrary bytes; returns the number of virtual bytes read when the
+/// bytes open as a qcow2 image (0 when rejected).
+#[must_use]
+pub fn device_qcow2_probe(bytes: &[u8]) -> usize {
+    crate::device::probe_qcow2_bytes(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +337,20 @@ mod tests {
         let item = [0x81, 0xa4, b'p', b'a', b't', b'h', 0xa1, b'a'];
         assert_eq!(borg_untrusted_parsers(&item), 1);
         assert_eq!(borg_untrusted_parsers(b"\xc1"), 0);
+    }
+
+    #[test]
+    fn qcow2_probe_rejects_junk_without_panicking() {
+        assert_eq!(device_qcow2_probe(b""), 0);
+        assert_eq!(device_qcow2_probe(b"QFI\xfb"), 0);
+        assert_eq!(device_qcow2_probe(b"not a qcow2 image at all"), 0);
+        let mut giant = vec![0u8; 64];
+        giant[..4].copy_from_slice(b"QFI\xfb");
+        giant[4..8].copy_from_slice(&3u32.to_be_bytes());
+        giant[20..24].copy_from_slice(&9u32.to_be_bytes());
+        giant[24..32].copy_from_slice(&u64::MAX.to_be_bytes());
+        giant[36..40].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(device_qcow2_probe(&giant), 0);
     }
 
     #[test]

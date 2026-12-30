@@ -849,12 +849,9 @@ fn select_one(entries: &[SnapshotEntry], selector: &str) -> Result<SnapshotEntry
             .cloned()
             .ok_or_else(|| VaultError::InvalidInput("source vault has no snapshots".to_string()));
     }
-    if let Ok(seq) = selector.parse::<u64>() {
-        return entries
-            .iter()
-            .find(|entry| entry.seq == seq)
-            .cloned()
-            .ok_or(VaultError::SnapshotNotFound(seq));
+    let numeric_seq = selector.parse::<u64>().ok();
+    if let Some(entry) = numeric_seq.and_then(|seq| entries.iter().find(|e| e.seq == seq)) {
+        return Ok(entry.clone());
     }
     let lower = selector.to_ascii_lowercase();
     if let Some(entry) = entries
@@ -895,9 +892,12 @@ fn select_one(entries: &[SnapshotEntry], selector: &str) -> Result<SnapshotEntry
         .collect();
     match tagged.as_slice() {
         [only] => Ok((*only).clone()),
-        [] => Err(VaultError::InvalidInput(format!(
-            "snapshot selector `{selector}` matched no source snapshot"
-        ))),
+        [] => Err(match numeric_seq {
+            Some(seq) => VaultError::SnapshotNotFound(seq),
+            None => VaultError::InvalidInput(format!(
+                "snapshot selector `{selector}` matched no source snapshot"
+            )),
+        }),
         many => {
             let seqs: Vec<String> = many.iter().map(|entry| format!("#{}", entry.seq)).collect();
             Err(VaultError::InvalidInput(format!(
@@ -1030,6 +1030,7 @@ mod tests {
                 excluded_files: 0,
                 excluded_bytes: 0,
                 snapshot_session: None,
+                device: None,
             },
             SnapshotEntry {
                 seq: 2,
@@ -1047,6 +1048,7 @@ mod tests {
                 excluded_files: 0,
                 excluded_bytes: 0,
                 snapshot_session: None,
+                device: None,
             },
         ];
         assert_eq!(
@@ -1084,5 +1086,34 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![2]
         );
+    }
+
+    #[test]
+    fn numeric_root_prefix_is_not_misread_as_sequence() {
+        let entry = SnapshotEntry {
+            seq: 2,
+            root: "93481274deadbeef".to_string(),
+            created_ms: 2,
+            tag: "digits".to_string(),
+            source: String::new(),
+            manifest: "00000002-93481274deadbeef.lim".to_string(),
+            new_slabs: 0,
+            new_drops: 0,
+            logical_bytes: 0,
+            regular_files: 0,
+            duration_ms: 0,
+            signature: None,
+            excluded_files: 0,
+            excluded_bytes: 0,
+            snapshot_session: None,
+            device: None,
+        };
+        let entries = vec![entry];
+        let selected = select_snapshots(&entries, &["93481274".to_string()]).expect("prefix");
+        assert_eq!(selected[0].seq, 2);
+        assert!(matches!(
+            select_snapshots(&entries, &["999".to_string()]),
+            Err(VaultError::SnapshotNotFound(999))
+        ));
     }
 }

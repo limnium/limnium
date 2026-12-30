@@ -1528,6 +1528,7 @@ fn local_catalog_entry(name: &str, manifest: &[u8], created_ms: u64) -> Option<S
         excluded_files: 0,
         excluded_bytes: 0,
         snapshot_session: None,
+        device: None,
     })
 }
 

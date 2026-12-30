@@ -227,6 +227,7 @@
     "cli.cmd.anchor.about": "Подписанный якорь каталога: показать, подписать или проверить заголовок каталога (обнаружение отката для `catalog.json`)",
     "cli.cmd.compliance.about": "Подписанный отчёт о соответствии: собирает свидетельства хранения, целостности, удержаний и RPO, подписывает и проверяет его, отмечая отклонения (#210)",
     "cli.cmd.device.about": "Резервное копирование устройств iPhone/iPad: проверка или импорт локальной копии; проверка снимков устройства (#94)",
+    "cli.cmd.disk.about": "Резервное копирование блочных устройств и образов дисков виртуальных машин: снимки образов raw или qcow2, восстановление и экспорт (#251)",
     "cli.cmd.photos.about": "Проверка, резервное копирование и экспорт библиотеки «Фото» (`.photoslibrary`) (#94)",
     "cli.cmd.recovery.about": "Bootable recovery orchestration (#93): recovery plan, self-contained recovery kit (binaries, runbook, checksums, restore scripts), kit verification, and the explicit macOS APFS local-snapshot hook",
     "cli.cmd.target.about": "Guided network / Time-Capsule-class target pairing (#93): local mounted volumes (registered as `local-dir` provider endpoints) and `limnium serve` endpoints (credential references only)",

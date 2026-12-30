@@ -1723,6 +1723,7 @@ mod tests {
             excluded_files: 0,
             excluded_bytes: 0,
             snapshot_session: None,
+            device: None,
         };
         // day 0 (before the 10-day period), day 5, day 7, day 11 (> now).
         let entries = vec![

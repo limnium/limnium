@@ -21,6 +21,7 @@ Limnium does not control. Each target is a thin harness over
 | `anchor_json` | `catalog.anchor.json` |
 | `restic_repo` | restic tree, snapshot, index, and key-file JSON (#205) |
 | `borg_repo` | Borg 1.x manifest/archive/items msgpack, key blob, chunk decompression (#205) |
+| `device_qcow2` | QCOW2 header, L1/L2 tables, and compressed cluster reads (#251) |
 
 Seeds live in `corpus/<target>/`, magic-byte dictionaries in `dict/<target>.dict`,
 and per-target `-max_len` in `fuzz_targets/<target>.options`. There is no

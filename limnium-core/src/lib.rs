@@ -21,6 +21,7 @@ pub mod consolidate;
 pub mod continuous;
 pub mod cost;
 pub mod credentials;
+pub mod device;
 pub mod diagnostics;
 pub mod disclosure;
 pub mod docker_volume;
@@ -144,6 +145,11 @@ pub use cost::{
 };
 pub use credentials::{
     CredentialError, CredentialRef, KeychainBackend, MemoryKeychain, SecretString, SystemKeychain,
+};
+pub use device::{
+    BlockSource, ChangedBitmap, DeviceBackupOptions, DeviceBackupReport, DeviceExportFormat,
+    DeviceExportOptions, DeviceExportReport, DeviceImageFormat, DeviceMetadata,
+    DeviceRestoreOptions, DeviceRestoreReport, Qcow2Source, RawSource, TargetKind,
 };
 pub use diagnostics::{
     build_diagnostics, bundle_json, redact_path, redact_text, write_bundle, ConfigInfo, CostInfo,

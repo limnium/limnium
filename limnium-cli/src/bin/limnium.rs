@@ -1229,6 +1229,59 @@ enum DeviceAction {
 }
 
 #[derive(Clone, Debug, Subcommand)]
+enum DiskAction {
+    /// Back up a raw block device/image or a qcow2 disk image into the vault (#251).
+    Backup {
+        /// Source raw image, block device, or qcow2 image.
+        #[arg(long)]
+        source: PathBuf,
+        /// Snapshot tag (default: disk).
+        #[arg(long, default_value = "disk")]
+        tag: String,
+        /// Source format: auto, raw, or qcow2.
+        #[arg(long, default_value = "auto")]
+        format: String,
+        /// Optional changed-region bitmap (JSON) for incremental backups.
+        #[arg(long)]
+        changed_bitmap: Option<PathBuf>,
+    },
+    /// Restore a device snapshot to a raw image file or block device.
+    Restore {
+        /// Snapshot sequence number.
+        seq: u64,
+        /// Destination raw image file or block device.
+        #[arg(long)]
+        to: PathBuf,
+        /// Replace an existing regular file.
+        #[arg(long)]
+        overwrite: bool,
+        /// Explicitly allow writing to a block device (required for
+        /// device nodes and `/dev/...` paths).
+        #[arg(long)]
+        confirm_block_device: bool,
+    },
+    /// Export a device snapshot preserving its original partition table (raw or qcow2).
+    Export {
+        /// Snapshot sequence number.
+        seq: u64,
+        /// Destination image file.
+        #[arg(long)]
+        to: PathBuf,
+        /// Export format: raw or qcow2.
+        #[arg(long, default_value = "raw")]
+        format: String,
+        /// Replace an existing regular file.
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Show the device metadata recorded for a snapshot.
+    Info {
+        /// Snapshot sequence number.
+        seq: u64,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
 enum PhotosAction {
     /// Inspect a `.photoslibrary` package (no vault needed).
     Inspect {
@@ -2767,6 +2820,11 @@ enum Cmd {
         #[command(subcommand)]
         action: DeviceAction,
     },
+    /// Block-device and VM disk-image backup: snapshot raw or qcow2 images, restore, and export (#251).
+    Disk {
+        #[command(subcommand)]
+        action: DiskAction,
+    },
     /// Inspect, snapshot, and export a Photos library (`.photoslibrary`) (#94).
     Photos {
         #[command(subcommand)]
@@ -3454,6 +3512,7 @@ fn run_cli() -> ExitCode {
                         | ExportAction::Nbd { .. },
                 }
                 | Cmd::Device { .. }
+                | Cmd::Disk { .. }
                 | Cmd::Photos { .. }
                 | Cmd::Target { .. }
                 | Cmd::Secret { .. }
@@ -5099,6 +5158,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         ),
         Cmd::Compliance { action } => compliance_cmd(vault_dir, &action),
         Cmd::Device { action } => device_cmd(vault_dir, identity, &action),
+        Cmd::Disk { action } => disk_cmd(vault_dir, identity, &action),
         Cmd::Photos { action } => photos_cmd(vault_dir, identity, &action),
         Cmd::Recovery { action } => recovery_cmd(vault_dir, action),
         Cmd::Target { action } => target_cmd(vault_dir, action),
@@ -14005,6 +14065,10 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "compliance-verify" => print_compliance_verify(value),
         "device-inspect" => print_ios_info(value),
         "device-import" => print_ios_import(value),
+        "disk-backup" => print_disk_backup(value),
+        "disk-restore" => print_disk_restore(value),
+        "disk-export" => print_disk_export(value),
+        "disk-info" => print_disk_info(value),
         "photos-inspect" => print_photos_info(value),
         "photos-backup" => print_photos_backup(value),
         "photos-export" => print_photos_export(value),
@@ -16008,6 +16072,147 @@ fn device_cmd(vault_dir: &Path, identity: Option<&Path>, action: &DeviceAction) 
     }
 }
 
+fn parse_disk_backup_format(
+    text: &str,
+) -> Result<Option<limnium_core::DeviceImageFormat>, limnium_core::VaultError> {
+    if text.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    limnium_core::DeviceImageFormat::parse(text)
+        .map(Some)
+        .ok_or_else(|| {
+            limnium_core::VaultError::InvalidInput(format!(
+                "unknown --format `{text}` (expected auto, raw, or qcow2)"
+            ))
+        })
+}
+
+fn disk_cmd(vault_dir: &Path, identity: Option<&Path>, action: &DiskAction) -> CmdResult {
+    match action {
+        DiskAction::Backup {
+            source,
+            tag,
+            format,
+            changed_bitmap,
+        } => {
+            let format = parse_disk_backup_format(format)?;
+            let options = limnium_core::DeviceBackupOptions {
+                format,
+                changed_bitmap: changed_bitmap.clone(),
+                sector_size: None,
+            };
+            with_existing_vault(vault_dir, false, identity, |vault| {
+                let snapshot_opts = SnapshotOptions::default();
+                let report = vault.snapshot_device(source, tag, &snapshot_opts, &options)?;
+                to_json(report)
+            })
+        }
+        DiskAction::Restore {
+            seq,
+            to,
+            overwrite,
+            confirm_block_device,
+        } => with_existing_vault(vault_dir, false, identity, |vault| {
+            let options = limnium_core::DeviceRestoreOptions {
+                overwrite: *overwrite,
+                confirm_block_device: *confirm_block_device,
+            };
+            let report = vault.restore_device(*seq, to, &options)?;
+            to_json(report)
+        }),
+        DiskAction::Export {
+            seq,
+            to,
+            format,
+            overwrite,
+        } => {
+            let format = limnium_core::DeviceExportFormat::parse(format).ok_or_else(|| {
+                limnium_core::VaultError::InvalidInput(format!(
+                    "unknown --format `{format}` (expected raw or qcow2)"
+                ))
+            })?;
+            let options = limnium_core::DeviceExportOptions {
+                format,
+                overwrite: *overwrite,
+            };
+            with_existing_vault(vault_dir, false, identity, |vault| {
+                let report = vault.export_device(*seq, to, &options)?;
+                to_json(report)
+            })
+        }
+        DiskAction::Info { seq } => with_existing_vault(vault_dir, false, identity, |vault| {
+            let metadata = vault.device_info(*seq)?;
+            to_json(metadata)
+        }),
+    }
+}
+
+fn print_disk_backup(value: &serde_json::Value) {
+    println!(
+        "disk backup: snapshot #{} · {} · {} · {} sector · {} partition table {}",
+        value["snapshot"],
+        value["format"].as_str().unwrap_or("?"),
+        fmt_bytes(value["virtual_size"].as_u64().unwrap_or(0)),
+        value["sector_size"],
+        value["partition_table"].as_str().unwrap_or("?"),
+        value["partition_table_hash"].as_str().unwrap_or("?"),
+    );
+    println!(
+        "  source: {} · data {} · sparse {} · new slabs {} · new drops {} ({})",
+        value["source"].as_str().unwrap_or("?"),
+        fmt_bytes(value["data_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["sparse_bytes"].as_u64().unwrap_or(0)),
+        value["new_slabs"],
+        value["new_drops"],
+        fmt_bytes(value["logical_bytes"].as_u64().unwrap_or(0)),
+    );
+}
+
+fn print_disk_restore(value: &serde_json::Value) {
+    println!(
+        "disk restore: snapshot #{} -> {} ({}) · {} · data {} · sparse {} · partition table {}",
+        value["seq"],
+        value["target"].as_str().unwrap_or("?"),
+        value["target_kind"].as_str().unwrap_or("?"),
+        fmt_bytes(value["virtual_size"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["data_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["sparse_bytes"].as_u64().unwrap_or(0)),
+        if value["partition_table_verified"].as_bool() == Some(true) {
+            "verified"
+        } else {
+            "unverified"
+        },
+    );
+}
+
+fn print_disk_export(value: &serde_json::Value) {
+    println!(
+        "disk export: snapshot #{} -> {} ({}) · {} · data {} · sparse {} · partition table {}",
+        value["seq"],
+        value["target"].as_str().unwrap_or("?"),
+        value["format"].as_str().unwrap_or("?"),
+        fmt_bytes(value["file_size"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["data_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["sparse_bytes"].as_u64().unwrap_or(0)),
+        if value["partition_table_verified"].as_bool() == Some(true) {
+            "verified"
+        } else {
+            "unverified"
+        },
+    );
+}
+
+fn print_disk_info(value: &serde_json::Value) {
+    println!(
+        "device snapshot: {} · {} · {} sector · {} partition table {}",
+        value["format"].as_str().unwrap_or("?"),
+        fmt_bytes(value["virtual_size"].as_u64().unwrap_or(0)),
+        value["sector_size"],
+        value["partition_table"].as_str().unwrap_or("?"),
+        value["partition_table_hash"].as_str().unwrap_or("?"),
+    );
+}
+
 fn photos_cmd(vault_dir: &Path, identity: Option<&Path>, action: &PhotosAction) -> CmdResult {
     match action {
         PhotosAction::Inspect { path } => {
@@ -16834,6 +17039,12 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             DeviceAction::Inspect { .. } => "device-inspect",
             DeviceAction::Import { .. } => "device-import",
             DeviceAction::Verify { .. } => "device-verify",
+        },
+        Cmd::Disk { action } => match action {
+            DiskAction::Backup { .. } => "disk-backup",
+            DiskAction::Restore { .. } => "disk-restore",
+            DiskAction::Export { .. } => "disk-export",
+            DiskAction::Info { .. } => "disk-info",
         },
         Cmd::Photos { action } => match action {
             PhotosAction::Inspect { .. } => "photos-inspect",

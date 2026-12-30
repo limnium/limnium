@@ -118,6 +118,11 @@ pub struct SnapshotEntry {
     /// snapshot created). Omitted for catalogs written before #195.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_session: Option<crate::snapshot_session::SnapshotSessionRecord>,
+    /// Block-device / VM disk-image metadata recorded for device
+    /// snapshots (#251): size, sector size, partition table and hash.
+    /// Omitted for ordinary tree snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<crate::device::DeviceMetadata>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1147,7 +1152,8 @@ impl Vault {
                     source_key.clone(),
                     tag,
                     excluded,
-                    session_record.clone(),
+                    Some(session_record.clone()),
+                    None,
                 )?;
                 drop(catalog_lock);
                 self.store.checkpoint()?;
@@ -1227,11 +1233,290 @@ impl Vault {
             source_key,
             tag,
             excluded,
-            session_record,
+            Some(session_record),
+            None,
         )?;
         drop(catalog_lock);
         self.store.checkpoint()?;
         Ok(entry)
+    }
+
+    /// Back up a raw block device/image or a qcow2 disk image into the
+    /// vault (#251).
+    ///
+    /// The image is streamed through the bounded [`crate::device`] block
+    /// source into a sparse `device.img` staging file (all-zero chunks
+    /// never touch the staging file), then committed through the same
+    /// flat snapshot write path as directory snapshots: content-defined
+    /// chunks deduplicate against the whole vault registry, snapshots
+    /// stay thin manifests, and device metadata (size, sector size,
+    /// partition-table hash) is recorded on the catalog entry.
+    ///
+    /// With `device_opts.changed_bitmap`, unchanged regions are copied
+    /// from the previous device snapshot of the same source and only the
+    /// flagged regions are re-read from the live device.
+    #[allow(clippy::too_many_lines)]
+    pub fn snapshot_device(
+        &mut self,
+        source: &Path,
+        tag: &str,
+        opts: &SnapshotOptions,
+        device_opts: &crate::device::DeviceBackupOptions,
+    ) -> Result<crate::device::DeviceBackupReport> {
+        let started = self.clock_ms();
+        self.require_key_for_encrypted("snapshot")?;
+        if self.multi_host {
+            self.refresh()?;
+        }
+        let source_key = format!("device:{}", canonical_key(source));
+        let mut block = crate::device::open_block_source(source, device_opts.format)?;
+        let mut metadata = crate::device::detect_metadata(block.as_mut())?;
+        crate::device::apply_sector_size_override(&mut metadata, device_opts.sector_size)?;
+
+        let staging = crate::device::TempStaging::new()?;
+        let staged_root = staging.path().to_path_buf();
+        let staged_image = staged_root.join(crate::device::DEVICE_IMAGE_NAME);
+        let (stats, changed_bytes) = self.stage_device_source(
+            &mut *block,
+            &source_key,
+            &metadata,
+            &staged_image,
+            device_opts,
+        )?;
+        crate::device::normalize_staged_file(&staged_image)?;
+        drop(block);
+
+        let mut config = snapshot_config(opts)?;
+        // Device snapshots dedupe by content-defined chunks against the
+        // vault registry; the freshly created staging inode's stat data
+        // (ctime) must never trigger the directory carry-forward
+        // prefilter, and temp-dir metadata is not reproducible.
+        config.carry_forward = false;
+        config.capture_extended_metadata = false;
+
+        let excluded = crate::exclusions::ExcludedCounts::default();
+        let entry = if let Some(key) = self.master_key.clone() {
+            let written = self.write_snapshot_encrypted(&staged_root, None, &config, &key, opts)?;
+            let catalog_lock = multihost::CatalogLock::acquire(&self.dir)?;
+            let entry = self.record_snapshot_locked(
+                &written,
+                opts,
+                started,
+                source_key,
+                tag,
+                excluded,
+                None,
+                Some(metadata.clone()),
+            )?;
+            drop(catalog_lock);
+            self.store.checkpoint()?;
+            entry
+        } else {
+            if self.multi_host {
+                self.store.refresh()?;
+            }
+            let artifact = self.write_against_vault(&staged_root, None, &config)?;
+            let placement = self.placement_for(&artifact.slabs, opts.slab_storage_class);
+            let registrations = Self::slab_registrations(&artifact, &placement);
+            self.write_artifact_files(&artifact)?;
+            let catalog_lock = multihost::CatalogLock::acquire(&self.dir)?;
+            let commit =
+                self.store
+                    .commit_snapshot_with_retry(&registrations, &mut |vault_ref| {
+                        let (_, root) =
+                            limnifs_core::vault::rewrite_as_thin(&artifact.bytes, vault_ref)?;
+                        Ok(*root.as_bytes())
+                    })?;
+            let entry = self.record_snapshot(
+                &artifact,
+                &commit,
+                opts,
+                started,
+                source_key,
+                tag,
+                excluded,
+                None,
+                Some(metadata.clone()),
+            )?;
+            drop(catalog_lock);
+            self.store.checkpoint()?;
+            entry
+        };
+        drop(staging);
+        Ok(crate::device::DeviceBackupReport {
+            snapshot: entry.seq,
+            source: entry.source.clone(),
+            format: metadata.format.clone(),
+            virtual_size: metadata.virtual_size,
+            sector_size: metadata.sector_size,
+            partition_table: metadata.partition_table.clone(),
+            partition_table_hash: metadata.partition_table_hash.clone(),
+            cluster_size: metadata.cluster_size,
+            data_bytes: stats.data_bytes,
+            sparse_bytes: stats.hole_bytes,
+            changed_bytes,
+            new_slabs: entry.new_slabs,
+            new_drops: entry.new_drops,
+            logical_bytes: entry.logical_bytes,
+            duration_ms: entry.duration_ms,
+        })
+    }
+
+    /// Stage the device image: full sparse copy, or previous-snapshot
+    /// copy overlaid with the changed regions from the live source.
+    fn stage_device_source(
+        &mut self,
+        block: &mut dyn crate::device::BlockSource,
+        source_key: &str,
+        metadata: &crate::device::DeviceMetadata,
+        staged_image: &Path,
+        device_opts: &crate::device::DeviceBackupOptions,
+    ) -> Result<(crate::device::SparseStreamStats, Option<u64>)> {
+        let Some(bitmap_path) = &device_opts.changed_bitmap else {
+            let stats = crate::device::stage_sparse_image(
+                block,
+                staged_image,
+                crate::device::DEFAULT_CHUNK_BYTES,
+            )?;
+            return Ok((stats, None));
+        };
+        let bitmap = crate::device::ChangedBitmap::load(bitmap_path)?;
+        let regions = bitmap.regions(metadata.virtual_size)?;
+        let previous = self
+            .catalog
+            .snapshots
+            .iter()
+            .rev()
+            .find(|entry| entry.source == source_key && entry.device.is_some())
+            .cloned()
+            .ok_or_else(|| {
+                VaultError::InvalidInput(format!(
+                    "changed-region bitmap requires a previous device snapshot for `{source_key}`"
+                ))
+            })?;
+        let previous_metadata = previous.device.clone().ok_or_else(|| {
+            VaultError::Corrupt(format!(
+                "snapshot {} is missing device metadata",
+                previous.seq
+            ))
+        })?;
+        if previous_metadata.virtual_size != metadata.virtual_size {
+            return Err(VaultError::InvalidInput(format!(
+                "changed-region bitmap requires the same image size: previous snapshot {} is {} bytes, current source is {} bytes",
+                previous.seq, previous_metadata.virtual_size, metadata.virtual_size
+            )));
+        }
+        let (inode, _) = self.device_snapshot_inode(previous.seq)?;
+        let drops = query::file_drops(&inode);
+        self.ensure_drop_ceiling(&drops)?;
+        let expected_size = metadata.virtual_size;
+        self.with_slab_source(|slab_source| {
+            crate::device::materialize_inode_sparse(
+                &inode,
+                slab_source,
+                expected_size,
+                staged_image,
+                crate::device::DEFAULT_CHUNK_BYTES,
+            )
+        })?;
+        let stats = crate::device::overlay_regions(
+            block,
+            staged_image,
+            &regions,
+            crate::device::DEFAULT_CHUNK_BYTES,
+        )?;
+        let changed_bytes = regions.iter().map(|(begin, end)| end - begin).sum();
+        Ok((stats, Some(changed_bytes)))
+    }
+
+    /// Locate the `device.img` inode of a device snapshot.
+    fn device_snapshot_inode(
+        &self,
+        seq: u64,
+    ) -> Result<(limnifs_core::inode::Inode, crate::device::DeviceMetadata)> {
+        let entry = self.entry_owned(seq)?;
+        let metadata = entry.device.ok_or_else(|| {
+            VaultError::InvalidInput(format!("snapshot {seq} is not a device snapshot"))
+        })?;
+        let manifest = self.manifest_bytes(seq)?;
+        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let paths = query::path_map(&blob, root_inode)?;
+        let image_path = PathBuf::from(crate::device::DEVICE_IMAGE_NAME);
+        let path_entry = paths.get(&image_path).ok_or_else(|| {
+            VaultError::Corrupt(format!(
+                "snapshot {seq} has no {} payload",
+                crate::device::DEVICE_IMAGE_NAME
+            ))
+        })?;
+        let inode = blob
+            .inode_by_number(path_entry.inode_number)
+            .ok_or_else(|| {
+                VaultError::Corrupt(format!(
+                    "inode {} missing from metadata",
+                    path_entry.inode_number
+                ))
+            })?
+            .clone();
+        Ok((inode, metadata))
+    }
+
+    /// Device metadata recorded for snapshot `seq`.
+    pub fn device_info(&self, seq: u64) -> Result<crate::device::DeviceMetadata> {
+        let entry = self.entry_owned(seq)?;
+        entry.device.ok_or_else(|| {
+            VaultError::InvalidInput(format!("snapshot {seq} is not a device snapshot"))
+        })
+    }
+
+    /// Restore a device snapshot to a raw image file or block device.
+    /// Block-device targets require `opts.confirm_block_device`.
+    pub fn restore_device(
+        &mut self,
+        seq: u64,
+        target: &Path,
+        opts: &crate::device::DeviceRestoreOptions,
+    ) -> Result<crate::device::DeviceRestoreReport> {
+        self.require_key_for_encrypted("restore")?;
+        if self.multi_host {
+            self.refresh()?;
+        }
+        let (inode, metadata) = self.device_snapshot_inode(seq)?;
+        let drops = query::file_drops(&inode);
+        self.ensure_drop_ceiling(&drops)?;
+        self.with_slab_source(|source| {
+            crate::device::restore_image(seq, &inode, source, &metadata, target, opts)
+        })
+    }
+
+    /// Export a device snapshot as a raw or qcow2 disk image that
+    /// preserves the original partition table.
+    pub fn export_device(
+        &mut self,
+        seq: u64,
+        to: &Path,
+        opts: &crate::device::DeviceExportOptions,
+    ) -> Result<crate::device::DeviceExportReport> {
+        self.require_key_for_encrypted("export")?;
+        if self.multi_host {
+            self.refresh()?;
+        }
+        let (inode, metadata) = self.device_snapshot_inode(seq)?;
+        let drops = query::file_drops(&inode);
+        self.ensure_drop_ceiling(&drops)?;
+        self.with_slab_source(|source| match opts.format {
+            crate::device::DeviceExportFormat::Raw => {
+                crate::device::export_raw_image(seq, &inode, source, &metadata, to, opts.overwrite)
+            }
+            crate::device::DeviceExportFormat::Qcow2 => crate::device::export_qcow2_image(
+                seq,
+                &inode,
+                source,
+                &metadata,
+                to,
+                opts.overwrite,
+                crate::device::DEFAULT_QCOW2_CLUSTER_BYTES,
+            ),
+        })
     }
 
     /// Previous snapshot manifest for the same canonical source, if
@@ -1287,7 +1572,8 @@ impl Vault {
         source_key: String,
         tag: &str,
         excluded: crate::exclusions::ExcludedCounts,
-        session_record: crate::snapshot_session::SnapshotSessionRecord,
+        session_record: Option<crate::snapshot_session::SnapshotSessionRecord>,
+        device: Option<crate::device::DeviceMetadata>,
     ) -> Result<SnapshotEntry> {
         let (thin_manifest, merkle_root) =
             limnifs_core::vault::rewrite_as_thin(&artifact.bytes, &commit.vault_ref)?;
@@ -1305,6 +1591,7 @@ impl Vault {
             tag,
             excluded,
             session_record,
+            device,
         )
     }
 
@@ -1320,7 +1607,8 @@ impl Vault {
         source_key: String,
         tag: &str,
         excluded: crate::exclusions::ExcludedCounts,
-        session_record: crate::snapshot_session::SnapshotSessionRecord,
+        session_record: Option<crate::snapshot_session::SnapshotSessionRecord>,
+        device: Option<crate::device::DeviceMetadata>,
     ) -> Result<SnapshotEntry> {
         let root_hex = hex(&written.root);
         let (blob, root_inode) = parse_manifest(&written.thin_manifest)?;
@@ -1357,7 +1645,8 @@ impl Vault {
             signature,
             excluded_files: excluded.files,
             excluded_bytes: excluded.bytes,
-            snapshot_session: Some(session_record),
+            snapshot_session: session_record,
+            device,
         };
         catalog.snapshots.push(entry.clone());
         catalog
@@ -1491,6 +1780,7 @@ impl Vault {
             excluded_files: source.excluded_files,
             excluded_bytes: source.excluded_bytes,
             snapshot_session: source.snapshot_session.clone(),
+            device: source.device.clone(),
         };
         catalog.snapshots.push(entry.clone());
         catalog

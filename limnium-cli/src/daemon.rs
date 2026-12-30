@@ -5844,6 +5844,7 @@ mod tests {
             excluded_files: 0,
             excluded_bytes: 0,
             snapshot_session: None,
+            device: None,
         };
 
         // Success: pre then post, never post_on_failure.
