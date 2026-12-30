@@ -10,6 +10,14 @@
 //! [tiers]
 //! hot_days = 7
 //! warm_days = 30
+//!
+//! [remote]
+//! cache_dir = "hydration/remote"
+//! cache_max_bytes = 67108864
+//! remote_prefetch_frames = 0
+//! max_attempts_per_locator = 2
+//! max_fetch_bytes = 67108864
+//! max_total_bytes = 1073741824
 //! ```
 //!
 //! The file is a strict TOML subset (sections, `key = value`, ints and
@@ -23,6 +31,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
+use crate::remote_read::RemoteReadConfig;
 use crate::tierpolicy::TierPolicy;
 use crate::vault::atomic_write;
 
@@ -76,6 +85,10 @@ pub struct VaultConfig {
     pub locator_class: LocatorClass,
     pub encryption_profile: EncryptionProfile,
     pub tiers: TierPolicy,
+    /// Read-side controls for network-first remote reads (#271):
+    /// [`RemoteReadConfig`].
+    #[serde(default)]
+    pub remote: RemoteReadConfig,
 }
 
 impl Default for VaultConfig {
@@ -85,6 +98,7 @@ impl Default for VaultConfig {
             locator_class: LocatorClass::Local,
             encryption_profile: EncryptionProfile::None,
             tiers: TierPolicy::default(),
+            remote: RemoteReadConfig::default(),
         }
     }
 }
@@ -102,7 +116,9 @@ impl VaultConfig {
                 "vault.toml: band_target_bytes must be > 0".to_string(),
             ));
         }
-        self.tiers.validate()
+        self.tiers.validate()?;
+        self.remote.validate()?;
+        Ok(())
     }
 
     /// Parse the strict TOML subset. Missing sections/keys take
@@ -120,7 +136,7 @@ impl VaultConfig {
                 let name = header.strip_suffix(']').map(str::trim).ok_or_else(|| {
                     VaultError::Corrupt(format!("vault.toml:{lineno}: malformed section header"))
                 })?;
-                if !matches!(name, "vault" | "tiers") {
+                if !matches!(name, "vault" | "tiers" | "remote") {
                     return Err(VaultError::Corrupt(format!(
                         "vault.toml:{lineno}: unknown section [{name}]"
                     )));
@@ -144,6 +160,11 @@ impl VaultConfig {
     /// Render the canonical TOML form (deterministic field order).
     #[must_use]
     pub fn render(&self) -> String {
+        let cache_dir = self
+            .remote
+            .cache_dir
+            .as_ref()
+            .map_or_else(String::new, |path| path.to_string_lossy().to_string());
         format!(
             "# Limnium vault configuration (sparse container, #4).\n\
              # Written by `limnium init`; edit and re-run any command to validate.\n\
@@ -158,12 +179,32 @@ impl VaultConfig {
              [tiers]\n\
              # Age horizons (days) for hot -> warm -> cold transitions.\n\
              hot_days = {}\n\
-             warm_days = {}\n",
+             warm_days = {}\n\
+             \n\
+             [remote]\n\
+             # Persistent remote slab cache directory (relative to the vault; empty disables the disk cache).\n\
+             cache_dir = \"{}\"\n\
+             # Byte cap for the persistent remote slab cache (default 64 MiB).\n\
+             cache_max_bytes = {}\n\
+             # Readahead frames prefetched after each remote read (0 disables).\n\
+             remote_prefetch_frames = {}\n\
+             # Attempts per locator for a transient failure before failover.\n\
+             max_attempts_per_locator = {}\n\
+             # Per-request byte ceiling for remote slab reads.\n\
+             max_fetch_bytes = {}\n\
+             # Lifetime byte budget for remote slab reads.\n\
+             max_total_bytes = {}\n",
             self.band_target_bytes,
             self.locator_class.as_str(),
             self.encryption_profile.as_str(),
             self.tiers.hot_days,
-            self.tiers.warm_days
+            self.tiers.warm_days,
+            cache_dir,
+            self.remote.cache_max_bytes,
+            self.remote.remote_prefetch_frames,
+            self.remote.max_attempts_per_locator,
+            self.remote.max_fetch_bytes,
+            self.remote.max_total_bytes
         )
     }
 
@@ -239,6 +280,29 @@ fn apply_entry(
         ("tiers", "warm_days") => {
             config.tiers.warm_days = parse_u32(value, lineno, key)?;
         }
+        ("remote", "cache_dir") => {
+            let text = parse_string(value, lineno, key)?;
+            config.remote.cache_dir = if text.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(text))
+            };
+        }
+        ("remote", "cache_max_bytes") => {
+            config.remote.cache_max_bytes = parse_u64(value, lineno, key)?;
+        }
+        ("remote", "remote_prefetch_frames") => {
+            config.remote.remote_prefetch_frames = parse_usize(value, lineno, key)?;
+        }
+        ("remote", "max_attempts_per_locator") => {
+            config.remote.max_attempts_per_locator = parse_usize(value, lineno, key)?;
+        }
+        ("remote", "max_fetch_bytes") => {
+            config.remote.max_fetch_bytes = parse_usize(value, lineno, key)?;
+        }
+        ("remote", "max_total_bytes") => {
+            config.remote.max_total_bytes = parse_u64(value, lineno, key)?;
+        }
         ("", _) => {
             return Err(VaultError::Corrupt(format!(
                 "vault.toml:{lineno}: key `{key}` appears before any section"
@@ -297,6 +361,15 @@ fn parse_u32(value: &str, lineno: usize, key: &str) -> Result<u32> {
     u32::try_from(parsed).map_err(|_| {
         VaultError::Corrupt(format!(
             "vault.toml:{lineno}: `{key}` value {parsed} exceeds u32"
+        ))
+    })
+}
+
+fn parse_usize(value: &str, lineno: usize, key: &str) -> Result<usize> {
+    let parsed = parse_u64(value, lineno, key)?;
+    usize::try_from(parsed).map_err(|_| {
+        VaultError::Corrupt(format!(
+            "vault.toml:{lineno}: `{key}` value {parsed} exceeds usize"
         ))
     })
 }
@@ -361,6 +434,43 @@ mod tests {
                 "error for {text:?} should mention {needle:?}: {message}"
             );
         }
+    }
+
+    #[test]
+    fn remote_section_parses_validates_and_renders() {
+        let config = VaultConfig::parse(
+            "[remote]\ncache_dir = \"remote-cache\"\ncache_max_bytes = 1024\n\
+             remote_prefetch_frames = 2\nmax_attempts_per_locator = 1\n\
+             max_fetch_bytes = 4096\nmax_total_bytes = 8192\n",
+        )
+        .expect("parse remote section");
+        assert_eq!(config.remote.cache_dir, Some(PathBuf::from("remote-cache")));
+        assert_eq!(config.remote.cache_max_bytes, 1024);
+        assert_eq!(config.remote.remote_prefetch_frames, 2);
+        assert_eq!(config.remote.max_attempts_per_locator, 1);
+        assert_eq!(config.remote.max_fetch_bytes, 4096);
+        assert_eq!(config.remote.max_total_bytes, 8192);
+        assert_eq!(
+            VaultConfig::parse(&config.render()).expect("render round-trip"),
+            config
+        );
+
+        let disabled = VaultConfig::parse("[remote]\ncache_dir = \"\"\n").expect("empty dir");
+        assert_eq!(disabled.remote.cache_dir, None);
+        assert_eq!(
+            VaultConfig::parse(&disabled.render()).expect("render disabled cache"),
+            disabled
+        );
+
+        for text in [
+            "[remote]\nmax_attempts_per_locator = 0\n",
+            "[remote]\nmax_fetch_bytes = 0\n",
+            "[remote]\nmax_total_bytes = 0\n",
+        ] {
+            assert!(VaultConfig::parse(text).is_err(), "must reject {text:?}");
+        }
+        let bad = VaultConfig::parse("[remote]\nmystery = 1\n").expect_err("unknown key");
+        assert!(bad.to_string().contains("unknown key"), "{bad}");
     }
 
     #[test]

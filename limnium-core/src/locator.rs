@@ -476,6 +476,15 @@ impl LocatorRegistry {
         self.provider_route = router;
     }
 
+    /// The provider router backing `provider:<id>/<name>` locators
+    /// (clones share the same live usage state). Used to build the
+    /// engine [`limnifs_core::fetch::Locator`] adapter
+    /// ([`crate::remote_read::ProviderLocator`]).
+    #[must_use]
+    pub const fn provider_router(&self) -> &ProviderRouter {
+        &self.provider_route
+    }
+
     /// Register an in-process provider transport (`SlabProvider`).
     pub fn register_provider(&mut self, provider: Arc<dyn crate::cost::SlabProvider>) {
         self.provider_route.register_custom(provider, 0, None);

@@ -228,6 +228,65 @@ replica is tried. `limnium cost` prices every replica: storage and PUT
 requests are billed per provider that holds a slab (`Vault::costs()`
 splits the storage-class bytes across replica providers by slab weight).
 
+### Network-first reads through remote locators (#271)
+
+When a snapshot's slabs have no local sidecar (a manifest-only peer:
+manifests and vault index locally, slab copies on providers),
+`limnium sync` reads them through the engine's manifest-only store and
+its 0.4.8/0.4.9 transport upgrades instead of a second fetch path:
+
+- Limnium's provider transports are exposed to the engine as a
+  `limnifs_core::fetch::Locator` (`ProviderLocator`): the
+  `provider:<id>/<name>` replica locators resolve a byte range through
+  the configured provider backend — S3-compatible range GETs, WebDAV,
+  HTTP range, and every other range-readable provider — and keep
+  charging the provider usage/egress ledger.
+- The provider locator is registered in a `MultiLocator` with the
+  engine's `HttpLocator`, so `http://` / `https://` slab locators also
+  get HTTP/1.1 keep-alive and TLS session resumption. The snapshot's
+  thin manifest is spliced with a dense slab index carrying the vault
+  index's locators; an existing local `file:` sidecar wins, otherwise
+  the provider mirrors are ordered failover targets in recorded locator
+  order (`provider place` writes them in `--providers` order).
+
+Read-side controls live in `vault.toml` `[remote]` and can be overridden
+per invocation on `limnium sync`:
+
+```toml
+[remote]
+cache_dir = "hydration/remote"     # relative to the vault; "" disables
+cache_max_bytes = 67108864         # default 64 MiB (hydration cache policy)
+remote_prefetch_frames = 0         # bounded readahead after each file read
+max_attempts_per_locator = 2       # transient-failure retries before failover
+max_fetch_bytes = 67108864         # per-request byte ceiling
+max_total_bytes = 1073741824       # lifetime budget for one reader
+```
+
+```sh
+limnium sync --from 1 --to 2 /Volumes/Restore --json \
+  --cache-dir ~/.cache/limnium/remote --cache-max-bytes 64MiB \
+  --remote-prefetch-frames 2 --max-attempts-per-locator 2 \
+  --max-fetch-bytes 64MiB --max-total-bytes 1GiB
+# --no-cache disables the persistent slab cache for the run
+```
+
+The persistent disk cache defaults to `<vault>/hydration/remote`
+(owner-only, bounded; content-addressed by slab identity + range and
+BLAKE3-checksummed by the engine). Cache hits cost zero fetch budget
+and issue zero provider requests, so repeated reads of a snapshot are
+served from disk. Failover follows the engine's `RemoteErrorClass`
+contract: `unavailable` is retried on the same locator up to
+`max_attempts_per_locator` and then advances to the next mirror;
+`not_found` advances immediately; `budget_exhausted`, `corrupt` and
+`unsupported` stop failover and are reported as-is. The `--json` report
+carries a `remote` object with every `locator_attempts` entry (locator,
+`class`, bytes, error), `locator_classes`, `failover`, `bytes_fetched`
+and `final_error_class`; failures also log class-tagged lines to stderr
+and record a `remote_read_failure` alert (`details.class`). Sealed
+(encrypted) vaults keep the sealed-aware local slab source; locators
+above the retrieval-tier ceiling are dropped and a slab with no allowed
+locator fails closed with `TierCeiling`.
+
 ## Credential references and the OS keychain
 
 Every provider/OAuth/SFTP/SMB/AI/webhook secret is configured as a

@@ -61,6 +61,7 @@ pub mod recovery;
 pub mod recovery_media;
 pub mod redundancy;
 pub mod remote;
+pub mod remote_read;
 pub mod replicate;
 pub mod restic;
 pub mod restore;
@@ -245,6 +246,12 @@ pub use redundancy::{
     RedundancyConfig, RestorePlan, Topology,
 };
 pub use remote::{restore_remote, restore_remote_with_tls, RemoteRestoreReport};
+pub use remote_read::{
+    provider_multi_locator, remote_read_alert, snapshot_remote_manifest, ProviderLocator,
+    RemoteLocatorAttempt, RemoteReadConfig, RemoteReadReport, RemoteReader,
+    DEFAULT_MAX_ATTEMPTS_PER_LOCATOR, DEFAULT_MAX_FETCH_BYTES, DEFAULT_MAX_TOTAL_BYTES,
+    DEFAULT_REMOTE_CACHE_DIR, DEFAULT_REMOTE_CACHE_MAX_BYTES, DEFAULT_REMOTE_PREFETCH_FRAMES,
+};
 pub use replicate::{
     copy_snapshots, copy_snapshots_into_vault, target_signing_identity, CopyAction, CopyConflict,
     CopyOptions, CopyReport, CopySnapshotReport, COPY_STAGING_DIR,

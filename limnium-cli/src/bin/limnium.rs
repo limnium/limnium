@@ -481,6 +481,84 @@ impl TlsClientArgs {
     }
 }
 
+/// Network-first remote read controls (#271), shared by `sync`. Defaults
+/// come from `vault.toml` `[remote]`; any flag given here overrides the
+/// configured value for this invocation.
+#[derive(Clone, Debug, Default, clap::Args)]
+struct RemoteReadArgs {
+    /// Persistent remote slab cache directory. Defaults to `vault.toml`
+    /// `[remote] cache_dir` (`<vault>/hydration/remote`).
+    #[arg(long = "cache-dir")]
+    cache_dir: Option<PathBuf>,
+    /// Disable the persistent remote slab disk cache for this run.
+    #[arg(long = "no-cache", conflicts_with = "cache_dir")]
+    no_cache: bool,
+    /// Byte cap for the persistent remote slab cache (e.g. `64MiB`).
+    #[arg(long = "cache-max-bytes")]
+    cache_max_bytes: Option<String>,
+    /// Readahead frames prefetched after each remote read (0 disables).
+    #[arg(long = "remote-prefetch-frames")]
+    remote_prefetch_frames: Option<usize>,
+    /// Attempts per locator for a transient failure before failover.
+    #[arg(long = "max-attempts-per-locator")]
+    max_attempts_per_locator: Option<usize>,
+    /// Per-request byte budget for remote slab reads (e.g. `64MiB`).
+    #[arg(long = "max-fetch-bytes")]
+    max_fetch_bytes: Option<String>,
+    /// Lifetime byte budget for remote slab reads (e.g. `1GiB`).
+    #[arg(long = "max-total-bytes")]
+    max_total_bytes: Option<String>,
+}
+
+impl RemoteReadArgs {
+    fn is_set(&self) -> bool {
+        self.cache_dir.is_some()
+            || self.no_cache
+            || self.cache_max_bytes.is_some()
+            || self.remote_prefetch_frames.is_some()
+            || self.max_attempts_per_locator.is_some()
+            || self.max_fetch_bytes.is_some()
+            || self.max_total_bytes.is_some()
+    }
+
+    fn apply(
+        &self,
+        config: &mut limnium_core::RemoteReadConfig,
+    ) -> Result<(), limnium_core::VaultError> {
+        let parse = |flag: &str, text: &str| -> Result<u64, limnium_core::VaultError> {
+            limnium_core::cost::parse_size(text)
+                .map_err(|error| limnium_core::VaultError::InvalidInput(format!("{flag}: {error}")))
+        };
+        if self.no_cache {
+            config.cache_dir = None;
+        }
+        if let Some(dir) = &self.cache_dir {
+            config.cache_dir = Some(dir.clone());
+        }
+        if let Some(text) = &self.cache_max_bytes {
+            config.cache_max_bytes = parse("--cache-max-bytes", text)?;
+        }
+        if let Some(frames) = self.remote_prefetch_frames {
+            config.remote_prefetch_frames = frames;
+        }
+        if let Some(attempts) = self.max_attempts_per_locator {
+            config.max_attempts_per_locator = attempts;
+        }
+        if let Some(text) = &self.max_fetch_bytes {
+            let bytes = parse("--max-fetch-bytes", text)?;
+            config.max_fetch_bytes = usize::try_from(bytes).map_err(|_| {
+                limnium_core::VaultError::InvalidInput(format!(
+                    "--max-fetch-bytes: {bytes} exceeds usize"
+                ))
+            })?;
+        }
+        if let Some(text) = &self.max_total_bytes {
+            config.max_total_bytes = parse("--max-total-bytes", text)?;
+        }
+        config.validate()
+    }
+}
+
 #[derive(Clone, Subcommand)]
 enum ProviderAction {
     /// Add or replace a provider endpoint in `<vault>/providers.json`.
@@ -2168,6 +2246,10 @@ enum Cmd {
         /// paths only; untracked destination files are never touched).
         #[arg(long)]
         delete: bool,
+        /// Network-first remote read controls (#271): cache dir/cap,
+        /// prefetch frames, attempts per locator, fetch budgets.
+        #[command(flatten)]
+        remote: RemoteReadArgs,
     },
     /// Serve a vault directory as an append-only repository endpoint (#30):
     /// ranged GET, chunked/content-length PUT, manifest CAS, bearer-auth
@@ -3246,6 +3328,8 @@ fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
             && value.get("status").and_then(serde_json::Value::as_str) == Some("failed"))
         || (cmd_kind == "ai-organize-undo"
             && value.get("status").and_then(serde_json::Value::as_str) == Some("conflict"))
+        || (cmd_kind == "sync"
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
 }
 
 fn error_text_for(key: &'static str, args: &[(&str, &str)]) -> String {
@@ -6593,7 +6677,10 @@ fn pit_direct_cmd(vault_dir: &Path, cmd: &Cmd, identity: Option<&Path>) -> Optio
             to,
             dest,
             delete,
-        } => Some(sync_cmd(vault_dir, *from, *to, dest, *delete, identity)),
+            remote,
+        } => Some(sync_cmd(
+            vault_dir, *from, *to, dest, *delete, remote, identity,
+        )),
         Cmd::Cat { .. } => Some(cat_not_dispatched()),
         _ => None,
     }
@@ -7347,13 +7434,79 @@ fn sync_cmd(
     to: u64,
     dest: &Path,
     delete: bool,
+    remote_args: &RemoteReadArgs,
     identity: Option<&Path>,
 ) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
         unlock_vault(vault, identity)?;
-        let report = vault.sync(from, to, dest, delete)?;
-        serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        let mut config = VaultConfig::load_or_default(vault.dir())?.remote;
+        remote_args.apply(&mut config)?;
+        let reader = limnium_core::RemoteReader::new(config);
+        match reader.sync(vault, from, to, dest, delete) {
+            Ok(report) => {
+                let remote_report = reader.report();
+                emit_remote_read_logs(&remote_report);
+                if let Some(event) =
+                    limnium_core::remote_read::remote_read_alert(&remote_report, to, None)
+                {
+                    let _ = raise_cli_alert(vault.dir(), &event);
+                }
+                serde_json::to_value(&report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            }
+            Err(error) => {
+                let remote_report = reader.report();
+                emit_remote_read_logs(&remote_report);
+                if let Some(event) = limnium_core::remote_read::remote_read_alert(
+                    &remote_report,
+                    to,
+                    Some(&error.to_string()),
+                ) {
+                    let _ = raise_cli_alert(vault.dir(), &event);
+                }
+                Ok(serde_json::json!({
+                    "ok": false,
+                    "error": error.to_string(),
+                    "error_class": remote_report.final_error_class,
+                    "remote": remote_report,
+                }))
+            }
+        }
     })
+}
+
+/// Surface remote-read failures, failover, and budget/unsupported
+/// refusals in operator logs with their `RemoteErrorClass` (#271).
+fn emit_remote_read_logs(report: &limnium_core::RemoteReadReport) {
+    let failed: Vec<&limnium_core::RemoteLocatorAttempt> = report
+        .locator_attempts
+        .iter()
+        .filter(|attempt| !attempt.ok)
+        .collect();
+    for attempt in &failed {
+        let detail = attempt.error.as_deref().unwrap_or("");
+        eprintln!(
+            "limnium: remote read: locator {} [{}] {}",
+            attempt.locator, attempt.class, detail
+        );
+    }
+    if report.failover {
+        if let Some(ok) = report
+            .locator_attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.ok)
+        {
+            eprintln!(
+                "limnium: remote read: failed over to {} after {} failed attempt(s)",
+                ok.locator,
+                failed.len()
+            );
+        }
+    }
+    if let Some(class) = &report.final_error_class {
+        eprintln!("limnium: remote read: failed [{class}]");
+    }
 }
 
 /// Map the point-in-time commands to their daemon IPC requests.
@@ -7416,13 +7569,21 @@ fn pit_daemon_request(cmd: &Cmd) -> Result<Request, String> {
             to,
             dest,
             delete,
-            ..
-        } => Ok(Request::Sync {
-            from: *from,
-            to: *to,
-            dest: dest.to_string_lossy().to_string(),
-            delete: *delete,
-        }),
+            remote,
+        } => {
+            if remote.is_set() {
+                return Err(
+                    "--cache-dir/--no-cache/--cache-max-bytes/--remote-prefetch-frames/--max-attempts-per-locator/--max-fetch-bytes/--max-total-bytes are not supported through the daemon; run without --daemon"
+                        .to_string(),
+                );
+            }
+            Ok(Request::Sync {
+                from: *from,
+                to: *to,
+                dest: dest.to_string_lossy().to_string(),
+                delete: *delete,
+            })
+        }
         _ => Err("internal: not a point-in-time command".to_string()),
     }
 }
@@ -14911,6 +15072,12 @@ fn print_diff(value: &serde_json::Value) {
 }
 
 fn print_sync(value: &serde_json::Value) {
+    if value.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+        if let Some(error) = value["error"].as_str() {
+            eprintln!("{}", error_line(error));
+        }
+        return;
+    }
     let percent = value["write_ratio"].as_f64().unwrap_or(0.0) * 100.0;
     println!(
         "synced #{} → #{} into {} · wrote {} file(s) ({}, {:.2}% of {}) · skipped {} file(s) ({})",
@@ -14933,6 +15100,20 @@ fn print_sync(value: &serde_json::Value) {
     let deleted = value["deleted"].as_u64().unwrap_or(0);
     if deleted > 0 {
         println!("  deleted {deleted} path(s) tracked in --from");
+    }
+    let remote = &value["remote"];
+    let attempts = remote["locator_attempts"].as_array().map_or(0, Vec::len);
+    if attempts > 0 {
+        let failed = remote["locator_attempts"].as_array().map_or(0, |list| {
+            list.iter()
+                .filter(|attempt| attempt["ok"].as_bool() != Some(true))
+                .count()
+        });
+        println!(
+            "  remote: {attempts} locator attempt(s) ({failed} failed) · {} fetched · cache {}",
+            fmt_bytes(remote["bytes_fetched"].as_u64().unwrap_or(0)),
+            remote["cache_dir"].as_str().unwrap_or("off"),
+        );
     }
 }
 

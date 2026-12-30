@@ -343,6 +343,11 @@ pub struct SyncReport {
     /// because `delete` was not requested.
     pub removed_left: u64,
     pub removed_left_paths: Vec<String>,
+    /// Network-first read transport report (#271): effective controls,
+    /// locator attempts and [`crate::remote_read::RemoteErrorClass`]
+    /// counts. Empty for local-only syncs.
+    #[serde(default)]
+    pub remote: crate::remote_read::RemoteReadReport,
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1233,10 +1233,10 @@ impl ProviderRouter {
         outcome
     }
 
-    /// Read one object directly from the named provider transport
-    /// without replica ranking or fallback, recording the read in the
-    /// usage counters and egress ledger. Used for read-back
-    /// verification and explicit tier transitions.
+    /// Read one object from a single named provider transport, without
+    /// replica ranking or fallback, recording the read in the usage
+    /// counters and egress ledger. Used for read-back verification and
+    /// explicit tier transitions.
     pub fn read_object(
         &self,
         provider_id: &str,
@@ -1244,6 +1244,48 @@ impl ProviderRouter {
     ) -> std::result::Result<Vec<u8>, LocateError> {
         let runtime = self.runtime(provider_id)?;
         match runtime.backend.read(name) {
+            Ok(bytes) => {
+                let fetched = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                if let Some(limits) = &self.limits {
+                    limits.throttle(TransferDirection::Download, fetched);
+                }
+                if let Ok(mut state) = self.state.lock() {
+                    let usage = state.stats.entry(provider_id.to_string()).or_default();
+                    usage.requests = usage.requests.saturating_add(1);
+                    usage.bytes_fetched = usage.bytes_fetched.saturating_add(fetched);
+                    state.ledger.charge(provider_id, fetched);
+                }
+                Ok(bytes)
+            }
+            Err(error) => {
+                if let Ok(mut state) = self.state.lock() {
+                    state
+                        .stats
+                        .entry(provider_id.to_string())
+                        .or_default()
+                        .failures += 1;
+                }
+                Err(LocateError::Locator(error))
+            }
+        }
+    }
+
+    /// Read a byte range `[offset, offset + length)` from one object on
+    /// a single named provider transport, without replica ranking or
+    /// fallback, recording the read in the usage counters and egress
+    /// ledger. This is the range-read seam behind the engine
+    /// [`limnifs_core::fetch::Locator`] adapter
+    /// ([`crate::remote_read::ProviderLocator`]): failover across
+    /// mirrors happens above it, in the engine reader.
+    pub fn read_object_range(
+        &self,
+        provider_id: &str,
+        name: &str,
+        offset: u64,
+        length: u64,
+    ) -> std::result::Result<Vec<u8>, LocateError> {
+        let runtime = self.runtime(provider_id)?;
+        match runtime.backend.read_range(name, offset, length) {
             Ok(bytes) => {
                 let fetched = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 if let Some(limits) = &self.limits {
