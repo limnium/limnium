@@ -5,6 +5,9 @@
 //! files into an isolated scratch directory outside the vault, compares
 //! the materialized bytes and metadata against the manifest, and
 //! BLAKE3-verifies every referenced drop through the normal slab source.
+//! It also writes the snapshot tree to an EROFS image, verifies it
+//! against the source tree with the engine's `verify_erofs`, and
+//! records the EROFS SHA-256 checksum (#274).
 //!
 //! Safety: the drill only reads the vault (`manifest_bytes` and the
 //! locator source); it never snapshots, prunes, repairs, or writes to
@@ -26,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, VaultError};
 use crate::restore::{self, FidelityMode, RestoreOptions};
 use crate::vault::{parse_manifest, Vault};
+use crate::vm_export::{verify_erofs_image, ErofsVerificationReport};
 
 /// Default number of files sampled per drill.
 pub const DEFAULT_DRILL_SAMPLE: usize = 8;
@@ -129,6 +133,15 @@ pub struct DrillReport {
     pub bytes_verified: u64,
     pub drops_total: usize,
     pub drops_verified: usize,
+    /// EROFS export self-verification (#274): the snapshot tree written
+    /// to an EROFS image, checked with the engine's `verify_erofs`, and
+    /// SHA-256 checksummed.
+    #[serde(default)]
+    pub erofs_verification: ErofsVerificationReport,
+    /// `true` when the EROFS export self-verification passed (#274);
+    /// detail in `erofs_verification`.
+    #[serde(default)]
+    pub erofs_verified: bool,
     pub passed: bool,
     pub files: Vec<DrillFileReport>,
     /// Whether the isolated scratch directory was removed.
@@ -189,25 +202,29 @@ pub fn run_drill(vault: &mut Vault, opts: &DrillOptions) -> Result<DrillReport> 
     let guard = ScratchGuard::new(scratch);
 
     let mut top_error = empty_selection_error(selected.is_empty(), files_total);
-    let files = if selected.is_empty() {
-        Vec::new()
-    } else {
-        let restore_opts = RestoreOptions {
-            overwrite: true,
-            fidelity: FidelityMode::Off,
+    let (files, erofs_verification) = vault.with_slab_source(|source| {
+        let erofs_verification = drill_erofs(&blob, root_inode, source);
+        let files = if selected.is_empty() {
+            Vec::new()
+        } else {
+            let restore_opts = RestoreOptions {
+                overwrite: true,
+                fidelity: FidelityMode::Off,
+            };
+            let dest = guard.path().to_path_buf();
+            run_selected(&blob, &paths, &selected, source, &dest, &restore_opts)
         };
-        let dest = guard.path().to_path_buf();
-        vault.with_slab_source(|source| {
-            Ok(run_selected(
-                &blob,
-                &paths,
-                &selected,
-                source,
-                &dest,
-                &restore_opts,
-            ))
-        })?
-    };
+        Ok((files, erofs_verification))
+    })?;
+    if !erofs_verification.verified {
+        append_error(
+            &mut top_error,
+            erofs_verification
+                .error
+                .clone()
+                .unwrap_or_else(|| "EROFS export self-verification failed".to_string()),
+        );
+    }
 
     let duration_ms = u64::try_from(wall_start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let finished_ms = vault.clock_ms();
@@ -227,6 +244,7 @@ pub fn run_drill(vault: &mut Vault, opts: &DrillOptions) -> Result<DrillReport> 
         && !files.is_empty()
         && rpo_compliant
         && rto_ok
+        && erofs_verification.verified
         && scratch_cleaned_or_kept(opts.keep_scratch, scratch_cleaned)
         && top_error.is_none();
 
@@ -253,12 +271,33 @@ pub fn run_drill(vault: &mut Vault, opts: &DrillOptions) -> Result<DrillReport> 
         bytes_verified: totals.bytes_verified,
         drops_total: totals.drops_total,
         drops_verified: totals.drops_verified,
+        erofs_verified: erofs_verification.verified,
+        erofs_verification,
         passed,
         files,
         scratch_cleaned,
         scratch_path,
         error: top_error,
     })
+}
+
+/// Write the snapshot tree to an in-memory EROFS image, verify it with
+/// the engine's `verify_erofs`, and SHA-256 checksum it (#274).
+fn drill_erofs(
+    blob: &limnifs_core::metadata::MetadataBlob,
+    root_inode: u64,
+    source: &crate::locator::LocatorSlabSource,
+) -> ErofsVerificationReport {
+    let mut image = Vec::new();
+    if let Err(error) =
+        limnifs_write::erofs::write_erofs(blob, root_inode, Some(source), &mut image)
+    {
+        return ErofsVerificationReport::failed(&image, format!("erofs writer: {error}"));
+    }
+    match verify_erofs_image(&image, blob, root_inode, source) {
+        Ok(listing) => ErofsVerificationReport::verified(&listing, &image),
+        Err(error) => ErofsVerificationReport::failed(&image, error.to_string()),
+    }
 }
 
 fn resolve_snapshot(

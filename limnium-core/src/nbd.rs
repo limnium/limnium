@@ -1942,6 +1942,11 @@ mod tests {
             .with_slab_source(|source| {
                 limnifs_write::erofs::write_erofs(&blob, root, Some(source), &mut erofs)
                     .map_err(|error| crate::VaultError::Corrupt(format!("erofs: {error}")))?;
+                // The NBD export serves the same EROFS bytes; the image
+                // must pass the engine's verifier against the source (#274).
+                limnifs_write::erofs::verify_erofs(&erofs, &blob, root, Some(source)).map_err(
+                    |error| crate::VaultError::Corrupt(format!("erofs verify: {error}")),
+                )?;
                 Ok(())
             })
             .expect("erofs");

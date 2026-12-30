@@ -23,6 +23,9 @@ use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use limnifs_core::metadata::MetadataBlob;
+use limnifs_core::slab_source::SlabSource;
+use limnifs_write::erofs::{ErofsListing, ErofsStats};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -71,6 +74,84 @@ impl VmImageFormat {
     }
 }
 
+/// Result of self-verifying an EROFS image against the snapshot tree it
+/// was written from with the engine's `verify_erofs` (#274).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErofsVerificationReport {
+    /// `true` when the image passed `verify_erofs` (structure, inode
+    /// attributes, content BLAKE3, symlinks, devices, hard links).
+    pub verified: bool,
+    /// Reachable EROFS entries (the root directory included).
+    #[serde(default)]
+    pub entries: u64,
+    /// Inode count declared by the EROFS superblock.
+    #[serde(default)]
+    pub inodes: u64,
+    /// Block count declared by the EROFS superblock.
+    #[serde(default)]
+    pub blocks: u32,
+    /// Size of the EROFS image in bytes.
+    #[serde(default)]
+    pub bytes: u64,
+    /// SHA-256 of the EROFS image bytes (deterministic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Failure reason when `verified` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ErofsVerificationReport {
+    /// Build a passing report from a verified EROFS listing.
+    #[must_use]
+    pub fn verified(listing: &ErofsListing, image: &[u8]) -> Self {
+        Self {
+            verified: true,
+            entries: u64::try_from(listing.entries.len()).unwrap_or(u64::MAX),
+            inodes: listing.inodes,
+            blocks: listing.blocks,
+            bytes: u64::try_from(image.len()).unwrap_or(u64::MAX),
+            sha256: Some(sha256_hex(image)),
+            error: None,
+        }
+    }
+
+    /// Build a failing report carrying the verification error.
+    #[must_use]
+    pub fn failed(image: &[u8], error: impl Into<String>) -> Self {
+        Self {
+            verified: false,
+            entries: 0,
+            inodes: 0,
+            blocks: 0,
+            bytes: u64::try_from(image.len()).unwrap_or(u64::MAX),
+            sha256: (!image.is_empty()).then(|| sha256_hex(image)),
+            error: Some(error.into()),
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// Verify an EROFS image against the snapshot metadata blob and slab
+/// store it was written from (`limnifs_write::erofs::verify_erofs`, #274).
+///
+/// # Errors
+///
+/// Returns [`VaultError::Corrupt`] when the image is malformed,
+/// truncated, or differs from the source tree in any entry.
+pub fn verify_erofs_image(
+    image: &[u8],
+    blob: &MetadataBlob,
+    root_inode: u64,
+    source: &dyn SlabSource,
+) -> Result<ErofsListing> {
+    limnifs_write::erofs::verify_erofs(image, blob, root_inode, Some(source))
+        .map_err(|error| VaultError::Corrupt(format!("erofs self-verification failed: {error}")))
+}
+
 /// Options for a VM disk-image export.
 #[derive(Clone, Debug, Default)]
 pub struct VmExportOptions {
@@ -102,6 +183,12 @@ pub struct VmExportReport {
     pub partition_bytes: u64,
     /// EROFS image size in bytes.
     pub erofs_bytes: u64,
+    /// EROFS self-verification result (`verify_erofs`, #274).
+    pub erofs_verification: ErofsVerificationReport,
+    /// `true` when the EROFS self-verification passed (detail in
+    /// `erofs_verification`).
+    #[serde(default)]
+    pub erofs_verified: bool,
     pub files: u64,
     pub logical_bytes: u64,
     pub disk_guid: String,
@@ -190,13 +277,21 @@ pub fn export_vm_image(
     std::fs::create_dir_all(&staging)?;
     let erofs_path = staging.join("root.erofs");
     let (blob, root_inode) = crate::vault::parse_manifest(&manifest)?;
-    let stats = vault.with_slab_source(|source| -> Result<limnifs_write::erofs::ErofsStats> {
-        let mut writer = BufWriter::new(File::create(&erofs_path)?);
-        let stats = limnifs_write::erofs::write_erofs(&blob, root_inode, Some(source), &mut writer)
-            .map_err(|error| VaultError::Corrupt(format!("erofs writer: {error}")))?;
-        writer.flush()?;
-        Ok(stats)
-    })?;
+    let (stats, erofs_verification) =
+        vault.with_slab_source(|source| -> Result<(ErofsStats, ErofsVerificationReport)> {
+            let mut writer = BufWriter::new(File::create(&erofs_path)?);
+            let stats =
+                limnifs_write::erofs::write_erofs(&blob, root_inode, Some(source), &mut writer)
+                    .map_err(|error| VaultError::Corrupt(format!("erofs writer: {error}")))?;
+            writer.flush()?;
+            drop(writer);
+            // Self-verify the exact bytes written to disk before wrapping
+            // them into a VM container (#274): a corrupt or truncated
+            // EROFS export must fail here, not at boot or restore.
+            let image = std::fs::read(&erofs_path)?;
+            let listing = verify_erofs_image(&image, &blob, root_inode, source)?;
+            Ok((stats, ErofsVerificationReport::verified(&listing, &image)))
+        })?;
     let erofs_bytes = stats.bytes.max(4096);
     let erofs_file = File::open(&erofs_path)?;
     let actual_erofs_len = erofs_file.metadata()?.len();
@@ -275,6 +370,7 @@ pub fn export_vm_image(
         busybox_used = Some(busybox.to_string_lossy().to_string());
     }
 
+    let erofs_verified = erofs_verification.verified;
     Ok(VmExportReport {
         format: options.format.name().to_string(),
         snapshot: seq,
@@ -284,6 +380,8 @@ pub fn export_vm_image(
         partition_offset: PARTITION_OFFSET,
         partition_bytes,
         erofs_bytes,
+        erofs_verification,
+        erofs_verified,
         files,
         logical_bytes,
         disk_guid: layout.disk_guid,
@@ -1286,6 +1384,85 @@ mod tests {
         let text = String::from_utf8_lossy(&archive);
         assert!(text.contains("init\0"));
         assert!(text.contains("TRAILER!!!\0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn verify_erofs_image_rejects_truncated_image_and_fsck_accepts_full() {
+        use crate::{SnapshotOptions, Vault};
+
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-vm-erofs-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        std::fs::create_dir_all(src.join("nested")).expect("nested dir");
+        std::fs::write(src.join("nested/file.txt"), b"nested erofs payload\n").expect("file");
+        std::os::unix::fs::symlink("file.txt", src.join("nested/link.txt")).expect("symlink");
+        std::fs::hard_link(src.join("nested/file.txt"), src.join("nested/hard.txt"))
+            .expect("hardlink");
+
+        let mut vault = Vault::open(&dir.join("vault")).expect("open vault");
+        vault
+            .snapshot(&src, "erofs", &SnapshotOptions::default())
+            .expect("snapshot");
+        let manifest = vault.manifest_bytes(1).expect("manifest");
+        let (blob, root) = crate::vault::parse_manifest(&manifest).expect("parse manifest");
+        let image_path = dir.join("root.erofs");
+        let (stats, verification) = vault
+            .with_slab_source(|source| {
+                let mut writer = BufWriter::new(File::create(&image_path)?);
+                let stats =
+                    limnifs_write::erofs::write_erofs(&blob, root, Some(source), &mut writer)
+                        .map_err(|error| VaultError::Corrupt(format!("erofs writer: {error}")))?;
+                writer.flush()?;
+                drop(writer);
+                let image = std::fs::read(&image_path)?;
+                let listing = verify_erofs_image(&image, &blob, root, source)?;
+                Ok((stats, ErofsVerificationReport::verified(&listing, &image)))
+            })
+            .expect("write and verify erofs");
+        assert!(verification.verified, "{verification:?}");
+        assert_eq!(verification.bytes, stats.bytes);
+        assert_eq!(verification.sha256.as_deref().map(str::len), Some(64));
+        assert!(
+            verification.entries > verification.inodes,
+            "hard link must share an inode: {verification:?}"
+        );
+        assert!(verification.error.is_none());
+
+        let image = std::fs::read(&image_path).expect("read image");
+        let truncated = &image[..image.len() / 2];
+        let error = vault
+            .with_slab_source(|source| verify_erofs_image(truncated, &blob, root, source))
+            .expect_err("a truncated EROFS image must be rejected");
+        assert!(
+            error.to_string().contains("erofs self-verification failed"),
+            "{error}"
+        );
+
+        // fsck.erofs, when installed, accepts the full image.
+        match std::process::Command::new("fsck.erofs")
+            .arg(&image_path)
+            .output()
+        {
+            Ok(out) => assert!(
+                out.status.success(),
+                "fsck.erofs rejected the image: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("fsck.erofs not installed; skipping conformance check");
+            }
+            Err(error) => panic!("failed to run fsck.erofs: {error}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

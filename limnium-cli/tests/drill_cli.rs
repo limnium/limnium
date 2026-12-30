@@ -103,6 +103,22 @@ fn cli_drill_reports_pass_corruption_and_missing_slab() {
     assert!(report["rto_ms"].is_u64(), "{report}");
     assert!(report["rpo_age_ms"].is_u64(), "{report}");
     assert_eq!(report["rpo_compliant"], true);
+    assert_eq!(report["erofs_verification"]["verified"], true, "{report}");
+    assert_eq!(report["erofs_verified"], true, "{report}");
+    assert_eq!(
+        report["erofs_verification"]["sha256"]
+            .as_str()
+            .map(str::len),
+        Some(64),
+        "{report}"
+    );
+    assert!(
+        report["erofs_verification"]["entries"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 3,
+        "{report}"
+    );
     for file in report["files"].as_array().expect("files") {
         assert_eq!(file["passed"], true, "{file}");
         assert_eq!(file["content_verified"], true, "{file}");
@@ -129,6 +145,7 @@ fn cli_drill_reports_pass_corruption_and_missing_slab() {
     let text = String::from_utf8_lossy(human.stdout.as_slice());
     assert!(text.contains("PASS"), "{text}");
     assert!(text.contains("snapshot #1"), "{text}");
+    assert!(text.contains("erofs: verified"), "{text}");
 
     // Corrupt a slab payload byte: the drill must fail (non-zero exit)
     // and still emit a structured JSON report.
@@ -188,6 +205,11 @@ fn cli_drill_reports_pass_corruption_and_missing_slab() {
     );
     let report = json(&missing);
     assert_eq!(report["passed"], false, "{report}");
+    assert_eq!(report["erofs_verification"]["verified"], false, "{report}");
+    assert!(
+        report["erofs_verification"]["error"].is_string(),
+        "{report}"
+    );
     assert!(
         report["files_failed"].as_u64().unwrap_or(0) >= 1,
         "{report}"

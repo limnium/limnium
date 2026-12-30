@@ -2490,7 +2490,8 @@ enum Cmd {
     },
     /// Automated restore fire drill (#112): restore sampled files into
     /// an isolated scratch directory, verify BLAKE3 content and
-    /// metadata against the snapshot manifest, report pass/fail with
+    /// metadata against the snapshot manifest, self-verify an EROFS
+    /// export of the snapshot (`verify_erofs`), report pass/fail with
     /// RPO/RTO timing, and clean up.
     Drill {
         /// Snapshot sequence number (default: latest).
@@ -14171,6 +14172,22 @@ fn print_drill(value: &serde_json::Value) {
             "retained"
         },
     );
+    if let Some(erofs) = value.get("erofs_verification").filter(|v| v.is_object()) {
+        println!(
+            "  erofs: {} · {} · {} entries · sha256 {}",
+            if erofs["verified"].as_bool().unwrap_or(false) {
+                "verified"
+            } else {
+                "FAILED"
+            },
+            fmt_bytes(erofs["bytes"].as_u64().unwrap_or(0)),
+            erofs["entries"].as_u64().unwrap_or(0),
+            erofs["sha256"].as_str().unwrap_or("?"),
+        );
+        if let Some(error) = erofs["error"].as_str() {
+            println!("    error: {error}");
+        }
+    }
     if let Some(files) = value["files"].as_array() {
         for file in files {
             if file["passed"].as_bool().unwrap_or(false) {
@@ -14770,6 +14787,31 @@ fn print_restore(value: &serde_json::Value) {
         println!(
             "  use: docker run --rm -v <extracted-dir>:/data <image> sh  (or docker cp / named-volume tar import)"
         );
+        return;
+    }
+    if value.get("erofs_bytes").is_some() {
+        println!(
+            "exported {} disk image: snapshot #{} · {} file(s) · {} (virtual {}) · {}",
+            value["format"].as_str().unwrap_or("?"),
+            value["snapshot"],
+            value["files"],
+            fmt_bytes(value["file_size"].as_u64().unwrap_or(0)),
+            fmt_bytes(value["virtual_size"].as_u64().unwrap_or(0)),
+            value["target"].as_str().unwrap_or("?"),
+        );
+        if let Some(erofs) = value.get("erofs_verification").filter(|v| v.is_object()) {
+            println!(
+                "  erofs: {} · {} · {} entries · sha256 {}",
+                if erofs["verified"].as_bool().unwrap_or(false) {
+                    "verified"
+                } else {
+                    "FAILED"
+                },
+                fmt_bytes(erofs["bytes"].as_u64().unwrap_or(0)),
+                erofs["entries"].as_u64().unwrap_or(0),
+                erofs["sha256"].as_str().unwrap_or("?"),
+            );
+        }
         return;
     }
     let skipped = value["skipped"].as_array().map_or(0, Vec::len);

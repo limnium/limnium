@@ -107,6 +107,7 @@ fn qemu_img_available() -> bool {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn vm_export_cli_qcow2_and_vhdx() {
     let work = workdir("cli");
     let _guard = Guard(work.clone());
@@ -135,6 +136,25 @@ fn vm_export_cli_qcow2_and_vhdx() {
             0
         );
         assert_eq!(exported["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(
+            exported["erofs_verification"]["verified"], true,
+            "{exported}"
+        );
+        assert_eq!(exported["erofs_verified"], true, "{exported}");
+        assert_eq!(
+            exported["erofs_verification"]["sha256"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64,
+            "{exported}"
+        );
+        assert!(
+            exported["erofs_verification"]["entries"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 3
+        );
         assert!(exported["projected_cost"]["total_usd"].is_number());
         assert!(exported.get("initramfs").is_none());
 
@@ -153,6 +173,10 @@ fn vm_export_cli_qcow2_and_vhdx() {
             &vault,
         );
         assert_eq!(second["sha256"], exported["sha256"]);
+        assert_eq!(
+            second["erofs_verification"]["sha256"],
+            exported["erofs_verification"]["sha256"]
+        );
 
         // Existing target refuses without --overwrite.
         let refused = run_fail(
