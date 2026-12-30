@@ -196,6 +196,7 @@
     "cli.cmd.prune.about": "Poda instantáneas antiguas según una política de retención GFS (o `--keep-latest`)",
     "cli.cmd.gc.about": "Elimina slabs con tombstone vencidos (simulación salvo `--execute`)",
     "cli.cmd.cache.about": "Inspeccionar o purgar la caché de hidratación en disco",
+    "cli.cmd.compact.about": "Compactar slabs parcialmente vivos: reescribir los drops supervivientes en slabs nuevos y recuperar los bytes muertos",
     "cli.cmd.placement.about": "Ve o establece la configuración de colocación por niveles (`<vault>/tier.json`)",
     "cli.cmd.retention.about": "Ve o establece la política de retención automática del daemon (`<vault>/daemon.json`)",
     "cli.cmd.tier.about": "Transiciones de nivel como palanca de retención: planifica o aplica transiciones hot → warm → cold con proyección de costo (#18)",

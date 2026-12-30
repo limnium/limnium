@@ -16,6 +16,7 @@ pub mod catalog_anchor;
 pub mod civil_time;
 pub mod cloud;
 pub mod coldbudget;
+pub mod compact;
 pub mod consolidate;
 pub mod continuous;
 pub mod cost;
@@ -119,6 +120,10 @@ pub use catalog_anchor::{
 };
 pub use civil_time::{civil_from_ms, compact_utc, iso8601_utc, CivilTime};
 pub use coldbudget::ColdRestoreBudgetRow;
+pub use compact::{
+    CompactJournal, CompactJournalEntry, CompactReport, CompactSkip, CompactSlab,
+    COMPACT_JOURNAL_FILE,
+};
 pub use consolidate::{
     analyze, merge, reconstruct, AnalyzeReport, ClusterDecision, ExactGroup, FileMember,
     MergePolicy, MergeReport, NearCluster, Provenance, ReconstructEntry, ReconstructPlan,

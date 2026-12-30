@@ -868,6 +868,7 @@ pub mod keys {
         "prune",
         "gc",
         "cache",
+        "compact",
         "placement",
         "retention",
         "tier",

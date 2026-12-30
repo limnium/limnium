@@ -196,6 +196,7 @@
     "cli.cmd.prune.about": "Elimina le vecchie istantanee secondo un criterio di conservazione GFS (o `--keep-latest`)",
     "cli.cmd.gc.about": "Elimina gli slab tombstonati scaduti (simulazione salvo `--execute`)",
     "cli.cmd.cache.about": "Ispeziona o svuota la cache di idratazione su disco",
+    "cli.cmd.compact.about": "Compatta gli slab parzialmente vivi: riscrivi i drop superstiti in nuovi slab e recupera i byte morti",
     "cli.cmd.placement.about": "Visualizza o imposta la configurazione di collocazione per livelli (`<vault>/tier.json`)",
     "cli.cmd.retention.about": "Visualizza o imposta il criterio di conservazione automatica del daemon (`<vault>/daemon.json`)",
     "cli.cmd.tier.about": "Transizioni di livello come leva di conservazione: pianifica o applica transizioni hot → warm → cold con proiezione dei costi (#18)",

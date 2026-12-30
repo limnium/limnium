@@ -196,6 +196,7 @@
     "cli.cmd.prune.about": "依 GFS 保留原則（或 `--keep-latest`）修剪舊快照",
     "cli.cmd.gc.about": "刪除到期的 tombstone slab（除非 `--execute`，否則為試執行）",
     "cli.cmd.cache.about": "檢查或清除磁碟水化快取",
+    "cli.cmd.compact.about": "壓縮部分存活的 slab：將存活 drop 重寫到新 slab 並回收已失效位元組",
     "cli.cmd.placement.about": "檢視或設定層級放置設定（`<vault>/tier.json`）",
     "cli.cmd.retention.about": "檢視或設定常駐程式的自動保留原則（`<vault>/daemon.json`）",
     "cli.cmd.tier.about": "作為保留槓桿的層級轉換：規劃或套用 hot → warm → cold 轉換並附帶成本預測（#18）",

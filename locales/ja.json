@@ -196,6 +196,7 @@
     "cli.cmd.prune.about": "GFS 保持ポリシー (または `--keep-latest`) に従って古いスナップショットを削除します",
     "cli.cmd.gc.about": "期限到来したトゥームストーン付きスラブを削除します (`--execute` がない場合はドライラン)",
     "cli.cmd.cache.about": "ディスクのハイドレーションキャッシュを検査または消去します",
+    "cli.cmd.compact.about": "部分的に有効なスラブをコンパクト化：存続するドロップを新しいスラブに書き換え、不要なバイトを回収",
     "cli.cmd.placement.about": "ティア配置設定 (`<vault>/tier.json`) を表示または設定します",
     "cli.cmd.retention.about": "デーモンの自動保持ポリシー (`<vault>/daemon.json`) を表示または設定します",
     "cli.cmd.tier.about": "保持レバーとしてのティア移行: hot → warm → cold の移行をコスト予測付きで計画または適用します (#18)",

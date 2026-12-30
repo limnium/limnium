@@ -196,6 +196,7 @@
     "cli.cmd.prune.about": "Prune old snapshots under a GFS retention policy (or `--keep-latest`)",
     "cli.cmd.gc.about": "Delete due tombstoned slabs (dry-run unless `--execute`)",
     "cli.cmd.cache.about": "Inspect or purge the disk hydration cache",
+    "cli.cmd.compact.about": "Compact partially-live slabs: rewrite surviving drops into fresh slabs and reclaim dead bytes",
     "cli.cmd.placement.about": "View or set tier placement config (`<vault>/tier.json`)",
     "cli.cmd.retention.about": "View or set the daemon's automatic retention policy (`<vault>/daemon.json`)",
     "cli.cmd.tier.about": "Tier transitions as a retention lever: plan or apply hot → warm → cold transitions with a cost projection (#18)",
