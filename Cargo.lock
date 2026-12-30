@@ -10,16 +10,6 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aead"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
-dependencies = [
- "crypto-common 0.1.7",
- "generic-array",
-]
-
-[[package]]
-name = "aead"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
@@ -53,30 +43,16 @@ dependencies = [
 
 [[package]]
 name = "aes-gcm"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "831010a0f742e1209b3bcea8fab6a8e149051ba6099432c8cb2cc117dec3ead1"
-dependencies = [
- "aead 0.5.2",
- "aes 0.8.4",
- "cipher 0.4.4",
- "ctr 0.9.2",
- "ghash 0.5.1",
- "subtle",
-]
-
-[[package]]
-name = "aes-gcm"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
 dependencies = [
- "aead 0.6.1",
+ "aead",
  "aes 0.9.2",
  "cipher 0.5.2",
  "ctr 0.10.1",
  "ctutils",
- "ghash 0.6.0",
+ "ghash",
 ]
 
 [[package]]
@@ -172,7 +148,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -183,7 +159,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -608,6 +584,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-lc-rs"
+version = "1.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
+dependencies = [
+ "aws-lc-sys",
+ "untrusted 0.7.1",
+ "zeroize",
+]
+
+[[package]]
+name = "aws-lc-sys"
+version = "0.48.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
+dependencies = [
+ "cc",
+ "cmake",
+ "dunce",
+ "pkg-config",
+]
+
+[[package]]
 name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -995,7 +994,7 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0be9b34d99d395af800e996c5784f810f8400ccd64202f91859dc677825b5378"
 dependencies = [
- "aead 0.6.1",
+ "aead",
  "cipher 0.5.2",
  "ctr 0.10.1",
  "ctutils",
@@ -1056,24 +1055,11 @@ dependencies = [
 
 [[package]]
 name = "chacha20poly1305"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10cd79432192d1c0f4e1a0fef9527696cc039165d729fb41b3f4f4f354c2dc35"
-dependencies = [
- "aead 0.5.2",
- "chacha20 0.9.1",
- "cipher 0.4.4",
- "poly1305 0.8.0",
- "zeroize",
-]
-
-[[package]]
-name = "chacha20poly1305"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
 dependencies = [
- "aead 0.6.1",
+ "aead",
  "chacha20 0.10.2",
  "cipher 0.5.2",
  "poly1305 0.9.1",
@@ -1180,6 +1166,15 @@ dependencies = [
  "cipher 0.5.2",
  "dbl",
  "digest 0.11.3",
+]
+
+[[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -2080,7 +2075,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2593,21 +2588,11 @@ dependencies = [
 
 [[package]]
 name = "ghash"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
-dependencies = [
- "opaque-debug",
- "polyval 0.6.2",
-]
-
-[[package]]
-name = "ghash"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
 dependencies = [
- "polyval 0.7.3",
+ "polyval",
 ]
 
 [[package]]
@@ -3655,9 +3640,9 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libfuzzer-sys"
@@ -3696,21 +3681,23 @@ dependencies = [
 
 [[package]]
 name = "limnifs-core"
-version = "0.4.0"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "694c908659be23cb3cba1ef0cdc91956ca90110b9067d703036fc06de5936d95"
+checksum = "b4b0ca12b2fba2f5fe519f29557672c3d4e4bee043ff84ad668fe57daf61ebda"
 dependencies = [
- "aes-gcm 0.10.3",
+ "aes-gcm",
+ "aws-lc-rs",
  "blake3",
  "brotli-decompressor",
- "chacha20poly1305 0.10.1",
+ "chacha20poly1305",
  "ed25519-dalek",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "hkdf 0.12.4",
  "libc",
  "limnifs-format",
  "limnifs-ocb3",
  "memmap2",
+ "omnizip",
  "omnizip-blosc",
  "omnizip-brotli",
  "omnizip-bzip2",
@@ -3723,14 +3710,12 @@ dependencies = [
  "omnizip-glza",
  "omnizip-libdeflate",
  "omnizip-lz4",
- "omnizip-lzma",
  "omnizip-ppmd",
  "omnizip-ricepp",
  "omnizip-snappy",
  "omnizip-zpaq",
  "omnizip-zstd",
  "rayon",
- "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -3742,27 +3727,27 @@ dependencies = [
 
 [[package]]
 name = "limnifs-format"
-version = "0.4.0"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42cac5adc966db6fa1f61a0a8ad6376f01365174cbaee0c82a167063355445b0"
+checksum = "f21d7c52dcbfbbcf7f6f6cd2e33ac78b6a9ce7b59ed071aa4d8cd06988e2db81"
 
 [[package]]
 name = "limnifs-ocb3"
-version = "0.4.0"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "466871271f8a2198c2c3b04da7eda573be19065bb84301a903a9003c2f0ef500"
+checksum = "0618ef0914109c906be62b11678e5e11410eacc763d0f121165ac4f32b2275e3"
 dependencies = [
- "aes 0.8.4",
- "cipher 0.4.4",
+ "aes 0.9.2",
+ "cipher 0.5.2",
 ]
 
 [[package]]
 name = "limnifs-write"
-version = "0.4.0"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "311b66323664096b27ef192afbbc071a724e1489b87836f1015af043cfeb7afe"
+checksum = "148ea4d9687af1035aef276c9def309985efb4e20ad44b81cb66a6c2ecf97f57"
 dependencies = [
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "libc",
  "limnifs-core",
  "limnifs-format",
@@ -3770,8 +3755,8 @@ dependencies = [
  "omnizip-flac",
  "rayon",
  "serde",
- "thiserror 1.0.69",
- "toml 0.8.23",
+ "thiserror 2.0.21",
+ "toml 1.2.3+spec-1.1.0",
  "xattr 1.7.0",
 ]
 
@@ -3794,7 +3779,7 @@ name = "limnium-cli"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
- "aes-gcm 0.11.1",
+ "aes-gcm",
  "async-notify",
  "base64",
  "bytes",
@@ -3837,7 +3822,7 @@ name = "limnium-core"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
- "aes-gcm 0.11.1",
+ "aes-gcm",
  "base64",
  "bcrypt-pbkdf",
  "blake2",
@@ -4626,10 +4611,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "omnizip-blosc"
-version = "0.21.122"
+name = "omnizip"
+version = "0.21.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d72b1a6e0f94027d8fd19ddfb02aa092992423c8088a9bd5ed599ba178add605"
+checksum = "5296788dcaebc82508dfb4b6ed40d4f27ee516a45ec9b298172ec7e6668e400b"
+dependencies = [
+ "digest 0.11.3",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "omnizip-blosc"
+version = "0.21.136"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e732edebf6abaedc6188ffda5dccee17e768c41d2399baee2d9a7a582ea9fa27"
 dependencies = [
  "omnizip-codecs",
  "omnizip-lz4",
@@ -4646,49 +4642,24 @@ dependencies = [
 
 [[package]]
 name = "omnizip-bzip2"
-version = "0.21.122"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72fbbb5f270766973244510f357b6bf7f9d9c16bae5ff224046ae87e26a5c40c"
-dependencies = [
- "omnizip-codecs",
-]
-
-[[package]]
-name = "omnizip-checksum"
-version = "0.21.135"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2262ab3a47e113293d2a37e85b49404abc66d207941a47b28a3dfc7514c2e298"
+checksum = "5cac77d5035e229ee3c19f2ffdd2feec5bf4807e06ee807684bbd63fe27d7b2d"
 dependencies = [
  "omnizip-codecs",
 ]
 
 [[package]]
 name = "omnizip-codecs"
-version = "0.21.135"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "301ae5dc74266897fe820105ec5f6da61bdd9f49529581e421c591c9c9f67401"
-
-[[package]]
-name = "omnizip-crypto"
-version = "0.21.135"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c10b80f7c07f3836e429777c2aa18a0132aa3c4d7ea30ab9d02c6b5ceed7b876"
-dependencies = [
- "aes 0.8.4",
- "ctr 0.9.2",
- "digest 0.10.7",
- "hmac 0.12.1",
- "md-5 0.10.6",
- "pbkdf2 0.12.2",
- "sha1 0.10.7",
- "sha2 0.10.9",
-]
+checksum = "46f90914342403889a9d5aed75e6fd54529e98228ce4fb08a722cfdc6a43c4ed"
 
 [[package]]
 name = "omnizip-deflate"
-version = "0.21.122"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f019b553fda10b6b3d036f689ab04eeabace08bd2ea13d83189c10997f6f1159"
+checksum = "d3bc4ca958038f6981b2c018a2536430ddd1194dd444d73e3c2056b78ccdbb54"
 dependencies = [
  "omnizip-codecs",
  "omnizip-libdeflate",
@@ -4696,120 +4667,108 @@ dependencies = [
 
 [[package]]
 name = "omnizip-deflate64"
-version = "0.21.122"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86886b0ce12cc60c511dad420edfe5a7069955e7a3d59f7c786a178fddd573a5"
+checksum = "1e5887a5d2a57ba7547b690cbf579dc6f0fe9ecdc9a0a4f44fd120f3cbe805bb"
 dependencies = [
  "omnizip-codecs",
 ]
 
 [[package]]
 name = "omnizip-filters"
-version = "0.21.135"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "976fb8329295883242cc2c8bf3c63711a961520982c9bb87017d22c82d8c30dd"
+checksum = "57badd63023e95b25fc26375710c923d93317c23622c5f2095b34dfac4af034c"
 dependencies = [
  "omnizip-codecs",
 ]
 
 [[package]]
 name = "omnizip-flac"
-version = "0.21.122"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "532f9dc12965004e8d12e44ccf5eed85072c6652bdaf08c109dd678b5ae08795"
+checksum = "79f8f26e184aecf927bf9b1ef6f6805a70f85d3b82e910080550f6c4656770d4"
 dependencies = [
  "omnizip-codecs",
 ]
 
 [[package]]
 name = "omnizip-fsst"
-version = "0.21.122"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d86c883169987dcedea6b1c3c969a9baad5ae6f5dc37f73f73536b09f13af016"
+checksum = "2b8f033aa9910a32083856a8bc234dcfb17d883e3548d70f19acf2ce9ab8257d"
 dependencies = [
  "omnizip-codecs",
 ]
 
 [[package]]
 name = "omnizip-glza"
-version = "0.21.122"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89991fb951289ec75b2aeb9329a4c06f6c51c475af2ee5baa8d4aca35f300372"
+checksum = "d4412eaa202d7d2ae9eb99fa00e1b26df9d27a42bf176e987e3fa6f30862e55c"
 dependencies = [
  "omnizip-codecs",
 ]
 
 [[package]]
 name = "omnizip-libdeflate"
-version = "0.21.122"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee6e3e41ddf2977dbb343eb8bad6794d6111201bd02aec719fd292826bef2701"
+checksum = "07aad658f0fa6a620d3d5ca99215f7d059105fe3722140535645aa02b23b659e"
 dependencies = [
  "omnizip-codecs",
 ]
 
 [[package]]
 name = "omnizip-lz4"
-version = "0.21.122"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b150fa09863bad89d7c9696303f5b470cc22bad07b14fa2fe6b460a3a66f1b31"
+checksum = "56f08faf150d30739747d6b0a23131b3e13b2e292d5a929cd4a6a1e4ad8aff90"
 dependencies = [
  "omnizip-codecs",
-]
-
-[[package]]
-name = "omnizip-lzma"
-version = "0.21.135"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "debe69428a3e89baa7709e38c7d8e78843fea45cb050f32e1ea83c15f6d6141f"
-dependencies = [
- "omnizip-checksum",
- "omnizip-codecs",
- "omnizip-crypto",
- "omnizip-filters",
 ]
 
 [[package]]
 name = "omnizip-ppmd"
-version = "0.21.122"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b40a22e5921882dfb8815eb1fbe1e326ca6f1f85d7c842c8349f6c26c0e93054"
+checksum = "4176c7740e920582fb6f321705cfe20124b3c0a9f78b00e01a319a970a2e649b"
 dependencies = [
  "omnizip-codecs",
 ]
 
 [[package]]
 name = "omnizip-ricepp"
-version = "0.21.122"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "488650a84840d25ad2cb66cebdebf07cee9d31e49a317a2410e1ad93ed05f709"
+checksum = "db266454d752143fe067a0d5601e866a1e3c0d4b4c89bdf25b4a26c803066067"
 dependencies = [
  "omnizip-codecs",
 ]
 
 [[package]]
 name = "omnizip-snappy"
-version = "0.21.122"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b4045ca67ddc49dac0e32c8c27c59e6c67676758ae42b6f50a6fa88b3805b5f"
+checksum = "231e39e596985f778cef85b62dfbcdeb1d6378e5b45fcd2d4a44669818c2911b"
 dependencies = [
  "omnizip-codecs",
 ]
 
 [[package]]
 name = "omnizip-zpaq"
-version = "0.21.122"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d552de6b96b723fc1d2c9d9eb666fa9c8036ca70b549905cf87f775d9691ac74"
+checksum = "b8304313d032047142651b4961a672aa9ce3c740b748039d0aebba4cd727158f"
 dependencies = [
  "omnizip-codecs",
 ]
 
 [[package]]
 name = "omnizip-zstd"
-version = "0.21.122"
+version = "0.21.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9667b42fd9071201e49a3e430799e8b0b164c651b2f6e51e8eab0f92435bedae"
+checksum = "d4ab0b1a53c386dbff0db3e5d75ebf1877beb2a93fb5ea28f851ec54d50753f6"
 dependencies = [
  "omnizip-codecs",
 ]
@@ -5188,18 +5147,6 @@ dependencies = [
 
 [[package]]
 name = "polyval"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d1fe60d06143b2430aa532c94cfe9e29783047f06c0d7fd359a9a51b729fa25"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "opaque-debug",
- "universal-hash 0.5.1",
-]
-
-[[package]]
-name = "polyval"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd"
@@ -5447,7 +5394,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5788,7 +5735,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -5928,7 +5875,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5937,6 +5884,7 @@ version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
+ "aws-lc-rs",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -5982,9 +5930,9 @@ version = "0.1.0-pre.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2856ab13701744c79101d343f8cebb5164eec3aafcf3ee1867b5b6033587daa"
 dependencies = [
- "aead 0.6.1",
- "aes-gcm 0.11.1",
- "chacha20poly1305 0.11.0",
+ "aead",
+ "aes-gcm",
+ "chacha20poly1305",
  "crypto-common 0.2.2",
  "der",
  "digest 0.11.3",
@@ -6011,9 +5959,10 @@ version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
+ "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -6527,7 +6476,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39a446d33eaba2c0826e1233f30fbca7f29620b8ee683f2590614df13087015b"
 dependencies = [
  "aes 0.9.2",
- "aes-gcm 0.11.1",
+ "aes-gcm",
  "async-trait",
  "ccm",
  "cmac",
@@ -7179,10 +7128,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand 2.5.0",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7697,6 +7646,12 @@ dependencies = [
 
 [[package]]
 name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
+
+[[package]]
+name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
@@ -8144,7 +8099,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8693,7 +8648,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8790,10 +8745,8 @@ dependencies = [
 [[package]]
 name = "xattr"
 version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d1526bbe5aaeb5eb06885f4d987bcdfa5e23187055de9b83fe00156a821fabc"
 dependencies = [
- "libc",
+ "xattr 1.7.0",
 ]
 
 [[package]]
