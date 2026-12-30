@@ -880,6 +880,7 @@ pub mod keys {
         "provider",
         "costs",
         "consolidate",
+        "copy",
         "space",
         "reclaim",
         "duplicates",

@@ -207,6 +207,7 @@
     "cli.cmd.provider.about": "Configura provedores de armazenamento e posicionamento de réplicas (#20)",
     "cli.cmd.costs.about": "Projeta o custo mensal de um cofre a partir de bytes armazenados × configuração de preços (#20, #59)",
     "cli.cmd.consolidate.about": "Consolidação multi-origem e perícia de quase duplicatas (#28)",
+    "cli.cmd.copy.about": "Copia instantâneos selecionados de um vault para outro (replicação entre vaults, #245)",
     "cli.cmd.space.about": "Explorador de espaço: varredura ao vivo, histórico de instantâneos, diff com viagem no tempo, árvore de instantâneo, visão unificada cofre+ao vivo (#95, #110)",
     "cli.cmd.reclaim.about": "Simulador de recuperação e limpeza segura: simular, plano de limpeza, movimentação confirmada para a lixeira, desfazer com respaldo do cofre (#110)",
     "cli.cmd.duplicates.about": "Descoberta de duplicatas e similaridades em pastas ao vivo e instantâneos do cofre (#96, #111)",

@@ -2359,6 +2359,28 @@ enum Cmd {
         #[command(subcommand)]
         action: ConsolidateAction,
     },
+    /// Copy selected snapshots from one vault into another (cross-vault replication, #245).
+    Copy {
+        /// Source vault directory.
+        #[arg(long = "from-vault", value_name = "DIR")]
+        from_vault: PathBuf,
+        /// Target vault directory (an existing Limnium vault).
+        #[arg(long = "to", value_name = "DIR")]
+        to: PathBuf,
+        /// Snapshot selector (sequence number, `latest`, manifest root
+        /// hex or unique prefix, manifest file name, or tag); repeatable.
+        /// Omit to copy every source snapshot in sequence order.
+        #[arg(long = "snapshot", value_name = "SEQ|latest|ID")]
+        snapshot: Vec<String>,
+        /// Report projected bytes transferred and target cost without
+        /// writing to the target vault.
+        #[arg(long)]
+        dry_run: bool,
+        /// Ed25519 signing identity (PKCS#8 PEM) for copied manifests
+        /// (default: the target vault's configured signing key).
+        #[arg(long = "signing-key")]
+        signing_key: Option<PathBuf>,
+    },
     /// Space explorer: live scan, snapshot history, time-travel diff,
     /// snapshot tree, unified vault+live overview (#95, #110).
     Space {
@@ -4816,6 +4838,13 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Provider { action } => provider_cmd(vault_dir, action, json),
         Cmd::Costs => costs_cmd(vault_dir),
         Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action),
+        Cmd::Copy {
+            from_vault,
+            to,
+            snapshot,
+            dry_run,
+            signing_key,
+        } => copy_cmd(&from_vault, &to, &snapshot, dry_run, signing_key.as_deref()),
         Cmd::Space { action } => space_cmd(vault_dir, action, identity),
         Cmd::Reclaim { action } => reclaim_cmd(vault_dir, action, identity),
         Cmd::Duplicates { action } => duplicates_cmd(vault_dir, action, identity),
@@ -5717,6 +5746,21 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
         )
         .map_err(|message| error_line(&message)),
         Cmd::Provider { action } => provider_daemon_request(action),
+        Cmd::Copy {
+            from_vault,
+            to,
+            snapshot,
+            dry_run,
+            signing_key,
+        } => Ok(Request::Copy {
+            from_vault: from_vault.to_string_lossy().to_string(),
+            to: to.to_string_lossy().to_string(),
+            snapshots: snapshot.clone(),
+            dry_run: *dry_run,
+            signing_key: signing_key
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_string()),
+        }),
         Cmd::Policy { action } => policy_daemon_request(action),
         Cmd::Ai { action } => ai_daemon_request(action),
         Cmd::Hold { action } => {
@@ -10416,6 +10460,61 @@ fn consolidate_cmd(vault_dir: &Path, action: ConsolidateAction) -> CmdResult {
     }
 }
 
+fn copy_cmd(
+    from_vault: &Path,
+    to: &Path,
+    snapshots: &[String],
+    dry_run: bool,
+    signing_key: Option<&Path>,
+) -> CmdResult {
+    let signing = signing_key.map(SigningIdentity::load).transpose()?;
+    let report = limnium_core::replicate::copy_snapshots(
+        from_vault,
+        to,
+        &limnium_core::replicate::CopyOptions {
+            snapshots: snapshots.to_vec(),
+            dry_run,
+            signing,
+        },
+    )?;
+    serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+}
+
+fn print_copy(value: &serde_json::Value) {
+    let dry_run = value["dry_run"].as_bool().unwrap_or(false);
+    println!(
+        "copy{}: {} snapshot(s) · {} {} · {} already present · {} slab(s) · {} · target cost ${:.6}/month",
+        if dry_run { " (dry run)" } else { "" },
+        value["snapshots_total"].as_u64().unwrap_or(0),
+        value["snapshots_copied"].as_u64().unwrap_or(0),
+        if dry_run { "to copy" } else { "copied" },
+        value["snapshots_skipped"].as_u64().unwrap_or(0),
+        value["slabs_transferred"].as_u64().unwrap_or(0),
+        fmt_bytes(value["bytes_transferred"].as_u64().unwrap_or(0)),
+        value["target_monthly_usd"].as_f64().unwrap_or(0.0),
+    );
+    for snapshot in value["snapshots"].as_array().into_iter().flatten() {
+        println!(
+            "  #{} → {} · {} · {} slab(s) · {}",
+            snapshot["source_seq"],
+            snapshot["target_seq"]
+                .as_u64()
+                .map_or_else(|| "?".to_string(), |seq| format!("#{seq}")),
+            snapshot["action"].as_str().unwrap_or("?"),
+            snapshot["slabs_transferred"].as_u64().unwrap_or(0),
+            fmt_bytes(snapshot["bytes_transferred"].as_u64().unwrap_or(0)),
+        );
+    }
+    for conflict in value["conflicts"].as_array().into_iter().flatten() {
+        println!(
+            "  conflict [{}] {}: {}",
+            conflict["kind"].as_str().unwrap_or("?"),
+            conflict["subject"].as_str().unwrap_or("?"),
+            conflict["message"].as_str().unwrap_or("?"),
+        );
+    }
+}
+
 fn print_consolidate(value: &serde_json::Value) {
     if value["matched_exact"].is_number() {
         println!(
@@ -11875,6 +11974,7 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "status" => print_status(value),
         "providers" => print_providers(value),
         "costs" => print_vault_costs(value),
+        "copy" => print_copy(value),
         "recovery" => print_recovery(value),
         "target" => print_target(value),
         "setup" => print_setup(value),
@@ -16516,6 +16616,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Provider { .. } => "provider",
         Cmd::Costs => "costs",
         Cmd::Consolidate { .. } => "consolidate",
+        Cmd::Copy { .. } => "copy",
         Cmd::Space { action } => match action {
             SpaceAction::Scan { .. } => "space-scan",
             SpaceAction::History { .. } => "space-history",

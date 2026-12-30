@@ -207,6 +207,7 @@
     "cli.cmd.provider.about": "Configura i fornitori di archiviazione e la collocazione delle repliche (#20)",
     "cli.cmd.costs.about": "Proietta il costo mensile di un caveau da byte archiviati × configurazione dei prezzi (#20, #59)",
     "cli.cmd.consolidate.about": "Consolidamento multi-origine e forense dei quasi-duplicati (#28)",
+    "cli.cmd.copy.about": "Copia gli snapshot selezionati da un vault a un altro (replica tra vault, #245)",
     "cli.cmd.space.about": "Esploratore di spazio: scansione dal vivo, cronologia istantanee, diff con viaggio nel tempo, albero dell'istantanea, panoramica unificata caveau+live (#95, #110)",
     "cli.cmd.reclaim.about": "Simulatore di recupero e pulizia sicura: simula, piano di pulizia, spostamento confermato nel Cestino, annullamento basato sul caveau (#110)",
     "cli.cmd.duplicates.about": "Scoperta di duplicati e similarità in cartelle live e istantanee del caveau (#96, #111)",
