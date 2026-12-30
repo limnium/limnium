@@ -1233,6 +1233,43 @@ impl ProviderRouter {
         outcome
     }
 
+    /// Read one object directly from the named provider transport
+    /// without replica ranking or fallback, recording the read in the
+    /// usage counters and egress ledger. Used for read-back
+    /// verification and explicit tier transitions.
+    pub fn read_object(
+        &self,
+        provider_id: &str,
+        name: &str,
+    ) -> std::result::Result<Vec<u8>, LocateError> {
+        let runtime = self.runtime(provider_id)?;
+        match runtime.backend.read(name) {
+            Ok(bytes) => {
+                let fetched = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                if let Some(limits) = &self.limits {
+                    limits.throttle(TransferDirection::Download, fetched);
+                }
+                if let Ok(mut state) = self.state.lock() {
+                    let usage = state.stats.entry(provider_id.to_string()).or_default();
+                    usage.requests = usage.requests.saturating_add(1);
+                    usage.bytes_fetched = usage.bytes_fetched.saturating_add(fetched);
+                    state.ledger.charge(provider_id, fetched);
+                }
+                Ok(bytes)
+            }
+            Err(error) => {
+                if let Ok(mut state) = self.state.lock() {
+                    state
+                        .stats
+                        .entry(provider_id.to_string())
+                        .or_default()
+                        .failures += 1;
+                }
+                Err(LocateError::Locator(error))
+            }
+        }
+    }
+
     /// List objects on a provider transport under `prefix` (names are
     /// relative to the provider's root/key prefix).
     pub fn list_objects(

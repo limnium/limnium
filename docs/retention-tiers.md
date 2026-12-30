@@ -78,22 +78,76 @@ same under `tiers`.
 
 ```sh
 limnium tier plan      # per-class horizons, proposed transitions, cost projection
-limnium tier apply     # record overrides in tiers.json (idempotent; transfer plan)
-limnium warm-back --all            # restore every tiered slab to its previous class
-limnium warm-back --slab slab-2-abcd1234
+limnium tier apply     # dry-run: per-transition target provider + projected transfer/storage cost
+limnium tier apply --execute             # copy, verify, update placement, remove hot copies
+limnium tier apply --execute --keep-hot-copy  # keep the local hot copy alongside the target
+limnium warm-back --all                  # dry-run: estimate retrieval cost
+limnium warm-back --all --execute        # inverse fetch back to local placement
+limnium warm-back --slab slab-2-abcd1234 --execute
 ```
 
 * `tier plan` is pure and deterministic; transitions only move slabs
   colder and are sorted by slab key. Each slab's bytes, age, from/to
   class and the monthly cost before/after are printed.
-* `tier apply` persists one override per slab in `<vault>/tiers.json`
-  (metadata, excluded from `slab_bytes`). Because engine 0.3.67 exposes
-  no storage-class mutation, the plan is the transfer plan a tiered
-  locator (#2) executes; the effective class is the override first,
-  then the engine slab record's advisory storage class.
-* `limnium warm-back` restores the class each slab had **before
-  tiering began** and prints the estimated retrieval cost first (an
-  indicative hot/warm/cold price table lives in `limnium-core/src/cost.rs`).
+* `tier apply` is a **dry-run** unless `--execute` is passed (an
+  explicit `--dry-run` is also accepted and conflicts with
+  `--execute`). For each proposed transition the dry-run resolves the
+  target provider, names the provider object, and prints cost-honest
+  projections: monthly storage before/after from the indicative price
+  table, the target provider's first-month storage price row (from
+  `cost.json` or the default 2026 book), PUT-class request fees, and
+  their total. It mutates nothing — no transfer, no placement change,
+  no `tiers.json` write.
+* **Provider/class mapping.** A transition's target class is resolved
+  against `<vault>/providers.json` + the price book: each configured
+  endpoint's effective storage class is its `storage_class` override
+  when set, else its price row's `tier` (`hot`/`warm`/`cold`). A
+  provider named by `cost.json`'s `tier_providers` map is preferred
+  when it matches; otherwise the first matching endpoint in
+  `providers.json` declaration order wins. If no configured provider
+  matches the target class, the transition is reported as unavailable
+  and no bytes move. Archive-class providers need `allow_archive:
+  true` in `providers.json` (or `--max-retrieval-tier cold`) for
+  normal restores to be routed to them.
+* `tier apply --execute` processes transitions in deterministic
+  slab-key order, one slab at a time:
+  1. read the slab from its current placement and verify its BLAKE3
+     content hash against the slab id;
+  2. write the slab object to the target provider
+     (`provider:<id>/<slab-object-name>`);
+  3. **read the target object back** and verify its hash before
+     touching placement;
+  4. update the slab's locators and storage class in the vault index
+     (`set_slab_placement`), then record the tier override in
+     `<vault>/tiers.json`;
+  5. remove the local hot copy (and its `.ec` parity sidecar, if any)
+     only after the target copy is verified durable, unless
+     `--keep-hot-copy` is set (`HotCopyPolicy::Retain`), in which case
+     the local `file:` locator stays alongside the target replica.
+  Placement is cold-only after the default executed transition (the
+  slab record holds only the target `provider:` locator), and a
+  re-run is idempotent: already-transitioned slabs are no longer in
+  the plan and no extra objects are written.
+* **Failure isolation.** A failed target write, read-back hash
+  mismatch, or placement update reports a `TierTransferFailure`
+  (slab, label, from/to, provider, error) and leaves the prior
+  locators, placement, tier override, and data intact; the unverified
+  target object is removed. Other transitions in the same run still
+  proceed, so re-running after fixing the provider retries only the
+  failed slabs.
+* `limnium warm-back` defaults to a dry-run that selects the tiered
+  slabs and prints the estimated retrieval cost using the indicative
+  retrieval price table (`limnium-core/src/cost.rs`). With
+  `--execute` it performs the inverse fetch: read each slab from its
+  current placement, verify the hash, atomically write and verify the
+  local sidecar, re-point placement to its `file:` locator at the
+  previous class, update `tiers.json`, then remove the remote copy
+  once the local copy is durable (unless `--keep-remote-copy` is
+  passed). Failures are reported per slab with prior placement intact.
   Selecting an unknown slab or an un-tiered slab is an error, never a
   silent no-op. Warm-back is reversible: the plan becomes available
   again afterwards.
+* The daemon maintenance action and the legacy
+  `Vault::tier_apply_at` path remain metadata-only overrides; the
+  CLI's `tier apply --execute` / `warm-back --execute` paths are the
+  executed transfer modes.

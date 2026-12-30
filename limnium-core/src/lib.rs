@@ -274,9 +274,11 @@ pub use tier::{
     TierConfig, DAY_MS,
 };
 pub use tierpolicy::{
-    plan_tiering, summarize, warm_back, TierApplyReport, TierClass, TierCostProjection,
-    TierHorizon, TierOverride, TierPlan, TierPolicy, TierSlab, TierState, TierSummary, TierTotals,
-    TierTransition, WarmBackEntry, WarmBackReport, WarmBackSelect,
+    plan_tiering, plan_warm_back, provider_storage_class, summarize, target_provider, warm_back,
+    HotCopyPolicy, TierApplyReport, TierClass, TierCostProjection, TierHorizon, TierOverride,
+    TierPlan, TierPolicy, TierSlab, TierState, TierSummary, TierTotals, TierTransferCostProjection,
+    TierTransferFailure, TierTransferPlan, TierTransition, WarmBackEntry, WarmBackFailure,
+    WarmBackPlan, WarmBackReport, WarmBackSelect,
 };
 pub use tombstone::{decode_slab_id, encode_slab_id, Tombstone, TombstoneManifest};
 pub use vault::{

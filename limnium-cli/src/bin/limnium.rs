@@ -893,8 +893,22 @@ enum TierAction {
     /// Show the tier transition schedule, proposed transitions, and
     /// monthly cost projection (read-only).
     Plan,
-    /// Apply the proposed transitions to the vault's tier state.
-    Apply,
+    /// Plan tier transitions with projected transfer/storage costs;
+    /// nothing is transferred unless `--execute` is passed.
+    Apply {
+        /// Execute the transitions: copy slabs to the target provider,
+        /// verify the read-back hash, update placement and tier state,
+        /// then remove local hot copies once targets are durable.
+        #[arg(long)]
+        execute: bool,
+        /// Print the transfer/storage cost projection without mutating
+        /// (the default when `--execute` is absent).
+        #[arg(long, conflicts_with = "execute")]
+        dry_run: bool,
+        /// Keep the local hot copy after a verified target transfer.
+        #[arg(long, requires = "execute")]
+        keep_hot_copy: bool,
+    },
 }
 
 #[derive(Clone, Subcommand)]
@@ -2280,6 +2294,18 @@ enum Cmd {
         /// `slab-2-abcd1234`); repeatable.
         #[arg(long = "slab")]
         slabs: Vec<String>,
+        /// Execute the inverse fetch: copy slabs back to verified local
+        /// sidecars, update placement and tier state, then remove the
+        /// remote copies.
+        #[arg(long)]
+        execute: bool,
+        /// Print the retrieval-cost estimate without fetching (the
+        /// default when `--execute` is absent).
+        #[arg(long, conflicts_with = "execute")]
+        dry_run: bool,
+        /// Keep the remote cold copy after the local copy is verified.
+        #[arg(long, requires = "execute")]
+        keep_remote_copy: bool,
     },
     /// Export the vault as a sparsebundle-shaped bundle (#4).
     Export {
@@ -4777,7 +4803,13 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             clear_paths,
         } => retention_cmd(vault_dir, policy, show, clear, path, clear_paths),
         Cmd::Tier { action } => tier_cmd(vault_dir, action),
-        Cmd::WarmBack { all, slabs } => warm_back_cmd(vault_dir, all, slabs),
+        Cmd::WarmBack {
+            all,
+            slabs,
+            execute,
+            dry_run,
+            keep_remote_copy,
+        } => warm_back_cmd(vault_dir, all, slabs, execute, dry_run, keep_remote_copy),
         Cmd::Export { action } => export_cmd(vault_dir, json, identity, &action),
         command @ Cmd::Verify { .. } => verify_cmd_args(vault_dir, &command, identity),
         Cmd::Providers(args) => providers_cmd(&args),
@@ -8567,15 +8599,41 @@ fn tier_cmd(vault_dir: &Path, action: TierAction) -> CmdResult {
             let plan = vault.tier_plan()?;
             serde_json::to_value(plan).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
         }),
-        TierAction::Apply => with_vault(vault_dir, |vault| -> CmdResult {
-            let report = vault.tier_apply()?;
+        TierAction::Apply {
+            execute,
+            dry_run,
+            keep_hot_copy,
+        } => with_vault(vault_dir, |vault| -> CmdResult {
+            if keep_hot_copy && !execute {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "tier apply: --keep-hot-copy requires --execute".to_string(),
+                ));
+            }
+            let report = if execute && !dry_run {
+                let policy = if keep_hot_copy {
+                    limnium_core::HotCopyPolicy::Retain
+                } else {
+                    limnium_core::HotCopyPolicy::Remove
+                };
+                vault.tier_apply_execute(policy)?
+            } else {
+                vault.tier_apply_plan()?
+            };
             serde_json::to_value(report)
                 .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
         }),
     }
 }
 
-fn warm_back_cmd(vault_dir: &Path, all: bool, slabs: Vec<String>) -> CmdResult {
+#[allow(clippy::fn_params_excessive_bools)]
+fn warm_back_cmd(
+    vault_dir: &Path,
+    all: bool,
+    slabs: Vec<String>,
+    execute: bool,
+    dry_run: bool,
+    keep_remote_copy: bool,
+) -> CmdResult {
     let select = match (all, slabs.is_empty()) {
         (true, true) => WarmBackSelect::All,
         (false, false) => WarmBackSelect::Slabs(slabs),
@@ -8590,8 +8648,17 @@ fn warm_back_cmd(vault_dir: &Path, all: bool, slabs: Vec<String>) -> CmdResult {
             ))
         }
     };
+    if keep_remote_copy && !execute {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "warm-back: --keep-remote-copy requires --execute".to_string(),
+        ));
+    }
     with_vault(vault_dir, |vault| -> CmdResult {
-        let report = vault.warm_back(&select)?;
+        let report = if execute && !dry_run {
+            vault.warm_back_execute(&select, keep_remote_copy)?
+        } else {
+            vault.warm_back_plan(&select)?
+        };
         serde_json::to_value(report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
     })
 }
@@ -12320,10 +12387,18 @@ fn print_tier(value: &serde_json::Value) {
     let transitions = plan["transitions"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
+    let dry_run = value["dry_run"].as_bool();
+    if dry_run == Some(true) {
+        println!("mode: dry-run (pass --execute to transfer slabs)");
+    }
     println!(
         "proposed transitions: {} slab(s){}",
         transitions.len(),
-        applied.map_or_else(String::new, |n| format!(" · {n} applied")),
+        match (dry_run, applied) {
+            (Some(true), _) => " · planned".to_string(),
+            (_, Some(n)) => format!(" · {n} applied"),
+            _ => String::new(),
+        }
     );
     for t in transitions.iter().take(20) {
         println!(
@@ -12347,21 +12422,63 @@ fn print_tier(value: &serde_json::Value) {
             .as_f64()
             .unwrap_or(0.0),
     );
+    if let Some(projected) = value
+        .get("projected")
+        .filter(|_| value.get("transfers").is_some())
+    {
+        println!(
+            "projected transfer: ${:.4} · target storage (first month): ${:.4} · total: ${:.4}",
+            projected["transfer_usd"].as_f64().unwrap_or(0.0),
+            projected["target_storage_usd"].as_f64().unwrap_or(0.0),
+            projected["total_usd"].as_f64().unwrap_or(0.0),
+        );
+    }
+    for t in value["transfers"].as_array().into_iter().flatten() {
+        if let Some(provider) = t["provider"].as_str() {
+            println!(
+                "  → {} @ {} ({}) ${:.4}",
+                t["label"].as_str().unwrap_or("?"),
+                provider,
+                t["object"].as_str().unwrap_or("?"),
+                t["total_usd"].as_f64().unwrap_or(0.0),
+            );
+        } else if let Some(error) = t["error"].as_str() {
+            println!("  ! {}: {}", t["label"].as_str().unwrap_or("?"), error);
+        }
+    }
+    for failure in value["failures"].as_array().into_iter().flatten() {
+        println!(
+            "  failed: {}: {}",
+            failure["label"].as_str().unwrap_or("?"),
+            failure["error"].as_str().unwrap_or("?")
+        );
+    }
 }
 
 fn print_warm_back(value: &serde_json::Value) {
+    let dry_run = value["dry_run"].as_bool().unwrap_or(false);
     let restored = value["restored"].as_u64().unwrap_or(0);
-    if restored == 0 {
+    let planned = value["planned"].as_u64().unwrap_or(restored).max(restored);
+    let count = if dry_run { planned } else { restored };
+    if count == 0 {
         println!("warm-back: no tiered slabs matched");
-        return;
+    } else if dry_run {
+        println!(
+            "warm-back: {} slab(s) planned (dry run; pass --execute to fetch) · estimated retrieval cost ${:.4}",
+            count,
+            value["estimated_retrieval_cost_usd"]
+                .as_f64()
+                .unwrap_or(0.0),
+        );
+    } else {
+        println!(
+            "warm-back: restored {} slab(s) · estimated retrieval cost ${:.4}",
+            count,
+            value["estimated_retrieval_cost_usd"]
+                .as_f64()
+                .unwrap_or(0.0),
+        );
     }
-    println!(
-        "warm-back: restored {} slab(s) · estimated retrieval cost ${:.4}",
-        restored,
-        value["estimated_retrieval_cost_usd"]
-            .as_f64()
-            .unwrap_or(0.0),
-    );
     for slab in value["slabs"].as_array().map_or(&[][..], Vec::as_slice) {
         println!(
             "  · {} ({}): {} → {}",
@@ -12369,6 +12486,13 @@ fn print_warm_back(value: &serde_json::Value) {
             fmt_bytes(slab["bytes"].as_u64().unwrap_or(0)),
             slab["from"].as_str().unwrap_or("?"),
             slab["to"].as_str().unwrap_or("?"),
+        );
+    }
+    for failure in value["failures"].as_array().into_iter().flatten() {
+        println!(
+            "  failed: {}: {}",
+            failure["label"].as_str().unwrap_or("?"),
+            failure["error"].as_str().unwrap_or("?")
         );
     }
 }

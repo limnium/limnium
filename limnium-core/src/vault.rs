@@ -61,12 +61,14 @@ use crate::hydrate::HydrationCache;
 use crate::locator::{LocatorRegistry, LocatorSlabSource, LocatorStatsSnapshot, TieredLocator};
 use crate::lock::LockGuard;
 use crate::multihost::{self, Catalog, CATALOG_FILE, SNAPSHOTS_DIR};
+use crate::parity::PARITY_EXT;
 use crate::restore::{materialize, RestoreOptions, RestoreReport};
 use crate::retention::{keep_set, RetentionPolicy};
 use crate::tier::{effective_class, CostEstimate, RetrievalTier, TierConfig};
 use crate::tierpolicy::{
-    self, TierApplyReport, TierClass, TierPlan, TierPolicy, TierSlab, TierState, TierSummary,
-    WarmBackReport, WarmBackSelect,
+    self, HotCopyPolicy, TierApplyReport, TierClass, TierPlan, TierPolicy, TierSlab, TierState,
+    TierSummary, TierTransferCostProjection, TierTransferFailure, TierTransferPlan, TierTransition,
+    WarmBackEntry, WarmBackFailure, WarmBackReport, WarmBackSelect,
 };
 use crate::tombstone::{encode_slab_id, Tombstone, TombstoneManifest};
 use crate::vault_config::VaultConfig;
@@ -1520,28 +1522,12 @@ impl Vault {
             slabs.push(TierSlab {
                 key: tierpolicy::slab_key(&slab_id),
                 label: tierpolicy::slab_locator_stem(&slab_id),
-                bytes: self.slab_local_bytes(&slab_id),
+                bytes: self.slab_size_bytes(&slab_id, Some(record)),
                 born_ms,
                 base_class,
             });
         }
         slabs
-    }
-
-    /// On-disk byte length of a slab's local sidecar (0 when absent).
-    fn slab_local_bytes(&self, slab_id: &limnifs_format::SlabId) -> u64 {
-        let Some(record) = self.store.index.slab_record(slab_id) else {
-            return 0;
-        };
-        for locator in &record.locators {
-            let Ok(name) = limnifs_core::locator::local_sidecar_name(locator) else {
-                continue;
-            };
-            if let Ok(meta) = fs::metadata(self.dir.join(name)) {
-                return meta.len();
-            }
-        }
-        0
     }
 
     /// Earliest snapshot creation time per slab: the slab was born no
@@ -1595,33 +1581,502 @@ impl Vault {
     }
 
     /// Apply the tier transition plan at `now_ms`, recording one
-    /// override per moved slab in `<vault>/tiers.json`. The report
-    /// carries the plan (and its cost projection) so callers print
-    /// the projected cost alongside what changed.
+    /// override per moved slab in `<vault>/tiers.json` (the legacy
+    /// metadata-only path used by the daemon maintenance action; no
+    /// bytes move — use [`Vault::tier_apply_execute_at`] to transfer
+    /// slabs). The report carries the plan (and its cost projection)
+    /// so callers print the projected cost alongside what changed.
     pub fn tier_apply_at(&mut self, now_ms: u64) -> Result<TierApplyReport> {
         let plan = self.tier_plan_at(now_ms)?;
         let mut state = TierState::load(&self.dir)?;
         let applied = state.apply(&plan.transitions);
         state.save(&self.dir)?;
-        Ok(TierApplyReport { applied, plan })
+        let planned = plan.transitions.len();
+        Ok(TierApplyReport {
+            applied,
+            planned,
+            dry_run: false,
+            hot_copy_policy: HotCopyPolicy::Remove,
+            plan,
+            transfers: Vec::new(),
+            projected: TierTransferCostProjection::default(),
+            failures: Vec::new(),
+            complete: true,
+            warnings: Vec::new(),
+        })
     }
 
-    /// Apply the tier transition plan at wall-clock now.
+    /// Apply the tier transition plan at wall-clock now (metadata-only
+    /// legacy path).
     pub fn tier_apply(&mut self) -> Result<TierApplyReport> {
         self.tier_apply_at(now_ms())
     }
 
-    /// Restore selected tiered slabs to the class they had before
-    /// tiering, returning the retrieval cost estimate.
-    pub fn warm_back(&mut self, select: &WarmBackSelect) -> Result<WarmBackReport> {
-        let slabs = self.tier_slabs(None, 0);
+    /// Dry-run the tier apply at `now_ms`: resolve each transition's
+    /// target provider, project transfer and storage costs, and mutate
+    /// nothing.
+    pub fn tier_apply_plan_at(&self, now_ms: u64) -> Result<TierApplyReport> {
+        self.tier_apply_plan_with_policy(now_ms, HotCopyPolicy::Remove)
+    }
+
+    /// Dry-run the tier apply at wall-clock now (see
+    /// [`Vault::tier_apply_plan_at`]).
+    pub fn tier_apply_plan(&self) -> Result<TierApplyReport> {
+        self.tier_apply_plan_at(now_ms())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn tier_apply_plan_with_policy(
+        &self,
+        now_ms: u64,
+        policy: HotCopyPolicy,
+    ) -> Result<TierApplyReport> {
+        let plan = self.tier_plan_at(now_ms)?;
+        let provider_config = crate::provider_route::ProviderConfig::load(&self.dir)?;
+        provider_config.validate()?;
+        let cost_config = CostConfig::load(&self.dir)?;
+        let book = cost_config.price_book();
+        let slabs_by_key: std::collections::BTreeMap<String, SlabId> = self
+            .store
+            .index
+            .slab_ids()
+            .into_iter()
+            .map(|id| (tierpolicy::slab_key(&id), id))
+            .collect();
+        let mut transfers = Vec::with_capacity(plan.transitions.len());
+        let mut projected = TierTransferCostProjection {
+            storage_before_monthly_usd: plan.projected.before_monthly_usd,
+            storage_after_monthly_usd: plan.projected.after_monthly_usd,
+            ..TierTransferCostProjection::default()
+        };
+        let mut warnings = Vec::new();
+        let mut saw_cold = false;
+        for transition in &plan.transitions {
+            projected.bytes += transition.bytes;
+            let (object, provider, mut error) = match slabs_by_key.get(&transition.slab) {
+                Some(slab_id) => {
+                    let locators = self
+                        .store
+                        .index
+                        .slab_record(slab_id)
+                        .map_or_else(Vec::new, |record| record.locators.clone());
+                    let object = crate::provider_route::slab_object_name(slab_id, &locators);
+                    match tierpolicy::target_provider(
+                        transition.to,
+                        &provider_config,
+                        &cost_config,
+                        &book,
+                    ) {
+                        Some(provider) => (object, Some(provider), None),
+                        None => (
+                            object,
+                            None,
+                            Some(format!(
+                                "no configured provider matches the `{}` tier (see providers.json / cost.json)",
+                                transition.to.as_str()
+                            )),
+                        ),
+                    }
+                }
+                None => (
+                    format!("{}.bin", transition.label),
+                    None,
+                    Some("slab is no longer present in the vault index".to_string()),
+                ),
+            };
+            let mut storage_usd = 0.0;
+            let mut transfer_usd = 0.0;
+            let mut total_usd = 0.0;
+            if let Some(provider_id) = &provider {
+                match book.provider(provider_id) {
+                    Some(pricing) => {
+                        let line = pricing.line(transition.bytes, 0, 0, 1);
+                        storage_usd = line.storage_usd;
+                        transfer_usd = line.request_usd;
+                        total_usd = line.total_usd;
+                        if transition.to == TierClass::Cold {
+                            saw_cold = true;
+                        }
+                    }
+                    None => {
+                        error = Some(format!(
+                            "provider `{provider_id}` has no price row in cost.json / the default table"
+                        ));
+                    }
+                }
+            }
+            if error.is_none() {
+                projected.objects += 1;
+                projected.transfer_usd += transfer_usd;
+                projected.target_storage_usd += storage_usd;
+                projected.total_usd += total_usd;
+            }
+            transfers.push(TierTransferPlan {
+                slab: transition.slab.clone(),
+                label: transition.label.clone(),
+                bytes: transition.bytes,
+                from: transition.from,
+                to: transition.to,
+                provider,
+                object,
+                storage_usd,
+                transfer_usd,
+                total_usd,
+                error,
+            });
+        }
+        if saw_cold {
+            warnings.push(
+                "read-back verification reads each target object; archive-class targets may \
+                 charge retrieval/egress fees for the verification read"
+                    .to_string(),
+            );
+        }
+        let complete = transfers.iter().all(|transfer| transfer.error.is_none());
+        Ok(TierApplyReport {
+            applied: 0,
+            planned: plan.transitions.len(),
+            dry_run: true,
+            hot_copy_policy: policy,
+            plan,
+            transfers,
+            projected,
+            failures: Vec::new(),
+            complete,
+            warnings,
+        })
+    }
+
+    /// Execute the tier transition plan at `now_ms`: copy each slab to
+    /// its target provider, verify the read-back hash, update the slab
+    /// placement/locators and tier state, then remove the local hot
+    /// copy per `policy` once the target is durable. A failed transfer
+    /// leaves the prior locator/placement/data intact and is reported
+    /// in `failures`.
+    #[allow(clippy::too_many_lines)]
+    pub fn tier_apply_execute_at(
+        &mut self,
+        now_ms: u64,
+        policy: HotCopyPolicy,
+    ) -> Result<TierApplyReport> {
+        let mut report = self.tier_apply_plan_with_policy(now_ms, policy)?;
+        report.dry_run = false;
+        if report.plan.transitions.is_empty() {
+            report.complete = true;
+            return Ok(report);
+        }
+        let slabs_by_key: std::collections::BTreeMap<String, SlabId> = self
+            .store
+            .index
+            .slab_ids()
+            .into_iter()
+            .map(|id| (tierpolicy::slab_key(&id), id))
+            .collect();
         let mut state = TierState::load(&self.dir)?;
-        let before = state.clone();
-        let report = tierpolicy::warm_back(&mut state, &slabs, select, &PriceTable::indicative())?;
+        let mut succeeded: Vec<TierTransition> = Vec::new();
+        let mut succeeded_slabs: Vec<(SlabId, Vec<String>)> = Vec::new();
+        let mut warnings = std::mem::take(&mut report.warnings);
+        let transfers = report.transfers.clone();
+        for transfer in &transfers {
+            let Some(transition) = report
+                .plan
+                .transitions
+                .iter()
+                .find(|transition| transition.slab == transfer.slab)
+                .cloned()
+            else {
+                continue;
+            };
+            if let Some(error) = transfer.error.clone() {
+                report.failures.push(TierTransferFailure {
+                    slab: transfer.slab.clone(),
+                    label: transfer.label.clone(),
+                    from: transition.from,
+                    to: transition.to,
+                    provider: transfer.provider.clone(),
+                    error,
+                });
+                continue;
+            }
+            let Some(provider_id) = transfer.provider.clone() else {
+                continue;
+            };
+            let Some(slab_id) = slabs_by_key.get(&transfer.slab).copied() else {
+                report.failures.push(TierTransferFailure {
+                    slab: transfer.slab.clone(),
+                    label: transfer.label.clone(),
+                    from: transition.from,
+                    to: transition.to,
+                    provider: Some(provider_id),
+                    error: "slab is no longer present in the vault index".to_string(),
+                });
+                continue;
+            };
+            let Some(record) = self.store.index.slab_record(&slab_id).cloned() else {
+                report.failures.push(TierTransferFailure {
+                    slab: transfer.slab.clone(),
+                    label: transfer.label.clone(),
+                    from: transition.from,
+                    to: transition.to,
+                    provider: Some(provider_id),
+                    error: "slab record missing from the vault index".to_string(),
+                });
+                continue;
+            };
+            match execute_tier_transfer(
+                self,
+                &slab_id,
+                &record.locators,
+                &transition,
+                transfer,
+                &provider_id,
+                policy,
+            ) {
+                Ok(()) => {
+                    succeeded.push(transition);
+                    succeeded_slabs.push((slab_id, record.locators));
+                }
+                Err(error) => {
+                    report.failures.push(TierTransferFailure {
+                        slab: transfer.slab.clone(),
+                        label: transfer.label.clone(),
+                        from: transition.from,
+                        to: transition.to,
+                        provider: Some(provider_id),
+                        error: error.to_string(),
+                    });
+                }
+            }
+        }
+        if !succeeded.is_empty() {
+            state.apply(&succeeded);
+            state.save(&self.dir)?;
+        }
+        if policy == HotCopyPolicy::Remove {
+            for (slab_id, old_locators) in &succeeded_slabs {
+                for uri in old_locators {
+                    let Ok(name) = limnifs_core::locator::local_sidecar_name(uri) else {
+                        continue;
+                    };
+                    if let Err(error) = self.registry.delete(uri) {
+                        warnings.push(format!(
+                            "slab {}: failed to remove hot copy `{name}`: {error}",
+                            tierpolicy::slab_key(slab_id)
+                        ));
+                    }
+                    let parity = self.dir.join(format!("{name}.{PARITY_EXT}"));
+                    if parity.exists() {
+                        if let Err(error) = fs::remove_file(&parity) {
+                            warnings.push(format!(
+                                "slab {}: failed to remove parity sidecar `{name}.{PARITY_EXT}`: {error}",
+                                tierpolicy::slab_key(slab_id)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        self.sync_provider_ledger();
+        self.checkpoint()?;
+        report.applied = succeeded.len();
+        report.warnings = warnings;
+        report.complete = report.failures.is_empty() && report.applied == report.planned;
+        Ok(report)
+    }
+
+    /// Execute the tier transition plan at wall-clock now, removing
+    /// local hot copies once targets are verified durable.
+    pub fn tier_apply_execute(&mut self, policy: HotCopyPolicy) -> Result<TierApplyReport> {
+        self.tier_apply_execute_at(now_ms(), policy)
+    }
+
+    /// Dry-run warm-back: select the tiered slabs, price the retrieval
+    /// with the existing cost estimate, and mutate nothing.
+    pub fn warm_back_plan(&self, select: &WarmBackSelect) -> Result<WarmBackReport> {
+        let slabs = self.tier_slabs(None, 0);
+        let state = TierState::load(&self.dir)?;
+        let plan = tierpolicy::plan_warm_back(&state, &slabs, select, &PriceTable::indicative())?;
+        let tierpolicy::WarmBackPlan {
+            entries,
+            estimated_retrieval_cost_usd,
+        } = plan;
+        Ok(WarmBackReport {
+            restored: 0,
+            planned: entries.len(),
+            dry_run: true,
+            complete: true,
+            slabs: entries,
+            failures: Vec::new(),
+            warnings: Vec::new(),
+            estimated_retrieval_cost_usd,
+        })
+    }
+
+    /// Restore selected tiered slabs to the class they had before
+    /// tiering: fetch each slab from its current placement, verify the
+    /// hash, write and verify the local sidecar, update placement and
+    /// tier state, then remove the remote copy after the local copy is
+    /// durable unless `keep_remote_copy` is set.
+    #[allow(clippy::too_many_lines)]
+    pub fn warm_back_execute(
+        &mut self,
+        select: &WarmBackSelect,
+        keep_remote_copy: bool,
+    ) -> Result<WarmBackReport> {
+        let slabs = self.tier_slabs(None, 0);
+        let before = TierState::load(&self.dir)?;
+        let plan = tierpolicy::plan_warm_back(&before, &slabs, select, &PriceTable::indicative())?;
+        let tierpolicy::WarmBackPlan {
+            entries,
+            estimated_retrieval_cost_usd,
+        } = plan;
+        let planned = entries.len();
+        let mut state = before.clone();
+        let mut restored: Vec<WarmBackEntry> = Vec::new();
+        let mut failures: Vec<WarmBackFailure> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut cleanup_locators: Vec<(SlabId, Vec<String>)> = Vec::new();
+        let slabs_by_key: std::collections::BTreeMap<String, SlabId> = self
+            .store
+            .index
+            .slab_ids()
+            .into_iter()
+            .map(|id| (tierpolicy::slab_key(&id), id))
+            .collect();
+        for entry in entries {
+            let Some(slab_id) = slabs_by_key.get(&entry.slab).copied() else {
+                failures.push(WarmBackFailure {
+                    slab: entry.slab,
+                    label: entry.label,
+                    from: entry.from,
+                    to: entry.to,
+                    error: "slab is no longer present in the vault index".to_string(),
+                });
+                continue;
+            };
+            let Some(record) = self.store.index.slab_record(&slab_id).cloned() else {
+                failures.push(WarmBackFailure {
+                    slab: entry.slab,
+                    label: entry.label,
+                    from: entry.from,
+                    to: entry.to,
+                    error: "slab record missing from the vault index".to_string(),
+                });
+                continue;
+            };
+            match execute_warm_back(self, &slab_id, &record.locators, &entry, keep_remote_copy) {
+                Ok(()) => {
+                    // The plan restores the class the slab had before
+                    // tiering (`override.previous`); the placement update
+                    // above already set the slab record's storage class to
+                    // that class, so the override is removed.
+                    if state
+                        .overrides
+                        .get(&entry.slab)
+                        .is_some_and(|existing| existing.previous == entry.to)
+                    {
+                        state.overrides.remove(&entry.slab);
+                    } else if let Some(slab) = slabs.iter().find(|slab| slab.key == entry.slab) {
+                        state.record_warm_back(slab, entry.to);
+                    }
+                    cleanup_locators.push((slab_id, record.locators.clone()));
+                    restored.push(entry);
+                }
+                Err(error) => failures.push(WarmBackFailure {
+                    slab: entry.slab,
+                    label: entry.label,
+                    from: entry.from,
+                    to: entry.to,
+                    error: error.to_string(),
+                }),
+            }
+        }
+        if matches!(select, WarmBackSelect::All) {
+            state
+                .overrides
+                .retain(|key, _| slabs.iter().any(|slab| &slab.key == key));
+        }
         if state != before {
             state.save(&self.dir)?;
         }
-        Ok(report)
+        if !keep_remote_copy {
+            for (slab_id, old_locators) in &cleanup_locators {
+                for uri in old_locators {
+                    if limnifs_core::locator::local_sidecar_name(uri).is_ok() {
+                        continue;
+                    }
+                    if let Err(error) = self.registry.delete(uri) {
+                        warnings.push(format!(
+                            "slab {}: failed to remove remote copy `{uri}`: {error}",
+                            tierpolicy::slab_key(slab_id)
+                        ));
+                    }
+                }
+            }
+        }
+        if !restored.is_empty() {
+            self.sync_provider_ledger();
+            self.checkpoint()?;
+        }
+        let restored_count = restored.len();
+        Ok(WarmBackReport {
+            restored: restored_count,
+            planned,
+            dry_run: false,
+            complete: failures.is_empty() && restored_count == planned,
+            slabs: restored,
+            failures,
+            warnings,
+            estimated_retrieval_cost_usd,
+        })
+    }
+
+    /// Restore selected tiered slabs to the class they had before
+    /// tiering (executes the inverse fetch, removing the remote copy
+    /// once the local copy is durable).
+    pub fn warm_back(&mut self, select: &WarmBackSelect) -> Result<WarmBackReport> {
+        self.warm_back_execute(select, false)
+    }
+
+    /// Read the bytes of a slab for a tier transition or warm-back:
+    /// local sidecar first, then provider replicas directly (explicit
+    /// transitions do not apply the archive read gate), then remaining
+    /// locator schemes.
+    fn read_slab_transfer_bytes(&self, locators: &[String]) -> Result<Vec<u8>> {
+        for uri in locators {
+            if let Ok(name) = limnifs_core::locator::local_sidecar_name(uri) {
+                let path = self.dir.join(name);
+                if path.is_file() {
+                    return Ok(fs::read(path)?);
+                }
+            }
+        }
+        let mut provider_errors = Vec::new();
+        let mut scheme_locators = Vec::new();
+        for uri in locators {
+            if let Some((provider, name)) = crate::provider_route::parse_provider_locator(uri) {
+                match self.registry.read_provider_object(provider, name) {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(error) => provider_errors.push(format!("{uri}: {error}")),
+                }
+            } else {
+                scheme_locators.push(uri.clone());
+            }
+        }
+        if !scheme_locators.is_empty() {
+            let (bytes, _) = self
+                .registry
+                .fetch_locators(&scheme_locators)
+                .map_err(|error| VaultError::Locator(error.to_string()))?;
+            return Ok(bytes);
+        }
+        if !provider_errors.is_empty() {
+            return Err(VaultError::Locator(format!(
+                "slab read failed: {}",
+                provider_errors.join("; ")
+            )));
+        }
+        Err(VaultError::Corrupt("slab has no locators".to_string()))
     }
 
     /// Monthly cost projection for the vault's live snapshot (#20, #59):
@@ -1718,14 +2173,20 @@ impl Vault {
         )
     }
 
-    /// Engine slab index built from the vault index's registered slabs.
+    /// Engine slab index built from the vault index's registered slabs
+    /// (local sidecar locators only — remote-only slabs are resolved
+    /// through the locator registry, not the mmap slab store).
     fn engine_slab_index(&self) -> SlabIndex {
         let mut entries = Vec::new();
         for slab_id in self.store.index.slab_ids() {
             let Some(record) = self.store.index.slab_record(&slab_id) else {
                 continue;
             };
-            let Some(locator) = record.locators.first() else {
+            let Some(locator) = record
+                .locators
+                .iter()
+                .find(|uri| limnifs_core::locator::local_sidecar_name(uri).is_ok())
+            else {
                 continue;
             };
             entries.push(SlabIndexEntry {
@@ -3986,6 +4447,160 @@ impl Vault {
 
 /// Insert `node` at `path` under `root`, creating directory nodes as
 /// needed. `path` is relative to the snapshot root.
+fn verify_slab_bytes(slab_id: &SlabId, bytes: &[u8]) -> Result<()> {
+    let view = limnifs_core::parse_slab(bytes).map_err(|error| {
+        VaultError::Corrupt(format!(
+            "slab {} is not a valid slab: {error}",
+            tierpolicy::slab_key(slab_id)
+        ))
+    })?;
+    if view.header().slab_id.hash != slab_id.hash {
+        return Err(VaultError::Corrupt(format!(
+            "slab {} header hash mismatch (expected {}, got {})",
+            tierpolicy::slab_key(slab_id),
+            hex(&slab_id.hash),
+            hex(&view.header().slab_id.hash)
+        )));
+    }
+    // The engine `SlabId` hash is BLAKE3(slab_content): the slab file
+    // minus its fixed 56-byte header.
+    let content = bytes.get(limnifs_core::SLAB_HEADER_LEN..).unwrap_or(&[]);
+    let actual = limnifs_core::hash_section(content);
+    if actual != slab_id.hash {
+        return Err(VaultError::Corrupt(format!(
+            "slab {} content hash mismatch (expected {}, got {})",
+            tierpolicy::slab_key(slab_id),
+            hex(&slab_id.hash),
+            hex(&actual)
+        )));
+    }
+    Ok(())
+}
+
+fn local_sidecar_name_for(slab_id: &SlabId, locators: &[String]) -> String {
+    for uri in locators {
+        if let Ok(name) = limnifs_core::locator::local_sidecar_name(uri) {
+            return name.to_string();
+        }
+    }
+    let candidate = crate::provider_route::slab_object_name(slab_id, locators);
+    if limnifs_core::locator::local_sidecar_name(&format!("file:{candidate}")).is_ok() {
+        candidate
+    } else {
+        format!("{}.bin", tierpolicy::slab_locator_stem(slab_id))
+    }
+}
+
+/// Copy one slab to its resolved target provider, verify the
+/// read-back hash, and re-point the slab placement. Any failure after
+/// the target write removes the unverified target object and leaves
+/// the prior placement intact.
+fn execute_tier_transfer(
+    vault: &mut Vault,
+    slab_id: &SlabId,
+    old_locators: &[String],
+    transition: &TierTransition,
+    transfer: &TierTransferPlan,
+    provider_id: &str,
+    policy: HotCopyPolicy,
+) -> Result<()> {
+    let target_uri = crate::provider_route::provider_locator(provider_id, &transfer.object)?;
+    let bytes = vault.read_slab_transfer_bytes(old_locators)?;
+    verify_slab_bytes(slab_id, &bytes)?;
+    vault
+        .registry
+        .write_provider_object(provider_id, &transfer.object, &bytes)
+        .map_err(|error| {
+            VaultError::Locator(format!("write to provider `{provider_id}` failed: {error}"))
+        })?;
+    let outcome = (|| -> Result<()> {
+        let readback = vault
+            .registry
+            .read_provider_object(provider_id, &transfer.object)
+            .map_err(|error| {
+                VaultError::Locator(format!(
+                    "read-back from provider `{provider_id}` failed: {error}"
+                ))
+            })?;
+        if readback != bytes {
+            return Err(VaultError::Corrupt(format!(
+                "read-back hash mismatch from provider `{provider_id}` for {}",
+                transfer.label
+            )));
+        }
+        verify_slab_bytes(slab_id, &readback)?;
+        let new_locators = match policy {
+            HotCopyPolicy::Remove => vec![target_uri.clone()],
+            HotCopyPolicy::Retain => {
+                let mut locators = old_locators.to_vec();
+                if !locators.contains(&target_uri) {
+                    locators.push(target_uri.clone());
+                }
+                locators
+            }
+        };
+        let storage_class = if transition.to == TierClass::Hot {
+            None
+        } else {
+            Some(transition.to.storage_class())
+        };
+        vault.set_slab_placement(slab_id, new_locators, storage_class)
+    })();
+    if outcome.is_err() {
+        let _ = vault.registry.delete(&target_uri);
+    }
+    outcome
+}
+
+/// Fetch one slab back to a verified local sidecar and re-point its
+/// placement. A failure removes a newly written local copy and leaves
+/// the prior placement intact.
+fn execute_warm_back(
+    vault: &mut Vault,
+    slab_id: &SlabId,
+    old_locators: &[String],
+    entry: &WarmBackEntry,
+    keep_remote_copy: bool,
+) -> Result<()> {
+    let bytes = vault.read_slab_transfer_bytes(old_locators)?;
+    verify_slab_bytes(slab_id, &bytes)?;
+    let name = local_sidecar_name_for(slab_id, old_locators);
+    let path = vault.dir.join(&name);
+    let existed = path.exists();
+    atomic_write(&path, &bytes)?;
+    let readback = fs::read(&path)?;
+    if readback != bytes {
+        if !existed {
+            let _ = fs::remove_file(&path);
+        }
+        return Err(VaultError::Corrupt(format!(
+            "local copy read-back mismatch for `{name}`"
+        )));
+    }
+    let local_uri = format!("file:{name}");
+    let new_locators = if keep_remote_copy {
+        let mut locators = old_locators.to_vec();
+        if !locators.contains(&local_uri) {
+            locators.push(local_uri);
+        }
+        locators
+    } else {
+        vec![local_uri]
+    };
+    let storage_class = if entry.to == TierClass::Hot {
+        None
+    } else {
+        Some(entry.to.storage_class())
+    };
+    if let Err(error) = vault.set_slab_placement(slab_id, new_locators, storage_class) {
+        if !existed {
+            let _ = fs::remove_file(&path);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn insert_node(root: &mut FileNode, path: &Path, node: FileNode) {
     let mut components: Vec<String> = path
         .components()
