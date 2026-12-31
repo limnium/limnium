@@ -1713,7 +1713,7 @@ impl Vault {
             &self.dir.join(SNAPSHOTS_DIR).join(&sig_name),
             &bundle.to_limsig(),
         )?;
-        crate::vaultkeys::register_signer(self.dir(), &identity.public_key())?;
+        crate::vaultkeys::register_signer(self.dir(), &identity.signer_key())?;
         Ok(Some(sig_name))
     }
 
@@ -1845,7 +1845,7 @@ impl Vault {
             &self.dir.join(SNAPSHOTS_DIR).join(&sig_name),
             &bundle.to_limsig(),
         )?;
-        crate::vaultkeys::register_signer(self.dir(), &identity.public_key())?;
+        crate::vaultkeys::register_signer(self.dir(), &identity.signer_key())?;
         Ok(Some(sig_name))
     }
 

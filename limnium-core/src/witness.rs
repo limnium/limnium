@@ -31,7 +31,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use limnifs_core::signing::{self, SignatureBundle};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -366,14 +365,14 @@ fn sign_tree_head(
     Ok(sth)
 }
 
-/// Verify a signed tree head's Ed25519 signature and return the
-/// witness public key that signed it.
+/// Verify a signed tree head's signature (Ed25519 v1 or scheme-tagged
+/// ML-DSA v2) and return the witness public key that signed it.
 ///
 /// # Errors
 ///
 /// Returns an error when the head is unsigned, the signature is
 /// malformed or invalid, or it does not cover this tree head.
-pub fn verify_tree_head(sth: &SignedTreeHead) -> Result<Hash32> {
+pub fn verify_tree_head(sth: &SignedTreeHead) -> Result<vaultkeys::SignerKey> {
     if sth.version != WITNESS_VERSION {
         return Err(VaultError::Corrupt(format!(
             "unsupported witness tree head version {} (expected {WITNESS_VERSION})",
@@ -385,22 +384,17 @@ pub fn verify_tree_head(sth: &SignedTreeHead) -> Result<Hash32> {
         .as_deref()
         .ok_or_else(|| VaultError::Corrupt("witness tree head is unsigned".to_string()))?;
     let sig_bytes = vaultkeys::hex_decode(sig_hex)?;
-    let bundle = SignatureBundle::from_limsig(&sig_bytes)
+    let signature = vaultkeys::verify_limsig(&sig_bytes)
         .map_err(|error| VaultError::Corrupt(format!("witness tree head signature: {error}")))?;
-    signing::verify(&bundle).map_err(|error| {
-        VaultError::Corrupt(format!(
-            "witness tree head signature verification failed: {error}"
-        ))
-    })?;
     let payload = tree_head_payload(sth)?;
-    if bundle.manifest_root != limnifs_core::hash_section(&payload) {
+    if signature.manifest_root != limnifs_core::hash_section(&payload) {
         return Err(VaultError::Corrupt(
             "witness tree head signature does not cover this tree head".to_string(),
         ));
     }
     // The root hash must be a valid 32-byte digest.
     let _ = parse_hash(&sth.root_hash)?;
-    Ok(bundle.public_key)
+    vaultkeys::SignerKey::from_manifest_signature(&signature)
 }
 
 // -------------------------------------------------------------- Receipt
@@ -427,7 +421,7 @@ pub struct WitnessReceipt {
 ///
 /// Returns an error when the receipt version or bounds are wrong, the
 /// tree head signature is invalid, or the inclusion proof fails.
-pub fn verify_receipt(receipt: &WitnessReceipt) -> Result<Hash32> {
+pub fn verify_receipt(receipt: &WitnessReceipt) -> Result<vaultkeys::SignerKey> {
     if receipt.version != WITNESS_VERSION {
         return Err(VaultError::Corrupt(format!(
             "unsupported witness receipt version {} (expected {WITNESS_VERSION})",
@@ -862,7 +856,7 @@ impl WitnessSource for UrlWitness {
             source: self.source.clone(),
             tree_size: sth.tree_size,
             root_hash: parse_hash(&sth.root_hash)?,
-            public_key: Some(vaultkeys::hex_encode(&signer)),
+            public_key: Some(signer.public_key_hex()),
         })
     }
 
@@ -1030,7 +1024,7 @@ fn finish_submission(
             "witness receipt covers a different anchor digest than the vault anchor".to_string(),
         ));
     }
-    let public_key = vaultkeys::hex_encode(&signer);
+    let public_key = signer.public_key_hex();
     let stored = StoredReceipt {
         receipt: receipt.clone(),
         witness_source: Some(source.clone()),
@@ -1247,7 +1241,7 @@ pub fn verify_witness(
     for stored in &receipts {
         let receipt = &stored.receipt;
         let signer = match verify_receipt(receipt) {
-            Ok(key) => vaultkeys::hex_encode(&key),
+            Ok(key) => key.public_key_hex(),
             Err(error) => {
                 report.errors.push(format!(
                     "receipt for anchor {}: {error}",
@@ -1606,7 +1600,7 @@ mod tests {
         assert_eq!(receipt.tree_size, 1);
         assert_eq!(receipt.anchor_digest, digest_a);
         let signer = verify_receipt(&receipt).expect("receipt verifies");
-        assert_eq!(signer, identity.public_key());
+        assert_eq!(signer, identity.signer_key());
 
         let again = log.append(&digest_a, 2_000).expect("dedup");
         assert_eq!(again.leaf_index, 0);
@@ -1618,7 +1612,7 @@ mod tests {
         assert_eq!(head.tree_size, 2);
         assert_eq!(
             verify_tree_head(&head).expect("head verifies"),
-            identity.public_key()
+            identity.signer_key()
         );
 
         let proof = log.consistency(1, 2).expect("consistency");
@@ -1712,7 +1706,7 @@ mod tests {
         let stored = StoredReceipt {
             receipt: receipt_a,
             witness_source: None,
-            witness_public_key: vaultkeys::hex_encode(&signer),
+            witness_public_key: signer.public_key_hex(),
             snapshots: anchor_a.snapshots,
             max_seq: anchor_a.max_seq,
             anchor_created_ms: anchor_a.created_ms,
@@ -1749,7 +1743,7 @@ mod tests {
         receipts.receipts.push(StoredReceipt {
             receipt: receipt_b,
             witness_source: None,
-            witness_public_key: vaultkeys::hex_encode(&signer_b),
+            witness_public_key: signer_b.public_key_hex(),
             snapshots: anchor_b.snapshots,
             max_seq: anchor_b.max_seq,
             anchor_created_ms: anchor_b.created_ms,

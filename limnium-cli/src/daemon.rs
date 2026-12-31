@@ -244,14 +244,22 @@ struct InFlight {
 
 fn load_signer(
     config: &DaemonConfig,
+    vault_dir: &Path,
 ) -> Result<Option<limnium_core::vaultkeys::SigningIdentity>, String> {
-    match config.signing_key.as_deref() {
-        Some(path) => Ok(Some(
-            limnium_core::vaultkeys::SigningIdentity::load(path)
-                .map_err(|e| format!("signing key {}: {e}", path.display()))?,
-        )),
-        None => Ok(None),
-    }
+    let Some(path) = config.signing_key.as_deref() else {
+        return Ok(None);
+    };
+    let identity = limnium_core::vaultkeys::SigningIdentity::load(path)
+        .map_err(|e| format!("signing key {}: {e}", path.display()))?;
+    // Opt-in ML-DSA manifest profile (#218): the daemon signs with the
+    // scheme of its configured key only when vault.toml agrees.
+    let mldsa_enabled = limnium_core::VaultConfig::load_or_default(vault_dir)
+        .map_err(|e| format!("vault.toml: {e}"))?
+        .signing
+        .mldsa;
+    limnium_core::vaultkeys::validate_signing_profile(&identity, mldsa_enabled)
+        .map_err(|e| e.to_string())?;
+    Ok(Some(identity))
 }
 
 fn load_identity(
@@ -342,7 +350,7 @@ fn try_run(
         crate::power::PowerState::default()
     };
 
-    let signer = load_signer(&config)?;
+    let signer = load_signer(&config, &vault_dir)?;
     let alerts = load_alerts(&vault_dir);
     let last_snapshot_ms = initial_status
         .latest
@@ -3468,7 +3476,7 @@ fn handle_policy_apply(
         Ok(plan) => plan,
         Err(error) => return Reply::err(error.to_string()),
     };
-    let signer = match load_signer(&plan.daemon) {
+    let signer = match load_signer(&plan.daemon, &vault_dir) {
         Ok(signer) => signer,
         Err(error) => return Reply::err(error),
     };

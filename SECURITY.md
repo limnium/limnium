@@ -98,9 +98,25 @@ vulnerability or is out of scope, we will explain why.
   (manifests, catalog, index) is plaintext today even with encryption
   configured. See [docs/design/encryption.md](docs/design/encryption.md).
 - **Key handling**: a 32-byte master key is wrapped to each recipient
-  as an X25519 HPKE-style envelope in `<vault>/vault.key`; recipient
-  and signing secret keys live only in user-held identity files
-  (written owner-only), never in the vault.
+  as an X25519 HPKE-style envelope in `<vault>/vault.key` (envelope
+  version 1, the default). Opt-in post-quantum envelopes wrap the same
+  master key with hybrid X25519 + ML-KEM-768 (`MLKEM768-X25519`) records:
+  version 2 for all-hybrid vaults (`limnium key rotate --pq`) and
+  version 3 for mixed classical + hybrid recipients (`limnium key add`
+  with a hybrid key). Old X25519-only readers/identities reject v2/v3
+  with a clean version error. Recipient and signing secret keys live
+  only in user-held identity files (written owner-only), never in the
+  vault.
+- **Manifest signing**: the default manifest signature is Ed25519 over
+  the BLAKE3 digest of the thin manifest (`.limsig` v1); the opt-in
+  ML-DSA-65 manifest profile (`limnium backup --ml-dsa` or
+  `vault.toml` `signing.mldsa = true`, with an ML-DSA-65 signing key
+  from `limnium key generate-signing --ml-dsa`) signs new snapshots
+  with ML-DSA-65 in the scheme-tagged `.limsig` v2 layout. Ed25519
+  manifests continue to verify during the transition, signers are
+  pinned by scheme in `keys/signers.json`, and the default stays
+  Ed25519. The engine's `signing-mldsa` feature is compiled in for the
+  opt-in path only; the profile is never enabled by default.
 - **Local daemon IPC**: `limniumd` listens on a local Unix socket /
   Windows named pipe only. There is no application-level login: the
   trust boundary is filesystem permissions. On Unix the socket is
@@ -141,7 +157,12 @@ vulnerability or is out of scope, we will explain why.
 - Run `limniumd` as the logged-in user (never root) and keep the vault,
   key, and identity files in private directories.
 - Configure manifest signing (`--signing-key`) and keep the signing key
-  and recipient identity files offline/separate from the vault.
+  and recipient identity files offline/separate from the vault. For
+  post-quantum protection, opt in explicitly: generate hybrid
+  identities (`limnium key generate --pq`), rotate with
+  `limnium key rotate --pq --recipient <mlkem768-x25519:hex> ...`, and
+  enable the ML-DSA-65 manifest profile (`signing.mldsa = true` /
+  `--ml-dsa` with an ML-DSA-65 signing key).
 - Use `--fidelity strict` when metadata exactness matters; verify
   restores with `limnium verify`.
 - For ransomware resistance, keep an offsite/immutable copy (append-only

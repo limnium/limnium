@@ -202,7 +202,9 @@ pub struct EncryptionPolicy {
     /// Path to the Ed25519 manifest signing identity file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_key: Option<PathBuf>,
-    /// Public recipient keys (`x25519:<hex>` or bare 64-char hex).
+    /// Public recipient keys (`x25519:<hex>`, `mlkem768-x25519:<hex>`,
+    /// or bare hex classified by length: 64-char X25519, 2432-char
+    /// hybrid `MLKEM768-X25519`).
     #[serde(default)]
     pub recipients: Vec<String>,
 }
@@ -2001,7 +2003,7 @@ impl EncryptionPolicy {
                      material"
                 )));
             }
-            crate::vaultkeys::parse_public_key(recipient).map_err(|error| {
+            crate::vaultkeys::parse_recipient_key(recipient).map_err(|error| {
                 VaultError::Corrupt(format!(
                     "encryption: recipients[{index}] is not a valid public key: {error}"
                 ))

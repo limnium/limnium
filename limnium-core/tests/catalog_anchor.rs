@@ -71,7 +71,7 @@ fn signed_snapshot_writes_and_verifies_fresh_anchor() {
     assert!(
         trusted_signers(&vault_dir)
             .expect("trusted")
-            .contains(&signer.public_key()),
+            .contains(&signer.signer_key()),
         "signer pinned in keys/signers.json"
     );
 

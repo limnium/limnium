@@ -816,25 +816,21 @@ impl WormLedger {
             match &entry.signature {
                 Some(signature) => {
                     let verified = crate::vaultkeys::hex_decode(signature).and_then(|bytes| {
-                        let bundle = limnifs_core::signing::SignatureBundle::from_limsig(&bytes)
-                            .map_err(|error| {
-                                VaultError::Corrupt(format!(
-                                    "audit signature entry {index}: {error}"
-                                ))
-                            })?;
-                        limnifs_core::signing::verify(&bundle).map_err(|error| {
+                        let signature = crate::vaultkeys::verify_limsig(&bytes).map_err(|error| {
                             VaultError::Corrupt(format!(
                                 "audit signature entry {index}: {error}"
                             ))
                         })?;
-                        let signed_root = crate::vaultkeys::hex_encode(&bundle.manifest_root);
+                        let signed_root = crate::vaultkeys::hex_encode(&signature.manifest_root);
                         if signed_root != entry.hash {
                             return Err(VaultError::Corrupt(format!(
                                 "audit signature entry {index}: signature does not cover the entry hash"
                             )));
                         }
+                        let signer =
+                            crate::vaultkeys::SignerKey::from_manifest_signature(&signature)?;
                         if let Some(trusted) = &options.trusted_signer {
-                            let signer_hex = crate::vaultkeys::hex_encode(&bundle.public_key);
+                            let signer_hex = signer.public_key_hex();
                             if !signer_hex.eq_ignore_ascii_case(trusted) {
                                 return Err(VaultError::Corrupt(format!(
                                     "audit signature entry {index}: signed by {signer_hex}, expected {trusted}"

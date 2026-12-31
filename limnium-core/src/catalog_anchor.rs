@@ -28,7 +28,6 @@
 use std::fs;
 use std::path::Path;
 
-use limnifs_core::signing::{self, SignatureBundle};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
@@ -231,7 +230,7 @@ pub fn sign_catalog_anchor_with_key(
     let payload = anchor_payload_bytes(&anchor)?;
     let bundle = vaultkeys::sign_manifest(identity, &payload)?;
     anchor.signature = Some(vaultkeys::hex_encode(&bundle.to_limsig()));
-    vaultkeys::register_signer(vault_dir, &identity.public_key())?;
+    vaultkeys::register_signer(vault_dir, &identity.signer_key())?;
     let text = serde_json::to_string_pretty(&anchor)?;
     crate::vault::atomic_write(&vault_dir.join(CATALOG_ANCHOR_FILE), text.as_bytes())?;
     Ok(anchor)
@@ -304,7 +303,7 @@ fn verify_anchor_against(
     catalog_digest: &str,
     snapshots: u64,
     max_seq: u64,
-    trusted: &[[u8; 32]],
+    trusted: &[vaultkeys::SignerKey],
 ) -> CatalogAnchorVerification {
     let mut errors = Vec::new();
     let mut signature_valid = false;
@@ -318,9 +317,9 @@ fn verify_anchor_against(
     match &anchor.signature {
         None => errors.push("catalog anchor is unsigned".to_string()),
         Some(sig_hex) => match verify_anchor_signature(anchor, sig_hex, trusted) {
-            Ok(public_key) => {
+            Ok(verified_signer) => {
                 signature_valid = true;
-                signer = Some(vaultkeys::hex_encode(&public_key));
+                signer = Some(verified_signer.public_key_hex());
             }
             Err(error) => errors.push(error.to_string()),
         },
@@ -368,26 +367,24 @@ fn anchor_status(
 fn verify_anchor_signature(
     anchor: &CatalogAnchor,
     sig_hex: &str,
-    trusted: &[[u8; 32]],
-) -> Result<[u8; 32]> {
+    trusted: &[vaultkeys::SignerKey],
+) -> Result<vaultkeys::SignerKey> {
     let sig_bytes = vaultkeys::hex_decode(sig_hex)?;
-    let bundle = SignatureBundle::from_limsig(&sig_bytes)
+    let signature = vaultkeys::verify_limsig(&sig_bytes)
         .map_err(|e| VaultError::Corrupt(format!("catalog anchor signature: {e}")))?;
-    signing::verify(&bundle).map_err(|e| {
-        VaultError::Corrupt(format!("catalog anchor signature verification failed: {e}"))
-    })?;
     let payload = anchor_payload_bytes(anchor)?;
     let digest = limnifs_core::hash_section(&payload);
-    if bundle.manifest_root != digest {
+    if signature.manifest_root != digest {
         return Err(VaultError::Corrupt(
             "catalog anchor signature does not cover this anchor payload".to_string(),
         ));
     }
-    if !trusted.contains(&bundle.public_key) {
+    let signer = vaultkeys::SignerKey::from_manifest_signature(&signature)?;
+    if !trusted.contains(&signer) {
         return Err(VaultError::Corrupt(format!(
             "catalog anchor signed by untrusted key {} (not in keys/signers.json)",
-            vaultkeys::hex_encode(&bundle.public_key)
+            signer.public_key_hex()
         )));
     }
-    Ok(bundle.public_key)
+    Ok(signer)
 }

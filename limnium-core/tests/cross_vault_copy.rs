@@ -562,7 +562,7 @@ fn target_signer_signs_copied_manifests_and_verifies() {
     let configured = target_signing_identity(&target)
         .expect("resolve target signer")
         .expect("signer configured");
-    assert_eq!(configured.public_key(), signer.public_key());
+    assert_eq!(configured.signer_key(), signer.signer_key());
 
     let report = copy_snapshots(&source, &target, &CopyOptions::default()).expect("signed copy");
     assert_eq!(report.snapshots_copied, 2);
@@ -578,7 +578,7 @@ fn target_signer_signs_copied_manifests_and_verifies() {
     let target_vault = Vault::open(&target).expect("open signed target");
     let trusted = trusted_signers(&target).expect("trusted signers");
     assert!(
-        trusted.contains(&signer.public_key()),
+        trusted.contains(&signer.signer_key()),
         "target signer must be pinned"
     );
     for snapshot in &report.snapshots {

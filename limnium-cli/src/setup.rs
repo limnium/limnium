@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use limnium_core::continuous::ContinuousSyncConfig;
 use limnium_core::notify::{AlertKind, WebhookConfig};
 use limnium_core::vaultkeys::{
-    parse_public_key, KeyListing, RecipientIdentity, SigningIdentity, VaultKeyStore,
+    parse_recipient_key, KeyListing, RecipientIdentity, SigningIdentity, VaultKeyStore,
 };
 use limnium_core::{Result, RetentionPolicy, Vault, VaultConfig, VaultError};
 
@@ -69,7 +69,7 @@ pub fn init_vault(vault_dir: &Path, recipients: &[String]) -> Result<serde_json:
     if !recipients.is_empty() {
         let mut public_keys = Vec::with_capacity(recipients.len());
         for recipient in recipients {
-            public_keys.push(parse_public_key(recipient)?);
+            public_keys.push(parse_recipient_key(recipient)?);
         }
         let init = VaultKeyStore::new(vault.dir()).init(&public_keys, limnium_core::now_ms())?;
         report["key_recipients"] = serde_json::json!(init.recipients.len());
@@ -146,7 +146,7 @@ pub fn enable_encryption_with_identity_file(
     let store = VaultKeyStore::new(vault_dir);
     let listing = store.list()?;
     let (initialized, added) = if !listing.enabled {
-        store.init(&[public], limnium_core::now_ms())?;
+        store.init(std::slice::from_ref(&public), limnium_core::now_ms())?;
         (true, true)
     } else if listing
         .recipients
@@ -208,11 +208,26 @@ pub fn create_signing_identity(out: &Path) -> Result<String> {
 /// Returns an error when the key file cannot be loaded or the config
 /// cannot be saved.
 pub fn set_signing_key(vault_dir: &Path, path: &Path) -> Result<()> {
-    SigningIdentity::load(path)?;
+    validate_configured_signing_key(vault_dir, path)?;
     let mut config = DaemonConfig::load(vault_dir)?;
     config.set_signing_key(Some(path.to_path_buf()));
     config.save(vault_dir)?;
     Ok(())
+}
+
+/// Load `path` and require it to match the vault's signing profile
+/// (`vault.toml` `signing.mldsa`): Ed25519 by default, ML-DSA-65 only
+/// when the profile is enabled (#218).
+///
+/// # Errors
+///
+/// Returns an error for an unreadable/malformed key or a key/profile
+/// scheme mismatch.
+pub fn validate_configured_signing_key(vault_dir: &Path, path: &Path) -> Result<SigningIdentity> {
+    let identity = SigningIdentity::load(path)?;
+    let mldsa_enabled = VaultConfig::load_or_default(vault_dir)?.signing.mldsa;
+    limnium_core::vaultkeys::validate_signing_profile(&identity, mldsa_enabled)?;
+    Ok(identity)
 }
 
 /// Partial update to the daemon's direct `daemon.json` schedule config
@@ -272,7 +287,7 @@ pub fn apply_schedule_update(
         config.set_rpo(secs);
     }
     if let Some(path) = update.signing_key {
-        SigningIdentity::load(path)?;
+        validate_configured_signing_key(vault_dir, path)?;
         config.set_signing_key(Some(path.to_path_buf()));
     }
     if let Some(path) = update.identity_key {

@@ -1146,7 +1146,7 @@ workflow).
 | Search / drill offline states | same CLI commands against the vault directly; the app never fabricates results from sample data |
 | First-run onboarding — vault init/open | `limnium init [--recipient <hex>]` |
 | First-run onboarding — sources / RPO | `limnium schedule --source <dir> --rpo <literal>` (or `--daemon schedule …` when connected) |
-| First-run onboarding — encryption identity / signing key | `limnium key generate [--out]`, `limnium key generate-signing [--out]`, `limnium key add <pub> --identity <file>`, `limnium schedule --signing-key <pem>` |
+| First-run onboarding — encryption identity / signing key | `limnium key generate [--out]` / `key generate --pq [--out]`, `limnium key generate-signing [--out]` / `--ml-dsa`, `limnium key add <pub> --identity <file>`, `limnium key rotate --pq --identity <file> --recipient <mlkem768-x25519:hex>`, `limnium schedule --signing-key <pem>` |
 | Settings — encryption & keys (read-only) | `limnium key list` |
 | Settings — alert webhooks / test | `limnium notify [--list] [--webhook URL [--events …]] [--remove-webhook URL] [--clear] [--test [--event KIND]]` |
 | Settings — Native notifications toggle / test | app-local (`native_notifications` in `~/.limnium/app-settings.json`, `$LIMNIUM_APP_PREFS` override); daemon-side alerting remains `limnium notify …` |

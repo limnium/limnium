@@ -138,19 +138,27 @@ Secrets in process memory are not locked or zeroized by the product.
   data/parity shards.
 - **Manifest authenticity.** With a signing identity (`--signing-key`
   / daemon schedule config), the BLAKE3 digest of the thin manifest is
-  signed with Ed25519 and stored as
-  `snapshots/<manifest>.sig`. Verify/restore re-check the signature and
-  require the signer public key to be pinned in `<vault>/keys/signers.json`;
-  untrusted signers and tampered manifests/signatures are rejected.
-  Unsigned snapshots remain readable for backward compatibility, so
-  pinning signatures is an operator policy: an attacker with vault
-  write access can substitute an unsigned snapshot unless signatures
-  are enforced by the operator's verification workflow.
+  signed with Ed25519 by default (`.limsig` v1, 134 bytes) or, under the
+  opt-in ML-DSA-65 manifest profile (#218: `--ml-dsa` or `vault.toml`
+  `signing.mldsa = true` with an ML-DSA-65 signing key), with ML-DSA-65
+  (FIPS 204 deterministic variant; scheme-tagged `.limsig` v2, 5300
+  bytes), and stored as `snapshots/<manifest>.sig`. Verify/restore
+  accept both schemes during the transition and require the signer
+  public key (scheme + bytes) to be pinned in
+  `<vault>/keys/signers.json`; untrusted signers, wrong-scheme pins, and
+  tampered manifests/signatures are rejected. The ML-DSA profile is
+  opt-in and never the default; without `--ml-dsa`/`signing.mldsa = true`
+  an ML-DSA key is refused. Unsigned snapshots remain readable for
+  backward compatibility, so pinning signatures is an operator policy:
+  an attacker with vault write access can substitute an unsigned
+  snapshot unless signatures are enforced by the operator's verification
+  workflow.
 - **Catalog anchor.** With a signing identity, every signed snapshot
   also writes `<vault>/catalog.anchor.json`: a canonical anchor payload
   (BLAKE3 of the `catalog.json` bytes, snapshot count, highest sequence
-  number, signing time) signed with Ed25519 (the same `.limsig` bundle
-  format as manifest signatures; the signer is pinned in
+  number, signing time) signed with the same signing identity and
+  `.limsig` layout as manifest signatures (Ed25519 v1, or ML-DSA-65 v2
+  under the opt-in profile; the signer is pinned in
   `keys/signers.json`). `limnium anchor verify` checks the signature
   against the pinned signers and classifies the live catalog as
   `fresh`, `ahead`, `rollback` (catalog behind the anchor), or
@@ -201,35 +209,62 @@ Secrets in process memory are not locked or zeroized by the product.
 - **Master key**: 32 random bytes from the OS CSPRNG (`getrandom`),
   generated at `limnium init --recipient <pub>` or the first
   `limnium key add`. It is never written to disk in plaintext.
-- **Envelope file** `<vault>/vault.key`: engine LVKE v1 container —
-  magic/version/AEAD id/recipient count header, then one record per
-  recipient (`recipient` X25519 public key 32 B, ephemeral public key
-  32 B, length, wrapped key ciphertext 48 B), followed by a BLAKE3
-  checksum over the body. Each wrapped key is the engine's HPKE-style
-  `key_wrap` construction (X25519 + HKDF-SHA256 +
-  XChaCha20-Poly1305).
+- **Envelope file** `<vault>/vault.key`: engine LVKE container —
+  magic/version/AEAD id/recipient count header, per-recipient records,
+  followed by a BLAKE3 checksum over the body. Three envelope versions:
+  - **v1 (default, X25519)**: one record per recipient
+    (`recipient` X25519 public key 32 B, ephemeral public key 32 B,
+    length, wrapped key ciphertext 48 B); wrapped with the engine's
+    HPKE-style `key_wrap` (X25519 + HKDF-SHA256 + XChaCha20-Poly1305).
+  - **v2 (all-hybrid, `key rotate --pq`)**: `hybrid_ek` 1216 B
+    (`ek_PQ || ek_T`), KEM ciphertext 1120 B (`ct_PQ || ct_T`), length,
+    wrapped key 48 B; wrapped with the engine's `key_wrap_pq`
+    `MLKEM768-X25519` hybrid KEM (FIPS 203 ML-KEM-768 + X25519,
+    SHA3-256 `C2PRICombiner`, `limnifs-keywrap-v2` HKDF salt, AEAD AAD
+    binding recipient key + KEM ciphertext).
+  - **v3 (mixed)**: per-record algorithm id + optional key reference +
+    public key + transcript + wrapped key; mixes X25519 and hybrid
+    recipients in one file so classical and hybrid readers coexist
+    during migration.
+  The version is chosen from the recipient set (all X25519 → v1, all
+  hybrid → v2, mixed → v3); default paths never write v2/v3 unless the
+  operator opts in with a hybrid recipient or `key rotate --pq`.
 - **State** `keys/state.json`: public metadata only (AEAD/key-wrap
-  names, generation, timestamps). **Signers** `keys/signers.json`:
-  pinned Ed25519 public keys (no secrets).
+  names — `x25519-…`, `mlkem768-x25519-…`, or `mixed-x25519-mlkem768-…`,
+  generation, timestamps). **Signers** `keys/signers.json`: pinned
+  signer public keys — legacy bare 64-hex for Ed25519, scheme-prefixed
+  `ml-dsa-65:<hex>` / `ml-dsa-87:<hex>` for ML-DSA (no secrets).
 - **Identity files** (user-held, never in the vault):
   `limnium key generate --out` writes X25519 secret material with
-  owner-only permissions (`0600`); `key generate-signing --out` writes
-  an Ed25519 PKCS#8 PEM likewise. `key unwrap --out` writes the master
-  key hex to an owner-only file; without `--out` it prints to the
-  terminal (operator hygiene: avoid shell history/pipes to untrusted
+  owner-only permissions (`0600`); `key generate --pq --out` writes a
+  hybrid `MLKEM768-X25519` identity (`algorithm: "mlkem768-x25519"`,
+  32-byte seed, 1216-byte public key) likewise; `key generate-signing
+  --out` writes an Ed25519 PKCS#8 PEM and `--ml-dsa` an
+  `ML-DSA-65 PRIVATE KEY` PEM. `key unwrap --out` writes the master key
+  hex to an owner-only file; without `--out` it prints to the terminal
+  (operator hygiene: avoid shell history/pipes to untrusted
   destinations).
 - **Permissions**: `<vault>/keys/` is created `0700`; `vault.key`,
   `keys/state.json`, `keys/signers.json`, and identity/signing files
   are written/restricted `0600` on Unix. The engine writes `vault.key`
   with default permissions, so the product tightens it after every
   init/add/rewrap/remove.
-- **Rotation**: `limnium rewrap` and `limnium key remove` rewrite only
-  the tiny envelope files (never slab bytes); the master key is
-  preserved so previously sealed drops stay readable. `remove` deletes
-  the recipient's envelope and increments `generation`; removing the
-  last recipient is refused (the vault would become unrecoverable).
-  Legacy per-recipient JSON envelopes are migrated to `vault.key` and
-  deleted so a removed recipient cannot keep unwrapping.
+- **Rotation**: `limnium rewrap`, `limnium key remove`, and
+  `limnium key rotate --pq` rewrite only the tiny envelope files (never
+  slab bytes); the master key is preserved so previously sealed drops
+  stay readable. `remove` deletes the recipient's envelope and
+  increments `generation`; removing the last recipient is refused (the
+  vault would become unrecoverable). `key rotate --pq` re-wraps every
+  recipient with hybrid `MLKEM768-X25519` envelopes in a version-2
+  `vault.key` (the hybrid recipients are given with
+  `--recipient <mlkem768-x25519:hex>`; an already-hybrid vault reuses
+  its recipients), bumping the generation. `rewrap` preserves the
+  envelope version (v1/v2/v3). Mixed-reader vaults use version 3 so an
+  X25519 recipient and a hybrid recipient each unwrap the same master
+  key; removing the classical recipient collapses to v2 and removing the
+  last hybrid recipient collapses to v1. Legacy per-recipient JSON
+  envelopes are migrated to `vault.key` and deleted so a removed
+  recipient cannot keep unwrapping.
 
 ### Failure modes (covered by tests)
 
@@ -239,11 +274,23 @@ Secrets in process memory are not locked or zeroized by the product.
 - Corrupted or truncated `vault.key` (bad magic, checksum mismatch) →
   rejected before unwrap.
 - Tampered envelope ciphertext with a recomputed file checksum → HPKE
-  AEAD unwrap fails closed.
+  AEAD unwrap fails closed. For hybrid v2/v3 records any single-byte
+  change in the wrapped key, ML-KEM ciphertext, X25519 ephemeral half,
+  or recipient key fails the hybrid AEAD tag or encapsulation-key
+  validation.
+- Envelope version mismatch/downgrade → an X25519-only identity/reader
+  rejects a version-2/3 hybrid `vault.key` with a clean version error;
+  unknown envelope versions (`unsupported envelope version N`) and
+  relabeled files (v2 bytes marked v1 or vice versa) fail closed.
 - Unknown/malformed `keys/state.json` version or JSON → rejected, not
   treated as an unencrypted vault.
-- Identity file with mismatched public key, wrong secret length, or
-  non-X25519 algorithm → rejected on load.
+- Identity file with mismatched public key, wrong secret length, or an
+  unknown algorithm (not `x25519` / `mlkem768-x25519`) → rejected on
+  load.
+- Signing profile mismatch → an ML-DSA signing key without `--ml-dsa` /
+  `signing.mldsa = true` (or the profile enabled with an Ed25519 key) is
+  rejected by `backup`, the daemon, `schedule`, and `copy`; ML-DSA
+  manifests signed by an unpinned or wrong-scheme key are rejected.
 - Missing key for sealed data → restore/verify/cat/sync/list fail
   closed rather than returning partial plaintext.
 
@@ -294,6 +341,17 @@ Secrets in process memory are not locked or zeroized by the product.
   service, not key disclosure (AEAD protects the wrapped key).
 - **Same master key for all sealed drops** — per-slab/subkey rotation
   is future engine work; rewrap is envelope-only today.
+- **Post-quantum posture is opt-in.** Default vaults use v1 X25519 key
+  wrap and Ed25519 manifest signatures, both of which a future quantum
+  adversary could break (harvest-now-decrypt-later confidentiality and
+  signature forgery once a cryptographically relevant quantum computer
+  exists). Hybrid `MLKEM768-X25519` envelopes protect new key wraps once
+  the operator runs `limnium key rotate --pq` (the master key is
+  re-wrapped, not changed, so data confidentiality relies on the new
+  hybrid envelope); the opt-in ML-DSA-65 manifest profile protects new
+  snapshots. Until the owner enables both, the default remains
+  classical. A mixed v3 vault keeps an X25519 record for each classical
+  recipient until that recipient is rotated/removed.
 - **Unencrypted metadata** (engine `vault.idx`/`vault.wal`, operational
   config; see §2) and **process memory**: secrets are held in normal
   process memory (no mlock/zeroize guarantee). The metadata key is
@@ -649,9 +707,10 @@ CI runners.
   hashes; drop payloads are BLAKE3-verified on read; `verify` and
   `scrub` detect corruption; parity/EC repair can reconstruct damaged
   slabs.
-- **Manifest signing**: Ed25519 signatures over the manifest bytes with
-  pinned signer keys detect tampering or substitution of snapshots when
-  signing is configured.
+- **Manifest signing**: Ed25519 (default) or opt-in ML-DSA-65 (FIPS
+  204) signatures over the manifest bytes with scheme-pinned signer keys
+  detect tampering or substitution of snapshots when signing is
+  configured.
 - **`serve` is append-only**: no `DELETE` route, `PUT` refuses
   overwriting different bytes with `409`, and clients only hold their
   own bearer token. Maintenance/prune is a server-side filesystem
@@ -954,6 +1013,7 @@ corrupt, tampered with, or deliberately crafted.
 | Metadata confidentiality | Product-owned manifests and catalog opt-in sealed (`limnium key seal-metadata`); engine `vault.idx`/`vault.wal`, journal, and operational config remain plaintext; drop ids leak equality | Seal metadata + vault encryption for paths/sizes; engine slab-index encryption future (#369 follow-on); claim only data confidentiality, not full metadata zero-knowledge |
 | Sealed metadata coverage | `vault.idx`/`vault.wal` (engine-owned), `journal.log`, locator files, `serve-stats.json`, and `serve-index.json` remain plaintext; anchor witness verify, compliance report, and recovery plan have no identity flag yet for sealed catalogs | Documented; seal product-owned manifests + catalog now; engine/index work tracked under #369 follow-on |
 | Unencrypted default | `limnium init` without `--recipient` stores unencrypted slabs | Explicit opt-in; document and use `--recipient` for encryption |
+| Post-quantum | Defaults stay classical: v1 X25519 envelopes and Ed25519 manifest signatures; hybrid `MLKEM768-X25519` envelopes (`key rotate --pq`, v2/v3 mixed) and ML-DSA-65 manifest signatures (`--ml-dsa` / `signing.mldsa = true` with an ML-DSA-65 key) are opt-in; engine `key-wrap-pq`/`signing-mldsa` features compiled in for the opt-in paths | Owner opt-in: `limnium key generate --pq`, `limnium key rotate --pq --recipient <mlkem768-x25519:hex> ...`, `limnium key generate-signing --ml-dsa` + `signing.mldsa = true`; Ed25519 manifests still verify during transition; defaults unchanged |
 | Key recovery | No escrow; lost identities lose sealed data | By design; offline identity backups |
 | Key freshness | `vault.key`/`state.json` rollback/replay not authenticated | Offline/immutable key-state backups; future signed state |
 | Daemon IPC | No app-level auth or peer-credential check; same-UID trust | Socket `0600` + `0700` vault dir; never share vault dir across users |
@@ -979,9 +1039,12 @@ release pipeline must produce signed releases and an SBOM.
 - **Status**: planned, not yet performed (as of 2026-12-16).
 - **Scope for the review**:
   1. Vault confidentiality/integrity model and key management: HPKE
-     envelope format (`vault.key`), `key_wrap`, drop sealing/AAD
-     binding, generation/rotation/removal semantics, identity files,
-     failure modes, rollback risks.
+     envelope format (`vault.key`, versions 1 X25519 / 2 hybrid
+     `MLKEM768-X25519` / 3 mixed), `key_wrap` / `key_wrap_pq`, drop
+     sealing/AAD binding, generation/rotation/removal semantics,
+     identity files (classical and hybrid), failure modes, downgrade /
+     version rejection, manifest signing (Ed25519 and opt-in ML-DSA-65),
+     rollback risks.
   2. Daemon IPC boundary: socket/named-pipe permissions, same-UID trust
      assumptions, request parsing, path validation in restore/sync.
   3. `serve` / agent: bearer token handling, constant-time compare,

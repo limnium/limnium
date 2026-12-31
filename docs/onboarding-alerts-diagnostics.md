@@ -490,7 +490,7 @@ icon (a native toast carries the level through its presentation).
 |---|---|
 | Onboarding vault init/open | `limnium init [--recipient <hex>]` |
 | Onboarding sources / RPO (offline path) | `limnium schedule --source <dir> --rpo <literal>` (or `--daemon schedule …` when connected) |
-| Onboarding encryption identity / signing key | `limnium key generate [--out]`, `limnium key generate-signing [--out]`, `limnium key add <pub> --identity <file>`, `limnium schedule --signing-key <pem>` |
+| Onboarding encryption identity / signing key | `limnium key generate [--out]` / `key generate --pq [--out]`, `limnium key generate-signing [--out]` / `--ml-dsa`, `limnium key add <pub> --identity <file>`, `limnium key rotate --pq --identity <file> --recipient <mlkem768-x25519:hex>`, `limnium schedule --signing-key <pem>` |
 | Settings → Alerts: list / add / remove / clear | `limnium notify [--list] [--webhook URL [--events …]] [--remove-webhook URL] [--clear]` (add `--daemon` for the daemon IPC path) |
 | Settings → Alerts: test button | `limnium notify --test [--event KIND]` |
 | Settings → Alerts: Native notifications toggle / test | app-local (`native_notifications` in `app-settings.json`); daemon alerting stays `limnium notify …` |

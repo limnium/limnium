@@ -1009,7 +1009,7 @@ pub fn sign_report(
 ) -> Result<(), VaultError> {
     let payload = report_payload(report)?;
     let bundle = sign_manifest(identity, &payload)?;
-    register_signer(vault_dir, &identity.public_key())?;
+    register_signer(vault_dir, &identity.signer_key())?;
     report.signature = Some(limnium_core::vaultkeys::hex_encode(&bundle.to_limsig()));
     Ok(())
 }
@@ -1044,7 +1044,7 @@ pub fn verify_report(
         {
             Ok(public_key) => {
                 signature_valid = true;
-                signer = Some(limnium_core::vaultkeys::hex_encode(&public_key));
+                signer = Some(public_key.public_key_hex());
             }
             Err(error) => errors.push(error.to_string()),
         },
