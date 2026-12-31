@@ -1424,3 +1424,15 @@ Use these instructions when updating it:
   with a warning when absent); the Linux `.AppImage` depends on
   `appimagetool` (downloaded in the release workflow; skipped gracefully
   with guidance when absent, best-effort reproducible).
+
+## Distribution, appliance, and marketplace (issue #305)
+
+See `docs/distribution.md` for the complete cross-platform packaging
+matrix (including the Windows MSIX manifest in `packaging/msix/`, the
+headless container in `packaging/docker/`, the Helm chart in
+`packaging/helm/limnium/`, and the Ansible playbook in
+`packaging/ansible/`), the deterministic SBOM generator
+(`scripts/generate-sbom.py`), and `docs/marketplace.md` for the exact
+owner-gated steps for app stores, package managers, GHCR, and cloud
+marketplaces. All signing keys, notarization, store submissions, and
+version/tag decisions remain the owner's.

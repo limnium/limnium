@@ -1,0 +1,54 @@
+# Helm values for the headless Limnium chart (#305).
+image:
+  repository: ghcr.io/limnium/limnium
+  tag: ""          # defaults to .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+# Vault persistence: existingClaim wins when set; otherwise a PVC is
+# created with the requested size and optional storageClassName.
+persistence:
+  existingClaim: ""
+  size: 50Gi
+  storageClassName: ""
+
+daemon:
+  # Extra arguments for `limniumd run`.
+  args: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+# Optional read-only restore server (`limnium serve`). Disabled by
+# default; when enabled, provide scoped tokens via an existing Secret
+# (serve.json key `serve.json`) rather than plaintext values in values.
+serve:
+  enabled: false
+  bind: "0.0.0.0:7878"
+  existingSecret: ""
+  tls:
+    # Provide an existing TLS secret with tls.crt / tls.key to terminate
+    # HTTPS in-process (mounted read-only at /etc/limnium/tls).
+    existingSecret: ""
+
+serviceAccount:
+  create: true
+  name: ""
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

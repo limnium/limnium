@@ -262,6 +262,8 @@
     "cli.cmd.erase.about": "Cryptographically erase drops in a per-drop-key sealed vault (#201): destroy their key envelopes and append a hash-chained erasure record. Prints the plan unless `--confirm <plan_id>`",
     "cli.cmd.verify-erasure.about": "Verify `<vault>/erasure.log` (hash chain + every recorded drop's key envelope absent, #201)",
     "cli.cmd.residency.about": "Data residency and sovereignty policy: apply, show, check, report, verify (#295)",
-    "cli.cmd.dsr.about": "Data-subject requests / eDiscovery: search, export, delete, verify across snapshots with an audit ledger (#295)"
+    "cli.cmd.dsr.about": "Data-subject requests / eDiscovery: search, export, delete, verify across snapshots with an audit ledger (#295)",
+    "cli.cmd.companion.about": "Mobile companion pairing, alert center, and action approvals (#305)",
+    "cli.cmd.plugin.about": "Plugin/hook SDK: validate manifests and invoke plugins over JSON-RPC (#305)"
   }
 }

@@ -3161,6 +3161,7 @@ fn handle_serve_token_update(
         "add" => {
             let scope = limnium_core::serve::TokenScope {
                 write,
+                approve: false,
                 snapshots: snapshots.to_vec(),
                 path_prefix: path_prefix.unwrap_or_default().to_string(),
             };

@@ -253,6 +253,78 @@ or attach the raw block device locally with `nbd-client` / `qemu-nbd`.
   through the daemon) and exports the whole snapshot. Encrypted vaults
   need `--identity` (or `$LIMNIUM_IDENTITY`).
 
+## Additional restore targets (#305)
+
+### VMDK and VHD disk images
+
+`--export qcow2|vhdx|vmdk|vhd` all build the same bootable GPT disk
+(protective MBR + primary GPT + `limnium-root` EROFS partition at 1 MiB
++ backup GPT) and self-verify the EROFS image before finishing:
+
+- **VMDK** is a VMware `monolithicSparse` container (64 KiB grains,
+  redundant grain table, deterministic header/descriptor). The
+  descriptor embeds the target file basename, so identical bytes are
+  produced for the same target basename in any directory.
+- **VHD** is a fixed-disk container: raw disk bytes followed by the
+  512-byte `conectix` footer (deterministic timestamp, BE checksum,
+  geometry computed from the virtual size, deterministic UUID derived
+  from the manifest).
+
+```sh
+limnium restore 1 --export vmdk --to first/disk.vmdk
+limnium restore 1 --export vhd --to first/disk.vhd
+qemu-img convert -f vmdk -O raw first/disk.vmdk disk.raw   # inspect
+```
+
+### OCI / Docker container image
+
+`--export oci-image` (alias `docker-image`) writes a deterministic OCI
+image layout tar with the snapshot tree under `/data`:
+
+```
+oci-layout
+index.json
+blobs/sha256/<manifest>
+blobs/sha256/<config>      # amd64/linux, WorkingDir /data
+blobs/sha256/<layer>       # gzip USTAR tar, mtime 0, uid/gid 0, mtime 0 gzip
+```
+
+Load it with `podman load -i image.tar`, `skopeo copy
+oci-archive:image.tar docker-daemon:limnium/restore:snapshot-1`, or
+`docker load -i image.tar` (OCI-layout archive support). The layer files
+are byte-identical to the snapshot contents; `sha256` of the archive is
+stable across runs.
+
+### Kubernetes PVC restore package
+
+`--export k8s-pvc --to <dir|file.tar>` writes:
+
+- `data.tar.gz` — deterministic gzip tar of the snapshot tree;
+- `pvc.yaml` — `PersistentVolumeClaim` (default name derived from the
+  target, namespace `default`, storage request with 20% + 64 MiB
+  headroom);
+- `restore-pod.yaml` — helper Pod (`busybox:1.36`) mounting the PVC at
+  `/pvc` and an `emptyDir` at `/transfer`;
+- `restore.sh` — `kubectl apply`, `kubectl cp data.tar.gz`, `kubectl
+  exec ... tar -xzf /transfer/data.tar.gz -C /pvc`, cleanup;
+- `manifest.json` — digests and restore steps.
+
+```sh
+limnium restore 1 --export k8s-pvc --to ./pvc-restore
+cd pvc-restore && sh restore.sh
+```
+
+### NBD / iSCSI client scripts
+
+`limnium export nbd-scripts --snapshot 1 --listen <addr> --out DIR`
+writes `nbd-linux.sh` (modprobe nbd, `nbd-client`, read-only mount
+instructions), `iscsi-gateway.sh` (`targetcli` bridge over `/dev/nbd0`),
+`iscsi-client.sh` (`iscsiadm` discovery/login), `README.md`, and — when
+the server requires bearer auth (`--auth-token-ref`) —
+`nbd_auth_proxy.py`, a stdlib-only relay that sends
+`Bearer $LIMNIUM_NBD_TOKEN` to the server and exposes a local Unix
+socket for `nbd-client`. Tokens are never embedded in generated scripts.
+
 ## Workload image exports (#301)
 
 `limnium workload restore|export --format raw|qcow2|vmdk|vhdx` writes

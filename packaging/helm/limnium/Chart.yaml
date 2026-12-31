@@ -1,0 +1,15 @@
+apiVersion: v2
+name: limnium
+description: Limnium backup and multi-tier access — headless daemon, CLI, and serve endpoint
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - backup
+  - deduplication
+  - restore
+home: https://limnium.com
+sources:
+  - https://github.com/limnium/limnium
+maintainers:
+  - name: Limnium

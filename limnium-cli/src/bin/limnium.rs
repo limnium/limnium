@@ -1481,6 +1481,9 @@ enum ServeTokenAction {
         /// Allow write routes (`PUT /slabs`, `PUT /manifests`).
         #[arg(long)]
         write: bool,
+        /// Allow the mobile companion to approve/deny pending actions (#305).
+        #[arg(long)]
+        approve: bool,
         /// Snapshot sequence number allowed (repeatable; omit for all snapshots).
         #[arg(long = "snapshot")]
         snapshots: Vec<u64>,
@@ -1592,6 +1595,28 @@ enum ExportAction {
         /// and report the projected retrieval cost.
         #[arg(long = "dry-run")]
         dry_run: bool,
+    },
+    /// Write NBD/iSCSI client connection scripts for a `limnium export nbd`
+    /// listener (#305). No bearer token is embedded; auth-protected servers
+    /// use the generated `nbd_auth_proxy.py` with `$LIMNIUM_NBD_TOKEN`.
+    NbdScripts {
+        /// Snapshot sequence number referenced by the scripts.
+        #[arg(long, value_name = "ID")]
+        snapshot: u64,
+        /// NBD listener address that `limnium export nbd` serves
+        /// (`host:port` or `unix:/path`).
+        #[arg(long, value_name = "ADDR")]
+        listen: String,
+        /// Destination directory for the script bundle.
+        #[arg(long)]
+        out: PathBuf,
+        /// The NBD server requires a bearer token preamble (adds the Python
+        /// auth relay; the token is read from `$LIMNIUM_NBD_TOKEN` at run time).
+        #[arg(long = "auth-token-ref", value_name = "REF")]
+        auth_token_ref: Option<String>,
+        /// Replace an existing non-empty output directory.
+        #[arg(long)]
+        overwrite: bool,
     },
 }
 
@@ -3597,13 +3622,14 @@ enum Cmd {
         /// report; strict refuses lossy restores.
         #[arg(long, value_enum)]
         fidelity: Option<FidelityArg>,
-        /// Export instead of restoring a plain tree (#207):
-        /// `docker-volume` restores the snapshot into `--to` as a volume
-        /// root with a `.limnium-volume.json` manifest (a directory, or a
-        /// `.tar` archive when `--to` ends in `.tar`), usable with
-        /// `docker run -v <dir>:/data`; `qcow2` or `vhdx` builds a bootable
-        /// GPT virtual disk image with the snapshot tree in an EROFS
-        /// partition (wrapped in a QCOW2 or VHDX container).
+        /// Export instead of restoring a plain tree (#207, #305):
+        /// `docker-volume` writes a volume root/TAR with a
+        /// `.limnium-volume.json` manifest; `oci-image` (alias
+        /// `docker-image`) writes a deterministic OCI image layout archive
+        /// with the snapshot under `/data`; `k8s-pvc` writes a Kubernetes
+        /// PVC restore package (directory or `.tar`); `qcow2`, `vhdx`,
+        /// `vmdk`, or `vhd` build a bootable GPT virtual disk image with
+        /// the snapshot tree in an EROFS partition.
         #[arg(long, value_name = "KIND")]
         export: Option<String>,
         /// With `--export qcow2|vhdx`, also write a tiny boot initramfs
@@ -3734,6 +3760,10 @@ enum Cmd {
         /// bearer authentication.
         #[arg(long)]
         ui: bool,
+        /// Enable the mobile companion PWA at `/companion` and its
+        /// scoped alerts/approvals API (#305).
+        #[arg(long)]
+        companion: bool,
         /// Manage scoped, expiring share tokens (#250) instead of serving.
         #[command(subcommand)]
         action: Option<ServeSubcommand>,
@@ -4506,6 +4536,16 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Mobile companion pairing, alert center, and action approvals (#305).
+    Companion {
+        #[command(subcommand)]
+        action: limnium_cli::ecosystem::CompanionAction,
+    },
+    /// Plugin/hook SDK: validate manifests and invoke plugins over JSON-RPC (#305).
+    Plugin {
+        #[command(subcommand)]
+        action: limnium_cli::ecosystem::PluginAction,
+    },
 }
 
 #[derive(Clone, Subcommand)]
@@ -5026,6 +5066,7 @@ fn run_cli() -> ExitCode {
             tls_require_client_cert,
             webdav,
             ui,
+            companion,
             upload_bps,
             download_bps,
             burst_bytes,
@@ -5067,6 +5108,7 @@ fn run_cli() -> ExitCode {
             json,
             webdav,
             ui,
+            companion,
             upload_bps,
             download_bps,
             burst_bytes,
@@ -5166,6 +5208,8 @@ fn run_cli() -> ExitCode {
                 | Cmd::Retention { .. }
                 | Cmd::Providers(_)
                 | Cmd::Source { .. }
+                | Cmd::Companion { .. }
+                | Cmd::Plugin { .. }
                 | Cmd::Workload { .. }
                 | Cmd::Serve { .. }
                 | Cmd::Agent { .. }
@@ -5213,7 +5257,8 @@ fn run_cli() -> ExitCode {
                         | ExportAction::Verify { .. }
                         | ExportAction::List { .. }
                         | ExportAction::Sparsebundle { .. }
-                        | ExportAction::Nbd { .. },
+                        | ExportAction::Nbd { .. }
+                        | ExportAction::NbdScripts { .. },
                 }
                 | Cmd::Device { .. }
                 | Cmd::Disk { .. }
@@ -5337,18 +5382,18 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
     }
     let ceiling = parse_ceiling(args.max_retrieval_tier.as_deref())?;
     if let Some(export) = args.export.as_deref() {
-        let kind = export.trim().to_ascii_lowercase();
-        let vm_format = if kind == "docker-volume" || kind == "docker_volume" {
-            None
-        } else {
-            Some(
-                limnium_core::vm_export::VmImageFormat::parse(&kind).ok_or_else(|| {
-                    limnium_core::VaultError::InvalidInput(format!(
-                        "unknown --export kind `{export}` (supported: docker-volume, qcow2, vhdx)"
-                    ))
-                })?,
-            )
-        };
+        let kind = export.trim().to_ascii_lowercase().replace('_', "-");
+        let vm_format = limnium_core::vm_export::VmImageFormat::parse(&kind);
+        let supported = vm_format.is_some()
+            || matches!(
+                kind.as_str(),
+                "docker-volume" | "oci-image" | "docker-image" | "k8s-pvc" | "kubernetes-pvc"
+            );
+        if !supported {
+            return Err(limnium_core::VaultError::InvalidInput(format!(
+                "unknown --export kind `{export}` (supported: docker-volume, oci-image, k8s-pvc, qcow2, vhdx, vmdk, vhd)"
+            )));
+        }
         if args.path.is_some() {
             return Err(limnium_core::VaultError::InvalidInput(
                 "--export does not support --path; export the whole snapshot".to_string(),
@@ -5356,7 +5401,7 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
         }
         if vm_format.is_none() && (args.initramfs_to.is_some() || args.busybox.is_some()) {
             return Err(limnium_core::VaultError::InvalidInput(
-                "--initramfs-to/--busybox only apply to --export qcow2|vhdx".to_string(),
+                "--initramfs-to/--busybox only apply to VM disk-image exports (qcow2|vhdx|vmdk|vhd)".to_string(),
             ));
         }
         return with_vault(vault_dir, |vault| -> CmdResult {
@@ -5379,13 +5424,35 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
                     vault, seq, &args.to, &options,
                 )?)
                 .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?
-            } else {
+            } else if kind == "docker-volume" {
                 let report = limnium_core::docker_volume::export_docker_volume(
                     vault,
                     seq,
                     &args.to,
                     args.overwrite,
                     limnium_core::now_ms(),
+                )?;
+                serde_json::to_value(&report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?
+            } else if kind == "oci-image" || kind == "docker-image" {
+                let report = limnium_core::oci_image::export_oci_image(
+                    vault,
+                    seq,
+                    &args.to,
+                    args.overwrite,
+                    None,
+                )?;
+                serde_json::to_value(&report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?
+            } else {
+                let report = limnium_core::k8s_pvc::export_k8s_pvc(
+                    vault,
+                    seq,
+                    &args.to,
+                    &limnium_core::k8s_pvc::PvcExportOptions {
+                        overwrite: args.overwrite,
+                        ..limnium_core::k8s_pvc::PvcExportOptions::default()
+                    },
                 )?;
                 serde_json::to_value(&report)
                     .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?
@@ -5402,7 +5469,8 @@ fn restore_cmd(vault_dir: &Path, json: bool, args: &RestoreCliArgs) -> CmdResult
     }
     if args.initramfs_to.is_some() || args.busybox.is_some() {
         return Err(limnium_core::VaultError::InvalidInput(
-            "--initramfs-to/--busybox require --export qcow2|vhdx".to_string(),
+            "--initramfs-to/--busybox require a VM disk-image export (--export qcow2|vhdx|vmdk|vhd)"
+                .to_string(),
         ));
     }
     let opts = RestoreOptions {
@@ -7232,6 +7300,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Recovery { action } => recovery_cmd(vault_dir, action),
         Cmd::Target { action } => target_cmd(vault_dir, action),
         Cmd::Secret { action } => secret_cmd(action),
+        Cmd::Companion { action } => limnium_cli::ecosystem::run_companion(vault_dir, &action),
+        Cmd::Plugin { action } => limnium_cli::ecosystem::run_plugin(&action),
         Cmd::Setup {
             local: _,
             sources,
@@ -10253,12 +10323,14 @@ fn serve_token_cmd(
         ServeTokenAction::Add {
             label,
             write,
+            approve,
             snapshots,
             path_prefix,
             expires_in_hours,
         } => {
             let scope = limnium_core::serve::TokenScope {
                 write,
+                approve,
                 snapshots,
                 path_prefix: path_prefix.unwrap_or_default(),
             };
@@ -11607,6 +11679,31 @@ fn export_cmd(
             let _ = std::io::Write::flush(&mut std::io::stdout());
             server.wait();
             Ok(info)
+        }
+        ExportAction::NbdScripts {
+            snapshot,
+            listen,
+            out,
+            auth_token_ref,
+            overwrite,
+        } => {
+            if let Some(reference) = auth_token_ref.as_deref() {
+                limnium_core::credentials::CredentialRef::parse(reference).map_err(|error| {
+                    limnium_core::VaultError::InvalidInput(format!(
+                        "invalid --auth-token-ref: {error}"
+                    ))
+                })?;
+            }
+            let config = limnium_core::connect_scripts::NbdConnectConfig {
+                listen: listen.clone(),
+                export_name: limnium_core::nbd::NBD_DEFAULT_EXPORT_NAME.to_string(),
+                auth_required: auth_token_ref.is_some(),
+                snapshot: *snapshot,
+            };
+            let report =
+                limnium_core::connect_scripts::write_nbd_client_scripts(out, &config, *overwrite)?;
+            serde_json::to_value(report)
+                .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
         }
     }
 }
@@ -16546,6 +16643,7 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "target" => print_target(value),
         "setup" => print_setup(value),
         "source" | "source-verify" | "source-export" | "source-cost" => print_source(value),
+        "companion" | "plugin" => print_admin_report(value),
         "workload" | "workload-backup" | "workload-restore" | "workload-export"
         | "workload-inventory" | "workload-preview" | "workload-verify" => print_workload(value),
         "cleanroom" => print_cleanroom(value),
@@ -16580,6 +16678,13 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         other => print_report(other, value),
     }
     let _ = std::io::stdout().flush();
+}
+
+fn print_admin_report(value: &serde_json::Value) {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => println!("{text}"),
+        Err(_) => println!("{value}"),
+    }
 }
 
 fn print_recovery(value: &serde_json::Value) {
@@ -22988,6 +23093,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             ExportAction::List { .. } => "export-list",
             ExportAction::Sparsebundle { .. } => "export",
             ExportAction::Nbd { .. } => "export-nbd",
+            ExportAction::NbdScripts { .. } => "export-nbd-scripts",
         },
         Cmd::Compliance { action } => match action {
             ComplianceAction::Report { .. } => "compliance-report",
@@ -23030,6 +23136,8 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Setup { .. } => "setup",
         Cmd::Completions { .. } => "completions",
         Cmd::Man { .. } => "man",
+        Cmd::Companion { .. } => "companion",
+        Cmd::Plugin { .. } => "plugin",
     }
 }
 

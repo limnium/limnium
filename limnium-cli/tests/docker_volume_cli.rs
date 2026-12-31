@@ -270,7 +270,7 @@ fn docker_volume_export_validation_and_text_output() {
             "restore",
             "1",
             "--export",
-            "vmdk",
+            "bogus",
             "--to",
             work.join("out").to_str().expect("utf8"),
         ],
