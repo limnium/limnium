@@ -179,6 +179,7 @@
     "cli.cmd.key.about": "Chaves de criptografia do cofre: destinatários, envelopes, rotação",
     "cli.cmd.rewrap.about": "Rotaciona a chave mestra do cofre: reenvolve apenas os pequenos envelopes dos destinatários (nunca os bytes dos slabs)",
     "cli.cmd.snapshots.about": "Lista os instantâneos",
+    "cli.cmd.source.about": "Faça backup de dados SaaS como fontes do cofre (#219): Google Workspace (Drive/Gmail/Calendar), Microsoft 365 (OneDrive/Outlook) e Nextcloud (WebDAV com leituras em blocos)",
     "cli.cmd.versions.about": "Toda revisão registrada de um caminho entre instantâneos",
     "cli.cmd.find.about": "Pesquisa nomes de arquivos, caminhos e metadados (e opcionalmente conteúdo) em instantâneos e versões (#113). Alias: `search`",
     "cli.cmd.index.about": "Índice de pesquisa local persistente opcional: construir, inspecionar ou limpar o caminho rápido para `find` e `versions --history` (#255)",

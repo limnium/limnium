@@ -19,6 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+pub mod saas;
+#[allow(unused_imports)]
+pub use saas::{MockGoogleWorkspace, MockMicrosoft365, MockNextcloud};
 pub mod sftp;
 pub mod smb;
 #[allow(unused_imports)]

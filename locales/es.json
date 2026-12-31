@@ -179,6 +179,7 @@
     "cli.cmd.key.about": "Claves de cifrado de la bóveda: destinatarios, sobres, rotación",
     "cli.cmd.rewrap.about": "Rota la clave maestra de la bóveda: reenvuelve solo los pequeños sobres de destinatarios (nunca los bytes de slab)",
     "cli.cmd.snapshots.about": "Lista las instantáneas",
+    "cli.cmd.source.about": "Respalda datos SaaS como fuentes del almacén (#219): Google Workspace (Drive/Gmail/Calendar), Microsoft 365 (OneDrive/Outlook) y Nextcloud (WebDAV con lecturas por bloques)",
     "cli.cmd.versions.about": "Cada revisión registrada de una ruta entre instantáneas",
     "cli.cmd.find.about": "Busca nombres de archivo, rutas y metadatos (y opcionalmente contenido) en instantáneas y versiones (#113). Alias: `search`",
     "cli.cmd.index.about": "Índice de búsqueda local persistente opcional: crea, consulta o borra la ruta rápida para `find` y `versions --history` (#255)",

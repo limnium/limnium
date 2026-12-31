@@ -179,6 +179,7 @@
     "cli.cmd.key.about": "ボールトの暗号化鍵: 受信者、エンベロープ、ローテーション",
     "cli.cmd.rewrap.about": "ボールトのマスターキーをローテーションします: 小さな受信者エンベロープのみ再ラップします (スラブのバイト列は対象外)",
     "cli.cmd.snapshots.about": "スナップショットを一覧表示します",
+    "cli.cmd.source.about": "SaaS データをボールトのソースとしてバックアップします (#219): Google Workspace (Drive/Gmail/Calendar)、Microsoft 365 (OneDrive/Outlook)、Nextcloud (WebDAV のチャンク読み取り)",
     "cli.cmd.versions.about": "スナップショット全体にわたる 1 つのパスの全記録リビジョン",
     "cli.cmd.find.about": "スナップショットとバージョンを横断してファイル名、パス、メタデータ (および任意で内容) を検索します (#113)。別名: `search`",
     "cli.cmd.index.about": "任意の永続ローカル検索インデックス: `find` と `versions --history` の高速パスを構築、確認、削除します (#255)",

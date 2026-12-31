@@ -189,6 +189,68 @@ pub fn token_ref_path(reference: &str) -> Result<PathBuf, OAuthError> {
     Ok(PathBuf::from(path))
 }
 
+/// Resolved storage for an OAuth token document: a `file:PATH` JSON
+/// token file (destination providers) or a `keychain:SERVICE/ACCOUNT`
+/// generic-password entry holding the same JSON document (backup
+/// sources, #219).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenStore {
+    /// `file:PATH` JSON token file (`0600`, atomic rewrite).
+    File(PathBuf),
+    /// `keychain:SERVICE/ACCOUNT` generic-password entry holding token JSON.
+    Keychain { service: String, account: String },
+}
+
+impl TokenStore {
+    /// Render the reference form (`file:PATH` or `keychain:SERVICE/ACCOUNT`).
+    #[must_use]
+    pub fn reference(&self) -> String {
+        match self {
+            Self::File(path) => format!("{TOKEN_REF_FILE_PREFIX}{}", path.display()),
+            Self::Keychain { service, account } => {
+                format!(
+                    "{}{service}/{account}",
+                    crate::credentials::CREDENTIAL_REF_KEYCHAIN_PREFIX
+                )
+            }
+        }
+    }
+}
+
+/// Parse a token reference accepted by backup sources (#219): either a
+/// `file:PATH` JSON token file or a `keychain:SERVICE/ACCOUNT` entry
+/// whose secret is the JSON token document. Raw tokens and other
+/// reference schemes are refused with an error that never echoes the
+/// value.
+pub fn token_store_ref(reference: &str) -> Result<TokenStore, OAuthError> {
+    let trimmed = reference.trim();
+    if trimmed.starts_with(TOKEN_REF_FILE_PREFIX) {
+        return Ok(TokenStore::File(token_ref_path(trimmed)?));
+    }
+    if trimmed.starts_with(crate::credentials::CREDENTIAL_REF_KEYCHAIN_PREFIX) {
+        let parsed = crate::credentials::CredentialRef::parse(trimmed)
+            .map_err(|error| OAuthError::Config(format!("OAuth token reference: {error}")))?;
+        if let Some((service, account)) = parsed.keychain_parts() {
+            return Ok(TokenStore::Keychain {
+                service: service.to_string(),
+                account: account.to_string(),
+            });
+        }
+    }
+    Err(OAuthError::Config(
+        "OAuth token reference must be `file:PATH` (JSON token file) or \
+         `keychain:SERVICE/ACCOUNT` — raw tokens are never stored in configuration"
+            .to_string(),
+    ))
+}
+
+/// Validate a token reference for backup sources: `file:PATH` or
+/// `keychain:SERVICE/ACCOUNT` only; raw tokens are refused.
+pub fn validate_source_token_ref(reference: &str) -> Result<(), OAuthError> {
+    let _ = token_store_ref(reference)?;
+    Ok(())
+}
+
 /// Build a `file:PATH` token reference from a path.
 ///
 /// # Errors
@@ -605,9 +667,21 @@ pub struct OAuthRefreshConfig {
 
 impl OAuthRefreshConfig {
     /// Validate the configuration without touching the network or
-    /// resolving secrets.
+    /// resolving secrets. Token references must be `file:PATH` JSON
+    /// token files (destination providers).
     pub fn validate(&self) -> Result<(), OAuthError> {
         validate_token_ref(&self.token_ref)?;
+        self.validate_common()
+    }
+
+    /// Validate the configuration for a backup source (#219), where the
+    /// token reference may be `file:PATH` or `keychain:SERVICE/ACCOUNT`.
+    pub fn validate_source(&self) -> Result<(), OAuthError> {
+        validate_source_token_ref(&self.token_ref)?;
+        self.validate_common()
+    }
+
+    fn validate_common(&self) -> Result<(), OAuthError> {
         validate_endpoint_url("OAuth token URL", &self.token_url)?;
         if self.client_id.trim().is_empty() {
             return Err(OAuthError::Config(
@@ -637,6 +711,8 @@ impl OAuthRefreshConfig {
 #[derive(Clone)]
 pub struct TokenManager {
     config: OAuthRefreshConfig,
+    store: TokenStore,
+    backend: Arc<dyn crate::credentials::KeychainBackend>,
     lock: Arc<Mutex<()>>,
 }
 
@@ -659,11 +735,33 @@ impl fmt::Debug for TokenManager {
 }
 
 impl TokenManager {
-    /// Build a manager after validating `config`.
+    /// Build a manager after validating `config`. Token references must
+    /// be `file:PATH` JSON token files.
     pub fn new(config: OAuthRefreshConfig) -> Result<Self, OAuthError> {
         config.validate()?;
+        let store = TokenStore::File(token_ref_path(&config.token_ref)?);
         Ok(Self {
             config,
+            store,
+            backend: Arc::new(crate::credentials::SystemKeychain),
+            lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    /// Build a manager for a backup source (#219): the token reference
+    /// may be `file:PATH` or `keychain:SERVICE/ACCOUNT`, and keychain
+    /// reads/writes go through `backend` (tests inject an in-memory
+    /// backend so they never touch a real OS keychain).
+    pub fn new_with_backend(
+        config: OAuthRefreshConfig,
+        backend: Arc<dyn crate::credentials::KeychainBackend>,
+    ) -> Result<Self, OAuthError> {
+        config.validate_source()?;
+        let store = token_store_ref(&config.token_ref)?;
+        Ok(Self {
+            config,
+            store,
+            backend,
             lock: Arc::new(Mutex::new(())),
         })
     }
@@ -673,23 +771,83 @@ impl TokenManager {
         &self.config
     }
 
-    /// Path of the token file referenced by `token_ref`.
-    pub fn token_path(&self) -> Result<PathBuf, OAuthError> {
-        token_ref_path(&self.config.token_ref)
+    /// Storage backing this manager (`file:PATH` or keychain entry).
+    #[must_use]
+    pub fn store(&self) -> &TokenStore {
+        &self.store
     }
 
-    /// Current access token: reloads the token file, refreshes it when
-    /// expired (and a refresh token is present), and writes the rotated
-    /// token back.
+    /// Path of the token file referenced by `token_ref`.
+    pub fn token_path(&self) -> Result<PathBuf, OAuthError> {
+        match &self.store {
+            TokenStore::File(path) => Ok(path.clone()),
+            TokenStore::Keychain { .. } => Err(OAuthError::Config(
+                "OAuth token reference is a keychain entry, not a file".to_string(),
+            )),
+        }
+    }
+
+    fn load_token(&self) -> Result<OAuthToken, OAuthError> {
+        match &self.store {
+            TokenStore::File(path) => load_token_file(path),
+            TokenStore::Keychain { service, account } => {
+                let reference = self.store.reference();
+                let secret = self
+                    .backend
+                    .get(service, account)
+                    .map_err(|error| {
+                        OAuthError::TokenFile(format!("token reference {reference}: {error}"))
+                    })?
+                    .ok_or_else(|| {
+                        OAuthError::TokenFile(format!(
+                            "token reference {reference} is not set in the OS keychain"
+                        ))
+                    })?;
+                let token: OAuthToken = serde_json::from_str(secret.expose()).map_err(|error| {
+                    OAuthError::TokenFile(format!("invalid token JSON in {reference}: {error}"))
+                })?;
+                if token.access_token.trim().is_empty() {
+                    return Err(OAuthError::TokenFile(format!(
+                        "token reference {reference} has an empty access_token"
+                    )));
+                }
+                Ok(token)
+            }
+        }
+    }
+
+    fn store_token(&self, token: &OAuthToken) -> Result<(), OAuthError> {
+        match &self.store {
+            TokenStore::File(path) => save_token_file(path, token),
+            TokenStore::Keychain { service, account } => {
+                if token.access_token.trim().is_empty() {
+                    return Err(OAuthError::TokenFile(
+                        "refusing to save an empty access_token".to_string(),
+                    ));
+                }
+                let reference = self.store.reference();
+                let text = serde_json::to_string_pretty(token)
+                    .map_err(|error| OAuthError::TokenFile(format!("serialize token: {error}")))?;
+                self.backend.set(service, account, &text).map_err(|error| {
+                    OAuthError::TokenFile(format!(
+                        "cannot store token reference {reference}: {error}"
+                    ))
+                })
+            }
+        }
+    }
+
+    /// Current access token: reloads the token (file or keychain
+    /// entry), refreshes it when expired (and a refresh token is
+    /// present), and writes the rotated token back.
     pub fn access_token(&self) -> Result<String, OAuthError> {
         let _guard = self
             .lock
             .lock()
             .map_err(|_| OAuthError::TokenFile("OAuth token lock poisoned".to_string()))?;
-        let path = self.token_path()?;
-        let token = load_token_file(&path)?;
+        let token = self.load_token()?;
         if token.is_expired(now_ms()) {
-            let refreshed = self.refresh_locked(&path, &token)?;
+            let refreshed = self.refresh_locked(&token)?;
             return Ok(refreshed.access_token);
         }
         Ok(token.access_token)
@@ -706,16 +864,15 @@ impl TokenManager {
             .lock
             .lock()
             .map_err(|_| OAuthError::TokenFile("OAuth token lock poisoned".to_string()))?;
-        let path = self.token_path()?;
-        let token = load_token_file(&path)?;
+        let token = self.load_token()?;
         if token.access_token != failed_access_token {
             return Ok(token.access_token);
         }
-        let refreshed = self.refresh_locked(&path, &token)?;
+        let refreshed = self.refresh_locked(&token)?;
         Ok(refreshed.access_token)
     }
 
-    fn refresh_locked(&self, path: &Path, token: &OAuthToken) -> Result<OAuthToken, OAuthError> {
+    fn refresh_locked(&self, token: &OAuthToken) -> Result<OAuthToken, OAuthError> {
         let refresh_token = token
             .refresh_token
             .clone()
@@ -728,7 +885,7 @@ impl TokenManager {
                 )
             })?;
         let secret = match &self.config.client_secret_ref {
-            Some(reference) => Some(resolve_secret_ref(reference)?),
+            Some(reference) => Some(resolve_secret_ref_with(reference, self.backend.as_ref())?),
             None => None,
         };
         let mut params: Vec<(&str, &str)> = vec![
@@ -753,7 +910,7 @@ impl TokenManager {
         if next.refresh_token.is_none() {
             next.refresh_token.clone_from(&token.refresh_token);
         }
-        save_token_file(path, &next)?;
+        self.store_token(&next)?;
         Ok(next)
     }
 }
@@ -777,7 +934,7 @@ impl AuthorizedHttp {
         retry_delay_ms: u64,
         timeout_secs: u64,
     ) -> Result<Self, OAuthError> {
-        tokens.config().validate()?;
+        tokens.config().validate_source()?;
         if max_attempts == 0 {
             return Err(OAuthError::Config(
                 "max_attempts must be at least 1".to_string(),
@@ -1466,6 +1623,69 @@ mod tests {
             "keychain token refs are rejected: {err}"
         );
         assert!(validate_token_ref("file:").is_err(), "empty path rejected");
+    }
+
+    #[test]
+    fn source_token_refs_accept_file_and_keychain_only() {
+        assert_eq!(
+            token_store_ref("file:/tmp/oauth-token.json").expect("file ref"),
+            TokenStore::File(PathBuf::from("/tmp/oauth-token.json"))
+        );
+        assert_eq!(
+            token_store_ref("keychain:limnium/oauth-token").expect("keychain ref"),
+            TokenStore::Keychain {
+                service: "limnium".to_string(),
+                account: "oauth-token".to_string(),
+            }
+        );
+        for bad in [
+            "ya29.raw-access-token",
+            "env:LIMNIUM_TOKEN",
+            "keychain:missing-account",
+            "file:",
+        ] {
+            let error = validate_source_token_ref(bad).unwrap_err().to_string();
+            assert!(
+                error.contains("file:PATH") || error.contains("keychain:"),
+                "bad ref {bad} rejected with actionable message: {error}"
+            );
+            assert!(!error.contains("raw-access-token"), "{error}");
+        }
+    }
+
+    #[test]
+    fn keychain_token_manager_loads_and_refreshes_through_backend() {
+        use crate::credentials::MemoryKeychain;
+
+        let backend = Arc::new(MemoryKeychain::with_entry(
+            "limnium-source",
+            "token",
+            r#"{"access_token":"kc-access","refresh_token":"kc-refresh","expires_at_ms":0}"#,
+        ));
+        let config = OAuthRefreshConfig {
+            token_ref: "keychain:limnium-source/token".to_string(),
+            token_url: "http://127.0.0.1:9/token".to_string(),
+            client_id: "client".to_string(),
+            client_secret_ref: None,
+            max_attempts: 1,
+            retry_delay_ms: 0,
+            timeout_secs: 1,
+        };
+        let manager = TokenManager::new_with_backend(config, backend.clone()).expect("manager");
+        assert_eq!(manager.access_token().expect("load"), "kc-access");
+        assert!(manager.token_path().is_err(), "not a file reference");
+        let debug = format!("{manager:?}");
+        assert!(!debug.contains("kc-access"), "{debug}");
+        assert!(!debug.contains("kc-refresh"), "{debug}");
+
+        // A missing keychain entry names the reference, never a value.
+        let config = OAuthRefreshConfig {
+            token_ref: "keychain:limnium-source/missing".to_string(),
+            ..manager.config().clone()
+        };
+        let missing = TokenManager::new_with_backend(config, backend).expect("manager");
+        let error = missing.access_token().unwrap_err().to_string();
+        assert!(error.contains("keychain:limnium-source/missing"), "{error}");
     }
 
     #[test]

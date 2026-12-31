@@ -179,6 +179,7 @@
     "cli.cmd.key.about": "Vault encryption keys: recipients, envelopes, rotation, custody",
     "cli.cmd.rewrap.about": "Rotate the vault master key: rewrap the tiny recipient envelopes only (never slab bytes)",
     "cli.cmd.snapshots.about": "List snapshots",
+    "cli.cmd.source.about": "Back up `SaaS` data as vault sources (#219): Google Workspace (Drive/Gmail/Calendar), Microsoft 365 (`OneDrive`/Outlook), and Nextcloud (`WebDAV` with chunked reads)",
     "cli.cmd.versions.about": "Every recorded revision of one path across snapshots",
     "cli.cmd.find.about": "Search filenames, paths, and metadata (and optionally file content) across snapshots and versions (#113). Alias: `search`",
     "cli.cmd.index.about": "Optional persistent local search index: build, inspect, or clear the fast path for `find` and `versions --history` (#255)",

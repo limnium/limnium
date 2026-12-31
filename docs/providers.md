@@ -414,11 +414,16 @@ secret-tool store --label='Limnium credential' service limnium account s3-secret
 cmdkey /generic:limnium:limnium/s3-secret /user:s3-secret /pass:<secret>
 ```
 
-OAuth token files stay `file:PATH` (they are JSON documents with access
-and refresh tokens, rotated atomically on refresh); OAuth client
-secrets, passwords, API keys, SSH/SFTP passwords/keys/passphrases, SMB
-passwords, S3 keys, WebDAV passwords, serve bearer tokens, and alert
-webhook URLs may all use `keychain:SERVICE/ACCOUNT`.
+OAuth token files stay `file:PATH` for destination providers (they are
+JSON documents with access and refresh tokens, rotated atomically on
+refresh); SaaS backup sources (#219) additionally accept
+`keychain:SERVICE/ACCOUNT` token references whose entry holds the same
+JSON document, and require `keychain:SERVICE/ACCOUNT` for Nextcloud
+share-scoped app passwords (see
+[`docs/saas-sources.md`](saas-sources.md)). OAuth client secrets,
+passwords, API keys, SSH/SFTP passwords/keys/passphrases, SMB passwords,
+S3 keys, WebDAV passwords, serve bearer tokens, and alert webhook URLs
+may all use `keychain:SERVICE/ACCOUNT`.
 
 ## S3-compatible transport (#89)
 
@@ -1219,6 +1224,52 @@ Pointing them at local plain-HTTP mock servers gives zero-network tests.
   parity). The app performs no OAuth flow itself — `provider oauth` is a
   CLI helper (the GUI shows the command).
 
+## SaaS backup sources (#219)
+
+Destination providers above push Limnium slabs to object storage. SaaS
+backup sources are the reverse direction: they pull Google Workspace
+(Drive `changes.list` deltas, Gmail messages + labels as `.eml` +
+metadata, Calendar events as `.ics`), Microsoft 365 (Graph delta queries
+for `OneDrive` and Outlook mail as `.eml` + metadata), and Nextcloud
+(`WebDAV` `PROPFIND` + chunked ranged reads, share-scoped app passwords
+from the OS keychain) into a per-source mirror and snapshot it into the
+vault.
+
+```sh
+limnium source add --id work --kind google-workspace \
+  --token-ref keychain:limnium-source/google-token \
+  --client-id <oauth-client-id> \
+  --client-secret-ref keychain:limnium-source/google-secret
+limnium source sync --id work
+limnium source status --id work
+limnium source list
+limnium source remove --id work
+```
+
+- Configuration lives in `<vault>/sources.json` (credential references
+  only; `deny_unknown_fields` refuses raw `access_token` fields).
+- State lives in `<vault>/sources/<id>/`: `state.json` (resumable
+  cursors + item map + tombstones), `tombstones.json`, and `mirror/`
+  (the snapshot source tree). Each sync takes a snapshot tagged
+  `source:<id>`.
+- Resumable cursors per service: Drive `startPageToken`, Gmail
+  `historyId`, Calendar `nextSyncToken`, Graph delta links, Nextcloud
+  ETag/size fingerprints. A cursor advances only after its delta was
+  materialized; failed runs replay the same delta.
+- Remote deletions remove the mirror file and record a tombstone; older
+  snapshots keep restoring the deleted bytes.
+- Rate-limit/quota handling: HTTP 429 and quota 403 responses
+  (`rateLimitExceeded`, `TooManyRequests`, ...) back off with
+  `Retry-After` (clamped by `max_retry_after_ms`) or exponential backoff
+  within `max_attempts`.
+- Stored formats are open: `.eml` + JSON metadata (Gmail, Outlook),
+  `.ics` + JSON metadata (Calendar), Office exports (`.docx`/`.xlsx`/
+  `.pptx`) for Google native documents, original OneDrive/Nextcloud
+  files, and raw JSON metadata sidecars. No telemetry.
+
+Full configuration, layouts, credential references, and mock-server test
+coverage are documented in [`docs/saas-sources.md`](saas-sources.md).
+
 ## SFTP provider (#105)
 
 An SFTP server (OpenSSH `internal-sftp`, NAS, self-hosted host) can be a
@@ -1679,5 +1730,7 @@ limnium provider setup --id nas \
 The provider layer (`SlabProvider` / provider router + `ProviderTransport`
 enum) remains the extension point, and `cloud_sync` operates on the
 router's list/write/head interface. **Implemented and tested**: WebDAV,
-Dropbox, Google Drive, OneDrive, SFTP/SSH, and SMB2/3.
+Dropbox, Google Drive, OneDrive, SFTP/SSH, and SMB2/3. SaaS backup
+*sources* (#219) — Google Workspace, Microsoft 365, and Nextcloud — are
+implemented separately in [`docs/saas-sources.md`](saas-sources.md).
 
