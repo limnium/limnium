@@ -1147,6 +1147,55 @@ enum KeyAction {
     Unbind,
     /// Report key custody (software or hardware) and exportability.
     Status,
+    /// Rotate the bound external/hardware custody key to a new backend
+    /// version (#293) and rewrap `vault.key` to the new public key.
+    RotateCustody,
+    /// Show or set the custody policy: require external custody for
+    /// vault unlock and/or manifest signing (#293).
+    Policy {
+        #[command(subcommand)]
+        action: KeyPolicyAction,
+    },
+    /// Bind, show, or remove an external ML-DSA-87 signing key held by
+    /// a KMS (#293). The private key never enters Limnium; verification
+    /// works offline against the pinned public key.
+    Signer {
+        #[command(subcommand)]
+        action: KeySignerAction,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum KeyPolicyAction {
+    /// Show the active custody policy.
+    Show,
+    /// Set the custody policy flags.
+    Set {
+        /// Require external/hardware key custody for vault unlock and
+        /// rotation; software identities are refused.
+        #[arg(long)]
+        require_external: bool,
+        /// Require the bound external KMS signing key for manifests;
+        /// file-based signing keys and unsigned snapshots are refused.
+        #[arg(long = "require-external-signing")]
+        require_external_signing: bool,
+    },
+    /// Clear the custody policy (allow software custody again).
+    Clear,
+}
+
+#[derive(Clone, Subcommand)]
+enum KeySignerAction {
+    /// Show the bound external signer descriptor (public data only).
+    Show,
+    /// Bind (creating if absent) an ML-DSA-87 signing key in the KMS.
+    Bind {
+        /// External KMS provider.
+        #[arg(long = "to", value_enum)]
+        to: CustodyProviderArg,
+    },
+    /// Remove the external signer binding (pinned public key remains).
+    Unbind,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -1157,14 +1206,36 @@ enum CustodyProviderArg {
     Cng,
     /// Linux TPM 2.0 ECC P-256 key over /dev/tpmrm0.
     Tpm,
+    /// PKCS#11 HSM token (e.g. SoftHSM in tests).
+    Pkcs11,
+    /// KMIP 2.x key server.
+    Kmip,
+    /// AWS KMS (`ECC_NIST_P256` key agreement).
+    AwsKms,
+    /// Azure Key Vault EC key.
+    AzureKv,
+    /// Azure Key Vault Managed HSM (`EC-HSM`).
+    AzureHsm,
+    /// Google Cloud KMS EC P-256 key.
+    GcpKms,
+    /// HashiCorp Vault Transit ECDH key.
+    VaultTransit,
 }
 
 impl CustodyProviderArg {
     fn into_provider(self) -> limnium_core::keycustody::HardwareProvider {
+        use limnium_core::keycustody::HardwareProvider as P;
         match self {
-            Self::Enclave => limnium_core::keycustody::HardwareProvider::Enclave,
-            Self::Cng => limnium_core::keycustody::HardwareProvider::Cng,
-            Self::Tpm => limnium_core::keycustody::HardwareProvider::Tpm,
+            Self::Enclave => P::Enclave,
+            Self::Cng => P::Cng,
+            Self::Tpm => P::Tpm,
+            Self::Pkcs11 => P::Pkcs11,
+            Self::Kmip => P::Kmip,
+            Self::AwsKms => P::AwsKms,
+            Self::AzureKv => P::AzureKv,
+            Self::AzureHsm => P::AzureHsm,
+            Self::GcpKms => P::GcpKms,
+            Self::VaultTransit => P::VaultTransit,
         }
     }
 }
@@ -5393,24 +5464,52 @@ fn backup_cmd(
         || limnium_core::VaultConfig::load_or_default(vault_dir)?
             .signing
             .mldsa;
-    let signing = match signing_key.map(SigningIdentity::load).transpose()? {
-        Some(identity) => {
-            limnium_core::vaultkeys::validate_signing_profile(&identity, mldsa_enabled)?;
-            Some(identity)
-        }
-        None if mldsa_enabled => {
+    let store = VaultKeyStore::new(vault_dir);
+    let custody_policy = store.custody_policy()?;
+    let external_signer = store.external_signer()?;
+    let use_external_signer = custody_policy.require_external_signing
+        || (signing_key.is_none() && external_signer.is_some());
+    let signing = if use_external_signer {
+        if signing_key.is_some() {
             return Err(limnium_core::VaultError::Corrupt(
-                "the ML-DSA manifest profile (`--ml-dsa` / `signing.mldsa = true`) requires \
-                 --signing-key with an ML-DSA-65 PEM (`limnium key generate-signing --ml-dsa`)"
+                "custody policy requires external signing; file-based --signing-key is refused \
+                 (the external KMS holds the signing key)"
                     .to_string(),
             ));
         }
-        None => None,
+        None
+    } else {
+        match signing_key.map(SigningIdentity::load).transpose()? {
+            Some(identity) => {
+                limnium_core::vaultkeys::validate_signing_profile(&identity, mldsa_enabled)?;
+                Some(identity)
+            }
+            None if mldsa_enabled => {
+                return Err(limnium_core::VaultError::Corrupt(
+                    "the ML-DSA manifest profile (`--ml-dsa` / `signing.mldsa = true`) requires \
+                     --signing-key with an ML-DSA-65 PEM (`limnium key generate-signing --ml-dsa`)"
+                        .to_string(),
+                ));
+            }
+            None => None,
+        }
+    };
+    let external_signing = if use_external_signer {
+        Some(external_signer.ok_or_else(|| {
+            limnium_core::VaultError::Corrupt(
+                "custody policy requires external signing, but no external signer is bound; \
+                 run `limnium keys signer bind --to <provider>`"
+                    .to_string(),
+            )
+        })?)
+    } else {
+        None
     };
     let opts = SnapshotOptions {
         avg_chunk_size: chunk_kb.map(|kb| kb * 1_024),
         profile,
         signing,
+        external_signing,
         exclusions,
         snapshot_policy,
         windows_vss,
@@ -8925,8 +9024,32 @@ fn unlock_vault(
     vault: &mut Vault,
     identity: Option<&Path>,
 ) -> Result<(), limnium_core::VaultError> {
+    let policy = VaultKeyStore::new(vault.dir()).custody_policy()?;
     if vault.has_hardware_custody()? {
-        return vault.unlock_with_custody();
+        return match vault.unlock_with_custody() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if policy.require_external {
+                    return Err(error);
+                }
+                // Mixed software + external custody vault: fall back to
+                // a software recipient identity when the external
+                // backend is unavailable.
+                if let Some(path) = identity {
+                    if vault.unlock_with_identity_path(path).is_ok() {
+                        return Ok(());
+                    }
+                }
+                Err(error)
+            }
+        };
+    }
+    if policy.require_external {
+        return Err(limnium_core::VaultError::Corrupt(
+            "custody policy requires external key custody, but the vault is not bound to an \
+             external/hardware key; run `limnium keys bind --to <provider>`"
+                .to_string(),
+        ));
     }
     match identity {
         Some(path) => vault.unlock_with_identity_path(path),
@@ -8944,8 +9067,30 @@ fn metadata_key_for_identity(
         return Ok(None);
     }
     let store = VaultKeyStore::new(vault_dir);
+    let policy = store.custody_policy()?;
     if store.custody_state()?.is_some() {
-        return Ok(Some(store.derive_metadata_key_with_custody()?));
+        return match store.derive_metadata_key_with_custody() {
+            Ok(key) => Ok(Some(key)),
+            Err(error) => {
+                if policy.require_external {
+                    return Err(error);
+                }
+                if let Some(path) = identity {
+                    if let Ok(identity) = RecipientIdentity::load(path) {
+                        if let Ok(key) = store.derive_metadata_key(&identity) {
+                            return Ok(Some(key));
+                        }
+                    }
+                }
+                Err(error)
+            }
+        };
+    }
+    if policy.require_external {
+        return Err(limnium_core::VaultError::Corrupt(
+            "custody policy requires external key custody; software identities are refused"
+                .to_string(),
+        ));
     }
     match identity {
         Some(path) => {
@@ -9186,6 +9331,61 @@ fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdR
         KeyAction::Status => {
             ensure_vault_dir(vault_dir)?;
             to_json(VaultKeyStore::new(vault_dir).custody_status()?)
+        }
+        KeyAction::RotateCustody => {
+            ensure_vault_dir(vault_dir)?;
+            to_json(VaultKeyStore::new(vault_dir).rotate_custody_key(limnium_core::now_ms())?)
+        }
+        KeyAction::Policy { action } => {
+            ensure_vault_dir(vault_dir)?;
+            let store = VaultKeyStore::new(vault_dir);
+            match action {
+                KeyPolicyAction::Show => {
+                    let policy = store.custody_policy()?;
+                    to_json(serde_json::json!({
+                        "require_external": policy.require_external,
+                        "require_external_signing": policy.require_external_signing,
+                    }))
+                }
+                KeyPolicyAction::Set {
+                    require_external,
+                    require_external_signing,
+                } => {
+                    if !require_external && !require_external_signing {
+                        return Err(limnium_core::VaultError::Corrupt(
+                            "pass --require-external and/or --require-external-signing (use `limnium keys policy clear` to reset)"
+                                .to_string(),
+                        ));
+                    }
+                    let policy = limnium_core::vaultkeys::CustodyPolicy {
+                        require_external,
+                        require_external_signing,
+                    };
+                    to_json(store.set_custody_policy(policy, limnium_core::now_ms())?)
+                }
+                KeyPolicyAction::Clear => to_json(store.set_custody_policy(
+                    limnium_core::vaultkeys::CustodyPolicy::default(),
+                    limnium_core::now_ms(),
+                )?),
+            }
+        }
+        KeyAction::Signer { action } => {
+            ensure_vault_dir(vault_dir)?;
+            let store = VaultKeyStore::new(vault_dir);
+            match action {
+                KeySignerAction::Show => to_json(serde_json::json!({
+                    "signer": store.external_signer()?,
+                })),
+                KeySignerAction::Bind { to } => {
+                    let report =
+                        store.bind_external_signer(to.into_provider(), limnium_core::now_ms())?;
+                    to_json(report)
+                }
+                KeySignerAction::Unbind => {
+                    let removed = store.unbind_external_signer(limnium_core::now_ms())?;
+                    to_json(serde_json::json!({ "removed": removed }))
+                }
+            }
         }
     }
 }

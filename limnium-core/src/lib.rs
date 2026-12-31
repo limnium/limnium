@@ -35,6 +35,7 @@ pub mod embedding;
 pub mod erase;
 pub mod error;
 pub mod exclusions;
+pub mod externalkeys;
 pub mod fidelity;
 pub mod gcs;
 pub mod gdrive;

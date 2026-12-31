@@ -88,30 +88,88 @@ pub const P256_PUBLIC_KEY_LEN: usize = 65;
 /// Length of a P-256 ECDH shared secret / X25519 scalar / public key.
 pub const SHARED_SECRET_LEN: usize = 32;
 
-/// Hardware key custody provider.
+/// Key custody provider: a local platform key store or an external
+/// key service (#204, #293).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum HardwareProvider {
     /// macOS Secure Enclave P-256 key.
+    #[serde(rename = "enclave")]
     Enclave,
     /// Windows CNG persisted key in the platform TPM provider.
+    #[serde(rename = "cng")]
     Cng,
     /// Linux TPM 2.0 ECC P-256 key.
+    #[serde(rename = "tpm")]
     Tpm,
+    /// PKCS#11 HSM token (`C_CreateObject` / `C_DeriveKey`).
+    #[serde(rename = "pkcs11")]
+    Pkcs11,
+    /// KMIP 2.x key server (`CreateKey` / `DeriveKey`).
+    #[serde(rename = "kmip")]
+    Kmip,
+    /// AWS KMS (`ECC_NIST_P256` key, `DeriveSharedSecret`).
+    #[serde(rename = "aws-kms")]
+    AwsKms,
+    /// Azure Key Vault EC key.
+    #[serde(rename = "azure-kv")]
+    AzureKv,
+    /// Azure Key Vault Managed HSM EC-HSM key.
+    #[serde(rename = "azure-hsm")]
+    AzureHsm,
+    /// Google Cloud KMS EC P-256 key.
+    #[serde(rename = "gcp-kms")]
+    GcpKms,
+    /// HashiCorp Vault Transit ECDH key.
+    #[serde(rename = "vault-transit")]
+    VaultTransit,
 }
 
 impl HardwareProvider {
-    /// Every provider defined by #204, in documentation order.
+    /// Every local provider defined by #204, in documentation order.
     pub const ALL: [Self; 3] = [Self::Enclave, Self::Cng, Self::Tpm];
 
-    /// CLI / metadata name (`enclave`, `cng`, `tpm`).
+    /// Every external key service provider (#293), in documentation
+    /// order.
+    pub const EXTERNAL: [Self; 7] = [
+        Self::Pkcs11,
+        Self::Kmip,
+        Self::AwsKms,
+        Self::AzureKv,
+        Self::AzureHsm,
+        Self::GcpKms,
+        Self::VaultTransit,
+    ];
+
+    /// CLI / metadata name (`enclave`, `cng`, `tpm`, `pkcs11`, ...).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Enclave => "enclave",
             Self::Cng => "cng",
             Self::Tpm => "tpm",
+            Self::Pkcs11 => "pkcs11",
+            Self::Kmip => "kmip",
+            Self::AwsKms => "aws-kms",
+            Self::AzureKv => "azure-kv",
+            Self::AzureHsm => "azure-hsm",
+            Self::GcpKms => "gcp-kms",
+            Self::VaultTransit => "vault-transit",
         }
+    }
+
+    /// Whether this is an external key service backend (#293).
+    #[must_use]
+    pub const fn is_external(self) -> bool {
+        matches!(
+            self,
+            Self::Pkcs11
+                | Self::Kmip
+                | Self::AwsKms
+                | Self::AzureKv
+                | Self::AzureHsm
+                | Self::GcpKms
+                | Self::VaultTransit
+        )
     }
 
     /// Parse a provider name.
@@ -120,12 +178,20 @@ impl HardwareProvider {
     ///
     /// Returns [`CustodyError::Unsupported`] for unknown names.
     pub fn parse(value: &str) -> Result<Self, CustodyError> {
-        match value.trim().to_ascii_lowercase().as_str() {
+        match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
             "enclave" => Ok(Self::Enclave),
             "cng" => Ok(Self::Cng),
             "tpm" => Ok(Self::Tpm),
+            "pkcs11" | "p11" | "softhsm" => Ok(Self::Pkcs11),
+            "kmip" => Ok(Self::Kmip),
+            "aws-kms" | "aws" | "kms" => Ok(Self::AwsKms),
+            "azure-kv" | "azure-key-vault" | "azure" => Ok(Self::AzureKv),
+            "azure-hsm" | "managed-hsm" => Ok(Self::AzureHsm),
+            "gcp-kms" | "gcp" => Ok(Self::GcpKms),
+            "vault-transit" | "vault" | "transit" => Ok(Self::VaultTransit),
             other => Err(CustodyError::Unsupported(format!(
-                "unknown hardware custody provider `{other}` (expected enclave, cng, or tpm)"
+                "unknown key custody provider `{other}` (expected enclave, cng, tpm, pkcs11, kmip, \
+                 aws-kms, azure-kv, azure-hsm, gcp-kms, or vault-transit)"
             ))),
         }
     }
@@ -138,16 +204,24 @@ impl HardwareProvider {
             Self::Enclave => cfg!(target_os = "macos"),
             Self::Cng => cfg!(windows),
             Self::Tpm => cfg!(target_os = "linux"),
+            _ => true,
         }
     }
 
-    /// Providers compiled into this build for the current platform.
+    /// Local providers compiled into this build for the current platform.
     #[must_use]
     pub fn platform_providers() -> Vec<Self> {
         Self::ALL
             .into_iter()
             .filter(|provider| provider.supported_here())
             .collect()
+    }
+
+    /// Every provider supported in this build: local platform stores
+    /// plus the external key services.
+    #[must_use]
+    pub fn all_providers() -> Vec<Self> {
+        Self::ALL.into_iter().chain(Self::EXTERNAL).collect()
     }
 }
 
@@ -254,6 +328,23 @@ pub trait HardwareKeyBackend: Send + Sync {
     ///
     /// [`CustodyError::Backend`] when the key store refuses deletion.
     fn delete_key(&self, key: &HardwareKey) -> Result<(), CustodyError>;
+
+    /// Rotate the custody key to a new version (#293): external KMS
+    /// backends create a new key version (new private key material,
+    /// same logical reference) and return its public key. Local hardware
+    /// backends keep the default unsupported error.
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::Unsupported`] when rotation is not supported, or
+    /// [`CustodyError::Backend`] for a backend failure.
+    fn rotate_key(&self, key: &HardwareKey) -> Result<HardwareKey, CustodyError> {
+        let _ = key;
+        Err(CustodyError::Unsupported(format!(
+            "{} custody backend does not support key rotation",
+            self.provider().as_str()
+        )))
+    }
 }
 
 /// Resolve the platform backend for `provider`.
@@ -266,6 +357,9 @@ pub trait HardwareKeyBackend: Send + Sync {
 pub fn system_backend(
     provider: HardwareProvider,
 ) -> Result<Box<dyn HardwareKeyBackend>, CustodyError> {
+    if provider.is_external() {
+        return crate::externalkeys::backend_for(provider);
+    }
     #[cfg(target_os = "macos")]
     if provider == HardwareProvider::Enclave {
         return Ok(Box::new(macos::EnclaveBackend::new()?));
@@ -515,6 +609,20 @@ pub fn create_binding(
 ) -> Result<CustodyBinding, CustodyError> {
     backend.check_available()?;
     let key = backend.create_key(label)?;
+    create_binding_from_key(backend, key)
+}
+
+/// Derive a fresh binding to an existing custody key (used by external
+/// key rotation, #293): generate a bind-time ephemeral P-256 key, run
+/// ECDH against `key.public_key`, and derive the X25519 recipient.
+///
+/// # Errors
+///
+/// Propagates P-256 validation and CSPRNG failures.
+pub fn create_binding_from_key(
+    backend: &dyn HardwareKeyBackend,
+    key: HardwareKey,
+) -> Result<CustodyBinding, CustodyError> {
     validate_p256_public_key(&key.public_key)?;
     if key.reference.trim().is_empty() {
         return Err(CustodyError::Backend(
@@ -541,6 +649,18 @@ pub fn create_binding(
         ephemeral_public_key,
         x25519_recipient,
     })
+}
+
+/// Generate a fresh P-256 key pair for an external KMS mock backend:
+/// returns `(private_scalar_bytes, uncompressed_sec1_public_key)`.
+///
+/// # Errors
+///
+/// Propagates CSPRNG failures.
+pub fn generate_p256_keypair() -> Result<(Vec<u8>, Vec<u8>), CustodyError> {
+    let secret = random_p256_secret()?;
+    let public = secret.public_key().to_sec1_bytes().to_vec();
+    Ok((secret.to_bytes().to_vec(), public))
 }
 
 /// An [`ExternalKeyHandle`] backed by a hardware custody binding: the

@@ -485,3 +485,44 @@ encrypted `vault.idx`/`vault.wal` sections and per-generation keyring
 support (`limnifs/limnifs#369`). Product key model, rotation, envelope
 storage, sealed metadata, and manifest signing are wired and tested now
 so the engine work can slot in without redesign.
+
+## External-key custody: HSM, KMS and Vault Transit (#293)
+
+Enterprise and sovereign deployments keep the vault's custodial key in
+their own HSM/KMS boundary. `limnium_core::externalkeys` implements the
+engine `ExternalKeyHandle` / `ExternalKeyRecipient` seam for PKCS#11,
+KMIP 2.x, AWS KMS, Azure Key Vault / Managed HSM, GCP KMS, and Vault
+Transit: the backend creates a P-256 key, exports only its public point,
+and answers ECDH; `HKDF-SHA256` derives the X25519 recipient scalar
+exactly like local hardware custody, so the external recipient is a
+version-3 `vault.key` record carrying a non-secret key reference and
+mixes with software recipients in one envelope.
+
+- **Commands:** `limnium keys bind --to <pkcs11|kmip|aws-kms|azure-kv|azure-hsm|gcp-kms|vault-transit>`,
+  `keys unbind`, `keys status`, `keys rotate-custody` (new backend key
+  version, fresh recipient, master key preserved), `keys policy
+  set --require-external [--require-external-signing]`, and `keys
+  signer bind|show|unbind` for external ML-DSA-87 manifest signing.
+- **Credentials:** resolved from a credential reference
+  (`LIMNIUM_KMS_CREDENTIAL_REF=env:NAME|file:PATH|keychain:SERVICE/ACCOUNT`)
+  through the existing credential abstraction; raw secrets in flags or
+  config are refused and resolved values never appear in errors, JSON,
+  or vault state. `LIMNIUM_KMS_KEY_PREFIX` namespaces keys per tenant.
+- **Mock backend:** `LIMNIUM_KMS_MOCK_DIR` enables the in-process mock
+  KMS (`MockKmsBackend`) implementing each provider's API model
+  (`api_spec`) with persistent server-side private keys, rotation by
+  version, deletion, call log (references/versions only) and failure
+  injection (`LIMNIUM_KMS_FAIL=unavailable|denied|timeout`).
+- **Policy:** `--require-external` makes unlock/rotation fail closed
+  unless the external custody key is used (no software fallback, unbind
+  refused); `--require-external-signing` refuses file-based signing keys
+  and unsigned snapshots. Mixed software + KMS vaults fall back to a
+  software identity only when the policy is not set.
+- **External signing:** the KMS holds an ML-DSA-87 key; manifests are
+  signed through `ExternalKeyHandle` into a version-3 `.limsig` sidecar
+  with the key reference. Only the public key is pinned in
+  `keys/signers.json`; verification works offline without the backend.
+- **Recovery:** threshold shares and the recovery kit remain independent
+  of the KMS (see `docs/deployment/external-key-custody.md` for the
+  ceremony, escrow, break-glass and rotation runbook).
+

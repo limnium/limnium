@@ -1174,8 +1174,31 @@ pub fn load_master_key(vault_dir: &Path, identity: Option<&Path>) -> Result<Opti
         return Ok(None);
     }
     let store = VaultKeyStore::new(vault_dir);
+    let policy = store.custody_policy()?;
     if store.custody_state()?.is_some() {
-        return Ok(Some(store.load_vault_key_with_custody()?));
+        return match store.load_vault_key_with_custody() {
+            Ok(key) => Ok(Some(key)),
+            Err(error) => {
+                if policy.require_external {
+                    return Err(error);
+                }
+                if let Some(path) = identity {
+                    if let Ok(identity) = RecipientIdentity::load(path) {
+                        if let Ok(key) = store.load_vault_key(&identity) {
+                            return Ok(Some(key));
+                        }
+                    }
+                }
+                Err(error)
+            }
+        };
+    }
+    if policy.require_external {
+        return Err(VaultError::Corrupt(
+            "custody policy requires external key custody, but the vault is not bound to an \
+             external/hardware key; run `limnium keys bind --to <provider>`"
+                .to_string(),
+        ));
     }
     let identity_path = identity.ok_or_else(|| {
         VaultError::Corrupt(
