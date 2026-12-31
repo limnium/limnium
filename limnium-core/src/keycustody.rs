@@ -119,7 +119,7 @@ pub enum HardwareProvider {
     /// Google Cloud KMS EC P-256 key.
     #[serde(rename = "gcp-kms")]
     GcpKms,
-    /// HashiCorp Vault Transit ECDH key.
+    /// `HashiCorp` Vault Transit ECDH key.
     #[serde(rename = "vault-transit")]
     VaultTransit,
 }

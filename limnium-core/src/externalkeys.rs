@@ -409,8 +409,8 @@ fn generate_mock_key() -> Result<(Vec<u8>, Vec<u8>), CustodyError> {
     crate::keycustody::generate_p256_keypair()
 }
 
-fn version_blob(version: u32) -> Option<Vec<u8>> {
-    Some(version.to_le_bytes().to_vec())
+fn version_blob(version: u32) -> Vec<u8> {
+    version.to_le_bytes().to_vec()
 }
 
 fn blob_version(key: &HardwareKey) -> Option<u32> {
@@ -487,7 +487,7 @@ impl MockKmsBackend {
         self.fail.as_deref().or(store.fail.as_deref())
     }
 
-    fn record(&self, store: &mut MockStore, operation: &str, reference: &str, version: u32) {
+    fn record(store: &mut MockStore, operation: &str, reference: &str, version: u32) {
         store.calls.push(MockCall {
             operation: operation.to_string(),
             reference: reference.to_string(),
@@ -504,7 +504,7 @@ impl MockKmsBackend {
         let mut store = load_mock_store(&self.dir, self.provider)?;
         check_failure(self.provider, self.failure_mode(&store))?;
         let (value, reference, version) = mutate(&mut store)?;
-        self.record(&mut store, operation, &reference, version);
+        Self::record(&mut store, operation, &reference, version);
         save_mock_store(&self.dir, self.provider, &store)?;
         Ok(value)
     }
@@ -548,7 +548,7 @@ impl HardwareKeyBackend for MockKmsBackend {
                 HardwareKey {
                     reference: reference.clone(),
                     public_key: public,
-                    key_blob: version_blob(1),
+                    key_blob: Some(version_blob(1)),
                 },
                 reference_out.clone(),
                 1,
@@ -640,7 +640,7 @@ impl HardwareKeyBackend for MockKmsBackend {
                 HardwareKey {
                     reference: reference.clone(),
                     public_key: public.clone(),
-                    key_blob: version_blob(version),
+                    key_blob: Some(version_blob(version)),
                 },
                 reference_out.clone(),
                 version,

@@ -1421,7 +1421,7 @@ pub struct KeyState {
 }
 
 /// Custody policy (#293): fail-closed requirements for external custody.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CustodyPolicy {
     /// Vault unlock/rotate must use an external/hardware custody key
     /// (software identities are refused, including as fallback).
@@ -3368,7 +3368,7 @@ impl VaultKeyStore {
         state.custody_policy = if policy.is_empty() {
             None
         } else {
-            Some(policy.clone())
+            Some(policy)
         };
         state.updated_ms = now_ms;
         let bytes_written = self.write_state(&state)?;
@@ -3524,7 +3524,7 @@ impl VaultKeyStore {
             metadata_sealed: state.metadata_sealed,
             per_drop_keys: state.per_drop_keys,
             custody: Some(CustodyState::from_binding(&binding, now_ms)),
-            custody_policy: state.custody_policy.clone(),
+            custody_policy: state.custody_policy,
             external_signer: state.external_signer.clone(),
         };
         let state_len = self.write_state(&new_state)?;
