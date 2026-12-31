@@ -1,3 +1,5 @@
+#![allow(clippy::assert_is_empty)]
+
 //! DSPM classification and DLP integration (#299): sealed index fail-closed
 //! behavior, redaction guarantees, deterministic reports, search filters
 //! and policy, portal/share download enforcement, export blocking, and
@@ -123,8 +125,8 @@ fn scan(fixture: &mut Fixture, now_ms: u64) -> limnium_core::classify::ScanRepor
 fn scan_seals_index_and_report_is_reproducible_and_secret_free() {
     let mut fixture = build_fixture("seal", None);
     let first = scan(&mut fixture, BASE_MS);
-    assert_eq!(first.encrypted, true);
-    assert_eq!(first.index_encrypted, true);
+    assert!(first.encrypted);
+    assert!(first.index_encrypted);
     assert!(first.findings >= 5, "{first:?}");
     let categories = &first.counts_by_category;
     assert_eq!(categories.get("pii").copied(), Some(3)); // email, phone, ssn
@@ -134,8 +136,11 @@ fn scan_seals_index_and_report_is_reproducible_and_secret_free() {
         .iter()
         .map(|row| row.path.as_str())
         .collect();
-    assert!(paths.iter().all(|path| *path != "docs/clean.txt"), "{paths:?}");
-    assert!(paths.iter().any(|path| *path == "docs/contacts.txt"));
+    assert!(
+        paths.iter().all(|path| *path != "docs/clean.txt"),
+        "{paths:?}"
+    );
+    assert!(paths.contains(&"docs/contacts.txt"));
 
     // Index is encrypted at rest: no plaintext paths, rules, categories,
     // or matched values.
@@ -193,8 +198,14 @@ fn scan_seals_index_and_report_is_reproducible_and_secret_free() {
     tampered[last] = if tampered[last] == b'0' { b'1' } else { b'0' };
     fs::write(&index_path, &tampered).expect("write tampered");
     let error = load_index(&fixture.vault_dir).expect_err("tampered index must fail");
-    assert!(error.to_string().contains("authentication failed"), "{error}");
-    assert_eq!(status(&fixture.vault_dir).state, ClassifyIndexState::Unreadable);
+    assert!(
+        error.to_string().contains("authentication failed"),
+        "{error}"
+    );
+    assert_eq!(
+        status(&fixture.vault_dir).state,
+        ClassifyIndexState::Unreadable
+    );
 
     // A missing key fails closed too.
     fs::write(&index_path, &raw).expect("restore index");
@@ -320,18 +331,31 @@ fn portal_share_downloads_and_export_enforce_classification_policy() {
     // Redact: text preview and downloads are redacted deterministically.
     fs::write(
         vault_dir.join("policy.json"),
-        serde_json::to_string_pretty(&classification_policy("redact", "allow"))
-            .expect("policy"),
+        serde_json::to_string_pretty(&classification_policy("redact", "allow")).expect("policy"),
     )
     .expect("write policy");
-    let response = handle_api("/ui/api/text", &file_query, "share:test", &vault_dir, None, None);
+    let response = handle_api(
+        "/ui/api/text",
+        &file_query,
+        "share:test",
+        &vault_dir,
+        None,
+        None,
+    );
     assert_eq!(response.status, 200);
     let body = String::from_utf8_lossy(&response.body).into_owned();
     assert!(body.contains("[REDACTED:email]"), "{body}");
     assert!(body.contains("[REDACTED:ssn]"), "{body}");
     assert!(!body.contains("alice@example.com"), "{body}");
     assert!(!body.contains("123-45-6789"), "{body}");
-    let response = handle_api("/ui/api/file", &file_query, "share:test", &vault_dir, None, None);
+    let response = handle_api(
+        "/ui/api/file",
+        &file_query,
+        "share:test",
+        &vault_dir,
+        None,
+        None,
+    );
     assert_eq!(response.status, 200);
     let body = String::from_utf8_lossy(&response.body).into_owned();
     assert!(body.contains("[REDACTED:email]"), "{body}");
@@ -357,7 +381,10 @@ fn portal_share_downloads_and_export_enforce_classification_policy() {
     let error = airgap::export(&export_vault, &media, &options)
         .expect_err("export must be blocked by classification policy");
     assert!(matches!(error, VaultError::PolicyRefused(_)), "{error}");
-    assert!(error.to_string().contains("classification policy"), "{error}");
+    assert!(
+        error.to_string().contains("classification policy"),
+        "{error}"
+    );
     assert!(!error.to_string().contains("alice@example.com"));
     // No export set was written.
     let sets = airgap::list_sets(&media).expect("list sets");
@@ -404,7 +431,10 @@ fn search_classification_filter_and_policy_redaction() {
         .expect("classified search");
     assert_eq!(report.returned, 1, "{report:?}");
     assert_eq!(report.classification_filter, vec!["pii".to_string()]);
-    assert!(report.hits[0].classification.iter().any(|tag| tag == "email"));
+    assert!(report.hits[0]
+        .classification
+        .iter()
+        .any(|tag| tag == "email"));
     assert!(report.hits[0].classification.iter().any(|tag| tag == "pii"));
 
     let financial = SearchQuery {
@@ -413,7 +443,13 @@ fn search_classification_filter_and_policy_redaction() {
         ..SearchQuery::default()
     };
     assert_eq!(
-        fixture.vault.as_mut().expect("vault").search(&financial).expect("filtered").returned,
+        fixture
+            .vault
+            .as_mut()
+            .expect("vault")
+            .search(&financial)
+            .expect("filtered")
+            .returned,
         0
     );
 
@@ -432,7 +468,12 @@ fn search_classification_filter_and_policy_redaction() {
         content: true,
         ..SearchQuery::default()
     };
-    let report = fixture.vault.as_mut().expect("vault").search(&content).expect("redacted search");
+    let report = fixture
+        .vault
+        .as_mut()
+        .expect("vault")
+        .search(&content)
+        .expect("redacted search");
     assert_eq!(report.returned, 1, "{report:?}");
     let snippet = report.hits[0].snippet.as_deref().unwrap_or("");
     assert!(snippet.contains("[REDACTED:email]"), "{snippet}");
@@ -449,7 +490,12 @@ fn search_classification_filter_and_policy_redaction() {
         .expect("policy"),
     )
     .expect("write policy");
-    let report = fixture.vault.as_mut().expect("vault").search(&content).expect("blocked search");
+    let report = fixture
+        .vault
+        .as_mut()
+        .expect("vault")
+        .search(&content)
+        .expect("blocked search");
     assert_eq!(report.returned, 0, "{report:?}");
     assert!(report.classification_blocked >= 1);
 
@@ -511,7 +557,15 @@ fn scanning_new_snapshot_reports_newly_exposed_and_growth() {
     assert_eq!(report.history.len(), 2);
     assert_eq!(report.growth.previous_findings, first_findings);
     assert!(report.growth.delta_findings > 0);
-    assert!(report.growth.delta_by_category.get("pii").copied().unwrap_or(0) >= 1);
+    assert!(
+        report
+            .growth
+            .delta_by_category
+            .get("pii")
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    );
     assert!(report
         .newly_exposed
         .iter()

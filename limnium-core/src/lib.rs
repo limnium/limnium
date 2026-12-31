@@ -154,8 +154,8 @@ pub use classify::{
     PathSummary, PolicyView as ClassificationPolicyView, RedactedText, RuleHit,
     ScanOptions as ClassifyScanOptions, ScanReport as ClassifyScanReport,
     ScanSummary as ClassificationScanSummary, CLASSIFICATION_INDEX_KIND,
-    CLASSIFICATION_INDEX_VERSION, CLASSIFICATION_REPORT_SCHEMA, CLASSIFY_CONFIG_FILE,
-    CLASSIFY_DIR, CLASSIFY_INDEX_FILE,
+    CLASSIFICATION_INDEX_VERSION, CLASSIFICATION_REPORT_SCHEMA, CLASSIFY_CONFIG_FILE, CLASSIFY_DIR,
+    CLASSIFY_INDEX_FILE,
 };
 pub use coldbudget::ColdRestoreBudgetRow;
 pub use compact::{

@@ -4241,9 +4241,7 @@ fn run_cli() -> ExitCode {
                     ..
                 }
                 | Cmd::Classify {
-                    action:
-                        ClassifyAction::Redact { .. }
-                        | ClassifyAction::Report { out: Some(_) },
+                    action: ClassifyAction::Redact { .. } | ClassifyAction::Report { out: Some(_) },
                 }
                 | Cmd::Restore { from: Some(_), .. }
         )
@@ -4603,6 +4601,7 @@ fn semantic_cmd(vault: &mut limnium_core::Vault, action: SemanticAction) -> CmdR
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_scan_options(
     source: &[String],
     seqs: &[u64],
@@ -4633,11 +4632,7 @@ fn classify_scan_options(
     })
 }
 
-fn classify_cmd(
-    vault_dir: &Path,
-    identity: Option<&Path>,
-    action: ClassifyAction,
-) -> CmdResult {
+fn classify_cmd(vault_dir: &Path, identity: Option<&Path>, action: ClassifyAction) -> CmdResult {
     match action {
         ClassifyAction::Scan {
             source,
@@ -5114,12 +5109,7 @@ fn print_classify_scan(value: &serde_json::Value) {
             println!("  unexpected paths: {} finding(s)", unexpected.len());
         }
     }
-    for row in value["inventory"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(20)
-    {
+    for row in value["inventory"].as_array().into_iter().flatten().take(20) {
         println!(
             "  {} · {} · {} · ×{} · {}",
             row["path"].as_str().unwrap_or("?"),
@@ -5178,12 +5168,7 @@ fn print_classify_report(value: &serde_json::Value) {
             println!("  {key}: {count}");
         }
     }
-    for row in value["inventory"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(20)
-    {
+    for row in value["inventory"].as_array().into_iter().flatten().take(20) {
         println!(
             "  {} · {} · {} · ×{} · {}",
             row["path"].as_str().unwrap_or("?"),

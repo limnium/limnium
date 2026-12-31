@@ -589,11 +589,7 @@ fn api_text(
 /// browser portal / share-token downloads (`/ui/api/file`,
 /// `/ui/api/download`, `/ui/api/text`). Blocked transfers raise an
 /// exfiltration alert when configured.
-fn dlp_apply_bytes(
-    vault_dir: &Path,
-    bytes: Vec<u8>,
-    label: &str,
-) -> Result<Vec<u8>, UiResponse> {
+fn dlp_apply_bytes(vault_dir: &Path, bytes: Vec<u8>, label: &str) -> Result<Vec<u8>, UiResponse> {
     let policy = crate::classify::load_policy(vault_dir).unwrap_or_default();
     if !policy.enabled || policy.share == crate::policy::DlpAction::Allow {
         return Ok(bytes);
@@ -625,10 +621,7 @@ fn dlp_apply_bytes(
 }
 
 /// Apply the share action to a search report served through the portal.
-fn dlp_apply_share_search(
-    vault_dir: &Path,
-    report: &mut crate::search::SearchReport,
-) {
+fn dlp_apply_share_search(vault_dir: &Path, report: &mut crate::search::SearchReport) {
     let policy = crate::classify::load_policy(vault_dir).unwrap_or_default();
     if !policy.enabled || policy.share == crate::policy::DlpAction::Allow {
         return;
@@ -888,11 +881,7 @@ fn api_download(
         vault
             .cat(seq, source_path, &mut bytes)
             .map_err(vault_error)?;
-        let bytes = dlp_apply_bytes(
-            vault_dir,
-            bytes,
-            &format!("seq {seq} path {source_path}"),
-        )?;
+        let bytes = dlp_apply_bytes(vault_dir, bytes, &format!("seq {seq} path {source_path}"))?;
         contents.push((name.clone(), bytes));
     }
     let (archive, content_type) = if format == "zip" {

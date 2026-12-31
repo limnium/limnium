@@ -644,7 +644,9 @@ fn classification_evidence(vault_dir: &Path, policy: &Policy) -> ClassificationE
         generated_ms: status.generated_ms,
         findings: status.findings,
         files_with_findings: status.files_with_findings,
-        unexpected_paths: index.as_ref().map_or(0, |index| index.unexpected.len() as u64),
+        unexpected_paths: index
+            .as_ref()
+            .map_or(0, |index| index.unexpected.len() as u64),
         newly_exposed: index
             .as_ref()
             .map_or(0, |index| index.newly_exposed.len() as u64),
