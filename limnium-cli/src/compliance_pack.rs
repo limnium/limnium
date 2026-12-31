@@ -652,12 +652,7 @@ fn extra_checks(evidence: &PackEvidence) -> Vec<ComplianceCheck> {
 
     // Restore-drill evidence.
     let drill = &evidence.drills;
-    let (status, detail) = if !drill.recorded {
-        (
-            CheckStatus::Warn,
-            "no scheduled maintenance/drill run recorded (`limnium drill`)".to_string(),
-        )
-    } else {
+    let (status, detail) = if drill.recorded {
         match drill.drill_ok {
             Some(true) => (
                 CheckStatus::Pass,
@@ -680,6 +675,11 @@ fn extra_checks(evidence: &PackEvidence) -> Vec<ComplianceCheck> {
                 "maintenance state recorded but no restore drill has run yet".to_string(),
             ),
         }
+    } else {
+        (
+            CheckStatus::Warn,
+            "no scheduled maintenance/drill run recorded (`limnium drill`)".to_string(),
+        )
     };
     checks.push(compliance_check(
         "drills.restore_test",
@@ -1156,6 +1156,7 @@ pub fn sign_pack(
 }
 
 /// Outcome of [`verify_pack`].
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackVerification {
     /// Signature valid, digest valid, no drift, and (when a vault was

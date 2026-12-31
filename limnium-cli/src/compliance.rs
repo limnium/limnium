@@ -1539,7 +1539,7 @@ mod pdf {
         out
     }
 
-    pub(crate) fn layout(lines: &[(u8, String)]) -> Vec<Vec<Line>> {
+    fn layout(lines: &[(u8, String)]) -> Vec<Vec<Line>> {
         let mut pages: Vec<Vec<Line>> = Vec::new();
         let mut page: Vec<Line> = Vec::new();
         let mut y = PAGE_H - MARGIN;
