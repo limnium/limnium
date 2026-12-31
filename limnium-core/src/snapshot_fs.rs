@@ -49,7 +49,7 @@ use limnifs_core::metadata::MetadataBlob;
 use limnifs_core::query;
 use limnifs_core::slab_source::SlabSource;
 use limnifs_core::vault::VaultIndex;
-use limnifs_core::vault_crypto::VaultKey;
+use limnifs_core::vault_crypto::{DropKeyring, VaultKey};
 
 use crate::error::{Result, VaultError};
 use crate::hydrate::HydrationCache;
@@ -1184,6 +1184,29 @@ pub fn load_master_key(vault_dir: &Path, identity: Option<&Path>) -> Result<Opti
     Ok(Some(key))
 }
 
+/// Load the per-drop key ring for a read-only mount: unencrypted vaults
+/// and vaults without `drop-keys/` return `None`; an encrypted vault
+/// requires `identity`.
+///
+/// # Errors
+///
+/// [`VaultError::Corrupt`] when the vault is encrypted and no identity
+/// was supplied, or when an envelope cannot be unwrapped.
+pub fn load_drop_keyring(vault_dir: &Path, identity: Option<&Path>) -> Result<Option<DropKeyring>> {
+    let store = VaultKeyStore::new(vault_dir);
+    if !store.has_drop_key_envelopes()? {
+        return Ok(None);
+    }
+    let identity_path = identity.ok_or_else(|| {
+        VaultError::Corrupt(
+            "vault has per-drop key envelopes: provide a recipient identity (--identity or $LIMNIUM_IDENTITY) to mount"
+                .to_string(),
+        )
+    })?;
+    let identity = RecipientIdentity::load(identity_path)?;
+    Ok(Some(store.load_drop_keyring(&identity)?))
+}
+
 /// Build the read-only slab source over `<vault>/vault.idx` and the
 /// vault's locator registry (local `file:` + configured providers). The
 /// hydration cache is memory-only (capacity zero) so mounting never
@@ -1196,6 +1219,19 @@ pub fn build_slab_source(
     vault_dir: &Path,
     key: Option<&VaultKey>,
 ) -> Result<Arc<LocatorSlabSource>> {
+    build_slab_source_with_keys(vault_dir, key, None)
+}
+
+/// [`build_slab_source`] with a per-drop key ring attached (#498, #201).
+///
+/// # Errors
+///
+/// [`VaultError::Corrupt`] when `vault.idx` is missing or unreadable.
+pub fn build_slab_source_with_keys(
+    vault_dir: &Path,
+    key: Option<&VaultKey>,
+    drop_keyring: Option<&DropKeyring>,
+) -> Result<Arc<LocatorSlabSource>> {
     let index_path = vault_dir.join(INDEX_FILE);
     let bytes = fs::read(&index_path).map_err(|error| {
         VaultError::Corrupt(format!("cannot read {}: {error}", index_path.display()))
@@ -1207,6 +1243,9 @@ pub fn build_slab_source(
     let mut source = LocatorSlabSource::new(Arc::new(index), Arc::new(registry), hydration);
     if let Some(key) = key {
         source = source.with_master_key(key.clone());
+    }
+    if let Some(ring) = drop_keyring {
+        source = source.with_drop_keyring(ring.clone());
     }
     Ok(Arc::new(source))
 }
@@ -1243,6 +1282,7 @@ pub fn load_mount_source(
     identity: Option<&Path>,
 ) -> Result<SnapshotMountSource> {
     let key = load_master_key(vault_dir, identity)?;
+    let ring = load_drop_keyring(vault_dir, identity)?;
     let metadata_key = match (identity, vault_has_encryption_keys(vault_dir)) {
         (Some(path), true) => {
             let identity = RecipientIdentity::load(path)?;
@@ -1252,7 +1292,7 @@ pub fn load_mount_source(
     };
     let fs =
         SnapshotFs::load_with_metadata_key(vault_dir, selector, prefix, metadata_key.as_ref())?;
-    let source = build_slab_source(vault_dir, key.as_ref())?;
+    let source = build_slab_source_with_keys(vault_dir, key.as_ref(), ring.as_ref())?;
     Ok(SnapshotMountSource { fs, source })
 }
 

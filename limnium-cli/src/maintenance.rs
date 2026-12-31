@@ -55,6 +55,14 @@ pub const ACTION_ANOMALY: &str = "anomaly";
 
 /// Files sampled by the policy restore drill.
 const DRILL_SAMPLE_FILES: usize = 4;
+/// Drops sampled by the scheduled `PoR` challenge (maintenance window).
+const POR_SAMPLE_DROPS: usize = 16;
+/// Frames challenged per sampled drop.
+const POR_FRAMES_PER_DROP: usize = 4;
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    limnium_core::por::hex(bytes)
+}
 
 /// Last outcome of one maintenance action (persisted across restarts).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -968,6 +976,7 @@ fn scrub_action(
         coverage = serde_json::to_value(ledger.coverage).unwrap_or(Value::Null);
     }
     let failed = report.failed.len();
+    let deep = report.deep.as_ref();
     let detail = json!({
         "snapshot": report.snapshot,
         "mode": report.mode,
@@ -978,6 +987,11 @@ fn scrub_action(
         "retrieval_gb": report.retrieval_gb,
         "projected_cost_usd": report.projected_cost_usd,
         "coverage": coverage,
+        "deep": deep.is_some(),
+        "deep_read_only": deep.is_some_and(|report| report.read_only),
+        "deep_slabs_ok": deep.map(|report| report.slabs_ok),
+        "deep_slabs_total": deep.map(|report| report.slabs_total),
+        "deep_issues": deep.map(|report| report.issues.len()),
     });
     let summary = format!(
         "{} {}: {} verified, {failed} failed ({} byte(s) plaintext)",
@@ -1027,6 +1041,7 @@ fn scrub_action(
     ActionResult::ok(summary, detail, options.dry_run)
 }
 
+#[allow(clippy::too_many_lines)]
 fn audit_action(
     vault: &mut Vault,
     vault_dir: &Path,
@@ -1061,8 +1076,92 @@ fn audit_action(
     if let Err(error) = limnium_core::por::save_history(&history_path, &history) {
         return ActionResult::from_error(&error);
     }
+
+    // Scheduled sampled PoR challenge over LMSK v2 frame commitments
+    // (#201, engine `por`): a deterministic sample of the latest
+    // snapshot's drops, answered and verified locally. Results fold into
+    // the verify-coverage ledger and a `por_failure` alert (#201).
+    let por_seed = limnium_core::por_protocol::seed_from_cycle(seed);
+    let por_detail;
+    let mut por_failed = false;
+    let mut por_ok = true;
+    if vault.latest().is_none() {
+        por_detail = json!({"skipped": "no snapshots in vault"});
+    } else {
+        match limnium_core::por_sampled(
+            vault,
+            None,
+            &por_seed,
+            POR_SAMPLE_DROPS,
+            POR_FRAMES_PER_DROP,
+        ) {
+            Ok(outcome) => {
+                let prefixes: Vec<u64> = outcome
+                    .drops
+                    .iter()
+                    .map(limnium_core::drop_prefix)
+                    .collect();
+                let universe = vault.drop_prefix_universe(None).unwrap_or_default();
+                let coverage = crate::health::record_verified(vault.dir(), &prefixes, &universe);
+                por_failed = !outcome.report.ok;
+                por_ok = !por_failed;
+                por_detail = json!({
+                    "seed": hex_bytes(&por_seed),
+                    "drops_sampled": outcome.challenge.scope_drops,
+                    "drops_challenged": outcome.report.drops.len(),
+                    "drops_skipped": outcome.challenge.skipped_drops,
+                    "frames_challenged": outcome.challenge.frames_challenged,
+                    "frames_verified": outcome.report.frames_verified,
+                    "failed_frames": outcome.report.failed_frames,
+                    "plaintext_bytes": outcome.report.plaintext_bytes,
+                    "local_only": outcome.report.local_only,
+                    "provider_requests": outcome.report.provider_requests,
+                    "coverage": coverage.coverage,
+                });
+                if por_failed {
+                    alerts.push(
+                        AlertEvent::new(
+                            AlertKind::PorFailure,
+                            format!(
+                                "Scheduled PoR challenge failed: {} frame(s) failed out of {} challenged across {} drop(s)",
+                                outcome.report.failed_frames,
+                                outcome.challenge.frames_challenged,
+                                outcome.report.drops.len()
+                            ),
+                        )
+                        .with_detail("phase", "por")
+                        .with_detail("failed_frames", outcome.report.failed_frames as u64)
+                        .with_detail(
+                            "frames_challenged",
+                            outcome.challenge.frames_challenged as u64,
+                        )
+                        .with_detail("seed", hex_bytes(&por_seed)),
+                    );
+                }
+            }
+            Err(error) => {
+                por_failed = true;
+                por_ok = false;
+                por_detail = json!({
+                    "seed": hex_bytes(&por_seed),
+                    "error": error.to_string(),
+                    "local_only": true,
+                    "provider_requests": 0,
+                });
+                alerts.push(
+                    AlertEvent::new(
+                        AlertKind::PorFailure,
+                        format!("Scheduled PoR challenge failed: {error}"),
+                    )
+                    .with_detail("phase", "por")
+                    .with_detail("seed", hex_bytes(&por_seed)),
+                );
+            }
+        }
+    }
+
     let failed = report.failed.len();
-    let ok = report.root_ok && failed == 0;
+    let ok = report.root_ok && failed == 0 && por_ok;
     let detail = json!({
         "root_ok": report.root_ok,
         "slabs_in_manifest": report.slabs_in_manifest,
@@ -1073,6 +1172,8 @@ fn audit_action(
         "estimated_cost_usd": report.estimated_cost_usd,
         "auditable_slabs": built.auditable_slabs,
         "not_auditable_slabs": built.not_auditable_slabs,
+        "por": por_detail,
+        "por_failed": por_failed,
     });
     let summary = format!(
         "PoR audit: root_ok={}, {}/{} frame(s) verified, {failed} failed, {} slab(s) sampled",
@@ -1086,20 +1187,21 @@ fn audit_action(
                 AlertEvent::new(
                     AlertKind::AuditAnomaly,
                     format!(
-                        "Policy PoR audit failed: {failed} failed check(s), root_ok={}",
-                        report.root_ok
+                        "Policy PoR audit failed: {failed} failed check(s), root_ok={}, por_ok={}",
+                        report.root_ok, por_ok
                     ),
                 )
                 .with_detail("phase", "audit")
-                .with_detail("failed", failed as u64),
+                .with_detail("failed", failed as u64)
+                .with_detail("por_failed", por_failed),
             );
         }
         ActionResult::failed(
             summary,
             detail,
             format!(
-                "PoR audit failed ({failed} check(s), root_ok={})",
-                report.root_ok
+                "PoR audit failed ({failed} check(s), root_ok={}, por_ok={})",
+                report.root_ok, por_ok
             ),
             false,
         )
@@ -1912,6 +2014,156 @@ mod tests {
         );
         let anomaly = action(&outcome.report, ACTION_ANOMALY);
         assert!(anomaly.due && anomaly.ran && anomaly.ok, "{anomaly:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn por_framable_vault(name: &str) -> (std::path::PathBuf, Vault, std::path::PathBuf, u64) {
+        let dir = temp_dir(name);
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).expect("src");
+        let line = b"line the quick brown limnium fox jumps over the lazy lake 0123456789\n";
+        let text: Vec<u8> = line.iter().copied().cycle().take(3_000_000).collect();
+        std::fs::write(src.join("big.txt"), &text).expect("write");
+        let vault_dir = dir.join("vault");
+        let mut vault = Vault::open(&vault_dir).expect("open vault");
+        let opts = SnapshotOptions {
+            profile: Some("max-speed".to_string()),
+            avg_chunk_size: Some(4 * 1024 * 1024),
+            ..SnapshotOptions::default()
+        };
+        let entry = vault.snapshot(&src, "tag", &opts).expect("snapshot");
+        (dir, vault, vault_dir, entry.created_ms)
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn scheduled_por_and_deep_verify_update_coverage_and_alert_on_failure() {
+        let (dir, mut vault, vault_dir, created_ms) = por_framable_vault("por-deep");
+        let mut policy = Policy::default();
+        policy.maintenance.scrub_every_days = 1;
+        policy.maintenance.scrub_mode = ScrubCadenceMode::Sample;
+        policy.maintenance.scrub_percent = 50.0;
+        policy.maintenance.audit_every_days = 1;
+        policy.maintenance.anomaly_every_days = 0;
+        policy.maintenance.restore_drill_every_days = 0;
+        policy.maintenance.health_check_every_secs = 0;
+        let mut daemon = DaemonConfig::default();
+        let mut state = MaintenanceState::default();
+        let options = MaintenanceOptions {
+            dry_run: false,
+            force: true,
+            confirm_destructive: false,
+            now_ms: Some(created_ms + 5_000),
+        };
+        let outcome = run_maintenance(
+            &mut vault,
+            &vault_dir,
+            &policy,
+            &mut daemon,
+            &mut state,
+            &options,
+        );
+        let report = &outcome.report;
+        assert!(report.ok, "{report:?}");
+
+        // Scheduled deep verify runs through the engine orchestrator and
+        // folds its result into the verify-coverage ledger.
+        let scrub = action(report, ACTION_SCRUB);
+        assert!(scrub.due && scrub.ran && scrub.ok, "{scrub:?}");
+        assert_eq!(scrub.detail["deep"], true, "{scrub:?}");
+        assert!(
+            scrub.detail["deep_slabs_total"].as_u64().unwrap_or(0) >= 1,
+            "{scrub:?}"
+        );
+        assert!(
+            scrub.detail["coverage"].as_f64().unwrap_or(0.0) > 0.0,
+            "{scrub:?}"
+        );
+
+        // Scheduled sampled PoR challenge verifies LMSK v2 frames, records
+        // coverage, and raises no por_failure on a clean vault.
+        let audit = action(report, ACTION_AUDIT);
+        assert!(audit.due && audit.ran && audit.ok, "{audit:?}");
+        let por = &audit.detail["por"];
+        assert!(
+            por["drops_challenged"].as_u64().unwrap_or(0) >= 1,
+            "{audit:?}"
+        );
+        assert!(
+            por["frames_challenged"].as_u64().unwrap_or(0) >= 1,
+            "{audit:?}"
+        );
+        assert_eq!(
+            por["frames_verified"], por["frames_challenged"],
+            "{audit:?}"
+        );
+        assert_eq!(por["failed_frames"], 0, "{audit:?}");
+        assert!(por["coverage"].as_f64().unwrap_or(0.0) > 0.0, "{audit:?}");
+        assert_eq!(por["local_only"], true, "{audit:?}");
+        assert_eq!(por["provider_requests"], 0, "{audit:?}");
+        assert!(vault_dir.join("coverage.json").is_file());
+        let ledger = crate::health::load_coverage(&vault_dir).expect("coverage ledger");
+        assert!(ledger.coverage > 0.0, "{ledger:?}");
+        assert!(
+            outcome
+                .alerts
+                .iter()
+                .all(|alert| alert.kind != AlertKind::PorFailure),
+            "{:?}",
+            outcome.alerts
+        );
+
+        // Corrupt every LMSK v2 frame's compressed bytes: the next
+        // scheduled PoR challenge must fail and raise por_failure.
+        let slabs = vault.slab_paths().expect("slab paths");
+        let built = limnium_core::por::build_manifest(&slabs).expect("manifest");
+        assert!(built.frames >= 1, "need frame-auditable drops: {built:?}");
+        for slab in &built.manifest.slabs {
+            let path = vault_dir.join(&slab.file);
+            let mut bytes = std::fs::read(&path).expect("slab");
+            let mut changed = false;
+            for drop in &slab.drops {
+                for frame in &drop.frames {
+                    let offset = frame.start as usize;
+                    if offset < bytes.len() {
+                        bytes[offset] ^= 0xFF;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                std::fs::write(&path, &bytes).expect("write corrupted slab");
+            }
+        }
+        policy.maintenance.scrub_every_days = 0;
+        let next = MaintenanceOptions {
+            dry_run: false,
+            force: true,
+            confirm_destructive: false,
+            now_ms: Some(created_ms + 10_000),
+        };
+        let outcome = run_maintenance(
+            &mut vault,
+            &vault_dir,
+            &policy,
+            &mut daemon,
+            &mut state,
+            &next,
+        );
+        let audit = action(&outcome.report, ACTION_AUDIT);
+        assert!(
+            !audit.ok,
+            "corrupted frames must fail the scheduled PoR audit: {audit:?}"
+        );
+        assert_eq!(audit.detail["por_failed"], true, "{audit:?}");
+        assert!(
+            outcome
+                .alerts
+                .iter()
+                .any(|alert| alert.kind == AlertKind::PorFailure),
+            "expected por_failure alert: {:?}",
+            outcome.alerts
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

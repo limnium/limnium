@@ -796,7 +796,7 @@ impl RecipientIdentity {
     /// X25519 secret for a classical identity, or the hybrid key's
     /// X25519 half for a hybrid identity (matching the engine's
     /// cross-version compatibility rule).
-    fn keypair(&self) -> KeyPair {
+    pub(crate) fn keypair(&self) -> KeyPair {
         match &self.inner {
             RecipientIdentityInner::X25519(secret) => KeyPair::from_secret_bytes(*secret),
             RecipientIdentityInner::MlKem768X25519(keypair) => {
@@ -1372,6 +1372,14 @@ pub struct KeyState {
     /// (defaults to `false`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub metadata_sealed: bool,
+    /// Opt-in per-drop key envelopes (#498, #201): new snapshots seal
+    /// every brand-new drop with its own random key wrapped to the
+    /// vault's recipients at `<vault>/drop-keys/<xx>/<id>.lkey`. That
+    /// makes `limnium erase --drops <ids>` (key destruction) meaningful
+    /// while every other drop stays readable. Omitted from legacy state
+    /// files (defaults to `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub per_drop_keys: bool,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1468,6 +1476,10 @@ pub struct KeyAddReport {
     pub generation: u64,
     pub recipients: Vec<String>,
     pub bytes_written: u64,
+    /// Per-drop key envelopes rewrapped to include the new recipient
+    /// (`0` when the vault has no per-drop envelopes).
+    #[serde(default)]
+    pub drop_envelopes_rewrapped: u64,
     /// True when the vault had no key state and one was created.
     pub initialized: bool,
 }
@@ -1477,11 +1489,15 @@ pub struct KeyAddReport {
 pub struct KeyRotationReport {
     pub generation: u64,
     pub recipients: Vec<String>,
-    /// Total bytes written to `<vault>/keys/` by this rotation — always
-    /// tiny, independent of vault size (no slab byte is read or written).
+    /// Total bytes written to `<vault>/keys/` by this rotation —
+    /// independent of vault size (no slab byte is read or written).
     pub bytes_written: u64,
     /// Total size of `<vault>/keys/` after the rotation.
     pub envelope_bytes: u64,
+    /// Per-drop key envelopes rewrapped by this rotation (one tiny file
+    /// per sealed drop in a per-drop-key vault; `0` otherwise).
+    #[serde(default)]
+    pub drop_envelopes_rewrapped: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removed: Option<String>,
 }
@@ -1518,6 +1534,11 @@ pub struct KeyListing {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_ms: Option<u64>,
     pub recipients: Vec<RecipientInfo>,
+    /// Whether new snapshots seal drops with per-drop key envelopes
+    /// (opt-in; `limnium init --recipient --per-drop-keys` or
+    /// `limnium key per-drop`).
+    #[serde(default)]
+    pub per_drop_keys: bool,
 }
 
 /// Prefix of a threshold recovery share token.
@@ -2228,6 +2249,7 @@ impl VaultKeyStore {
                     created_ms: 0,
                     updated_ms: 0,
                     metadata_sealed: false,
+                    per_drop_keys: false,
                 }));
             }
             return Ok(None);
@@ -2380,6 +2402,159 @@ impl VaultKeyStore {
         }
     }
 
+    /// Every recipient key wrapped in `<vault>/vault.key` (or the
+    /// legacy JSON envelopes), classical and hybrid alike.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `vault.key` is missing or malformed.
+    pub fn recipient_keys(&self) -> Result<Vec<RecipientKey>> {
+        if self.vault_key_path().exists() {
+            let (_, _, envelopes) = self.engine_state()?;
+            return Ok(envelopes
+                .into_iter()
+                .map(EngineEnvelope::into_entry)
+                .map(|entry| entry.key)
+                .collect());
+        }
+        let state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys"))?;
+        self.active_envelopes(&state)?
+            .into_iter()
+            .map(|envelope| Ok(RecipientKey::X25519(envelope.recipient_bytes()?)))
+            .collect()
+    }
+
+    /// Every recipient's X25519 public key: classical recipients as-is
+    /// and the classical half of hybrid (`MLKEM768-X25519`) recipients,
+    /// matching the engine's cross-version compatibility rule.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `vault.key` is missing or malformed.
+    pub fn recipients(&self) -> Result<Vec<[u8; 32]>> {
+        Ok(self
+            .recipient_keys()?
+            .into_iter()
+            .map(|key| match key {
+                RecipientKey::X25519(public) => public,
+                RecipientKey::MlKem768X25519(public) => public.x25519_public(),
+            })
+            .collect())
+    }
+
+    /// Load the per-drop key ring for `identity` from
+    /// `<vault>/drop-keys/` (an empty ring when the directory is absent
+    /// or empty). Drops whose envelope was destroyed by `erase` are
+    /// absent from the ring and fail closed on read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a corrupt envelope, a hybrid (version 2)
+    /// envelope (not enabled in this build), or an identity that cannot
+    /// unwrap an envelope.
+    pub fn load_drop_keyring(
+        &self,
+        identity: &RecipientIdentity,
+    ) -> Result<vault_crypto::DropKeyring> {
+        let ring = match identity.hybrid_keypair() {
+            Some(hybrid) => {
+                vault_crypto::load_drop_keyring_with_hybrid_identity(&self.vault_dir, hybrid)
+            }
+            None => {
+                vault_crypto::load_drop_keyring_with_identity(&self.vault_dir, &identity.keypair())
+            }
+        };
+        ring.map_err(|error| corrupt(format!("per-drop key envelopes: {error}")))
+    }
+
+    /// Whether `<vault>/drop-keys/` holds at least one `.lkey` envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on directory I/O failure.
+    pub fn has_drop_key_envelopes(&self) -> Result<bool> {
+        let root = self.vault_dir.join(vault_crypto::DROP_KEYS_DIR);
+        if !root.is_dir() {
+            return Ok(false);
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some("lkey") {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Rewrap every per-drop `.lkey` envelope to `recipients` using
+    /// `identity` to unwrap the existing drop secrets. Returns the
+    /// number of envelopes rewritten and the bytes written. No-op when
+    /// the vault has no per-drop envelopes.
+    fn rewrap_drop_envelopes(
+        &self,
+        identity: &RecipientIdentity,
+        recipients: &[RecipientKey],
+    ) -> Result<(u64, u64)> {
+        if !self.has_drop_key_envelopes()? {
+            return Ok((0, 0));
+        }
+        if recipients.is_empty() {
+            return Err(corrupt(
+                "cannot rewrap per-drop key envelopes with no recipients",
+            ));
+        }
+        let ring = self.load_drop_keyring(identity)?;
+        let classical: Vec<[u8; 32]> = recipients
+            .iter()
+            .filter_map(RecipientKey::x25519_bytes)
+            .collect();
+        let all_classical = classical.len() == recipients.len();
+        let external: Vec<ExternalKeyRecipient> = if all_classical {
+            Vec::new()
+        } else {
+            recipients
+                .iter()
+                .map(|recipient| {
+                    let algorithm = match recipient {
+                        RecipientKey::X25519(_) => ExternalKeyAlgorithm::X25519,
+                        RecipientKey::MlKem768X25519(_) => ExternalKeyAlgorithm::MlKem768X25519,
+                    };
+                    ExternalKeyRecipient::new(algorithm, recipient.public_key_bytes(), None)
+                        .map_err(|error| corrupt(format!("per-drop key recipient: {error}")))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        let mut count = 0u64;
+        let mut bytes = 0u64;
+        for drop_id in ring.drop_ids() {
+            let Some(key) = ring.key_for(drop_id) else {
+                continue;
+            };
+            let len = if all_classical {
+                vault_crypto::write_drop_key_envelope(&self.vault_dir, drop_id, key, &classical)
+            } else {
+                vault_crypto::write_drop_key_envelope_external(
+                    &self.vault_dir,
+                    drop_id,
+                    key,
+                    &external,
+                )
+            }
+            .map_err(|error| corrupt(format!("rewrap per-drop key envelope: {error}")))?;
+            count += 1;
+            bytes += len as u64;
+        }
+        Ok((count, bytes))
+    }
+
     /// Delete legacy per-recipient JSON envelopes after migrating the
     /// vault to `vault.key`. Leaving stale legacy envelopes behind
     /// would let a later-removed recipient keep unwrapping the master
@@ -2449,6 +2624,44 @@ impl VaultKeyStore {
         }
         let mut updated = state;
         updated.metadata_sealed = sealed;
+        updated.updated_ms = now_ms;
+        self.write_state(&updated)?;
+        Ok(updated)
+    }
+
+    /// Whether new snapshots seal drops with per-drop key envelopes
+    /// (#498, #201). An absent key state (unencrypted vault) is false.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `keys/state.json` exists but is malformed.
+    pub fn per_drop_keys(&self) -> Result<bool> {
+        Ok(self.state()?.is_some_and(|state| state.per_drop_keys))
+    }
+
+    /// Set or clear the per-drop key envelope mode in `keys/state.json`
+    /// without touching existing envelopes or vault.key. Enabling
+    /// creates `<vault>/drop-keys/`; disabling leaves existing `.lkey`
+    /// files in place so previously written drops stay readable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault has no encryption keys or the
+    /// state/directory cannot be written.
+    pub fn set_per_drop_keys(&self, enabled: bool, now_ms: u64) -> Result<KeyState> {
+        let state = self.state()?.ok_or_else(|| {
+            corrupt(
+                "vault has no encryption keys; run `limnium init --recipient` or `limnium key add` first",
+            )
+        })?;
+        if enabled {
+            create_private_dir(&self.vault_dir.join(vault_crypto::DROP_KEYS_DIR))?;
+        }
+        if state.per_drop_keys == enabled {
+            return Ok(state);
+        }
+        let mut updated = state;
+        updated.per_drop_keys = enabled;
         updated.updated_ms = now_ms;
         self.write_state(&updated)?;
         Ok(updated)
@@ -2540,6 +2753,7 @@ impl VaultKeyStore {
             created_ms: now_ms,
             updated_ms: now_ms,
             metadata_sealed: false,
+            per_drop_keys: false,
         };
         let state_len = self.write_state(&state)?;
         Ok(KeyInitReport {
@@ -2577,6 +2791,7 @@ impl VaultKeyStore {
                 generation: init.generation,
                 recipients: init.recipients,
                 bytes_written: init.bytes_written,
+                drop_envelopes_rewrapped: 0,
                 initialized: true,
             });
         }
@@ -2607,6 +2822,9 @@ impl VaultKeyStore {
         if legacy {
             self.remove_legacy_envelopes()?;
         }
+        let drop_recipients: Vec<RecipientKey> =
+            entries.iter().map(|entry| entry.key.clone()).collect();
+        let (drop_count, drop_bytes) = self.rewrap_drop_envelopes(identity, &drop_recipients)?;
         let mut updated = state.clone();
         updated.updated_ms = now_ms;
         updated.key_wrap = format.wrap_algorithm().to_string();
@@ -2616,7 +2834,8 @@ impl VaultKeyStore {
             recipient_id: recipient.recipient_id(),
             generation: state.generation,
             recipients: entries.iter().map(|entry| entry.key.to_hex()).collect(),
-            bytes_written: envelope_len + state_len,
+            bytes_written: envelope_len + drop_bytes + state_len,
+            drop_envelopes_rewrapped: drop_count,
             initialized: false,
         })
     }
@@ -2734,7 +2953,18 @@ impl VaultKeyStore {
         }
         #[cfg(unix)]
         self.restrict_envelope_file()?;
-        self.finish_rotation(&state, &entries, now_ms, None, envelope_len, format)
+        let drop_recipients: Vec<RecipientKey> =
+            entries.iter().map(|entry| entry.key.clone()).collect();
+        let (drop_count, drop_bytes) = self.rewrap_drop_envelopes(identity, &drop_recipients)?;
+        self.finish_rotation(
+            &state,
+            &entries,
+            now_ms,
+            None,
+            envelope_len + drop_bytes,
+            format,
+            drop_count,
+        )
     }
 
     /// Rotate the vault to hybrid X25519 + ML-KEM-768 (version 2)
@@ -2811,7 +3041,18 @@ impl VaultKeyStore {
         }
         #[cfg(unix)]
         self.restrict_envelope_file()?;
-        self.finish_rotation(&state, &entries, now_ms, None, envelope_len, format)
+        let drop_recipients: Vec<RecipientKey> =
+            entries.iter().map(|entry| entry.key.clone()).collect();
+        let (drop_count, drop_bytes) = self.rewrap_drop_envelopes(identity, &drop_recipients)?;
+        self.finish_rotation(
+            &state,
+            &entries,
+            now_ms,
+            None,
+            envelope_len + drop_bytes,
+            format,
+            drop_count,
+        )
     }
 
     /// Remove a recipient and rewrap the remaining envelopes so the
@@ -2853,7 +3094,18 @@ impl VaultKeyStore {
         }
         #[cfg(unix)]
         self.restrict_envelope_file()?;
-        self.finish_rotation(&state, &entries, now_ms, Some(target), envelope_len, format)
+        let drop_recipients: Vec<RecipientKey> =
+            entries.iter().map(|entry| entry.key.clone()).collect();
+        let (drop_count, drop_bytes) = self.rewrap_drop_envelopes(identity, &drop_recipients)?;
+        self.finish_rotation(
+            &state,
+            &entries,
+            now_ms,
+            Some(target),
+            envelope_len + drop_bytes,
+            format,
+            drop_count,
+        )
     }
 
     /// The vault identity from `vault.idx` (records the same id as
@@ -2922,6 +3174,11 @@ impl VaultKeyStore {
         let state = self
             .state()?
             .ok_or_else(|| corrupt("vault has no encryption keys"))?;
+        if self.has_drop_key_envelopes()? {
+            return Err(corrupt(
+                "vault uses per-drop key envelopes: threshold master-key recovery cannot unwrap them; keep an existing recipient identity to recover drop access",
+            ));
+        }
         let legacy = !self.vault_key_path().exists();
         let (aead_id, mut entries) = if legacy {
             let active = self.active_envelopes(&state)?;
@@ -2973,6 +3230,7 @@ impl VaultKeyStore {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_rotation(
         &self,
         state: &KeyState,
@@ -2981,6 +3239,7 @@ impl VaultKeyStore {
         removed: Option<String>,
         envelope_len: u64,
         format: EnvelopeFormat,
+        drop_envelopes_rewrapped: u64,
     ) -> Result<KeyRotationReport> {
         let generation = state.generation + 1;
         let new_state = KeyState {
@@ -2991,6 +3250,7 @@ impl VaultKeyStore {
             created_ms: state.created_ms,
             updated_ms: now_ms,
             metadata_sealed: state.metadata_sealed,
+            per_drop_keys: state.per_drop_keys,
         };
         let state_len = self.write_state(&new_state)?;
         Ok(KeyRotationReport {
@@ -2998,6 +3258,7 @@ impl VaultKeyStore {
             recipients: entries.iter().map(|entry| entry.key.to_hex()).collect(),
             bytes_written: envelope_len + state_len,
             envelope_bytes: self.envelope_bytes()?,
+            drop_envelopes_rewrapped,
             removed,
         })
     }
@@ -3019,6 +3280,7 @@ impl VaultKeyStore {
                 created_ms: None,
                 updated_ms: None,
                 recipients: Vec::new(),
+                per_drop_keys: false,
             });
         };
         let mut envelope_version = None;
@@ -3061,6 +3323,7 @@ impl VaultKeyStore {
             created_ms: Some(state.created_ms),
             updated_ms: Some(state.updated_ms),
             recipients,
+            per_drop_keys: state.per_drop_keys,
         })
     }
 }

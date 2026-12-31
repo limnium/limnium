@@ -249,6 +249,9 @@
     "cli.cmd.prove.about": "Genera una prova di divulgazione selettiva per un file in uno snapshot (#201): appartenenza o prova di predicato con `--predicate size<=N` / `hash-prefix=<hex>`.",
     "cli.cmd.prove-verify.about": "Verifica un documento di prova di divulgazione selettiva (#201) rispetto a una radice manifest attesa (predefinita: la radice dichiarata).",
     "cli.cmd.storage-anchor.about": "Crea una prova di ancoraggio di archiviazione compatibile con `OpenTimestamps` per la radice manifest di uno snapshot (#201; distinta dall’`anchor` di catalogo).",
-    "cli.cmd.storage-anchor-verify.about": "Verifica una prova di ancoraggio di archiviazione (JSON o `.ots`) rispetto a una radice manifest e a un’intestazione di blocco Bitcoin opzionale (#201)."
+    "cli.cmd.storage-anchor-verify.about": "Verifica una prova di ancoraggio di archiviazione (JSON o `.ots`) rispetto a una radice manifest e a un’intestazione di blocco Bitcoin opzionale (#201).",
+    "cli.cmd.por.about": "Controlli spot di prova di recuperabilità sui commit di frame LMSK v2 (#201): sfida i drop, decodifica solo i frame sfidati e verifica rispetto al footer del contenitore senza decodificare",
+    "cli.cmd.erase.about": "Cancellazione crittografica di drop in un vault sigillato con chiavi per drop (#201): distruggi le loro buste di chiave per drop e aggiungi un record di cancellazione concatenato con hash (prima piano; esegui con --confirm <plan_id>)",
+    "cli.cmd.verify-erasure.about": "Verifica il registro di audit della cancellazione (#201): integrità della catena hash e assenza di buste di chiave per ogni drop registrato"
   }
 }

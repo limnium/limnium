@@ -31,7 +31,7 @@ use limnifs_core::fetch::LocatorError;
 use limnifs_core::paged_slab::{PagedSlab, PositionedReader};
 use limnifs_core::slab_source::SlabSource;
 use limnifs_core::vault::VaultIndex;
-use limnifs_core::vault_crypto::VaultKey;
+use limnifs_core::vault_crypto::{DropKeyring, VaultKey};
 use limnifs_format::SlabId;
 use serde::{Deserialize, Serialize};
 
@@ -100,25 +100,40 @@ fn scheme_of(uri: &str) -> &str {
 type CoreResult<T> = std::result::Result<T, limnifs_core::error::CoreError>;
 
 /// Decode one sealed drop from a paged slab (engine `PagedSlab` has no
-/// vault-key hook): open the AEAD layer with the vault key, then
+/// vault-key hook): open the AEAD layer with the drop's key, then
 /// decompress the payload inside it. Mirrors the engine `SlabStore`
 /// error contract — every failure names the offending slab id.
+///
+/// A per-drop key envelope (#498) takes precedence when the ring holds
+/// the drop: vault-level master-sealed and per-drop-sealed drops can
+/// coexist, and an erased drop (absent from the ring) fails closed even
+/// when a vault master key is attached.
+#[allow(clippy::too_many_lines)]
 fn decode_sealed_drop(
     slab_id: &SlabId,
     paged: &PagedSlab,
     record: &DropRecord,
     vault_key: Option<&VaultKey>,
+    drop_keyring: Option<&DropKeyring>,
 ) -> CoreResult<Vec<u8>> {
     let slab_text = encode_slab_id(slab_id);
     let drop_text = record.drop_id.to_text();
-    let Some(key) = vault_key else {
+    let ring_key = drop_keyring.and_then(|ring| ring.key_for(record.drop_id.as_bytes()));
+    if ring_key.is_none() && drop_keyring.is_some() && vault_key.is_none() {
+        return Err(CoreError::Corrupt {
+            reason: format!(
+                "slab {slab_text}: sealed drop {drop_text} has no per-drop key envelope (erased, or this identity holds none)"
+            ),
+        });
+    }
+    if ring_key.is_none() && drop_keyring.is_none() && vault_key.is_none() {
         return Err(CoreError::UnsupportedFeature {
             feature: format!(
                 "slab {slab_text}: sealed drop {drop_text} (AEAD 0x{:02X}) requires a vault key",
                 record.representation.aead
             ),
         });
-    };
+    }
     let start = paged
         .solid_window_offset()
         .checked_add(u64::from(record.offset_in_window))
@@ -152,15 +167,27 @@ fn decode_sealed_drop(
             ),
         });
     }
-    let plain = limnifs_core::vault_crypto::open_drop(
+    let key = ring_key.or(vault_key).expect("key presence checked above");
+    let plain = match limnifs_core::vault_crypto::open_drop(
         key,
         record.representation.aead,
         record.drop_id.as_bytes(),
         &raw,
-    )
-    .map_err(|e| CoreError::Corrupt {
-        reason: format!("slab {slab_text}: sealed drop {drop_text} failed to open: {e}"),
-    })?;
+    ) {
+        Ok(plain) => plain,
+        Err(_) if ring_key.is_none() && drop_keyring.is_some() => {
+            return Err(CoreError::Corrupt {
+                reason: format!(
+                    "slab {slab_text}: sealed drop {drop_text} has no per-drop key envelope (erased, or this identity holds none)"
+                ),
+            });
+        }
+        Err(e) => {
+            return Err(CoreError::Corrupt {
+                reason: format!("slab {slab_text}: sealed drop {drop_text} failed to open: {e}"),
+            });
+        }
+    };
     if record.flags & limnifs_core::seekable::DROP_FLAG_SEEKABLE != 0 {
         if record.dict_id != NO_DICT {
             return Err(CoreError::UnsupportedFeature {
@@ -1223,6 +1250,9 @@ pub struct LocatorSlabSource {
     /// Vault key for sealed drops (#5); `None` fails closed on sealed
     /// drops with an error naming the slab.
     vault_key: Option<VaultKey>,
+    /// Per-drop key ring for drops sealed with per-drop key envelopes
+    /// (#498, #201). Checked before the vault master key.
+    drop_keyring: Option<DropKeyring>,
 }
 
 impl LocatorSlabSource {
@@ -1240,6 +1270,7 @@ impl LocatorSlabSource {
             hydration,
             paged: Mutex::new(BTreeMap::new()),
             vault_key: None,
+            drop_keyring: None,
         }
     }
 
@@ -1247,6 +1278,14 @@ impl LocatorSlabSource {
     #[must_use]
     pub fn with_master_key(mut self, key: VaultKey) -> Self {
         self.vault_key = Some(key);
+        self
+    }
+
+    /// Attach the per-drop key ring so drops sealed with per-drop key
+    /// envelopes decrypt on read; takes precedence over the master key.
+    #[must_use]
+    pub fn with_drop_keyring(mut self, keyring: DropKeyring) -> Self {
+        self.drop_keyring = Some(keyring);
         self
     }
 
@@ -1265,6 +1304,7 @@ impl LocatorSlabSource {
             paged,
             record,
             self.vault_key.as_ref(),
+            self.drop_keyring.as_ref(),
         ))
     }
 
