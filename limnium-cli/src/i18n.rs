@@ -908,6 +908,8 @@ pub mod keys {
         "erase",
         "verify-erasure",
         "compliance",
+        "residency",
+        "dsr",
         "device",
         "disk",
         "photos",

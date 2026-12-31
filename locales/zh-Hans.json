@@ -253,6 +253,8 @@
     "cli.cmd.storage-anchor-verify.about": "针对清单根和可选的 Bitcoin 区块头验证存储锚点证明（JSON 或 `.ots`）（#201）。",
     "cli.cmd.por.about": "基于 LMSK v2 帧承诺的可检索性证明抽检（#201）：挑战 drop，仅解码被挑战的帧，并对照容器页脚验证而无需解码",
     "cli.cmd.erase.about": "对使用逐 drop 密钥封印的保管库执行密码学擦除（#201）：销毁其逐 drop 密钥封装并追加哈希链擦除记录（先查看计划；使用 --confirm <plan_id> 执行）",
-    "cli.cmd.verify-erasure.about": "验证擦除审计日志（#201）：哈希链完整性以及每个已记录 drop 的密钥封装均不存在"
+    "cli.cmd.verify-erasure.about": "验证擦除审计日志（#201）：哈希链完整性以及每个已记录 drop 的密钥封装均不存在",
+    "cli.cmd.residency.about": "数据驻留与主权策略：应用、查看、检查、报告、验证 (#295)。",
+    "cli.cmd.dsr.about": "数据主体请求 / eDiscovery：跨快照搜索、导出、删除、验证，附审计账本 (#295)。"
   }
 }

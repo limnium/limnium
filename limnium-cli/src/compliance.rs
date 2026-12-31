@@ -1111,7 +1111,7 @@ pub fn drift_since(report: &ComplianceReport, current: &ComplianceReport) -> Vec
     drift
 }
 
-fn diff_values(
+pub(crate) fn diff_values(
     prefix: &str,
     before: &serde_json::Value,
     after: &serde_json::Value,
@@ -1472,6 +1472,18 @@ pub fn render_pdf(report: &ComplianceReport) -> Vec<u8> {
     pdf::render(report)
 }
 
+/// Render arbitrary `(level, text)` lines as a deterministic A4 PDF
+/// (behind the `pdf` feature); used by `limnium compliance pack --pdf`.
+///
+/// # Errors
+///
+/// Never fails; returns the PDF bytes.
+#[cfg(feature = "pdf")]
+#[must_use]
+pub fn render_pdf_lines(title: &str, generated_ms: u64, lines: &[(u8, String)]) -> Vec<u8> {
+    pdf::render_lines(title, generated_ms, lines)
+}
+
 #[cfg(feature = "pdf")]
 mod pdf {
     use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
@@ -1527,11 +1539,13 @@ mod pdf {
         out
     }
 
-    fn layout(report: &ComplianceReport) -> Vec<Vec<Line>> {
+    pub(crate) fn layout(lines: &[(u8, String)]) -> Vec<Vec<Line>> {
         let mut pages: Vec<Vec<Line>> = Vec::new();
         let mut page: Vec<Line> = Vec::new();
         let mut y = PAGE_H - MARGIN;
-        for (level, text) in report_lines(report) {
+        for (level, text) in lines {
+            let level = *level;
+            let text = text.clone();
             let size = heading_size(level);
             let indent = if level == 4 { 10.0 } else { 0.0 };
             let max_chars =
@@ -1567,7 +1581,17 @@ mod pdf {
     /// Lay the report out into a plain, deterministic PDF 1.4 document
     /// using the standard Helvetica fonts (no embedded font data).
     pub fn render(report: &ComplianceReport) -> Vec<u8> {
-        let pages = layout(report);
+        render_lines(
+            "Limnium compliance report",
+            report.generated_ms,
+            &report_lines(report),
+        )
+    }
+
+    /// Lay arbitrary `(level, text)` lines out into a deterministic PDF
+    /// 1.4 document (shared by the compliance report and evidence packs).
+    pub fn render_lines(title: &str, generated_ms: u64, lines: &[(u8, String)]) -> Vec<u8> {
+        let pages = layout(lines);
         let page_count = i32::try_from(pages.len()).unwrap_or(1).max(1);
         let mut pdf = Pdf::new();
         let catalog_id = Ref::new(1);
@@ -1585,9 +1609,9 @@ mod pdf {
             .count(page_count);
         pdf.type1_font(regular_id).base_font(Name(b"Helvetica"));
         pdf.type1_font(bold_id).base_font(Name(b"Helvetica-Bold"));
-        let generated = civil_from_ms(report.generated_ms);
+        let generated = civil_from_ms(generated_ms);
         pdf.document_info(info_id)
-            .title(TextStr("Limnium compliance report"))
+            .title(TextStr(title))
             .creator(TextStr("Limnium"))
             .producer(TextStr("Limnium"))
             .creation_date(

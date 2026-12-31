@@ -253,6 +253,8 @@
     "cli.cmd.storage-anchor-verify.about": "Verifica una prova di ancoraggio di archiviazione (JSON o `.ots`) rispetto a una radice manifest e a un’intestazione di blocco Bitcoin opzionale (#201).",
     "cli.cmd.por.about": "Controlli spot di prova di recuperabilità sui commit di frame LMSK v2 (#201): sfida i drop, decodifica solo i frame sfidati e verifica rispetto al footer del contenitore senza decodificare",
     "cli.cmd.erase.about": "Cancellazione crittografica di drop in un vault sigillato con chiavi per drop (#201): distruggi le loro buste di chiave per drop e aggiungi un record di cancellazione concatenato con hash (prima piano; esegui con --confirm <plan_id>)",
-    "cli.cmd.verify-erasure.about": "Verifica il registro di audit della cancellazione (#201): integrità della catena hash e assenza di buste di chiave per ogni drop registrato"
+    "cli.cmd.verify-erasure.about": "Verifica il registro di audit della cancellazione (#201): integrità della catena hash e assenza di buste di chiave per ogni drop registrato",
+    "cli.cmd.residency.about": "Politica di residenza e sovranità dei dati: applica, mostra, verifica, report, verifica (#295).",
+    "cli.cmd.dsr.about": "Richieste degli interessati / eDiscovery: cerca, esporta, elimina, verifica negli snapshot con registro di audit (#295)."
   }
 }
