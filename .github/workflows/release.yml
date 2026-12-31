@@ -232,6 +232,7 @@ jobs:
           SPARKLE_PUBLIC_ED_KEY: ${{ vars.SPARKLE_PUBLIC_ED_KEY }}
         run: |
           set -euo pipefail
+          # shellcheck disable=SC2153 # provided by the step env
           if [[ "${HAS_NOTARY:-false}" == "true" ]]; then
             export ASC_API_KEY_P8="${RUNNER_TEMP}/asc/AuthKey_${ASC_API_KEY_ID}.p8"
           fi
