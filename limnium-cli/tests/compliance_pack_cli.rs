@@ -164,7 +164,7 @@ fn compliance_pack_signs_verifies_offline_and_detects_tamper_and_drift() {
     assert_eq!(pack["kind"].as_str(), Some("limnium-compliance-pack"));
     assert_eq!(pack["version"].as_u64(), Some(1));
     assert_eq!(pack["framework"]["id"].as_str(), Some("iso27001"));
-    assert_eq!(pack["generated_ms"].as_u64(), Some(1_798_761_600_000));
+    assert_eq!(pack["generated_ms"].as_u64(), Some(fixed_at));
     assert!(
         pack["signature"].as_str().is_some_and(|s| !s.is_empty()),
         "{pack}"
