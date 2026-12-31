@@ -1992,7 +1992,7 @@ enum Cmd {
         /// chunker — 64 KiB for `balanced`, 128 KiB for `archive`/`max-ratio`).
         #[arg(long)]
         chunk_kb: Option<u32>,
-        /// Compression profile (engine 0.4.9 set). Fast/active:
+        /// Compression profile (engine 0.4.11 set). Fast/active:
         /// `max-speed`, `balanced` (active-tier default), `competitive`,
         /// `web`, `embedded`. Ratio/archive: `max-ratio-fast`,
         /// `balanced-solid`, `max-ratio-seekable`, `archive` (archive-tier
@@ -10193,7 +10193,7 @@ fn costs_cmd(vault_dir: &Path, identity: Option<&Path>) -> CmdResult {
     })
 }
 
-/// Clap value parser for `--profile`: accept every engine 0.4.9
+/// Clap value parser for `--profile`: accept every engine 0.4.11
 /// compression profile and reject anything else with the full list.
 fn parse_compression_profile(value: &str) -> Result<String, String> {
     limnium_core::profile::validate(value)

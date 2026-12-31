@@ -176,9 +176,12 @@ scrypt = { version = "0.11", default-features = false, features = ["simple"] }
 # Cargo.lock through the limnifs engine.
 rayon = "1"
 # Pure-Rust Zstandard for restic v2 blobs and Borg zstd chunks (#205):
-# MIT OR Apache-2.0, already in Cargo.lock through the limnifs engine,
-# `#![forbid(unsafe_code)]`, no C/FFI. Pinned to the locked version.
-omnizip-zstd = "=0.21.136"
+# MIT OR Apache-2.0, `#![forbid(unsafe_code)]`, no C/FFI. Uses the
+# unified `omnizip` crate with only the `zstd` codec feature so it
+# resolves to the same 0.21.154 crate limnifs 0.4.11 already pulls in
+# (no duplicate/mixed omnizip codec versions in the graph). Default
+# features stay off (the unified crate's default is `all` codecs).
+omnizip = { version = "0.21.154", default-features = false, features = ["zstd"] }
 
 # Restore-side xattr materialization (#19, #23). `xattr` is
 # MIT/Apache-2.0, pure Rust, Unix-only; non-Unix targets report host

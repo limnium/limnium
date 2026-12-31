@@ -47,7 +47,7 @@ the two-Mac recovery workflow (`consolidate analyze` / `reconstruct` /
 applies the configured retention policy after each one, and serves the
 CLI and GUI over local IPC — the GUI's timeline, explorer, restore
 browser, duplicate-review, and policy screens are live over IPC. Builds on
-engine v0.4.9 (crates.io) — the 2027-roadmap 0.4 line adding HTTPS
+engine v0.4.11 (crates.io) — the 2027-roadmap 0.4 line adding HTTPS
 network-first manifest reads (`http-tls`), verifiable storage (per-drop
 key envelopes, erase/verify-erasure, PoR, selective disclosure, anchor
 timestamp proofs, opt-in ML-DSA manifest signatures, `verify --deep
@@ -63,8 +63,19 @@ wrap (`key-wrap-pq`, opt-in), external-key custody, the EROFS
 reader/verifier, `ml-xform` and `precomp-deflate`/`precomp-jpeg`; 0.4.8
 adds precomp v2 (PCJ2/PCD2), multi-locator failover, HTTP/1.1
 keep-alive + TLS session resumption + readahead prefetch and
-limnifs-wasm; 0.4.9 adds the persistent bounded remote slab disk cache —
-plus the 0.3.70–0.3.86 releases that add platform
+limnifs-wasm; 0.4.9 adds the persistent bounded remote slab disk cache;
+0.4.10 adds S3 SigV4 request signing behind the opt-in `s3-auth`
+feature (enabled here: private buckets, STS session tokens, pure-Rust
+HMAC-SHA256), flatten refusing dictionary-bearing layers by name, and
+the refreshed scorecard; 0.4.11 moves every codec wrapper onto the
+unified `omnizip` crate for the post-0.21.136 PPMd7 / FLAC / Deflate64
+/ Brotli / GLZA / LZ4 / libdeflate fixes, gates the max-ratio
+warm-start encoded pass on prefix similarity, adds shuffle+xz
+item_size 2/8 per-group probing for f16/bf16 and int64 weights,
+extends `precomp-deflate` predictors and PNG IDAT coverage, adds
+progressive JPEG to `precomp-jpeg`, and improves balanced solid-group
+compression at balanced speed (8 MiB solid windows at ZSTD quality 6)
+— plus the 0.3.70–0.3.86 releases that add platform
 metadata capture (macOS ACLs, Linux POSIX ACLs + capabilities + inode
 flags, Windows ADS + security descriptors), the max-ratio archive create
 budget (deferred solid-group compression + xz preset 1 metadata),

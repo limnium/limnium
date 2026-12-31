@@ -2,7 +2,7 @@
 //!
 //! `xattr` 0.2.3 (the version gpui 0.2.2's `zed-async-tar` depends on)
 //! references `libc::ENOATTR` in its Linux `sys` module, which libc
-//! removed in 0.2.190. limnifs-core 0.4.9 raises the workspace's libc
+//! removed in 0.2.190. limnifs-core 0.4.x raises the workspace's libc
 //! requirement to `>= 0.2.192`, so the unpatched 0.2.3 crate no longer
 //! builds for Linux (`cargo clippy -p limnium-app`, app-linux.yml).
 //!

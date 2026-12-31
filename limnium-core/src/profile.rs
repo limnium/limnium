@@ -1,6 +1,6 @@
 //! Compression profiles exposed by Limnium (#273).
 //!
-//! `limnifs-write` 0.4.9 ships a named profile set selected through
+//! `limnifs-write` 0.4.11 ships a named profile set selected through
 //! [`WriteConfig::from_profile`](limnifs_write::WriteConfig::from_profile)
 //! (engine `config::profile::select`). This module is the product's
 //! single source of truth for it: the CLI's `--profile` help and
@@ -39,7 +39,7 @@ pub struct ProfileInfo {
     pub read_write: bool,
 }
 
-/// Every profile engine `limnifs-write` 0.4.9 defines, in help order
+/// Every profile engine `limnifs-write` 0.4.11 defines, in help order
 /// (general-purpose tiers first, then the read/write image presets).
 pub const PROFILES: &[ProfileInfo] = &[
     ProfileInfo {
@@ -50,7 +50,7 @@ pub const PROFILES: &[ProfileInfo] = &[
     },
     ProfileInfo {
         name: "balanced",
-        summary: "active-tier default: ZSTD text / LZ4 binary, fast create with good ratio",
+        summary: "active-tier default: ZSTD q6 over 8 MiB solid groups + LZ4, fast create",
         ratio_tier: false,
         read_write: false,
     },
@@ -152,7 +152,7 @@ pub fn find(name: &str) -> Option<&'static ProfileInfo> {
     PROFILES.iter().find(|profile| profile.name == name)
 }
 
-/// True when `name` is a profile engine 0.4.9 defines.
+/// True when `name` is a profile engine 0.4.11 defines.
 #[must_use]
 pub fn is_known(name: &str) -> bool {
     find(name).is_some()
@@ -208,7 +208,7 @@ mod tests {
     use limnifs_write::config::profile as engine;
     use limnifs_write::WriteConfig;
 
-    /// Every engine 0.4.9 `profile::select` name, verbatim.
+    /// Every engine 0.4.11 `profile::select` name, verbatim.
     const ENGINE_NAMES: &[&str] = &[
         engine::MAX_RATIO,
         engine::MAX_RATIO_FAST,
@@ -242,7 +242,7 @@ mod tests {
                 "engine rejects profile `{name}`"
             );
         }
-        // The engine accepts these names and only these in 0.4.9.
+        // The engine accepts these names and only these in 0.4.11.
         assert!(WriteConfig::from_profile("not-a-profile").is_none());
     }
 
