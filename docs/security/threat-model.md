@@ -362,6 +362,51 @@ Threat-model limits of erasure (mirrored from the engine):
   device binding; a bound device that loses its TPM state (cleared TPM)
   fails closed and requires recovery.
 
+### External-key custody (#293)
+
+- **Backends.** PKCS#11, KMIP 2.x, AWS KMS (`ECC_NIST_P256` key
+  agreement / `DeriveSharedSecret`), Azure Key Vault and Managed HSM,
+  GCP KMS, and Vault Transit are modelled by a per-provider API spec
+  (`externalkeys::api_spec`) behind the engine's `ExternalKeyHandle` /
+  `ExternalKeyRecipient` seam. The backend creates a P-256 key, exports
+  only the public point, and answers ECDH; the shared secret derives the
+  X25519 recipient scalar exactly like local hardware custody, so KMS
+  recipients and software recipients coexist in version-3 `vault.key`
+  envelopes. The private key never enters the Limnium process, state
+  files, errors, or logs.
+- **Mock / live.** The in-process mock KMS (`LIMNIUM_KMS_MOCK_DIR`)
+  implements the full operation set for every provider, persists a mock
+  server-side store with private key material, and supports failure
+  injection (`LIMNIUM_KMS_FAIL`: `unavailable`, `denied`, `timeout`).
+  Live deployments configure the provider endpoint and a credential
+  **reference** (`env:NAME`, `file:PATH`, `keychain:SERVICE/ACCOUNT`)
+  through `LIMNIUM_KMS_CREDENTIAL_REF`; raw secrets are refused and are
+  never echoed, logged, or persisted.
+- **Bindings and rotation.** `limnium keys bind --to <provider>` wraps
+  the master key to the KMS-derived recipient (version-3 record with the
+  non-secret key reference); `keys rotate-custody` rotates the backend
+  key version, derives a fresh recipient, and rewrites `vault.key`
+  (master key unchanged; stale key versions are rejected explicitly);
+  `keys unbind --identity <file>` deletes the KMS key and restores a
+  software recipient. Mixed software + KMS vaults restore through either
+  path; on backend outage the product falls back to a supplied software
+  identity unless policy forbids it.
+- **Custody policy.** `keys policy set --require-external` requires
+  external/hardware custody for unlock and rotation (software identities
+  and mixed-vault fallback are refused; unbind is refused until the
+  policy is cleared). `--require-external-signing` requires the bound
+  external KMS signer; file-based signing keys and unsigned snapshots are
+  refused.
+- **External signing.** `keys signer bind --to <provider>` creates or
+  attaches an ML-DSA-87 key in the KMS and stores only the provider,
+  non-secret reference and public key (pinned in `keys/signers.json`).
+  Manifests are signed through `ExternalKeyHandle`, producing a
+  version-3 `.limsig` sidecar with the key reference; verification uses
+  only the pinned public key and works offline with the KMS removed.
+- **Recovery.** Threshold recovery shares and recovery kits are
+  independent of the KMS: they reconstruct the master key without the
+  HSM, and the operator re-binds or unbinds on a replacement host.
+
 ### Browser restore portal (`serve --ui`, #214)
 
 - `limnium serve --ui` (or `"ui": true` in `serve.json`) serves an

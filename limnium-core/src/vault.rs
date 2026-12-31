@@ -188,6 +188,11 @@ pub struct SnapshotOptions {
     /// Ed25519 signing identity for the thin manifest; `None` leaves
     /// snapshots unsigned (legacy-compatible).
     pub signing: Option<crate::vaultkeys::SigningIdentity>,
+    /// External (KMS-held) ML-DSA-87 signer (#293): signs the thin
+    /// manifest through the external-key handle, writing a version-3
+    /// `.limsig` sidecar carrying the non-secret key reference. The
+    /// private key never enters Limnium and verification works offline.
+    pub external_signing: Option<crate::externalkeys::ExternalSignerRecord>,
     /// Exclusion rules applied to this snapshot (#157): matching paths
     /// and oversized/undersized files never enter the snapshot. Empty
     /// by default (the snapshot path is unchanged).
@@ -212,6 +217,7 @@ impl Default for SnapshotOptions {
             profile: None,
             slab_storage_class: None,
             signing: None,
+            external_signing: None,
             exclusions: crate::exclusions::ExclusionRules::default(),
             snapshot_policy: None,
             windows_vss: None,
@@ -1884,6 +1890,27 @@ impl Vault {
         manifest_name: &str,
         thin_manifest: &[u8],
     ) -> Result<Option<String>> {
+        if let Some(record) = &opts.external_signing {
+            let dir = crate::externalkeys::mock_dir_from_env().ok_or_else(|| {
+                VaultError::Corrupt(format!(
+                    "external signing backend is not configured; set {} for the in-process mock KMS",
+                    crate::externalkeys::KMS_MOCK_DIR_ENV
+                ))
+            })?;
+            let handle = crate::externalkeys::ExternalSigningHandle::from_record(record, &dir)
+                .map_err(VaultError::from)?;
+            let digest = limnifs_core::hash_section(thin_manifest);
+            let sig_bytes = limnifs_core::external_key::sign_manifest_to_limsig_with_external_key(
+                &handle, &digest,
+            )
+            .map_err(|error| {
+                VaultError::Corrupt(format!("external manifest signing failed: {error}"))
+            })?;
+            let sig_name = format!("{manifest_name}.sig");
+            atomic_write(&self.dir.join(SNAPSHOTS_DIR).join(&sig_name), &sig_bytes)?;
+            crate::vaultkeys::register_external_signer(self.dir(), record)?;
+            return Ok(Some(sig_name));
+        }
         let Some(identity) = &opts.signing else {
             return Ok(None);
         };

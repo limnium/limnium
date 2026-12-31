@@ -808,6 +808,8 @@ fn key_state_type_is_still_public() {
         metadata_sealed: false,
         per_drop_keys: false,
         custody: None,
+        custody_policy: None,
+        external_signer: None,
     };
     assert_eq!(state.generation, 1);
     // Accept both bare and prefixed classical keys.

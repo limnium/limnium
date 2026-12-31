@@ -57,6 +57,7 @@ use limnifs_core::vault_crypto::{self, VaultKey};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
+use crate::externalkeys::ExternalSignerRecord;
 use crate::keycustody::{
     self, CustodyHandle, CustodyState, HardwareKeyBackend, HardwareProvider, SOFTWARE_PROVIDER,
 };
@@ -1335,6 +1336,22 @@ pub fn register_signer(vault_dir: &Path, signer: &SignerKey) -> Result<()> {
     atomic_write_private(&dir.join(SIGNERS_FILE), text.as_bytes())
 }
 
+/// Pin the public key of an external (KMS-held) ML-DSA-87 signer in
+/// `<vault>/keys/signers.json` (#293). Only the public key is stored.
+///
+/// # Errors
+///
+/// Returns an error when the record's public key is malformed or the
+/// signer file cannot be written.
+pub fn register_external_signer(vault_dir: &Path, record: &ExternalSignerRecord) -> Result<()> {
+    let public_key = record.public_key_bytes().map_err(VaultError::from)?;
+    let signer = SignerKey {
+        scheme: SignerScheme::MlDsa87,
+        public_key,
+    };
+    register_signer(vault_dir, &signer)
+}
+
 /// Trusted manifest signer public keys pinned in the vault (empty when
 /// none have been registered). Legacy bare-hex entries are Ed25519.
 ///
@@ -1387,10 +1404,68 @@ pub struct KeyState {
     /// files (defaults to `false`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub per_drop_keys: bool,
-    /// Hardware-backed key custody binding (#204), when bound. `None`
-    /// for software identity-file custody (the default).
+    /// Hardware-backed or external-key custody binding (#204, #293),
+    /// when bound. `None` for software identity-file custody (the
+    /// default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody: Option<CustodyState>,
+    /// Custody policy (#293): require external custody for vault
+    /// unlock/signing. Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody_policy: Option<CustodyPolicy>,
+    /// Bound external signing key (#293): ML-DSA-87 held by an external
+    /// KMS; only the public key, provider and non-secret reference are
+    /// stored. Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_signer: Option<ExternalSignerRecord>,
+}
+
+/// Custody policy (#293): fail-closed requirements for external custody.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CustodyPolicy {
+    /// Vault unlock/rotate must use an external/hardware custody key
+    /// (software identities are refused, including as fallback).
+    #[serde(default)]
+    pub require_external: bool,
+    /// Manifest signing must use the bound external signing key; file
+    /// based signing keys and unsigned snapshots are refused.
+    #[serde(default)]
+    pub require_external_signing: bool,
+}
+
+impl CustodyPolicy {
+    /// Whether no policy flag is set.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        !self.require_external && !self.require_external_signing
+    }
+}
+
+/// Report from setting the custody policy (#293).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CustodyPolicyReport {
+    /// Whether external custody is required for unlock.
+    pub require_external: bool,
+    /// Whether external custody is required for signing.
+    pub require_external_signing: bool,
+    /// Current key generation.
+    pub generation: u64,
+    /// Update timestamp (unix ms).
+    pub updated_ms: u64,
+    /// Bytes written to key state.
+    pub bytes_written: u64,
+}
+
+/// Report from binding or rotating an external signing key (#293).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExternalSignerBindingReport {
+    /// Bound signer descriptor (no secrets).
+    pub signer: ExternalSignerRecord,
+    /// Whether the signer public key is now pinned in
+    /// `keys/signers.json`.
+    pub pinned: bool,
+    /// Pinned signer public key (hex).
+    pub public_key: String,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -2340,6 +2415,8 @@ impl VaultKeyStore {
                     metadata_sealed: false,
                     per_drop_keys: false,
                     custody: None,
+                    custody_policy: None,
+                    external_signer: None,
                 }));
             }
             return Ok(None);
@@ -2887,8 +2964,28 @@ impl VaultKeyStore {
     /// Returns an error when the vault is neither bound nor given a
     /// usable identity.
     pub fn unwrap_optional(&self, identity: Option<&RecipientIdentity>) -> Result<UnwrappedKey> {
+        let policy = self.custody_policy()?;
         if self.custody_state()?.is_some() {
-            return self.unwrap_with_custody();
+            match self.unwrap_with_custody() {
+                Ok(unwrapped) => return Ok(unwrapped),
+                Err(error) => {
+                    if policy.require_external {
+                        return Err(error);
+                    }
+                    if let Some(identity) = identity {
+                        if let Ok(unwrapped) = self.unwrap(identity) {
+                            return Ok(unwrapped);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if policy.require_external {
+            return Err(corrupt(
+                "custody policy requires external key custody, but the vault is not bound to \
+                 an external/hardware key; run `limnium keys bind --to <provider>`",
+            ));
         }
         let identity = identity.ok_or_else(|| {
             corrupt(
@@ -2951,8 +3048,28 @@ impl VaultKeyStore {
         &self,
         identity: Option<&RecipientIdentity>,
     ) -> Result<VaultKey> {
+        let policy = self.custody_policy()?;
         if self.custody_state()?.is_some() {
-            return self.load_vault_key_with_custody();
+            match self.load_vault_key_with_custody() {
+                Ok(key) => return Ok(key),
+                Err(error) => {
+                    if policy.require_external {
+                        return Err(error);
+                    }
+                    if let Some(identity) = identity {
+                        if let Ok(key) = self.load_vault_key(identity) {
+                            return Ok(key);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if policy.require_external {
+            return Err(corrupt(
+                "custody policy requires external key custody, but the vault is not bound to \
+                 an external/hardware key; run `limnium keys bind --to <provider>`",
+            ));
         }
         if !self.vault_key_path().exists() && !self.state_path().exists() {
             return Err(corrupt("vault has no encryption keys (unencrypted vault)"));
@@ -2991,8 +3108,27 @@ impl VaultKeyStore {
         &self,
         identity: Option<&RecipientIdentity>,
     ) -> Result<Option<crate::sealmeta::MetadataKey>> {
+        let policy = self.custody_policy()?;
         if self.custody_state()?.is_some() {
-            return Ok(Some(self.derive_metadata_key_with_custody()?));
+            match self.derive_metadata_key_with_custody() {
+                Ok(key) => return Ok(Some(key)),
+                Err(error) => {
+                    if policy.require_external {
+                        return Err(error);
+                    }
+                    if let Some(identity) = identity {
+                        if let Ok(key) = self.derive_metadata_key(identity) {
+                            return Ok(Some(key));
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if policy.require_external && identity.is_some() {
+            return Err(corrupt(
+                "custody policy requires external key custody; software identities are refused",
+            ));
         }
         identity
             .map(|identity| self.derive_metadata_key(identity))
@@ -3091,6 +3227,8 @@ impl VaultKeyStore {
             metadata_sealed: state.metadata_sealed,
             per_drop_keys: state.per_drop_keys,
             custody: Some(CustodyState::from_binding(&binding, now_ms)),
+            custody_policy: None,
+            external_signer: None,
         };
         let state_len = self.write_state(&new_state)?;
         let recipient_hex = hex_encode(&binding.x25519_recipient);
@@ -3145,6 +3283,12 @@ impl VaultKeyStore {
         identity: &RecipientIdentity,
         now_ms: u64,
     ) -> Result<KeyUnbindReport> {
+        if self.custody_policy()?.require_external {
+            return Err(corrupt(
+                "custody policy requires external/hardware key custody: clear it with \
+                 `limnium keys policy clear` before unbinding",
+            ));
+        }
         let state = self
             .state()?
             .ok_or_else(|| corrupt("vault has no encryption keys"))?;
@@ -3174,6 +3318,8 @@ impl VaultKeyStore {
             metadata_sealed: state.metadata_sealed,
             per_drop_keys: state.per_drop_keys,
             custody: None,
+            custody_policy: None,
+            external_signer: None,
         };
         let state_len = self.write_state(&new_state)?;
         let hardware_key_deleted = backend.delete_key(&handle.binding().hardware_key()).is_ok();
@@ -3190,6 +3336,213 @@ impl VaultKeyStore {
             bytes_written: envelope_len + state_len,
             envelope_bytes: self.envelope_bytes()?,
             hardware_key_deleted,
+        })
+    }
+
+    /// Active custody policy (default: both flags false).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if key state is malformed.
+    pub fn custody_policy(&self) -> Result<CustodyPolicy> {
+        Ok(self
+            .state()?
+            .and_then(|state| state.custody_policy)
+            .unwrap_or_default())
+    }
+
+    /// Record the custody policy in key state (#293).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault has no key state or the state
+    /// cannot be written.
+    pub fn set_custody_policy(
+        &self,
+        policy: CustodyPolicy,
+        now_ms: u64,
+    ) -> Result<CustodyPolicyReport> {
+        let mut state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys; initialize the vault first"))?;
+        state.custody_policy = if policy.is_empty() {
+            None
+        } else {
+            Some(policy)
+        };
+        state.updated_ms = now_ms;
+        let bytes_written = self.write_state(&state)?;
+        Ok(CustodyPolicyReport {
+            require_external: policy.require_external,
+            require_external_signing: policy.require_external_signing,
+            generation: state.generation,
+            updated_ms: now_ms,
+            bytes_written,
+        })
+    }
+
+    /// Bound external signing key descriptor, when configured (#293).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if key state is malformed.
+    pub fn external_signer(&self) -> Result<Option<ExternalSignerRecord>> {
+        Ok(self.state()?.and_then(|state| state.external_signer))
+    }
+
+    /// Bind an external ML-DSA-87 signing key held by `provider`'s KMS
+    /// (#293): create it in the backend if needed, record its non-secret
+    /// reference and public key in `keys/state.json`, and pin the public
+    /// key in `keys/signers.json`. The private key never enters Limnium.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a local hardware provider, a missing mock
+    /// KMS directory, backend failure, or missing key state.
+    pub fn bind_external_signer(
+        &self,
+        provider: HardwareProvider,
+        now_ms: u64,
+    ) -> Result<ExternalSignerBindingReport> {
+        if !provider.is_external() {
+            return Err(corrupt(format!(
+                "external signing requires an external KMS provider (pkcs11, kmip, aws-kms, \
+                 azure-kv, azure-hsm, gcp-kms, vault-transit); `{}` is a local hardware provider",
+                provider.as_str()
+            )));
+        }
+        let dir = crate::externalkeys::mock_dir_from_env().ok_or_else(|| {
+            corrupt(format!(
+                "external signing key creation requires an external KMS backend; set {} for the \
+                 in-process mock KMS",
+                crate::externalkeys::KMS_MOCK_DIR_ENV
+            ))
+        })?;
+        let record = crate::externalkeys::ensure_mock_signing_key(provider, &dir)
+            .map_err(VaultError::from)?;
+        let mut state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys; initialize the vault first"))?;
+        state.external_signer = Some(record.clone());
+        state.updated_ms = now_ms;
+        self.write_state(&state)?;
+        register_external_signer(&self.vault_dir, &record)?;
+        Ok(ExternalSignerBindingReport {
+            public_key: record.public_key.clone(),
+            signer: record,
+            pinned: true,
+        })
+    }
+
+    /// Remove the external signing key binding (the pinned public key
+    /// stays in `keys/signers.json` so existing signatures still verify).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if key state is malformed or cannot be written.
+    pub fn unbind_external_signer(&self, now_ms: u64) -> Result<bool> {
+        let Some(mut state) = self.state()? else {
+            return Ok(false);
+        };
+        let removed = state.external_signer.take().is_some();
+        if removed {
+            state.updated_ms = now_ms;
+            self.write_state(&state)?;
+        }
+        Ok(removed)
+    }
+
+    /// Rotate the bound custody key to a new backend version (#293):
+    /// unwrap the master key with the current custody handle, rotate the
+    /// key in the backend, derive a fresh recipient from the new public
+    /// key, and rewrite `vault.key` (preserving any software recipients
+    /// in mixed vaults). Bumps the generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault is not custody-bound, the backend
+    /// is unavailable or refuses rotation, or the state is malformed.
+    pub fn rotate_custody_key(&self, now_ms: u64) -> Result<KeyCustodyReport> {
+        let state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys"))?;
+        let custody = state
+            .custody
+            .clone()
+            .ok_or_else(|| corrupt("vault is not bound to external or hardware custody"))?;
+        let backend = keycustody::system_backend(custody.provider()?)?;
+        self.rotate_custody_key_with(backend.as_ref(), now_ms)
+    }
+
+    /// Rotate the bound custody key through an injected backend (#293).
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::rotate_custody_key`].
+    pub fn rotate_custody_key_with(
+        &self,
+        backend: &dyn HardwareKeyBackend,
+        now_ms: u64,
+    ) -> Result<KeyCustodyReport> {
+        let state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys"))?;
+        let custody = state
+            .custody
+            .clone()
+            .ok_or_else(|| corrupt("vault is not bound to external or hardware custody"))?;
+        let handle = CustodyHandle::from_state(backend, &custody)?;
+        let old_key = handle.binding().hardware_key();
+        let old_recipient = custody.recipient_bytes()?;
+        let (existing, key) = self.custody_entries_and_key(&handle)?;
+        let rotated = backend.rotate_key(&old_key)?;
+        let rotated_reference = rotated.reference.clone();
+        let binding = keycustody::create_binding_from_key(backend, rotated)?;
+        let mut entries: Vec<RecipientEntry> = existing
+            .into_iter()
+            .filter(|entry| entry.key != RecipientKey::X25519(old_recipient))
+            .collect();
+        entries.push(RecipientEntry {
+            key: RecipientKey::X25519(binding.x25519_recipient),
+            key_reference: Some(binding.key_reference.clone()),
+        });
+        sort_entries(&mut entries);
+        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        #[cfg(unix)]
+        self.restrict_envelope_file()?;
+        if rotated_reference != old_key.reference {
+            let _ = backend.delete_key(&old_key);
+        }
+        let generation = state.generation + 1;
+        let new_state = KeyState {
+            version: KEY_SCHEMA_VERSION,
+            aead: state.aead.clone(),
+            key_wrap: format.wrap_algorithm().to_string(),
+            generation,
+            created_ms: state.created_ms,
+            updated_ms: now_ms,
+            metadata_sealed: state.metadata_sealed,
+            per_drop_keys: state.per_drop_keys,
+            custody: Some(CustodyState::from_binding(&binding, now_ms)),
+            custody_policy: state.custody_policy,
+            external_signer: state.external_signer.clone(),
+        };
+        let state_len = self.write_state(&new_state)?;
+        let recipient_hex = hex_encode(&binding.x25519_recipient);
+        let recipient_key = RecipientKey::X25519(binding.x25519_recipient);
+        Ok(KeyCustodyReport {
+            bound: true,
+            provider: binding.provider.as_str().to_string(),
+            key_reference: binding.key_reference.clone(),
+            exportable: false,
+            recipient: recipient_hex.clone(),
+            recipient_id: recipient_key.recipient_id(),
+            hardware_public_key: hex_encode(&binding.hardware_public_key),
+            generation,
+            recipients: entries.iter().map(|entry| entry.key.to_hex()).collect(),
+            bytes_written: envelope_len + state_len,
+            envelope_bytes: self.envelope_bytes()?,
+            hardware_key_created: true,
         })
     }
 
@@ -3349,6 +3702,8 @@ impl VaultKeyStore {
             metadata_sealed: false,
             per_drop_keys: false,
             custody: None,
+            custody_policy: None,
+            external_signer: None,
         };
         let state_len = self.write_state(&state)?;
         Ok(KeyInitReport {
@@ -4150,6 +4505,8 @@ impl VaultKeyStore {
             metadata_sealed: state.metadata_sealed,
             per_drop_keys: state.per_drop_keys,
             custody: state.custody.clone(),
+            custody_policy: None,
+            external_signer: None,
         };
         let state_len = self.write_state(&new_state)?;
         Ok(KeyRotationReport {
