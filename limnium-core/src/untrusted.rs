@@ -199,6 +199,20 @@ pub fn borg_untrusted_parsers(bytes: &[u8]) -> usize {
     crate::borg::parse_items_for_fuzz(bytes).unwrap_or(0)
 }
 
+/// Drive every Time Machine foreign-backup parser (#205 phase 3) over
+/// arbitrary bytes: XML/binary plists, snapshot directory names, HFS+
+/// volume headers, B-tree nodes, and catalog records. Returns the decoded
+/// catalog record name length when the bytes are a valid catalog record
+/// (0 otherwise).
+#[must_use]
+pub fn time_machine_untrusted_parsers(bytes: &[u8]) -> usize {
+    let _ = crate::time_machine::parse_plist_for_fuzz(bytes);
+    let _ = crate::time_machine::parse_snapshot_name_for_fuzz(bytes);
+    let _ = crate::time_machine::parse_hfs_volume_header_for_fuzz(bytes);
+    let _ = crate::time_machine::parse_hfs_btree_node_for_fuzz(bytes);
+    crate::time_machine::parse_hfs_catalog_record_for_fuzz(bytes).unwrap_or(0)
+}
+
 /// Drive the QCOW2 header/L1/L2 parser and cluster reader (#251) over
 /// arbitrary bytes; returns the number of virtual bytes read when the
 /// bytes open as a qcow2 image (0 when rejected).
@@ -337,6 +351,15 @@ mod tests {
         let item = [0x81, 0xa4, b'p', b'a', b't', b'h', 0xa1, b'a'];
         assert_eq!(borg_untrusted_parsers(&item), 1);
         assert_eq!(borg_untrusted_parsers(b"\xc1"), 0);
+    }
+
+    #[test]
+    fn time_machine_parser_wrapper_rejects_junk_without_panicking() {
+        assert_eq!(time_machine_untrusted_parsers(b"not a plist"), 0);
+        assert_eq!(time_machine_untrusted_parsers(b""), 0);
+        assert_eq!(time_machine_untrusted_parsers(b"\xff\xfe\x00"), 0);
+        let valid_xml = b"<plist><dict><key>A</key><string>b</string></dict></plist>";
+        assert_eq!(time_machine_untrusted_parsers(valid_xml), 0);
     }
 
     #[test]

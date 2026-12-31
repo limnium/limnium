@@ -211,3 +211,147 @@ vault `find`.
   `borg-keyfile.key`), `borg-blake2-repo`, `borg-auth-repo`, and
   `borg-none-repo` — small single-archive repositories covering the
   keyfile, repokey-blake2, authenticated, and unencrypted modes.
+
+## Phase 3: Time Machine backups
+
+Time Machine backup stores are read by a pure-Rust reader in
+`limnium-core/src/time_machine.rs`; no `tmutil`, `hdiutil`, or other
+subprocess is invoked and the store is opened read-only.
+
+```sh
+# Show the snapshots in a Time Machine backup store (volume root,
+# Backups.backupdb, a host directory, a *.backup directory, or an HFS+
+# *.sparsebundle / *.backupbundle image).
+limnium import time-machine --repo /Volumes/TimeMachine
+
+# Attach it read-only (only the path is recorded in attachments.json;
+# Time Machine stores carry no repository password of their own).
+limnium import time-machine --repo /Volumes/TimeMachine --attach \
+  [--name old-tm]
+
+# Browse, read, search and restore attached snapshots.
+limnium ls time-machine:2026-12-29-130000.backup
+limnium ls time-machine:2026-12-29-130000.backup --path Users/me/Documents
+limnium cat time-machine:2026-12-29-130000.backup Users/me/Documents/notes.md
+limnium find notes --snapshot time-machine:2026-12-29-130000.backup
+limnium find '*.md' --snapshot time-machine:2026-12-29-130000.backup --path Users/me
+limnium restore time-machine:2026-12-29-130000.backup --to ./restore
+limnium restore time-machine:2026-12-29-130000.backup \
+  --path Users/me/Documents --to ./docs
+
+# Optional: copy a snapshot (default: latest complete snapshot, skipping
+# .inProgress) into the vault as a real Limnium snapshot; existing vault
+# content is reused (dedup).
+limnium import time-machine --repo /Volumes/TimeMachine --into-vault \
+  [--snapshot 2026-12-29-130000.backup] [--tag time-machine]
+```
+
+Selector syntax: `time-machine:<snapshot-id-or-prefix>`,
+`time-machine:<snapshot-directory-name>` (e.g.
+`2026-12-29-130000.backup`), `time-machine:<host>/<name>`, a date prefix
+(`2026-12-29`), or a bare 4–64 hex snapshot-ID prefix when it is not a
+decimal vault sequence number. `time-machine:` is the canonical prefix;
+`tm:` and `timemachine:` are accepted aliases. Attachments live in
+`<vault>/attachments.json` with mode `0600`; no secret is stored (Time
+Machine backup disks are not natively encrypted — FileVault/volume
+encryption must be unlocked by the OS before attaching, or the image
+mounted).
+
+### Layouts, metadata, and hard links
+
+- **Directory layouts.** A volume root containing `Backups.backupdb`
+  (or `Backup.backupdb`), the database directory itself, a host/machine
+  directory, a single snapshot directory, or a `*.backup` directory are
+  all accepted (`layout`: `backupdb`, `backupdb-host`, or
+  `backup-directory`). Snapshot directories are named
+  `YYYY-MM-DD-HHMMSS` with optional `.backup` and `.inProgress`
+  suffixes. Parent folders holding exactly one bundle are opened
+  transparently.
+- **`.inProgress` snapshots.** Interrupted/running backups are listed
+  with `in_progress: true` and remain selectable for `ls`/`find`/`cat`/
+  `restore` when named explicitly. A default `--into-vault` import picks
+  the latest complete snapshot and refuses when only `.inProgress`
+  snapshots exist (pass `--snapshot` to import one explicitly).
+- **Trees and metadata.** When a snapshot directory has a `Data/`
+  subdirectory it is the snapshot root; classic `Backups.backupdb`
+  snapshots without `Data/` expose their volume directories at the
+  snapshot root and hide snapshot-root metadata (dotfiles,
+  `BackupHostInfo.plist`, `Directory.xml`, `Info.plist`,
+  `backup_manifest.plist`, `Results.plist`, `SnapshotHistory.plist`).
+  `BackupHostInfo.plist` / `Info.plist` (XML plists and binary
+  `bplist00` plists) supply `BackupHostName`, `BackupHostUUID`, and
+  `BackupHostOSVersion` (`hostname`, `host_uuid`, `os_version`); all
+  scalar keys are also exposed in `metadata`. A `Directory.xml` file is
+  flagged (`directory_xml: true`) and, when it parses as a plist, its
+  scalar keys appear under `metadata["directory_xml.*"]`.
+- **Hard links and clones.** Files hard-linked across snapshots (the
+  classic Time Machine hard-link farm) and APFS clones read as normal
+  files. Hard-linked files within one snapshot are restored as hard
+  links (`hardlinks` in the restore report) when the platform permits,
+  using the current platform APIs.
+- **`find` mapping.** `--tag` matches the snapshot directory name
+  exactly; `--source` matches the host name or snapshot name
+  prefix/glob; all path/extension/size/metadata/content filters behave
+  like the vault `find`.
+
+### HFS+ sparsebundle images
+
+- `*.sparsebundle` and `*.backupbundle` directories are read band by
+  band: `Info.plist` (`band-size`, `size`), `token`, and
+  `bands/<hex>` files (missing/short bands read as zeros). The
+  reconstructed raw volume image is parsed as HFS+: volume header,
+  catalog B-tree (folder/file/thread records, UTF-16 names), extents
+  overflow B-tree (`x` extent lookups beyond the 8 inline extents),
+  HFS+ file hard links (`hlnk`/`hfs+` records resolving to `iNode*`
+  entries in the private data directory) and Time Machine directory
+  hard links (`fdrp`/`MACS` records resolving to `dir_*` entries in
+  `.HFS+ Private Directory Data\r`).
+- **APFS-formatted images are not parsed directly.** An APFS container
+  (`NXSB`, including inside a GPT partition) is detected and rejected
+  with an explicit message: mount the image (Finder or
+  `hdiutil attach -readonly <image>`), then attach the mounted
+  `Backups.backupdb` directory with `limnium import time-machine --repo
+  <mountpoint> --attach`. Local APFS Time Machine snapshots on the boot
+  volume remain covered by the opt-in APFS hook (`limnium backup
+  --apfs-snapshot`, `limnium recovery apfs --list/--create`), which is a
+  consistency aid, not an image reader.
+- Restore materializes directories, regular files, symlinks, Unix
+  permission bits, and modification times (HFS+ catalog timestamps for
+  image snapshots); ownership, ACLs, and xattrs are not applied on
+  attached restores. On Windows hosts without symlink privilege, symlink
+  entries are recorded in `skipped` instead of failing the restore.
+  APFS clone semantics and file flags are not reproduced by a restore.
+
+### Security notes
+
+- Untrusted store data is bounded: sparsebundle band size/virtual size/
+  band count, HFS+ volume size, B-tree node size/node count/record
+  count, catalog record count, fork extent count, file size (512 MiB
+  attached-read cap), and metadata plist size/object/depth limits.
+  Catalog names and request paths are rejected if they are empty, `.`,
+  `..`, or contain `/`, `\`, or NUL, and directory-hard-link chains and
+  B-tree leaf chains are cycle-checked — a malicious backup cannot write
+  outside the restore target.
+- Symlinks are never followed when resolving a path inside a snapshot,
+  so a symlinked intermediate directory cannot escape the snapshot root.
+- The parsers are exposed through
+  `limnium_core::untrusted::time_machine_untrusted_parsers` and driven
+  by the `time_machine_repo` fuzz target
+  (`fuzz/fuzz_targets/time_machine_repo.rs`): XML/binary plists,
+  snapshot names, HFS+ volume headers, B-tree nodes, and catalog
+  records.
+
+### Fixtures and tests
+
+- `limnium-core/tests/time_machine_migration.rs` and
+  `limnium-cli/tests/time_machine_import_cli.rs` generate tiny
+  Time Machine-style directory layouts in pure Rust on every platform
+  (`Backups.backupdb`, `*.backup`, `.inProgress`, binary plist metadata,
+  hardlinks, symlinks, empty directories) and a tiny HFS+ sparsebundle
+  image (including file and directory hard links and a fragmented file
+  fork).
+- On macOS, `hdiutil_sparsebundle_real_image_roundtrip` creates a real
+  HFS+ sparsebundle with `hdiutil`, mounts it, writes a Time Machine
+  layout, detaches it, and reads/restores it through
+  `TimeMachineRepo`; it self-skips with an explicit message when
+  `hdiutil` is unavailable or cannot attach images.
