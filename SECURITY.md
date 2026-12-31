@@ -8,6 +8,21 @@ coordinated disclosure from researchers and users.
 The full threat model, trust boundaries, hardening defaults, and the
 pre-1.0 security review / release-integrity plan live in
 [`docs/security/threat-model.md`](docs/security/threat-model.md).
+Companion documents:
+
+- [`docs/security/audit-readiness.md`](docs/security/audit-readiness.md) —
+  independent audit scope, control matrix, and evidence pack (the audit
+  itself has **not** been performed yet);
+- [`docs/security/supply-chain.md`](docs/security/supply-chain.md) —
+  SBOM, build provenance, reproducible builds, and model provenance;
+- [`docs/security/vulnerability-disclosure.md`](docs/security/vulnerability-disclosure.md)
+  and [`docs/security/advisory-template.md`](docs/security/advisory-template.md) —
+  maintainer runbook and GHSA/CVE template;
+- [`.well-known/security.txt`](.well-known/security.txt) — RFC 9116
+  contact/policy metadata (published at
+  `https://limnium.com/.well-known/security.txt`);
+- [`docs/security/audit-report-template.md`](docs/security/audit-report-template.md) —
+  publication template for the audit report once it exists.
 
 ## Supported versions
 
@@ -147,9 +162,14 @@ vulnerability or is out of scope, we will explain why.
   reverse proxy.
 - **Supply chain**: pinned lockfile, license boundary (`cargo-deny`), CI
   on three OSes plus MSRV, `unsafe` denied with audited targeted
-  allowances. Signed releases and SBOM publication are required gates
-  for 1.0 (see the threat model); they are not yet produced by a
-  release pipeline.
+  allowances. The release workflow generates a CycloneDX SBOM
+  (`scripts/validate-sbom.py` validates it), publishes checksums, and
+  attests build provenance; independent rebuilds of Linux/Windows
+  archives are compared by `.github/workflows/reproducibility.yml`. The
+  SLSA target is documented but not formally assessed, signed release
+  tags and Linux/Windows platform signing remain owner-gated, and the
+  independent review is still required before 1.0 (see the threat model
+  and [`docs/security/supply-chain.md`](docs/security/supply-chain.md)).
 
 ## Hardening defaults
 
@@ -196,11 +216,17 @@ like any other vulnerability under this policy. Fuzz targets use no
 Before the 1.0 release:
 
 - an independent third-party security review / penetration test is
-  required (plan and scope recorded in the threat model), with
-  critical/high findings fixed and verified;
+  required (plan, scope, control matrix, and evidence pack recorded in
+  [`docs/security/audit-readiness.md`](docs/security/audit-readiness.md),
+  with the publication template in
+  [`docs/security/audit-report-template.md`](docs/security/audit-report-template.md)),
+  with critical/high findings fixed and verified; **this review has not
+  been performed yet**;
 - the release pipeline must publish a CycloneDX SBOM for the workspace
   and binaries, sign release artifacts (and tags) with verifiable
-  provenance, and record reproducible-build checks.
+  provenance, and record reproducible-build checks (mechanical
+  controls are in [`docs/security/supply-chain.md`](docs/security/supply-chain.md);
+  signed tags and platform signing remain owner-gated).
 
 These gates are tracked in
 [`docs/security/threat-model.md`](docs/security/threat-model.md#11-pre-10-security-review-and-release-integrity-gates).

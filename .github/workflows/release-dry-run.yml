@@ -24,6 +24,12 @@ on:
       - "scripts/package-linux-appimage.sh"
       - "scripts/package-windows.ps1"
       - "scripts/ci-release-dry-run-cross.sh"
+      - "scripts/sbom.py"
+      - "scripts/validate-sbom.py"
+      - "scripts/assurance-checks.py"
+      - "scripts/rustsec-triage.py"
+      - "scripts/reproducibility-report.py"
+      - ".github/workflows/assurance.yml"
       - "scripts/generate-app-icon.py"
       - "scripts/update-appcast.py"
       - "scripts/update-homebrew-templates.py"
@@ -175,4 +181,52 @@ jobs:
             ${{ runner.temp }}/limnium-release-dry-run-windows/*.zip
             ${{ runner.temp }}/limnium-release-dry-run-windows/*.msi
             ${{ runner.temp }}/limnium-release-dry-run-windows/SHA256SUMS-windows
+          if-no-files-found: error
+
+  assurance-dry-run:
+    name: SBOM + provenance dry-run (no secrets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Generate and validate SBOM + checksums (deterministic)
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/limnium-release-dry-run-assurance"
+          mkdir -p "${OUT}"
+          python3 scripts/sbom.py --out "${OUT}/sbom.cyclonedx.json"
+          python3 scripts/validate-sbom.py --require-crate limnifs-core "${OUT}/sbom.cyclonedx.json"
+          (
+            cd "${OUT}"
+            sha256sum sbom.cyclonedx.json > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          # Provenance note: signed Sigstore attestations are produced only
+          # by the owner-gated release workflow (`actions/attest-build-provenance`).
+          # This dry-run records the exact inputs and SHA-256 without any
+          # secret so PRs can check reproducibility of the SBOM itself.
+          {
+            echo "SBOM dry-run (unsigned; no provenance attestation in PR context)"
+            echo "commit=${GITHUB_SHA}"
+            echo "workflow=${GITHUB_WORKFLOW}"
+            echo "sbom_sha256=$(cut -d' ' -f1 "${OUT}/SHA256SUMS")"
+            echo "rustc=$(rustc --version)"
+            echo "sbom_generator=scripts/sbom.py (cargo metadata --locked, CycloneDX 1.5)"
+          } > "${OUT}/PROVENANCE-NOTE.txt"
+          cat "${OUT}/PROVENANCE-NOTE.txt"
+
+      - name: Upload dry-run assurance artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: limnium-release-dry-run-assurance
+          path: |
+            ${{ runner.temp }}/limnium-release-dry-run-assurance/sbom.cyclonedx.json
+            ${{ runner.temp }}/limnium-release-dry-run-assurance/SHA256SUMS
+            ${{ runner.temp }}/limnium-release-dry-run-assurance/PROVENANCE-NOTE.txt
           if-no-files-found: error

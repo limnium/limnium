@@ -1,0 +1,148 @@
+name: Assurance
+
+# Security / supply-chain assurance gates (issue #294):
+#   * assurance-checks.py — security.txt (RFC 9116), SECURITY.md links,
+#     audit readiness pack, SHA-pinned Actions, workflow permissions,
+#     script self-tests, conservative secret scan;
+#   * deterministic CycloneDX SBOM from `cargo metadata --locked`,
+#     validated by scripts/validate-sbom.py;
+#   * RustSec advisory triage against deny.toml (`scripts/rustsec-triage.py`);
+#   * dependency review on pull requests;
+#   * zizmor + actionlint workflow audit (all actions pinned by SHA);
+#   * OpenSSF Scorecard (scheduled / main; non-publish, SARIF artifact).
+#
+# The release workflow keeps the canonical syft SBOM + Sigstore build
+# provenance attestations; this workflow gates every PR on the
+# machine-checkable parts and produces a reproducible dry-run SBOM.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: assurance-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Assurance checks + SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Assurance checks (security.txt, audit pack, workflow hardening, secret scan)
+        run: python3 scripts/assurance-checks.py
+
+      - name: Generate and validate deterministic SBOM
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 scripts/sbom.py --out dist/sbom.cyclonedx.json
+          python3 scripts/validate-sbom.py --require-crate limnifs-core dist/sbom.cyclonedx.json
+          ( cd dist && sha256sum sbom.cyclonedx.json > sbom.SHA256SUMS )
+          ( cd dist && sha256sum -c sbom.SHA256SUMS )
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: assurance-sbom
+          path: |
+            dist/sbom.cyclonedx.json
+            dist/sbom.SHA256SUMS
+          retention-days: 14
+
+  rustsec:
+    name: RustSec advisory triage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2
+        with:
+          tool: cargo-deny@0.20.2
+
+      - name: Triage advisories (unignored findings fail; ignores need reasons)
+        run: python3 scripts/rustsec-triage.py --deny-toml deny.toml --cargo-deny
+
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@56339e523c0409420f6c2c9a2f4292bbb3c07dd3 # v4.8.0
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure
+
+  workflow-lint:
+    name: Workflow audit (zizmor + actionlint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@e639db99335bc9038abc0e066dfcd72e23d26fb4 # v0.3.0
+        with:
+          inputs: .github/workflows
+          collect: workflows
+          online-audits: false
+          version: 1.30.1
+          advanced-security: false
+      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2
+        with:
+          tool: actionlint@1.7.9
+      - name: actionlint
+        run: actionlint
+
+  scorecard:
+    name: OpenSSF Scorecard
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      security-events: write
+      id-token: write
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: ossf/scorecard-action@4eaacf0543bb3f2c246792bd56e8cdeffafb205a # v2.4.3
+        with:
+          results_file: scorecard.sarif
+          results_format: sarif
+          publish_results: false
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: scorecard-sarif
+          path: scorecard.sarif
+          retention-days: 14

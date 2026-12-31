@@ -110,15 +110,77 @@ def render_markdown(report: dict) -> str:
     return "\n".join(lines)
 
 
+def self_test() -> int:
+    """Two identical rebuilds match; a one-byte difference mismatches."""
+    import subprocess
+    import tempfile
+
+    script = str(pathlib.Path(__file__).resolve())
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        for side in ("a", "b"):
+            build = root / f"build-{side}"
+            build.mkdir()
+            (build / "limnium-1.2.3-x86_64-linux.tar.gz").write_bytes(b"same-bytes")
+            (build / "rustc-version.txt").write_text("rustc 1.100.1\n", encoding="utf-8")
+        out = root / "report"
+        base = [
+            sys.executable,
+            script,
+            "--platform",
+            "linux",
+            "--version",
+            "1.2.3",
+            "--tag",
+            "v1.2.3",
+            "--out",
+            str(out),
+        ]
+        match = subprocess.run(
+            base + ["--a", str(root / "build-a"), "--b", str(root / "build-b")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if match.returncode != 0:
+            print(f"self-test: identical builds did not match: {match.stdout} {match.stderr}", file=sys.stderr)
+            return 1
+        report = json.loads((out / "reproducibility.json").read_text(encoding="utf-8"))
+        if not report["all_match"] or not report["platforms"]["linux"]["match"]:
+            print("self-test: report did not record a match", file=sys.stderr)
+            return 1
+        (root / "build-b" / "limnium-1.2.3-x86_64-linux.tar.gz").write_bytes(b"different")
+        mismatch = subprocess.run(
+            base + ["--a", str(root / "build-a"), "--b", str(root / "build-b")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if mismatch.returncode == 0:
+            print("self-test: different builds were reported as matching", file=sys.stderr)
+            return 1
+        report = json.loads((out / "reproducibility.json").read_text(encoding="utf-8"))
+        if report["all_match"]:
+            print("self-test: mismatch not recorded in report", file=sys.stderr)
+            return 1
+    print("reproducibility-report.py self-test: ok")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--platform", required=True, choices=sorted(ARTIFACT_GLOBS))
-    parser.add_argument("--version", required=True)
-    parser.add_argument("--tag", required=True)
-    parser.add_argument("--a", required=True, type=pathlib.Path)
-    parser.add_argument("--b", required=True, type=pathlib.Path)
-    parser.add_argument("--out", required=True, type=pathlib.Path)
+    parser.add_argument("--self-test", action="store_true", help="run built-in checks and exit")
+    parser.add_argument("--platform", required=False, choices=sorted(ARTIFACT_GLOBS))
+    parser.add_argument("--version")
+    parser.add_argument("--tag")
+    parser.add_argument("--a", type=pathlib.Path)
+    parser.add_argument("--b", type=pathlib.Path)
+    parser.add_argument("--out", type=pathlib.Path)
     args = parser.parse_args()
+    if args.self_test:
+        return self_test()
+    if not args.platform or not args.version or not args.tag or not args.a or not args.b or not args.out:
+        parser.error("--platform, --version, --tag, --a, --b and --out are required")
 
     glob = ARTIFACT_GLOBS[args.platform]
     artifact_a = single_artifact(args.a, glob, f"{args.platform} build A")
