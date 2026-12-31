@@ -155,7 +155,7 @@ limnium warm-back --slab slab-2-abcd1234 --execute
 ## Compression profiles per tier (#273)
 
 `limnium backup --profile NAME` accepts every compression profile the
-LimniFS 0.4.9 engine defines (`limnifs_write::config::profile::select`),
+LimniFS 0.4.11 engine defines (`limnifs_write::config::profile::select`),
 and `limnium backup --help` lists them all.
 `limnium_core::profile::PROFILES` is the single catalog the CLI
 validates against; a unit test pins it to the engine's profile set so
@@ -164,7 +164,7 @@ drift fails CI.
 | profile | family | summary |
 |---|---|---|
 | `max-speed` | fast | fastest create (LZ4, no tournament) |
-| `balanced` | fast / **active-tier default** | ZSTD text / LZ4 binary, fast create with good ratio |
+| `balanced` | fast / **active-tier default** | ZSTD q6 over 8 MiB solid-window groups + LZ4, fast create with good ratio |
 | `competitive` | fast | fast create with ratio competitive against SquashFS and DwarFS |
 | `web` | fast | static-site serving: 32 KiB chunks and 64 KiB decode frames |
 | `embedded` | fast | constrained readers: 16 KiB chunks, bounded decode, no categorizers |
@@ -221,35 +221,45 @@ frames without the role name) are the intermediate read bounds.
 
 ### Measured CPU / ratio trade-off
 
-Measured by the vault benchmark (`bench/results/2026-12-30.json`, engine
-0.4.9, the `limnium[balanced]` / `limnium[archive]` rows on the 16 MiB
+Measured by the vault benchmark (`bench/results/2026-12-31.json`, engine
+0.4.11, the `limnium[balanced]` / `limnium[archive]` rows on the 16 MiB
 deterministic profile-comparison corpus — half repetitive text, half
 incompressible noise — with 2 incremental mutation rounds):
 
 | profile | cold backup wall / CPU-s | cold image bytes | incr Δ bytes (2 rounds) | restore latest wall / CPU-s |
 |---|---|---|---|---|
-| `balanced` (active-tier default) | 0.28 / 0.07 | 8,426,045 | 586,045 | 0.05 / 0.02 |
-| `archive` (archive-tier default) | 0.34 / 0.64 | 8,393,335 | 1,385,129 | 0.06 / 0.03 |
+| `balanced` (active-tier default) | 0.19 / 0.09 | 8,422,068 | 585,049 | 0.05 / 0.02 |
+| `archive` (archive-tier default) | 0.30 / 0.65 | 8,393,335 | 1,385,129 | 0.08 / 0.04 |
 
 Two measured costs matter for the daemon maintenance window:
 
-* **Create CPU.** `archive` (the ratio-tier tournament) used ~9× the
-  create CPU of `balanced` (0.64 s vs 0.07 s) on this mixed corpus;
-  wall time was 0.34 s vs 0.28 s because the incompressible half is
-  stored verbatim. The 0.4% image-size gain here is muted because half
-  the corpus is incompressible noise; the create CPU gap is the cost
-  to budget for. If an archive-tier snapshot would exceed the
+* **Create CPU.** `archive` (the ratio-tier tournament) used ~7× the
+  create CPU of `balanced` (0.65 s vs 0.09 s) on this mixed corpus;
+  wall time was 0.30 s vs 0.19 s because the incompressible half is
+  stored verbatim. The ~0.34% image-size gain here is muted because
+  half the corpus is incompressible noise; the create CPU gap is the
+  cost to budget for. If an archive-tier snapshot would exceed the
   maintenance window, keep it on `balanced`/`max-ratio-fast`, or
   schedule the archive-tier snapshot off-peak — the tier default only
   applies when `--profile` is omitted, so a `max-ratio-fast` override
   is a one-flag mitigation.
 * **Incremental update transfer.** `archive`'s 128 KiB chunks and
   4 MiB incompressible-drop coalescing re-upload more on small updates
-  (1.32 MiB vs 572 KiB across the two rounds on noise files); the
+  (1.32 MiB vs 571 KiB across the two rounds on noise files); the
   active tier stays on `balanced`'s 64 KiB chunks for this reason.
 
-Warm-start, `ml-xform`, `precomp-deflate`/`precomp-jpeg` v2 and the
-corpus dictionary are engine 0.4.7+ wins that apply to real workloads
-(PDFs, deflate/JPEG containers, ML checkpoints, source trees) and are
+The engine 0.4.11 `balanced` profile adds an 8 MiB solid-window pass at
+ZSTD quality 6 (limnifs#637), so `balanced`'s create CPU on this corpus
+rose from 0.07 s to 0.09 s while archive's stayed at ~0.65 s; on real
+mixed source trees the pass recovers cross-file long-range redundancy
+(engine scorecard: silesia 43.96% → 29.88%, php 19.28% → 11.42%,
+python 35.65% → 24.74%, linux 26.53% → 13.85% at ~2× the chunk-only
+create CPU). Warm-start gating, `ml-xform`, `precomp-deflate`/
+`precomp-jpeg` v2 (predictors, PNG IDAT, progressive JPEG), the
+shuffle+xz item_size 2/8 probe, the unified-omnizip codec fixes
+(PPMd7, FLAC, Deflate64, Brotli, GLZA, LZ4/libdeflate), the
+`catalog`/corpus dictionary and the `s3-auth` S3 signer are engine
+0.4.7–0.4.11 wins that apply to real workloads (PDFs, deflate/JPEG
+containers, ML checkpoints, source trees, private S3 buckets) and are
 not exercised by the synthetic corpus; the benchmark numbers above are
 what the harness measured, not extrapolations.

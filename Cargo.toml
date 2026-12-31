@@ -110,25 +110,42 @@ limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 # TLS session resumption + bounded readahead prefetch (#611), the
 # `limni --remote` CLI path (#613) and limnifs-wasm (#616); 0.4.9 adds
 # the persistent bounded remote slab disk cache (RemoteFetchBudget::
-# {cache_dir, cache_max_bytes}, limnifs_core::remote_cache) (#617). The
-# 0.4.x line has no breaking API change (semver checks pass every
+# {cache_dir, cache_max_bytes}, limnifs_core::remote_cache) (#617).
+# 0.4.10 adds S3 SigV4 request signing behind the opt-in `s3-auth`
+# feature (S3Locator::with_credentials / from_env, STS session tokens,
+# pure-Rust HMAC-SHA256; limnifs#638), flatten refusing
+# dictionary-bearing layers by name (limnifs#632), and the refreshed
+# scorecard (#639). 0.4.11 moves every codec wrapper onto the unified
+# `omnizip` crate (per-codec features) for the post-0.21.136 PPMd7 /
+# FLAC / Deflate64 / Brotli / GLZA / LZ4 / libdeflate fixes
+# (limnifs#631), gates the max-ratio warm-start encoded pass on prefix
+# similarity (limnifs#633), adds shuffle+xz item_size 2/8 with per-group
+# probing for f16/bf16 and int64 weights (limnifs#634), extends
+# precomp-deflate predictor coverage and PNG IDAT measurements
+# (limnifs#635), adds progressive JPEG to precomp-jpeg (limnifs#636),
+# improves balanced solid-group compression at balanced speed
+# (limnifs#637), and adds CLI S3 auth for `limni --remote` (limnifs#644).
+# The 0.4.x line has no breaking API change (semver checks pass every
 # release).
 # `http` enables the engine's range-streaming HttpLocator (#2 tiered
 # locator); it is pure std TCP, no new dependency. `http-tls` adds the
 # engine's HTTPS reads (`ImageReader::open_manifest_only` over https,
 # rustls + webpki-roots + aws-lc-rs) for network-first manifest reads.
-# `key-wrap` + `signing` are the product-side vault encryption
-# primitives for issue #5 (HPKE X25519 envelopes, Ed25519 manifests).
+# `s3-auth` adds the pure-Rust AWS SigV4 signer for S3Locator (private
+# buckets, STS session tokens; hmac/sha2 are already in the tree, no
+# new dependency and no C). `key-wrap` + `signing` are the product-side
+# vault encryption primitives for issue #5 (HPKE X25519 envelopes,
+# Ed25519 manifests).
 # `signing-mldsa` (ML-DSA-65/87 manifest signatures) and `key-wrap-pq`
 # (hybrid X25519+ML-KEM-768 key wrap) stay opt-in per the owner's policy
 # until the product exposes post-quantum paths; they are deliberately
 # not enabled here.
-limnifs-core = { version = "0.4.9", features = ["http", "http-tls", "key-wrap", "signing"] }
+limnifs-core = { version = "0.4.11", features = ["http", "http-tls", "s3-auth", "key-wrap", "signing"] }
 # `xattr` turns on host extended-attribute capture (macOS com.apple.*
 # resource forks/FinderInfo, user.* xattrs) during snapshot surveys
 # (#19, #23). The crate is MIT/Apache-2.0 and pure Rust.
-limnifs-write = { version = "0.4.9", features = ["xattr"] }
-limnifs-format = "0.4.9"
+limnifs-write = { version = "0.4.11", features = ["xattr"] }
+limnifs-format = "0.4.11"
 clap = { version = "4.5", features = ["derive", "string", "env"] }
 # Shell completion scripts and roff man pages generated from the clap
 # command tree (`limnium completions`, `limnium man`); both are MIT/Apache-2.0
@@ -193,7 +210,7 @@ fuse3 = { version = "=0.8.1", default-features = false, features = ["tokio-runti
 async-notify = "=0.3.2"
 tokio = { version = "1", features = ["rt", "signal", "time", "net"] }
 # Cargo.lock pins getrandom 0.4.3 / libc 0.2.192 / mio 1.2.4 / socket2 0.6.5.
-# limnifs-core 0.4.9 requires libc >= 0.2.192; gpui's zed-async-tar pulls
+# limnifs-core 0.4.x requires libc >= 0.2.192; gpui's zed-async-tar pulls
 # xattr 0.2.3, whose Linux build needs libc::ENOATTR (removed from libc
 # 0.2.190), so [patch.crates-io] maps xattr 0.2.3 to the local shim in
 # vendor/xattr-0.2.3 (delegates to xattr 1.x). Update getrandom / mio /
@@ -205,7 +222,7 @@ tokio = { version = "1", features = ["rt", "signal", "time", "net"] }
 [profile.dev.package.scrypt]
 opt-level = 3
 
-# limnifs-core 0.4.9 requires libc >= 0.2.192, but gpui 0.2.2's
+# limnifs-core 0.4.x requires libc >= 0.2.192, but gpui 0.2.2's
 # zed-async-tar depends on xattr 0.2.3, which does not build on Linux once
 # libc::ENOATTR is gone (libc >= 0.2.190). Map xattr 0.2.3 to a local shim
 # that forwards the 0.2 API to xattr 1.x (already in the graph). Cargo

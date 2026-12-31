@@ -754,7 +754,7 @@ fn decompress_payload(data: &[u8], depth: usize) -> Result<Vec<u8>> {
             Ok(writer.buf)
         }
         (0x03, 0x00) => {
-            let out = omnizip_zstd::decompress(payload, 0)
+            let out = omnizip::zstd::decompress(payload, 0)
                 .map_err(|error| corrupt(format!("zstd decompression failed: {error}")))?;
             if out.len() > MAX_DATA_SIZE {
                 return Err(corrupt(format!(

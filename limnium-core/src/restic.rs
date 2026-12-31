@@ -745,7 +745,7 @@ impl ResticRepo {
         } else {
             let expected = usize::try_from(location.uncompressed_length)
                 .map_err(|_| corrupt("blob uncompressed length too large"))?;
-            let decompressed = omnizip_zstd::decompress(&plain, 0).map_err(|error| {
+            let decompressed = omnizip::zstd::decompress(&plain, 0).map_err(|error| {
                 corrupt(format!("zstd decompress failed for {blob_id}: {error}"))
             })?;
             if decompressed.len() != expected {
@@ -1560,7 +1560,7 @@ fn decode_unpacked(version: u32, plain: Vec<u8>) -> Result<Vec<u8>> {
             plain[0]
         )));
     }
-    omnizip_zstd::decompress(&plain[1..], 0)
+    omnizip::zstd::decompress(&plain[1..], 0)
         .map_err(|error| corrupt(format!("zstd decompress of unpacked JSON failed: {error}")))
 }
 
