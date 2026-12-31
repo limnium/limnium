@@ -1179,6 +1179,7 @@ mod tests {
     fn enforcer_records_hash_chained_decisions() {
         let dir = tempdir("enforcer");
         let policy = policy();
+        policy.save(&dir).expect("save policy");
         let enforcer = ResidencyEnforcer::new(&dir, policy);
         let ok = enforcer
             .enforce(
