@@ -298,15 +298,21 @@ pub use s3::{
     S3ObjectLockConfiguration, S3ObjectRetention, S3RestoreConfig, S3Transport,
 };
 pub use saas::{
-    add_source_endpoint, load_source_config, remove_source_endpoint, save_source_config,
+    add_source_endpoint, estimate_source_cost, export_source, load_source_config,
+    remove_source_endpoint, save_source_config, scheduled_source_ids, source_cost_estimate,
     source_dir, source_mirror_dir, source_status, sync_all_sources, sync_all_sources_with,
-    sync_source, sync_source_with, GmailMessageMetadata, IcsAttendee, IcsEvent, IcsEventTime,
-    OutlookMetadata, SourceConfig, SourceEndpoint, SourceError, SourceItemState, SourceKind,
+    sync_source, sync_source_with, verify_source, GmailAttachmentMetadata, GmailMessageMetadata,
+    IcsAttendee, IcsEvent, IcsEventTime, OutlookMetadata, SourceConfig, SourceConflict,
+    SourceCostEstimate, SourceEndpoint, SourceError, SourceExportFormat, SourceExportOptions,
+    SourceExportReport, SourceExportedFile, SourceItemState, SourceKind, SourceSizeMismatch,
     SourceState, SourceStatus, SourceSyncOptions, SourceSyncReport, SourceTombstone,
-    SourceTombstoneManifest, DEFAULT_CALENDAR_BASE, DEFAULT_CHUNK_BYTES, DEFAULT_DRIVE_BASE,
-    DEFAULT_GMAIL_BASE, DEFAULT_GOOGLE_TOKEN_URL, DEFAULT_GRAPH_BASE, DEFAULT_MAX_RETRY_AFTER_MS,
-    DEFAULT_MICROSOFT_TOKEN_URL, GOOGLE_WORKSPACE_SCOPE, MICROSOFT_365_SCOPE, SOURCES_CONFIG_FILE,
-    SOURCES_DIR, SOURCE_MIRROR_DIR, SOURCE_STATE_FILE, SOURCE_STATE_VERSION, SOURCE_TAG_PREFIX,
+    SourceTombstoneManifest, SourceVerifyReport, DEFAULT_ADMIN_BASE, DEFAULT_ATLASSIAN_TOKEN_URL,
+    DEFAULT_BOX_TOKEN_URL, DEFAULT_CALENDAR_BASE, DEFAULT_CHAT_BASE, DEFAULT_CHUNK_BYTES,
+    DEFAULT_DRIVE_BASE, DEFAULT_DROPBOX_TOKEN_URL, DEFAULT_GMAIL_BASE, DEFAULT_GOOGLE_TOKEN_URL,
+    DEFAULT_GRAPH_BASE, DEFAULT_MAX_RETRY_AFTER_MS, DEFAULT_MICROSOFT_TOKEN_URL,
+    DEFAULT_PEOPLE_BASE, DEFAULT_SALESFORCE_TOKEN_URL, DEFAULT_SLACK_TOKEN_URL,
+    GOOGLE_WORKSPACE_SCOPE, MICROSOFT_365_SCOPE, SOURCES_CONFIG_FILE, SOURCES_DIR,
+    SOURCE_MIRROR_DIR, SOURCE_STATE_FILE, SOURCE_STATE_VERSION, SOURCE_TAG_PREFIX,
     SOURCE_TOMBSTONE_FILE, SOURCE_TOMBSTONE_VERSION,
 };
 pub use scrub::{

@@ -25,6 +25,12 @@ pub use saas::{MockGoogleWorkspace, MockMicrosoft365, MockNextcloud};
 pub mod cloud_workloads;
 #[allow(unused_imports)]
 pub use cloud_workloads::MockWorkloadApi;
+pub mod enterprise;
+#[allow(unused_imports)]
+pub use enterprise::{
+    MockBox, MockConfluence, MockDropboxSource, MockGitHub, MockGitLab, MockJira, MockSalesforce,
+    MockServiceNow, MockSlack,
+};
 pub mod gcs_azure;
 pub mod sftp;
 pub mod smb;

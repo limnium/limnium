@@ -1,15 +1,25 @@
-# SaaS backup sources (#219)
+# SaaS backup sources (#219, #300)
 
 Limnium's destination **providers** (`docs/providers.md`) push vault
 slabs to object storage. SaaS **sources** are the other direction: they
 pull cloud data into the vault so the same vault backs up Google
-Workspace, Microsoft 365, and Nextcloud data.
+Workspace, Microsoft 365, Nextcloud, Salesforce, ServiceNow, Slack, Box,
+Dropbox, Jira, Confluence, GitHub, and GitLab data.
 
-| Kind | Services | API | Resumable cursor |
-|---|---|---|---|
-| `google-workspace` | `drive`, `gmail`, `calendar` | Drive `files`/`changes`, Gmail `messages`/`history`/`labels`, Calendar `events` with `syncToken` | Drive `startPageToken`/`newStartPageToken`, Gmail `historyId`, Calendar `nextSyncToken` per calendar |
-| `microsoft-365` | `onedrive`, `outlook` | Microsoft Graph `/me/drive/root/delta`, `/me/mailFolders/{folder}/messages/delta`, `/me/messages/{id}/$value` | Graph `@odata.deltaLink` per service/folder |
-| `nextcloud` | `webdav` | WebDAV `PROPFIND` Depth 1 + ranged `GET` (`/remote.php/dav/files/<user>/...`) | Per-path ETag/size fingerprint map |
+| Kind | Services | API | Resumable cursor | Stored formats |
+|---|---|---|---|---|
+| `google-workspace` | `drive`, `gmail`, `calendar`, `contacts`, `chat`, `admin` | Drive `files`/`changes`/`drives`/`permissions`/`revisions`, Gmail `messages`/`history`/`labels`/`threads`/`attachments`, Calendar `events` with `syncToken`, People `connections`, Chat `spaces`/`messages`, Admin Directory `users`/`groups`/`orgunits` | Drive `startPageToken`/`newStartPageToken`, Gmail `historyId`, Calendar `nextSyncToken` per calendar; full-list reconciliation for Contacts/Chat/Admin | `.eml`+JSON, `.ics`+JSON, Office `.docx`/`.xlsx`/`.pptx`/`.pdf`, `.vcf`+JSON, JSON |
+| `microsoft-365` | `onedrive`, `outlook`, `exchange`, `sharepoint`, `teams`, `entra` | Graph `/me/drive/root/delta`, `/me/mailFolders/{folder}/messages/delta`, `/me/calendars/{id}/events/delta`, `/me/contacts/delta`, `/sites`/`/drives` delta, `/teams`/channels/messages delta + channel files, `/groups/delta` + Entra metadata | Graph `@odata.deltaLink` per service/folder/calendar/drive/channel; `extra_cursors` map | `.eml`+JSON, `.ics`+JSON, `.vcf`+JSON, original bytes, JSON |
+| `nextcloud` | `webdav` | WebDAV `PROPFIND` Depth 1 + ranged `GET` (`/remote.php/dav/files/<user>/...`) | Per-path ETag/size fingerprint map | original bytes |
+| `salesforce` | `objects`, `attachments`, `metadata` | REST `query`/`queryAll` (SOQL), `ContentVersion/VersionData`, `/sobjects` describe | `SystemModstamp` cursor per object (`salesforce:object:<Object>`) | JSON records, original `ContentVersion` bytes, JSON metadata |
+| `servicenow` | `tables`, `attachments` | Table API `api/now/table/<table>`, `sys_audit_delete`, `api/now/attachment` | `sys_updated_on` cursor per table (`servicenow:table:<table>`) | JSON records, original attachments |
+| `slack` | `channels`, `users`, `files` | `conversations.list`/`history`, `users.list`, `files.list` + download | `oldest` timestamp per channel (`slack:channel:<id>`) + full channel/file reconciliation | JSON messages/users/channels, original files |
+| `box` | `files` | Recursive `folders/{id}/items`, `files/{id}/content`, `events` stream | `stream_position` (`box:events`) | original bytes + JSON metadata |
+| `dropbox` | `files` | `files/list_folder` + `continue`, `files/download` | Dropbox cursor (`dropbox:files`) | original bytes + JSON metadata |
+| `jira` | `issues`, `attachments` | `/rest/api/3/project`, `/search`, attachment content | `updated` timestamp per project (`jira:project:<KEY>`) | JSON issues, original attachments |
+| `confluence` | `pages`, `attachments` | `/wiki/rest/api/space`, `/search` (CQL), child attachments + download | `lastmodified` minute per space (`confluence:space:<KEY>`) | JSON pages (body+metadata), original attachments |
+| `github` | `repos`, `issues`, `pulls`, `releases`, `files`, `lfs` | REST `/orgs/<org>/repos`/`/user/repos`, issues `since`, pulls, releases, git trees/blobs, LFS batch/download | `updated_at` per repo (`github:github-issues:<repo>`, `github:github-pulls:<repo>`) | JSON issues/pulls/releases, original files/LFS objects |
+| `gitlab` | `repos`, `issues`, `merge_requests`, `releases`, `files`, `lfs` | API v4 `/projects`, `/groups/<group>/projects`, issues, merge requests, releases, repository tree/raw files, LFS batch/download | `updated_at` per project (`gitlab:gitlab-issues:<project>`, `gitlab:gitlab-mrs:<project>`) | JSON issues/MRs/releases, original files/LFS objects |
 
 Every source is read-only against the provider. Each sync updates a
 local mirror (`<vault>/sources/<id>/mirror/`) with only the changed
@@ -52,11 +62,18 @@ id order. `limnium source sync --tag <tag>` overrides the default
 ## CLI reference
 
 ```text
-limnium source add --id <id> --kind google-workspace|microsoft-365|nextcloud [options]
+limnium source add --id <id> --kind <kind> [options]
 limnium source list
 limnium source status [--id <id>]
 limnium source sync [--id <id>] [--tag <tag>]
+limnium source verify --id <id>
+limnium source export --id <id> --to <dir> [--format native|eml|ics|json|csv] [--dry-run] [--overwrite] [--snapshot <seq>]
+limnium source cost --id <id>
 limnium source remove --id <id>
+
+Kinds: `google-workspace`, `microsoft-365`, `nextcloud`, `salesforce`,
+`servicenow`, `slack`, `box`, `dropbox`, `jira`, `confluence`, `github`,
+`gitlab`.
 ```
 
 `add` options (all optional except the kind-specific ones; empty lists
@@ -64,12 +81,12 @@ use the kind defaults):
 
 | Flag | Meaning |
 |---|---|
-| `--services drive,gmail,calendar` / `--services onedrive,outlook` / `--services webdav` | Restrict the service subset (default: every service for the kind) |
+| `--services <list>` | Restrict the service subset (default: every default service for the kind; Google adds `contacts,chat,admin`, Microsoft adds `exchange,sharepoint,teams,entra`) |
 | `--token-ref file:PATH` or `--token-ref keychain:SERVICE/ACCOUNT` | OAuth token reference (Google/Microsoft) |
 | `--client-id <id>` | OAuth client id for refresh-token exchange (Google/Microsoft) |
 | `--client-secret-ref env:VAR\|file:PATH\|keychain:SERVICE/ACCOUNT` | Optional OAuth client secret reference |
 | `--token-url <url>` | OAuth token endpoint override |
-| `--drive-base`, `--gmail-base`, `--calendar-base` | Google API base overrides (tests/self-hosted proxies) |
+| `--drive-base`, `--gmail-base`, `--calendar-base`, `--people-base`, `--chat-base`, `--admin-base` | Google API base overrides (tests/self-hosted proxies) |
 | `--calendars primary,work@example.com` | Calendar ids (default `primary`) |
 | `--graph-base <url>` | Microsoft Graph API base override |
 | `--mail-folders inbox,archive` | Outlook mail folders (default `inbox`) |
@@ -77,6 +94,15 @@ use the kind defaults):
 | `--username <name>` | Nextcloud user name |
 | `--app-password-ref keychain:SERVICE/ACCOUNT` | Nextcloud share-scoped app password (keychain only) |
 | `--remote-path Photos/2024` | Nextcloud remote folder to mirror (default `/`) |
+| `--api-base <url>` | Generic enterprise API root override (e.g. `https://acme.atlassian.net/rest/api/3`) |
+| `--site <host-or-url>` | Instance/site for Salesforce, ServiceNow, Jira, Confluence (derives the API root and ServiceNow token URL) |
+| `--credential-ref keychain:SERVICE/ACCOUNT` | Keychain-only API token / personal access token for GitHub and GitLab (`env:`/`file:`/inline values refused) |
+| `--organization <org-or-group>` | GitHub organization or GitLab group for repository discovery |
+| `--repository <owner/repo>` (repeatable) | Explicit GitHub/GitLab repository filter |
+| `--project <key>` (repeatable) | Jira project keys or Confluence space keys (default: discover) |
+| `--table <name>` (repeatable) | Salesforce objects or ServiceNow tables (defaults: Salesforce `Account,Case,Contact,ContentVersion,Opportunity`; ServiceNow `change_request,incident,kb_knowledge,problem,sys_user`) |
+| `--channel <id-or-name>` (repeatable) | Slack conversations to sync (default: all) |
+| `--sync-every-secs <n>` | Daemon cadence for scheduled source sync (`limniumd` runs due sources on its maintenance loop) |
 | `--chunk-bytes <n>` | Nextcloud ranged-read chunk size (default 1 MiB) |
 | `--max-attempts`, `--retry-delay-ms`, `--timeout-secs`, `--max-retry-after-ms` | Retry/backoff/timeout policy (defaults 3, 200 ms, 30 s, 60 000 ms) |
 
@@ -300,6 +326,15 @@ Local std-TCP mock servers live in
   `@odata.removed`, and `/me/messages/{id}/$value`.
 * `MockNextcloud` — Basic-auth `PROPFIND` Depth 1 multistatus with
   ETags, ranged `GET` (`206`/`416`), and file mutations.
+* `MockSalesforce`, `MockServiceNow`, `MockSlack`, `MockBox`,
+  `MockDropbox`, `MockJira`, `MockConfluence`, `MockGitHub`,
+  `MockGitLab` — in-process std-TCP mocks in
+  `limnium-core/tests/common/enterprise.rs` with pagination, delta
+  cursors, attachments/files/LFS objects, deletion markers, failure
+  injection, and recorded request assertions. The Google/Microsoft
+  mocks were extended with the new endpoints (shared drives,
+  permissions/revisions, Gmail threads/attachments, Contacts, Chat,
+  Admin, Exchange calendars/contacts, SharePoint, Teams, Entra).
 * `MockOAuth` (existing) — refresh-token exchange with issued access
   tokens.
 
@@ -319,9 +354,20 @@ Integration suites:
     from recorded `Range` headers, `remote_path` scoping, delta sync
     without re-downloading unchanged files, 429 retry, tombstones,
     restore byte-identical, missing keychain entry error redaction.
+* `limnium-core/tests/saas_enterprise.rs` (#300): per-provider mock
+  suites for Salesforce, ServiceNow, Slack, Box, Dropbox, Jira,
+  Confluence, GitHub, and GitLab covering initial + delta sync,
+  expired-token refresh, 429/503 + `Retry-After` backoff, pagination,
+  deletions/tombstones, byte-identical restore, cursor resume, and
+  secret hygiene; plus deepened Google Workspace/Microsoft 365 service
+  tests, `source verify`, open-format export (`native`/`eml`/`ics`/
+  `json`/`csv`, dry-run, conflicts, overwrite), storage-cost estimates,
+  and daemon due-cadence selection.
 * `limnium-cli/tests/saas_sources_cli.rs`: `source add/list/status/
-  sync/remove`, restore of synced files, delta tombstones, raw-token and
-  non-keychain Nextcloud credential refusals.
+  sync/verify/export/cost/remove`, restore of synced files, delta
+  tombstones, Salesforce enterprise sync via token file refresh,
+  raw-token and non-keychain credential refusals (Nextcloud, GitHub,
+  GitLab).
 * Unit tests in `limnium-core/src/saas/` cover config validation,
   mirror path sanitization/guards, base64url decoding, ICS rendering,
   and `PROPFIND` parsing; `limnium-core/src/oauth.rs` covers keychain
@@ -329,23 +375,164 @@ Integration suites:
 
 No real network or real credentials are used in tests.
 
+## Deepened Google Workspace services (#300)
+
+* **Drive**: `drives` lists shared drives into
+  `_limnium/drive/shared_drives.json`; every file gets a metadata sidecar
+  `_limnium/drive/<id>.json` with its permissions (`files/{id}/permissions`)
+  and revisions (`files/{id}/revisions`) plus the `driveId` when present.
+* **Gmail**: messages keep `.eml` + metadata; `format=full` payload parts
+  with `attachmentId` are downloaded (`attachments.get`) into
+  `gmail/attachments/<message>/<filename>` and listed in the metadata
+  `attachments` array; `users.threads.get` stores
+  `gmail/threads/<threadId>.json`; labels remain `gmail/labels.json`.
+* **Calendar**: unchanged `.ics` + metadata per event with `syncToken`.
+* **Contacts (`contacts`)**: People API `people/me/connections`
+  (paginated `personFields=names,emailAddresses,phoneNumbers,organizations`)
+  into `contacts/<id>.json` + `contacts/<id>.vcf` and
+  `contacts/contacts.json`.
+* **Chat (`chat`)**: `spaces` into `chat/spaces.json` and
+  `spaces/<space>/messages` into `chat/<space>/<message>.json`.
+* **Admin (`admin`)**: Directory API `users`, `groups`, and org units
+  into `admin/users.json`, `admin/groups.json`, `admin/orgunits.json`
+  (sorted deterministically).
+* Extra API bases are overridable with `--people-base`, `--chat-base`,
+  and `--admin-base`. Read-only scopes are exported as
+  `GOOGLE_WORKSPACE_SCOPE`.
+
+## Deepened Microsoft 365 services (#300)
+
+* **Exchange (`exchange`)**: `/me/calendars` into
+  `exchange/calendars.json`; calendar events delta into
+  `exchange/calendar/<calendar>/<event>.ics` + `.json` (cancelled/removed
+  events tombstoned); `/me/contacts/delta` into
+  `exchange/contacts/<id>.json` + `.vcf`.
+* **SharePoint (`sharepoint`)**: `/sites` -> `sharepoint/sites.json`,
+  site drives -> `sharepoint/sites/<site>/drives.json`, per-drive delta
+  into `sharepoint/<site>/<drive>/<relative path>` with metadata
+  `_limnium/sharepoint/<item>.json`.
+* **Teams (`teams`)**: `/teams` -> `teams/teams.json`, channels ->
+  `teams/<team>/channels.json`, channel messages delta into
+  `teams/<team>/<channel>/messages/<id>.json`; channel `filesFolder`
+  backs a document library whose delta mirrors into
+  `teams/<team>/<channel>/files/<relative path>`.
+* **Entra (`entra`)**: `/groups/delta` into `entra/groups/<id>.json`
+  (with tombstones), plus `entra/teams.json`, `entra/organization.json`,
+  `entra/directory_roles.json`.
+* Default services stay `onedrive,outlook`; the new services are opt-in
+  through `--services exchange,sharepoint,teams,entra`.
+  `MICROSOFT_365_SCOPE` lists the read-only scopes.
+
+## Enterprise connectors (#300)
+
+All enterprise connectors are read-only. OAuth connectors use the shared
+token manager (`token_ref` as `file:PATH` or
+`keychain:SERVICE/ACCOUNT` + `client_id` + optional `client_secret_ref`,
+with default token endpoints for Salesforce
+(`DEFAULT_SALESFORCE_TOKEN_URL`), Slack (`DEFAULT_SLACK_TOKEN_URL`),
+Box (`DEFAULT_BOX_TOKEN_URL`), Dropbox (`DEFAULT_DROPBOX_TOKEN_URL`),
+and Atlassian Jira/Confluence (`DEFAULT_ATLASSIAN_TOKEN_URL`);
+ServiceNow derives `<api-base>/oauth_token.do` or accepts `--token-url`).
+Expired tokens refresh once before the first request and again on `401`.
+GitHub and GitLab authenticate only with a keychain-only personal access
+token (`--credential-ref keychain:SERVICE/ACCOUNT`); `env:`, `file:`,
+and inline credentials are refused without echoing the value.
+
+| Kind | Mirror layout | Notes |
+|---|---|---|
+| `salesforce` | `salesforce/<Object>/<Id>.json`; `salesforce/ContentVersion/<Id>__<Title>.<ext>`; `salesforce/metadata/sobjects.json`; `salesforce/metadata/describe/<Object>.json` | SOQL `ORDER BY SystemModstamp ASC` with `nextRecordsUrl` pagination; delta `SystemModstamp > cursor`; deletions via `queryAll ... IsDeleted = true` become tombstones; `ContentVersion` binary downloads when `attachments` is enabled |
+| `servicenow` | `servicenow/<table>/<sys_id>.json`; `servicenow/attachments/<table>/<record>/<file>` | Offset pagination; `sys_updated_on` cursor; deletions via `sys_audit_delete` (`documentkey`) tombstones; attachment listing/download per updated record; removed attachments tombstoned |
+| `slack` | `slack/channels.json`, `slack/users.json`, `slack/channels/<channel>/<ts>.json`, `slack/files/<id>/<name>` | Cursor pagination (`response_metadata.next_cursor`); channel history uses `oldest` timestamp cursor; deleted/archived channels reconcile tracked messages and tombstone them; files list is reconciled every sync so removed files are tombstoned |
+| `box` | `box/<relative path>`; `_limnium/box/<id>.json` | Recursive folder listing (`offset`/`total_count` pagination) then `events` `stream_position` deltas for upload/update/move/trash; folder trash removes every tracked item under that prefix |
+| `dropbox` | `dropbox/<relative path>`; `_limnium/dropbox/<id>.json` | `files/list_folder` initial (with `page:` cursor pagination) then `files/list_folder/continue` cursor deltas; deleted entries tombstone the tracked file |
+| `jira` | `jira/<project>/<KEY>.json`; `jira/attachments/<KEY>/<filename>` | `/search` with `updated` cursor (`>=`), `startAt`/`total` pagination; attachments downloaded via `content`; attachment deletions reconcile on issue updates |
+| `confluence` | `confluence/<space>/<id>.json`; `confluence/attachments/<page>/<title>` | `/search` CQL `lastmodified >= "YYYY-MM-DD HH:MM"` per space with `startAt`/`totalSize` pagination; page body + metadata JSON; attachment deletions reconcile on page updates |
+| `github` | `github/<owner>/<repo>/repo.json`, `issues/<n>.json`, `pulls/<n>.json`, `releases/<id>.json`, `files/<path>`, `lfs/<oid>.json` | Issues use `since` cursor; pulls/releases use `updated_at` pagination; repository tree is full-listed each sync (removed files and LFS objects tombstoned); Git LFS pointers are resolved through the batch API when `lfs` is enabled |
+| `gitlab` | `gitlab/<group>__<project>/project.json`, `issues/<iid>.json`, `merge_requests/<iid>.json`, `releases/<tag>.json`, `files/<path>`, `lfs/<oid>.json` | Issues/MRs use `updated_after` + `updated_at` cursor; repository tree is full-listed each sync (removed files/LFS tombstoned); LFS objects resolved through the project LFS batch API |
+
+## Export, verify, and cost estimates
+
+* `limnium source verify --id <id>` cross-checks the mirror files, the
+  tracked item map (`state.json`), the tombstone log, and the latest
+  `source:<id>` snapshot. The report lists missing paths, size
+  mismatches, tombstoned paths that reappeared, and snapshot gaps, and
+  `ok` is false when any check fails (CLI exit status 1).
+* `limnium source export --id <id> --to <dir> [--format ...]` restores the
+  source snapshot into a private staging tree and copies files
+  byte-identically into the destination. Formats: `native` (all files),
+  `eml`, `ics`, `json` (extension filters), and `csv` (deterministic
+  `manifest.csv` with `path,size,sha256` rows plus any mirrored `.csv`).
+  `--dry-run` reports planned writes (`would_export`) and conflicts
+  without touching the destination; existing identical files are counted
+  unchanged, differing files are reported in `conflicts` and skipped
+  unless `--overwrite` is passed. `--snapshot <seq>` exports an older
+  source snapshot.
+* `limnium source cost --id <id>` projects monthly storage cost from the
+  mirror's logical file count/bytes using the documented hot/warm/cold
+  price table (`SourceCostEstimate`).
+
+## Daemon scheduled sync
+
+Set `--sync-every-secs <n>` on a source (`sources.json`
+`sync_every_secs`). `limniumd`'s schedule loop evaluates
+`scheduled_source_ids(vault_dir, now_ms)` on each wake and syncs every
+due source through the shared vault lock, emitting `source-sync`
+telemetry (or an error event, fail-open). Sources without a cadence are
+never contacted by the daemon; an air-gapped vault with no source
+cadences does nothing.
+
 ## Scope and limitations
 
-* Sources are read-only; nothing is written back to Google, Microsoft,
-  or Nextcloud.
+* Sources are read-only; nothing is written back to any provider. No
+  tokens or raw credentials are persisted in `sources.json` or
+  `state.json`; errors name references/status codes only.
 * Google native documents export to `.docx`/`.xlsx`/`.pptx`/`.pdf` only;
-  other Google Apps types (forms, sites, ...) are skipped.
-* Google Calendar exports events for the configured calendar ids
-  (default `primary`) as one `.ics` per event; attendee details other
-  than email are not rendered.
-* Outlook syncs the configured mail folders (default `inbox`); other
-  folders, contacts, and calendars are not synced yet.
+  other Google Apps types (forms, sites, ...) are skipped. Drive
+  permissions/revisions are metadata snapshots only (not restored to
+  Google). Gmail attachments are downloaded for messages present in the
+  sync; deleted messages remove their tracked attachments and metadata,
+  while thread JSON files remain as historical metadata.
+* Outlook/Exchange syncs the configured mail folders (default `inbox`)
+  plus calendars/contacts when the `exchange` service is enabled;
+  SharePoint/Teams/Entra require Graph scope consent for the read-only
+  permissions listed in `MICROSOFT_365_SCOPE`.
 * Nextcloud `PROPFIND` uses Depth 1 recursion under `remote_path`; very
   large trees cost one request per directory. A server rewrite of a file
   without changing its ETag/size will not be detected.
+* **Salesforce**: `SELECT FIELDS(CUSTOM)` relies on modern API versions
+  (v60.0); deleted records are detected with `queryAll ... IsDeleted =
+  true`; attachments are the `ContentVersion` object (not arbitrary
+  linked files).
+* **ServiceNow**: deletion detection depends on `sys_audit_delete`
+  retaining audit rows; attachment downloads are re-read for each
+  updated record.
+* **Slack**: `conversations.history` does not expose deleted messages;
+  message deletions are only reconciled when a channel disappears from
+  `conversations.list` (messages tombstoned) or via a full resync.
+  Channel joins/leaves and reactions are metadata inside message JSON.
+* **Box**: file moves update the mirror path (old path tombstoned);
+  cross-folder folder move events rely on the events stream reporting
+  child items; a full resync can be triggered by removing `state.json`.
+* **Dropbox**: only the configured `remote_path` subtree is mirrored;
+  paths outside it are ignored.
+* **Jira**: Jira search does not report deleted issues; issue deletions
+  are only detected on a full resync of a project. Attachment deletions
+  are reconciled whenever the issue is updated. Comments are stored in
+  the issue JSON; there is no separate comment download.
+* **Confluence**: CQL `lastmodified` has minute precision, so updates in
+  the same minute replay idempotently; page deletions are not reported
+  by search (full resync required). Attachment deletions reconcile on
+  page update.
+* **GitHub / GitLab**: issue/MR deletions are not reported by `since` /
+  `updated_after` search (full resync required); releases and repository
+  trees are full-listed each sync, so removed files/LFS objects/releases
+  are tombstoned. GitHub tree truncation (very large repositories) is an
+  error rather than a silent partial sync. GitLab LFS uses the project
+  `git` LFS batch endpoint.
 * Sync is driven by `limnium source sync` (or the library API
-  `sync_source` / `sync_all_sources`); daemon scheduling and the desktop
-  app UI do not yet expose SaaS sources.
+  `sync_source` / `sync_all_sources`), an optional daemon cadence via
+  `sync_every_secs`, and `limnium source export/verify/cost`; the
+  desktop app UI does not yet expose SaaS sources.
 * The OAuth authorization flows reuse `limnium provider oauth` (pass
   `--scope` with the read-only scope string above); there is no separate
   `source oauth` command.
