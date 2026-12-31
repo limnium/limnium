@@ -1699,8 +1699,8 @@ enum DsrAction {
         #[command(flatten)]
         query: DsrQueryArgs,
         /// Destination directory (must be outside the vault).
-        #[arg(long, value_name = "DIR")]
-        to: PathBuf,
+        #[arg(long = "dest", value_name = "DIR")]
+        dest: PathBuf,
         /// Export metadata only (no file contents).
         #[arg(long)]
         metadata_only: bool,
@@ -18136,7 +18136,7 @@ fn dsr_cmd(vault_dir: &Path, identity: Option<&Path>, action: &DsrAction) -> Cmd
         }
         DsrAction::Export {
             query,
-            to,
+            dest,
             metadata_only,
             dry_run,
         } => {
@@ -18146,7 +18146,7 @@ fn dsr_cmd(vault_dir: &Path, identity: Option<&Path>, action: &DsrAction) -> Cmd
                 let report = limnium_core::dsr::dsr_export(
                     vault,
                     &query,
-                    to,
+                    dest,
                     *metadata_only,
                     *dry_run,
                     limnium_core::now_ms(),

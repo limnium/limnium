@@ -281,9 +281,9 @@ existing snapshot search (`limnium find` filters) plus a hash-chained
 # Search (recorded in the DSR ledger):
 limnium dsr search 'alice@example.com' --path 'mail/*' --json
 # Export cost/impact preview, then content or metadata-only export:
-limnium dsr export 'alice' --to /tmp/dsr-out --dry-run --json
-limnium dsr export 'alice' --to /tmp/dsr-out --json
-limnium dsr export 'alice' --to /tmp/dsr-out --metadata-only --json
+limnium dsr export 'alice' --dest /tmp/dsr-out --dry-run --json
+limnium dsr export 'alice' --dest /tmp/dsr-out --json
+limnium dsr export 'alice' --dest /tmp/dsr-out --metadata-only --json
 # Delete: read-only plan first, then confirm with the exact plan id:
 limnium dsr delete 'alice' --json
 limnium dsr delete 'alice' --confirm <plan_id> --json

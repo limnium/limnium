@@ -830,7 +830,7 @@ limnium compliance verify-pack <vault>/compliance-pack-iso27001.json --json
 limnium residency apply residency.json --json
 limnium residency report --markdown residency.md --json
 limnium dsr search 'alice' --json
-limnium dsr export 'alice' --to /tmp/dsr-out --dry-run --json
+limnium dsr export 'alice' --dest /tmp/dsr-out --dry-run --json
 limnium dsr delete 'alice' --json                 # read-only plan
 limnium dsr delete 'alice' --confirm <plan_id> --json
 ```
