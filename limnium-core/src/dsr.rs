@@ -240,7 +240,7 @@ pub fn verify_dsr_ledger(vault_dir: &Path) -> Result<DsrLedgerVerification> {
             )),
             Err(error) => errors.push(format!("entry {}: {error}", index + 1)),
         }
-        expected_prev = entry.hash.clone();
+        expected_prev.clone_from(&entry.hash);
     }
     Ok(DsrLedgerVerification {
         entries: entries.len(),
@@ -516,24 +516,21 @@ pub fn dsr_export(
     let mut bytes_exported = 0u64;
     for hit in files.iter().take(MAX_EXPORT_ITEMS) {
         let seq = hit.last_seq;
-        let rel = match safe_relative_path(&hit.path) {
-            Some(rel) => rel,
-            None => {
-                warnings.push(format!("skipped unsafe export path: {}", hit.path));
-                items.push(DsrExportItem {
-                    path: hit.path.clone(),
-                    seq,
-                    size: hit.size,
-                    source: hit.source.clone(),
-                    first_seen_ms: hit.first_seen_ms,
-                    last_seen_ms: hit.last_seen_ms,
-                    destination: None,
-                    exported: false,
-                    bytes_written: 0,
-                    skipped_reason: Some("unsafe path".to_string()),
-                });
-                continue;
-            }
+        let Some(rel) = safe_relative_path(&hit.path) else {
+            warnings.push(format!("skipped unsafe export path: {}", hit.path));
+            items.push(DsrExportItem {
+                path: hit.path.clone(),
+                seq,
+                size: hit.size,
+                source: hit.source.clone(),
+                first_seen_ms: hit.first_seen_ms,
+                last_seen_ms: hit.last_seen_ms,
+                destination: None,
+                exported: false,
+                bytes_written: 0,
+                skipped_reason: Some("unsafe path".to_string()),
+            });
+            continue;
         };
         let rel_text = rel.to_string_lossy().replace('\\', "/");
         let out_path = dest.join(&rel);

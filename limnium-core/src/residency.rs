@@ -284,7 +284,7 @@ impl ResidencyPolicy {
         Ok(blake3_hex(&bytes))
     }
 
-    /// All regions allowed to hold or process vault data (allowed_regions
+    /// All regions allowed to hold or process vault data (`allowed_regions`
     /// plus `home_region`), sorted and deduplicated.
     #[must_use]
     pub fn effective_allowed_regions(&self) -> Vec<String> {
@@ -666,7 +666,7 @@ pub fn verify_egress_ledger(vault_dir: &Path) -> Result<EgressLedgerVerification
             )),
             Err(error) => errors.push(format!("entry {}: {error}", index + 1)),
         }
-        expected_prev = entry.hash.clone();
+        expected_prev.clone_from(&entry.hash);
     }
     Ok(EgressLedgerVerification {
         entries: entries.len(),
