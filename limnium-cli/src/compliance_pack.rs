@@ -1819,6 +1819,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn bundle_digest_detects_tampering_and_is_independent_of_signer() {
         let mut pack = CompliancePack {
             kind: COMPLIANCE_PACK_KIND.to_string(),

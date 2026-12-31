@@ -17886,6 +17886,7 @@ fn worm_cmd(vault_dir: &Path, identity: Option<&Path>, action: &WormAction) -> C
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn compliance_cmd(vault_dir: &Path, action: &ComplianceAction) -> CmdResult {
     match action {
         ComplianceAction::Report {
