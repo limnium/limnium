@@ -30,6 +30,7 @@ pub mod drill;
 pub mod dropbox;
 pub mod duplicates;
 pub mod duplicates_monitor;
+pub mod embedding;
 pub mod erase;
 pub mod error;
 pub mod exclusions;
@@ -50,6 +51,7 @@ mod multihost;
 pub mod nbd;
 pub mod notify;
 pub mod oauth;
+pub mod ocr;
 pub mod onedrive;
 pub mod organize;
 pub mod parity;
@@ -78,6 +80,7 @@ pub mod scrub;
 pub mod sealmeta;
 pub mod search;
 pub mod search_index;
+pub mod semantic;
 pub mod serve;
 pub mod serve_ui;
 pub mod sftp;
@@ -93,6 +96,7 @@ mod ssh_agent;
 pub mod ssh_config;
 pub mod tar;
 pub mod target;
+pub mod text_extract;
 pub mod tier;
 pub mod tierpolicy;
 pub mod time_machine;
@@ -318,6 +322,13 @@ pub use search_index::{
     SearchIndexFile, SearchIndexQueryState, SearchIndexState, SearchIndexStatus, SearchIndexUsage,
     SEARCH_INDEX_DIR, SEARCH_INDEX_FILE, SEARCH_INDEX_KIND, SEARCH_INDEX_VERSION,
 };
+pub use semantic::{
+    build_semantic_index, clear_semantic_index, fetch_pinned_semantic_model,
+    install_local_semantic_model, semantic_index_path, semantic_status, SemanticBuildOptions,
+    SemanticBuildReport, SemanticClearReport, SemanticIndexFile, SemanticIndexState,
+    SemanticModelRef, SemanticModelSource, SemanticQueryEngine, SemanticStatus,
+    SemanticVectorRecord, DEFAULT_SEMANTIC_THRESHOLD, SEMANTIC_INDEX_FILE,
+};
 pub use serve::{HostConfig, ServeConfig, Server, TlsInfo};
 pub use sftp::{SftpAttrs, SftpClient, SftpError, SftpObjectInfo, SftpStatus, SftpTransport};
 pub use smb::{SmbClient, SmbError, SmbObjectInfo, SmbTransport};
@@ -333,6 +344,12 @@ pub use snapshot_verify::{
 };
 pub use sparse::{ExportSlab, SparsebundleReport};
 pub use ssh::{SshError, SshTarget};
+pub use text_extract::{
+    build_extracted_index, detect_kind, extracted_index_path, extracted_status, ExtractOptions,
+    ExtractReport, ExtractedIndexState, ExtractedKind, ExtractedStatus, ExtractedTextIndex,
+    ExtractedTextRecord, DEFAULT_EXTRACT_BUDGET_BYTES, DEFAULT_EXTRACT_MAX_FILE_BYTES,
+    EXTRACTED_INDEX_FILE, EXTRACTED_INDEX_KIND, EXTRACTED_INDEX_VERSION,
+};
 pub use tier::{
     CostEstimate, CostLine, Horizons, RetrievalCostModel, RetrievalPrice, RetrievalTier,
     TierConfig, DAY_MS,

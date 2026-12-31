@@ -13,17 +13,17 @@ fn main() {
     let version = lock_version("limnifs-core").unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=LIMNIFS_CORE_VERSION={version}");
     build_macos_enclave_shim();
+    build_macos_ocr_shim();
 }
 
-/// Compile the Secure Enclave Swift shim (#204) into `$OUT_DIR` so
-/// cargo-built binaries and tests can load it with `dlopen`. The shim
-/// uses `CryptoKit`'s `SecureEnclave.P256.KeyAgreement` (no link-time
-/// dependency from Cargo). When `swiftc` is unavailable (or the build
-/// fails) the warning is recorded and the macOS backend reports a clear
-/// "shim unavailable" error instead of failing the build.
-fn build_macos_enclave_shim() {
-    println!("cargo:rerun-if-changed=../packaging/macos/enclave/LimniumEnclave.swift");
-    println!("cargo:rerun-if-changed=packaging/macos/enclave/LimniumEnclave.swift");
+/// Compile a Swift shim source into `$OUT_DIR/<dylib_name>` so
+/// cargo-built binaries and tests can load it with `dlopen`. When
+/// `swiftc` is unavailable (or the build fails) a warning is recorded
+/// and the Rust backend reports a clear "shim unavailable" error
+/// instead of failing the build.
+fn build_macos_swift_shim(source_rel: &str, dylib_name: &str, frameworks: &[&str]) {
+    println!("cargo:rerun-if-changed=../{source_rel}");
+    println!("cargo:rerun-if-changed={source_rel}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -33,39 +33,32 @@ fn build_macos_enclave_shim() {
     let Ok(out_dir) = std::env::var("OUT_DIR") else {
         return;
     };
-    let source =
-        PathBuf::from(&manifest_dir).join("../packaging/macos/enclave/LimniumEnclave.swift");
+    let source = PathBuf::from(&manifest_dir).join("..").join(source_rel);
     if !source.is_file() {
         println!(
-            "cargo:warning=Secure Enclave shim source missing: {}",
+            "cargo:warning=macOS Swift shim source missing: {}",
             source.display()
         );
         return;
     }
     let Some(swiftc) = find_swiftc() else {
-        println!(
-            "cargo:warning=swiftc not found; macOS Secure Enclave custody will report unavailable"
-        );
+        println!("cargo:warning=swiftc not found; macOS shim {dylib_name} will report unavailable");
         return;
     };
-    let output = PathBuf::from(out_dir).join("LimniumEnclave.dylib");
-    let status = std::process::Command::new(&swiftc)
-        .args([
-            "-emit-library",
-            "-O",
-            "-module-name",
-            "LimniumEnclave",
-            "-o",
-        ])
+    let output = PathBuf::from(out_dir).join(dylib_name);
+    let module_name = dylib_name.trim_end_matches(".dylib");
+    let mut command = std::process::Command::new(&swiftc);
+    command
+        .args(["-emit-library", "-O", "-module-name", module_name, "-o"])
         .arg(&output)
-        .arg(&source)
-        .args(["-framework", "CryptoKit", "-framework", "Security"])
-        .args(["-framework", "Foundation"])
-        .output();
-    match status {
+        .arg(&source);
+    for framework in frameworks {
+        command.args(["-framework", framework]);
+    }
+    match command.output() {
         Ok(result) if result.status.success() => {}
         Ok(result) => println!(
-            "cargo:warning=failed to compile Secure Enclave shim ({}): {}",
+            "cargo:warning=failed to compile macOS shim {dylib_name} ({}): {}",
             result.status,
             String::from_utf8_lossy(&result.stderr)
                 .lines()
@@ -74,6 +67,29 @@ fn build_macos_enclave_shim() {
         ),
         Err(error) => println!("cargo:warning=could not run swiftc: {error}"),
     }
+}
+
+/// Compile the Secure Enclave Swift shim (#204) into `$OUT_DIR` so
+/// cargo-built binaries and tests can load it with `dlopen`. The shim
+/// uses `CryptoKit`'s `SecureEnclave.P256.KeyAgreement` (no link-time
+/// dependency from Cargo).
+fn build_macos_enclave_shim() {
+    build_macos_swift_shim(
+        "packaging/macos/enclave/LimniumEnclave.swift",
+        "LimniumEnclave.dylib",
+        &["CryptoKit", "Security", "Foundation"],
+    );
+}
+
+/// Compile the Vision OCR Swift shim (#212) into `$OUT_DIR` so
+/// cargo-built binaries and tests can recognize text in images with
+/// `dlopen` (no link-time dependency on Vision/Foundation from Cargo).
+fn build_macos_ocr_shim() {
+    build_macos_swift_shim(
+        "packaging/macos/ocr/LimniumOCR.swift",
+        "LimniumOcr.dylib",
+        &["Vision", "Foundation"],
+    );
 }
 
 fn find_swiftc() -> Option<PathBuf> {

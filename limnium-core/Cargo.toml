@@ -176,6 +176,17 @@ poly1305 = "0.8"
 # small current-thread runtime per operation.
 smb2 = { version = "=0.28.0", default-features = false, features = ["tokio"] }
 tokio = { version = "1", default-features = false, features = ["rt"] }
+# Pure-Rust PDF text extraction for the opt-in search content index
+# (#212). `pdf-extract` 0.12 (MIT) + `lopdf` 0.42 (MIT, MSRV 1.85)
+# parse and decode pure Rust (flate2/weezl/encoding_rs, no C, no
+# subprocess). Pinned exact: 0.12.0 is the newest `pdf-extract` that
+# resolves `lopdf` 0.42 (the release fixing RUSTSEC-2026-0187, the
+# unbounded PDF nesting stack overflow) while staying within the 1.85
+# MSRV; later `pdf-extract`/`lopdf` releases raise their declared MSRV.
+# Its `unicode-normalization` dependency is reused directly for BERT
+# diacritic folding in the local embedding tokenizer.
+pdf-extract = "=0.12.0"
+unicode-normalization = "0.1"
 # Pure-Rust scrypt KDF for reading restic repository key files (#205):
 # MIT OR Apache-2.0, no C/FFI (RustCrypto: pbkdf2 + salsa20 + sha2).
 scrypt = { version = "0.11", default-features = false, features = ["simple"] }
@@ -228,6 +239,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security_Cryptography",
 ] }
 windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",

@@ -172,6 +172,21 @@ pub enum Request {
     IndexBuild,
     /// Remove the persistent search index directory (#255).
     IndexClear,
+    /// Build/update the opt-in OCR/PDF extracted-text index (#212).
+    IndexExtract {
+        options: limnium_core::text_extract::ExtractOptions,
+    },
+    /// Fetch the pinned semantic embedding model, SHA-256 verified (#212).
+    SemanticFetch,
+    /// Build/update the opt-in semantic vector index (#212).
+    SemanticBuild {
+        options: limnium_core::semantic::SemanticBuildOptions,
+        model: limnium_core::semantic::SemanticModelSource,
+    },
+    /// Semantic index state, model, and record counts (#212).
+    SemanticStatus,
+    /// Remove the vault-local semantic vector index (#212).
+    SemanticClear,
     /// Restore a snapshot (or `--path` subtree) into `to`.
     Restore {
         seq: u64,

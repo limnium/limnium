@@ -82,6 +82,25 @@ pub enum ContentIdentity {
     Opaque,
 }
 
+impl ContentIdentity {
+    /// Stable content key string used to key the opt-in extracted-text
+    /// (#212 OCR/PDF) and semantic-vector stores. `None` for identities
+    /// that do not name file payload bytes (directories, symlinks,
+    /// opaque handles).
+    #[must_use]
+    pub fn key(&self) -> Option<String> {
+        match self {
+            Self::Inline {
+                len,
+                hash_a,
+                hash_b,
+            } => Some(format!("inline:{len}:{hash_a:016x}:{hash_b:016x}")),
+            Self::Slices { digest } => Some(format!("slices:{digest}")),
+            Self::Directory { .. } | Self::Symlink { .. } | Self::Opaque => None,
+        }
+    }
+}
+
 /// State of the persistent index relative to the live vault catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -181,6 +200,15 @@ pub struct SearchIndexStatus {
     pub paths: usize,
     /// Size of the index file on disk in bytes.
     pub bytes: u64,
+    /// Records in the opt-in extracted-text store (#212), if inspected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_records: Option<usize>,
+    /// Records in the opt-in semantic vector index (#212), if inspected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_records: Option<usize>,
+    /// Model name of the semantic index, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_model: Option<String>,
     /// Notice for non-fresh states (why streaming fallback applies).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
@@ -438,6 +466,9 @@ fn inspect(vault: &Vault) -> InspectOutcome {
         roots: 0,
         paths: 0,
         bytes: 0,
+        extracted_records: None,
+        semantic_records: None,
+        semantic_model: None,
         notice: None,
     };
     let bytes = match fs::read(&path) {
@@ -553,9 +584,19 @@ fn write_index_file(vault: &Vault, file: &SearchIndexFile) -> Result<()> {
 }
 
 /// Report the persistent index state without modifying anything.
+///
+/// The report also carries record counts for the opt-in extracted-text
+/// and semantic indexes (#212) so `limnium index status` shows every
+/// layer of the search index in one place.
 #[must_use]
 pub fn index_status(vault: &Vault) -> SearchIndexStatus {
-    inspect(vault).status
+    let mut status = inspect(vault).status;
+    let extracted = crate::text_extract::extracted_status(vault);
+    let semantic = crate::semantic::semantic_status(vault);
+    status.extracted_records = Some(extracted.records);
+    status.semantic_records = Some(semantic.records);
+    status.semantic_model = semantic.model.map(|model| model.name);
+    status
 }
 
 /// Build (or rebuild) the persistent search index from every catalog

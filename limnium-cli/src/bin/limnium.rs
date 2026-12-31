@@ -2284,14 +2284,92 @@ enum AlertsAction {
     },
 }
 
-/// Actions for the optional persistent search index (#255).
-#[derive(Clone, Copy, Subcommand)]
+/// Actions for the optional persistent search index (#255) and the
+/// opt-in OCR/PDF extraction (#212) and semantic indexes (#212).
+#[derive(Clone, Subcommand)]
 enum IndexAction {
     /// Build (or rebuild) the persistent index from every snapshot manifest.
     Build,
     /// Show index state: fresh, stale, missing, unreadable, or incompatible.
     Status,
     /// Remove the persistent index directory (search falls back to streaming).
+    Clear,
+    /// Extract text from PDFs (pure Rust) and images (on-device OCR)
+    /// into the search index, keyed by content hash (#212). Opt-in:
+    /// nothing is extracted until this command runs. Discloses local
+    /// CPU/battery cost; no network, no subprocess, no telemetry.
+    Extract {
+        /// Snapshot source path prefix or glob to index (repeatable;
+        /// default: every source in the vault).
+        #[arg(long = "source")]
+        source: Vec<String>,
+        /// Restrict extraction to images (on-device OCR). Without
+        /// --ocr or --pdf, both kinds are extracted.
+        #[arg(long)]
+        ocr: bool,
+        /// Restrict extraction to PDFs. Without --ocr or --pdf, both
+        /// kinds are extracted.
+        #[arg(long)]
+        pdf: bool,
+        /// Include paths matching the default secret exclusions.
+        #[arg(long)]
+        include_secrets: bool,
+        /// Maximum payload bytes read per file (default 64MiB).
+        #[arg(long)]
+        max_file_bytes: Option<String>,
+        /// Total payload read budget for this run (default 512MiB).
+        #[arg(long)]
+        budget: Option<String>,
+        /// Ignore existing extracted-text records and rebuild from the vault.
+        #[arg(long)]
+        rebuild: bool,
+    },
+    /// Manage the opt-in on-device semantic search index (#212):
+    /// fetch the pinned model, build vectors, inspect, or clear.
+    Semantic {
+        #[command(subcommand)]
+        action: SemanticAction,
+    },
+}
+
+/// Actions for the opt-in on-device semantic search index (#212).
+#[derive(Clone, Subcommand)]
+enum SemanticAction {
+    /// Download the pinned default embedding model once
+    /// (minishlab/potion-base-2M, MIT, ~8 MB, SHA-256 verified) into
+    /// `<vault>/models/potion-base-2M/`. On device; no telemetry.
+    Fetch,
+    /// Embed selected file contents into the vault-local semantic
+    /// index. Uses extracted OCR/PDF text when present and UTF-8 text
+    /// payloads otherwise. Runs on the local CPU (pure Rust).
+    Build {
+        /// Local embedding model directory to install and use
+        /// (offline/CI; default: the pinned fetched model).
+        #[arg(long, value_name = "DIR")]
+        model: Option<std::path::PathBuf>,
+        /// Snapshot source path prefix or glob to index (repeatable;
+        /// default: every source in the vault).
+        #[arg(long = "source")]
+        source: Vec<String>,
+        /// Include paths matching the default secret exclusions.
+        #[arg(long)]
+        include_secrets: bool,
+        /// Maximum text/payload bytes embedded per document (default 64KiB).
+        #[arg(long)]
+        max_doc_bytes: Option<String>,
+        /// Maximum tokens pooled per document and query (default 512).
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        /// Total payload read budget for this run (default 512MiB).
+        #[arg(long)]
+        budget: Option<String>,
+        /// Ignore existing vectors and rebuild the index from the vault.
+        #[arg(long)]
+        rebuild: bool,
+    },
+    /// Show semantic index state, model, and record counts.
+    Status,
+    /// Remove the vault-local semantic vector index.
     Clear,
 }
 
@@ -2501,9 +2579,19 @@ enum Cmd {
         #[arg(long)]
         metadata: bool,
         /// Opt in to searching file content (reads bounded payload
-        /// prefixes; local only).
+        /// prefixes, and indexed OCR/PDF text from
+        /// `limnium index extract` when present; local only).
         #[arg(long)]
         content: bool,
+        /// Opt in to on-device semantic search (#212): embed the query
+        /// with the installed local model and blend vector hits with
+        /// every filter on this query.
+        #[arg(long)]
+        semantic: bool,
+        /// Minimum cosine similarity for --semantic hits (0.0-1.0,
+        /// default 0.25).
+        #[arg(long, value_name = "SCORE")]
+        semantic_threshold: Option<f32>,
         /// Include paths matching the default secret exclusions in
         /// content search (keys, `.env`, credential stores, …).
         #[arg(long)]
@@ -4373,8 +4461,130 @@ fn index_cmd(vault_dir: &Path, identity: Option<&Path>, action: IndexAction) -> 
             IndexAction::Build => to_json(limnium_core::search_index::build_index(vault)?),
             IndexAction::Status => to_json(limnium_core::search_index::index_status(vault)),
             IndexAction::Clear => to_json(limnium_core::search_index::clear_index(vault)?),
+            IndexAction::Extract {
+                source,
+                ocr,
+                pdf,
+                include_secrets,
+                max_file_bytes,
+                budget,
+                rebuild,
+            } => {
+                let options = extract_options(
+                    &source,
+                    ocr,
+                    pdf,
+                    include_secrets,
+                    max_file_bytes.as_deref(),
+                    budget.as_deref(),
+                    rebuild,
+                )?;
+                to_json(limnium_core::text_extract::build_extracted_index(
+                    vault, &options,
+                )?)
+            }
+            IndexAction::Semantic { action } => semantic_cmd(vault, action),
         }
     })
+}
+
+fn semantic_cmd(vault: &mut limnium_core::Vault, action: SemanticAction) -> CmdResult {
+    match action {
+        SemanticAction::Fetch => {
+            to_json(limnium_core::semantic::fetch_pinned_semantic_model(vault)?)
+        }
+        SemanticAction::Build {
+            model,
+            source,
+            include_secrets,
+            max_doc_bytes,
+            max_tokens,
+            budget,
+            rebuild,
+        } => {
+            let options = semantic_build_options(
+                &source,
+                include_secrets,
+                max_doc_bytes.as_deref(),
+                max_tokens,
+                budget.as_deref(),
+                rebuild,
+            )?;
+            let model_source = semantic_model_source(model.as_deref());
+            to_json(limnium_core::semantic::build_semantic_index(
+                vault,
+                &options,
+                &model_source,
+            )?)
+        }
+        SemanticAction::Status => to_json(limnium_core::semantic::semantic_status(vault)),
+        SemanticAction::Clear => to_json(limnium_core::semantic::clear_semantic_index(vault)?),
+    }
+}
+
+#[allow(clippy::fn_params_excessive_bools)] // mirrors the CLI flag groups
+fn extract_options(
+    source: &[String],
+    ocr: bool,
+    pdf: bool,
+    include_secrets: bool,
+    max_file_bytes: Option<&str>,
+    budget: Option<&str>,
+    rebuild: bool,
+) -> Result<limnium_core::text_extract::ExtractOptions, limnium_core::VaultError> {
+    let (ocr, pdf) = if ocr || pdf { (ocr, pdf) } else { (true, true) };
+    let max_file_bytes = max_file_bytes
+        .map(|text| parse_search_size("--max-file-bytes", text))
+        .transpose()?
+        .unwrap_or(limnium_core::text_extract::DEFAULT_EXTRACT_MAX_FILE_BYTES);
+    let budget_bytes = budget
+        .map(|text| parse_search_size("--budget", text))
+        .transpose()?
+        .unwrap_or(limnium_core::text_extract::DEFAULT_EXTRACT_BUDGET_BYTES);
+    Ok(limnium_core::text_extract::ExtractOptions {
+        sources: source.to_vec(),
+        ocr,
+        pdf,
+        include_secrets,
+        max_file_bytes,
+        budget_bytes,
+        rebuild,
+    })
+}
+
+fn semantic_build_options(
+    source: &[String],
+    include_secrets: bool,
+    max_doc_bytes: Option<&str>,
+    max_tokens: Option<usize>,
+    budget: Option<&str>,
+    rebuild: bool,
+) -> Result<limnium_core::semantic::SemanticBuildOptions, limnium_core::VaultError> {
+    let max_doc_bytes = max_doc_bytes
+        .map(|text| parse_search_size("--max-doc-bytes", text))
+        .transpose()?
+        .unwrap_or(limnium_core::semantic::DEFAULT_SEMANTIC_MAX_DOC_BYTES);
+    let budget_bytes = budget
+        .map(|text| parse_search_size("--budget", text))
+        .transpose()?
+        .unwrap_or(limnium_core::semantic::DEFAULT_SEMANTIC_BUILD_BUDGET_BYTES);
+    Ok(limnium_core::semantic::SemanticBuildOptions {
+        sources: source.to_vec(),
+        include_secrets,
+        max_doc_bytes,
+        budget_bytes,
+        max_tokens: max_tokens.unwrap_or(limnium_core::embedding::DEFAULT_MODEL_MAX_TOKENS),
+        rebuild,
+    })
+}
+
+fn semantic_model_source(model: Option<&Path>) -> limnium_core::semantic::SemanticModelSource {
+    model.map_or(
+        limnium_core::semantic::SemanticModelSource::Pinned,
+        |path| limnium_core::semantic::SemanticModelSource::Local {
+            path: path.to_string_lossy().to_string(),
+        },
+    )
 }
 
 /// Build the core search query from the CLI `find` flags.
@@ -4395,6 +4605,8 @@ fn find_query(cmd: &Cmd) -> Result<limnium_core::search::SearchQuery, limnium_co
         path,
         metadata,
         content,
+        semantic,
+        semantic_threshold,
         include_secrets,
         exclude,
         limit,
@@ -4448,6 +4660,8 @@ fn find_query(cmd: &Cmd) -> Result<limnium_core::search::SearchQuery, limnium_co
         path: path.clone(),
         metadata: *metadata,
         content: *content,
+        semantic: *semantic,
+        semantic_threshold: *semantic_threshold,
         include_secrets: *include_secrets,
         exclude: exclude.clone(),
         limit: *limit,
@@ -4600,22 +4814,35 @@ fn print_find(value: &serde_json::Value) {
             matched.join(","),
         );
         if let Some(snippet) = hit["snippet"].as_str() {
-            let suffix = if hit["content_truncated"].as_bool().unwrap_or(false) {
-                " (prefix)"
-            } else {
-                ""
+            let suffix = match (
+                hit["extracted"].as_str(),
+                hit["content_truncated"].as_bool().unwrap_or(false),
+            ) {
+                (Some(kind), true) => format!(" ({kind}, prefix)"),
+                (Some(kind), false) => format!(" ({kind})"),
+                (None, true) => " (prefix)".to_string(),
+                (None, false) => String::new(),
             };
             println!("      content{suffix}: \"{snippet}\"");
         }
     }
     if value["content_enabled"].as_bool().unwrap_or(false) {
         println!(
-            "  content: scanned {} file(s), {} · redacted {} · binary skipped {} · truncated {}",
+            "  content: scanned {} file(s), {} · redacted {} · binary skipped {} · extracted {} · truncated {}",
             value["content_scanned_files"],
             fmt_bytes(value["content_scanned_bytes"].as_u64().unwrap_or(0)),
             value["content_redacted_files"],
             value["content_skipped_binary"],
+            value["content_extracted_files"].as_u64().unwrap_or(0),
             value["content_truncated"].as_bool().unwrap_or(false),
+        );
+    }
+    if value["semantic_enabled"].as_bool().unwrap_or(false) {
+        println!(
+            "  semantic: model {} · threshold {} · {} vector(s) compared",
+            value["semantic_model"].as_str().unwrap_or("?"),
+            value["semantic_threshold"],
+            value["semantic_scanned_files"],
         );
     }
 }
@@ -4639,9 +4866,114 @@ fn print_index(value: &serde_json::Value) {
         fmt_bytes(value["bytes"].as_u64().unwrap_or(0)),
         value["index_dir"].as_str().unwrap_or("?"),
     );
+    if value["extracted_records"].as_u64().unwrap_or(0) > 0 {
+        println!("  extracted text: {} record(s)", value["extracted_records"]);
+    }
+    if value["semantic_records"].as_u64().unwrap_or(0) > 0 {
+        println!(
+            "  semantic index: {} record(s) · model {}",
+            value["semantic_records"],
+            value["semantic_model"].as_str().unwrap_or("?")
+        );
+    }
     if let Some(notice) = value["notice"].as_str() {
         eprintln!("notice: {notice}");
     }
+}
+
+fn print_index_extract(value: &serde_json::Value) {
+    println!(
+        "extracted text: {} extracted, {} cached, {} record(s) · read {} of {} budget",
+        value["files_extracted"],
+        value["files_cached"],
+        value["records_total"],
+        fmt_bytes(value["bytes_read"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["budget_bytes"].as_u64().unwrap_or(0)),
+    );
+    println!(
+        "  skipped: {} unsupported, {} kind-filtered, {} redacted, {} oversize, {} budget, {} OCR-unavailable · {} failed",
+        value["files_unsupported"],
+        value["files_skipped_kind"],
+        value["files_redacted"],
+        value["files_oversize"],
+        value["files_skipped_budget"],
+        value["files_ocr_unavailable"],
+        value["extraction_failed"],
+    );
+    if let Some(engine) = value["ocr_engine"].as_str() {
+        println!("  ocr: {engine} (on-device; local CPU/battery)");
+    } else {
+        println!(
+            "  ocr: unavailable ({})",
+            value["ocr_unavailable_reason"]
+                .as_str()
+                .unwrap_or("unsupported on this platform")
+        );
+    }
+    println!("  local only: no network, no subprocess, no telemetry");
+}
+
+fn print_semantic_fetch(value: &serde_json::Value) {
+    println!(
+        "semantic model: {} · {}-dim · {} · SHA-256 verified · {} file(s)",
+        value["name"],
+        value["dim"],
+        value["origin"]["kind"].as_str().unwrap_or("?"),
+        value["files"].as_array().map_or(0, Vec::len),
+    );
+    println!("  local only: model verified and stored in the vault; no telemetry");
+}
+
+fn print_semantic_build(value: &serde_json::Value) {
+    println!(
+        "semantic index: {} embedded, {} cached, {} record(s) · model {} ({}-dim) · read {} of {} budget",
+        value["files_embedded"],
+        value["files_cached"],
+        value["records_total"],
+        value["model"]["name"],
+        value["model"]["dim"],
+        fmt_bytes(value["bytes_read"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["budget_bytes"].as_u64().unwrap_or(0)),
+    );
+    println!(
+        "  skipped: {} empty, {} secret, {} binary, {} oversize, {} budget",
+        value["files_skipped_empty"],
+        value["files_skipped_secret"],
+        value["files_unsupported"],
+        value["files_skipped_oversize"],
+        value["files_skipped_budget"],
+    );
+    println!("  on-device: local CPU inference, no network, no subprocess, no telemetry");
+}
+
+fn print_semantic_status(value: &serde_json::Value) {
+    println!(
+        "semantic index: {} · {} record(s) · {} · model {} ({})",
+        value["state"].as_str().unwrap_or("?"),
+        value["records"],
+        fmt_bytes(value["bytes"].as_u64().unwrap_or(0)),
+        value["model"]["name"].as_str().unwrap_or("-"),
+        if value["model_installed"].as_bool().unwrap_or(false) {
+            "installed"
+        } else {
+            "not installed"
+        },
+    );
+    if let Some(notice) = value["notice"].as_str() {
+        eprintln!("notice: {notice}");
+    }
+}
+
+fn print_semantic_clear(value: &serde_json::Value) {
+    println!(
+        "semantic index: {} · {}",
+        if value["cleared"].as_bool().unwrap_or(false) {
+            "cleared"
+        } else {
+            "not present"
+        },
+        value["path"].as_str().unwrap_or("?"),
+    );
 }
 
 fn snapshots_cmd(vault_dir: &Path, identity: Option<&Path>) -> CmdResult {
@@ -5826,11 +6158,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                 query: Box::new(query),
             })
             .map_err(|error| error_line(&error.to_string())),
-        Cmd::Index { action } => Ok(match action {
-            IndexAction::Build => Request::IndexBuild,
-            IndexAction::Status => Request::IndexStatus,
-            IndexAction::Clear => Request::IndexClear,
-        }),
+        Cmd::Index { action } => index_daemon_request(action),
         Cmd::Verify {
             seq: None,
             sample,
@@ -6512,6 +6840,69 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             }
         }
         _ => Err(error_text(i18n_keys::CLI_ERROR_NO_DAEMON_ENDPOINT)),
+    }
+}
+
+/// Map `limnium --daemon index ...` onto the daemon IPC index requests
+/// (#255, #212).
+fn index_daemon_request(action: &IndexAction) -> Result<Request, String> {
+    match action {
+        IndexAction::Build => Ok(Request::IndexBuild),
+        IndexAction::Status => Ok(Request::IndexStatus),
+        IndexAction::Clear => Ok(Request::IndexClear),
+        IndexAction::Extract {
+            source,
+            ocr,
+            pdf,
+            include_secrets,
+            max_file_bytes,
+            budget,
+            rebuild,
+        } => {
+            let options = extract_options(
+                source,
+                *ocr,
+                *pdf,
+                *include_secrets,
+                max_file_bytes.as_deref(),
+                budget.as_deref(),
+                *rebuild,
+            )
+            .map_err(|error| error_line(&error.to_string()))?;
+            Ok(Request::IndexExtract { options })
+        }
+        IndexAction::Semantic { action } => semantic_daemon_request(action),
+    }
+}
+
+fn semantic_daemon_request(action: &SemanticAction) -> Result<Request, String> {
+    match action {
+        SemanticAction::Fetch => Ok(Request::SemanticFetch),
+        SemanticAction::Status => Ok(Request::SemanticStatus),
+        SemanticAction::Clear => Ok(Request::SemanticClear),
+        SemanticAction::Build {
+            model,
+            source,
+            include_secrets,
+            max_doc_bytes,
+            max_tokens,
+            budget,
+            rebuild,
+        } => {
+            let options = semantic_build_options(
+                source,
+                *include_secrets,
+                max_doc_bytes.as_deref(),
+                *max_tokens,
+                budget.as_deref(),
+                *rebuild,
+            )
+            .map_err(|error| error_line(&error.to_string()))?;
+            Ok(Request::SemanticBuild {
+                options,
+                model: semantic_model_source(model.as_deref()),
+            })
+        }
     }
 }
 
@@ -7657,6 +8048,11 @@ fn restore_attached_cmd(vault_dir: &Path, selector: &str, args: &RestoreCliArgs)
 #[allow(clippy::too_many_lines)]
 fn find_attached_cmd(vault_dir: &Path, cmd: &Cmd, selector: &str) -> CmdResult {
     let query = find_query(cmd)?;
+    if query.semantic {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "--semantic is not supported for attached read-only snapshots".to_string(),
+        ));
+    }
     if query.seq_from.is_some()
         || query.seq_to.is_some()
         || query.since_ms.is_some()
@@ -13349,6 +13745,11 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "versions" => print_versions(value),
         "find" => print_find(value),
         "index-build" | "index-status" | "index-clear" => print_index(value),
+        "index-extract" => print_index_extract(value),
+        "index-semantic-fetch" => print_semantic_fetch(value),
+        "index-semantic-build" => print_semantic_build(value),
+        "index-semantic-status" => print_semantic_status(value),
+        "index-semantic-clear" => print_semantic_clear(value),
         "import" => print_import(value),
         "status" => print_status(value),
         "providers" => print_providers(value),
@@ -18643,6 +19044,13 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             IndexAction::Build => "index-build",
             IndexAction::Status => "index-status",
             IndexAction::Clear => "index-clear",
+            IndexAction::Extract { .. } => "index-extract",
+            IndexAction::Semantic { action } => match action {
+                SemanticAction::Fetch => "index-semantic-fetch",
+                SemanticAction::Build { .. } => "index-semantic-build",
+                SemanticAction::Status => "index-semantic-status",
+                SemanticAction::Clear => "index-semantic-clear",
+            },
         },
         Cmd::Import { .. } => "import",
         Cmd::Status => "status",
