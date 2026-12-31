@@ -12,10 +12,9 @@ use std::sync::Arc;
 
 use limnium_core::classify::{
     build_report, enforce_bytes, load_index, redact_text, save_index, scan_text, scan_vault,
-    status, Category, ClassifyConfig, ClassifyIndexState, DlpAction, EntryFinding, EntryOrigin,
-    ScanOptions,
+    status, Category, ClassifyConfig, ClassifyIndexState, EntryFinding, EntryOrigin, ScanOptions,
 };
-use limnium_core::policy::Policy;
+use limnium_core::policy::{DlpAction, Policy};
 use limnium_core::serve_ui::handle_api;
 use limnium_core::{
     airgap, notify, search::SearchQuery, SnapshotOptions, Vault, VaultError, CLASSIFY_DIR,
@@ -39,7 +38,7 @@ struct Fixture {
     work: PathBuf,
     vault_dir: PathBuf,
     src: PathBuf,
-    vault: Vault,
+    vault: Option<Vault>,
 }
 
 impl Drop for Fixture {
@@ -92,7 +91,7 @@ fn build_fixture(name: &str, policy: Option<serde_json::Value>) -> Fixture {
         work,
         vault_dir,
         src,
-        vault,
+        vault: Some(vault),
     }
 }
 
@@ -111,7 +110,7 @@ fn classification_policy(share: &str, export: &str) -> serde_json::Value {
 
 fn scan(fixture: &mut Fixture, now_ms: u64) -> limnium_core::classify::ScanReport {
     scan_vault(
-        &mut fixture.vault,
+        fixture.vault.as_mut().expect("vault"),
         &ScanOptions {
             now_ms: Some(now_ms),
             ..ScanOptions::default()
@@ -276,6 +275,9 @@ fn portal_share_downloads_and_export_enforce_classification_policy() {
         ("seq".to_string(), "1".to_string()),
         ("path".to_string(), "docs/contacts.txt".to_string()),
     ];
+    // Release the exclusive vault handle so the shared portal handlers
+    // can open the vault.
+    drop(fixture.vault.take());
 
     // Block: file, text, and archive downloads return 403 and never leak.
     for (path, query) in [
@@ -342,6 +344,7 @@ fn portal_share_downloads_and_export_enforce_classification_policy() {
     )
     .expect("write policy");
     let media = fixture.work.join("media");
+    fs::create_dir_all(&media).expect("media dir");
     airgap::init_media(&media).expect("init media");
     let options = airgap::ExportOptions {
         recovery_kit: false,
@@ -350,7 +353,8 @@ fn portal_share_downloads_and_export_enforce_classification_policy() {
         seed: 42,
         ..airgap::ExportOptions::default()
     };
-    let error = airgap::export(&fixture.vault, &media, &options)
+    let export_vault = Vault::open(&vault_dir).expect("reopen vault for export");
+    let error = airgap::export(&export_vault, &media, &options)
         .expect_err("export must be blocked by classification policy");
     assert!(matches!(error, VaultError::PolicyRefused(_)), "{error}");
     assert!(error.to_string().contains("classification policy"), "{error}");
@@ -394,6 +398,8 @@ fn search_classification_filter_and_policy_redaction() {
     };
     let report = fixture
         .vault
+        .as_mut()
+        .expect("vault")
         .search(&with_filter)
         .expect("classified search");
     assert_eq!(report.returned, 1, "{report:?}");
@@ -407,7 +413,7 @@ fn search_classification_filter_and_policy_redaction() {
         ..SearchQuery::default()
     };
     assert_eq!(
-        fixture.vault.search(&financial).expect("filtered").returned,
+        fixture.vault.as_mut().expect("vault").search(&financial).expect("filtered").returned,
         0
     );
 
@@ -426,7 +432,7 @@ fn search_classification_filter_and_policy_redaction() {
         content: true,
         ..SearchQuery::default()
     };
-    let report = fixture.vault.search(&content).expect("redacted search");
+    let report = fixture.vault.as_mut().expect("vault").search(&content).expect("redacted search");
     assert_eq!(report.returned, 1, "{report:?}");
     let snippet = report.hits[0].snippet.as_deref().unwrap_or("");
     assert!(snippet.contains("[REDACTED:email]"), "{snippet}");
@@ -443,7 +449,7 @@ fn search_classification_filter_and_policy_redaction() {
         .expect("policy"),
     )
     .expect("write policy");
-    let report = fixture.vault.search(&content).expect("blocked search");
+    let report = fixture.vault.as_mut().expect("vault").search(&content).expect("blocked search");
     assert_eq!(report.returned, 0, "{report:?}");
     assert!(report.classification_blocked >= 1);
 
@@ -451,6 +457,8 @@ fn search_classification_filter_and_policy_redaction() {
     fs::remove_dir_all(fixture.vault_dir.join(CLASSIFY_DIR)).expect("remove index");
     let error = fixture
         .vault
+        .as_mut()
+        .expect("vault")
         .search(&with_filter)
         .expect_err("missing index must fail with a hint");
     assert!(matches!(error, VaultError::InvalidSearch(_)), "{error}");
@@ -459,6 +467,8 @@ fn search_classification_filter_and_policy_redaction() {
     // Sanity: plain search still works without the index.
     let plain = fixture
         .vault
+        .as_mut()
+        .expect("vault")
         .search(&SearchQuery {
             query: "notes".to_string(),
             ..SearchQuery::default()
@@ -482,6 +492,8 @@ fn scanning_new_snapshot_reports_newly_exposed_and_growth() {
     .expect("new file");
     fixture
         .vault
+        .as_mut()
+        .expect("vault")
         .snapshot(&fixture.src, "docs", &SnapshotOptions::default())
         .expect("snapshot 2");
     assert_eq!(status(&fixture.vault_dir).state, ClassifyIndexState::Stale);

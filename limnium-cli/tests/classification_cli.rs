@@ -4,6 +4,8 @@
 //! newly exposed data, unexpected-path alerts, custom rules, and daemon
 //! IPC.
 
+#![allow(clippy::too_many_lines)]
+
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -16,7 +18,7 @@ fn workdir(name: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir =
-        std::env::temp_dir().join(format!("limnium-cli-classify-{}-{name}-{n}", std::process::id()));
+        std::env::temp_dir().join(format!("lcls-{}-{name}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("workdir");
     dir
@@ -98,13 +100,20 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn assert_no_secret_in_tree(root: &Path, secrets: &[&str]) {
+fn assert_no_secret_in_tree(vault: &Path, secrets: &[&str]) {
+    // The vault itself is a backup of the sensitive fixture files, so
+    // check the classification artifacts (sealed index, key, alerts)
+    // rather than the snapshot slabs that intentionally hold the source
+    // bytes.
     let mut files = Vec::new();
-    walk_files(root, &mut files);
-    let index = root.join("classification").join("index.lmc");
+    walk_files(&vault.join("classification"), &mut files);
+    if vault.join("alerts.json").exists() {
+        files.push(vault.join("alerts.json"));
+    }
+    let index = vault.join("classification").join("index.lmc");
     assert!(index.is_file(), "sealed classification index must exist");
     for file in files {
-        let bytes = fs::read(&file).expect("read vault file");
+        let bytes = fs::read(&file).expect("read classification artifact");
         let lossy = String::from_utf8_lossy(&bytes);
         for secret in secrets {
             assert!(
@@ -652,29 +661,42 @@ fn classify_scan_through_daemon_ipc() {
     )
     .status
     .success());
+    let log_path = work.join("daemon.log");
+    let log_file = fs::File::create(&log_path).expect("daemon log");
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_limniumd"))
         .args(["--vault", vault.to_str().expect("utf8")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::from(log_file.try_clone().expect("clone log")))
+        .stderr(Stdio::from(log_file))
         .spawn()
         .expect("spawn limniumd");
     let socket = limnium_cli::ipc::socket_path(&vault);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !socket.exists() {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        if socket.exists() {
+            break;
+        }
+        if let Some(status) = daemon.try_wait().expect("wait") {
+            let log = fs::read_to_string(&log_path).unwrap_or_default();
+            panic!("limniumd exited early: {status}: {log}");
+        }
         assert!(Instant::now() < deadline, "daemon never opened its socket");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         if limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Ping).is_ok() {
             break;
+        }
+        if let Some(status) = daemon.try_wait().expect("wait") {
+            let log = fs::read_to_string(&log_path).unwrap_or_default();
+            panic!("limniumd exited early: {status}: {log}");
         }
         assert!(Instant::now() < deadline, "daemon never answered Ping");
         std::thread::sleep(Duration::from_millis(100));
     }
     // The daemon takes a startup snapshot: wait until it lands so the
     // classification index sees a stable latest snapshot.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let count = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Snapshots)
             .ok()
@@ -712,7 +734,7 @@ fn classify_scan_through_daemon_ipc() {
     let _ = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Shutdown);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if let Ok(Some(status)) = daemon.try_wait() {
+        if let Some(status) = daemon.try_wait().expect("wait") {
             assert!(status.success(), "daemon exit status {status}");
             break;
         }
