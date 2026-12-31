@@ -213,7 +213,7 @@ fn bind_mock_kms_snapshot_restore_rotate_unbind_and_no_secret_leak() {
         .as_str()
         .expect("private_key")
         .to_string();
-    assert!(!private_key.is_empty());
+    assert_ne!(private_key, "");
     assert!(!vault_contains(&vault, &private_key));
     assert!(!vault_contains(&vault, TOKEN_VALUE));
     assert!(!bound.to_string().contains(TOKEN_VALUE));
@@ -347,7 +347,7 @@ fn bind_mock_kms_snapshot_restore_rotate_unbind_and_no_secret_leak() {
     let store = mock_store(&kms_dir, "aws-kms");
     assert!(store["keys"]
         .as_object()
-        .is_some_and(|keys| keys.is_empty()));
+        .is_some_and(serde_json::Map::is_empty));
     let master_after = run_ok_env(
         &[
             "key",
@@ -539,7 +539,7 @@ fn mixed_software_and_kms_recipients_and_policy_enforcement() {
         &[("LIMNIUM_KMS_FAIL", "unavailable")],
     );
     let text = combined(&refused);
-    assert!(!text.is_empty());
+    assert_ne!(text, "");
     assert!(!text.contains(TOKEN_VALUE));
 
     // Unbind is refused while the policy requires external custody.

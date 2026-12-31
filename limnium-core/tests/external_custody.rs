@@ -126,7 +126,7 @@ fn every_external_provider_binds_unlocks_rotates_and_unbinds_through_mock_kms() 
         // vault directory.
         let private_keys = mock_private_keys(provider, &kms_dir);
         assert_eq!(private_keys.len(), 1, "mock store holds one key");
-        assert!(!private_keys[0].is_empty());
+        assert_ne!(private_keys[0], "");
         assert!(!vault_files_contain(&vault_dir, &private_keys[0]));
         assert!(!vault_files_contain(&vault_dir, "mock-kms-token-value"));
 
@@ -170,6 +170,7 @@ fn every_external_provider_binds_unlocks_rotates_and_unbinds_through_mock_kms() 
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn failure_classes_and_credential_hygiene() {
     let work = workdir("failures");
     let token = token_file(&work);

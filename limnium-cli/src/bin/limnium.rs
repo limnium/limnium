@@ -1206,7 +1206,7 @@ enum CustodyProviderArg {
     Cng,
     /// Linux TPM 2.0 ECC P-256 key over /dev/tpmrm0.
     Tpm,
-    /// PKCS#11 HSM token (e.g. SoftHSM in tests).
+    /// PKCS#11 HSM token (e.g. `SoftHSM` in tests).
     Pkcs11,
     /// KMIP 2.x key server.
     Kmip,
@@ -1218,7 +1218,7 @@ enum CustodyProviderArg {
     AzureHsm,
     /// Google Cloud KMS EC P-256 key.
     GcpKms,
-    /// HashiCorp Vault Transit ECDH key.
+    /// `HashiCorp` Vault Transit ECDH key.
     VaultTransit,
 }
 
