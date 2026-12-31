@@ -125,7 +125,11 @@ impl MockWorkloadApi {
             applied_volumes: BTreeMap::new(),
         }));
         let base = spawn_http_mock(Arc::clone(&state), handle_workload);
-        state.lock().expect("workload mock state").base = base.clone();
+        state
+            .lock()
+            .expect("workload mock state")
+            .base
+            .clone_from(&base);
         Self { base, state }
     }
 
@@ -220,7 +224,7 @@ impl MockWorkloadApi {
         });
     }
 
-    pub fn put_configmap(&self, name: &str, data: Value) {
+    pub fn put_configmap(&self, name: &str, data: &Value) {
         let mut state = self.state.lock().expect("workload mock state");
         let namespace = state.namespace.clone();
         state.configmaps.push(json!({
@@ -231,7 +235,7 @@ impl MockWorkloadApi {
         }));
     }
 
-    pub fn put_secret(&self, name: &str, data: BTreeMap<String, Vec<u8>>) {
+    pub fn put_secret(&self, name: &str, data: &BTreeMap<String, Vec<u8>>) {
         let encoded: BTreeMap<String, String> = data
             .iter()
             .map(|(key, bytes)| (key.clone(), base64_encode(bytes)))

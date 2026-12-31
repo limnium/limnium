@@ -371,7 +371,7 @@ pub(crate) fn read_vhdx(bytes: &[u8]) -> WorkloadResult<Vec<u8>> {
         let entry = bytes
             .get(base..base + 32)
             .ok_or_else(|| WorkloadError::Protocol("VHDX metadata entry truncated".to_string()))?;
-        if &entry[0..16] == &VHDX_META_VIRTUAL_DISK_SIZE {
+        if entry[0..16] == VHDX_META_VIRTUAL_DISK_SIZE {
             let offset = read_u32_le(entry, 16)? as usize;
             let length = read_u32_le(entry, 20)? as usize;
             if length < 8 {

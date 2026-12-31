@@ -586,10 +586,10 @@ fn kubernetes_namespace_backup_redaction_restore_and_apply() {
     let mut vault = Vault::open(&vault_dir).expect("open vault");
     let mock = MockWorkloadApi::start_kubernetes("prod");
     mock.require_token("k8s-token");
-    mock.put_configmap("app-config", json!({"mode": "prod"}));
+    mock.put_configmap("app-config", &json!({"mode": "prod"}));
     mock.put_secret(
         "db-creds",
-        BTreeMap::from([("password".to_string(), b"super-secret-password".to_vec())]),
+        &BTreeMap::from([("password".to_string(), b"super-secret-password".to_vec())]),
     );
     let volume_data = payload(9_000, 6);
     mock.put_pvc("data", "1Gi", &volume_data);

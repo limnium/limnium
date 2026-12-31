@@ -107,7 +107,7 @@ impl HypervisorClient {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::single_match_else)]
     pub fn inventory(&self, endpoint: &WorkloadEndpoint) -> WorkloadResult<Vec<WorkloadItem>> {
         let mut items = match &self.inner {
             HypervisorInner::Http {
@@ -265,7 +265,7 @@ impl HypervisorClient {
         Ok(items)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::single_match_else)]
     pub fn snapshot_item(
         &self,
         item: &WorkloadItem,

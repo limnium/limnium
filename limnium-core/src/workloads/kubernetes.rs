@@ -69,8 +69,7 @@ fn parse_quantity(text: &str) -> u64 {
                 return number
                     .trim()
                     .parse::<u64>()
-                    .map(|milli| milli / 1_000)
-                    .unwrap_or(0);
+                    .map_or(0, |milli| milli / 1_000);
             }
             if let Ok(value) = number.trim().parse::<u64>() {
                 return value.saturating_mul(multiplier);
@@ -369,7 +368,7 @@ impl KubernetesClient {
 }
 
 /// Back up one namespace's manifests, redacted secrets, and CSI
-/// VolumeSnapshot PVC data into a fresh staging tree, then snapshot it
+/// `VolumeSnapshot` PVC data into a fresh staging tree, then snapshot it
 /// into the vault.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn backup_namespace(
@@ -393,7 +392,7 @@ pub(crate) fn backup_namespace(
     let mut notes = Vec::new();
 
     let mut configmaps = client.list(namespace, "configmaps")?;
-    configmaps.sort_by_key(|item| object_name(item));
+    configmaps.sort_by_key(object_name);
     for object in &configmaps {
         let Some(name) = object_name(object) else {
             continue;
@@ -429,7 +428,7 @@ pub(crate) fn backup_namespace(
     }
 
     let mut secrets = client.list(namespace, "secrets")?;
-    secrets.sort_by_key(|item| object_name(item));
+    secrets.sort_by_key(object_name);
     for object in &secrets {
         let Some(name) = object_name(object) else {
             continue;
@@ -466,7 +465,7 @@ pub(crate) fn backup_namespace(
     }
 
     let mut pvcs = client.list(namespace, "persistentvolumeclaims")?;
-    pvcs.sort_by_key(|item| object_name(item));
+    pvcs.sort_by_key(object_name);
     for object in &pvcs {
         let Some(name) = object_name(object) else {
             continue;

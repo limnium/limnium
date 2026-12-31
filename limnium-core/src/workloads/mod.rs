@@ -14,7 +14,7 @@
 //! a failed `pre` hook either aborts or falls back to a crash-consistent
 //! snapshot. Disk images are staged through `vault.snapshot_device`
 //! (content-defined dedupe, device metadata, restore/export); Kubernetes
-//! namespaces snapshot redacted manifests + CSI VolumeSnapshot PVC data
+//! namespaces snapshot redacted manifests + CSI `VolumeSnapshot` PVC data
 //! into a normal snapshot tree. Restores verify every exported image
 //! byte-for-byte (raw, QCOW2, VMDK, VHDX) against the stored SHA-256.
 
@@ -666,6 +666,7 @@ pub struct WorkloadBackupOptions {
 }
 
 /// Result of [`backup_workload`].
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkloadBackupReport {
     pub endpoint: String,
@@ -883,6 +884,7 @@ pub fn inventory_workload(vault_dir: &Path, id: &str) -> VaultResult<WorkloadInv
 }
 
 /// [`inventory_workload`] with an injected keychain backend.
+#[allow(clippy::needless_pass_by_value)]
 pub fn inventory_workload_with(
     vault_dir: &Path,
     id: &str,
@@ -908,6 +910,7 @@ pub fn preview_workload_cost(vault_dir: &Path, id: &str) -> VaultResult<Workload
 }
 
 /// [`preview_workload_cost`] with an injected keychain backend.
+#[allow(clippy::needless_pass_by_value)]
 pub fn preview_workload_cost_with(
     vault_dir: &Path,
     id: &str,
@@ -931,7 +934,11 @@ pub fn backup_workload(
 }
 
 /// [`backup_workload`] with an injected keychain backend.
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::needless_pass_by_value,
+    clippy::type_complexity
+)]
 pub fn backup_workload_with(
     vault: &mut Vault,
     id: &str,
@@ -981,7 +988,7 @@ pub fn backup_workload_with(
     let id_text = id.to_string();
     let kind_text = endpoint.kind.as_str().to_string();
     let tag_text = tag.clone();
-    let env_owned = vec![
+    let env_owned = [
         ("LIMNIUM_WORKLOAD_ID".to_string(), id_text),
         ("LIMNIUM_WORKLOAD_KIND".to_string(), kind_text),
         ("LIMNIUM_WORKLOAD_TAG".to_string(), tag_text),
@@ -1197,7 +1204,7 @@ pub fn restore_workload(
 }
 
 /// [`restore_workload`] with an injected keychain backend.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 pub fn restore_workload_with(
     vault: &mut Vault,
     id: &str,
