@@ -10,6 +10,14 @@ For guided Time-Capsule-class targets (a mounted local volume or a
 see `limnium target add/list/test/remove` and the parity checklist in
 [`docs/time-machine.md`](time-machine.md).
 
+Existing Time Machine backups on a mounted Time Capsule-class volume, a
+`Backups.backupdb` directory, a `*.backup` directory, or an HFS+
+`*.sparsebundle`/`*.backupbundle` image can be attached read-only with
+`limnium import time-machine --repo <path> --attach` (no provider
+credentials and no storage cost) and copied into the vault with
+`--into-vault`; see phase 3 of [`docs/migration.md`](migration.md#phase-3-time-machine-backups)
+and the checklist in [`docs/time-machine.md`](time-machine.md).
+
 The engine is open source (Apache-2.0/MIT), you pay only your storage
 bill, and the format outlives any provider. This guide publishes what
 that bill is *before* you upload a byte, and how to move between

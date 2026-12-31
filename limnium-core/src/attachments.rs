@@ -3,8 +3,11 @@
 //! `limnium import restic|borg --repo <path> --password-ref env:VAR --attach`
 //! records the repository location and the *reference* to its password in
 //! `<vault>/attachments.json`; the secret value itself is never written.
-//! Later `limnium ls`, `find`, `cat`, and `restore` resolve attached
-//! repositories through this store.
+//! `limnium import time-machine --repo <path> --attach` records the Time
+//! Machine backup directory or sparsebundle image path (Time Machine
+//! backups carry no repository password of their own; encrypted images
+//! must be unlocked/mounted by the OS first). Later `limnium ls`, `find`,
+//! `cat`, and `restore` resolve attached repositories through this store.
 
 use std::path::Path;
 
@@ -19,11 +22,13 @@ pub const ATTACHMENTS_FILE: &str = "attachments.json";
 pub const ATTACHMENT_KIND_RESTIC: &str = "restic";
 /// Attachment kind for Borg 1.x repositories (#205 phase 2).
 pub const ATTACHMENT_KIND_BORG: &str = "borg";
+/// Attachment kind for Time Machine backup stores (#205 phase 3).
+pub const ATTACHMENT_KIND_TIME_MACHINE: &str = "time-machine";
 
 /// One attached read-only foreign repository.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
-    /// Repository format: `restic` or `borg` (time-machine follows later).
+    /// Repository format: `restic`, `borg`, or `time-machine`.
     pub kind: String,
     /// Unique attachment name used by `import detach`.
     pub name: String,
@@ -31,7 +36,8 @@ pub struct Attachment {
     pub repo: String,
     /// Credential reference holding the repository password
     /// (`env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT`); never the
-    /// secret value. Empty for unencrypted Borg repositories.
+    /// secret value. Empty for unencrypted Borg repositories and Time
+    /// Machine attachments.
     #[serde(
         rename = "password_ref",
         default,
@@ -138,7 +144,10 @@ impl AttachmentStore {
                 "attachment repo must not be empty".to_string(),
             ));
         }
-        if attachment.password_ref.trim().is_empty() && attachment.kind != ATTACHMENT_KIND_BORG {
+        if attachment.password_ref.trim().is_empty()
+            && attachment.kind != ATTACHMENT_KIND_BORG
+            && attachment.kind != ATTACHMENT_KIND_TIME_MACHINE
+        {
             return Err(VaultError::InvalidInput(
                 "attachment password reference must not be empty".to_string(),
             ));
@@ -300,6 +309,26 @@ mod tests {
         let encoded = serde_json::to_string(&store).expect("encode");
         assert!(!encoded.contains("password_ref"), "{encoded}");
         assert!(encoded.contains("borg.key"), "{encoded}");
+        let decoded: AttachmentStore = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded, store);
+    }
+
+    #[test]
+    fn time_machine_attachment_allows_blank_password() {
+        let mut store = AttachmentStore::default();
+        store
+            .attach(Attachment {
+                kind: ATTACHMENT_KIND_TIME_MACHINE.to_string(),
+                name: "tm-backupdb".to_string(),
+                repo: "/Volumes/TimeMachine/Backups.backupdb".to_string(),
+                password_ref: String::new(),
+                key_file: None,
+                added_ms: None,
+            })
+            .expect("attach time machine repo without a password");
+        assert_eq!(store.of_kind(ATTACHMENT_KIND_TIME_MACHINE).len(), 1);
+        let encoded = serde_json::to_string(&store).expect("encode");
+        assert!(!encoded.contains("password_ref"), "{encoded}");
         let decoded: AttachmentStore = serde_json::from_str(&encoded).expect("decode");
         assert_eq!(decoded, store);
     }

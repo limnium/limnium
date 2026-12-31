@@ -1062,17 +1062,27 @@ corrupt, tampered with, or deliberately crafted.
   absolute Borg paths) are rejected, so an untrusted repository cannot
   escape the restore destination, and restored outputs never follow
   pre-existing symlinks.
+- **Time Machine bounds.** Sparsebundle band size/virtual size/band
+  count, HFS+ volume size, B-tree node size/node count/record count,
+  catalog record and fork extent counts, file size (512 MiB attached-read
+  cap), and plist size/object/depth limits are bounded; catalog names and
+  request paths reject `.`/`..`/separators/NUL; B-tree leaf chains and
+  directory-hard-link chains are cycle-checked; symlinked intermediate
+  directories are never followed. APFS-formatted sparsebundles are
+  detected and refused with mount-first guidance rather than parsed.
 - **Secrets.** Attachments store only credential references
   (`env:VAR`, `file:PATH`, `keychain:SERVICE/ACCOUNT`) in
   `<vault>/attachments.json` (mode `0600`); resolved passwords are held
   only in memory for the operation and never logged or persisted. Borg
-  key-file attachments store only the key-file path.
+  key-file attachments store only the key-file path, and Time Machine
+  attachments store only the backup path (no password).
 - **No third-party code execution.** The readers are pure Rust (no
-  `restic`/`borg` subprocess) and open repositories read-only; they never
-  write to or lock the foreign repository.
+  `restic`/`borg`/`tmutil`/`hdiutil` subprocess) and open repositories
+  read-only; they never write to or lock the foreign repository.
 - **Fuzzing.** The same parser entry points are exercised by the
-  `restic_repo` and `borg_repo` fuzz targets through
-  `limnium_core::untrusted::{restic,borg}_untrusted_parsers`.
+  `restic_repo`, `borg_repo`, and `time_machine_repo` fuzz targets
+  through
+  `limnium_core::untrusted::{restic,borg,time_machine}_untrusted_parsers`.
 
 ## 10. Known gaps summary
 

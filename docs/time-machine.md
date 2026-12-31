@@ -21,6 +21,45 @@ it. The actionable parity checklist is at the end.
 | Default "set and forget" setup | settings toggle for disks and schedule | `limnium setup --local` preset: local vault, common sources (Documents/Desktop/Pictures when present, or `--source`), 1-hour RPO, GFS retention defaults, health notifications |
 | Encryption | FileVault / encrypted backup disk | client-side vault encryption (X25519 envelopes, X25519/Ed25519 identities) with offline identity recovery; encrypted kit runbook never ships key material |
 | Deduplication across machines | per-disk hard links | flat content-addressed vault with cross-host dedup (#7), consolidation (#28), and tiering to object storage |
+| Migration from existing backups | Time Machine reads only its own backup disk | `limnium import restic\|borg\|time-machine --repo <path> --attach` reads existing restic, Borg 1.x, and Time Machine stores read-only (`ls`/`find`/`cat`/`restore` via `restic:`/`borg:`/`time-machine:` selectors); `--into-vault` re-snapshots content into the vault with content-addressed dedup (#205) |
+
+## Attaching existing Time Machine backups (#205 phase 3)
+
+Limnium can read Time Machine backup stores **read-only** and optionally
+import a snapshot into the vault, without abandoning existing history:
+
+```sh
+# Attach a mounted Time Machine disk / Time Capsule volume, a *.backup
+# directory, or an HFS+ *.sparsebundle / *.backupbundle image.
+limnium import time-machine --repo /Volumes/TimeMachine --attach
+limnium ls time-machine:2026-12-29-130000.backup
+limnium cat time-machine:2026-12-29-130000.backup Users/me/Documents/notes.md
+limnium find notes --snapshot time-machine:2026-12-29-130000.backup
+limnium restore time-machine:2026-12-29-130000.backup --path Users/me/Documents --to ./docs
+
+# Copy the latest complete snapshot into the vault (dedup against
+# existing content); .inProgress backups are skipped unless named.
+limnium import time-machine --repo /Volumes/TimeMachine --into-vault \
+  [--snapshot 2026-12-29-130000.backup] [--tag time-machine]
+```
+
+- Supported layouts: `Backups.backupdb` / `Backup.backupdb` directory
+  trees (`Data/` trees or classic volume directories, optional `.backup`
+  and `.inProgress` snapshot suffix), host directories, single `*.backup`
+  directories, and HFS+ sparsebundle/backupbundle images read band by
+  band in pure Rust (`limnium-core/src/time_machine.rs`), including HFS+
+  file and directory hard links.
+- Metadata: `BackupHostInfo.plist` / `Info.plist` (XML or binary
+  `bplist00`) exposes host name, UUID, OS version, and scalar fields;
+  `Directory.xml` is flagged and parsed when it is a plist.
+- **APFS sparsebundles are not parsed directly.** Limnium detects an
+  APFS container (`NXSB`) and explains how to proceed: mount the image
+  (Finder or `hdiutil attach -readonly`) and attach the mounted
+  `Backups.backupdb`; the opt-in APFS hook below remains the macOS
+  consistency aid for local snapshots.
+- Full reference (selectors, metadata, format coverage, security notes,
+  fixtures): [`docs/migration.md`](migration.md#phase-3-time-machine-backups)
+  and [`docs/providers.md`](providers.md).
 
 ## APFS local snapshot hook (macOS, opt-in)
 
@@ -429,6 +468,12 @@ limnium setup --local [--source DIR ...] [--home DIR] [--rpo 1h] [--webhook http
 - [x] Backup exclusions (paths, globs, inclusive size bounds) applied to
       new snapshots, editable from CLI, daemon IPC, and Settings →
       Exclusions, with skipped counts reported per snapshot (#157).
+- [x] Attach/import existing Time Machine backups (#205 phase 3):
+      `Backups.backupdb` / `*.backup` / `.inProgress` directory layouts
+      and HFS+ sparsebundle images read-only through the same selectors
+      and `--into-vault` dedup path as restic/Borg, with pure-Rust
+      fixtures on all platforms (APFS images are detected and documented
+      as mount-first).
 - [x] Comparison table and parity/exceed checklist in `docs/time-machine.md`.
 - [x] Exceeds Time Machine on: cross-snapshot and cross-host content
       dedup, BLAKE3/frame integrity audits, Reed-Solomon parity repair,
