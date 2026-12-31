@@ -93,6 +93,10 @@ rustfft = { version = "6.4.1", default-features = false }
 # SHA-256 for recovery-kit SHA256SUMS (#93). Pure Rust, MIT/Apache-2.0
 # (RustCrypto), already present in Cargo.lock through the app tree.
 sha2 = "0.10"
+# HKDF-SHA256 domain-separates the hardware custody recipient scalar
+# from the raw P-256 ECDH shared secret (#204). Pure Rust (RustCrypto),
+# already in Cargo.lock through the limnifs engine's key wrap.
+hkdf = "0.12"
 # In-process HTTPS for S3/WebDAV/provider endpoints (#89, #105):
 # rustls + the pure-Rust RustCrypto provider + OS native roots. Pure Rust
 # only — no aws-lc-rs/ring/openssl/native-tls. See workspace Cargo.toml
@@ -145,7 +149,11 @@ filetime = "0.2"
 #   signatures (RFC 8332); `getrandom` enables signing blinding.
 # - sha1 0.10: HMAC-SHA1 for hashed known_hosts lookups (`|1|...`).
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
-p256 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
+# `ecdh` (P-256 key agreement) backs hardware-key custody (#204):
+# the Secure Enclave / CNG / TPM 2.0 P-256 ECDH shared secret derives
+# the X25519 recipient scalar that the engine's external-key interface
+# wraps the vault master key to. Pure Rust, already in Cargo.lock.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh", "alloc"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
 rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15", "getrandom"] }
 sha1 = "0.10"
@@ -217,6 +225,12 @@ zbus = "5"
 # `ReadFile`/`WriteFile` over `\\.\pipe\openssh-ssh-agent`,
 # `src/ssh_agent.rs`).
 [target.'cfg(windows)'.dependencies]
+# NCrypt platform-TPM P-256 key custody (#204) via windows-sys bindings
+# (no C deps beyond the OS system DLLs; already in Cargo.lock).
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+] }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Security_Credentials",

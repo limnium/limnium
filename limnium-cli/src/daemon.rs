@@ -307,7 +307,14 @@ fn try_run(
                 .to_string(),
         );
     }
-    if let Some(identity) = load_identity(config.identity_key.as_deref())? {
+    if vault
+        .has_hardware_custody()
+        .map_err(|e| format!("vault custody: {e}"))?
+    {
+        vault
+            .unlock_with_custody()
+            .map_err(|e| format!("vault custody: {e}"))?;
+    } else if let Some(identity) = load_identity(config.identity_key.as_deref())? {
         vault
             .unlock_with_identity(&identity)
             .map_err(|e| format!("vault identity: {e}"))?;

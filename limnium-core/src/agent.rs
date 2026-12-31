@@ -199,15 +199,18 @@ pub fn push_vault_to_serve_with_identity(
     identity: Option<&Path>,
 ) -> Result<AgentReport> {
     let sealed_state = crate::vaultkeys::vault_metadata_sealed(vault_dir)?;
-    let metadata_key = match (
-        identity,
-        crate::snapshot_fs::vault_has_encryption_keys(vault_dir),
-    ) {
-        (Some(path), true) => {
+    let metadata_key = if crate::snapshot_fs::vault_has_encryption_keys(vault_dir) {
+        let store = crate::vaultkeys::VaultKeyStore::new(vault_dir);
+        if store.custody_state()?.is_some() {
+            Some(store.derive_metadata_key_with_custody()?)
+        } else if let Some(path) = identity {
             let identity = crate::vaultkeys::RecipientIdentity::load(path)?;
-            Some(crate::vaultkeys::VaultKeyStore::new(vault_dir).derive_metadata_key(&identity)?)
+            Some(store.derive_metadata_key(&identity)?)
+        } else {
+            None
         }
-        _ => None,
+    } else {
+        None
     };
     let catalog = crate::multihost::load_catalog_with_key(vault_dir, metadata_key.as_ref())?;
     let mut entries = catalog.snapshots;

@@ -130,7 +130,11 @@ fn collect_via_vault(
             return (VaultFacts::default(), None);
         }
     };
-    if let Some(path) = identity {
+    if vault.has_hardware_custody().unwrap_or(false) {
+        if let Err(error) = vault.unlock_with_custody() {
+            warnings.push(format!("vault unlock failed: {error}"));
+        }
+    } else if let Some(path) = identity {
         if let Err(error) = vault.unlock_with_identity_path(path) {
             warnings.push(format!("vault unlock failed: {error}"));
         }

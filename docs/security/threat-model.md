@@ -261,18 +261,40 @@ Threat-model limits of erasure (mirrored from the engine):
     `MLKEM768-X25519` hybrid KEM (FIPS 203 ML-KEM-768 + X25519,
     SHA3-256 `C2PRICombiner`, `limnifs-keywrap-v2` HKDF salt, AEAD AAD
     binding recipient key + KEM ciphertext).
-  - **v3 (mixed)**: per-record algorithm id + optional key reference +
-    public key + transcript + wrapped key; mixes X25519 and hybrid
-    recipients in one file so classical and hybrid readers coexist
-    during migration.
+  - **v3 (mixed/external)**: per-record algorithm id + optional key
+    reference + public key + transcript + wrapped key; mixes X25519 and
+    hybrid recipients in one file so classical and hybrid readers
+    coexist during migration, and carries external-key hardware-custody
+    records (#204) with a backend key reference.
   The version is chosen from the recipient set (all X25519 → v1, all
   hybrid → v2, mixed → v3); default paths never write v2/v3 unless the
   operator opts in with a hybrid recipient or `key rotate --pq`.
 - **State** `keys/state.json`: public metadata only (AEAD/key-wrap
   names — `x25519-…`, `mlkem768-x25519-…`, or `mixed-x25519-mlkem768-…`,
-  generation, timestamps). **Signers** `keys/signers.json`: pinned
-  signer public keys — legacy bare 64-hex for Ed25519, scheme-prefixed
-  `ml-dsa-65:<hex>` / `ml-dsa-87:<hex>` for ML-DSA (no secrets).
+  generation, timestamps), plus — when hardware custody is bound
+  (#204) — a `custody` block (provider, key reference, hardware and
+  ephemeral P-256 public keys, derived X25519 recipient, `bound_ms`,
+  `exportable: false`, and the device-bound backend blob: Secure Enclave
+  `dataRepresentation` or TPM `TPM2B_PRIVATE`/`TPM2B_PUBLIC` pair).
+  **Signers** `keys/signers.json`: pinned signer public keys — legacy
+  bare 64-hex for Ed25519, scheme-prefixed `ml-dsa-65:<hex>` /
+  `ml-dsa-87:<hex>` for ML-DSA (no secrets).
+- **Hardware custody** (`limnium keys bind --to enclave|cng|tpm`,
+  `unbind`, `status`, #204): the master key is re-wrapped by the engine
+  external-key interface to an X25519 recipient whose scalar is
+  `HKDF-SHA256(salt="limnium-hardware-custody-v1", Z)` from a P-256 ECDH
+  shared secret with a non-exportable hardware key (macOS Secure
+  Enclave via CryptoKit; Windows CNG Microsoft Platform Crypto Provider;
+  Linux TPM 2.0 owner-hierarchy ECDH child key via a pure-Rust command
+  layer over `/dev/tpmrm0`). Binding removes all software recipients;
+  the identity file no longer unwraps. The hardware private key never
+  leaves the Secure Enclave/TPM; the derived X25519 scalar exists only in
+  process memory during an unwrap. `keys status` reports provider,
+  `bound`, and `exportable` (`false` for hardware custody; `true` for
+  software identity files). Recovery is unchanged: threshold shares
+  reconstruct the master key without the hardware, `key recover` drops
+  the old hardware recipient and clears custody, and the operator
+  re-binds on the new device.
 - **Identity files** (user-held, never in the vault):
   `limnium key generate --out` writes X25519 secret material with
   owner-only permissions (`0600`); `key generate --pq --out` writes a
@@ -332,6 +354,13 @@ Threat-model limits of erasure (mirrored from the engine):
   manifests signed by an unpinned or wrong-scheme key are rejected.
 - Missing key for sealed data → restore/verify/cat/sync/list fail
   closed rather than returning partial plaintext.
+- Hardware custody: tampered/malformed `custody` record, backend
+  provider mismatch, missing hardware/shim/TPM device, or an X25519
+  recipient mismatch in `vault.key` → fails closed with a clear error;
+  the failed bind leaves the vault and its software recipients unchanged.
+  Recovery shares restore without the hardware and remove the stale
+  device binding; a bound device that loses its TPM state (cleared TPM)
+  fails closed and requires recovery.
 
 ### Browser restore portal (`serve --ui`, #214)
 
@@ -1053,7 +1082,8 @@ corrupt, tampered with, or deliberately crafted.
 | Sealed metadata coverage | `vault.idx`/`vault.wal` (engine-owned), `journal.log`, locator files, `serve-stats.json`, and `serve-index.json` remain plaintext; anchor witness verify, compliance report, and recovery plan have no identity flag yet for sealed catalogs | Documented; seal product-owned manifests + catalog now; engine/index work tracked under #369 follow-on |
 | Unencrypted default | `limnium init` without `--recipient` stores unencrypted slabs | Explicit opt-in; document and use `--recipient` for encryption |
 | Post-quantum | Defaults stay classical: v1 X25519 envelopes and Ed25519 manifest signatures; hybrid `MLKEM768-X25519` envelopes (`key rotate --pq`, v2/v3 mixed) and ML-DSA-65 manifest signatures (`--ml-dsa` / `signing.mldsa = true` with an ML-DSA-65 key) are opt-in; engine `key-wrap-pq`/`signing-mldsa` features compiled in for the opt-in paths | Owner opt-in: `limnium key generate --pq`, `limnium key rotate --pq --recipient <mlkem768-x25519:hex> ...`, `limnium key generate-signing --ml-dsa` + `signing.mldsa = true`; Ed25519 manifests still verify during transition; defaults unchanged |
-| Key recovery | No escrow; lost identities lose sealed data | By design; offline identity backups |
+| Key recovery | No escrow; lost identities lose sealed data | By design; offline identity backups + threshold recovery shares (`key split`/`key recover`) |
+| Hardware key custody | Opt-in per vault (#204): bind replaces software recipients with a Secure Enclave (macOS), CNG platform TPM (Windows), or TPM 2.0 (Linux) key; protects a copied vault directory + stale identity files. Not user-presence/biometric gated; does not defend against same-UID code execution on the unlocked device; Linux requires an empty TPM owner-hierarchy auth; software recipients added later (`key add`) can still unwrap; no hardware on Windows CI runners | `limnium keys bind --to <provider>` / `keys status` (reports `exportable: false`) / `keys unbind`; recovery from shares unchanged then re-bind; hardware tests self-skip with explicit reasons when the device/TPM is absent |
 | Key freshness | `vault.key`/`state.json` rollback/replay not authenticated | Offline/immutable key-state backups; future signed state |
 | Daemon IPC | No app-level auth or peer-credential check; same-UID trust | Socket `0600` + `0700` vault dir; never share vault dir across users |
 | `serve` transport | Plain HTTP by default (token/bytes cleartext on wire); optional in-process TLS with mTLS (`--tls-client-ca`) and size/mtime-triggered cert/key/CA reload | Use `--tls-cert`/`--tls-key`/`--tls-client-ca` (`https://` verified by clients; client `--tls-ca`/`--tls-client-cert`/`--tls-client-key` add private CA trust and mTLS identity; mTLS adds a handshake gate) or TLS proxy/Tailscale/loopback; `0600` key; constant-time token compare |

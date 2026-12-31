@@ -507,6 +507,7 @@ STATUS_SHIM="${APP_PATH}/Contents/Frameworks/LimniumStatus.dylib"
 QUICKLOOK_SHIM="${APP_PATH}/Contents/Frameworks/LimniumQuickLook.dylib"
 TRASH_SHIM="${APP_PATH}/Contents/Frameworks/LimniumTrash.dylib"
 KEYCHAIN_SHIM="${APP_PATH}/Contents/Frameworks/LimniumKeychain.dylib"
+ENCLAVE_SHIM="${APP_PATH}/Contents/Frameworks/LimniumEnclave.dylib"
 PRIVILEGE_SHIM="${APP_PATH}/Contents/Frameworks/LimniumPrivilege.dylib"
 FILE_PROVIDER_DOMAIN_SHIM="${APP_PATH}/Contents/Frameworks/LimniumFileProviderDomain.dylib"
 if [[ -f "${NOTIFY_SHIM}" ]]; then
@@ -578,6 +579,24 @@ if [[ -f "${KEYCHAIN_SHIM}" ]]; then
     fi
 else
     fail "LimniumKeychain.dylib missing (Contents/Frameworks)"
+fi
+if [[ -f "${ENCLAVE_SHIM}" ]]; then
+    pass "LimniumEnclave.dylib embedded"
+    if otool -L "${ENCLAVE_SHIM}" 2>/dev/null | grep -F "CryptoKit.framework" >/dev/null; then
+        pass "LimniumEnclave.dylib links CryptoKit.framework"
+    else
+        fail "LimniumEnclave.dylib does not link CryptoKit.framework"
+    fi
+    if [[ "${REQUIRE_UNIVERSAL}" -eq 1 ]]; then
+        enclave_archs="$(lipo -archs "${ENCLAVE_SHIM}" 2>/dev/null || true)"
+        if [[ "${enclave_archs}" == *arm64* && "${enclave_archs}" == *x86_64* ]]; then
+            pass "LimniumEnclave.dylib universal (${enclave_archs})"
+        else
+            fail "LimniumEnclave.dylib is not universal: ${enclave_archs}"
+        fi
+    fi
+else
+    fail "LimniumEnclave.dylib missing (Contents/Frameworks)"
 fi
 if [[ -f "${PRIVILEGE_SHIM}" ]]; then
     pass "LimniumPrivilege.dylib embedded"

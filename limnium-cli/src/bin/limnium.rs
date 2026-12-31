@@ -917,6 +917,40 @@ enum KeyAction {
         #[arg(long)]
         rollback: bool,
     },
+    /// Bind the vault master key to a non-exportable hardware key (#204):
+    /// re-wraps `vault.key` to the hardware-derived recipient (Secure
+    /// Enclave on macOS, CNG platform TPM on Windows, TPM 2.0 on Linux)
+    /// and removes the software recipients.
+    Bind {
+        /// Hardware key custody provider.
+        #[arg(long = "to", value_enum)]
+        to: CustodyProviderArg,
+    },
+    /// Release hardware custody and re-wrap the master key to a software
+    /// recipient identity (`--identity`).
+    Unbind,
+    /// Report key custody (software or hardware) and exportability.
+    Status,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CustodyProviderArg {
+    /// macOS Secure Enclave P-256 key.
+    Enclave,
+    /// Windows CNG persisted TPM key (Microsoft Platform Crypto Provider).
+    Cng,
+    /// Linux TPM 2.0 ECC P-256 key over /dev/tpmrm0.
+    Tpm,
+}
+
+impl CustodyProviderArg {
+    fn into_provider(self) -> limnium_core::keycustody::HardwareProvider {
+        match self {
+            Self::Enclave => limnium_core::keycustody::HardwareProvider::Enclave,
+            Self::Cng => limnium_core::keycustody::HardwareProvider::Cng,
+            Self::Tpm => limnium_core::keycustody::HardwareProvider::Tpm,
+        }
+    }
 }
 
 #[derive(Clone, Subcommand)]
@@ -2173,7 +2207,8 @@ enum Cmd {
         #[arg(long = "exclude-max-size")]
         exclude_max_size: Option<String>,
     },
-    /// Vault encryption keys: recipients, envelopes, rotation.
+    /// Vault encryption keys: recipients, envelopes, rotation, custody.
+    #[command(visible_alias = "keys")]
     Key {
         #[command(subcommand)]
         action: KeyAction,
@@ -7838,6 +7873,9 @@ fn unlock_vault(
     vault: &mut Vault,
     identity: Option<&Path>,
 ) -> Result<(), limnium_core::VaultError> {
+    if vault.has_hardware_custody()? {
+        return vault.unlock_with_custody();
+    }
     match identity {
         Some(path) => vault.unlock_with_identity_path(path),
         None => Ok(()),
@@ -7850,14 +7888,19 @@ fn metadata_key_for_identity(
     vault_dir: &Path,
     identity: Option<&Path>,
 ) -> Result<Option<limnium_core::MetadataKey>, limnium_core::VaultError> {
+    if !limnium_core::snapshot_fs::vault_has_encryption_keys(vault_dir) {
+        return Ok(None);
+    }
+    let store = VaultKeyStore::new(vault_dir);
+    if store.custody_state()?.is_some() {
+        return Ok(Some(store.derive_metadata_key_with_custody()?));
+    }
     match identity {
-        Some(path) if limnium_core::snapshot_fs::vault_has_encryption_keys(vault_dir) => {
+        Some(path) => {
             let identity = RecipientIdentity::load(path)?;
-            Ok(Some(
-                VaultKeyStore::new(vault_dir).derive_metadata_key(&identity)?,
-            ))
+            Ok(Some(store.derive_metadata_key(&identity)?))
         }
-        _ => Ok(None),
+        None => Ok(None),
     }
 }
 
@@ -7938,10 +7981,10 @@ fn generate_signing_cmd(out: Option<PathBuf>, ml_dsa: bool) -> CmdResult {
     }
 }
 
-fn unwrap_key_cmd(vault_dir: &Path, identity: &Path, out: Option<PathBuf>) -> CmdResult {
+fn unwrap_key_cmd(vault_dir: &Path, identity: Option<&Path>, out: Option<PathBuf>) -> CmdResult {
     ensure_vault_dir(vault_dir)?;
-    let identity = RecipientIdentity::load(identity)?;
-    let unwrapped = VaultKeyStore::new(vault_dir).unwrap(&identity)?;
+    let identity = identity.map(RecipientIdentity::load).transpose()?;
+    let unwrapped = VaultKeyStore::new(vault_dir).unwrap_optional(identity.as_ref())?;
     if let Some(path) = out {
         limnium_core::vaultkeys::atomic_write_private(
             &path,
@@ -7972,6 +8015,7 @@ fn require_identity<'a>(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdResult {
     match action {
         KeyAction::Generate { out, pq } => generate_identity_cmd(out, pq),
@@ -7979,29 +8023,32 @@ fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdR
         KeyAction::Add { recipient } => {
             ensure_vault_dir(vault_dir)?;
             let public = parse_recipient_key(&recipient)?;
-            let identity = identity.map(RecipientIdentity::load).transpose()?;
-            let report = VaultKeyStore::new(vault_dir).add_recipient(
-                &public,
-                identity.as_ref(),
-                limnium_core::now_ms(),
-            )?;
+            let store = VaultKeyStore::new(vault_dir);
+            let identity = if store.custody_state()?.is_some() {
+                None
+            } else {
+                identity.map(RecipientIdentity::load).transpose()?
+            };
+            let report = store.add_recipient(&public, identity.as_ref(), limnium_core::now_ms())?;
             to_json(report)
         }
         KeyAction::Remove { recipient } => {
             ensure_vault_dir(vault_dir)?;
             let public = parse_recipient_key(&recipient)?;
-            let identity = RecipientIdentity::load(require_identity(identity, "key remove")?)?;
-            let report = VaultKeyStore::new(vault_dir).remove_recipient(
-                &public,
-                &identity,
-                limnium_core::now_ms(),
-            )?;
+            let store = VaultKeyStore::new(vault_dir);
+            let identity = if store.custody_state()?.is_some() {
+                None
+            } else {
+                Some(RecipientIdentity::load(require_identity(
+                    identity,
+                    "key remove",
+                )?)?)
+            };
+            let report =
+                store.remove_recipient_with(&public, identity.as_ref(), limnium_core::now_ms())?;
             to_json(report)
         }
-        KeyAction::Unwrap { out } => {
-            let identity = require_identity(identity, "key unwrap")?;
-            unwrap_key_cmd(vault_dir, identity, out)
-        }
+        KeyAction::Unwrap { out } => unwrap_key_cmd(vault_dir, identity, out),
         KeyAction::List => {
             ensure_vault_dir(vault_dir)?;
             to_json(VaultKeyStore::new(vault_dir).list()?)
@@ -8048,15 +8095,45 @@ fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdR
         }
         KeyAction::SealMetadata { dry_run, rollback } => {
             ensure_vault_dir(vault_dir)?;
-            let identity =
-                RecipientIdentity::load(require_identity(identity, "key seal-metadata")?)?;
+            let identity = identity.map(RecipientIdentity::load).transpose()?;
             let now = limnium_core::now_ms();
             let report = if rollback {
-                limnium_core::sealmeta::rollback_vault_metadata(vault_dir, &identity, dry_run, now)?
+                limnium_core::sealmeta::rollback_vault_metadata(
+                    vault_dir,
+                    identity.as_ref(),
+                    dry_run,
+                    now,
+                )?
             } else {
-                limnium_core::sealmeta::seal_vault_metadata(vault_dir, &identity, dry_run, now)?
+                limnium_core::sealmeta::seal_vault_metadata(
+                    vault_dir,
+                    identity.as_ref(),
+                    dry_run,
+                    now,
+                )?
             };
             to_json(report)
+        }
+        KeyAction::Bind { to } => {
+            ensure_vault_dir(vault_dir)?;
+            let identity = identity.map(RecipientIdentity::load).transpose()?;
+            let report = VaultKeyStore::new(vault_dir).bind_hardware(
+                to.into_provider(),
+                identity.as_ref(),
+                limnium_core::now_ms(),
+            )?;
+            to_json(report)
+        }
+        KeyAction::Unbind => {
+            ensure_vault_dir(vault_dir)?;
+            let identity = RecipientIdentity::load(require_identity(identity, "keys unbind")?)?;
+            let report =
+                VaultKeyStore::new(vault_dir).unbind_hardware(&identity, limnium_core::now_ms())?;
+            to_json(report)
+        }
+        KeyAction::Status => {
+            ensure_vault_dir(vault_dir)?;
+            to_json(VaultKeyStore::new(vault_dir).custody_status()?)
         }
     }
 }
@@ -8185,9 +8262,16 @@ fn key_split_cmd(
     out_dir: Option<PathBuf>,
 ) -> CmdResult {
     ensure_vault_dir(vault_dir)?;
-    let identity = RecipientIdentity::load(require_identity(identity, "key split")?)?;
-    let report =
-        VaultKeyStore::new(vault_dir).split_recovery_shares(&identity, threshold, shares)?;
+    let store = VaultKeyStore::new(vault_dir);
+    let identity = if store.custody_state()?.is_some() {
+        None
+    } else {
+        Some(RecipientIdentity::load(require_identity(
+            identity,
+            "key split",
+        )?)?)
+    };
+    let report = store.split_recovery_shares_with(identity.as_ref(), threshold, shares)?;
     if let Some(dir) = out_dir {
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
@@ -8257,8 +8341,15 @@ fn key_recover_cmd(
 
 fn rewrap_cmd(vault_dir: &Path, identity: Option<&Path>) -> CmdResult {
     ensure_vault_dir(vault_dir)?;
-    let identity = RecipientIdentity::load(require_identity(identity, "rewrap")?)?;
-    let report = VaultKeyStore::new(vault_dir).rewrap(&identity, limnium_core::now_ms())?;
+    let store = VaultKeyStore::new(vault_dir);
+    let identity = if store.custody_state()?.is_some() {
+        None
+    } else {
+        Some(RecipientIdentity::load(require_identity(
+            identity, "rewrap",
+        )?)?)
+    };
+    let report = store.rewrap_with(identity.as_ref(), limnium_core::now_ms())?;
     to_json(report)
 }
 
@@ -12947,6 +13038,67 @@ fn print_key_report(value: &serde_json::Value) {
             );
             return;
         }
+    }
+    if let Some(recovery) = value["recovery"].as_str() {
+        let bound = value["bound"].as_bool().unwrap_or(false);
+        let exportable = value["exportable"].as_bool().unwrap_or(false);
+        let custody = if bound {
+            "hardware-bound (non-exportable)"
+        } else if exportable {
+            "software identities (exportable)"
+        } else {
+            "no keys"
+        };
+        println!(
+            "key custody: {} · {custody} · {}",
+            value["provider"].as_str().unwrap_or("?"),
+            if exportable {
+                "exportable"
+            } else {
+                "non-exportable"
+            },
+        );
+        if let Some(reference) = value["key_reference"].as_str() {
+            println!("  hardware key: {reference}");
+        }
+        if let Some(available) = value["hardware_available"].as_bool() {
+            if available {
+                println!("  hardware on this host: available");
+            } else if let Some(error) = value["hardware_error"].as_str() {
+                println!("  hardware on this host: unavailable ({error})");
+            }
+        }
+        let providers: Vec<&str> = value["platform_providers"]
+            .as_array()
+            .map_or_else(Vec::new, |list| {
+                list.iter().filter_map(serde_json::Value::as_str).collect()
+            });
+        if !providers.is_empty() {
+            println!("  platform providers: {}", providers.join(", "));
+        }
+        println!("  recovery: {recovery}");
+        return;
+    }
+    if value["hardware_key_created"].is_boolean() {
+        println!(
+            "bound vault key to {} hardware custody ({}) · {} recipient(s) · generation {} · {} written",
+            value["provider"].as_str().unwrap_or("?"),
+            value["key_reference"].as_str().unwrap_or("?"),
+            value["recipients"].as_array().map_or(0, Vec::len),
+            value["generation"],
+            fmt_bytes(value["bytes_written"].as_u64().unwrap_or(0)),
+        );
+        return;
+    }
+    if value["hardware_key_deleted"].is_boolean() {
+        println!(
+            "unbound vault key from {} hardware custody · re-wrapped to {} · generation {} · {} written",
+            value["provider"].as_str().unwrap_or("?"),
+            value["recipient"].as_str().unwrap_or("?"),
+            value["generation"],
+            fmt_bytes(value["bytes_written"].as_u64().unwrap_or(0)),
+        );
+        return;
     }
     if let Some(sealed) = value["sealed_after"].as_bool() {
         let mode = if value["rollback"].as_bool().unwrap_or(false) {

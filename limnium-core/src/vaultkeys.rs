@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 
 use limnifs_core::aead::AEAD_XCHACHA20_POLY1305;
 use limnifs_core::external_key::{
-    ExternalKeyAlgorithm, ExternalKeyRecipient, KEY_REFERENCE_MAX_LEN,
+    ExternalKeyAlgorithm, ExternalKeyHandle as _, ExternalKeyRecipient, KEY_REFERENCE_MAX_LEN,
 };
 use limnifs_core::key_wrap::{unwrap_key, KeyPair, WrappedKey};
 use limnifs_core::key_wrap_pq::{
@@ -57,6 +57,9 @@ use limnifs_core::vault_crypto::{self, VaultKey};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
+use crate::keycustody::{
+    self, CustodyHandle, CustodyState, HardwareKeyBackend, HardwareProvider, SOFTWARE_PROVIDER,
+};
 
 /// Length of the vault master key in bytes.
 pub const MASTER_KEY_LEN: usize = 32;
@@ -83,6 +86,10 @@ pub const MIXED_WRAP_ALGORITHM: &str = "mixed-x25519-mlkem768-hkdf-sha256-xchach
 pub const IDENTITY_ALGORITHM_X25519: &str = "x25519";
 /// Identity-file algorithm name for hybrid `MLKEM768-X25519` recipients.
 pub const IDENTITY_ALGORITHM_HYBRID: &str = "mlkem768-x25519";
+
+/// Recovery guidance included in custody status reports.
+const CUSTODY_RECOVERY_NOTE: &str =
+    "threshold recovery shares restore the master key without the hardware; re-run `limnium keys bind` after recovery";
 
 const STATE_FILE: &str = "state.json";
 const SIGNERS_FILE: &str = "signers.json";
@@ -1380,6 +1387,10 @@ pub struct KeyState {
     /// files (defaults to `false`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub per_drop_keys: bool,
+    /// Hardware-backed key custody binding (#204), when bound. `None`
+    /// for software identity-file custody (the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody: Option<CustodyState>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1513,6 +1524,10 @@ pub struct RecipientInfo {
     pub algorithm: String,
     pub generation: u64,
     pub envelope_bytes: u64,
+    /// Backend key reference recorded in a version-3 external-key
+    /// record (hardware custody, #204); `None` for software recipients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_reference: Option<String>,
 }
 
 /// Result of listing the vault's key state.
@@ -1539,6 +1554,80 @@ pub struct KeyListing {
     /// `limnium key per-drop`).
     #[serde(default)]
     pub per_drop_keys: bool,
+}
+
+/// Outcome of `limnium keys bind`: the vault master key is now wrapped
+/// to a non-exportable hardware key.
+#[derive(Clone, Debug, Serialize)]
+pub struct KeyCustodyReport {
+    pub bound: bool,
+    pub provider: String,
+    pub key_reference: String,
+    /// Always `false`: the hardware key is non-exportable.
+    pub exportable: bool,
+    /// X25519 recipient public key (hex) wrapped in `vault.key` v3.
+    pub recipient: String,
+    pub recipient_id: String,
+    /// Hardware P-256 public key (hex, uncompressed SEC1).
+    pub hardware_public_key: String,
+    pub generation: u64,
+    pub recipients: Vec<String>,
+    pub bytes_written: u64,
+    pub envelope_bytes: u64,
+    pub hardware_key_created: bool,
+}
+
+/// Outcome of `limnium keys unbind`: hardware custody released and the
+/// master key re-wrapped to a software recipient identity.
+#[derive(Clone, Debug, Serialize)]
+pub struct KeyUnbindReport {
+    /// Always `false` after unbind.
+    pub bound: bool,
+    /// Provider that was previously bound.
+    pub provider: String,
+    /// `true`: software identity files are exportable key material.
+    pub exportable: bool,
+    pub recipient: String,
+    pub recipient_id: String,
+    pub generation: u64,
+    pub recipients: Vec<String>,
+    pub bytes_written: u64,
+    pub envelope_bytes: u64,
+    /// Whether the backend confirmed deletion of the hardware key.
+    pub hardware_key_deleted: bool,
+}
+
+/// Outcome of `limnium keys status`: current custody and exportability.
+#[derive(Clone, Debug, Serialize)]
+pub struct KeyCustodyStatus {
+    /// Whether the vault has encryption keys at all.
+    pub enabled: bool,
+    /// `software`, `enclave`, `cng`, `tpm`, or `none` (unencrypted).
+    pub provider: String,
+    /// Whether the master key is bound to a non-exportable hardware key.
+    pub bound: bool,
+    /// Whether the custodied key material is exportable (hardware
+    /// custody is always `false`; software identity files are `true`).
+    pub exportable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_reference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_public_key: Option<String>,
+    /// X25519 recipient public key (hex) of the custodied binding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_ms: Option<u64>,
+    /// Whether the current host can use the bound provider right now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_error: Option<String>,
+    /// Hardware custody providers compiled into this build on this
+    /// platform (`enclave` on macOS, `cng` on Windows, `tpm` on Linux).
+    pub platform_providers: Vec<String>,
+    /// Recovery story (unchanged by hardware custody).
+    pub recovery: String,
 }
 
 /// Prefix of a threshold recovery share token.
@@ -2250,6 +2339,7 @@ impl VaultKeyStore {
                     updated_ms: 0,
                     metadata_sealed: false,
                     per_drop_keys: false,
+                    custody: None,
                 }));
             }
             return Ok(None);
@@ -2362,6 +2452,34 @@ impl VaultKeyStore {
     fn engine_state(&self) -> Result<(u8, u8, Vec<EngineEnvelope>)> {
         let bytes = fs::read(self.vault_key_path())?;
         parse_engine_vault_key(&bytes)
+    }
+
+    /// Stable key label for a hardware key: `vault-<16 hex>` derived
+    /// from the vault id when `vault.idx` is readable, else random.
+    fn key_label(&self) -> Result<String> {
+        if let Ok(vault_id) = self.vault_index_id() {
+            Ok(format!("vault-{}", &blake3_hex(&vault_id)[..16]))
+        } else {
+            let random = random_32()?;
+            Ok(format!("vault-{}", &hex_encode(&random)[..16]))
+        }
+    }
+
+    /// Unwrap the current master key with a custody handle and return
+    /// the existing recipient entries (preserving key references and
+    /// hybrid records) and the engine [`VaultKey`].
+    fn custody_entries_and_key(
+        &self,
+        handle: &CustodyHandle<'_>,
+    ) -> Result<(Vec<RecipientEntry>, VaultKey)> {
+        let (_, aead_id, envelopes) = self.engine_state()?;
+        let unwrapped = self.unwrap_with_handle(handle)?;
+        let key = VaultKey::from_master(unwrapped.master_key, aead_id)?;
+        let entries = envelopes
+            .into_iter()
+            .map(EngineEnvelope::into_entry)
+            .collect();
+        Ok((entries, key))
     }
 
     /// Unwrap the current master key with `identity`, returning the
@@ -2667,6 +2785,482 @@ impl VaultKeyStore {
         Ok(updated)
     }
 
+    /// Hardware custody binding (#204), when the vault is bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `keys/state.json` is malformed.
+    pub fn custody_state(&self) -> Result<Option<CustodyState>> {
+        Ok(self.state()?.and_then(|state| state.custody))
+    }
+
+    /// Unwrap the master key through a hardware custody handle using
+    /// the engine external-key unwrap.
+    fn unwrap_with_handle(&self, handle: &CustodyHandle<'_>) -> Result<UnwrappedKey> {
+        let state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys"))?;
+        let (_, aead_id, envelopes) = self.engine_state()?;
+        let public = handle
+            .public_key()
+            .map_err(|error| corrupt(format!("hardware custody handle: {error}")))?;
+        let wrapped = envelopes
+            .iter()
+            .find_map(|envelope| match (&envelope.recipient, &envelope.wrapped) {
+                (RecipientKey::X25519(recipient), EngineWrap::X25519(wrapped))
+                    if recipient.as_slice() == public.as_slice() =>
+                {
+                    Some(wrapped)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| {
+                corrupt(
+                    "hardware custody key is not a recipient of this vault (the device binding is stale; recover from the kit and re-bind)",
+                )
+            })?;
+        let plain = limnifs_core::external_key::unwrap_key_with_external_handle(handle, wrapped)
+            .map_err(|error| corrupt(format!("hardware custody unwrap failed: {error}")))?;
+        if plain.len() != MASTER_KEY_LEN {
+            return Err(corrupt(format!(
+                "unwrapped master key for {} must be {MASTER_KEY_LEN} bytes, got {}",
+                hex_encode(&public),
+                plain.len()
+            )));
+        }
+        let mut master_key = [0u8; MASTER_KEY_LEN];
+        master_key.copy_from_slice(&plain);
+        let _ = VaultKey::from_master(master_key, aead_id)?;
+        Ok(UnwrappedKey {
+            master_key,
+            recipient: hex_encode(&public),
+            generation: state.generation,
+        })
+    }
+
+    /// Unwrap the vault master key through hardware custody with an
+    /// injected backend (tests / custom transports).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault is not hardware-bound or the
+    /// backend cannot unwrap the `vault.key` record.
+    pub fn unwrap_with_custody_backend(
+        &self,
+        backend: &dyn HardwareKeyBackend,
+    ) -> Result<UnwrappedKey> {
+        let state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys"))?;
+        let custody = state
+            .custody
+            .as_ref()
+            .ok_or_else(|| corrupt("vault is not bound to hardware custody"))?;
+        let handle = CustodyHandle::from_state(backend, custody)?;
+        self.unwrap_with_handle(&handle)
+    }
+
+    /// Unwrap the vault master key through the platform hardware key
+    /// store bound to this vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault is not hardware-bound or the
+    /// hardware key is unavailable to this process/device.
+    pub fn unwrap_with_custody(&self) -> Result<UnwrappedKey> {
+        let state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys"))?;
+        let custody = state
+            .custody
+            .as_ref()
+            .ok_or_else(|| corrupt("vault is not bound to hardware custody"))?;
+        let backend = keycustody::system_backend(custody.provider()?)?;
+        self.unwrap_with_custody_backend(backend.as_ref())
+    }
+
+    /// Unwrap with hardware custody when the vault is bound, else with
+    /// the supplied software `identity` (required).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault is neither bound nor given a
+    /// usable identity.
+    pub fn unwrap_optional(&self, identity: Option<&RecipientIdentity>) -> Result<UnwrappedKey> {
+        if self.custody_state()?.is_some() {
+            return self.unwrap_with_custody();
+        }
+        let identity = identity.ok_or_else(|| {
+            corrupt(
+                "vault is encrypted: provide a recipient identity (--identity or $LIMNIUM_IDENTITY)",
+            )
+        })?;
+        self.unwrap(identity)
+    }
+
+    /// Load the engine [`VaultKey`] through hardware custody with an
+    /// injected backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault is not hardware-bound or the
+    /// backend cannot unwrap the `vault.key` record.
+    pub fn load_vault_key_with_custody_backend(
+        &self,
+        backend: &dyn HardwareKeyBackend,
+    ) -> Result<VaultKey> {
+        let state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys"))?;
+        let custody = state
+            .custody
+            .as_ref()
+            .ok_or_else(|| corrupt("vault is not bound to hardware custody"))?;
+        let handle = CustodyHandle::from_state(backend, custody)?;
+        vault_crypto::load_vault_key_with_external_handle(&self.vault_dir, &handle)
+            .map_err(VaultError::from)
+    }
+
+    /// Load the engine [`VaultKey`] through the platform hardware key
+    /// store bound to this vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault is not hardware-bound or the
+    /// hardware key is unavailable to this process/device.
+    pub fn load_vault_key_with_custody(&self) -> Result<VaultKey> {
+        let state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys"))?;
+        let custody = state
+            .custody
+            .as_ref()
+            .ok_or_else(|| corrupt("vault is not bound to hardware custody"))?;
+        let backend = keycustody::system_backend(custody.provider()?)?;
+        self.load_vault_key_with_custody_backend(backend.as_ref())
+    }
+
+    /// Load the engine [`VaultKey`] with hardware custody when bound,
+    /// else with the supplied software `identity` (required).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault is neither bound nor given a
+    /// usable identity.
+    pub fn load_vault_key_optional(
+        &self,
+        identity: Option<&RecipientIdentity>,
+    ) -> Result<VaultKey> {
+        if self.custody_state()?.is_some() {
+            return self.load_vault_key_with_custody();
+        }
+        if !self.vault_key_path().exists() && !self.state_path().exists() {
+            return Err(corrupt("vault has no encryption keys (unencrypted vault)"));
+        }
+        let identity = identity.ok_or_else(|| {
+            corrupt(
+                "vault is encrypted: provide a recipient identity (--identity or $LIMNIUM_IDENTITY)",
+            )
+        })?;
+        self.load_vault_key(identity)
+    }
+
+    /// Derive the metadata sealing key from the hardware-custodied
+    /// master key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault is not hardware-bound or the
+    /// hardware key cannot unwrap the master key.
+    pub fn derive_metadata_key_with_custody(&self) -> Result<crate::sealmeta::MetadataKey> {
+        let unwrapped = self.unwrap_with_custody()?;
+        Ok(crate::sealmeta::MetadataKey::derive_from_master(
+            &unwrapped.master_key,
+        ))
+    }
+
+    /// Derive the metadata sealing key through hardware custody when
+    /// bound, else through `identity` (when supplied); `None` when
+    /// neither applies.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed state or a wrong/missing
+    /// identity when a software key is required.
+    pub fn derive_metadata_key_optional(
+        &self,
+        identity: Option<&RecipientIdentity>,
+    ) -> Result<Option<crate::sealmeta::MetadataKey>> {
+        if self.custody_state()?.is_some() {
+            return Ok(Some(self.derive_metadata_key_with_custody()?));
+        }
+        identity
+            .map(|identity| self.derive_metadata_key(identity))
+            .transpose()
+    }
+
+    /// Bind the vault master key to a non-exportable hardware key
+    /// through the platform key store for `provider` (#204).
+    ///
+    /// The master key is unwrapped with `identity` (software recipient,
+    /// or legacy JSON envelopes), re-wrapped by the engine to the
+    /// hardware-derived X25519 recipient as a version-3 external-key
+    /// `vault.key` (carrying the backend key reference), and all
+    /// software recipients are removed. `keys/state.json` records the
+    /// custody binding; the recovery story is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault has no keys, is already bound,
+    /// no identity is supplied, or the hardware backend fails.
+    pub fn bind_hardware(
+        &self,
+        provider: HardwareProvider,
+        identity: Option<&RecipientIdentity>,
+        now_ms: u64,
+    ) -> Result<KeyCustodyReport> {
+        if identity.is_none() {
+            return Err(corrupt(
+                "binding hardware custody requires --identity (or $LIMNIUM_IDENTITY) to unwrap the current master key",
+            ));
+        }
+        let backend = keycustody::system_backend(provider)?;
+        self.bind_hardware_with(backend.as_ref(), identity, now_ms)
+    }
+
+    /// Bind the vault master key to a hardware key through an injected
+    /// backend (tests).
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::bind_hardware`].
+    pub fn bind_hardware_with(
+        &self,
+        backend: &dyn HardwareKeyBackend,
+        identity: Option<&RecipientIdentity>,
+        now_ms: u64,
+    ) -> Result<KeyCustodyReport> {
+        let state = self.state()?.ok_or_else(|| {
+            corrupt(
+                "vault has no encryption keys; run `limnium key add --recipient` before binding hardware custody",
+            )
+        })?;
+        if state.custody.is_some() {
+            return Err(corrupt(
+                "vault is already bound to hardware custody; run `limnium keys unbind --identity <file>` first",
+            ));
+        }
+        if state.per_drop_keys {
+            return Err(corrupt(
+                "hardware custody binding is not supported while per-drop key envelopes are enabled; run `limnium key per-drop --disable` first",
+            ));
+        }
+        let identity = identity.ok_or_else(|| {
+            corrupt(
+                "binding hardware custody requires --identity (or $LIMNIUM_IDENTITY) to unwrap the current master key",
+            )
+        })?;
+        let unwrapped = self.unwrap(identity)?;
+        let legacy = !self.vault_key_path().exists();
+        let aead_id = if legacy {
+            AEAD_XCHACHA20_POLY1305
+        } else {
+            self.engine_state()?.1
+        };
+        let label = self.key_label()?;
+        let binding = keycustody::create_binding(backend, &label)?;
+        let key = VaultKey::from_master(unwrapped.master_key, aead_id)?;
+        let entries = vec![RecipientEntry {
+            key: RecipientKey::X25519(binding.x25519_recipient),
+            key_reference: Some(binding.key_reference.clone()),
+        }];
+        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        #[cfg(unix)]
+        self.restrict_envelope_file()?;
+        if legacy {
+            self.remove_legacy_envelopes()?;
+        }
+        let generation = state.generation + 1;
+        let new_state = KeyState {
+            version: KEY_SCHEMA_VERSION,
+            aead: state.aead.clone(),
+            key_wrap: format.wrap_algorithm().to_string(),
+            generation,
+            created_ms: state.created_ms,
+            updated_ms: now_ms,
+            metadata_sealed: state.metadata_sealed,
+            per_drop_keys: state.per_drop_keys,
+            custody: Some(CustodyState::from_binding(&binding, now_ms)),
+        };
+        let state_len = self.write_state(&new_state)?;
+        let recipient_hex = hex_encode(&binding.x25519_recipient);
+        let recipient_key = RecipientKey::X25519(binding.x25519_recipient);
+        Ok(KeyCustodyReport {
+            bound: true,
+            provider: binding.provider.as_str().to_string(),
+            key_reference: binding.key_reference.clone(),
+            exportable: false,
+            recipient: recipient_hex.clone(),
+            recipient_id: recipient_key.recipient_id(),
+            hardware_public_key: hex_encode(&binding.hardware_public_key),
+            generation,
+            recipients: vec![recipient_hex],
+            bytes_written: envelope_len + state_len,
+            envelope_bytes: self.envelope_bytes()?,
+            hardware_key_created: true,
+        })
+    }
+
+    /// Release hardware custody and re-wrap the master key to the
+    /// software recipient `identity` through the platform backend named
+    /// by the custody record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault is not hardware-bound, the
+    /// hardware key cannot unwrap the master key, or the backend fails.
+    pub fn unbind_hardware(
+        &self,
+        identity: &RecipientIdentity,
+        now_ms: u64,
+    ) -> Result<KeyUnbindReport> {
+        let state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys"))?;
+        let custody = state
+            .custody
+            .ok_or_else(|| corrupt("vault is not bound to hardware custody"))?;
+        let backend = keycustody::system_backend(custody.provider()?)?;
+        self.unbind_hardware_with(backend.as_ref(), identity, now_ms)
+    }
+
+    /// Release hardware custody through an injected backend (tests).
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::unbind_hardware`].
+    pub fn unbind_hardware_with(
+        &self,
+        backend: &dyn HardwareKeyBackend,
+        identity: &RecipientIdentity,
+        now_ms: u64,
+    ) -> Result<KeyUnbindReport> {
+        let state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys"))?;
+        let custody = state
+            .custody
+            .clone()
+            .ok_or_else(|| corrupt("vault is not bound to hardware custody"))?;
+        let handle = CustodyHandle::from_state(backend, &custody)?;
+        let unwrapped = self.unwrap_with_handle(&handle)?;
+        let aead_id = self.engine_state()?.1;
+        let key = VaultKey::from_master(unwrapped.master_key, aead_id)?;
+        let entries = vec![RecipientEntry {
+            key: identity.public_key(),
+            key_reference: None,
+        }];
+        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        #[cfg(unix)]
+        self.restrict_envelope_file()?;
+        let generation = state.generation + 1;
+        let new_state = KeyState {
+            version: KEY_SCHEMA_VERSION,
+            aead: state.aead.clone(),
+            key_wrap: format.wrap_algorithm().to_string(),
+            generation,
+            created_ms: state.created_ms,
+            updated_ms: now_ms,
+            metadata_sealed: state.metadata_sealed,
+            per_drop_keys: state.per_drop_keys,
+            custody: None,
+        };
+        let state_len = self.write_state(&new_state)?;
+        let hardware_key_deleted = backend.delete_key(&handle.binding().hardware_key()).is_ok();
+        let recipient_key = identity.public_key();
+        let recipient_hex = recipient_key.to_hex();
+        Ok(KeyUnbindReport {
+            bound: false,
+            provider: custody.provider.clone(),
+            exportable: true,
+            recipient: recipient_hex.clone(),
+            recipient_id: recipient_key.recipient_id(),
+            generation,
+            recipients: vec![recipient_hex],
+            bytes_written: envelope_len + state_len,
+            envelope_bytes: self.envelope_bytes()?,
+            hardware_key_deleted,
+        })
+    }
+
+    /// Report custody and exportability (`limnium keys status`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the key state is malformed.
+    pub fn custody_status(&self) -> Result<KeyCustodyStatus> {
+        let platform_providers: Vec<String> = HardwareProvider::platform_providers()
+            .iter()
+            .map(|provider| provider.as_str().to_string())
+            .collect();
+        let Some(state) = self.state()? else {
+            return Ok(KeyCustodyStatus {
+                enabled: false,
+                provider: "none".to_string(),
+                bound: false,
+                exportable: false,
+                key_reference: None,
+                hardware_public_key: None,
+                recipient: None,
+                bound_ms: None,
+                hardware_available: None,
+                hardware_error: None,
+                platform_providers,
+                recovery: CUSTODY_RECOVERY_NOTE.to_string(),
+            });
+        };
+        if let Some(custody) = &state.custody {
+            let (hardware_available, hardware_error) =
+                match custody.provider().and_then(keycustody::system_backend) {
+                    Ok(backend) => match backend.check_available() {
+                        Ok(()) => (true, None),
+                        Err(error) => (false, Some(error.to_string())),
+                    },
+                    Err(error) => (false, Some(error.to_string())),
+                };
+            return Ok(KeyCustodyStatus {
+                enabled: true,
+                provider: custody.provider.clone(),
+                bound: true,
+                // Hardware custody keys are non-exportable by design,
+                // regardless of what a (tampered) record might claim.
+                exportable: false,
+                key_reference: Some(custody.key_reference.clone()),
+                hardware_public_key: Some(custody.hardware_public_key.clone()),
+                recipient: Some(custody.x25519_recipient.clone()),
+                bound_ms: Some(custody.bound_ms),
+                hardware_available: Some(hardware_available),
+                hardware_error,
+                platform_providers,
+                recovery: CUSTODY_RECOVERY_NOTE.to_string(),
+            });
+        }
+        Ok(KeyCustodyStatus {
+            enabled: true,
+            provider: SOFTWARE_PROVIDER.to_string(),
+            bound: false,
+            exportable: true,
+            key_reference: None,
+            hardware_public_key: None,
+            recipient: None,
+            bound_ms: None,
+            hardware_available: None,
+            hardware_error: None,
+            platform_providers,
+            recovery: CUSTODY_RECOVERY_NOTE.to_string(),
+        })
+    }
+
     /// Derive the metadata sealing key (#253) from the master key
     /// unwrapped with `identity`. The metadata key is
     /// `BLAKE3("limnium vault metadata key v1" || master_key)`; it is
@@ -2754,6 +3348,7 @@ impl VaultKeyStore {
             updated_ms: now_ms,
             metadata_sealed: false,
             per_drop_keys: false,
+            custody: None,
         };
         let state_len = self.write_state(&state)?;
         Ok(KeyInitReport {
@@ -2799,6 +3394,16 @@ impl VaultKeyStore {
             .state()?
             .ok_or_else(|| corrupt("vault has encryption keys but no key state"))?;
         let legacy = !self.vault_key_path().exists();
+        if let Some(custody) = state.custody.clone() {
+            let backend = keycustody::system_backend(custody.provider()?)?;
+            return self.add_recipient_bound_with(
+                backend.as_ref(),
+                recipient,
+                &state,
+                &custody,
+                now_ms,
+            );
+        }
         let identity = identity.ok_or_else(|| {
             corrupt(
                 "adding a recipient to an encrypted vault requires --identity (or $LIMNIUM_IDENTITY)",
@@ -2836,6 +3441,70 @@ impl VaultKeyStore {
             recipients: entries.iter().map(|entry| entry.key.to_hex()).collect(),
             bytes_written: envelope_len + drop_bytes + state_len,
             drop_envelopes_rewrapped: drop_count,
+            initialized: false,
+        })
+    }
+
+    /// Add a recipient with an injected hardware backend (tests /
+    /// custom transports): uses the hardware path when the vault is
+    /// bound, else the normal software path.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::add_recipient`].
+    pub fn add_recipient_with_backend(
+        &self,
+        recipient: &RecipientKey,
+        identity: Option<&RecipientIdentity>,
+        backend: &dyn HardwareKeyBackend,
+        now_ms: u64,
+    ) -> Result<KeyAddReport> {
+        if let Some(state) = self.state()? {
+            if let Some(custody) = state.custody.clone() {
+                return self.add_recipient_bound_with(backend, recipient, &state, &custody, now_ms);
+            }
+        }
+        self.add_recipient(recipient, identity, now_ms)
+    }
+
+    /// Add a software or hybrid recipient to a hardware-bound vault
+    /// (unwraps via the hardware key, rewraps the version-3 envelopes
+    /// preserving the hardware key reference).
+    fn add_recipient_bound_with(
+        &self,
+        backend: &dyn HardwareKeyBackend,
+        recipient: &RecipientKey,
+        state: &KeyState,
+        custody: &CustodyState,
+        now_ms: u64,
+    ) -> Result<KeyAddReport> {
+        let handle = CustodyHandle::from_state(backend, custody)?;
+        let (mut entries, key) = self.custody_entries_and_key(&handle)?;
+        if entries.iter().any(|entry| entry.key == *recipient) {
+            return Err(corrupt(format!(
+                "recipient {} is already wrapped in this vault",
+                recipient.to_hex()
+            )));
+        }
+        entries.push(RecipientEntry {
+            key: recipient.clone(),
+            key_reference: None,
+        });
+        sort_entries(&mut entries);
+        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        #[cfg(unix)]
+        self.restrict_envelope_file()?;
+        let mut updated = state.clone();
+        updated.updated_ms = now_ms;
+        updated.key_wrap = format.wrap_algorithm().to_string();
+        let state_len = self.write_state(&updated)?;
+        Ok(KeyAddReport {
+            recipient: recipient.to_hex(),
+            recipient_id: recipient.recipient_id(),
+            generation: state.generation,
+            recipients: entries.iter().map(|entry| entry.key.to_hex()).collect(),
+            bytes_written: envelope_len + state_len,
+            drop_envelopes_rewrapped: 0,
             initialized: false,
         })
     }
@@ -2936,12 +3605,35 @@ impl VaultKeyStore {
     /// Returns an error when the vault has no keys or `identity` is not
     /// a current recipient.
     pub fn rewrap(&self, identity: &RecipientIdentity, now_ms: u64) -> Result<KeyRotationReport> {
+        self.rewrap_with(Some(identity), now_ms)
+    }
+
+    /// Rewrap with hardware custody when the vault is bound (no
+    /// identity needed), else with the supplied software `identity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault has no keys or the supplied
+    /// identity is not a current recipient.
+    pub fn rewrap_with(
+        &self,
+        identity: Option<&RecipientIdentity>,
+        now_ms: u64,
+    ) -> Result<KeyRotationReport> {
         let state = self.state()?.ok_or_else(|| {
             corrupt(
                 "vault has no encryption keys; run `limnium init --recipient` or `limnium key add`",
             )
         })?;
         let legacy = !self.vault_key_path().exists();
+        if !legacy {
+            if let Some(custody) = state.custody.clone() {
+                let backend = keycustody::system_backend(custody.provider()?)?;
+                return self.rewrap_bound_with(backend.as_ref(), &state, &custody, now_ms);
+            }
+        }
+        let identity =
+            identity.ok_or_else(|| corrupt("rewrap requires --identity (or $LIMNIUM_IDENTITY)"))?;
         let (mut entries, key) = self.master_key_with_identity(&state, identity)?;
         if entries.is_empty() {
             return Err(corrupt("vault key state has no recipient envelopes"));
@@ -2965,6 +3657,49 @@ impl VaultKeyStore {
             format,
             drop_count,
         )
+    }
+
+    /// Rewrap a hardware-bound vault with an injected backend (tests):
+    /// rewrites the version-3 external envelopes to the current
+    /// recipients and bumps the generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault is not hardware-bound.
+    pub fn rewrap_with_backend(
+        &self,
+        backend: &dyn HardwareKeyBackend,
+        now_ms: u64,
+    ) -> Result<KeyRotationReport> {
+        let state = self.state()?.ok_or_else(|| {
+            corrupt(
+                "vault has no encryption keys; run `limnium init --recipient` or `limnium key add`",
+            )
+        })?;
+        let custody = state
+            .custody
+            .clone()
+            .ok_or_else(|| corrupt("vault is not bound to hardware custody"))?;
+        self.rewrap_bound_with(backend, &state, &custody, now_ms)
+    }
+
+    fn rewrap_bound_with(
+        &self,
+        backend: &dyn HardwareKeyBackend,
+        state: &KeyState,
+        custody: &CustodyState,
+        now_ms: u64,
+    ) -> Result<KeyRotationReport> {
+        let handle = CustodyHandle::from_state(backend, custody)?;
+        let (mut entries, key) = self.custody_entries_and_key(&handle)?;
+        if entries.is_empty() {
+            return Err(corrupt("vault key state has no recipient envelopes"));
+        }
+        sort_entries(&mut entries);
+        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        #[cfg(unix)]
+        self.restrict_envelope_file()?;
+        self.finish_rotation(state, &entries, now_ms, None, envelope_len, format, 0)
     }
 
     /// Rotate the vault to hybrid X25519 + ML-KEM-768 (version 2)
@@ -2992,6 +3727,11 @@ impl VaultKeyStore {
                 "vault has no encryption keys; run `limnium init --recipient` or `limnium key add`",
             )
         })?;
+        if state.custody.is_some() {
+            return Err(corrupt(
+                "vault is bound to hardware custody; run `limnium keys unbind --identity <file>` before `key rotate --pq`",
+            ));
+        }
         let legacy = !self.vault_key_path().exists();
         let (existing, key) = self.master_key_with_identity(&state, identity)?;
         let mut hybrid: Vec<RecipientKey> = if recipients.is_empty() {
@@ -3070,10 +3810,40 @@ impl VaultKeyStore {
         identity: &RecipientIdentity,
         now_ms: u64,
     ) -> Result<KeyRotationReport> {
+        self.remove_recipient_with(recipient, Some(identity), now_ms)
+    }
+
+    /// Remove a recipient, unwrapping via hardware custody when the
+    /// vault is bound, else through the supplied software `identity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault has no keys, the recipient is
+    /// absent, no usable unlock is available, or the recipient is the
+    /// last one.
+    pub fn remove_recipient_with(
+        &self,
+        recipient: &RecipientKey,
+        identity: Option<&RecipientIdentity>,
+        now_ms: u64,
+    ) -> Result<KeyRotationReport> {
         let state = self
             .state()?
             .ok_or_else(|| corrupt("vault has no encryption keys"))?;
+        if let Some(custody) = state.custody.clone() {
+            let backend = keycustody::system_backend(custody.provider()?)?;
+            return self.remove_recipient_bound_with(
+                backend.as_ref(),
+                recipient,
+                &state,
+                &custody,
+                now_ms,
+            );
+        }
         let legacy = !self.vault_key_path().exists();
+        let identity = identity.ok_or_else(|| {
+            corrupt("removing a recipient requires --identity (or $LIMNIUM_IDENTITY)")
+        })?;
         let target = recipient.to_hex();
         let (mut entries, key) = self.master_key_with_identity(&state, identity)?;
         if !entries.iter().any(|entry| entry.key == *recipient) {
@@ -3108,6 +3878,74 @@ impl VaultKeyStore {
         )
     }
 
+    /// Remove a recipient with an injected hardware backend (tests):
+    /// uses the hardware path when the vault is bound, else the normal
+    /// software path.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::remove_recipient`].
+    pub fn remove_recipient_with_backend(
+        &self,
+        recipient: &RecipientKey,
+        identity: Option<&RecipientIdentity>,
+        backend: &dyn HardwareKeyBackend,
+        now_ms: u64,
+    ) -> Result<KeyRotationReport> {
+        let state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys"))?;
+        if let Some(custody) = state.custody.clone() {
+            return self.remove_recipient_bound_with(backend, recipient, &state, &custody, now_ms);
+        }
+        self.remove_recipient_with(recipient, identity, now_ms)
+    }
+
+    fn remove_recipient_bound_with(
+        &self,
+        backend: &dyn HardwareKeyBackend,
+        recipient: &RecipientKey,
+        state: &KeyState,
+        custody: &CustodyState,
+        now_ms: u64,
+    ) -> Result<KeyRotationReport> {
+        let target = recipient.to_hex();
+        if let RecipientKey::X25519(hardware) = recipient {
+            let custody_recipient = custody.recipient_bytes()?;
+            if hardware == &custody_recipient {
+                return Err(corrupt(
+                    "the hardware custody recipient cannot be removed with `key remove`; run `limnium keys unbind --identity <file>`",
+                ));
+            }
+        }
+        let handle = CustodyHandle::from_state(backend, custody)?;
+        let (mut entries, key) = self.custody_entries_and_key(&handle)?;
+        if !entries.iter().any(|entry| entry.key == *recipient) {
+            return Err(corrupt(format!(
+                "recipient {target} is not wrapped in this vault"
+            )));
+        }
+        entries.retain(|entry| entry.key != *recipient);
+        if entries.is_empty() {
+            return Err(corrupt(
+                "refusing to remove the last recipient: the vault master key would be unrecoverable",
+            ));
+        }
+        sort_entries(&mut entries);
+        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        #[cfg(unix)]
+        self.restrict_envelope_file()?;
+        self.finish_rotation(
+            state,
+            &entries,
+            now_ms,
+            Some(target),
+            envelope_len,
+            format,
+            0,
+        )
+    }
+
     /// The vault identity from `vault.idx` (records the same id as
     /// manifests). Needed to bind recovery shares to this vault.
     fn vault_index_id(&self) -> Result<[u8; 32]> {
@@ -3132,9 +3970,53 @@ impl VaultKeyStore {
         threshold: u8,
         shares: u8,
     ) -> Result<ThresholdSplitReport> {
+        self.split_recovery_shares_with(Some(identity), threshold, shares)
+    }
+
+    /// Split the vault master key into threshold shares, unwrapping via
+    /// hardware custody when the vault is bound, else through the
+    /// supplied software `identity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no usable unlock is available, the vault
+    /// index is missing, or the threshold parameters are invalid.
+    pub fn split_recovery_shares_with(
+        &self,
+        identity: Option<&RecipientIdentity>,
+        threshold: u8,
+        shares: u8,
+    ) -> Result<ThresholdSplitReport> {
         validate_threshold_params(threshold, shares)?;
+        let unwrapped = self.unwrap_optional(identity)?;
+        self.split_threshold_report(&unwrapped, threshold, shares)
+    }
+
+    /// Split the vault master key into threshold shares, unwrapping via
+    /// hardware custody with an injected backend (tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault is not hardware-bound, the vault
+    /// index is missing, or the threshold parameters are invalid.
+    pub fn split_recovery_shares_with_backend(
+        &self,
+        backend: &dyn HardwareKeyBackend,
+        threshold: u8,
+        shares: u8,
+    ) -> Result<ThresholdSplitReport> {
+        validate_threshold_params(threshold, shares)?;
+        let unwrapped = self.unwrap_with_custody_backend(backend)?;
+        self.split_threshold_report(&unwrapped, threshold, shares)
+    }
+
+    fn split_threshold_report(
+        &self,
+        unwrapped: &UnwrappedKey,
+        threshold: u8,
+        shares: u8,
+    ) -> Result<ThresholdSplitReport> {
         let vault_id = self.vault_index_id()?;
-        let unwrapped = self.unwrap(identity)?;
         let share_texts =
             split_threshold_shares(&unwrapped.master_key, &vault_id, threshold, shares)?;
         Ok(ThresholdSplitReport {
@@ -3202,6 +4084,19 @@ impl VaultKeyStore {
                     .collect(),
             )
         };
+        // Recovery preserves existing software recipients (including
+        // hybrid records) but drops the old device's hardware binding:
+        // the recovery scenario is a lost device, and re-binding is a
+        // fresh `keys bind`.
+        if let Some(custody) = state.custody.as_ref() {
+            let custody_recipient = custody.recipient_bytes()?;
+            entries.retain(|entry| {
+                !matches!(
+                    &entry.key,
+                    RecipientKey::X25519(public) if *public == custody_recipient
+                ) || entry.key_reference.as_deref() != Some(custody.key_reference.as_str())
+            });
+        }
         entries.push(RecipientEntry {
             key: new_recipient.clone(),
             key_reference: None,
@@ -3217,6 +4112,9 @@ impl VaultKeyStore {
         let mut updated = state;
         updated.updated_ms = now_ms;
         updated.key_wrap = format.wrap_algorithm().to_string();
+        // Recovery starts software custody on the new identity; any old
+        // hardware binding belongs to the lost device.
+        updated.custody = None;
         let state_len = self.write_state(&updated)?;
         Ok(ThresholdRecoverReport {
             vault_id: hex_encode(&vault_id),
@@ -3251,6 +4149,7 @@ impl VaultKeyStore {
             updated_ms: now_ms,
             metadata_sealed: state.metadata_sealed,
             per_drop_keys: state.per_drop_keys,
+            custody: state.custody.clone(),
         };
         let state_len = self.write_state(&new_state)?;
         Ok(KeyRotationReport {
@@ -3297,6 +4196,7 @@ impl VaultKeyStore {
                     algorithm: envelope.algorithm().as_str().to_string(),
                     generation: state.generation,
                     envelope_bytes: envelope.record_len(),
+                    key_reference: envelope.key_reference.clone(),
                 })
                 .collect()
         } else {
@@ -3311,6 +4211,7 @@ impl VaultKeyStore {
                     generation: envelope.generation,
                     envelope_bytes: serde_json::to_string_pretty(envelope)
                         .map_or(0, |text| text.len() as u64),
+                    key_reference: None,
                 })
                 .collect()
         };

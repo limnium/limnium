@@ -24,6 +24,8 @@
 #                                               packaging/macos/trash/LimniumTrash.m
 #   Contents/Frameworks/LimniumKeychain.dylib   OS keychain shim compiled from
 #                                               packaging/macos/keychain/LimniumKeychain.m
+#   Contents/Frameworks/LimniumEnclave.dylib    Secure Enclave custody shim
+#                                               compiled from packaging/macos/enclave/LimniumEnclave.swift
 #   Contents/Frameworks/LimniumPrivilege.dylib  Authorization Services shim compiled from
 #                                               packaging/macos/privilege/LimniumPrivilege.m
 #   Contents/Frameworks/LimniumFileProviderDomain.dylib
@@ -608,6 +610,67 @@ build_keychain_shim() {
 }
 
 build_keychain_shim "${APP}"
+
+# Compile the Secure Enclave custody shim (CryptoKit SecureEnclave.P256)
+# and embed it in Contents/Frameworks. Loaded at runtime with dlopen() by
+# limnium-core/src/keycustody/macos.rs (#204); a missing shim reports an
+# explicit Secure-Enclave-unavailable error and leaves software custody
+# working unchanged. Built per-arch and lipo'd for universal releases.
+build_enclave_shim() {
+    local app="$1"
+    app="$(cd "${app}" && pwd)"
+    local src="${REPO_ROOT}/packaging/macos/enclave/LimniumEnclave.swift"
+    local dest="${app}/Contents/Frameworks/LimniumEnclave.dylib"
+    if [[ ! -f "${src}" ]]; then
+        echo "error: missing Secure Enclave shim source: ${src}" >&2
+        exit 1
+    fi
+    local swiftc="${SWIFTC:-/usr/bin/swiftc}"
+    if [[ ! -x "${swiftc}" ]]; then
+        swiftc="$("${XCODE_BIN:-xcrun}" --find swiftc 2>/dev/null || true)"
+    fi
+    if [[ -z "${swiftc}" || ! -x "${swiftc}" ]]; then
+        echo "error: swiftc is required to compile the Secure Enclave shim (${src}); install the Xcode command line tools" >&2
+        exit 1
+    fi
+    local archs=()
+    local prev=""
+    local flag
+    for flag in "${SHIM_ARCH_FLAGS[@]}"; do
+        if [[ "${prev}" == "-arch" ]]; then
+            archs+=("${flag}")
+        fi
+        prev="${flag}"
+    done
+    if [[ ${#archs[@]} -eq 0 ]]; then
+        archs+=("$(uname -m)")
+    fi
+    mkdir -p "${app}/Contents/Frameworks"
+    echo "=== Compiling Secure Enclave shim (${SHIM_ARCH_FLAGS[*]}) ==="
+    local tmpdir
+    tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/limnium-enclave.XXXXXX")"
+    local slices=()
+    local arch
+    for arch in "${archs[@]}"; do
+        local slice="${tmpdir}/LimniumEnclave-${arch}.dylib"
+        "${swiftc}" -emit-library -O -module-name LimniumEnclave \
+            -target "${arch}-apple-macos${MACOSX_DEPLOYMENT_TARGET}" \
+            -Xlinker -install_name -Xlinker "@rpath/LimniumEnclave.dylib" \
+            -o "${slice}" "${src}" \
+            -framework CryptoKit -framework Security -framework Foundation
+        slices+=("${slice}")
+    done
+    if [[ ${#slices[@]} -gt 1 ]]; then
+        lipo -create "${slices[@]}" -output "${dest}"
+    else
+        cp "${slices[0]}" "${dest}"
+    fi
+    rm -rf "${tmpdir}"
+    chmod 0755 "${dest}"
+    echo "  $(lipo -archs "${dest}")  Frameworks/LimniumEnclave.dylib"
+}
+
+build_enclave_shim "${APP}"
 
 # Compile the Authorization Services shim used by the opt-in privileged
 # ("Scan as administrator…") space scan and embed it in Contents/Frameworks.

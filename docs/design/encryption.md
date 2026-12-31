@@ -14,8 +14,10 @@ envelopes). Disclosure process: [`SECURITY.md`](../../SECURITY.md).
   (X25519 + HKDF-SHA256 + XChaCha20-Poly1305, envelope version 1 — the
   default) or, opt-in, to a hybrid `MLKEM768-X25519` public key with
   the engine's `key_wrap_pq` (hybrid X25519 + ML-KEM-768, envelope
-  versions 2/3; see “Post-quantum envelopes” below). Stored in the
-  engine `vault.key` file; legacy per-recipient
+  versions 2/3; see “Post-quantum envelopes” below) or, for hardware
+  custody (#204), to an X25519 record in a version-3 external-key
+  envelope carrying a backend key reference (see “Hardware key custody”
+  below). Stored in the engine `vault.key` file; legacy per-recipient
   `<vault>/keys/<recipient-hex>.json` files are read for compatibility
   and migrated.
 - **User identity files** — X25519 secret keys, hybrid
@@ -24,6 +26,9 @@ envelopes). Disclosure process: [`SECURITY.md`](../../SECURITY.md).
   `--identity` / `--signing-key` (or `$LIMNIUM_IDENTITY` /
   `$LIMNIUM_SIGNING_KEY`). They are never copied into the vault.
   `limnium key generate --out` writes them with owner-only permissions.
+  On a hardware-bound vault (#204) the software recipients are removed
+  and the identity file no longer unlocks the vault; unlock goes through
+  the platform hardware key instead.
 - **Per-slab subkeys** — planned: `HKDF(master_key, slab_id)`
   (deterministic so `verify --deep` works with only the wrapped key).
   Blocked on the engine writer accepting key material and sealing slabs
@@ -31,8 +36,8 @@ envelopes). Disclosure process: [`SECURITY.md`](../../SECURITY.md).
   unsealed slabs.
 - **Metadata key** — opt-in sealed snapshot metadata (#253):
   `metadata_key = BLAKE3("limnium vault metadata key v1" || master_key)`.
-  It is derived in memory on unlock from any recipient identity and is
-  never stored. `keys/state.json` records only the public
+  It is derived in memory on unlock from any recipient identity (or
+  through hardware custody, #204) and is never stored. `keys/state.json` records only the public
   `metadata_sealed: true` flag. Envelope-only rotation (`rewrap`, `key
   remove`, `key add`) preserves the master key, so the metadata key is
   stable across rotation — no metadata file is re-sealed.
@@ -213,6 +218,137 @@ each share separately with the same care as an identity file. Rotating
 recipients does not invalidate shares for the same master key; a future
 master-key rotation would require splitting again.
 
+## Hardware key custody (#204)
+
+The default custody model keeps the master key wrapped to software
+X25519 identity files the user holds (`--identity`). An attacker who
+copies the vault directory **and** those identity files gets everything.
+Hardware custody binds the master key to a non-exportable key held by
+the device's hardware key store instead:
+
+```text
+limnium keys bind --to enclave|cng|tpm --identity <file>
+limnium keys status
+limnium keys unbind --identity <file>
+```
+
+`limnium keys` is the visible alias of `limnium key`. `bind` unwraps the
+current master key with the supplied identity, creates a non-exportable
+P-256 key in the platform key store, re-wraps `vault.key` to a new
+recipient derived from it, and **removes the software recipients** — the
+identity file no longer unlocks the vault. `unbind` reverses custody: it
+unwraps the master key through the hardware key, re-wraps `vault.key` to
+the supplied software identity, and deletes the hardware key where the
+backend supports deletion. Custody changes bump the `generation`
+counter; the master key itself is preserved so existing sealed drops stay
+readable.
+
+### How the wrap works
+
+The engine's `external_key` interface (`limnifs#595`) owns the envelope
+crypto; the product implements the platform key handle:
+
+```text
+hardware P-256 key (non-exportable)      ephemeral P-256 key (bind only)
+        private key stays in hardware  ──►  E = e·G (stored in state.json)
+                 │                                    │
+                 └──────────── P-256 ECDH ────────────┘
+                                  │ Z.x (32 bytes, big-endian)
+                    HKDF-SHA256(salt "limnium-hardware-custody-v1",
+                                info "limnium x25519 recipient scalar")
+                                  │ s
+                    X25519 public key P = s·G  ◄── vault.key v3 recipient
+```
+
+- `vault.key` becomes a version-3 (LVKE) external-key envelope with one
+  X25519 record: recipient public key `P`, the backend key reference
+  (for example `enclave:vault-<16 hex>`, `cng:limnium-vault-<16 hex>`,
+  `tpm:vault-<16 hex>`), ephemeral transcript, and engine-wrapped
+  ciphertext (`limnifs_core::vault_crypto::write_vault_key_envelopes_external`).
+- `keys/state.json` gains a `custody` block: provider, key reference,
+  hardware P-256 public key, ephemeral P-256 public key, derived X25519
+  recipient, `bound_ms`, and `exportable: false`. On macOS and Linux the
+  block also stores an opaque backend key blob (the Secure Enclave
+  `dataRepresentation`, or the TPM `TPM2B_PRIVATE`/`TPM2B_PUBLIC` pair).
+  These blobs are bound to the device's Secure Enclave / TPM by
+  construction — they are useless when copied to another machine — and
+  never contain the master key or a raw hardware private key.
+- At unlock time the platform backend runs `ECDH(hardware_private, E)`,
+  re-derives `s`, and answers the engine's
+  `ExternalKeyHandle::x25519_diffie_hellman` calls with `X25519(s, peer)`.
+  `limnifs-core` still derives the AEAD key/nonce and opens the envelope.
+  `s` exists only in process memory for the duration of the unwrap.
+- With a bound vault, ordinary commands unlock through hardware custody:
+  `--identity` is ignored/unnecessary, `rewrap`, `key add`, `key split`,
+  `key seal-metadata`, `Vault::unlock_with_custody`, snapshot mounts,
+  `serve`, and the agent derive the metadata key through the hardware
+  handle. `key unwrap` prints the master key through hardware custody
+  (it is still the operator's explicit export command).
+
+`limnium keys status` reports the custody provider (`software`,
+`enclave`, `cng`, `tpm`, or `none`), whether the vault is bound,
+`exportable` (`false` for hardware custody; `true` for software identity
+files, which are copyable), the key reference and public metadata, whether
+the current host can use the bound provider (`hardware_available` plus
+`hardware_error`), the providers compiled for this platform, and the
+recovery note.
+
+### Platform backends
+
+| Platform | Provider | Hardware key | Persistence | Notes |
+|---|---|---|---|---|
+| macOS | `enclave` | Secure Enclave P-256 key-agreement key via CryptoKit `SecureEnclave.P256.KeyAgreement` | opaque `dataRepresentation` blob in `keys/state.json` | Loaded from the `LimniumEnclave.dylib` Swift shim (`packaging/macos/enclave/LimniumEnclave.swift`) via `dlopen`; `limnium-core/build.rs` compiles it into `OUT_DIR` for cargo builds/tests and `scripts/package-macos-app.sh` embeds it in `Contents/Frameworks/`. The blob is wrapped by the Secure Enclave and only usable on the same Mac. |
+| Windows | `cng` | CNG persisted ECDH P-256 key in the Microsoft Platform Crypto Provider (TPM) | persisted by key name (`cng:limnium-vault-...`) | `NCryptCreatePersistedKey` / `NCryptFinalizeKey` with export policy 0; ECDH via `NCryptSecretAgreement` + `NCryptDeriveKey(BCRYPT_KDF_RAW_SECRET)` through `windows-sys` (no C dependencies). CNG returns the shared secret little-endian; the backend reverses it to big-endian `Z.x`. |
+| Linux | `tpm` | TPM 2.0 ECC P-256 ECDH key (`fixedTPM`/`fixedParent`/`sensitiveDataOrigin`) under a deterministic owner-hierarchy storage primary | opaque `TPM2B_PRIVATE`/`TPM2B_PUBLIC` blob in `keys/state.json` | Pure-Rust TPM 2.0 command layer (`limnium-core/src/keycustody/tpm2.rs`: `TPM2_CreatePrimary`, `Create`, `Load`, `ECDH_ZGen`, `FlushContext`, password session) over `/dev/tpmrm0` (fallback `/dev/tpm0`, override `$LIMNIUM_TPM_DEVICE`). No TPM NV slots are consumed: the storage primary is recreated deterministically and flushed after each operation. Requires the TPM owner hierarchy auth to be empty (factory default); a set owner password fails closed with a clear TPM_RC_AUTH_FAIL error. |
+
+Unsupported combinations (for example `--to enclave` on Linux) fail with
+`<provider> hardware custody is not supported on <os>`. When the
+hardware is absent (no Secure Enclave, no TPM, missing shim), `bind`
+fails with an explicit `key custody: ... unavailable` error and leaves
+the vault untouched.
+
+### Recovery and re-binding
+
+The recovery story is unchanged: threshold recovery shares (`key split`,
+`key recover`) reconstruct the master key **without** the hardware, and
+the recovery kit still restores from shares. On a lost or wiped device:
+
+1. Restore the vault; `limnium key recover --share ... --out <new-id>`
+   reconstructs the master key from shares and wraps `vault.key` to the
+   new recipient identity. Recovery drops the old device's hardware
+   recipient and clears the `custody` record (the binding belonged to the
+   lost device).
+2. Optionally re-bind the recovered vault on the new device with
+   `limnium keys bind --to <provider> --identity <new-id>`.
+
+### Limits
+
+- Hardware custody protects a stolen **vault directory or copy** (and
+  stale identity files) because the derived X25519 scalar requires the
+  device's Secure Enclave / TPM. It does not protect against code
+  execution as the same user on the unlocked device (same-UID processes
+  can ask the backend to unwrap while the key is usable), physical
+  attacks on the device, or a TPM that is cleared/reset (the binding then
+  fails closed and recovery from shares is required).
+- macOS: Secure Enclave keys are device-bound through CryptoKit's
+  `dataRepresentation`; the blob cannot be used on another Mac. There is
+  no user-presence/biometric gate (no `SecAccessControl` prompt).
+- Windows: the CNG key lives in the Microsoft Platform Crypto Provider;
+  the key persists in the TPM. CI Windows runners have no TPM, so the
+  hardware test self-skips with the provider's error reason.
+- Linux: the TPM 2.0 command layer is tested against `swtpm` when
+  installed (CI job + manual). Manual procedure:
+  `swtpm socket --tpm2 --tpmstate dir=$DIR --server type=tcp,port=2321 --flags not-need-init,startup-clear`,
+  or expose a device with `swtpm chardev --vtpm-proxy --tpm2 ...` and set
+  `LIMNIUM_TPM_DEVICE=/dev/tpmX`. The test harness spawns `swtpm` itself
+  when the binary is on `PATH`; set `LIMNIUM_SWTPM_PORT=2321` to connect
+  to an already-running `swtpm` TCP server instead (the data channel
+  carries raw TPM command/response streams framed by the TPM header
+  size).
+- Adding a software recipient to a bound vault (`key add`) requires a
+  second recipient; that identity can unwrap the master key and therefore
+  weakens custody by design (the operator chose to add it).
+
 ## Path-confidential sealed metadata (#253)
 
 Product-owned snapshot metadata is plaintext by default. Opting in with
@@ -327,7 +463,7 @@ zero-knowledge claims):
 | Thin manifests | `snapshots/*.lim` | **Plaintext by default; sealed when `metadata_sealed` (#253)**: paths, sizes, mtimes, modes, drop ids, Merkle root are hidden inside an `LMSM` AEAD envelope. Integrity via an Ed25519 (default) or opt-in ML-DSA-65 signature over the plaintext manifest. |
 | Vault index | `vault.idx`, `vault.wal` | **Plaintext (engine-owned)**: slab ids, drop ids (BLAKE3 of plaintext — leaks content equality), locators, storage class. Sealing requires engine work (#369 follow-on). |
 | Catalog | `catalog.json` | **Plaintext by default; sealed when `metadata_sealed` (#253)**: seq/root, timestamps, tag, source path, counts, sizes are hidden inside a sealed JSON envelope. Integrity via the Ed25519-signed catalog anchor (`catalog.anchor.json`, digest over the on-disk sealed bytes) when signing is configured. |
-| Key metadata | `keys/state.json`, keys/`<recipient>.json`, keys/`signers.json` | **Plaintext by design**: algorithm names (`x25519` / `mlkem768-x25519`), wrap algorithm, envelope version, generation, timestamps, `metadata_sealed` flag, recipient public keys/ids, ephemeral public key / hybrid KEM ciphertext, wrapped-key ciphertext, pinned signer public keys (Ed25519 bare hex, ML-DSA scheme-prefixed). No secret key material. |
+| Key metadata | `keys/state.json`, keys/`<recipient>.json`, keys/`signers.json` | **Plaintext by design**: algorithm names (`x25519` / `mlkem768-x25519`), wrap algorithm, envelope version, generation, timestamps, `metadata_sealed` flag, recipient public keys/ids, ephemeral public key / hybrid KEM ciphertext, wrapped-key ciphertext, pinned signer public keys (Ed25519 bare hex, ML-DSA scheme-prefixed). With hardware custody (#204), the `custody` block also holds the key reference, hardware and ephemeral P-256 public keys, derived X25519 recipient, `bound_ms`, `exportable: false`, and an opaque device-bound backend blob (Secure Enclave `dataRepresentation` or TPM `TPM2B_*` pair). No secret key material: the hardware private key never leaves the Secure Enclave/TPM, the blob is unusable on another device, and the master key is never stored in plaintext. |
 | Journal / lock / daemon config | `journal.log`, `limnium.lock`, `vault.lock`, `catalog.lock`, `daemon.json` | Operational metadata; keep free of file contents. |
 
 Minimization already enforced:

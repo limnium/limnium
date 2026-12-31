@@ -114,6 +114,30 @@ jobs:
       - name: cargo check
         run: cargo check --workspace --exclude limnium-app --all-targets --all-features
 
+  hardware-custody-tpm:
+    # #204: exercise the pure-Rust TPM 2.0 command layer (CreatePrimary,
+    # Create, Load, ECDH_ZGen, FlushContext) and the bind/unbind/rewrap
+    # custody flow against swtpm. Runs on Linux only; macOS Secure
+    # Enclave and Windows CNG legs run in the matrix `test` job and
+    # self-skip when the device/TPM is absent.
+    name: Hardware custody TPM 2.0 (swtpm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: hardware-custody-tpm
+      - name: Install swtpm
+        run: sudo apt-get update && sudo apt-get install -y swtpm
+      - name: Run TPM 2.0 custody tests against swtpm
+        env:
+          LIMNIUM_REQUIRE_TPM_TEST: "1"
+        run: cargo test -p limnium-core --test hardware_custody -- --nocapture --test-threads=1
+
   linux-snapshot:
     # #195: the btrfs snapshot session test needs root and loopback
     # mounts. Other test legs skip it (see the `requires root` guard in
