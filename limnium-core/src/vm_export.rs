@@ -227,6 +227,39 @@ fn partial_path(to: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
+/// Wrap raw payload bytes in a deterministic VHDX container (#301
+/// workload image export). The virtual disk is zero-padded to a whole
+/// number of 1 MiB blocks; GUIDs derive from the payload digest so the
+/// same bytes always produce the same container.
+pub(crate) fn write_vhdx_from_bytes(raw: &[u8], out_path: &Path) -> Result<u64> {
+    let padded_len = raw
+        .len()
+        .div_ceil(MIB as usize)
+        .max(1)
+        .saturating_mul(MIB as usize);
+    let mut data = raw.to_vec();
+    data.resize(padded_len, 0);
+    let digest = Sha256::digest(raw);
+    let file_write_guid = derive_guid(&digest, "workload-vhdx-file");
+    let data_write_guid = derive_guid(&digest, "workload-vhdx-data");
+    let page83_guid = derive_guid(&digest, "workload-vhdx-page83");
+    let mut disk = VirtualDisk {
+        size: u64::try_from(padded_len).unwrap_or(u64::MAX),
+        segments: vec![Segment {
+            offset: 0,
+            len: u64::try_from(padded_len).unwrap_or(u64::MAX),
+            source: SegmentSource::Bytes(data),
+        }],
+    };
+    write_vhdx(
+        &mut disk,
+        out_path,
+        gpt_storage_guid(&file_write_guid),
+        gpt_storage_guid(&data_write_guid),
+        gpt_storage_guid(&page83_guid),
+    )
+}
+
 /// Export snapshot `seq` as a bootable VM disk image (QCOW2 or VHDX).
 ///
 /// # Errors

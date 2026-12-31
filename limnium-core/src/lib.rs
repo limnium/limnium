@@ -112,6 +112,7 @@ pub mod webdav;
 pub mod webdav_client;
 mod wire;
 pub mod witness;
+pub mod workloads;
 pub mod worm;
 
 pub use agent::{
@@ -377,6 +378,18 @@ pub use webdav::WebDavBridge;
 pub use webdav_client::{
     WebDavClient, WebDavCredentialRef, WebDavCredentials, WebDavError, WebDavObjectInfo,
     WebDavTransport,
+};
+pub use workloads::{
+    add_workload_endpoint, backup_workload, backup_workload_with, export_workload,
+    inventory_workload, inventory_workload_with, load_workload_config, preview_workload_cost,
+    preview_workload_cost_with, remove_workload_endpoint, restore_workload, restore_workload_with,
+    save_workload_config, verify_workload, workload_dir, workload_status, HookOutcome,
+    K8sApplyReport, PreFailurePolicy, QuiescePolicy, WorkloadBackupOptions, WorkloadBackupReport,
+    WorkloadConfig, WorkloadCostPreview, WorkloadEndpoint, WorkloadError, WorkloadImageFormat,
+    WorkloadInventory, WorkloadItem, WorkloadItemSnapshot, WorkloadKind, WorkloadRestoreOptions,
+    WorkloadRestoreReport, WorkloadRestoredItem, WorkloadState, WorkloadStatus,
+    WorkloadVerifyReport, WORKLOADS_CONFIG_FILE, WORKLOADS_DIR, WORKLOAD_STATE_FILE,
+    WORKLOAD_STATE_VERSION, WORKLOAD_TAG_PREFIX,
 };
 pub use worm::{
     audit_vault as worm_audit, sync_manifests, sync_provider_holds, verify_vault_chain,

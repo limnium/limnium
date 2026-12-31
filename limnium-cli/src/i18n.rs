@@ -879,6 +879,7 @@ pub mod keys {
         "providers",
         "provider",
         "source",
+        "workload",
         "costs",
         "consolidate",
         "copy",

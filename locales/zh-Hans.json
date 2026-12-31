@@ -180,6 +180,7 @@
     "cli.cmd.rewrap.about": "轮换保险库主密钥：仅重新封装小型接收者信封（绝不触碰 slab 字节）",
     "cli.cmd.snapshots.about": "列出快照",
     "cli.cmd.source.about": "将 SaaS 数据备份为保险库来源（#219）：Google Workspace（Drive/Gmail/Calendar）、Microsoft 365（OneDrive/Outlook）和 Nextcloud（WebDAV 分块读取）",
+    "cli.cmd.workload.about": "Back up cloud workloads, VMs, and Kubernetes namespaces into the vault (#301): AWS/Azure/GCP snapshots, `VMware`/Proxmox/Hyper-V/libvirt, CSI PVC and manifest backup, quiesce hooks, cost previews, and verified raw/QCOW2/VMDK/VHDX restore/export",
     "cli.cmd.versions.about": "某个路径在所有快照中的每个已记录版本",
     "cli.cmd.find.about": "跨快照和版本搜索文件名、路径和元数据（以及可选的文件内容）（#113）。别名：`search`",
     "cli.cmd.index.about": "可选的本地持久搜索索引：构建、查看或清除 `find` 与 `versions --history` 的快速路径 (#255)",
