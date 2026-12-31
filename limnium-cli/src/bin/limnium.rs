@@ -2497,6 +2497,13 @@ enum Cmd {
         /// Repair failing slabs from their `.ec` parity sidecars (#6).
         #[arg(long)]
         repair: bool,
+        /// Deep-verify and repair through the engine
+        /// `deep_verify_and_repair` orchestrator (full by default;
+        /// combine with `--sample`/`--percent` for a deterministic
+        /// sample). The JSON report embeds the engine `deep-repair-v1`
+        /// report under `deep`.
+        #[arg(long)]
+        deep: bool,
     },
     /// Estimate monthly provider costs for a vault size (#24).
     Providers(ProvidersArgs),
@@ -3216,6 +3223,7 @@ impl ScrubArg {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 struct VerifyArgs {
     seq: Option<u64>,
     sample: Option<usize>,
@@ -3227,6 +3235,7 @@ struct VerifyArgs {
     max_retrieval_gb: Option<f64>,
     dry_run: bool,
     repair: bool,
+    deep: bool,
     identity: Option<PathBuf>,
 }
 
@@ -4196,7 +4205,7 @@ fn snapshots_cmd(vault_dir: &Path, identity: Option<&Path>) -> CmdResult {
 fn verify_dispatch(vault_dir: &Path, args: &VerifyArgs) -> CmdResult {
     let ceiling = parse_ceiling(args.max_retrieval_tier.as_deref())?;
     if args.frames {
-        if args.scrub.is_some() {
+        if args.scrub.is_some() || args.deep {
             return Err(limnium_core::VaultError::Corrupt(
                 "--frames cannot be combined with --scrub".to_string(),
             ));
@@ -4214,7 +4223,8 @@ fn verify_dispatch(vault_dir: &Path, args: &VerifyArgs) -> CmdResult {
         || args.percent.is_some()
         || args.max_retrieval_gb.is_some()
         || args.dry_run
-        || args.repair;
+        || args.repair
+        || args.deep;
     if !use_scrub {
         return verify_cmd(
             vault_dir,
@@ -4285,6 +4295,7 @@ fn verify_cmd_args(vault_dir: &Path, cmd: &Cmd, identity: Option<&Path>) -> CmdR
         max_retrieval_gb,
         dry_run,
         repair,
+        deep,
     } = cmd
     else {
         return Err(limnium_core::VaultError::Corrupt(
@@ -4304,6 +4315,7 @@ fn verify_cmd_args(vault_dir: &Path, cmd: &Cmd, identity: Option<&Path>) -> CmdR
             max_retrieval_gb: *max_retrieval_gb,
             dry_run: *dry_run,
             repair: *repair,
+            deep: *deep,
             identity: identity.map(Path::to_path_buf),
         },
     )
@@ -5345,12 +5357,26 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             max_retrieval_gb,
             dry_run,
             repair,
+            deep,
             ..
         } => Ok(Request::Verify {
             sample: *sample,
             seed: *seed,
             frames: *frames,
-            scrub: scrub.map(|s| s.mode().as_str().to_string()),
+            scrub: scrub.map(|s| s.mode().as_str().to_string()).or_else(|| {
+                if *deep {
+                    Some(
+                        if sample.is_some() || percent.is_some() {
+                            "sample"
+                        } else {
+                            "full"
+                        }
+                        .to_string(),
+                    )
+                } else {
+                    None
+                }
+            }),
             percent: *percent,
             max_retrieval_gb: *max_retrieval_gb,
             dry_run: *dry_run,
@@ -15376,6 +15402,23 @@ fn print_verify(value: &serde_json::Value) {
         println!(
             "  retrieval {gb:.4} GB · projected ${usd:.2} · {deferred} deferred by budget{cap}"
         );
+        if value["deep"].is_object() {
+            let deep = &value["deep"];
+            println!(
+                "  deep: {}/{} slab(s) ok, {} repaired, {} unrepairable · {} drop(s), {} frame(s) verified{}",
+                deep["slabs_ok"],
+                deep["slabs_total"],
+                deep["slabs_repaired"],
+                deep["slabs_unrepairable"],
+                deep["drops_verified"],
+                deep["frames_verified"],
+                if deep["read_only"].as_bool().unwrap_or(true) {
+                    " · read-only"
+                } else {
+                    ""
+                },
+            );
+        }
         return;
     }
     println!(
