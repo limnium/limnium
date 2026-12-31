@@ -268,6 +268,7 @@ fn config(cache_dir: PathBuf) -> RemoteReadConfig {
         max_attempts_per_locator: 2,
         max_fetch_bytes: 64 * 1024 * 1024,
         max_total_bytes: 64 * 1024 * 1024,
+        ..RemoteReadConfig::default()
     }
 }
 

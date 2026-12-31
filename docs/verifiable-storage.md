@@ -12,7 +12,7 @@ what waits on engine work.
 | PoR challenge/respond/verify (`por challenge|respond|verify`) | pending engine serde/JSON contracts | limnifs#591 |
 | `verify --deep --repair` (self-healing EC repair) | **surfaced** (scrub `full`/`sample` route through the engine; JSON `deep` report follows `deep-repair-v1.schema.json`) | `limnifs_core::deep_repair` (0.4.7+) |
 | `erase --drops <ids>` (per-drop key destruction) | pending engine `erase_drops` API | limnifs#593 |
-| Network-first reads via remote locators in `sync` | **surfaced** (engine `Locator` over Limnium providers, failover, prefetch, disk cache, budgets; JSON + logs + alerts) | `limnifs_core::fetch::Locator`, `open_manifest_only_store_with_locator_and_cache` |
+| Network-first reads via remote locators in `sync` | **surfaced** (engine `Locator` over Limnium providers + credential-aware engine `S3Locator` with SigV4 for `s3://`, failover, prefetch, disk cache, budgets; JSON + logs + alerts) | `limnifs_core::fetch::Locator`, `S3Locator`, `open_manifest_only_store_with_locator_and_cache` |
 | Signature verification / signing-mldsa | opt-in per owner policy (never default) | `signing-mldsa` feature |
 
 ## Selective disclosure
@@ -75,7 +75,22 @@ extension point rather than a second fetch path:
   keeps the provider usage/egress ledger current;
 - it is registered in a `MultiLocator` alongside the engine's
   `HttpLocator`, so `http://` / `https://` slab locators get HTTP/1.1
-  keep-alive and TLS session resumption;
+  keep-alive and TLS session resumption, and a credential-aware engine
+  `S3Locator` for `s3://` slab locators (#281). `s3://` reads are signed
+  with AWS SigV4 when standard environment credentials
+  (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional
+  `AWS_SESSION_TOKEN`, region `AWS_REGION` / `AWS_DEFAULT_REGION`,
+  optional endpoint `AWS_ENDPOINT_URL_S3` / `AWS_ENDPOINT_URL`) or a
+  credentials file (`[remote] s3_credentials_file` / `s3_profile`, or
+  `AWS_SHARED_CREDENTIALS_FILE` / `AWS_PROFILE`) are configured; without
+  credentials the unsigned public-bucket/anonymous path is unchanged.
+  `[remote] s3_region` / `s3_endpoint` and the `sync` flags
+  `--s3-region`, `--s3-endpoint`, `--s3-credentials-file`,
+  `--s3-credentials-profile` override region/endpoint/credential-file
+  references (no secret flags; secrets never appear in `vault.toml`,
+  logs, JSON or errors). Signing failures and missing credentials on a
+  private bucket surface through the same `RemoteErrorClass` classes
+  and report fields (`s3_region`, `s3_endpoint`, `s3_signed`);
 - the snapshot's thin manifest is spliced with a dense slab index
   carrying the vault index's locators (local `file:` sidecars first,
   then the provider mirrors in recorded order). Existing local sidecars
@@ -101,6 +116,10 @@ remote_prefetch_frames = 0         # bounded readahead after each file read
 max_attempts_per_locator = 2       # retry a transient failure once, then fail over
 max_fetch_bytes = 67108864         # per-request ceiling
 max_total_bytes = 1073741824       # lifetime budget for one reader
+s3_region = ""                     # s3:// SigV4 region; "" = AWS_REGION / AWS_DEFAULT_REGION
+s3_endpoint = ""                   # s3:// endpoint; "" = AWS_ENDPOINT_URL_S3 / AWS_ENDPOINT_URL / AWS us-east-1
+s3_credentials_file = ""           # AWS-style INI credentials file (path only); "" = AWS env only
+s3_profile = ""                    # profile in that file; "" = AWS_PROFILE / default
 ```
 
 The persistent disk cache is opt-in by directory (enabled by default
@@ -190,11 +209,29 @@ object follows the published `deep-repair-v1.schema.json` contract
   from the disk cache with zero provider calls, lifetime/per-fetch
   budget refusal (`budget_exhausted`), and unsupported-scheme
   classification.
+- `limnium-core/tests/s3_locator_auth.rs`: in-process mock S3 that
+  validates the `AWS4-HMAC-SHA256` signature (canonical request and
+  signing key recomputed independently): signed range GETs with env
+  credentials plus disk cache and fetch-budget refusal, STS session
+  token header, wrong-secret rejection with class `corrupt` and no
+  secret leakage, failover from a missing-bucket `s3://` replica to a
+  signed replica, public-bucket anonymous path unchanged, helpful
+  missing-credential error, credentials-file/profile and
+  `AWS_SHARED_CREDENTIALS_FILE`/`AWS_PROFILE` indirection,
+  region/endpoint env and config precedence, and partial-credential
+  configuration errors.
 - `limnium-cli/tests/remote_sync_cli.rs`: end-to-end `sync --json`
   against two WebDAV mirror mocks (one failing primary): failover
   attempts/classes in JSON, class-tagged stderr logs, alert-center
   record, cache-hit run with zero provider requests, budget refusal,
   `[remote]` config defaults, CLI flag overrides, and `--no-cache`.
+- `limnium-cli/tests/s3_remote_cli.rs`: `sync --json` against a
+  SigV4-validating mock S3: signed reads with env credentials and
+  session tokens, `remote.s3_signed`/`s3_region`/`s3_endpoint` and
+  `locator_attempts` classes, cache hits with zero mock requests,
+  budget refusal and alert, `s3://` failover, credentials-file config
+  and `--s3-*` flag overrides without env secrets, missing-credential
+  error, public anonymous path, and no secrets in stdout/stderr/JSON.
 - `limnium-cli/tests/engine_surface_cli.rs`: membership and predicate
   proofs for inline and slice-backed files, predicate refusal, tamper
   detection, wrong-root failure, `.ots` and JSON anchor round-trips,

@@ -243,11 +243,13 @@ its 0.4.8/0.4.9 transport upgrades instead of a second fetch path:
   charging the provider usage/egress ledger.
 - The provider locator is registered in a `MultiLocator` with the
   engine's `HttpLocator`, so `http://` / `https://` slab locators also
-  get HTTP/1.1 keep-alive and TLS session resumption. The snapshot's
-  thin manifest is spliced with a dense slab index carrying the vault
-  index's locators; an existing local `file:` sidecar wins, otherwise
-  the provider mirrors are ordered failover targets in recorded locator
-  order (`provider place` writes them in `--providers` order).
+  get HTTP/1.1 keep-alive and TLS session resumption, and a
+  credential-aware engine `S3Locator` for `s3://` slab locators (AWS
+  SigV4 signing, #281). The snapshot's thin manifest is spliced with a
+  dense slab index carrying the vault index's locators; an existing
+  local `file:` sidecar wins, otherwise the provider mirrors are
+  ordered failover targets in recorded locator order (`provider place`
+  writes them in `--providers` order).
 
 Read-side controls live in `vault.toml` `[remote]` and can be overridden
 per invocation on `limnium sync`:
@@ -260,6 +262,10 @@ remote_prefetch_frames = 0         # bounded readahead after each file read
 max_attempts_per_locator = 2       # transient-failure retries before failover
 max_fetch_bytes = 67108864         # per-request byte ceiling
 max_total_bytes = 1073741824       # lifetime budget for one reader
+s3_region = ""                     # s3:// SigV4 region; "" = AWS_REGION / AWS_DEFAULT_REGION
+s3_endpoint = ""                   # s3:// endpoint; "" = AWS_ENDPOINT_URL_S3 / AWS_ENDPOINT_URL / AWS us-east-1
+s3_credentials_file = ""           # AWS-style INI file path (never secret values); "" = AWS env only
+s3_profile = ""                    # profile in the credentials file; "" = AWS_PROFILE / default
 ```
 
 ```sh
@@ -269,6 +275,52 @@ limnium sync --from 1 --to 2 /Volumes/Restore --json \
   --max-fetch-bytes 64MiB --max-total-bytes 1GiB
 # --no-cache disables the persistent slab cache for the run
 ```
+
+### `s3://` locators and SigV4 signing (#281)
+
+`s3://bucket/key` slab locators are served by the engine's `S3Locator`
+(engine 0.4.10+ `s3-auth` feature, pure Rust, enabled in the workspace),
+routed through the engine's keep-alive `HttpLocator` so retries,
+failover, prefetch and the persistent disk cache apply unchanged.
+limnium does not duplicate the fetch path:
+
+- **Environment credentials (default).** Standard AWS variables are
+  read exactly as the engine's `S3Locator::from_env` does:
+  `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional
+  `AWS_SESSION_TOKEN` (STS / IAM role), region from `AWS_REGION` /
+  `AWS_DEFAULT_REGION`, and optional endpoint override from
+  `AWS_ENDPOINT_URL_S3` / `AWS_ENDPOINT_URL` (default AWS `us-east-1`).
+- **Credentials file indirection.** `[remote] s3_credentials_file` (or
+  `AWS_SHARED_CREDENTIALS_FILE`) points at an AWS-style INI credentials
+  file (`aws_access_key_id`, `aws_secret_access_key`, optional
+  `aws_session_token`); `s3_profile` (or `AWS_PROFILE`, default
+  `default`) selects the profile. Only the path is stored — secrets
+  never live in `vault.toml`.
+- **Region / endpoint overrides.** `[remote] s3_region` and
+  `[remote] s3_endpoint`, or `limnium sync --s3-region` /
+  `--s3-endpoint` / `--s3-credentials-file` /
+  `--s3-credentials-profile` for one invocation. There are no secret
+  flags: credentials come from the environment or the credentials file.
+  An endpoint must be `http://` or `https://` and must not embed
+  credentials.
+- **Public buckets stay anonymous.** When no credentials are configured
+  the unsigned `S3Locator` is used, so public buckets and anonymous
+  MinIO gateways keep working. An unsigned `403` on a private bucket is
+  reported with `class = corrupt` and an error pointing at
+  `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, `[remote]
+  s3_credentials_file`, and `--s3-endpoint`. Partial credentials (for
+  example `AWS_ACCESS_KEY_ID` without `AWS_SECRET_ACCESS_KEY`, or
+  credentials without a region) surface as a clear `unavailable`
+  configuration error naming the missing variable; other schemes
+  (`provider:`, `http://`) are unaffected.
+- **No secrets in logs/JSON/errors.** Signing keys, session tokens and
+  server error bodies are never echoed: failures surface through the
+  existing `RemoteErrorClass` logging and `remote_read_failure` alerts
+  (`unavailable` / `not_found` / `corrupt` / `budget_exhausted` /
+  `unsupported`). The `sync --json` `remote` object also carries
+  `s3_region`, `s3_endpoint` and `s3_signed` (true when requests are
+  signed), and `locator_attempts` records the `s3://` URIs with their
+  class.
 
 The persistent disk cache defaults to `<vault>/hydration/remote`
 (owner-only, bounded; content-addressed by slab identity + range and

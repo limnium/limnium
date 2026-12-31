@@ -57,7 +57,7 @@ use limnifs_core::remote_cache::RemoteSlabCache;
 use limnifs_core::slab_cache::CachedSlabStore;
 use limnifs_core::{
     parse_feature_flags_section, parse_manifest_header, parse_metadata_reference, parse_slab_index,
-    ManifestCursor,
+    Credentials, ManifestCursor, S3Locator, DEFAULT_S3_ENDPOINT,
 };
 use limnifs_format::SlabId;
 use serde::{Deserialize, Serialize};
@@ -99,7 +99,9 @@ pub const DEFAULT_MAX_TOTAL_BYTES: u64 = limnifs_core::paged_slab::DEFAULT_REMOT
 /// invocation by the `limnium sync` flags (`--cache-dir`,
 /// `--cache-max-bytes`, `--remote-prefetch-frames`,
 /// `--max-attempts-per-locator`, `--max-fetch-bytes`,
-/// `--max-total-bytes`).
+/// `--max-total-bytes`, and the non-secret S3 locator controls
+/// `--s3-region`, `--s3-endpoint`, `--s3-credentials-file`,
+/// `--s3-credentials-profile`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteReadConfig {
     /// Persistent remote slab cache directory. Relative paths resolve
@@ -127,6 +129,24 @@ pub struct RemoteReadConfig {
     /// Lifetime byte budget for remote slab reads for one reader.
     #[serde(default = "default_max_total_bytes")]
     pub max_total_bytes: u64,
+    /// Signing region for `s3://` remote locators (#281); overrides
+    /// `AWS_REGION` / `AWS_DEFAULT_REGION`. Non-secret.
+    #[serde(default)]
+    pub s3_region: Option<String>,
+    /// Endpoint URL for `s3://` remote locators (#281); overrides
+    /// `AWS_ENDPOINT_URL_S3` / `AWS_ENDPOINT_URL` (default: the AWS
+    /// `us-east-1` endpoint). Non-secret.
+    #[serde(default)]
+    pub s3_endpoint: Option<String>,
+    /// AWS-style INI credentials file for `s3://` remote locators
+    /// (#281). Path only — secret values never live in `vault.toml`;
+    /// falls back to `AWS_SHARED_CREDENTIALS_FILE` when unset.
+    #[serde(default)]
+    pub s3_credentials_file: Option<PathBuf>,
+    /// Profile inside the S3 credentials file (default `default`, or
+    /// `AWS_PROFILE`).
+    #[serde(default)]
+    pub s3_profile: Option<String>,
 }
 
 fn default_cache_max_bytes() -> u64 {
@@ -154,6 +174,10 @@ impl Default for RemoteReadConfig {
             max_attempts_per_locator: DEFAULT_MAX_ATTEMPTS_PER_LOCATOR,
             max_fetch_bytes: DEFAULT_MAX_FETCH_BYTES,
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            s3_region: None,
+            s3_endpoint: None,
+            s3_credentials_file: None,
+            s3_profile: None,
         }
     }
 }
@@ -181,6 +205,14 @@ impl RemoteReadConfig {
                 "remote read: max_total_bytes must be > 0".to_string(),
             ));
         }
+        if let Some(endpoint) = self
+            .s3_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|endpoint| !endpoint.is_empty())
+        {
+            validate_s3_endpoint(endpoint)?;
+        }
         Ok(())
     }
 
@@ -207,6 +239,38 @@ impl RemoteReadConfig {
         budget.cache_max_bytes = self.cache_max_bytes;
         budget
     }
+}
+
+/// Reject an `s3_endpoint` that is not an `http(s)://` URL or that
+/// embeds credentials (they would be echoed in reports and logs).
+fn validate_s3_endpoint(endpoint: &str) -> Result<()> {
+    let rest = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .ok_or_else(|| {
+            VaultError::Corrupt(
+                "remote read: s3_endpoint must be an http:// or https:// URL".to_string(),
+            )
+        })?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(VaultError::Corrupt(
+            "remote read: s3_endpoint is missing a host".to_string(),
+        ));
+    }
+    if authority.contains('@') {
+        return Err(VaultError::Corrupt(
+            "remote read: s3_endpoint must not embed credentials; use AWS environment \
+             variables or [remote] s3_credentials_file"
+                .to_string(),
+        ));
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err(VaultError::Corrupt(
+            "remote read: s3_endpoint must not contain a query or fragment".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// One recorded locator attempt: the locator URI, its outcome class
@@ -265,6 +329,16 @@ pub struct RemoteReadReport {
     /// Final error class when the read failed (`None` on success).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_error_class: Option<String>,
+    /// Effective S3 signing region for `s3://` locators (#281): the
+    /// `s3_region` override, else `AWS_REGION` / `AWS_DEFAULT_REGION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_region: Option<String>,
+    /// Effective S3 endpoint for `s3://` locators (#281).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_endpoint: Option<String>,
+    /// True when `s3://` locator requests are signed with AWS `SigV4`.
+    #[serde(default)]
+    pub s3_signed: bool,
 }
 
 #[derive(Default)]
@@ -276,6 +350,9 @@ struct Telemetry {
     bytes_fetched: u64,
     final_error_class: Option<String>,
     cache_dir: Option<String>,
+    s3_region: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_signed: bool,
 }
 
 /// Cap on recorded error text (characters) so a report or alert stays
@@ -461,15 +538,326 @@ impl Locator for ProviderLocator {
 }
 
 /// Build the engine [`MultiLocator`] over Limnium's transports: the
-/// [`ProviderLocator`] for `provider:` replica locators and the
-/// engine's `HttpLocator` (HTTP/1.1 keep-alive, TLS session resumption)
-/// for `http://` / `https://` locators.
+/// [`ProviderLocator`] for `provider:` replica locators, the engine's
+/// `HttpLocator` (HTTP/1.1 keep-alive, TLS session resumption) for
+/// `http://` / `https://` locators, and the credential-aware engine
+/// `S3Locator` for `s3://` locators using the default AWS environment
+/// configuration (see [`remote_multi_locator`] for explicit
+/// [`RemoteReadConfig`] overrides).
 #[must_use]
 pub fn provider_multi_locator(router: ProviderRouter) -> MultiLocator {
+    let (s3, _) = build_s3_locator(&RemoteReadConfig::default());
+    let mut multi = provider_base_locator(router);
+    multi.register(s3);
+    multi
+}
+
+fn provider_base_locator(router: ProviderRouter) -> MultiLocator {
     let mut multi = MultiLocator::new();
     multi.register(Box::new(ProviderLocator::new(router)));
     multi.register(Box::new(HttpLocator::new()));
     multi
+}
+
+/// Non-secret summary of the S3 signing setup chosen for a remote read
+/// (#281).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct S3LocatorStatus {
+    /// Effective signing region (`s3_region`, else `AWS_REGION` /
+    /// `AWS_DEFAULT_REGION`).
+    pub region: Option<String>,
+    /// Effective endpoint (`s3_endpoint`, else `AWS_ENDPOINT_URL_S3` /
+    /// `AWS_ENDPOINT_URL`, else the AWS `us-east-1` endpoint); `None`
+    /// when the endpoint is invalid (and therefore not echoed).
+    pub endpoint: Option<String>,
+    /// True when `s3://` requests are signed with AWS `SigV4`.
+    pub signed: bool,
+}
+
+/// Build the engine [`MultiLocator`] used by network-first remote
+/// reads and manifest-only opens: [`ProviderLocator`] for
+/// `provider:` replica locators, the engine's `HttpLocator` for
+/// `http://` / `https://`, and a credential-aware engine `S3Locator`
+/// for `s3://` locators (#281).
+///
+/// `s3://` reads are signed with AWS `SigV4` when standard AWS
+/// environment credentials (`AWS_ACCESS_KEY_ID`,
+/// `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`; region
+/// `AWS_REGION` / `AWS_DEFAULT_REGION`; optional
+/// `AWS_ENDPOINT_URL_S3` / `AWS_ENDPOINT_URL`) or a configured
+/// credentials file (`s3_credentials_file` / `AWS_SHARED_CREDENTIALS_FILE`,
+/// profile `s3_profile` / `AWS_PROFILE`) are available. Without
+/// credentials the unsigned engine `S3Locator` serves public buckets
+/// anonymously. `config` supplies the non-secret region / endpoint
+/// overrides.
+#[must_use]
+pub fn remote_multi_locator(config: &RemoteReadConfig, router: ProviderRouter) -> MultiLocator {
+    remote_locator_chain(config, router).0
+}
+
+fn remote_locator_chain(
+    config: &RemoteReadConfig,
+    router: ProviderRouter,
+) -> (MultiLocator, S3LocatorStatus) {
+    let (s3, status) = build_s3_locator(config);
+    let mut multi = provider_base_locator(router);
+    multi.register(s3);
+    (multi, status)
+}
+
+fn config_text(value: Option<&String>) -> Option<&str> {
+    value
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn env_text(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn s3_effective_region(config: &RemoteReadConfig) -> Option<String> {
+    config_text(config.s3_region.as_ref())
+        .map(str::to_owned)
+        .or_else(|| env_text("AWS_REGION"))
+        .or_else(|| env_text("AWS_DEFAULT_REGION"))
+}
+
+fn s3_effective_endpoint(config: &RemoteReadConfig) -> String {
+    config_text(config.s3_endpoint.as_ref())
+        .map(str::to_owned)
+        .or_else(|| env_text("AWS_ENDPOINT_URL_S3"))
+        .or_else(|| env_text("AWS_ENDPOINT_URL"))
+        .unwrap_or_else(|| DEFAULT_S3_ENDPOINT.to_owned())
+}
+
+fn s3_credentials_file(config: &RemoteReadConfig) -> Option<PathBuf> {
+    config
+        .s3_credentials_file
+        .clone()
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| env_text("AWS_SHARED_CREDENTIALS_FILE").map(PathBuf::from))
+}
+
+/// Build the `s3://` locator for `config`: engine `S3Locator` signing
+/// from the standard AWS environment, a credentials file, or unsigned
+/// for public buckets. Misconfiguration (partial credentials, missing
+/// region) is returned as an erroring `s3` locator so non-`s3` reads
+/// are unaffected and an `s3://` attempt fails with a clear message.
+fn build_s3_locator(config: &RemoteReadConfig) -> (Box<dyn Locator>, S3LocatorStatus) {
+    let region_override = config_text(config.s3_region.as_ref());
+    let endpoint_override = config_text(config.s3_endpoint.as_ref());
+    let region = s3_effective_region(config);
+    let endpoint = s3_effective_endpoint(config);
+    if let Err(error) = validate_s3_endpoint(&endpoint) {
+        return (
+            Box::new(MisconfiguredS3Locator {
+                message: error.to_string(),
+            }),
+            S3LocatorStatus {
+                region,
+                endpoint: None,
+                signed: false,
+            },
+        );
+    }
+    let status = |signed: bool| S3LocatorStatus {
+        region: region.clone(),
+        endpoint: Some(endpoint.clone()),
+        signed,
+    };
+
+    match S3Locator::from_env_with_overrides(region_override, endpoint_override, HttpLocator::new())
+    {
+        Ok(Some(locator)) => (
+            Box::new(S3LocatorAdapter {
+                inner: locator,
+                signed: true,
+            }),
+            status(true),
+        ),
+        Ok(None) => {
+            if let Some(path) = s3_credentials_file(config) {
+                return build_s3_locator_from_file(config, path, region, endpoint);
+            }
+            (
+                Box::new(S3LocatorAdapter {
+                    inner: S3Locator::with_endpoint(endpoint.clone()),
+                    signed: false,
+                }),
+                status(false),
+            )
+        }
+        Err(error) => (
+            Box::new(MisconfiguredS3Locator {
+                message: error.to_string(),
+            }),
+            status(false),
+        ),
+    }
+}
+
+fn build_s3_locator_from_file(
+    config: &RemoteReadConfig,
+    path: PathBuf,
+    region: Option<String>,
+    endpoint: String,
+) -> (Box<dyn Locator>, S3LocatorStatus) {
+    let base_status = S3LocatorStatus {
+        region: region.clone(),
+        endpoint: Some(endpoint.clone()),
+        signed: true,
+    };
+    let Some(region) = region else {
+        return (
+            Box::new(MisconfiguredS3Locator {
+                message: format!(
+                    "S3 signing configuration: region is required for credentials file {} \
+                     (set AWS_REGION, AWS_DEFAULT_REGION, or [remote] s3_region)",
+                    path.display()
+                ),
+            }),
+            S3LocatorStatus {
+                signed: false,
+                ..base_status
+            },
+        );
+    };
+    let reference = crate::s3::S3CredentialRef {
+        credentials_file: Some(path),
+        profile: config_text(config.s3_profile.as_ref()).map(str::to_owned),
+        ..crate::s3::S3CredentialRef::default()
+    };
+    match reference.resolve() {
+        Ok(credentials) => {
+            let mut engine_credentials =
+                Credentials::new(credentials.access_key_id, credentials.secret_access_key);
+            if let Some(token) = credentials.session_token {
+                engine_credentials = engine_credentials.with_session_token(token);
+            }
+            let locator = S3Locator::with_credentials_and_locator(
+                engine_credentials,
+                region,
+                endpoint,
+                HttpLocator::new(),
+            );
+            (
+                Box::new(S3LocatorAdapter {
+                    inner: locator,
+                    signed: true,
+                }),
+                base_status,
+            )
+        }
+        Err(error) => (
+            Box::new(MisconfiguredS3Locator {
+                message: format!("S3 signing configuration: {error}"),
+            }),
+            S3LocatorStatus {
+                signed: false,
+                ..base_status
+            },
+        ),
+    }
+}
+
+/// Engine `S3Locator` adapter that maps authentication failures to a
+/// clear, secret-free message (missing credentials for an unsigned
+/// public-path attempt, or a rejected `SigV4` signature). Fetching
+/// itself is delegated unchanged to the engine locator.
+struct S3LocatorAdapter {
+    inner: S3Locator,
+    signed: bool,
+}
+
+impl S3LocatorAdapter {
+    fn map_error(&self, uri: &str, error: LocatorError) -> LocatorError {
+        let LocatorError::Status { code, .. } = &error else {
+            return error;
+        };
+        let hint = match (*code, self.signed) {
+            (401 | 403, true) => {
+                "S3 request signing was rejected: check AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY \
+                 (and AWS_SESSION_TOKEN for temporary credentials), region, and endpoint; secrets \
+                 are never logged"
+            }
+            (401 | 403, false) => {
+                "S3 access denied and no AWS credentials are configured for s3:// remote reads: \
+                 set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (plus AWS_REGION or \
+                 AWS_DEFAULT_REGION), configure [remote] s3_credentials_file, or point \
+                 --s3-endpoint / [remote] s3_endpoint at an anonymous S3-compatible endpoint"
+            }
+            (400, true) => {
+                "S3 rejected the signed request: check the signing region (AWS_REGION / \
+                 AWS_DEFAULT_REGION / [remote] s3_region) and endpoint ([remote] s3_endpoint / \
+                 AWS_ENDPOINT_URL_S3)"
+            }
+            _ => return error,
+        };
+        LocatorError::Status {
+            code: *code,
+            body: format!("{hint} (s3 locator {uri})"),
+        }
+    }
+}
+
+impl Locator for S3LocatorAdapter {
+    fn fetch(&self, uri: &str) -> std::result::Result<Vec<u8>, LocatorError> {
+        self.inner
+            .fetch(uri)
+            .map_err(|error| self.map_error(uri, error))
+    }
+
+    fn fetch_range(
+        &self,
+        uri: &str,
+        offset: u64,
+        length: u64,
+    ) -> std::result::Result<Vec<u8>, LocatorError> {
+        self.inner
+            .fetch_range(uri, offset, length)
+            .map_err(|error| self.map_error(uri, error))
+    }
+
+    fn scheme(&self) -> &'static str {
+        "s3"
+    }
+}
+
+/// An `s3` locator that reports an S3 signing configuration error only
+/// when an `s3://` URI is actually requested.
+struct MisconfiguredS3Locator {
+    message: String,
+}
+
+impl MisconfiguredS3Locator {
+    fn error_for(&self, uri: &str) -> LocatorError {
+        LocatorError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} (s3 locator {uri})", self.message),
+        ))
+    }
+}
+
+impl Locator for MisconfiguredS3Locator {
+    fn fetch(&self, uri: &str) -> std::result::Result<Vec<u8>, LocatorError> {
+        Err(self.error_for(uri))
+    }
+
+    fn fetch_range(
+        &self,
+        uri: &str,
+        _offset: u64,
+        _length: u64,
+    ) -> std::result::Result<Vec<u8>, LocatorError> {
+        Err(self.error_for(uri))
+    }
+
+    fn scheme(&self) -> &'static str {
+        "s3"
+    }
 }
 
 /// Mutable tail of a manifest: the byte range of its (empty in a thin
@@ -704,6 +1092,9 @@ impl RemoteReader {
             failover: telemetry.failover,
             bytes_fetched: telemetry.bytes_fetched,
             final_error_class: telemetry.final_error_class.clone(),
+            s3_region: telemetry.s3_region.clone(),
+            s3_endpoint: telemetry.s3_endpoint.clone(),
+            s3_signed: telemetry.s3_signed,
         }
     }
 
@@ -724,7 +1115,17 @@ impl RemoteReader {
     }
 
     fn recording_locator(&self, vault: &Vault) -> Arc<dyn Locator> {
-        let multi = provider_multi_locator(vault.registry().provider_router().clone());
+        let (multi, s3) =
+            remote_locator_chain(&self.config, vault.registry().provider_router().clone());
+        {
+            let mut telemetry = self
+                .telemetry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            telemetry.s3_region = s3.region;
+            telemetry.s3_endpoint = s3.endpoint;
+            telemetry.s3_signed = s3.signed;
+        }
         Arc::new(RecordingLocator {
             inner: Arc::new(multi),
             telemetry: Arc::clone(&self.telemetry),
@@ -1098,6 +1499,58 @@ mod tests {
     }
 
     #[test]
+    fn remote_multi_locator_registers_s3_locator() {
+        let multi = remote_multi_locator(
+            &RemoteReadConfig::default(),
+            ProviderRouter::new(crate::cost::PriceBook::default_2026()),
+        );
+        assert!(multi.supports_scheme("provider"));
+        assert!(multi.supports_scheme("http"));
+        assert!(multi.supports_scheme("https"));
+        assert!(multi.supports_scheme("s3"));
+        assert!(!multi.supports_scheme("gs"));
+    }
+
+    #[test]
+    fn s3_locator_adapter_maps_auth_failures_without_echoing_server_body() {
+        let unsigned = S3LocatorAdapter {
+            inner: S3Locator::new(),
+            signed: false,
+        };
+        let error = unsigned.map_error(
+            "s3://bucket/key",
+            LocatorError::Status {
+                code: 403,
+                body: "raw-server-body".to_string(),
+            },
+        );
+        let text = error.to_string();
+        assert!(text.contains("no AWS credentials"), "{text}");
+        assert!(text.contains("AWS_ACCESS_KEY_ID"), "{text}");
+        assert!(!text.contains("raw-server-body"), "{text}");
+
+        let signed = S3LocatorAdapter {
+            inner: S3Locator::new(),
+            signed: true,
+        };
+        let error = signed.map_error(
+            "s3://bucket/key",
+            LocatorError::Status {
+                code: 403,
+                body: "raw-server-body".to_string(),
+            },
+        );
+        let text = error.to_string();
+        assert!(text.contains("signing was rejected"), "{text}");
+        assert!(!text.contains("raw-server-body"), "{text}");
+
+        assert!(matches!(
+            unsigned.map_error("s3://bucket/key", LocatorError::NotFound),
+            LocatorError::NotFound
+        ));
+    }
+
+    #[test]
     fn remote_read_alert_carries_class_and_failover_details() {
         let report = RemoteReadReport {
             locator_attempts: vec![
@@ -1180,5 +1633,35 @@ mod tests {
             ..RemoteReadConfig::default()
         };
         assert!(zero_budget.validate().is_err());
+
+        let bad_endpoint = RemoteReadConfig {
+            s3_endpoint: Some("ftp://example".to_string()),
+            ..RemoteReadConfig::default()
+        };
+        assert!(bad_endpoint.validate().is_err());
+        let endpoint_with_credentials = RemoteReadConfig {
+            s3_endpoint: Some("https://user:pass@example".to_string()),
+            ..RemoteReadConfig::default()
+        };
+        let error = endpoint_with_credentials
+            .validate()
+            .expect_err("credentials in endpoint are refused");
+        assert!(
+            error.to_string().contains("must not embed credentials"),
+            "{error}"
+        );
+        let endpoint_with_query = RemoteReadConfig {
+            s3_endpoint: Some("https://example.invalid/?token=x".to_string()),
+            ..RemoteReadConfig::default()
+        };
+        assert!(endpoint_with_query.validate().is_err());
+        let valid_s3 = RemoteReadConfig {
+            s3_region: Some("eu-west-1".to_string()),
+            s3_endpoint: Some("http://127.0.0.1:9000".to_string()),
+            s3_credentials_file: Some(PathBuf::from("/tmp/aws-credentials")),
+            s3_profile: Some("backup".to_string()),
+            ..RemoteReadConfig::default()
+        };
+        valid_s3.validate().expect("valid s3 controls");
     }
 }
