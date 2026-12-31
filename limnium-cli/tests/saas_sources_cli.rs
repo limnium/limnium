@@ -442,7 +442,11 @@ fn cli_source_enterprise_sync_verify_export_and_cost() {
     );
     let exported_account =
         std::fs::read(export_dir.join("salesforce/Account/001A.json")).expect("exported account");
-    assert_ne!(exported_account, Vec::<u8>::new(), "exported account is empty");
+    assert_ne!(
+        exported_account,
+        Vec::<u8>::new(),
+        "exported account is empty"
+    );
     let dry = json_output(&run_ok(
         &[
             "--json",

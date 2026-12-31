@@ -14799,6 +14799,7 @@ fn print_workload(value: &serde_json::Value) {
     );
 }
 
+#[allow(clippy::too_many_lines)]
 fn print_source(value: &serde_json::Value) {
     if let Some(sources) = value.get("sources").and_then(serde_json::Value::as_array) {
         if sources.is_empty() {
