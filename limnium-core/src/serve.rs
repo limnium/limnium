@@ -1082,15 +1082,18 @@ impl ServerCtx {
         }
         let index = load_index(vault_dir);
         let metadata_sealed = crate::vaultkeys::vault_metadata_sealed(vault_dir)?;
-        let metadata_key = match config.identity.as_deref() {
-            Some(path) if crate::snapshot_fs::vault_has_encryption_keys(vault_dir) => {
+        let metadata_key = if crate::snapshot_fs::vault_has_encryption_keys(vault_dir) {
+            let store = crate::vaultkeys::VaultKeyStore::new(vault_dir);
+            if store.custody_state()?.is_some() {
+                Some(store.derive_metadata_key_with_custody()?)
+            } else if let Some(path) = config.identity.as_deref() {
                 let identity = crate::vaultkeys::RecipientIdentity::load(path)?;
-                Some(
-                    crate::vaultkeys::VaultKeyStore::new(vault_dir)
-                        .derive_metadata_key(&identity)?,
-                )
+                Some(store.derive_metadata_key(&identity)?)
+            } else {
+                None
             }
-            _ => None,
+        } else {
+            None
         };
         if metadata_sealed && metadata_key.is_none() {
             return Err(VaultError::Corrupt(format!(

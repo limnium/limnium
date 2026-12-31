@@ -1173,6 +1173,10 @@ pub fn load_master_key(vault_dir: &Path, identity: Option<&Path>) -> Result<Opti
     if !vault_has_encryption_keys(vault_dir) {
         return Ok(None);
     }
+    let store = VaultKeyStore::new(vault_dir);
+    if store.custody_state()?.is_some() {
+        return Ok(Some(store.load_vault_key_with_custody()?));
+    }
     let identity_path = identity.ok_or_else(|| {
         VaultError::Corrupt(
             "vault is encrypted: provide a recipient identity (--identity or $LIMNIUM_IDENTITY) to mount"
@@ -1180,7 +1184,7 @@ pub fn load_master_key(vault_dir: &Path, identity: Option<&Path>) -> Result<Opti
         )
     })?;
     let identity = RecipientIdentity::load(identity_path)?;
-    let key = VaultKeyStore::new(vault_dir).load_vault_key(&identity)?;
+    let key = store.load_vault_key(&identity)?;
     Ok(Some(key))
 }
 
@@ -1283,12 +1287,18 @@ pub fn load_mount_source(
 ) -> Result<SnapshotMountSource> {
     let key = load_master_key(vault_dir, identity)?;
     let ring = load_drop_keyring(vault_dir, identity)?;
-    let metadata_key = match (identity, vault_has_encryption_keys(vault_dir)) {
-        (Some(path), true) => {
+    let store = VaultKeyStore::new(vault_dir);
+    let metadata_key = if vault_has_encryption_keys(vault_dir) {
+        if store.custody_state()?.is_some() {
+            Some(store.derive_metadata_key_with_custody()?)
+        } else if let Some(path) = identity {
             let identity = RecipientIdentity::load(path)?;
-            Some(VaultKeyStore::new(vault_dir).derive_metadata_key(&identity)?)
+            Some(store.derive_metadata_key(&identity)?)
+        } else {
+            None
         }
-        _ => None,
+    } else {
+        None
     };
     let fs =
         SnapshotFs::load_with_metadata_key(vault_dir, selector, prefix, metadata_key.as_ref())?;

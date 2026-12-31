@@ -176,7 +176,7 @@
     "cli.error.cli_thread": "error: could not start CLI thread: {error}",
     "cli.cmd.init.about": "Create the vault if it does not exist",
     "cli.cmd.backup.about": "Snapshot a source tree into the vault (incremental; unchanged files are carried forward without being read)",
-    "cli.cmd.key.about": "Vault encryption keys: recipients, envelopes, rotation",
+    "cli.cmd.key.about": "Vault encryption keys: recipients, envelopes, rotation, custody",
     "cli.cmd.rewrap.about": "Rotate the vault master key: rewrap the tiny recipient envelopes only (never slab bytes)",
     "cli.cmd.snapshots.about": "List snapshots",
     "cli.cmd.versions.about": "Every recorded revision of one path across snapshots",

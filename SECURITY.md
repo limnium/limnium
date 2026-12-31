@@ -103,10 +103,17 @@ vulnerability or is out of scope, we will explain why.
   master key with hybrid X25519 + ML-KEM-768 (`MLKEM768-X25519`) records:
   version 2 for all-hybrid vaults (`limnium key rotate --pq`) and
   version 3 for mixed classical + hybrid recipients (`limnium key add`
-  with a hybrid key). Old X25519-only readers/identities reject v2/v3
-  with a clean version error. Recipient and signing secret keys live
-  only in user-held identity files (written owner-only), never in the
-  vault.
+  with a hybrid key) and external-key hardware-custody records. Old
+  X25519-only readers/identities reject v2/v3 with a clean version
+  error. Recipient and signing secret keys live only in user-held
+  identity files (written owner-only), never in the vault. Hardware key
+  custody (`limnium keys bind --to enclave|cng|tpm`, `unbind`,
+  `status`, #204) replaces software recipients with a version-3
+  external-key recipient derived from a non-exportable device key
+  (macOS Secure Enclave, Windows CNG platform TPM, Linux TPM 2.0) so a
+  copied vault directory plus stale identity files no longer unwrap the
+  master key; recovery from threshold shares is unchanged. See
+  [docs/design/encryption.md](docs/design/encryption.md).
 - **Manifest signing**: the default manifest signature is Ed25519 over
   the BLAKE3 digest of the thin manifest (`.limsig` v1); the opt-in
   ML-DSA-65 manifest profile (`limnium backup --ml-dsa` or

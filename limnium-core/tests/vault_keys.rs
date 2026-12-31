@@ -674,6 +674,7 @@ fn write_legacy_envelopes(
         updated_ms: 1,
         metadata_sealed: false,
         per_drop_keys: false,
+        custody: None,
     };
     std::fs::write(
         keys_dir.join("state.json"),

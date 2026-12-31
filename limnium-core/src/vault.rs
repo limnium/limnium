@@ -1032,6 +1032,50 @@ impl Vault {
         self.unlock_with_identity(&identity)
     }
 
+    /// Whether the vault master key is bound to a hardware key (#204).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `keys/state.json` is malformed.
+    pub fn has_hardware_custody(&self) -> Result<bool> {
+        Ok(crate::vaultkeys::VaultKeyStore::new(&self.dir)
+            .custody_state()?
+            .is_some())
+    }
+
+    /// Unlock the vault master key through the hardware key custodied
+    /// on this device (#204). Plain vaults and software-custody vaults
+    /// are a no-op (software vaults still need `--identity`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault is hardware-bound but the
+    /// hardware key is unavailable or cannot unwrap `vault.key`.
+    pub fn unlock_with_custody(&mut self) -> Result<()> {
+        if !self.has_encryption_keys() {
+            return Ok(());
+        }
+        let store = crate::vaultkeys::VaultKeyStore::new(&self.dir);
+        if store.custody_state()?.is_none() {
+            return Ok(());
+        }
+        let key = store.load_vault_key_with_custody()?;
+        let master = store.unwrap_with_custody()?.master_key;
+        let metadata_key = store.derive_metadata_key_with_custody()?;
+        self.master_key = Some(key);
+        self.hydration.set_seal_key(Some(&master));
+        self.metadata_key = Some(metadata_key);
+        self.metadata_sealed = store.metadata_sealed()?;
+        if self.catalog_locked || self.metadata_sealed {
+            self.catalog = multihost::load_catalog_with_key(&self.dir, self.metadata_key.as_ref())?;
+            self.catalog_locked = false;
+            if !self.multi_host {
+                self.remove_unreferenced_manifests();
+            }
+        }
+        Ok(())
+    }
+
     /// Fail closed when the vault is encrypted but no key is attached.
     pub(crate) fn require_key_for_encrypted(&self, action: &str) -> Result<()> {
         if self.master_key.is_none() && self.has_encryption_keys() {
@@ -6153,8 +6197,9 @@ mod sealed_metadata_tests {
             drop(vault);
         }
 
-        let report = crate::sealmeta::seal_vault_metadata(&vault_dir, &identity, false, 2_000)
-            .expect("seal metadata");
+        let report =
+            crate::sealmeta::seal_vault_metadata(&vault_dir, Some(&identity), false, 2_000)
+                .expect("seal metadata");
         assert_eq!(report.manifests_changed, 1);
         assert!(report.catalog_changed);
         assert!(report.state_changed);
@@ -6326,7 +6371,7 @@ mod sealed_metadata_tests {
         }
         let before = snapshot_dir_bytes(&vault_dir);
 
-        let dry = crate::sealmeta::seal_vault_metadata(&vault_dir, &identity, true, 10)
+        let dry = crate::sealmeta::seal_vault_metadata(&vault_dir, Some(&identity), true, 10)
             .expect("dry seal");
         assert!(dry.dry_run);
         assert_eq!(dry.manifests_changed, 2);
@@ -6335,15 +6380,15 @@ mod sealed_metadata_tests {
         assert!(!dry.sealed_after);
         assert_eq!(snapshot_dir_bytes(&vault_dir), before);
 
-        let sealed =
-            crate::sealmeta::seal_vault_metadata(&vault_dir, &identity, false, 11).expect("seal");
+        let sealed = crate::sealmeta::seal_vault_metadata(&vault_dir, Some(&identity), false, 11)
+            .expect("seal");
         assert_eq!(sealed.manifests_changed, 2);
         assert!(sealed.sealed_after);
         assert!(crate::vaultkeys::vault_metadata_sealed(&vault_dir).expect("state"));
         assert_ne!(snapshot_dir_bytes(&vault_dir), before);
 
         // Resume is a no-op once complete.
-        let again = crate::sealmeta::seal_vault_metadata(&vault_dir, &identity, false, 12)
+        let again = crate::sealmeta::seal_vault_metadata(&vault_dir, Some(&identity), false, 12)
             .expect("resume seal");
         assert_eq!(again.manifests_changed, 0);
         assert_eq!(again.manifests_skipped, 2);
@@ -6352,7 +6397,7 @@ mod sealed_metadata_tests {
 
         let sealed_bytes = snapshot_dir_bytes(&vault_dir);
         let dry_rollback =
-            crate::sealmeta::rollback_vault_metadata(&vault_dir, &identity, true, 13)
+            crate::sealmeta::rollback_vault_metadata(&vault_dir, Some(&identity), true, 13)
                 .expect("dry rollback");
         assert!(dry_rollback.rollback);
         assert_eq!(dry_rollback.manifests_changed, 2);
@@ -6360,8 +6405,9 @@ mod sealed_metadata_tests {
         assert!(dry_rollback.state_changed);
         assert_eq!(snapshot_dir_bytes(&vault_dir), sealed_bytes);
 
-        let rolled = crate::sealmeta::rollback_vault_metadata(&vault_dir, &identity, false, 14)
-            .expect("rollback");
+        let rolled =
+            crate::sealmeta::rollback_vault_metadata(&vault_dir, Some(&identity), false, 14)
+                .expect("rollback");
         assert!(!rolled.sealed_after);
         assert_eq!(rolled.manifests_changed, 2);
         assert!(rolled.catalog_changed);

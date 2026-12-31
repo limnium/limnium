@@ -38,6 +38,7 @@ pub mod http;
 pub mod hydrate;
 mod journal;
 pub mod junk;
+pub mod keycustody;
 pub mod libraries;
 pub mod locator;
 mod lock;

@@ -807,6 +807,7 @@ fn key_state_type_is_still_public() {
         updated_ms: 1,
         metadata_sealed: false,
         per_drop_keys: false,
+        custody: None,
     };
     assert_eq!(state.generation, 1);
     // Accept both bare and prefixed classical keys.

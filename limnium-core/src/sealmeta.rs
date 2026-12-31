@@ -486,7 +486,7 @@ fn relative_file(vault_dir: &std::path::Path, path: &std::path::Path) -> String 
 #[allow(clippy::too_many_lines)]
 pub fn seal_vault_metadata(
     vault_dir: &std::path::Path,
-    identity: &crate::vaultkeys::RecipientIdentity,
+    identity: Option<&crate::vaultkeys::RecipientIdentity>,
     dry_run: bool,
     now_ms: u64,
 ) -> Result<SealMetadataReport> {
@@ -497,7 +497,11 @@ pub fn seal_vault_metadata(
             "vault has no encryption keys; run `limnium key add --recipient` before sealing metadata",
         )
     })?;
-    let key = store.derive_metadata_key(identity)?;
+    let key = store.derive_metadata_key_optional(identity)?.ok_or_else(|| {
+        corrupt(
+            "sealing metadata requires --identity (or $LIMNIUM_IDENTITY) unless the vault is hardware-bound",
+        )
+    })?;
     let mut report = SealMetadataReport {
         sealed_after: state.metadata_sealed,
         sealed_before: state.metadata_sealed,
@@ -582,7 +586,7 @@ pub fn seal_vault_metadata(
 #[allow(clippy::too_many_lines)]
 pub fn rollback_vault_metadata(
     vault_dir: &std::path::Path,
-    identity: &crate::vaultkeys::RecipientIdentity,
+    identity: Option<&crate::vaultkeys::RecipientIdentity>,
     dry_run: bool,
     now_ms: u64,
 ) -> Result<SealMetadataReport> {
@@ -593,7 +597,11 @@ pub fn rollback_vault_metadata(
             "vault has no encryption keys; run `limnium key add --recipient` before unsealing metadata",
         )
     })?;
-    let key = store.derive_metadata_key(identity)?;
+    let key = store.derive_metadata_key_optional(identity)?.ok_or_else(|| {
+        corrupt(
+            "rolling back sealed metadata requires --identity (or $LIMNIUM_IDENTITY) unless the vault is hardware-bound",
+        )
+    })?;
     let mut report = SealMetadataReport {
         sealed_after: state.metadata_sealed,
         sealed_before: state.metadata_sealed,
