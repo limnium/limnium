@@ -1,0 +1,78 @@
+{
+  "api_version": 1,
+  "protocol": "limnium-plugin/1",
+  "manifest": "examples/plugins/echo-transform/limnium-plugin.json",
+  "hello": {
+    "name": "echo-transform",
+    "kind": "transform",
+    "api_version": 1
+  },
+  "cases": [
+    {
+      "name": "transform-uppercase",
+      "method": "limnium.invoke",
+      "params": {
+        "operation": "transform",
+        "context": {
+          "source": "docs",
+          "tag": "one"
+        },
+        "input": {
+          "text": "hello lake"
+        }
+      },
+      "expect": {
+        "output": {
+          "text": "HELLO LAKE",
+          "length": 10,
+          "context_keys": [
+            "source",
+            "tag"
+          ]
+        }
+      }
+    },
+    {
+      "name": "transform-empty",
+      "method": "limnium.invoke",
+      "params": {
+        "operation": "transform",
+        "context": {},
+        "input": {
+          "text": ""
+        }
+      },
+      "expect": {
+        "output": {
+          "text": "",
+          "length": 0,
+          "context_keys": []
+        }
+      }
+    },
+    {
+      "name": "transform-mixed-context",
+      "method": "limnium.invoke",
+      "params": {
+        "operation": "transform",
+        "context": {
+          "zeta": "z",
+          "alpha": "a"
+        },
+        "input": {
+          "text": "Lake 2027"
+        }
+      },
+      "expect": {
+        "output": {
+          "text": "LAKE 2027",
+          "length": 9,
+          "context_keys": [
+            "alpha",
+            "zeta"
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -262,6 +262,8 @@
     "cli.cmd.erase.about": "Cancellazione crittografica di drop in un vault sigillato con chiavi per drop (#201): distruggi le loro buste di chiave per drop e aggiungi un record di cancellazione concatenato con hash (prima piano; esegui con --confirm <plan_id>)",
     "cli.cmd.verify-erasure.about": "Verifica il registro di audit della cancellazione (#201): integrità della catena hash e assenza di buste di chiave per ogni drop registrato",
     "cli.cmd.residency.about": "Politica di residenza e sovranità dei dati: applica, mostra, verifica, report, verifica (#295).",
-    "cli.cmd.dsr.about": "Richieste degli interessati / eDiscovery: cerca, esporta, elimina, verifica negli snapshot con registro di audit (#295)."
+    "cli.cmd.dsr.about": "Richieste degli interessati / eDiscovery: cerca, esporta, elimina, verifica negli snapshot con registro di audit (#295).",
+    "cli.cmd.companion.about": "Compagno mobile: accoppiamento, centro avvisi e approvazioni di azioni in sospeso (#305)",
+    "cli.cmd.plugin.about": "SDK di plugin e hook: convalidare manifest, elencare plugin e invocarli tramite JSON-RPC (#305)"
   }
 }

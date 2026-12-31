@@ -1,0 +1,111 @@
+---
+# Ansible recipe for a headless Limnium server (#305).
+#
+# Usage:
+#   ansible-playbook -i inventory.ini packaging/ansible/limnium.yml \
+#     -e limnium_version=0.1.0
+#
+# Installs the limnium/limniumd binaries from a local build directory
+# (limnium_bin_dir) or a release tarball URL (limnium_tarball_url with
+# limnium_tarball_sha256), creates the vault, installs the systemd unit
+# with a drop-in for the vault path, and enables the daemon. No secrets
+# are templated here: serve tokens live in serve.json or the keychain.
+- name: Install headless Limnium
+  hosts: limnium
+  become: true
+  vars:
+    limnium_user: limnium
+    limnium_group: limnium
+    limnium_vault: /var/lib/limnium/vault
+    limnium_bin_dir: ""
+    limnium_tarball_url: ""
+    limnium_tarball_sha256: ""
+    limnium_enable_serve: false
+    limnium_serve_bind: 127.0.0.1:7878
+    limnium_serve_tls_cert: ""
+    limnium_serve_tls_key: ""
+  tasks:
+    - name: Create limnium system group
+      ansible.builtin.group:
+        name: "{{ limnium_group }}"
+        system: true
+        state: present
+
+    - name: Create limnium system user
+      ansible.builtin.user:
+        name: "{{ limnium_user }}"
+        group: "{{ limnium_group }}"
+        system: true
+        home: /var/lib/limnium
+        create_home: true
+        shell: /usr/sbin/nologin
+
+    - name: Create vault directory
+      ansible.builtin.file:
+        path: "{{ limnium_vault }}"
+        state: directory
+        owner: "{{ limnium_user }}"
+        group: "{{ limnium_group }}"
+        mode: "0750"
+
+    - name: Create temporary download directory
+      ansible.builtin.tempfile:
+        state: directory
+      register: limnium_download
+      when: limnium_bin_dir == ""
+
+    - name: Download release tarball
+      ansible.builtin.get_url:
+        url: "{{ limnium_tarball_url }}"
+        dest: "{{ limnium_download.path }}/limnium.tar.gz"
+        checksum: "sha256:{{ limnium_tarball_sha256 }}"
+        mode: "0644"
+      when: limnium_bin_dir == ""
+
+    - name: Extract release tarball
+      ansible.builtin.unarchive:
+        src: "{{ limnium_download.path }}/limnium.tar.gz"
+        dest: "{{ limnium_download.path }}"
+        remote_src: true
+      when: limnium_bin_dir == ""
+
+    - name: Install limnium and limniumd binaries
+      ansible.builtin.copy:
+        src: "{{ (limnium_bin_dir != '') | ternary(limnium_bin_dir, limnium_download.path) }}/{{ item }}"
+        dest: "/usr/local/bin/{{ item }}"
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - limnium
+        - limniumd
+      notify: Restart limniumd
+
+    - name: Install systemd unit
+      ansible.builtin.template:
+        src: limniumd.service.j2
+        dest: /etc/systemd/system/limniumd.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart limniumd
+
+    - name: Initialize the vault
+      ansible.builtin.command:
+        cmd: "limnium --vault {{ limnium_vault }} init"
+        creates: "{{ limnium_vault }}/catalog.json"
+      become_user: "{{ limnium_user }}"
+
+    - name: Enable and start limniumd
+      ansible.builtin.systemd:
+        name: limniumd
+        enabled: true
+        state: started
+        daemon_reload: true
+
+  handlers:
+    - name: Restart limniumd
+      ansible.builtin.systemd:
+        name: limniumd
+        state: restarted
+        daemon_reload: true

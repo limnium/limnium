@@ -262,6 +262,8 @@
     "cli.cmd.erase.about": "Apagamento criptográfico de drops em um cofre selado com chaves por drop (#201): destrua seus envelopes de chave por drop e anexe um registro de apagamento encadeado por hash (primeiro plano; execute com --confirm <plan_id>)",
     "cli.cmd.verify-erasure.about": "Verifica o log de auditoria de apagamento (#201): integridade da cadeia de hash e ausência do envelope de chave de cada drop registrado",
     "cli.cmd.residency.about": "Política de residência e soberania de dados: aplicar, mostrar, verificar, relatório, verificar (#295).",
-    "cli.cmd.dsr.about": "Pedidos de titulares / eDiscovery: pesquisar, exportar, excluir, verificar em instantâneos com registro de auditoria (#295)."
+    "cli.cmd.dsr.about": "Pedidos de titulares / eDiscovery: pesquisar, exportar, excluir, verificar em instantâneos com registro de auditoria (#295).",
+    "cli.cmd.companion.about": "Aplicativo móvel complementar: pareamento, central de alertas e aprovações de ações pendentes (#305)",
+    "cli.cmd.plugin.about": "SDK de plugins e hooks: validar manifestos, listar plugins e invocar plugins via JSON-RPC (#305)"
   }
 }

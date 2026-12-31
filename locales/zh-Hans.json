@@ -262,6 +262,8 @@
     "cli.cmd.erase.about": "对使用逐 drop 密钥封印的保管库执行密码学擦除（#201）：销毁其逐 drop 密钥封装并追加哈希链擦除记录（先查看计划；使用 --confirm <plan_id> 执行）",
     "cli.cmd.verify-erasure.about": "验证擦除审计日志（#201）：哈希链完整性以及每个已记录 drop 的密钥封装均不存在",
     "cli.cmd.residency.about": "数据驻留与主权策略：应用、查看、检查、报告、验证 (#295)。",
-    "cli.cmd.dsr.about": "数据主体请求 / eDiscovery：跨快照搜索、导出、删除、验证，附审计账本 (#295)。"
+    "cli.cmd.dsr.about": "数据主体请求 / eDiscovery：跨快照搜索、导出、删除、验证，附审计账本 (#295)。",
+    "cli.cmd.companion.about": "移动伴侣：配对、告警中心与待处理操作审批 (#305)",
+    "cli.cmd.plugin.about": "插件/钩子 SDK：校验清单、列出插件并通过 JSON-RPC 调用插件 (#305)"
   }
 }

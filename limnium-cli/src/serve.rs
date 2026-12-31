@@ -24,6 +24,8 @@ pub struct ServeCli<'a> {
     pub webdav: bool,
     /// Enable the read-only browser restore portal at `/ui` (#214).
     pub ui: bool,
+    /// Enable the mobile companion PWA at `/companion` (#305).
+    pub companion: bool,
     /// Bandwidth limit flags (#97); `None` leaves the config value.
     pub upload_bps: Option<u64>,
     pub download_bps: Option<u64>,
@@ -133,6 +135,7 @@ fn print_tls_startup(tls_info: &TlsInfo) {
 /// # Errors
 ///
 /// Returns [`VaultError`] on config, bind, or vault setup failures.
+#[allow(clippy::too_many_lines)]
 pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
     let mut config = match args.config {
         Some(path) => ServeConfig::load_file(path)?,
@@ -147,6 +150,9 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
     }
     if args.ui {
         config.ui = true;
+    }
+    if args.companion {
+        config.companion = true;
     }
     if let Some(cert) = args.tls_cert {
         config.tls_cert = Some(cert.to_path_buf());
@@ -175,7 +181,7 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
         .map(str::to_string)
         .or_else(|| config.bind.clone())
         .unwrap_or_else(|| DEFAULT_BIND.to_string());
-    if config.ui && config.hosts.is_empty() {
+    if (config.ui || config.companion) && config.hosts.is_empty() {
         return Err(VaultError::Corrupt(format!(
             "the browser portal requires client tokens: add hosts to {}/serve.json \
              or pass --token name=token[:quota_bytes]",
@@ -211,6 +217,8 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
                 "webdav": config.webdav,
                 "ui": config.ui,
                 "ui_url": if config.ui { Some(format!("{}/ui", server.url())) } else { None },
+                "companion": config.companion,
+                "companion_url": if config.companion { Some(format!("{}/companion", server.url())) } else { None },
                 "tls": server.is_tls(),
                 "mtls": tls_info.mtls,
                 "tls_info": &tls_info,

@@ -45,21 +45,29 @@ const PARTITION_NAME: &str = "limnium-root";
 const GPT_ENTRY_COUNT: u32 = 128;
 const GPT_ENTRY_SIZE: u32 = 128;
 
-/// VM disk-image container format for `--export` (#207).
+/// VM disk-image container format for `--export` (#207, #305).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VmImageFormat {
     #[default]
     Qcow2,
     Vhdx,
+    /// `VMware` monolithicSparse VMDK (64 KiB grains, redundant grain
+    /// table). The descriptor embeds the target file name, so byte
+    /// determinism holds for identical target basenames.
+    Vmdk,
+    /// Microsoft VHD fixed disk (raw data + 512-byte footer).
+    Vhd,
 }
 
 impl VmImageFormat {
-    /// Parse `qcow2` or `vhdx` (case-insensitive).
+    /// Parse `qcow2`, `vhdx`, `vmdk`, or `vhd` (case-insensitive).
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
             "qcow2" | "qcow" => Some(Self::Qcow2),
             "vhdx" => Some(Self::Vhdx),
+            "vmdk" => Some(Self::Vmdk),
+            "vhd" => Some(Self::Vhd),
             _ => None,
         }
     }
@@ -70,6 +78,8 @@ impl VmImageFormat {
         match self {
             Self::Qcow2 => "qcow2",
             Self::Vhdx => "vhdx",
+            Self::Vmdk => "vmdk",
+            Self::Vhd => "vhd",
         }
     }
 }
@@ -373,6 +383,8 @@ pub fn export_vm_image(
             gpt_storage_guid(&data_write_guid),
             gpt_storage_guid(&page83_guid),
         )?,
+        VmImageFormat::Vmdk => write_vmdk(&mut disk, &partial, to)?,
+        VmImageFormat::Vhd => write_vhd(&mut disk, &partial, &page83_guid)?,
     };
     std::fs::rename(&partial, to)?;
     let sha256 = file_sha256(to)?;
@@ -1101,6 +1113,225 @@ fn vhdx_metadata_region(block_size: u64, virtual_size: u64, page83: &[u8; 16]) -
     region[items + 36..items + 40]
         .copy_from_slice(&u32::try_from(SECTOR).unwrap_or(0).to_le_bytes());
     region
+}
+
+// ---------------------------------------------------------------------------
+// VMware VMDK (monolithicSparse, 64 KiB grains, redundant grain table).
+// ---------------------------------------------------------------------------
+
+const VMDK_GRAIN_SECTORS: u64 = 128;
+const VMDK_GRAIN_BYTES: u64 = VMDK_GRAIN_SECTORS * SECTOR;
+const VMDK_GTES_PER_GT: u64 = 512;
+const VMDK_DESCRIPTOR_SECTORS: u64 = 20;
+
+#[allow(clippy::too_many_lines)]
+fn write_vmdk(disk: &mut VirtualDisk, out_path: &Path, target: &Path) -> Result<u64> {
+    let virtual_size = disk.size;
+    if virtual_size % SECTOR != 0 {
+        return Err(VaultError::InvalidInput(
+            "vmdk virtual disk size must be a multiple of 512 bytes".to_string(),
+        ));
+    }
+    let filename = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            VaultError::InvalidInput("vmdk target has no UTF-8 file name".to_string())
+        })?;
+    if filename.contains('"') || filename.contains('\n') || filename.contains('\r') {
+        return Err(VaultError::InvalidInput(
+            "vmdk file name must not contain quotes or newlines".to_string(),
+        ));
+    }
+    let capacity_sectors = virtual_size / SECTOR;
+    let num_grains = virtual_size.div_ceil(VMDK_GRAIN_BYTES).max(1);
+    let num_gts = num_grains.div_ceil(VMDK_GTES_PER_GT).max(1);
+    let gd_sectors = (num_gts * 4).div_ceil(SECTOR).max(1);
+    let grain_table_sectors = (VMDK_GTES_PER_GT * 4) / SECTOR;
+    let rgd_offset = 1 + VMDK_DESCRIPTOR_SECTORS;
+    let rgt_offset = rgd_offset + gd_sectors;
+    let gd_offset = rgt_offset + num_gts * grain_table_sectors;
+    let gt_offset = gd_offset + gd_sectors;
+    let overhead_end = gt_offset + num_gts * grain_table_sectors;
+    let over_head = overhead_end.div_ceil(VMDK_GRAIN_SECTORS) * VMDK_GRAIN_SECTORS;
+
+    // Pass 1: non-zero grains receive sequential grain slots after overHead.
+    let mut buf = vec![0u8; VMDK_GRAIN_BYTES as usize];
+    let mut nonzero: Vec<(u64, u32)> = Vec::new();
+    for grain in 0..num_grains {
+        let start = grain * VMDK_GRAIN_BYTES;
+        let len = (virtual_size - start).min(VMDK_GRAIN_BYTES) as usize;
+        disk.read_into(start, &mut buf[..len])?;
+        if buf[..len].iter().any(|byte| *byte != 0) {
+            let sector = over_head + (nonzero.len() as u64) * VMDK_GRAIN_SECTORS;
+            let sector = u32::try_from(sector)
+                .map_err(|_| VaultError::InvalidInput("vmdk virtual disk too large".to_string()))?;
+            nonzero.push((grain, sector));
+        }
+    }
+    let mut grain_tables =
+        vec![vec![0u8; (grain_table_sectors * SECTOR) as usize]; num_gts as usize];
+    for (grain, sector) in &nonzero {
+        let table_index = (grain / VMDK_GTES_PER_GT) as usize;
+        let slot = ((grain % VMDK_GTES_PER_GT) * 4) as usize;
+        grain_tables[table_index][slot..slot + 4].copy_from_slice(&sector.to_le_bytes());
+    }
+    let gt_bytes: Vec<u8> = grain_tables.concat();
+    let mut gd = vec![0u8; (gd_sectors * SECTOR) as usize];
+    let mut rgd = vec![0u8; (gd_sectors * SECTOR) as usize];
+    for gt in 0..num_gts {
+        let primary = u32::try_from(gt_offset + gt * grain_table_sectors).map_err(|_| {
+            VaultError::InvalidInput("vmdk grain directory offset overflow".to_string())
+        })?;
+        let redundant = u32::try_from(rgt_offset + gt * grain_table_sectors).map_err(|_| {
+            VaultError::InvalidInput("vmdk grain directory offset overflow".to_string())
+        })?;
+        let slot = (gt * 4) as usize;
+        gd[slot..slot + 4].copy_from_slice(&primary.to_le_bytes());
+        rgd[slot..slot + 4].copy_from_slice(&redundant.to_le_bytes());
+    }
+
+    let mut header = [0u8; 512];
+    header[0..4].copy_from_slice(b"KDMV");
+    header[4..8].copy_from_slice(&1u32.to_le_bytes());
+    header[8..12].copy_from_slice(&3u32.to_le_bytes()); // newline detection + RGD
+    header[12..20].copy_from_slice(&capacity_sectors.to_le_bytes());
+    header[20..28].copy_from_slice(&VMDK_GRAIN_SECTORS.to_le_bytes());
+    header[28..36].copy_from_slice(&1u64.to_le_bytes()); // descriptorOffset
+    header[36..44].copy_from_slice(&VMDK_DESCRIPTOR_SECTORS.to_le_bytes());
+    header[44..48].copy_from_slice(&u32::try_from(VMDK_GTES_PER_GT).unwrap_or(512).to_le_bytes());
+    header[48..56].copy_from_slice(&rgd_offset.to_le_bytes());
+    header[56..64].copy_from_slice(&gd_offset.to_le_bytes());
+    header[64..72].copy_from_slice(&over_head.to_le_bytes());
+    header[72] = 0;
+    header[73] = b'\n';
+    header[74] = b' ';
+    header[75] = b'\r';
+    header[76] = b'\n';
+    header[77..79].copy_from_slice(&0u16.to_le_bytes()); // no compression
+
+    let cylinders = capacity_sectors / (16 * 63);
+    let descriptor = format!(
+        "# Disk DescriptorFile\nversion=1\nCID=fffffffe\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\n\n# Extent description\nRW {capacity_sectors} SPARSE \"{filename}\"\n\n# The Disk Data Base\n#DDB\n\nddb.virtualHWVersion = \"4\"\nddb.geometry.cylinders = \"{cylinders}\"\nddb.geometry.heads = \"16\"\nddb.geometry.sectors = \"63\"\nddb.adapterType = \"ide\"\nddb.toolsVersion = \"2147483647\"\n"
+    );
+    let descriptor_capacity = (VMDK_DESCRIPTOR_SECTORS * SECTOR) as usize;
+    if descriptor.len() > descriptor_capacity {
+        return Err(VaultError::InvalidInput(
+            "vmdk descriptor exceeds 20 sectors".to_string(),
+        ));
+    }
+
+    let file = File::create(out_path)?;
+    let mut out = BufWriter::new(file);
+    out.write_all(&header)?;
+    out.write_all(descriptor.as_bytes())?;
+    write_zeros(&mut out, (descriptor_capacity - descriptor.len()) as u64)?;
+    out.write_all(&rgd)?;
+    out.write_all(&gt_bytes)?;
+    out.write_all(&gd)?;
+    out.write_all(&gt_bytes)?;
+    debug_assert_eq!(gd_offset, gt_offset.saturating_sub(gd_sectors));
+    let written =
+        (1 + VMDK_DESCRIPTOR_SECTORS + gd_sectors * 2 + grain_table_sectors * 2 * num_gts) * SECTOR;
+    debug_assert!(written <= over_head * SECTOR);
+    write_zeros(&mut out, over_head * SECTOR - written)?;
+    for (grain, _) in &nonzero {
+        let start = grain * VMDK_GRAIN_BYTES;
+        let len = (virtual_size - start).min(VMDK_GRAIN_BYTES) as usize;
+        disk.read_into(start, &mut buf[..len])?;
+        out.write_all(&buf[..len])?;
+        if len < VMDK_GRAIN_BYTES as usize {
+            write_zeros(&mut out, (VMDK_GRAIN_BYTES as usize - len) as u64)?;
+        }
+    }
+    out.flush()?;
+    Ok((over_head + nonzero.len() as u64 * VMDK_GRAIN_SECTORS) * SECTOR)
+}
+
+// ---------------------------------------------------------------------------
+// Microsoft VHD (fixed disk: raw data followed by the 512-byte footer).
+// ---------------------------------------------------------------------------
+
+fn vhd_geometry(total_sectors: u64) -> (u16, u8, u8) {
+    const MAX_CHS: u64 = 65535 * 16 * 255;
+    const FIRST_BOUNDARY: u64 = 65535 * 16 * 63;
+    if total_sectors > MAX_CHS {
+        return (65535, 16, 255);
+    }
+    if total_sectors >= FIRST_BOUNDARY {
+        let cylinders = total_sectors / (16 * 255);
+        return (cylinders.min(65535) as u16, 16, 255);
+    }
+    let mut sectors_per_track = 17u64;
+    let mut cylinder_times_heads = total_sectors / sectors_per_track;
+    let mut heads = cylinder_times_heads.div_ceil(1024).clamp(4, 16);
+    if cylinder_times_heads >= heads * 1024 {
+        sectors_per_track = 31;
+        heads = 16;
+        cylinder_times_heads = total_sectors / sectors_per_track;
+    }
+    if cylinder_times_heads >= heads * 1024 {
+        sectors_per_track = 63;
+        heads = 16;
+        cylinder_times_heads = total_sectors / sectors_per_track;
+    }
+    let cylinders = cylinder_times_heads.div_ceil(heads).min(65535);
+    (cylinders as u16, heads as u8, sectors_per_track as u8)
+}
+
+fn vhd_footer(
+    virtual_size: u64,
+    cylinders: u16,
+    heads: u8,
+    sectors_per_track: u8,
+    unique_id: &[u8; 16],
+) -> [u8; 512] {
+    let mut footer = [0u8; 512];
+    footer[0..8].copy_from_slice(b"conectix");
+    footer[8..12].copy_from_slice(&2u32.to_be_bytes()); // features: reserved
+    footer[12..16].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    footer[16..24].copy_from_slice(&u64::MAX.to_be_bytes()); // fixed: no dynamic header
+    footer[24..28].copy_from_slice(&0u32.to_be_bytes()); // deterministic timestamp
+    footer[28..32].copy_from_slice(b"limn");
+    footer[32..36].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    footer[36..40].copy_from_slice(b"Lnux");
+    footer[40..48].copy_from_slice(&virtual_size.to_be_bytes());
+    footer[48..56].copy_from_slice(&virtual_size.to_be_bytes());
+    footer[56..58].copy_from_slice(&cylinders.to_be_bytes());
+    footer[58] = heads;
+    footer[59] = sectors_per_track;
+    footer[60..64].copy_from_slice(&2u32.to_be_bytes()); // fixed disk
+    footer[68..84].copy_from_slice(unique_id);
+    footer[84] = 0; // saved state
+    let sum: u32 = footer
+        .iter()
+        .fold(0u32, |acc, byte| acc.wrapping_add(u32::from(*byte)));
+    footer[64..68].copy_from_slice(&(!sum).to_be_bytes());
+    footer
+}
+
+fn write_vhd(disk: &mut VirtualDisk, out_path: &Path, unique_id: &[u8; 16]) -> Result<u64> {
+    let virtual_size = disk.size;
+    if virtual_size % SECTOR != 0 {
+        return Err(VaultError::InvalidInput(
+            "vhd virtual disk size must be a multiple of 512 bytes".to_string(),
+        ));
+    }
+    let (cylinders, heads, sectors_per_track) = vhd_geometry(virtual_size / SECTOR);
+    let file = File::create(out_path)?;
+    let mut out = BufWriter::new(file);
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut offset = 0u64;
+    while offset < virtual_size {
+        let len = (virtual_size - offset).min(buf.len() as u64) as usize;
+        disk.read_into(offset, &mut buf[..len])?;
+        out.write_all(&buf[..len])?;
+        offset += len as u64;
+    }
+    let footer = vhd_footer(virtual_size, cylinders, heads, sectors_per_track, unique_id);
+    out.write_all(&footer)?;
+    out.flush()?;
+    Ok(virtual_size + 512)
 }
 
 // ---------------------------------------------------------------------------

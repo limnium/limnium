@@ -262,6 +262,8 @@
     "cli.cmd.erase.about": "對使用逐 drop 金鑰封印的保管庫執行密碼學擦除（#201）：銷毀其逐 drop 金鑰封裝並附加雜湊鏈擦除記錄（先檢視計畫；使用 --confirm <plan_id> 執行）",
     "cli.cmd.verify-erasure.about": "驗證擦除稽核日誌（#201）：雜湊鏈完整性以及每個已記錄 drop 的金鑰封裝均不存在",
     "cli.cmd.residency.about": "資料駐留與主權策略：套用、檢視、檢查、報告、驗證 (#295)。",
-    "cli.cmd.dsr.about": "資料主體請求 / eDiscovery：跨快照搜尋、匯出、刪除、驗證，附稽核帳本 (#295)。"
+    "cli.cmd.dsr.about": "資料主體請求 / eDiscovery：跨快照搜尋、匯出、刪除、驗證，附稽核帳本 (#295)。",
+    "cli.cmd.companion.about": "行動伴侶：配對、警示中心與待處理操作審批 (#305)",
+    "cli.cmd.plugin.about": "外掛/鉤子 SDK：驗證清單、列出外掛並透過 JSON-RPC 呼叫外掛 (#305)"
   }
 }

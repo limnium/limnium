@@ -217,9 +217,9 @@ fn vm_export_cli_qcow2_and_vhdx() {
             "restore",
             "1",
             "--export",
-            "vmdk",
+            "bogus",
             "--to",
-            work.join("x.vmdk").to_str().expect("utf8"),
+            work.join("x.bin").to_str().expect("utf8"),
         ],
         &vault,
     );

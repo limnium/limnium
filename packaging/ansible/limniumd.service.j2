@@ -1,0 +1,21 @@
+[Unit]
+Description=Limnium backup daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ limnium_user }}
+Group={{ limnium_group }}
+Environment=LIMNIUM_VAULT={{ limnium_vault }}
+ExecStart=/usr/local/bin/limniumd run
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths={{ limnium_vault }}
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

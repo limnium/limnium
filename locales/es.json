@@ -262,6 +262,8 @@
     "cli.cmd.erase.about": "Borrado criptográfico de drops en una bóveda sellada con claves por drop (#201): destruye sus sobres de clave por drop y añade un registro de borrado encadenado por hash (primero plan; ejecutar con --confirm <plan_id>)",
     "cli.cmd.verify-erasure.about": "Verifica el registro de auditoría de borrado (#201): integridad de la cadena de hash y que cada drop registrado carezca de sobre de clave",
     "cli.cmd.residency.about": "Política de residencia y soberanía de datos: aplicar, mostrar, comprobar, informar, verificar (#295).",
-    "cli.cmd.dsr.about": "Solicitudes de interesados / eDiscovery: buscar, exportar, eliminar, verificar en instantáneas con registro de auditoría (#295)."
+    "cli.cmd.dsr.about": "Solicitudes de interesados / eDiscovery: buscar, exportar, eliminar, verificar en instantáneas con registro de auditoría (#295).",
+    "cli.cmd.companion.about": "Aplicación móvil complementaria: emparejamiento, centro de alertas y aprobaciones de acciones pendientes (#305)",
+    "cli.cmd.plugin.about": "SDK de plugins y hooks: validar manifiestos, listar plugins e invocar plugins por JSON-RPC (#305)"
   }
 }

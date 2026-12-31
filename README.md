@@ -1045,6 +1045,23 @@ the data in your own encrypted vault — no cloud account required. See
 [`docs/icloud.md`](docs/icloud.md) for the scope/privacy model and the
 exceed-iCloud checklist.
 
+### Distribution, restore targets, and developer ecosystem (#305)
+
+Signed-artifact packaging across macOS, Windows (MSI/MSIX/winget/Scoop/
+Chocolatey), Linux (deb/rpm/Flatpak/AppImage), plus Docker, Helm,
+Ansible, appliance-image docs, and owner-gated marketplace steps
+([`docs/distribution.md`](docs/distribution.md),
+[`docs/marketplace.md`](docs/marketplace.md),
+[`docs/appliance.md`](docs/appliance.md)). Mobile companion PWA
+(`limnium serve --companion`,
+[`docs/mobile-companion.md`](docs/mobile-companion.md)). Restore/export
+targets: VMDK, VHD, OCI container image, Kubernetes PVC packages, and
+NBD/iSCSI client scripts
+([`docs/universal-restore.md`](docs/universal-restore.md)). Developer
+ecosystem: Python/JS/Rust SDKs (`sdk/`), plugin/hook SDK and conformance
+vectors ([`docs/plugin-sdk.md`](docs/plugin-sdk.md)), and a deterministic
+CycloneDX SBOM generator (`scripts/generate-sbom.py`).
+
 ### Guarantees
 
 - **Crash-safe by construction.** Slabs and their WAL registration are

@@ -89,6 +89,7 @@ fn scoped_expiring_tokens_enforce_scope_across_http_portal_and_webdav() {
                 write: false,
                 snapshots: vec![1],
                 path_prefix: "docs".to_string(),
+                ..TokenScope::default()
             },
             None,
             now,

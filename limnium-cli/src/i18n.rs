@@ -927,6 +927,8 @@ pub mod keys {
         "completions",
         "man",
         "alerts",
+        "companion",
+        "plugin",
     ];
 
     /// Catalog key for a top-level command description.

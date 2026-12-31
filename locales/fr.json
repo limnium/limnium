@@ -262,6 +262,8 @@
     "cli.cmd.erase.about": "Effacement cryptographique de drops dans un coffre scellé par clés par drop (#201) : détruire leurs enveloppes de clé par drop et ajouter un enregistrement d'effacement chaîné par hachage (d'abord le plan ; exécuter avec --confirm <plan_id>)",
     "cli.cmd.verify-erasure.about": "Vérifie le journal d'audit d'effacement (#201) : intégrité de la chaîne de hachage et absence d'enveloppe de clé pour chaque drop enregistré",
     "cli.cmd.residency.about": "Politique de résidence et de souveraineté des données : appliquer, afficher, vérifier, rapport, vérifier (#295).",
-    "cli.cmd.dsr.about": "Demandes des personnes concernées / eDiscovery : rechercher, exporter, supprimer, vérifier sur les instantanés avec journal d'audit (#295)."
+    "cli.cmd.dsr.about": "Demandes des personnes concernées / eDiscovery : rechercher, exporter, supprimer, vérifier sur les instantanés avec journal d'audit (#295).",
+    "cli.cmd.companion.about": "Application mobile compagnon : appairage, centre d'alertes et approbations d'actions en attente (#305)",
+    "cli.cmd.plugin.about": "SDK de plugins et hooks : valider les manifestes, lister les plugins et les invoquer en JSON-RPC (#305)"
   }
 }
