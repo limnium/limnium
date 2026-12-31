@@ -438,7 +438,7 @@ fn compliance_pack_covers_every_framework_with_honest_gaps() {
             }
             if control["evidence_checks"]
                 .as_array()
-                .is_some_and(|checks| checks.is_empty())
+                .is_some_and(Vec::is_empty)
             {
                 assert!(
                     control["attestation"]
