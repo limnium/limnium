@@ -29,6 +29,7 @@ pub mod drill;
 pub mod dropbox;
 pub mod duplicates;
 pub mod duplicates_monitor;
+pub mod erase;
 pub mod error;
 pub mod exclusions;
 pub mod fidelity;
@@ -54,6 +55,7 @@ pub mod photos;
 pub mod pit;
 pub mod policy;
 pub mod por;
+pub mod por_protocol;
 pub mod profile;
 pub mod provider_route;
 pub mod ratelimit;
@@ -170,6 +172,10 @@ pub use duplicates_monitor::{
     DEFAULT_MONITOR_MAX_FILES, DUPLICATES_MONITOR_FILE, DUPLICATES_MONITOR_STATE_VERSION,
     MIN_MONITOR_INTERVAL_SECS,
 };
+pub use erase::{
+    erase_confirmed, plan_erase, verify_erasure, ErasePlan, EraseReport, ErasureVerification,
+    ERASE_PLAN_VERSION, ERASURE_VERIFY_VERSION,
+};
 pub use error::{Result, VaultError};
 pub use exclusions::{ExcludedCounts, ExclusionRules, StagedTree};
 pub use fidelity::{FidelityLossEntry, FidelityReport};
@@ -233,6 +239,12 @@ pub use policy::{
     PolicyExplanation, PolicyOrigin, PolicyProjection, ResolvedPolicy, TierBytes,
 };
 pub use por::{audit, AuditHistory, AuditParams, AuditReport, CommitmentManifest, RangedLocator};
+pub use por_protocol::{
+    challenge as por_challenge, parse_drop_id, parse_seed, random_seed as random_por_seed,
+    respond as por_respond, sampled as por_sampled, verify as por_verify, PorChallengeOutcome,
+    PorDropResponse, PorResponseSet, PorSampledOutcome, PorVerifyDrop, PorVerifyReport,
+    DEFAULT_FRAMES_PER_DROP, POR_RESPONSE_VERSION,
+};
 pub use provider_route::{
     parse_provider_locator, provider_locator, ProviderConfig, ProviderEndpoint, ProviderFetch,
     ProviderObject, ProviderPlacementReport, ProviderRouter, ProviderTransport, ProviderUsage,
@@ -283,10 +295,10 @@ pub use serve::{HostConfig, ServeConfig, Server, TlsInfo};
 pub use sftp::{SftpAttrs, SftpClient, SftpError, SftpObjectInfo, SftpStatus, SftpTransport};
 pub use smb::{SmbClient, SmbError, SmbObjectInfo, SmbTransport};
 pub use snapshot_fs::{
-    build_slab_source as build_snapshot_slab_source, load_master_key, load_mount_source,
-    parse_snapshot_manifest_seq, resolve_snapshot, validate_mountpoint, FsAttr, FsDirEntry,
-    FsError, FsKind, FsStats, SnapshotChoice, SnapshotFs, SnapshotMountSource, SnapshotSelector,
-    FUSE_ROOT_INO, MAX_READ_BYTES,
+    build_slab_source as build_snapshot_slab_source, load_drop_keyring, load_master_key,
+    load_mount_source, parse_snapshot_manifest_seq, resolve_snapshot, validate_mountpoint, FsAttr,
+    FsDirEntry, FsError, FsKind, FsStats, SnapshotChoice, SnapshotFs, SnapshotMountSource,
+    SnapshotSelector, FUSE_ROOT_INO, MAX_READ_BYTES,
 };
 pub use snapshot_verify::{
     verify_restored_tree, verify_snapshot_from_source, RestoreVerification, VerifyMode,

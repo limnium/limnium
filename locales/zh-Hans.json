@@ -249,6 +249,9 @@
     "cli.cmd.prove.about": "为快照中的文件生成选择性披露证明（#201）：成员资格，或使用 `--predicate size<=N` / `hash-prefix=<hex>` 的谓词证明。",
     "cli.cmd.prove-verify.about": "针对期望的清单根（默认：证明声明的根）验证选择性披露证明文档（#201）。",
     "cli.cmd.storage-anchor.about": "为快照清单根构建兼容 `OpenTimestamps` 的存储锚点证明（#201；与目录 `anchor` 不同）。",
-    "cli.cmd.storage-anchor-verify.about": "针对清单根和可选的 Bitcoin 区块头验证存储锚点证明（JSON 或 `.ots`）（#201）。"
+    "cli.cmd.storage-anchor-verify.about": "针对清单根和可选的 Bitcoin 区块头验证存储锚点证明（JSON 或 `.ots`）（#201）。",
+    "cli.cmd.por.about": "基于 LMSK v2 帧承诺的可检索性证明抽检（#201）：挑战 drop，仅解码被挑战的帧，并对照容器页脚验证而无需解码",
+    "cli.cmd.erase.about": "对使用逐 drop 密钥封印的保管库执行密码学擦除（#201）：销毁其逐 drop 密钥封装并追加哈希链擦除记录（先查看计划；使用 --confirm <plan_id> 执行）",
+    "cli.cmd.verify-erasure.about": "验证擦除审计日志（#201）：哈希链完整性以及每个已记录 drop 的密钥封装均不存在"
   }
 }

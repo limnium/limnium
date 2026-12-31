@@ -9,9 +9,10 @@ what waits on engine work.
 | Selective disclosure: `limnium prove` / `limnium prove-verify` (membership + `size<=N` / `hash-prefix=<hex>` predicates) | **surfaced** (direct CLI, JSON + text) | `limnifs_core::prove` (already serializable) |
 | Storage timestamp anchors: `limnium storage-anchor` / `limnium storage-anchor-verify` (OTS-compatible pending proofs + Bitcoin block-header verification) | **surfaced** (distinct from the catalog `anchor`; JSON + `.ots`) | `limnifs_core::anchor` |
 | Profiles (`--profile max-speed\|balanced\|competitive\|web\|embedded\|max-ratio-fast\|balanced-solid\|max-ratio-seekable\|archive\|max-ratio-blocks\|max-ratio\|max-ratio-ultra\|max-read\|max-write\|max-write-rw\|max-read-rw\|balanced-rw`) | pass-through on `backup`; tier defaults: `balanced` active / `archive` cold (#273) | `limnifs-write` |
-| PoR challenge/respond/verify (`por challenge|respond|verify`) | pending engine serde/JSON contracts | limnifs#591 |
-| `verify --deep --repair` (self-healing EC repair) | **surfaced** (scrub `full`/`sample` route through the engine; JSON `deep` report follows `deep-repair-v1.schema.json`) | `limnifs_core::deep_repair` (0.4.7+) |
-| `erase --drops <ids>` (per-drop key destruction) | pending engine `erase_drops` API | limnifs#593 |
+| PoR challenge/respond/verify (`por challenge\|respond\|verify`) + daemon sampled PoR | **surfaced** over LMSK v2 containers on local `file:` slabs (sealed, LMSK v1, monolithic and remote-only drops are skipped/refused); daemon maintenance records sampled PoR in the coverage ledger and raises `por_failure` | `limnifs_core::por` (0.4.7+) |
+| `verify --deep --repair` (self-healing EC repair) + daemon deep verify | **surfaced** (scrub `full`/`sample` route through the engine; JSON `deep` report follows `deep-repair-v1.schema.json`; maintenance scrub runs read-only deep verify) | `limnifs_core::deep_repair` (0.4.7+) |
+| Per-drop key envelopes (`init --per-drop-keys`, `key per-drop`) | **opt-in** (`per_drop_keys: true` in `keys/state.json`; required for `erase`) | `limnifs-write` `commit_vault_snapshot_with_drop_keys`, `limnifs_core::vault_crypto` |
+| `erase --drops <ids>` / `verify-erasure` (per-drop key destruction) | **surfaced** behind opt-in per-drop key envelopes: deterministic plan + exact `--confirm <plan_id>`, refuses ordinary master-key vaults, legal holds and WORM-locked objects, writes a hash-chained `erasure.log`; local-only | `limnifs_core::erasure::erase_drops` / `verify_erasure_log` |
 | Network-first reads via remote locators in `sync` | **surfaced** (engine `Locator` over Limnium providers + credential-aware engine `S3Locator` with SigV4 for `s3://`, failover, prefetch, disk cache, budgets; JSON + logs + alerts) | `limnifs_core::fetch::Locator`, `S3Locator`, `open_manifest_only_store_with_locator_and_cache` |
 | Signature verification / signing-mldsa | **surfaced behind opt-in** (never default): `limnium backup --ml-dsa` or `vault.toml` `signing.mldsa = true` with an ML-DSA-65 signing key (`key generate-signing --ml-dsa`); Ed25519 manifests still verify; `keys/signers.json` pins both schemes | `signing-mldsa` feature (enabled for the opt-in path) |
 | Post-quantum key envelopes | **surfaced**: `limnium key generate --pq` (hybrid `MLKEM768-X25519` identity), `limnium key add --recipient <hybrid>` (mixed v3 readers), `limnium key rotate --pq` (v2 hybrid `vault.key`, old readers fail with a version error); defaults stay v1 X25519 | `key-wrap-pq` feature (enabled for the opt-in path) |
@@ -59,6 +60,146 @@ verification with a non-zero exit. The engine verifies proof structure
 and header binding; it does not perform proof-of-work validation
 against a chain — treat the Bitcoin header as the trust anchor you
 supplied.
+
+## Proof-of-retrievability (`por challenge|respond|verify`)
+
+`limnium por` exposes the engine's LMSK v2 frame-commitment PoR protocol
+(`limnifs_core::por`; JSON schema `por-v1.schema.json` from limnifs#591).
+All challenge derivation, frame decode, and verification are engine calls;
+Limnium only selects vault drops and loads their local slab copies.
+
+```sh
+# Challenge drops: explicit ids, or a snapshot's drop universe / deterministic sample
+limnium por challenge --sample 4 --frames 8 --seed <64-hex> --out challenge.json --json
+limnium por challenge --drops <64-hex-or-b3-id,...> --frames 8 --out challenge.json
+
+# Holder answers by decoding only the challenged frames
+limnium por respond --challenge challenge.json --out response.json --json
+
+# Verifier checks footer commitments + BLAKE3 only (zero frame decodes)
+limnium por verify --challenge challenge.json --response response.json --json
+```
+
+- `challenge` prints the engine `ChallengeSet` JSON document (`version: 1`,
+  `seed` 64-hex, `drops[{drop_id, frame_count, indices}]`); `--out` writes the
+  same document. `--seed` defaults to a fresh OS CSPRNG 32-byte seed; `--drops`
+  accepts 64-hex or `b3:` text ids; without `--drops` the selected snapshot's
+  drop universe is challenged (default latest), optionally sampled
+  deterministically with `--sample N` (derived from the seed). Drops that are
+  not LMSK v2 or have no local slab copy are skipped.
+- `respond` reads the challenge document (`-` for stdin) and emits Limnium's
+  response document `{version: 1, seed, drops:[{drop_id, frames:[{index,
+  plaintext(hex)}]}]}` (engine `FrameResponse` encoding). Each frame is
+  decoded once via `por::respond`, never the whole drop.
+- `verify` reads challenge + response documents and returns `{ok, seed,
+  drops:[{drop_id, ok, verified, failed_frames, plaintext_bytes}],
+  frames_verified, failed_frames, plaintext_bytes, local_only: true,
+  provider_requests: 0}`. It calls `por::verify_response` (footer table +
+  BLAKE3 only) and exits non-zero on any failed frame, version mismatch,
+  seed mismatch, or missing/extra drop.
+- **Cost honesty:** PoR reads only local `file:` slab copies — no provider
+  request and no retrieval cost (`local_only: true`, `provider_requests: 0`).
+- **Limits (engine contract):** LMSK v2 only (per-drop-sealed, monolithic,
+  LMSK v1 drops are not challengeable); a pass proves possession at challenge
+  time, not retention; the response carries the sampled frame plaintext
+  (bounded by the challenged frames). Remote-only slabs are skipped; explicit
+  `--drops` naming one is refused.
+- **Drop ids for `--drops`:** `limnium prove <seq> <path> --json` reveals the
+  file's slices, whose `drop_id` values (`b3:...`) are accepted by `--drops`.
+
+### Scheduled PoR and deep verify (daemon maintenance window)
+
+The daemon maintenance pass (throttled by the user-activity policy, run on
+the policy cadence) executes two integrity actions:
+
+- **`audit`** (`maintenance.audit_every_days`): the commitment-manifest frame
+  audit (`limnium audit` path, persisted in `audit-history.json`) **and** a
+  deterministic sampled PoR challenge over the latest snapshot's drops
+  (16 drops x 4 frames per cycle; seed derived from the maintenance cycle and
+  recorded in `detail.por.seed`). Challenged drop prefixes fold into the
+  verify-coverage ledger (`coverage.json`); details are exposed in
+  `maintenance.json` / status under `actions.audit.detail.por`. Any failed
+  frame — or a challenge error such as a corrupt frame — raises a
+  `por_failure` alert (and an `audit_anomaly` alert per policy).
+- **`scrub`** (`maintenance.scrub_every_days`): a sampled/full drop scrub.
+  For unencrypted local vaults it routes through the engine
+  `deep_verify_and_repair` orchestrator (read-only: `repair: false` by
+  default) and records `detail.deep: true`, `deep_slabs_total`,
+  `deep_slabs_ok`, and `deep_issues` alongside the verify-coverage ledger
+  update. Failures raise `verify_failure` and `audit_anomaly` alerts.
+
+## Cryptographic erasure (`erase --drops` / `verify-erasure`)
+
+Per-drop key envelopes are **opt-in**: every drop gets its own random
+32-byte key sealed with `seal_drop` and wrapped to the vault's recipients at
+`<vault>/drop-keys/<xx>/<id>.lkey`. Destroying one `.lkey` file makes that
+drop's ciphertext permanently unreadable while every other drop stays
+readable. All key destruction and the hash-chained `<vault>/erasure.log`
+belong to the engine (`limnifs_core::erasure::erase_drops`,
+`verify_erasure_log`); Limnium adds the safe product workflow and JSON.
+
+```sh
+# New vault, or enable on an existing keyed vault
+limnium init --recipient <pub> --per-drop-keys
+limnium key per-drop            # disable with --disable (existing envelopes stay readable)
+
+# 1. Read-only plan (also printed when --confirm is omitted)
+limnium erase --drops <id,...> --json
+# 2. Execute with the exact plan id
+limnium erase --drops <id,...> --confirm <plan_id> --json
+# 3. Verify the log chain and that no recorded envelope remains
+limnium verify-erasure --json
+```
+
+- **Mode:** `keys/state.json` records `per_drop_keys: true`; new snapshots
+  seal each brand-new drop with its own envelope. Existing master-key-sealed
+  snapshots in a mixed vault stay readable (the reader tries the per-drop
+  envelope first, then the vault master key); a drop whose envelope was
+  erased fails closed with "no per-drop key envelope". Per-drop sealing
+  disables LMSK v2 seekable containers for those drops, so they are not
+  PoR-challengeable. `key add` / `key remove` / `rewrap` rewrap every existing
+  `.lkey` envelope to the new recipient set and report
+  `drop_envelopes_rewrapped`; `key recover` (threshold master-key shares)
+  refuses while per-drop envelopes exist because the drop secrets are not
+  derived from the master key. Sealed metadata (#253) still derives its key
+  from the master key and remains independent.
+- **Plan (`--dry-run` or no `--confirm`):** read-only and deterministic. The
+  `plan_id` is SHA-256 over the canonical plan inputs (sorted drops, envelope
+  counts, held snapshots/drops, WORM refusals, unknown drops). The plan
+  reports `eligible`, `per_drop_key_vault`, `envelopes_present`,
+  `envelopes_missing`, `unknown_drops`, `referencing_snapshots`,
+  `held_snapshots`/`held_drops`, `worm_refusals`, `blocked_reasons`, and
+  `warnings`. Unknown ids are recorded as already erased (engine semantics)
+  and flagged in `unknown_drops` / warnings.
+- **Confirmation:** execution requires the exact `plan_id` (`--confirm`);
+  a stale or mismatched token is refused and nothing is written. `--dry-run`
+  and `--confirm` are mutually exclusive. The confirmation is recomputed at
+  execution time, so a plan invalidated by a hold, WORM lock, or another
+  erasure refuses to proceed.
+- **Hold / WORM safety:** the plan blocks (and execution refuses) when any
+  target drop is referenced by a snapshot under legal hold
+  (`daemon.json` `retention.hold`) or by a WORM / Object Lock-locked manifest
+  or slab (`worm-lock.json`). Confirmation cannot override these refusals.
+- **Cost honesty:** key destruction touches only local `.lkey` files:
+  `slab_bytes_freed: 0`, `provider_operations: 0`, `projected_cost_usd: 0.0`,
+  `local_only: true`. Slab ciphertext stays in place and no storage is
+  reclaimed; no provider request is issued.
+- **Threat-model limits:** erasure destroys only this vault's key envelopes.
+  Backups, replicas, remote provider copies, and snapshots of the vault
+  directory can still decrypt; apply erasure (or re-encrypt) to every copy.
+  If a key envelope may have been copied or exposed, treat the data as
+  compromised and rotate/re-encrypt. Paths, sizes, drop ids, and metadata
+  remain readable. Because drops are content-addressed, erasing a drop
+  removes its key for every file and snapshot that shares that drop. The
+  `.lkey` unlink is not a secure-overwrite claim. `verify-erasure` checks
+  only the vault directory it is pointed at (hash chain + absent envelopes).
+- **JSON:** erase execution returns `{version, plan_id, result,
+  audit_records, slab_bytes_freed, provider_operations, projected_cost_usd,
+  local_only, warnings}` where `result` is the engine `EraseDropsReport`
+  (`record` an engine `ErasureRecord`, `erased`, `already_erased`);
+  `verify-erasure` returns `{version, clean, report, log_present,
+  per_drop_key_vault}` with `report` the engine `ErasureAuditReport`
+  (`erasure-v1.schema.json`).
 
 ## Network-first reads (remote locators)
 
@@ -238,6 +379,25 @@ object follows the published `deep-repair-v1.schema.json` contract
   detection, wrong-root failure, `.ots` and JSON anchor round-trips,
   Bitcoin header verification (embedded and `--header`), header conflict
   refusal, and human output.
+- `limnium-cli/tests/verifiable_storage_cli.rs`: real-vault PoR
+  `challenge|respond|verify` JSON + text, explicit `--drops`, tamper
+  detection naming the frame, seed mismatch refusal, unknown-drop/zero-frame
+  refusal; per-drop-key vault `erase` plan/hold refusal/stale-token
+  refusal/confirmation/idempotent re-erase, erased-vs-readable files,
+  `verify-erasure` JSON + text, non-per-drop vault refusal, and
+  `key per-drop` + recipient add/remove envelope rewrapping.
+- `limnium-core/tests/verifiable_storage.rs`: per-drop vault legal-hold and
+  WORM blocks, confirmed erase, envelope destruction with other drops
+  readable after reopen, unknown-id handling, and recipient rotation
+  rewrapping drop envelopes.
+- `limnium-cli/src/maintenance.rs` (`scheduled_por_and_deep_verify_update_coverage_and_alert_on_failure`):
+  scheduled maintenance runs deep verify + sampled PoR, updates
+  `coverage.json`, and raises `por_failure` when frames are corrupted;
+  `limnium-cli/tests/policy_daemon_cli.rs` exercises the daemon's scheduled
+  maintenance window end to end (deep verify + PoR detail + coverage ledger).
+- `limnium-cli/tests/cli.rs` (`audit_cli_ranged_por_audit_and_manifest`,
+  `audit_cli_third_party_auditor_and_markdown`): the existing PoR
+  commitment-manifest audit tests keep passing.
 - `limnium-core/tests/deep_verify.rs`: healthy vault clean; corrupt
   slab detected read-only then repaired byte-identically; unrepairable
   damage reported without touching the slab; deterministic sampled

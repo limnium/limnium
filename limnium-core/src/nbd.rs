@@ -59,7 +59,7 @@ use crate::credentials::SecretString;
 use crate::error::{Result, VaultError};
 use crate::hydrate::HydrationCache;
 use crate::locator::{LocatorRegistry, LocatorSlabSource};
-use crate::snapshot_fs::{load_master_key, resolve_snapshot, SnapshotSelector};
+use crate::snapshot_fs::{load_drop_keyring, load_master_key, resolve_snapshot, SnapshotSelector};
 use crate::tier::RetrievalTier;
 use crate::tombstone::encode_slab_id;
 use crate::vm_export;
@@ -776,6 +776,7 @@ impl SnapshotDiskImage {
         let (blob, root_inode) = crate::vault::parse_manifest(&manifest)?;
         let manifest_digest = Sha256::digest(&manifest);
         let key = load_master_key(vault_dir, options.identity.as_deref())?;
+        let ring = load_drop_keyring(vault_dir, options.identity.as_deref())?;
 
         let index_path = vault_dir.join(INDEX_FILE);
         let index_bytes = std::fs::read(&index_path).map_err(|error| {
@@ -796,6 +797,9 @@ impl SnapshotDiskImage {
             LocatorSlabSource::new(Arc::clone(&index), Arc::clone(&registry), hydration);
         if let Some(key) = key {
             source = source.with_master_key(key);
+        }
+        if let Some(ring) = ring {
+            source = source.with_drop_keyring(ring);
         }
         let source = Arc::new(source);
 

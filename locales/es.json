@@ -249,6 +249,9 @@
     "cli.cmd.prove.about": "Generar una prueba de divulgación selectiva para un archivo de una instantánea (#201): pertenencia o una prueba de predicado con `--predicate size<=N` / `hash-prefix=<hex>`.",
     "cli.cmd.prove-verify.about": "Verificar un documento de prueba de divulgación selectiva (#201) contra una raíz de manifiesto esperada (por defecto: la raíz declarada).",
     "cli.cmd.storage-anchor.about": "Construir una prueba de anclaje de almacenamiento compatible con `OpenTimestamps` para la raíz de manifiesto de una instantánea (#201; distinta del `anchor` de catálogo).",
-    "cli.cmd.storage-anchor-verify.about": "Verificar una prueba de anclaje de almacenamiento (JSON o `.ots`) contra una raíz de manifiesto y un encabezado de bloque Bitcoin opcional (#201)."
+    "cli.cmd.storage-anchor-verify.about": "Verificar una prueba de anclaje de almacenamiento (JSON o `.ots`) contra una raíz de manifiesto y un encabezado de bloque Bitcoin opcional (#201).",
+    "cli.cmd.por.about": "Comprobaciones puntuales de prueba de recuperabilidad sobre compromisos de fotogramas LMSK v2 (#201): desafía drops, decodifica solo los fotogramas desafiados y verifica contra el pie del contenedor sin decodificar",
+    "cli.cmd.erase.about": "Borrado criptográfico de drops en una bóveda sellada con claves por drop (#201): destruye sus sobres de clave por drop y añade un registro de borrado encadenado por hash (primero plan; ejecutar con --confirm <plan_id>)",
+    "cli.cmd.verify-erasure.about": "Verifica el registro de auditoría de borrado (#201): integridad de la cadena de hash y que cada drop registrado carezca de sobre de clave"
   }
 }

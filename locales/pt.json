@@ -249,6 +249,9 @@
     "cli.cmd.prove.about": "Gerar uma prova de divulgação seletiva para um arquivo em um snapshot (#201): associação ou prova de predicado com `--predicate size<=N` / `hash-prefix=<hex>`.",
     "cli.cmd.prove-verify.about": "Verificar um documento de prova de divulgação seletiva (#201) contra uma raiz de manifesto esperada (padrão: a raiz declarada).",
     "cli.cmd.storage-anchor.about": "Construir uma prova de âncora de armazenamento compatível com `OpenTimestamps` para a raiz de manifesto de um snapshot (#201; distinta do `anchor` de catálogo).",
-    "cli.cmd.storage-anchor-verify.about": "Verificar uma prova de âncora de armazenamento (JSON ou `.ots`) contra uma raiz de manifesto e um cabeçalho de bloco Bitcoin opcional (#201)."
+    "cli.cmd.storage-anchor-verify.about": "Verificar uma prova de âncora de armazenamento (JSON ou `.ots`) contra uma raiz de manifesto e um cabeçalho de bloco Bitcoin opcional (#201).",
+    "cli.cmd.por.about": "Verificações pontuais de prova de recuperabilidade sobre compromissos de quadros LMSK v2 (#201): desafie drops, decodifique apenas os quadros desafiados e verifique contra o rodapé do contêiner sem decodificar",
+    "cli.cmd.erase.about": "Apagamento criptográfico de drops em um cofre selado com chaves por drop (#201): destrua seus envelopes de chave por drop e anexe um registro de apagamento encadeado por hash (primeiro plano; execute com --confirm <plan_id>)",
+    "cli.cmd.verify-erasure.about": "Verifica o log de auditoria de apagamento (#201): integridade da cadeia de hash e ausência do envelope de chave de cada drop registrado"
   }
 }

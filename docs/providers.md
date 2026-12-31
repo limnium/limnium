@@ -339,6 +339,22 @@ and record a `remote_read_failure` alert (`details.class`). Sealed
 above the retrieval-tier ceiling are dropped and a slab with no allowed
 locator fails closed with `TierCeiling`.
 
+### Verifiable storage, profiles, and network-first status
+
+What is enabled by default versus opt-in for the engine 0.4 surface on
+provider-backed vaults (canonical table:
+[`verifiable-storage.md`](verifiable-storage.md#enabled-versus-opt-in-status)):
+
+| Capability | Enabled or opt-in | Provider-facing consequence |
+|---|---|---|
+| Network-first reads in `sync` via remote locators | **opt-in**: requires configured providers and remote-only slabs (`provider place`/`provider sync`; local `file:` sidecars win) | reads are ranged through the provider transport, failover ordered, budgeted (`max_fetch_bytes`, `max_total_bytes`), prefetch/cache controlled by `[remote]`; cache hits issue zero provider requests; sealed (encrypted) vaults keep the sealed-aware local source; successful/held replicas stay in the provider usage ledger |
+| Provider replica placement and `provider sync` | **opt-in** per configured provider | uploads priced on `cost.json` / the 2026 table with `--dry-run`; remote locators `provider:<id>/<name>` recorded in the vault index |
+| `verify --deep [--repair]` | **enabled**; maintenance `scrub` runs read-only deep verify in the scheduled window for unencrypted local vaults | local `file:` slabs only; encrypted vaults and remote-only slabs fall back to locator-backed per-drop verification with the tier-aware retrieval cost gate |
+| PoR `por challenge\|respond\|verify` + scheduled sampled PoR | **enabled** (LMSK v2 drops with local `file:` slab copies) | **no provider request** (`local_only: true`, `provider_requests: 0`); remote-only drops are skipped and explicit `--drops` on one is refused. Free with local slabs; not a provider-side proof of possession |
+| Per-drop key envelopes and `erase --drops` / `verify-erasure` | **opt-in** (`init --recipient ... --per-drop-keys` or `key per-drop`) | key destruction touches only local `<vault>/drop-keys/*.lkey` (`provider_operations: 0`, `projected_cost_usd: 0.0`); **provider copies, backups, and replicas still hold the envelope/ciphertext and must be erased or rotated there separately**; `verify-erasure` checks only the local vault directory |
+| `backup --profile` | **enabled**; active default `balanced`, archive/cold default `archive` | affects stored bytes and therefore provider storage/egress cost; see [`retention-tiers.md`](retention-tiers.md) |
+| `signing-mldsa` | **off** (opt-in Cargo feature per owner policy) | none unless the feature is explicitly enabled |
+
 ## Credential references and the OS keychain
 
 Every provider/OAuth/SFTP/SMB/AI/webhook secret is configured as a

@@ -202,6 +202,45 @@ Secrets in process memory are not locked or zeroized by the product.
   fails on an apply-time refusal, e.g. a filesystem that rejects an
   ACL xattr). Metadata is never silently dropped from the vault.
 
+### Verifiable storage: PoR, per-drop keys, and cryptographic erasure (#201)
+
+Engine 0.4 surfaced PoR spot checks, per-drop key envelopes, and
+cryptographic erasure. These are additive, opt-in product paths; the
+default unencrypted and vault-level-encrypted write/read paths are
+unchanged.
+
+| Capability | Status | Trust / threat-model note |
+|---|---|---|
+| PoR `limnium por challenge\|respond\|verify` and scheduled sampled PoR in the daemon maintenance window | **enabled** (LMSK v2 drops with local `file:` slab copies) | spot check of possession at challenge time only; LMSK v1, monolithic, sealed (AEAD), and remote-only drops are skipped; response carries frame plaintext bounded by the challenged frames; local only (`provider_requests: 0`) — not a provider-side proof of possession and not a retention-over-time claim |
+| `verify --deep --repair` and maintenance deep verify | **enabled** | engine `deep_verify_and_repair`; maintenance runs read-only; encrypted vaults and remote-only slabs fall back to locator-backed per-drop verification with the tier retrieval ceiling and cost gate |
+| Per-drop key envelopes | **opt-in** (`init --recipient ... --per-drop-keys`, `key per-drop`) | every drop gets its own random 32-byte secret wrapped to the vault recipients at `<vault>/drop-keys/<xx>/<id>.lkey`; per-drop sealing disables LMSK v2 seekable containers for those drops; existing master-key-sealed drops in a mixed vault remain readable (envelope first, then master key); `key add`/`key remove`/`rewrap` rewrap envelopes; threshold master-key recovery (`key recover`) refuses while envelopes exist because drop secrets are not derived from the master key |
+| `erase --drops <ids>` / `verify-erasure` | **opt-in** (requires per-drop key envelopes) | local key destruction only: plan + exact `--confirm <plan_id>`; legal holds (`retention.hold`) and WORM-locked manifests/slabs block the plan and execution; `slab_bytes_freed: 0`, `provider_operations: 0`; `verify-erasure` checks the hash-chained local `erasure.log` and that no recorded envelope remains in this vault directory |
+| `signing-mldsa` / `key-wrap-pq` | **off** | opt-in Cargo features per owner policy; not enabled in the workspace build |
+
+Threat-model limits of erasure (mirrored from the engine):
+
+- **Key custody is the boundary.** Destroying a `.lkey` file removes the
+  vault's only copy of that drop's secret; backups, replicas, remote
+  provider copies, synced vault directories, or an already-unwrapped
+  keyring can still decrypt. Erasure must be applied to every copy that
+  can still decrypt (provider copies are never touched by `limnium
+  erase`, which makes zero provider requests), and if a key may have been
+  copied or exposed the data is compromised: rotate/re-encrypt rather
+  than relying on erasure.
+- **Metadata stays readable.** Paths, sizes, drop ids, tree structure,
+  and slab records remain visible; only the drop content loses its key.
+  Sealed metadata (#253) remains an independent opt-in keyed from the
+  vault master key.
+- **Content-addressed dedup.** Drops are shared across files and
+  snapshots; erasing one drop's envelope breaks every file/snapshot that
+  references it. The audit record lists the erased drop ids.
+- **No secure-overwrite claim.** `.lkey` files are unlinked; modern
+  filesystems do not guarantee physical overwrite. The slab ciphertext
+  stays in place and no storage is reclaimed.
+- **Single-writer audit log.** `erasure.log` assumes one writer at a
+  time; the engine hash-chains entries, and `verify_erasure_log` checks
+  the chain plus envelope absence.
+
 ## 3. Key management and HPKE envelopes
 
 ### Model

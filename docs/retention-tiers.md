@@ -263,3 +263,15 @@ shuffle+xz item_size 2/8 probe, the unified-omnizip codec fixes
 containers, ML checkpoints, source trees, private S3 buckets) and are
 not exercised by the synthetic corpus; the benchmark numbers above are
 what the harness measured, not extrapolations.
+
+## Enabled-versus-opt-in status (#201)
+
+| Capability | Enabled or opt-in | Notes |
+|---|---|---|
+| Compression profiles (`backup --profile`) | **enabled** | all 17 engine 0.4.11 profiles validated on the CLI; active-tier default `balanced`, archive-tier/cold default `archive`; explicit `--profile` always wins |
+| Deep verify / repair (`verify --deep [--repair]`, maintenance `scrub`) | **enabled** | engine `deep_verify_and_repair`; maintenance runs read-only deep verify for unencrypted local vaults and records `detail.deep` plus `verify_failure` alerts |
+| Sampled PoR challenges (`por`, maintenance `audit`) | **enabled** (LMSK v2, local slabs) | LMSK v2 is set for Limnium vault snapshots; a per-drop-key (opt-in) or vault-encrypted snapshot disables seekable containers, so its drops are not PoR-challengeable |
+| Per-drop key envelopes | **opt-in** | `limnium init --recipient <pub> --per-drop-keys` or `limnium key per-drop`; stored in `keys/state.json`; one `.lkey` per drop; rewrapped by `key add`/`key remove`/`rewrap` |
+| Cryptographic erasure (`erase --drops`, `verify-erasure`) | **opt-in** (requires per-drop envelopes) | plan + exact `--confirm <plan_id>`; legal holds and WORM-locked manifests/slabs block; `slab_bytes_freed: 0` (no storage reclaimed, ciphertext stays) |
+| Network-first remote locator reads (`sync`) | **opt-in** | requires providers / remote-only slabs; see [`providers.md`](providers.md#network-first-reads-through-remote-locators-271) |
+| `signing-mldsa` / `key-wrap-pq` | **off** | opt-in Cargo features per owner policy; not enabled in the workspace build |

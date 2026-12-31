@@ -249,6 +249,9 @@
     "cli.cmd.prove.about": "Générer une preuve de divulgation sélective pour un fichier d’un instantané (#201) : appartenance ou preuve de prédicat avec `--predicate size<=N` / `hash-prefix=<hex>`.",
     "cli.cmd.prove-verify.about": "Vérifier un document de preuve de divulgation sélective (#201) contre une racine de manifeste attendue (par défaut : la racine déclarée).",
     "cli.cmd.storage-anchor.about": "Construire une preuve d’ancrage de stockage compatible `OpenTimestamps` pour la racine de manifeste d’un instantané (#201 ; distincte de l’`anchor` de catalogue).",
-    "cli.cmd.storage-anchor-verify.about": "Vérifier une preuve d’ancrage de stockage (JSON ou `.ots`) contre une racine de manifeste et un en-tête de bloc Bitcoin facultatif (#201)."
+    "cli.cmd.storage-anchor-verify.about": "Vérifier une preuve d’ancrage de stockage (JSON ou `.ots`) contre une racine de manifeste et un en-tête de bloc Bitcoin facultatif (#201).",
+    "cli.cmd.por.about": "Contrôles ponctuels de preuve de récupérabilité sur les engagements de trames LMSK v2 (#201) : défier des drops, ne décoder que les trames défiées et vérifier contre le pied du conteneur sans décoder",
+    "cli.cmd.erase.about": "Effacement cryptographique de drops dans un coffre scellé par clés par drop (#201) : détruire leurs enveloppes de clé par drop et ajouter un enregistrement d'effacement chaîné par hachage (d'abord le plan ; exécuter avec --confirm <plan_id>)",
+    "cli.cmd.verify-erasure.about": "Vérifie le journal d'audit d'effacement (#201) : intégrité de la chaîne de hachage et absence d'enveloppe de clé pour chaque drop enregistré"
   }
 }

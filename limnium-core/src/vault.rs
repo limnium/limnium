@@ -45,7 +45,7 @@ use limnifs_core::slab_store::SlabStore;
 use limnifs_core::vault::{
     SnapshotSlabRegistration, VaultReverseIndex, VaultSlabRecord, VaultStore,
 };
-use limnifs_core::vault_crypto::VaultKey;
+use limnifs_core::vault_crypto::{DropKeyring, VaultKey};
 use limnifs_core::{parse_metadata_blob, verify};
 use limnifs_format::{DropId, SlabId};
 use limnifs_write::{WriteConfig, WriteProgress};
@@ -294,6 +294,7 @@ pub struct VaultStatusReport {
     pub tiers: TierSummary,
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent mode/lock flags
 pub struct Vault {
     dir: PathBuf,
     store: VaultStore,
@@ -314,6 +315,16 @@ pub struct Vault {
     /// enabled; set by [`Vault::unlock_with_identity`] or
     /// [`Vault::set_metadata_key`].
     metadata_key: Option<MetadataKey>,
+    /// Per-drop key ring for drops sealed with per-drop key envelopes
+    /// (#498, #201); `None` until [`Vault::unlock_with_identity`] loads
+    /// it (or when the vault has no `drop-keys/` directory).
+    drop_keyring: Option<DropKeyring>,
+    /// Recipient identity supplied at unlock, kept only to refresh the
+    /// per-drop key ring after a per-drop snapshot writes new envelopes.
+    unlock_identity: Option<crate::vaultkeys::RecipientIdentity>,
+    /// Cached `keys/state.json` `per_drop_keys` mode (#201): new
+    /// snapshots seal each drop with its own key envelope.
+    per_drop_keys: bool,
     /// Cached `keys/state.json` `metadata_sealed` flag (#253).
     metadata_sealed: bool,
     /// True when `catalog.json` is a sealed envelope that has not been
@@ -466,6 +477,19 @@ pub struct RestoreListingReport {
     pub rows: Vec<ListingRow>,
 }
 
+/// Sealing mode for an encrypted snapshot write (#201).
+enum SnapshotSeal {
+    /// Vault-level master key (`commit_vault_snapshot_with_key`).
+    Master(VaultKey),
+    /// Per-drop key envelopes (`commit_vault_snapshot_with_drop_keys`)
+    /// wrapped to the vault's X25519 recipient public keys.
+    PerDrop(Vec<[u8; 32]>),
+    /// Hybrid per-drop key envelopes
+    /// (`commit_vault_snapshot_with_hybrid_drop_keys`) wrapped to the
+    /// vault's `MLKEM768-X25519` recipient public keys.
+    PerDropHybrid(Vec<limnifs_core::key_wrap_pq::HybridPublicKey>),
+}
+
 impl Vault {
     /// Create (or open) the vault at `dir`, taking the exclusive
     /// single-writer lock (`limnium.lock`).
@@ -569,6 +593,9 @@ impl Vault {
             clock: Arc::new(now_ms),
             master_key: None,
             metadata_key: None,
+            drop_keyring: None,
+            unlock_identity: None,
+            per_drop_keys: false,
             metadata_sealed: sealed_state,
             catalog_locked,
         };
@@ -856,6 +883,35 @@ impl Vault {
         self.master_key = key;
     }
 
+    /// The per-drop key ring loaded at unlock, if the vault has
+    /// per-drop key envelopes.
+    #[must_use]
+    pub fn drop_keyring(&self) -> Option<&DropKeyring> {
+        self.drop_keyring.as_ref()
+    }
+
+    /// Whether new snapshots seal drops with per-drop key envelopes
+    /// (`keys/state.json` `per_drop_keys`, #201).
+    #[must_use]
+    pub const fn per_drop_keys(&self) -> bool {
+        self.per_drop_keys
+    }
+
+    /// Reload the per-drop key ring after a per-drop snapshot wrote new
+    /// `.lkey` envelopes (the unlock identity is held for this).
+    fn refresh_drop_keyring(&mut self) -> Result<()> {
+        let Some(identity) = self.unlock_identity.as_ref() else {
+            return Ok(());
+        };
+        let store = crate::vaultkeys::VaultKeyStore::new(&self.dir);
+        self.drop_keyring = if self.per_drop_keys || store.has_drop_key_envelopes()? {
+            Some(store.load_drop_keyring(identity)?)
+        } else {
+            None
+        };
+        Ok(())
+    }
+
     /// Attach the engine vault key (builder form).
     #[must_use]
     pub fn with_master_key(mut self, key: VaultKey) -> Self {
@@ -946,6 +1002,13 @@ impl Vault {
         let master = store.unwrap(identity)?.master_key;
         let metadata_key = store.derive_metadata_key(identity)?;
         self.master_key = Some(key);
+        self.per_drop_keys = store.per_drop_keys()?;
+        self.drop_keyring = if self.per_drop_keys || store.has_drop_key_envelopes()? {
+            Some(store.load_drop_keyring(identity)?)
+        } else {
+            None
+        };
+        self.unlock_identity = Some(identity.clone());
         self.hydration.set_seal_key(Some(&master));
         self.metadata_key = Some(metadata_key);
         self.metadata_sealed = store.metadata_sealed()?;
@@ -999,6 +1062,81 @@ impl Vault {
             }
         }
         Ok(slabs.into_iter().collect())
+    }
+
+    /// Sorted, deduplicated drop ids referenced by snapshot `seq`
+    /// (default: latest). Returns an empty vector when the vault has no
+    /// snapshots.
+    pub fn snapshot_drop_ids(&self, seq: Option<u64>) -> Result<Vec<DropId>> {
+        self.ensure_catalog_unlocked()?;
+        let Some(latest) = self.latest() else {
+            return Ok(Vec::new());
+        };
+        let seq = seq.unwrap_or(latest.seq);
+        let manifest = self.manifest_bytes(seq)?;
+        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let mut drops = crate::restore::drop_universe(&blob, root_inode)?;
+        drops.sort_unstable();
+        drops.dedup();
+        Ok(drops)
+    }
+
+    /// The slab that owns `drop_id` in the vault index, if any.
+    #[must_use]
+    pub fn slab_for_drop(&self, drop_id: &DropId) -> Option<SlabId> {
+        self.store.index.slab_of(drop_id.as_bytes())
+    }
+
+    /// Whether `drop_id` is registered in the vault index (any locator).
+    #[must_use]
+    pub fn has_drop(&self, drop_id: &DropId) -> bool {
+        self.store.index.slab_of(drop_id.as_bytes()).is_some()
+    }
+
+    /// Build an engine `SlabStore` over the local `file:` slab sidecars
+    /// that hold any of `drops`, together with the subset of `drops`
+    /// that has a local slab copy. Drops whose slab is remote-only (or
+    /// unregistered) are omitted so callers can report them as skipped
+    /// rather than failing the whole read.
+    pub(crate) fn local_slab_store_for_drops(
+        &self,
+        drops: &[DropId],
+    ) -> Result<(SlabStore, Vec<DropId>)> {
+        let mut entries: Vec<SlabIndexEntry> = Vec::new();
+        let mut seen: std::collections::BTreeSet<SlabId> = std::collections::BTreeSet::new();
+        let mut local_drops = Vec::new();
+        for drop_id in drops {
+            let Some(slab_id) = self.store.index.slab_of(drop_id.as_bytes()) else {
+                continue;
+            };
+            let Some(record) = self.store.index.slab_record(&slab_id) else {
+                continue;
+            };
+            let Some(locator) = record
+                .locators
+                .iter()
+                .find(|uri| limnifs_core::locator::local_sidecar_name(uri).is_ok())
+            else {
+                continue;
+            };
+            let name = limnifs_core::locator::local_sidecar_name(locator)
+                .map_err(|error| VaultError::Corrupt(format!("slab locator: {error}")))?;
+            if !self.dir.join(name).is_file() {
+                continue;
+            }
+            if seen.insert(slab_id) {
+                entries.push(SlabIndexEntry {
+                    slab_id,
+                    locators: vec![LocatorEntry {
+                        uri: locator.clone(),
+                    }],
+                });
+            }
+            local_drops.push(*drop_id);
+        }
+        let index = SlabIndex { entries };
+        let store = SlabStore::load_mmap_in(&self.dir, &index)?;
+        Ok((store, local_drops))
     }
 
     /// A slab's recorded storage class (`None` = unhinted/hot).
@@ -1160,13 +1298,13 @@ impl Vault {
             }) {
                 return Err(VaultError::Cancelled);
             }
-            if let Some(key) = self.master_key.clone() {
-                let written = self.write_snapshot_encrypted(
+            if let Some(seal) = self.snapshot_seal()? {
+                let written = self.write_snapshot_sealed(
                     write_root,
                     prev_bytes.as_deref(),
                     &config,
-                    &key,
                     opts,
+                    &seal,
                 )?;
                 let _ = on_progress(SnapshotProgress {
                     files_done: files_total,
@@ -1325,8 +1463,8 @@ impl Vault {
         config.capture_extended_metadata = false;
 
         let excluded = crate::exclusions::ExcludedCounts::default();
-        let entry = if let Some(key) = self.master_key.clone() {
-            let written = self.write_snapshot_encrypted(&staged_root, None, &config, &key, opts)?;
+        let entry = if let Some(seal) = self.snapshot_seal()? {
+            let written = self.write_snapshot_sealed(&staged_root, None, &config, opts, &seal)?;
             let catalog_lock = multihost::CatalogLock::acquire(&self.dir)?;
             let entry = self.record_snapshot_locked(
                 &written,
@@ -1849,25 +1987,85 @@ impl Vault {
         Ok(Some(sig_name))
     }
 
+    /// Which sealing mode the next snapshot uses: vault master key
+    /// (default for encrypted vaults) or per-drop key envelopes
+    /// (`keys/state.json` `per_drop_keys`, #498/#201). `None` = the
+    /// vault is unencrypted.
+    fn snapshot_seal(&self) -> Result<Option<SnapshotSeal>> {
+        let Some(key) = self.master_key.clone() else {
+            return Ok(None);
+        };
+        if self.per_drop_keys {
+            let keys = crate::vaultkeys::VaultKeyStore::new(&self.dir).recipient_keys()?;
+            let mut classical = Vec::new();
+            let mut hybrid = Vec::new();
+            for key in keys {
+                match key {
+                    crate::vaultkeys::RecipientKey::X25519(public) => classical.push(public),
+                    crate::vaultkeys::RecipientKey::MlKem768X25519(public) => {
+                        hybrid.push(*public);
+                    }
+                }
+            }
+            if classical.is_empty() && hybrid.is_empty() {
+                return Err(VaultError::Corrupt(
+                    "per-drop key mode requires at least one recipient in vault.key".to_string(),
+                ));
+            }
+            if !classical.is_empty() && !hybrid.is_empty() {
+                return Err(VaultError::InvalidInput(
+                    "per-drop key mode requires uniform recipients: recompute the key                      envelopes to all-X25519 or all-MLKEM768-X25519 recipients"
+                        .to_string(),
+                ));
+            }
+            if hybrid.is_empty() {
+                Ok(Some(SnapshotSeal::PerDrop(classical)))
+            } else {
+                Ok(Some(SnapshotSeal::PerDropHybrid(hybrid)))
+            }
+        } else {
+            Ok(Some(SnapshotSeal::Master(key)))
+        }
+    }
+
     /// Sealed snapshot write path (encrypted vault): the engine seals
-    /// every local drop payload with `key` via
-    /// `commit_vault_snapshot_with_key` (seekable containers disabled
-    /// by the engine for sealed writes) and commits the slab
-    /// registrations itself.
-    fn write_snapshot_encrypted(
+    /// every local drop payload — with `key` via
+    /// `commit_vault_snapshot_with_key`, or with a fresh per-drop key
+    /// wrapped to `recipients` via `commit_vault_snapshot_with_drop_keys`
+    /// — and commits the slab registrations itself. Seekable containers
+    /// are disabled by the engine for sealed writes.
+    fn write_snapshot_sealed(
         &mut self,
         source: &Path,
         prev_bytes: Option<&[u8]>,
         config: &WriteConfig,
-        key: &VaultKey,
         opts: &SnapshotOptions,
+        seal: &SnapshotSeal,
     ) -> Result<SnapshotWrite> {
         let before: std::collections::BTreeSet<SlabId> =
             self.store.index.slab_ids().into_iter().collect();
         let store = &mut self.store;
-        let snapshot = write_with_fresh_pool(|| {
-            limnifs_write::commit_vault_snapshot_with_key(store, source, prev_bytes, config, key)
+        let snapshot = write_with_fresh_pool(|| match seal {
+            SnapshotSeal::Master(key) => limnifs_write::commit_vault_snapshot_with_key(
+                store, source, prev_bytes, config, key,
+            ),
+            SnapshotSeal::PerDrop(recipients) => {
+                limnifs_write::commit_vault_snapshot_with_drop_keys(
+                    store, source, prev_bytes, config, recipients,
+                )
+            }
+            SnapshotSeal::PerDropHybrid(recipients) => {
+                limnifs_write::commit_vault_snapshot_with_hybrid_drop_keys(
+                    store, source, prev_bytes, config, recipients,
+                )
+            }
         })?;
+        if matches!(
+            seal,
+            SnapshotSeal::PerDrop(_) | SnapshotSeal::PerDropHybrid(_)
+        ) {
+            self.refresh_drop_keyring()?;
+        }
         // Apply the product's tier placement to the freshly committed
         // slabs (engine registrations default to unhinted/hot).
         let new_ids: Vec<SlabId> = self
@@ -2707,7 +2905,9 @@ impl Vault {
         let (blob, root_inode) = parse_manifest(&manifest)?;
         let slab_index = self.engine_slab_index();
         let mut slab_store = SlabStore::load_mmap_in(&self.dir, &slab_index)?;
-        if let Some(key) = self.master_key.clone() {
+        if let Some(ring) = self.drop_keyring.clone() {
+            slab_store.set_drop_keyring(ring);
+        } else if let Some(key) = self.master_key.clone() {
             slab_store.set_vault_key(key);
         }
         let hints = self.slab_hints();
@@ -4643,6 +4843,9 @@ impl Vault {
             );
             if let Some(key) = self.master_key.clone() {
                 source = source.with_master_key(key);
+            }
+            if let Some(ring) = self.drop_keyring.clone() {
+                source = source.with_drop_keyring(ring);
             }
             f(&source)
         };

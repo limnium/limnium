@@ -1,7 +1,7 @@
 //! `limnium` — the CLI client. Works standalone (direct vault
 //! access) or as a client of `limniumd` when the daemon is running.
 
-use std::io::{BufRead as _, Write as _};
+use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -896,6 +896,15 @@ enum KeyAction {
         /// 1216-byte hex; repeatable). Required for a classical-only vault.
         #[arg(long = "recipient")]
         recipients: Vec<String>,
+    },
+    /// Toggle per-drop key envelopes for new snapshots (#201): drops
+    /// sealed this way can be cryptographically erased individually
+    /// (`limnium erase --drops <ids>`). Existing envelopes stay readable.
+    PerDrop {
+        /// Stop sealing new snapshots with per-drop envelopes (existing
+        /// `.lkey` envelopes are kept so their drops stay readable).
+        #[arg(long)]
+        disable: bool,
     },
     /// Seal (or roll back) path-confidential metadata (#253): wrap
     /// `snapshots/*.lim` and `catalog.json` in AEAD envelopes keyed
@@ -2036,6 +2045,52 @@ enum IndexAction {
     Clear,
 }
 
+#[derive(Clone, Subcommand)]
+enum PorAction {
+    /// Build an engine `ChallengeSet` over LMSK v2 vault drops (#201).
+    Challenge {
+        /// Challenge exactly these drop ids (64-hex or `b3:...`;
+        /// repeatable or comma-separated).
+        #[arg(long = "drops", value_delimiter = ',')]
+        drops: Vec<String>,
+        /// Snapshot whose drop universe is challenged (default: latest).
+        #[arg(long)]
+        seq: Option<u64>,
+        /// Deterministically sample N drops from the snapshot universe.
+        #[arg(long)]
+        sample: Option<usize>,
+        /// Frames challenged per drop (default 8; at least 1).
+        #[arg(long = "frames", default_value_t = limnium_core::DEFAULT_FRAMES_PER_DROP)]
+        frames: usize,
+        /// Challenge seed as 64 hex characters (default: fresh CSPRNG seed).
+        #[arg(long)]
+        seed: Option<String>,
+        /// Write the challenge document (JSON) here.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Answer a `PoR` challenge: decode only the challenged frames and
+    /// emit the response document (JSON).
+    Respond {
+        /// Challenge document file (`-` reads stdin).
+        #[arg(long)]
+        challenge: PathBuf,
+        /// Write the response document (JSON) here.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify a `PoR` response against its challenge (footer commitments
+    /// and BLAKE3 only, zero frame decodes).
+    Verify {
+        /// Challenge document file (`-` reads stdin).
+        #[arg(long)]
+        challenge: PathBuf,
+        /// Response document file (`-` reads stdin).
+        #[arg(long)]
+        response: PathBuf,
+    },
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
@@ -2045,6 +2100,12 @@ enum Cmd {
         /// (hex; repeatable). Omit for an unencrypted vault.
         #[arg(long = "recipient")]
         recipients: Vec<String>,
+        /// Seal drops with per-drop key envelopes (#201): enables
+        /// `limnium erase --drops <ids>` cryptographic erasure at the
+        /// cost of one tiny `.lkey` envelope per drop. Opt-in; default
+        /// vault-level master-key sealing is unchanged.
+        #[arg(long = "per-drop-keys")]
+        per_drop_keys: bool,
     },
     /// Snapshot a source tree into the vault (incremental; unchanged
     /// files are carried forward without being read).
@@ -2981,6 +3042,31 @@ enum Cmd {
         #[arg(long = "header-file")]
         header_file: Option<PathBuf>,
     },
+    /// Proof-of-retrievability spot checks over LMSK v2 frame
+    /// commitments (#201; engine `limnifs_core::por`): challenge, respond,
+    /// verify.
+    Por {
+        #[command(subcommand)]
+        action: PorAction,
+    },
+    /// Cryptographically erase drops in a per-drop-key sealed vault
+    /// (#201): destroy their key envelopes and append a hash-chained
+    /// erasure record. Prints the plan unless `--confirm <plan_id>`.
+    Erase {
+        /// Drop ids to erase (64-hex or `b3:...`; repeatable or
+        /// comma-separated).
+        #[arg(long = "drops", value_delimiter = ',', required = true)]
+        drops: Vec<String>,
+        /// Print the read-only erase plan (including `plan_id`).
+        #[arg(long)]
+        dry_run: bool,
+        /// Exact `plan_id` from the plan to execute the erasure.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Verify `<vault>/erasure.log` (hash chain + every recorded drop's
+    /// key envelope absent, #201).
+    VerifyErasure,
     /// Signed compliance report: gather retention, integrity, hold, and
     /// RPO evidence, sign it, verify it, and flag drift (#210)
     Compliance {
@@ -3413,6 +3499,10 @@ fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
             && value.get("status").and_then(serde_json::Value::as_str) == Some("conflict"))
         || (cmd_kind == "sync"
             && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "por-verify"
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "verify-erasure"
+            && value.get("clean").and_then(serde_json::Value::as_bool) == Some(false))
 }
 
 fn error_text_for(key: &'static str, args: &[(&str, &str)]) -> String {
@@ -3679,6 +3769,9 @@ fn run_cli() -> ExitCode {
                 | Cmd::ProveVerify { .. }
                 | Cmd::StorageAnchor { .. }
                 | Cmd::StorageAnchorVerify { .. }
+                | Cmd::Por { .. }
+                | Cmd::Erase { .. }
+                | Cmd::VerifyErasure
                 | Cmd::Compliance { .. }
                 | Cmd::Export {
                     action: ExportAction::Init { .. }
@@ -5001,7 +5094,10 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         return result;
     }
     match cmd {
-        Cmd::Init { recipients } => init_vault(vault_dir, &recipients),
+        Cmd::Init {
+            recipients,
+            per_drop_keys,
+        } => init_vault(vault_dir, &recipients, per_drop_keys),
         cmd @ Cmd::Backup { .. } => backup_dispatch(vault_dir, cmd, identity),
         Cmd::Key { action } => key_cmd(vault_dir, action, identity),
         Cmd::Rewrap => rewrap_cmd(vault_dir, identity),
@@ -5357,6 +5453,13 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             header.as_deref(),
             header_file.as_deref(),
         ),
+        Cmd::Por { action } => por_cmd(vault_dir, &action, identity),
+        Cmd::Erase {
+            drops,
+            dry_run,
+            confirm,
+        } => erase_cmd(vault_dir, &drops, dry_run, confirm.as_deref(), identity),
+        Cmd::VerifyErasure => verify_erasure_cmd(vault_dir),
         Cmd::Compliance { action } => compliance_cmd(vault_dir, &action),
         Cmd::Device { action } => device_cmd(vault_dir, identity, &action),
         Cmd::Disk { action } => disk_cmd(vault_dir, identity, &action),
@@ -7772,8 +7875,19 @@ fn ensure_vault_dir(vault_dir: &Path) -> Result<(), limnium_core::VaultError> {
     }
 }
 
-fn init_vault(vault_dir: &Path, recipients: &[String]) -> CmdResult {
-    limnium_cli::setup::init_vault(vault_dir, recipients)
+fn init_vault(vault_dir: &Path, recipients: &[String], per_drop_keys: bool) -> CmdResult {
+    if per_drop_keys && recipients.is_empty() {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "--per-drop-keys requires at least one --recipient (per-drop key envelopes wrap each drop key to the vault's recipients)".to_string(),
+        ));
+    }
+    let mut report = limnium_cli::setup::init_vault(vault_dir, recipients)?;
+    if per_drop_keys {
+        let state =
+            VaultKeyStore::new(vault_dir).set_per_drop_keys(true, limnium_core::now_ms())?;
+        report["per_drop_keys"] = serde_json::Value::Bool(state.per_drop_keys);
+    }
+    Ok(report)
 }
 
 fn generate_identity_cmd(out: Option<PathBuf>, pq: bool) -> CmdResult {
@@ -7903,6 +8017,16 @@ fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdR
             out,
             pq,
         } => key_recover_cmd(vault_dir, share, &share_files, &out, pq),
+        KeyAction::PerDrop { disable } => {
+            ensure_vault_dir(vault_dir)?;
+            let state = VaultKeyStore::new(vault_dir)
+                .set_per_drop_keys(!disable, limnium_core::now_ms())?;
+            Ok(serde_json::json!({
+                "per_drop_keys": state.per_drop_keys,
+                "generation": state.generation,
+                "updated_ms": state.updated_ms,
+            }))
+        }
         KeyAction::Rotate { pq, recipients } => {
             ensure_vault_dir(vault_dir)?;
             let identity = RecipientIdentity::load(require_identity(identity, "key rotate")?)?;
@@ -12814,6 +12938,16 @@ fn print_snapshot_table(value: &serde_json::Value) {
 
 #[allow(clippy::too_many_lines)]
 fn print_key_report(value: &serde_json::Value) {
+    if value.get("recipients").is_none() && value.get("generation").is_some() {
+        if let Some(per_drop) = value["per_drop_keys"].as_bool() {
+            println!(
+                "per-drop key envelopes: {} (generation {})",
+                if per_drop { "enabled" } else { "disabled" },
+                value["generation"],
+            );
+            return;
+        }
+    }
     if let Some(sealed) = value["sealed_after"].as_bool() {
         let mode = if value["rollback"].as_bool().unwrap_or(false) {
             "rollback"
@@ -12879,10 +13013,15 @@ fn print_key_report(value: &serde_json::Value) {
         }
         let recipients = value["recipients"].as_array().map_or(0, Vec::len);
         println!(
-            "vault keys: generation {} · {} · {} · {recipients} recipient(s)",
+            "vault keys: generation {} · {} · {} · {recipients} recipient(s){}",
             value["generation"],
             value["aead"].as_str().unwrap_or("?"),
             value["key_wrap"].as_str().unwrap_or("?"),
+            if value["per_drop_keys"].as_bool() == Some(true) {
+                " · per-drop key envelopes"
+            } else {
+                ""
+            },
         );
         if let Some(list) = value["recipients"].as_array() {
             for entry in list {
@@ -14406,6 +14545,11 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "prove-verify" => print_prove_verify(value),
         "storage-anchor" => print_storage_anchor(value),
         "storage-anchor-verify" => print_storage_anchor_verify(value),
+        "por-challenge" => print_por_challenge(value),
+        "por-respond" => print_por_respond(value),
+        "por-verify" => print_por_verify(value),
+        "erase" => print_erase(value),
+        "verify-erasure" => print_verify_erasure(value),
         "compliance-report" => print_compliance_report(value),
         "compliance-verify" => print_compliance_verify(value),
         "device-inspect" => print_ios_info(value),
@@ -15470,6 +15614,149 @@ fn print_redundancy_audit(audit: &serde_json::Value) {
     }
 }
 
+fn print_por_challenge(value: &serde_json::Value) {
+    let drops = value["drops"].as_array().map_or(0, Vec::len);
+    let frames: usize = value["drops"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|drop| drop["indices"].as_array().map_or(0, Vec::len))
+        .sum();
+    println!(
+        "por challenge: seed {} · {drops} drop(s) · {frames} frame(s) challenged",
+        value["seed"].as_str().unwrap_or("?")
+    );
+    for drop in value["drops"].as_array().into_iter().flatten() {
+        let indices: Vec<String> = drop["indices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|index| index.as_u64().map(|n| n.to_string()))
+            .collect();
+        println!(
+            "  drop {} frames={} indices=[{}]",
+            drop["drop_id"].as_str().unwrap_or("?"),
+            drop["frame_count"],
+            indices.join(", ")
+        );
+    }
+}
+
+fn print_por_respond(value: &serde_json::Value) {
+    let drops = value["drops"].as_array().map_or(0, Vec::len);
+    let frames: usize = value["drops"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|drop| drop["frames"].as_array().map_or(0, Vec::len))
+        .sum();
+    println!(
+        "por respond: seed {} · {drops} drop(s) · {frames} frame(s) answered",
+        value["seed"].as_str().unwrap_or("?")
+    );
+}
+
+fn print_por_verify(value: &serde_json::Value) {
+    let ok = value["ok"].as_bool().unwrap_or(false);
+    let drops = value["drops"].as_array().map_or(0, Vec::len);
+    let verified = value["frames_verified"].as_u64().unwrap_or(0);
+    let failed = value["failed_frames"].as_u64().unwrap_or(0);
+    println!(
+        "por verify: {} — {verified} frame(s) verified, {failed} failed across {drops} drop(s)",
+        if ok { "OK" } else { "FAILED" }
+    );
+    for drop in value["drops"].as_array().into_iter().flatten() {
+        if drop["ok"].as_bool() == Some(false) {
+            println!(
+                "  ! drop {} failed frames {:?}",
+                drop["drop_id"].as_str().unwrap_or("?"),
+                drop["failed_frames"]
+            );
+        }
+    }
+}
+
+fn print_erase(value: &serde_json::Value) {
+    let warnings: Vec<&str> = value["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|warning| warning.as_str())
+        .collect();
+    if value.get("result").is_some() {
+        let erased = value["result"]["erased"].as_array().map_or(0, Vec::len);
+        let already = value["result"]["already_erased"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let record_hash = value["result"]["record"]["hash"].as_str().unwrap_or("?");
+        println!(
+            "erased {erased} drop(s) ({already} already without envelope) · {} audit record(s) · plan {} · record {}",
+            value["audit_records"],
+            value["plan_id"].as_str().unwrap_or("?"),
+            record_hash,
+        );
+        println!(
+            "storage reclaimed: {} · provider requests: {} · local only: {}",
+            value["slab_bytes_freed"], value["provider_operations"], value["local_only"],
+        );
+        for warning in warnings {
+            println!("  note: {warning}");
+        }
+        return;
+    }
+    let drops = value["drops"].as_array().map_or(0, Vec::len);
+    println!(
+        "erase plan {} · {drops} drop(s) · {} envelope(s) present · {} missing",
+        value["plan_id"].as_str().unwrap_or("?"),
+        value["envelopes_present"],
+        value["envelopes_missing"],
+    );
+    let blocked: Vec<&str> = value["blocked_reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|reason| reason.as_str())
+        .collect();
+    for reason in &blocked {
+        println!("  blocked: {reason}");
+    }
+    for warning in warnings {
+        println!("  note: {warning}");
+    }
+    if blocked.is_empty() {
+        println!(
+            "re-run with --confirm {} to destroy the key envelopes",
+            value["plan_id"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+fn print_verify_erasure(value: &serde_json::Value) {
+    let clean = value["clean"].as_bool().unwrap_or(false);
+    println!(
+        "erasure audit: {} · {} record(s) · {} erased drop(s) · {} remaining key envelope(s)",
+        if clean { "clean" } else { "FAILED" },
+        value["report"]["records"],
+        value["report"]["erased_drops"],
+        value["report"]["remaining_key_envelopes"]
+            .as_array()
+            .map_or(0, Vec::len),
+    );
+    for remaining in value["report"]["remaining_key_envelopes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        println!(
+            "  ! key envelope still present: {}",
+            remaining.as_str().unwrap_or("?")
+        );
+    }
+    if value["log_present"].as_bool() == Some(false) {
+        println!("  no erasure.log yet (nothing erased)");
+    }
+}
+
 fn print_audit(value: &serde_json::Value) {
     if let Some(markdown) = value["markdown"].as_str() {
         print!("{markdown}");
@@ -16432,6 +16719,118 @@ fn storage_anchor_verify_cmd(
         header,
     )?;
     to_json(verification)
+}
+
+fn read_cli_input(path: &Path) -> Result<Vec<u8>, limnium_core::VaultError> {
+    if path == Path::new("-") {
+        let mut bytes = Vec::new();
+        std::io::stdin().read_to_end(&mut bytes)?;
+        Ok(bytes)
+    } else {
+        Ok(std::fs::read(path)?)
+    }
+}
+
+fn por_cmd(vault_dir: &Path, action: &PorAction, identity: Option<&Path>) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    match action {
+        PorAction::Challenge {
+            drops,
+            seq,
+            sample,
+            frames,
+            seed,
+            out,
+        } => {
+            let parsed = drops
+                .iter()
+                .map(|text| limnium_core::parse_drop_id(text))
+                .collect::<Result<Vec<_>, _>>()?;
+            let seed = match seed {
+                Some(text) => limnium_core::parse_seed(text)?,
+                None => limnium_core::random_por_seed()?,
+            };
+            let mut vault = Vault::open(vault_dir)?;
+            unlock_vault(&mut vault, identity)?;
+            let explicit = if drops.is_empty() {
+                None
+            } else {
+                Some(parsed.as_slice())
+            };
+            let outcome = limnium_core::por_challenge(
+                &vault,
+                *seq,
+                explicit,
+                sample.map(|count| (limnium_core::por_protocol::sampling_seed(&seed), count)),
+                &seed,
+                *frames,
+            )?;
+            if let Some(path) = out {
+                let text = limnium_core::por_protocol::challenge_json(&outcome.challenge)?;
+                limnium_core::vault::atomic_write(path, text.as_bytes())?;
+            }
+            to_json(outcome.challenge)
+        }
+        PorAction::Respond { challenge, out } => {
+            let bytes = read_cli_input(challenge)?;
+            let challenge = limnium_core::por_protocol::parse_challenge_json(&bytes)?;
+            let mut vault = Vault::open(vault_dir)?;
+            unlock_vault(&mut vault, identity)?;
+            let response = limnium_core::por_respond(&vault, &challenge)?;
+            if let Some(path) = out {
+                let text = limnium_core::por_protocol::response_json(&response)?;
+                limnium_core::vault::atomic_write(path, text.as_bytes())?;
+            }
+            to_json(response)
+        }
+        PorAction::Verify {
+            challenge,
+            response,
+        } => {
+            let challenge_bytes = read_cli_input(challenge)?;
+            let response_bytes = read_cli_input(response)?;
+            let challenge = limnium_core::por_protocol::parse_challenge_json(&challenge_bytes)?;
+            let response = limnium_core::por_protocol::parse_response_json(&response_bytes)?;
+            let mut vault = Vault::open(vault_dir)?;
+            unlock_vault(&mut vault, identity)?;
+            let report = limnium_core::por_verify(&vault, &challenge, &response)?;
+            to_json(report)
+        }
+    }
+}
+
+fn erase_cmd(
+    vault_dir: &Path,
+    drops: &[String],
+    dry_run: bool,
+    confirm: Option<&str>,
+    identity: Option<&Path>,
+) -> CmdResult {
+    if dry_run && confirm.is_some() {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "erase: --dry-run and --confirm are mutually exclusive".to_string(),
+        ));
+    }
+    ensure_vault_dir(vault_dir)?;
+    let parsed = drops
+        .iter()
+        .map(|text| limnium_core::parse_drop_id(text))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut vault = Vault::open(vault_dir)?;
+    unlock_vault(&mut vault, identity)?;
+    let now = limnium_core::now_ms();
+    if let Some(token) = confirm {
+        let report = limnium_core::erase_confirmed(&vault, &parsed, token, now)?;
+        to_json(report)
+    } else {
+        let plan = limnium_core::plan_erase(&vault, &parsed, now)?;
+        to_json(plan)
+    }
+}
+
+fn verify_erasure_cmd(vault_dir: &Path) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    to_json(limnium_core::verify_erasure(vault_dir)?)
 }
 
 fn parse_verify_mode(
@@ -17446,6 +17845,13 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::ProveVerify { .. } => "prove-verify",
         Cmd::StorageAnchor { .. } => "storage-anchor",
         Cmd::StorageAnchorVerify { .. } => "storage-anchor-verify",
+        Cmd::Por { action } => match action {
+            PorAction::Challenge { .. } => "por-challenge",
+            PorAction::Respond { .. } => "por-respond",
+            PorAction::Verify { .. } => "por-verify",
+        },
+        Cmd::Erase { .. } => "erase",
+        Cmd::VerifyErasure => "verify-erasure",
         Cmd::Export { action } => match action {
             ExportAction::Init { .. } => "export-init",
             ExportAction::Run { .. } => "export-run",

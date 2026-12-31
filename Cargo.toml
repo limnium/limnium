@@ -149,8 +149,11 @@ limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 limnifs-core = { version = "0.4.11", features = ["http", "http-tls", "s3-auth", "key-wrap", "key-wrap-pq", "signing", "signing-mldsa"] }
 # `xattr` turns on host extended-attribute capture (macOS com.apple.*
 # resource forks/FinderInfo, user.* xattrs) during snapshot surveys
-# (#19, #23). The crate is MIT/Apache-2.0 and pure Rust.
-limnifs-write = { version = "0.4.11", features = ["xattr"] }
+# (#19, #23). `key-wrap` enables the per-drop key envelope writer
+# (`commit_vault_snapshot_with_drop_keys`, #498/#201) for the opt-in
+# `limnium init --per-drop-keys` mode; limnifs-core already carries
+# `key-wrap` here. The crate is MIT/Apache-2.0 and pure Rust.
+limnifs-write = { version = "0.4.11", features = ["xattr", "key-wrap", "key-wrap-pq"] }
 limnifs-format = "0.4.11"
 clap = { version = "4.5", features = ["derive", "string", "env"] }
 # Shell completion scripts and roff man pages generated from the clap

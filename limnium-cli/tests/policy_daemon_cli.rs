@@ -608,6 +608,14 @@ fn daemon_policy_ipc_and_scheduled_maintenance() {
         let action = find_action(auto_report, name);
         assert!(action["ok"].as_bool().unwrap_or(false), "{name}: {action}");
     }
+    let scrub = find_action(auto_report, "scrub");
+    assert_eq!(scrub["detail"]["deep"], true, "{scrub}");
+    let audit = find_action(auto_report, "audit");
+    assert_eq!(audit["detail"]["por"]["local_only"], true, "{audit}");
+    assert!(
+        vault.join("coverage.json").is_file(),
+        "scheduled scrub/PoR must update the verify-coverage ledger"
+    );
     let health = find_action(auto_report, "health");
     assert_eq!(
         health["skipped_reason"], "no providers configured",

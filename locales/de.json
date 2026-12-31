@@ -249,6 +249,9 @@
     "cli.cmd.prove.about": "Selektive Offenlegungsbeweis für eine Datei in einem Snapshot erzeugen (#201): Mitgliedschaft oder einen Prädikatbeweis mit `--predicate size<=N` / `hash-prefix=<hex>`.",
     "cli.cmd.prove-verify.about": "Ein selektives Offenlegungsbeweis-Dokument (#201) gegen erwarteten Manifest-Root prüfen (Standard: deklarierter Root).",
     "cli.cmd.storage-anchor.about": "Einen `OpenTimestamps`-kompatiblen Storage-Anker-Beweis für einen Snapshot-Manifest-Root erstellen (#201; unabhängig vom Katalog-`anchor`).",
-    "cli.cmd.storage-anchor-verify.about": "Einen Storage-Anker-Beweis (JSON oder `.ots`) gegen Manifest-Root und optionalen Bitcoin-Block-Header prüfen (#201)."
+    "cli.cmd.storage-anchor-verify.about": "Einen Storage-Anker-Beweis (JSON oder `.ots`) gegen Manifest-Root und optionalen Bitcoin-Block-Header prüfen (#201).",
+    "cli.cmd.por.about": "Proof-of-Retrievability-Stichprobenprüfungen über LMSK-v2-Frame-Commitments (#201): Drops herausfordern, nur die geforderten Frames dekodieren und gegen den Container-Footer prüfen, ohne zu dekodieren",
+    "cli.cmd.erase.about": "Drops in einem mit Per-Drop-Schlüsseln versiegelten Vault kryptografisch löschen (#201): ihre Per-Drop-Schlüsselumschläge vernichten und einen hash-verketteten Löschdatensatz anhängen (zuerst Plan; Ausführung mit --confirm <plan_id>)",
+    "cli.cmd.verify-erasure.about": "Das Lösch-Auditprotokoll prüfen (#201): Hash-Ketten-Integrität und dass jeder erfasste Drop keinen Schlüsselumschlag mehr hat"
   }
 }
