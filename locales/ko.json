@@ -179,6 +179,7 @@
     "cli.cmd.key.about": "볼트 암호화 키: 수신자, 봉투, 회전",
     "cli.cmd.rewrap.about": "볼트 마스터 키를 회전합니다: 작은 수신자 봉투만 다시 감쌉니다 (슬래브 바이트는 제외)",
     "cli.cmd.snapshots.about": "스냅샷을 나열합니다",
+    "cli.cmd.source.about": "SaaS 데이터를 볼트 소스로 백업합니다 (#219): Google Workspace(Drive/Gmail/Calendar), Microsoft 365(OneDrive/Outlook), Nextcloud(WebDAV 청크 읽기)",
     "cli.cmd.versions.about": "스냅샷 전반에 걸친 한 경로의 모든 기록된 리비전",
     "cli.cmd.find.about": "스냅샷과 버전을 가로질러 파일 이름, 경로, 메타데이터(및 선택적으로 내용)를 검색합니다 (#113). 별칭: `search`",
     "cli.cmd.index.about": "선택적 영구 로컬 검색 인덱스: `find`와 `versions --history`의 빠른 경로를 구축, 확인 또는 지우기 (#255)",

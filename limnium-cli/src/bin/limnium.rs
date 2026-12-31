@@ -791,6 +791,110 @@ enum ProviderAction {
     },
 }
 
+#[derive(Clone, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum SourceAction {
+    /// Add or replace a `SaaS` backup source in `<vault>/sources.json` (#219):
+    /// Google Workspace (Drive/Gmail/Calendar), Microsoft 365
+    /// (`OneDrive`/Outlook), or Nextcloud (`WebDAV`).
+    Add {
+        /// Source id (`[A-Za-z0-9._-]`; state lives in `<vault>/sources/<id>/`).
+        #[arg(long)]
+        id: String,
+        /// `google-workspace`, `microsoft-365`, or `nextcloud`.
+        #[arg(long)]
+        kind: String,
+        /// Service subset (comma-separated or repeatable): Google
+        /// `drive,gmail,calendar`; Microsoft `onedrive,outlook`; Nextcloud
+        /// `webdav`. Empty = every default service for the kind.
+        #[arg(long, value_delimiter = ',')]
+        services: Vec<String>,
+        /// OAuth token reference (`file:PATH` or
+        /// `keychain:SERVICE/ACCOUNT`), required for Google/Microsoft.
+        #[arg(long = "token-ref")]
+        token_ref: Option<String>,
+        /// OAuth client id stored for refresh-token exchange.
+        #[arg(long = "client-id")]
+        client_id: Option<String>,
+        /// OAuth client-secret reference (`env:VAR`, `file:PATH`, or
+        /// `keychain:SERVICE/ACCOUNT`).
+        #[arg(long = "client-secret-ref")]
+        client_secret_ref: Option<String>,
+        /// OAuth token endpoint override.
+        #[arg(long = "token-url")]
+        token_url: Option<String>,
+        /// Google Drive API base override.
+        #[arg(long = "drive-base")]
+        drive_base: Option<String>,
+        /// Gmail API base override.
+        #[arg(long = "gmail-base")]
+        gmail_base: Option<String>,
+        /// Google Calendar API base override.
+        #[arg(long = "calendar-base")]
+        calendar_base: Option<String>,
+        /// Calendar ids to sync (comma-separated; default `primary`).
+        #[arg(long, value_delimiter = ',')]
+        calendars: Vec<String>,
+        /// Microsoft Graph API base override.
+        #[arg(long = "graph-base")]
+        graph_base: Option<String>,
+        /// Outlook mail folders to sync (comma-separated; default `inbox`).
+        #[arg(long = "mail-folders", value_delimiter = ',')]
+        mail_folders: Vec<String>,
+        /// Nextcloud base URL (`https://cloud.example.com`).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Nextcloud user name.
+        #[arg(long)]
+        username: Option<String>,
+        /// Nextcloud share-scoped app password reference; must be
+        /// `keychain:SERVICE/ACCOUNT`.
+        #[arg(long = "app-password-ref")]
+        app_password_ref: Option<String>,
+        /// Nextcloud remote folder to mirror (default `/`).
+        #[arg(long = "remote-path")]
+        remote_path: Option<String>,
+        /// Nextcloud chunk size for ranged reads in bytes (default 1 MiB).
+        #[arg(long = "chunk-bytes")]
+        chunk_bytes: Option<u64>,
+        /// Attempts per request for retryable failures (default 3).
+        #[arg(long = "max-attempts")]
+        max_attempts: Option<u32>,
+        /// Base retry delay in milliseconds (default 200).
+        #[arg(long = "retry-delay-ms")]
+        retry_delay_ms: Option<u64>,
+        /// Per-request timeout in seconds (default 30).
+        #[arg(long = "timeout-secs")]
+        timeout_secs: Option<u64>,
+        /// Cap for a server `Retry-After` delay in milliseconds (default 60000).
+        #[arg(long = "max-retry-after-ms")]
+        max_retry_after_ms: Option<u64>,
+    },
+    /// List configured `SaaS` backup sources and their state.
+    List,
+    /// Remove a `SaaS` backup source from `<vault>/sources.json`.
+    Remove {
+        /// Source id from sources.json.
+        #[arg(long)]
+        id: String,
+    },
+    /// Sync one (or every configured) `SaaS` backup source into the vault.
+    Sync {
+        /// Source id (default: every configured source).
+        #[arg(long)]
+        id: Option<String>,
+        /// Snapshot tag override (default `source:<id>`).
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Show configured sources and their resumable cursor/tombstone state.
+    Status {
+        /// Source id (default: all configured sources).
+        #[arg(long)]
+        id: Option<String>,
+    },
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum FidelityArg {
     Report,
@@ -2682,6 +2786,11 @@ enum Cmd {
         #[command(subcommand)]
         action: ProviderAction,
     },
+    /// Back up `SaaS` data as vault sources (#219): Google Workspace (Drive/Gmail/Calendar), Microsoft 365 (`OneDrive`/Outlook), and Nextcloud (`WebDAV` with chunked reads)
+    Source {
+        #[command(subcommand)]
+        action: SourceAction,
+    },
     /// Project a vault's monthly cost from stored bytes × price config (#20, #59).
     #[command(alias = "cost")]
     Costs,
@@ -3791,6 +3900,7 @@ fn run_cli() -> ExitCode {
                 | Cmd::Cache { .. }
                 | Cmd::Retention { .. }
                 | Cmd::Providers(_)
+                | Cmd::Source { .. }
                 | Cmd::Serve { .. }
                 | Cmd::Agent { .. }
                 | Cmd::Gc { .. }
@@ -5262,6 +5372,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         command @ Cmd::Verify { .. } => verify_cmd_args(vault_dir, &command, identity),
         Cmd::Providers(args) => providers_cmd(&args),
         Cmd::Provider { action } => provider_cmd(vault_dir, action, json),
+        Cmd::Source { action } => source_cmd(vault_dir, action),
         Cmd::Costs => costs_cmd(vault_dir, identity),
         Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action, identity),
         Cmd::Copy {
@@ -9555,6 +9666,100 @@ fn providers_cmd(args: &ProvidersArgs) -> CmdResult {
 }
 
 #[allow(clippy::too_many_lines)]
+fn source_cmd(vault_dir: &Path, action: SourceAction) -> CmdResult {
+    match action {
+        SourceAction::Add {
+            id,
+            kind,
+            services,
+            token_ref,
+            client_id,
+            client_secret_ref,
+            token_url,
+            drive_base,
+            gmail_base,
+            calendar_base,
+            calendars,
+            graph_base,
+            mail_folders,
+            endpoint,
+            username,
+            app_password_ref,
+            remote_path,
+            chunk_bytes,
+            max_attempts,
+            retry_delay_ms,
+            timeout_secs,
+            max_retry_after_ms,
+        } => {
+            let kind = limnium_core::saas::SourceKind::parse(&kind).ok_or_else(|| {
+                limnium_core::VaultError::InvalidInput(format!(
+                    "unknown source kind `{kind}` (use google-workspace, microsoft-365, or nextcloud)"
+                ))
+            })?;
+            let mut source = limnium_core::saas::SourceEndpoint::new(id, kind);
+            source.services = services;
+            if let Some(value) = token_ref {
+                source.token_ref = value;
+            }
+            if let Some(value) = client_id {
+                source.client_id = value;
+            }
+            source.client_secret_ref = client_secret_ref;
+            source.token_url = token_url;
+            source.drive_base = drive_base;
+            source.gmail_base = gmail_base;
+            source.calendar_base = calendar_base;
+            source.calendars = calendars;
+            source.graph_base = graph_base;
+            source.mail_folders = mail_folders;
+            source.endpoint = endpoint;
+            source.username = username;
+            source.app_password_ref = app_password_ref;
+            source.remote_path = remote_path;
+            if let Some(value) = chunk_bytes {
+                source.chunk_bytes = value;
+            }
+            if let Some(value) = max_attempts {
+                source.max_attempts = value;
+            }
+            if let Some(value) = retry_delay_ms {
+                source.retry_delay_ms = value;
+            }
+            if let Some(value) = timeout_secs {
+                source.timeout_secs = value;
+            }
+            if let Some(value) = max_retry_after_ms {
+                source.max_retry_after_ms = value;
+            }
+            with_vault(vault_dir, |vault| -> CmdResult {
+                let config = limnium_core::saas::add_source_endpoint(vault.dir(), source)?;
+                to_json(config)
+            })
+        }
+        SourceAction::List => with_vault(vault_dir, |vault| -> CmdResult {
+            let config = limnium_core::saas::load_source_config(vault.dir())?;
+            to_json(config)
+        }),
+        SourceAction::Remove { id } => with_vault(vault_dir, |vault| -> CmdResult {
+            let config = limnium_core::saas::remove_source_endpoint(vault.dir(), &id)?;
+            to_json(config)
+        }),
+        SourceAction::Sync { id, tag } => with_vault(vault_dir, |vault| -> CmdResult {
+            let options = limnium_core::saas::SourceSyncOptions { tag };
+            match id {
+                Some(id) => to_json(limnium_core::saas::sync_source(vault, &id, &options)?),
+                None => to_json(limnium_core::saas::sync_all_sources(vault, &options)?),
+            }
+        }),
+        SourceAction::Status { id } => with_vault(vault_dir, |vault| -> CmdResult {
+            let statuses = limnium_core::saas::source_status(vault.dir(), id.as_deref())?;
+            to_json(statuses)
+        }),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResult {
     match action {
         ProviderAction::Add {
@@ -12690,6 +12895,7 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "recovery" => print_recovery(value),
         "target" => print_target(value),
         "setup" => print_setup(value),
+        "source" => print_source(value),
         other => print_report(other, value),
     }
     let _ = std::io::stdout().flush();
@@ -12909,6 +13115,67 @@ fn print_target(value: &serde_json::Value) {
             value["schedule_updated"],
         );
     }
+}
+
+fn print_source(value: &serde_json::Value) {
+    if let Some(sources) = value.get("sources").and_then(serde_json::Value::as_array) {
+        if sources.is_empty() {
+            println!("no SaaS sources configured");
+        }
+        for source in sources {
+            let credential = source["token_ref"]
+                .as_str()
+                .filter(|reference| !reference.is_empty())
+                .or_else(|| source["app_password_ref"].as_str())
+                .unwrap_or("?");
+            println!(
+                "source {} · {} · credential {}",
+                source["id"].as_str().unwrap_or("?"),
+                source["kind"].as_str().unwrap_or("?"),
+                credential,
+            );
+        }
+        return;
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            print_source(item);
+        }
+        return;
+    }
+    if value.get("snapshot").is_some() {
+        println!(
+            "synced source {} ({}) · snapshot #{} · tag {} · {} written · {} unchanged · {} deleted · {} tombstone(s) · {} retries",
+            value["source"].as_str().unwrap_or("?"),
+            value["kind"].as_str().unwrap_or("?"),
+            value["snapshot"]["seq"].as_u64().unwrap_or(0),
+            value["tag"].as_str().unwrap_or("?"),
+            value["files_written"].as_u64().unwrap_or(0),
+            value["files_unchanged"].as_u64().unwrap_or(0),
+            value["files_deleted"].as_u64().unwrap_or(0),
+            value["tombstones_recorded"].as_u64().unwrap_or(0),
+            value["rate_limit_retries"].as_u64().unwrap_or(0),
+        );
+        return;
+    }
+    if value.get("mirror_dir").is_some() {
+        let state = &value["state"];
+        println!(
+            "source {} · {} · mirror {} · {} tombstone(s){}",
+            value["source"]["id"].as_str().unwrap_or("?"),
+            value["source"]["kind"].as_str().unwrap_or("?"),
+            value["mirror_dir"].as_str().unwrap_or("?"),
+            state["tombstones"].as_array().map_or(0, Vec::len),
+            state["last_sync_ms"]
+                .as_u64()
+                .map_or_else(String::new, |ms| format!(" · last sync {ms}"))
+        );
+        return;
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_default()
+    );
 }
 
 fn print_setup(value: &serde_json::Value) {
@@ -17920,6 +18187,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Verify { .. } => "verify",
         Cmd::Providers(_) => "providers",
         Cmd::Provider { .. } => "provider",
+        Cmd::Source { .. } => "source",
         Cmd::Costs => "costs",
         Cmd::Consolidate { .. } => "consolidate",
         Cmd::Copy { .. } => "copy",

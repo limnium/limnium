@@ -70,6 +70,7 @@ pub mod restic;
 pub mod restore;
 pub mod retention;
 pub mod s3;
+pub mod saas;
 pub mod scrub;
 pub mod sealmeta;
 pub mod search;
@@ -216,7 +217,7 @@ pub use notify::{
 };
 pub use oauth::{
     AuthorizedHttp, DeviceAuthorization, LoopbackOptions, OAuthEndpoints, OAuthError,
-    OAuthProviderKind, OAuthRefreshConfig, OAuthToken, TokenManager,
+    OAuthProviderKind, OAuthRefreshConfig, OAuthToken, TokenManager, TokenStore,
 };
 pub use onedrive::{OneDriveClient, OneDriveError, OneDriveObjectInfo, OneDriveTransport};
 pub use organize::{
@@ -275,6 +276,18 @@ pub use retention::{keep_set, path_matches, PathRule, RetentionPolicy};
 pub use s3::{
     RestoreProgress, S3Client, S3CredentialRef, S3Credentials, S3Error, S3ObjectInfo,
     S3ObjectLockConfiguration, S3ObjectRetention, S3RestoreConfig, S3Transport,
+};
+pub use saas::{
+    add_source_endpoint, load_source_config, remove_source_endpoint, save_source_config,
+    source_dir, source_mirror_dir, source_status, sync_all_sources, sync_all_sources_with,
+    sync_source, sync_source_with, GmailMessageMetadata, IcsAttendee, IcsEvent, IcsEventTime,
+    OutlookMetadata, SourceConfig, SourceEndpoint, SourceError, SourceItemState, SourceKind,
+    SourceState, SourceStatus, SourceSyncOptions, SourceSyncReport, SourceTombstone,
+    SourceTombstoneManifest, DEFAULT_CALENDAR_BASE, DEFAULT_CHUNK_BYTES, DEFAULT_DRIVE_BASE,
+    DEFAULT_GMAIL_BASE, DEFAULT_GOOGLE_TOKEN_URL, DEFAULT_GRAPH_BASE, DEFAULT_MAX_RETRY_AFTER_MS,
+    DEFAULT_MICROSOFT_TOKEN_URL, GOOGLE_WORKSPACE_SCOPE, MICROSOFT_365_SCOPE, SOURCES_CONFIG_FILE,
+    SOURCES_DIR, SOURCE_MIRROR_DIR, SOURCE_STATE_FILE, SOURCE_STATE_VERSION, SOURCE_TAG_PREFIX,
+    SOURCE_TOMBSTONE_FILE, SOURCE_TOMBSTONE_VERSION,
 };
 pub use scrub::{
     select_sample, DeepRepairReport, RetrievalVolume, ScrubMode, ScrubOptions, ScrubReport,

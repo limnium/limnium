@@ -878,6 +878,7 @@ pub mod keys {
         "verify",
         "providers",
         "provider",
+        "source",
         "costs",
         "consolidate",
         "copy",

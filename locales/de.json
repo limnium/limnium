@@ -179,6 +179,7 @@
     "cli.cmd.key.about": "Vault-Verschlüsselungsschlüssel: Empfänger, Hüllen, Rotation",
     "cli.cmd.rewrap.about": "Den Vault-Hauptschlüssel rotieren: nur die kleinen Empfängerhüllen neu verpacken (nie Slab-Bytes)",
     "cli.cmd.snapshots.about": "Snapshots auflisten",
+    "cli.cmd.source.about": "SaaS-Daten als Vault-Quellen sichern (#219): Google Workspace (Drive/Gmail/Calendar), Microsoft 365 (OneDrive/Outlook) und Nextcloud (WebDAV mit gestückelten Lesevorgängen)",
     "cli.cmd.versions.about": "Jede erfasste Revision eines Pfads über Snapshots hinweg",
     "cli.cmd.find.about": "Dateinamen, Pfade und Metadaten (und optional Dateiinhalte) über Snapshots und Versionen durchsuchen (#113). Alias: `search`",
     "cli.cmd.index.about": "Optionaler persistenter lokaler Suchindex: erstellen, prüfen oder löschen des Schnellpfads für `find` und `versions --history` (#255)",
