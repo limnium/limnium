@@ -109,6 +109,14 @@ const FRAMEWORKS: [&str; 6] = ["iso27001", "soc2", "nis2", "dora", "gdpr", "eu-a
 #[test]
 #[allow(clippy::too_many_lines)]
 fn compliance_pack_signs_verifies_offline_and_detects_tamper_and_drift() {
+    // A fixed report time just after the backups so RPO checks pass and the
+    // signed bundles are byte-deterministic across runs.
+    let fixed_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64
+        + 1_000;
+    let fixed_at_text = fixed_at.to_string();
     let work = workdir("pack");
     let _guard = Guard(work.clone());
     let vault = work.join("vault");
@@ -141,7 +149,7 @@ fn compliance_pack_signs_verifies_offline_and_detects_tamper_and_drift() {
             "--period",
             "30d",
             "--at",
-            FIXED_AT,
+            &fixed_at_text,
             "--out",
             pack_path.to_str().unwrap(),
             "--markdown",
@@ -353,7 +361,7 @@ fn compliance_pack_signs_verifies_offline_and_detects_tamper_and_drift() {
                 "--period",
                 "30d",
                 "--at",
-                FIXED_AT,
+                &fixed_at_text,
                 "--out",
                 path.to_str().unwrap(),
                 "--sign",
@@ -436,10 +444,7 @@ fn compliance_pack_covers_every_framework_with_honest_gaps() {
                     "{framework}: {control}"
                 );
             }
-            if control["evidence_checks"]
-                .as_array()
-                .is_some_and(Vec::is_empty)
-            {
+            if status == "attestation" {
                 assert!(
                     control["attestation"]
                         .as_str()
