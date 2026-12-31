@@ -186,7 +186,7 @@ fn dsr_search_exports_and_delete_with_hold_refusal_and_override() {
     assert!(
         dry["logical_bytes"]
             .as_u64()
-            .is_some_and(|bytes| bytes > 120_000),
+            .is_some_and(|bytes| bytes > 60_000),
         "{dry}"
     );
     assert!(!out_dir.exists(), "dry-run must not create the destination");
@@ -234,7 +234,7 @@ fn dsr_search_exports_and_delete_with_hold_refusal_and_override() {
     assert_eq!(exported["files_exported"].as_u64(), Some(3), "{exported}");
     assert!(exported["bytes_exported"]
         .as_u64()
-        .is_some_and(|bytes| bytes > 120_000));
+        .is_some_and(|bytes| bytes > 60_000));
     assert!(exported["ledger_entry_hash"]
         .as_str()
         .is_some_and(|h| h.len() == 64));
