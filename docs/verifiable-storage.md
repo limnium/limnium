@@ -8,7 +8,7 @@ what waits on engine work.
 |---|---|---|
 | Selective disclosure: `limnium prove` / `limnium prove-verify` (membership + `size<=N` / `hash-prefix=<hex>` predicates) | **surfaced** (direct CLI, JSON + text) | `limnifs_core::prove` (already serializable) |
 | Storage timestamp anchors: `limnium storage-anchor` / `limnium storage-anchor-verify` (OTS-compatible pending proofs + Bitcoin block-header verification) | **surfaced** (distinct from the catalog `anchor`; JSON + `.ots`) | `limnifs_core::anchor` |
-| Profiles (`--profile max-speed|balanced|max-ratio-fast|max-ratio|competitive|web|archive|embedded|max-ratio-seekable`) | pass-through on `backup`/`sync` | `limnifs-write` |
+| Profiles (`--profile max-speed\|balanced\|competitive\|web\|embedded\|max-ratio-fast\|balanced-solid\|max-ratio-seekable\|archive\|max-ratio-blocks\|max-ratio\|max-ratio-ultra\|max-read\|max-write\|max-write-rw\|max-read-rw\|balanced-rw`) | pass-through on `backup`; tier defaults: `balanced` active / `archive` cold (#273) | `limnifs-write` |
 | PoR challenge/respond/verify (`por challenge|respond|verify`) | pending engine serde/JSON contracts | limnifs#591 |
 | `verify --deep --repair` (self-healing EC repair) | pending engine orchestrator API | limnifs#592 |
 | `erase --drops <ids>` (per-drop key destruction) | pending engine `erase_drops` API | limnifs#593 |

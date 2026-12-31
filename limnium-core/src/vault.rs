@@ -165,13 +165,20 @@ pub(crate) fn decode_hex(text: &str) -> Result<Vec<u8>> {
 pub struct SnapshotOptions {
     pub carry_forward: bool,
     pub capture_extended_metadata: bool,
-    /// `FastCDC` average chunk target in bytes (`None` = engine
-    /// default, 256 KiB). Larger chunks trade dedup granularity for
-    /// snapshot speed; VM images and frequently-edited large files
+    /// `FastCDC` average chunk target in bytes (`None` = the chosen
+    /// profile's chunker: 64 KiB for `balanced`, 128 KiB for
+    /// `archive`/`max-ratio`). Larger chunks trade dedup granularity
+    /// for snapshot speed; VM images and frequently-edited large files
     /// want 64–128 KiB.
     pub avg_chunk_size: Option<u32>,
-    /// Engine compression profile (`max-speed`, `balanced`,
-    /// `max-ratio-fast`, `max-ratio`, `competitive`; `None` = engine default).
+    /// Engine compression profile (see [`crate::profile::PROFILES`]:
+    /// `max-speed`, `balanced`, `competitive`, `web`, `embedded`,
+    /// `max-ratio-fast`, `balanced-solid`, `max-ratio-seekable`,
+    /// `archive`, `max-ratio-blocks`, `max-ratio`, `max-ratio-ultra`,
+    /// `max-read`, `max-write`, `max-write-rw`, `max-read-rw`,
+    /// `balanced-rw`). `None` picks the tier default (#273): `balanced`
+    /// for active-tier snapshots, `archive` for archive-tier (cold)
+    /// snapshots (see [`crate::profile::default_for_snapshot`]).
     pub profile: Option<String>,
     /// Advisory storage class for the snapshot's slabs (engine
     /// `slab_hints` constants: 0 hot, 1 warm, 2 cold; `None` =
@@ -1090,7 +1097,7 @@ impl Vault {
         let session_record = session.record().clone();
         let result = (|| -> Result<SnapshotEntry> {
             let prev_bytes = self.previous_manifest(&source_key)?;
-            let mut config = snapshot_config(opts)?;
+            let mut config = snapshot_config(opts, &self.tier)?;
             let inline_threshold = u64::from(config.defaults.inline_threshold);
             // Source exclusions (#157): mirror the included subset of the
             // source into a staging tree the engine writer can walk. With
@@ -1286,7 +1293,7 @@ impl Vault {
         crate::device::normalize_staged_file(&staged_image)?;
         drop(block);
 
-        let mut config = snapshot_config(opts)?;
+        let mut config = snapshot_config(opts, &self.tier)?;
         // Device snapshots dedupe by content-defined chunks against the
         // vault registry; the freshly created staging inode's stat data
         // (ctime) must never trigger the directory carry-forward
@@ -1545,12 +1552,14 @@ impl Vault {
         let owned = std::mem::take(&mut self.store.index);
         let shared = Arc::new(owned);
         let registry: Arc<dyn limnifs_core::drop_registry::DropRegistry> = Arc::clone(&shared) as _;
-        let write_result = limnifs_write::write_against_registry(
-            source,
-            registry,
-            prev_bytes.map(|bytes| (bytes, anchor.as_path())),
-            config,
-        );
+        let write_result = write_with_fresh_pool(|| {
+            limnifs_write::write_against_registry(
+                source,
+                registry,
+                prev_bytes.map(|bytes| (bytes, anchor.as_path())),
+                config,
+            )
+        });
         self.store.index = Arc::try_unwrap(shared).map_err(|_| {
             VaultError::Corrupt(
                 "internal: snapshot registry clones leaked the vault index".to_string(),
@@ -1832,13 +1841,10 @@ impl Vault {
     ) -> Result<SnapshotWrite> {
         let before: std::collections::BTreeSet<SlabId> =
             self.store.index.slab_ids().into_iter().collect();
-        let snapshot = limnifs_write::commit_vault_snapshot_with_key(
-            &mut self.store,
-            source,
-            prev_bytes,
-            config,
-            key,
-        )?;
+        let store = &mut self.store;
+        let snapshot = write_with_fresh_pool(|| {
+            limnifs_write::commit_vault_snapshot_with_key(store, source, prev_bytes, config, key)
+        })?;
         // Apply the product's tier placement to the freshly committed
         // slabs (engine registrations default to unhinted/hot).
         let new_ids: Vec<SlabId> = self
@@ -4807,13 +4813,39 @@ pub(crate) fn write_staged(staging_dir: &Path, final_path: &Path, bytes: &[u8]) 
     Ok(())
 }
 
-/// Build the engine write config from snapshot options.
-fn snapshot_config(opts: &SnapshotOptions) -> Result<WriteConfig> {
-    let mut config = match opts.profile.as_deref() {
-        Some(name) => WriteConfig::from_profile(name)
-            .ok_or_else(|| VaultError::Corrupt(format!("unknown profile: {name}")))?,
-        None => WriteConfig::default_v0_1(),
-    };
+/// Build the engine write config from snapshot options and the vault's
+/// tier policy.
+///
+/// An explicit `profile` always wins. Without one, the snapshot takes
+/// the tier default (#273): `balanced` on the active tier, `archive`
+/// (the engine's ratio-tier preset with bounded 4 MiB decode frames)
+/// for archive-tier / cold snapshots.
+/// Run an engine writer call in a fresh Rayon thread pool.
+///
+/// The engine writer keeps a thread-local compressed-chunk cache keyed
+/// by drop id alone (limnifs#646). Reusing Rayon's global workers
+/// across snapshots would let a later snapshot with a different
+/// profile or tunables hit an earlier write's cached bytes. A fresh
+/// pool per write gives every snapshot empty worker caches, keeping
+/// the image bytes a pure function of (source, profile, registry).
+fn write_with_fresh_pool<T: Send>(op: impl FnOnce() -> T + Send) -> T {
+    match rayon::ThreadPoolBuilder::new().build() {
+        Ok(pool) => pool.install(op),
+        Err(_) => op(),
+    }
+}
+
+fn snapshot_config(opts: &SnapshotOptions, tier: &TierConfig) -> Result<WriteConfig> {
+    let name = opts
+        .profile
+        .as_deref()
+        .unwrap_or_else(|| crate::profile::default_for_snapshot(opts.slab_storage_class, tier));
+    let mut config = WriteConfig::from_profile(name).ok_or_else(|| {
+        VaultError::InvalidInput(format!(
+            "unknown profile `{name}` (supported: {})",
+            crate::profile::supported_list()
+        ))
+    })?;
     // LMSK v2 frame commitments are opt-in in limnifs-write 0.4 (#457):
     // the built-in profiles emit LMSK v1; vault snapshots stay v2 so
     // PoR-lite frame audits have per-frame commitments (the same choice

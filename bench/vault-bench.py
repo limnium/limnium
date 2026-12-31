@@ -45,6 +45,17 @@ MUTATE_MODIFY_BYTES = int(os.environ.get("BENCH_MUTATE_MODIFY_BYTES", "4096"))
 MUTATE_APPEND_BYTES = int(os.environ.get("BENCH_MUTATE_APPEND_BYTES", str(64 * 1024)))
 MUTATE_NEW_BYTES = int(os.environ.get("BENCH_MUTATE_NEW_BYTES", str(64 * 1024)))
 REPORT_NAME = os.environ.get("BENCH_REPORT_NAME", "bench_limnium.md")
+# Profile comparison corpus (#273): <profile> comparison rows measure the
+# same deterministic corpus under the active-tier default (`balanced`) and
+# the archive-tier default (`archive`), recording image size, incremental
+# update-transfer bytes, create and restore time.
+PROFILE_COMPARE_MB = int(os.environ.get("BENCH_PROFILE_CORPUS_MB", "16"))
+PROFILE_COMPARE_ROUNDS = int(os.environ.get("BENCH_PROFILE_INCR_ROUNDS", "2"))
+PROFILE_COMPARE_NAMES = [
+    name.strip()
+    for name in os.environ.get("BENCH_PROFILE_NAMES", "balanced,archive").split(",")
+    if name.strip()
+]
 
 limnium = shutil.which("limnium") or os.path.join(
     os.getcwd(), "target", "release", "limnium"
@@ -153,14 +164,15 @@ def engine_version():
 # ---------------------------------------------------------------------------
 
 
-def seed_corpus(src):
+def seed_corpus(src, corpus_mb=None):
     """Deterministic mixed corpus: compressible text + incompressible noise."""
+    corpus_mb = CORPUS_MB if corpus_mb is None else corpus_mb
     rng = random.Random(12345)
     text_unit = (b"the quick brown fox jumps over the lazy dog. " * 24_000)[:MB]
     os.makedirs(src, exist_ok=True)
     written = 0
     files = 0
-    while written < CORPUS_MB * MB:
+    while written < corpus_mb * MB:
         for name, blob in (("text", text_unit), ("noise", rng.randbytes(MB))):
             with open(os.path.join(src, f"{name}{files:03d}.bin"), "wb") as f:
                 f.write(blob)
@@ -461,6 +473,118 @@ def bench_limnium(work, base_src, bench):
         f"limnium status after prune: {status.get('snapshots')} snapshots, "
         f"{status.get('slabs')} slabs, {status.get('slab_bytes')} slab bytes"
     )
+
+
+# ---------------------------------------------------------------------------
+# Compression profile comparison (#273)
+# ---------------------------------------------------------------------------
+
+
+def bench_limnium_profiles(work, bench):
+    """Measure the active-tier default (`balanced`) against the
+    archive-tier default (`archive`) on one dedicated snapshot corpus:
+    cold image size, incremental update-transfer bytes, create and
+    restore time (#273).
+
+    Rows use tool names `limnium[<profile>]` so the regression gate —
+    which filters `tool == "limnium"` and the default-profile phase
+    names — never mixes profile-comparison rows into the baseline
+    phases.
+    """
+    if not os.path.exists(limnium):
+        return
+    for name in PROFILE_COMPARE_NAMES:
+        tool = f"limnium[{name}]"
+        try:
+            base = os.path.join(work, f"profile-{name}-base")
+            seed_corpus(base, PROFILE_COMPARE_MB)
+            src = os.path.join(work, f"profile-{name}-src")
+            shutil.copytree(base, src)
+            vault = os.path.join(work, f"profile-{name}-vault")
+            env = {**os.environ, "LIMNIUM_VAULT": vault}
+            base_files = base_file_list(src)
+            run_checked([limnium, "init"], env=env)
+            before = dir_bytes(vault)
+            cold = run_checked(
+                [
+                    limnium,
+                    "backup",
+                    src,
+                    "--tag",
+                    "cold",
+                    "--profile",
+                    name,
+                    "--json",
+                ],
+                env=env,
+            )
+            after = dir_bytes(vault)
+            bench.add(
+                tool,
+                "backup (cold)",
+                cold.wall_s,
+                cold.cpu_s,
+                after - before,
+                after,
+                notes=(
+                    f"profile {name}: cold image on the {PROFILE_COMPARE_MB} MiB "
+                    "profile-compare corpus"
+                ),
+            )
+            for i in range(1, PROFILE_COMPARE_ROUNDS + 1):
+                apply_mutation(src, i, base_files)
+                before = dir_bytes(vault)
+                out = run_checked(
+                    [
+                        limnium,
+                        "backup",
+                        src,
+                        "--tag",
+                        f"incr{i}",
+                        "--profile",
+                        name,
+                        "--json",
+                    ],
+                    env=env,
+                )
+                after = dir_bytes(vault)
+                bench.add(
+                    tool,
+                    f"backup (incr{i})",
+                    out.wall_s,
+                    out.cpu_s,
+                    after - before,
+                    after,
+                    notes=f"profile {name}: incremental update transfer",
+                )
+            dest = os.path.join(work, f"profile-{name}-restored")
+            rest = run_checked(
+                [
+                    limnium,
+                    "restore",
+                    str(PROFILE_COMPARE_ROUNDS + 1),
+                    "--to",
+                    dest,
+                    "--json",
+                ],
+                env=env,
+            )
+            rj = json.loads(rest.stdout)
+            bench.add(
+                tool,
+                "restore (latest)",
+                rest.wall_s,
+                rest.cpu_s,
+                0,
+                dir_bytes(vault),
+                notes=(
+                    f"profile {name}: {rj.get('files', 0)} file(s), "
+                    f"{rj.get('bytes', 0)} B"
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - record failure honestly
+            bench.add(tool, "failed", notes=str(exc)[:240], measured=False, skipped=True)
+            bench.skipped.append(f"{tool}: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -1094,6 +1218,24 @@ def acceptance_answers(bench, amp):
     return answers
 
 
+def _profile_summary(bench, name):
+    """Profile-comparison row summary (#273) for `limnium[<name>]`."""
+    tool = f"limnium[{name}]"
+    cold = _find_row(bench, tool, lambda r: r["op"] == "backup (cold)")
+    incr = [
+        r
+        for r in bench.rows_for(tool)
+        if r["measured"] and not r["skipped"] and r["op"].startswith("backup (incr")
+    ]
+    restore = _find_row(bench, tool, lambda r: r["op"] == "restore (latest)")
+    return {
+        "cold": cold,
+        "incr": incr,
+        "incr_upload": sum(r["uploaded_bytes"] for r in incr),
+        "restore": restore,
+    }
+
+
 def render_report(bench, amp, budget=None):
     lines = []
     lines.append("# Limnium benchmark report (#15)")
@@ -1211,6 +1353,56 @@ def render_report(bench, amp, budget=None):
         lines.append(
             f"| {tool} | {cold} | {incr} | {incr_delta} | {prune} | {verify} | "
             f"{restore} | {cold_bytes} ({_fmt_bytes(cold_bytes)}) | {ratio} |"
+        )
+    lines.append("")
+
+    lines.append("## Compression profile comparison (#273)")
+    lines.append("")
+    lines.append(
+        f"Dedicated {PROFILE_COMPARE_MB} MiB snapshot corpus (same deterministic "
+        f"generator), {PROFILE_COMPARE_ROUNDS} incremental mutation round(s), "
+        "one vault per profile. `balanced` is the active-tier default; "
+        "`archive` is the archive-tier (cold) default. The profile rows use "
+        "their own `limnium[<profile>]` labels and are excluded from the "
+        "regression gate's default-profile phases."
+    )
+    lines.append("")
+    lines.append(
+        "| profile | cold backup (s / CPU-s) | cold image bytes | incr rounds | "
+        "incr Δ bytes | restore latest (s / CPU-s) |"
+    )
+    lines.append("|---|---|---|---|---|---|")
+    for name in PROFILE_COMPARE_NAMES:
+        s = _profile_summary(bench, name)
+        if not (s["cold"] or s["incr"] or s["restore"]):
+            why = next(
+                (
+                    item.split(": ", 1)[1]
+                    for item in bench.skipped
+                    if item.startswith(f"limnium[{name}]: ")
+                ),
+                "not measured",
+            )
+            lines.append(f"| {name} | skipped: {why} | | | | |")
+            continue
+        cold = (
+            f"{s['cold']['wall_s']:.2f} / {s['cold']['cpu_s']:.2f}"
+            if s["cold"]
+            else "—"
+        )
+        cold_bytes = s["cold"]["total_bytes"] if s["cold"] else 0
+        incr_n = len(s["incr"])
+        incr_delta = (
+            f"{s['incr_upload']} ({_fmt_bytes(s['incr_upload'])})" if incr_n else "—"
+        )
+        restore = (
+            f"{s['restore']['wall_s']:.2f} / {s['restore']['cpu_s']:.2f}"
+            if s["restore"]
+            else "—"
+        )
+        lines.append(
+            f"| {name} | {cold} | {cold_bytes} ({_fmt_bytes(cold_bytes)}) | "
+            f"{incr_n} | {incr_delta} | {restore} |"
         )
     lines.append("")
 
@@ -1378,6 +1570,11 @@ def results_json(bench, amp, budget):
                 "new_bytes": MUTATE_NEW_BYTES,
                 "delete": MUTATE_DELETE,
             },
+            "profile_compare": {
+                "corpus_mb": PROFILE_COMPARE_MB,
+                "incr_rounds": PROFILE_COMPARE_ROUNDS,
+                "profiles": PROFILE_COMPARE_NAMES,
+            },
         },
         "hardware": hardware_info(),
         "tools": {
@@ -1412,8 +1609,9 @@ def main():
     try:
         base_src = os.path.join(work, "base-src")
         bench = Bench()
-        bench.logical_bytes = seed_corpus(base_src)
+        bench.logical_bytes = seed_corpus(base_src, CORPUS_MB)
         bench_limnium(work, base_src, bench)
+        bench_limnium_profiles(work, bench)
         bench_restic(work, base_src, bench)
         bench_borg(work, base_src, bench)
         bench_kopia(work, base_src, bench)

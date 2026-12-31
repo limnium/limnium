@@ -169,6 +169,12 @@ tokio = { version = "1", default-features = false, features = ["rt"] }
 # Pure-Rust scrypt KDF for reading restic repository key files (#205):
 # MIT OR Apache-2.0, no C/FFI (RustCrypto: pbkdf2 + salsa20 + sha2).
 scrypt = { version = "0.11", default-features = false, features = ["simple"] }
+# Rayon for isolating engine writer calls in a fresh thread pool: the
+# engine's compressed-chunk cache is thread-local and keyed by drop id
+# only (limnifs#646), so reusing the global pool across profiles can leak
+# compressed bytes between writes. MIT OR Apache-2.0, already in
+# Cargo.lock through the limnifs engine.
+rayon = "1"
 # Pure-Rust Zstandard for restic v2 blobs and Borg zstd chunks (#205):
 # MIT OR Apache-2.0, already in Cargo.lock through the limnifs engine,
 # `#![forbid(unsafe_code)]`, no C/FFI. Pinned to the locked version.

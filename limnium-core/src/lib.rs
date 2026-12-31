@@ -54,6 +54,7 @@ pub mod photos;
 pub mod pit;
 pub mod policy;
 pub mod por;
+pub mod profile;
 pub mod provider_route;
 pub mod ratelimit;
 pub mod recovery;

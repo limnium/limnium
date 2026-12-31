@@ -1910,11 +1910,19 @@ enum Cmd {
         /// Label recorded with the snapshot.
         #[arg(long, default_value = "manual")]
         tag: String,
-        /// `FastCDC` average chunk size in KiB (default: engine, 256 KiB).
+        /// `FastCDC` average chunk size in KiB (default: the profile's
+        /// chunker — 64 KiB for `balanced`, 128 KiB for `archive`/`max-ratio`).
         #[arg(long)]
         chunk_kb: Option<u32>,
-        /// Compression profile (`max-speed`, `balanced`, `max-ratio-fast`, `max-ratio`).
-        #[arg(long)]
+        /// Compression profile (engine 0.4.9 set). Fast/active:
+        /// `max-speed`, `balanced` (active-tier default), `competitive`,
+        /// `web`, `embedded`. Ratio/archive: `max-ratio-fast`,
+        /// `balanced-solid`, `max-ratio-seekable`, `archive` (archive-tier
+        /// default), `max-ratio-blocks`, `max-ratio`, `max-ratio-ultra`.
+        /// Read/write image: `max-read`, `max-write`, `max-write-rw`,
+        /// `max-read-rw`, `balanced-rw`. Omit to take the tier default
+        /// (#273).
+        #[arg(long, value_name = "PROFILE", value_parser = parse_compression_profile)]
         profile: Option<String>,
         /// Linux crash-consistency snapshot policy (#195): `auto`, `btrfs`,
         /// `zfs:<cmd>`, `lvm:<cmd>`, or `off` (overrides the configured
@@ -9998,6 +10006,14 @@ fn costs_cmd(vault_dir: &Path, identity: Option<&Path>) -> CmdResult {
     })
 }
 
+/// Clap value parser for `--profile`: accept every engine 0.4.9
+/// compression profile and reject anything else with the full list.
+fn parse_compression_profile(value: &str) -> Result<String, String> {
+    limnium_core::profile::validate(value)
+        .map(|info| info.name.to_string())
+        .map_err(|error| error.to_string())
+}
+
 fn parse_ceiling(text: Option<&str>) -> Result<Option<RetrievalTier>, limnium_core::VaultError> {
     text.map(str::parse).transpose()
 }
@@ -17461,6 +17477,50 @@ mod tests {
                 Request::Backup { exclusions: None } => {}
                 _ => panic!("expected plain Backup"),
             }
+        });
+    }
+
+    #[test]
+    fn backup_profile_accepts_every_engine_profile_and_rejects_unknown() {
+        on_large_stack(|| {
+            for name in limnium_core::profile::names() {
+                let cli = Cli::try_parse_from(["limnium", "backup", "/data", "--profile", name])
+                    .unwrap_or_else(|error| panic!("profile `{name}` rejected: {error}"));
+                match cli.cmd {
+                    Cmd::Backup { profile, .. } => {
+                        assert_eq!(profile.as_deref(), Some(name));
+                    }
+                    _ => panic!("expected Backup"),
+                }
+            }
+            let message =
+                match Cli::try_parse_from(["limnium", "backup", "/data", "--profile", "bogus"]) {
+                    Ok(_) => panic!("unknown profile must be rejected"),
+                    Err(error) => error.to_string(),
+                };
+            assert!(message.contains("unknown profile `bogus`"), "{message}");
+            for name in limnium_core::profile::names() {
+                assert!(message.contains(name), "error misses `{name}`: {message}");
+            }
+        });
+    }
+
+    #[test]
+    fn backup_help_lists_every_engine_profile() {
+        on_large_stack(|| {
+            let mut command = Cli::command();
+            let backup = command
+                .find_subcommand_mut("backup")
+                .expect("backup subcommand");
+            let help = backup.render_long_help().to_string();
+            for name in limnium_core::profile::names() {
+                assert!(
+                    help.contains(name),
+                    "`limnium backup --help` misses `{name}`"
+                );
+            }
+            assert!(help.contains("archive-tier default"), "{help}");
+            assert!(help.contains("active-tier default"), "{help}");
         });
     }
 }

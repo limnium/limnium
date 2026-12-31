@@ -3854,6 +3854,7 @@ dependencies = [
  "pbkdf2 0.12.2",
  "png 0.18.1",
  "poly1305 0.8.0",
+ "rayon",
  "rsa",
  "rustfft",
  "rustls",
