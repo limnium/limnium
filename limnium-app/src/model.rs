@@ -11,9 +11,17 @@ use std::fmt::Write as _;
 use limnium_cli::config::{CloudSyncSchedule, DaemonConfig};
 use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
 use limnium_core::ai::{AiAskReport, AiDuplicateReviewReport, AiTestReport};
+use limnium_core::azure::{
+    AzureCredentialRef, AzureTransport, DEFAULT_MAX_ATTEMPTS as AZURE_DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_RETRY_DELAY_MS as AZURE_DEFAULT_RETRY_DELAY_MS,
+};
 use limnium_core::cost::StorageClass;
 use limnium_core::dropbox::DropboxTransport;
 use limnium_core::duplicates::{DuplicatePolicy, DuplicateReport, SelectedCleanup};
+use limnium_core::gcs::{
+    GcsCredentialRef, GcsTransport, DEFAULT_MAX_ATTEMPTS as GCS_DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_RETRY_DELAY_MS as GCS_DEFAULT_RETRY_DELAY_MS,
+};
 use limnium_core::gdrive::GoogleDriveTransport;
 use limnium_core::onedrive::OneDriveTransport;
 use limnium_core::organize::{
@@ -657,6 +665,8 @@ pub enum ProviderKind {
     LocalDir,
     Http,
     S3,
+    Gcs,
+    Azure,
     WebDav,
     Dropbox,
     GoogleDrive,
@@ -666,10 +676,12 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 9] = [
+    pub const ALL: [ProviderKind; 11] = [
         ProviderKind::LocalDir,
         ProviderKind::Http,
         ProviderKind::S3,
+        ProviderKind::Gcs,
+        ProviderKind::Azure,
         ProviderKind::WebDav,
         ProviderKind::Dropbox,
         ProviderKind::GoogleDrive,
@@ -684,6 +696,8 @@ impl ProviderKind {
             ProviderKind::LocalDir => "Local directory",
             ProviderKind::Http => "HTTP range (read-only)",
             ProviderKind::S3 => "S3-compatible",
+            ProviderKind::Gcs => "Google Cloud Storage",
+            ProviderKind::Azure => "Azure Blob Storage",
             ProviderKind::WebDav => "WebDAV",
             ProviderKind::Dropbox => "Dropbox",
             ProviderKind::GoogleDrive => "Google Drive",
@@ -699,6 +713,8 @@ impl ProviderKind {
             ProviderKind::LocalDir => "local-dir",
             ProviderKind::Http => "http",
             ProviderKind::S3 => "s3",
+            ProviderKind::Gcs => "gcs",
+            ProviderKind::Azure => "azure",
             ProviderKind::WebDav => "webdav",
             ProviderKind::Dropbox => "dropbox",
             ProviderKind::GoogleDrive => "google-drive",
@@ -750,6 +766,15 @@ pub enum ProviderField {
     TlsCaFile,
     TlsClientCert,
     TlsClientKey,
+    CredentialsRef,
+    SubjectTokenRef,
+    NativeStorageClass,
+    AzureAccount,
+    AzureAuthMode,
+    AzureTenantId,
+    AzureClientId,
+    AzureClientSecretRef,
+    AzureSasRef,
     LatencyMs,
 }
 
@@ -844,6 +869,24 @@ pub struct ProviderForm {
     pub latency_ms: String,
     /// `default` (empty), `hot`, `warm`, or `cold`.
     pub storage_class: String,
+    /// GCS credential reference (service-account/external-account JSON).
+    pub credentials_ref: String,
+    /// GCS external-account subject-token reference.
+    pub subject_token_ref: String,
+    /// Provider-native storage class (`STANDARD_IA`, `NEARLINE`, `Cool`, ...).
+    pub native_storage_class: String,
+    /// Azure storage account name.
+    pub azure_account: String,
+    /// Azure auth mode (`oauth2` or `sas`).
+    pub azure_auth_mode: String,
+    /// Azure Entra ID tenant id.
+    pub azure_tenant_id: String,
+    /// Azure Entra ID client id.
+    pub azure_client_id: String,
+    /// Azure client-secret credential reference.
+    pub azure_client_secret_ref: String,
+    /// Azure SAS credential reference.
+    pub azure_sas_ref: String,
     pub allow_archive: bool,
 }
 
@@ -851,6 +894,8 @@ impl Default for ProviderForm {
     fn default() -> Self {
         let s3 = S3CredentialRef::default();
         let dav = WebDavCredentialRef::default();
+        let gcs = GcsCredentialRef::default();
+        let azure = AzureCredentialRef::default();
         Self {
             id: String::new(),
             kind: ProviderKind::LocalDir,
@@ -895,6 +940,15 @@ impl Default for ProviderForm {
             smb_require_encryption: false,
             latency_ms: "0".to_string(),
             storage_class: String::new(),
+            credentials_ref: gcs.credentials_ref,
+            subject_token_ref: String::new(),
+            native_storage_class: String::new(),
+            azure_account: String::new(),
+            azure_auth_mode: azure.mode,
+            azure_tenant_id: String::new(),
+            azure_client_id: String::new(),
+            azure_client_secret_ref: String::new(),
+            azure_sas_ref: String::new(),
             allow_archive: false,
         }
     }
@@ -941,6 +995,15 @@ impl ProviderForm {
             ProviderField::TlsCaFile => &self.tls_ca_file,
             ProviderField::TlsClientCert => &self.tls_client_cert,
             ProviderField::TlsClientKey => &self.tls_client_key,
+            ProviderField::CredentialsRef => &self.credentials_ref,
+            ProviderField::SubjectTokenRef => &self.subject_token_ref,
+            ProviderField::NativeStorageClass => &self.native_storage_class,
+            ProviderField::AzureAccount => &self.azure_account,
+            ProviderField::AzureAuthMode => &self.azure_auth_mode,
+            ProviderField::AzureTenantId => &self.azure_tenant_id,
+            ProviderField::AzureClientId => &self.azure_client_id,
+            ProviderField::AzureClientSecretRef => &self.azure_client_secret_ref,
+            ProviderField::AzureSasRef => &self.azure_sas_ref,
             ProviderField::LatencyMs => &self.latency_ms,
         }
     }
@@ -984,6 +1047,15 @@ impl ProviderForm {
             ProviderField::TlsCaFile => &mut self.tls_ca_file,
             ProviderField::TlsClientCert => &mut self.tls_client_cert,
             ProviderField::TlsClientKey => &mut self.tls_client_key,
+            ProviderField::CredentialsRef => &mut self.credentials_ref,
+            ProviderField::SubjectTokenRef => &mut self.subject_token_ref,
+            ProviderField::NativeStorageClass => &mut self.native_storage_class,
+            ProviderField::AzureAccount => &mut self.azure_account,
+            ProviderField::AzureAuthMode => &mut self.azure_auth_mode,
+            ProviderField::AzureTenantId => &mut self.azure_tenant_id,
+            ProviderField::AzureClientId => &mut self.azure_client_id,
+            ProviderField::AzureClientSecretRef => &mut self.azure_client_secret_ref,
+            ProviderField::AzureSasRef => &mut self.azure_sas_ref,
             ProviderField::LatencyMs => &mut self.latency_ms,
         }
     }
@@ -1128,6 +1200,41 @@ impl ProviderForm {
                 form.prefix.clone_from(&smb.prefix);
                 form.smb_require_signing = smb.require_signing;
                 form.smb_require_encryption = smb.require_encryption;
+            }
+            ProviderTransport::Gcs(gcs) => {
+                form.kind = ProviderKind::Gcs;
+                form.endpoint.clone_from(&gcs.endpoint);
+                form.bucket.clone_from(&gcs.bucket);
+                form.prefix.clone_from(&gcs.prefix);
+                form.credentials_ref
+                    .clone_from(&gcs.credentials.credentials_ref);
+                if let Some(subject) = &gcs.credentials.subject_token_ref {
+                    form.subject_token_ref.clone_from(subject);
+                }
+                if let Some(class) = &gcs.storage_class {
+                    form.native_storage_class.clone_from(class);
+                }
+            }
+            ProviderTransport::Azure(azure) => {
+                form.kind = ProviderKind::Azure;
+                form.endpoint.clone_from(&azure.endpoint);
+                form.azure_account.clone_from(&azure.account);
+                form.bucket.clone_from(&azure.container);
+                form.prefix.clone_from(&azure.prefix);
+                form.native_storage_class = azure.storage_class.clone().unwrap_or_default();
+                form.azure_auth_mode.clone_from(&azure.credentials.mode);
+                if let Some(tenant) = &azure.credentials.tenant_id {
+                    form.azure_tenant_id.clone_from(tenant);
+                }
+                if let Some(client) = &azure.credentials.client_id {
+                    form.azure_client_id.clone_from(client);
+                }
+                if let Some(secret) = &azure.credentials.client_secret_ref {
+                    form.azure_client_secret_ref.clone_from(secret);
+                }
+                if let Some(sas) = &azure.credentials.sas_ref {
+                    form.azure_sas_ref.clone_from(sas);
+                }
             }
         }
         form
@@ -1419,6 +1526,66 @@ impl ProviderForm {
                 transport.validate().map_err(|error| error.to_string())?;
                 ProviderTransport::Smb(transport)
             }
+            ProviderKind::Gcs => {
+                let bucket = self.bucket.trim();
+                if bucket.is_empty() {
+                    return Err("GCS bucket name is required".to_string());
+                }
+                let mut transport = GcsTransport::new(bucket);
+                let endpoint = self.endpoint.trim();
+                if !endpoint.is_empty() {
+                    transport.endpoint = endpoint.to_string();
+                }
+                transport.prefix = self.prefix.trim().to_string();
+                let storage_class = self.native_storage_class.trim();
+                if !storage_class.is_empty() {
+                    transport.storage_class = Some(storage_class.to_string());
+                }
+                transport.credentials = GcsCredentialRef {
+                    credentials_ref: default_if_empty(
+                        &self.credentials_ref,
+                        "env:GOOGLE_APPLICATION_CREDENTIALS",
+                    ),
+                    subject_token_ref: optional_trimmed(&self.subject_token_ref),
+                    ..GcsCredentialRef::default()
+                };
+                transport.max_attempts = GCS_DEFAULT_MAX_ATTEMPTS;
+                transport.retry_delay_ms = GCS_DEFAULT_RETRY_DELAY_MS;
+                transport.validate().map_err(|error| error.to_string())?;
+                ProviderTransport::Gcs(transport)
+            }
+            ProviderKind::Azure => {
+                let account = self.azure_account.trim();
+                if account.is_empty() {
+                    return Err("Azure storage account is required".to_string());
+                }
+                let container = self.bucket.trim();
+                if container.is_empty() {
+                    return Err("Azure container name is required".to_string());
+                }
+                let mut transport = AzureTransport::new(account, container);
+                let endpoint = self.endpoint.trim();
+                if !endpoint.is_empty() {
+                    transport.endpoint = endpoint.to_string();
+                }
+                transport.prefix = self.prefix.trim().to_string();
+                let storage_class = self.native_storage_class.trim();
+                if !storage_class.is_empty() {
+                    transport.storage_class = Some(storage_class.to_string());
+                }
+                transport.credentials = AzureCredentialRef {
+                    mode: default_if_empty(&self.azure_auth_mode, "oauth2"),
+                    tenant_id: optional_trimmed(&self.azure_tenant_id),
+                    client_id: optional_trimmed(&self.azure_client_id),
+                    client_secret_ref: optional_trimmed(&self.azure_client_secret_ref),
+                    sas_ref: optional_trimmed(&self.azure_sas_ref),
+                    ..AzureCredentialRef::default()
+                };
+                transport.max_attempts = AZURE_DEFAULT_MAX_ATTEMPTS;
+                transport.retry_delay_ms = AZURE_DEFAULT_RETRY_DELAY_MS;
+                transport.validate().map_err(|error| error.to_string())?;
+                ProviderTransport::Azure(transport)
+            }
         };
         Ok(ProviderEndpoint {
             id: id.to_string(),
@@ -1630,6 +1797,44 @@ pub fn provider_entry_from_value(value: &serde_json::Value) -> Option<ProviderEn
                 }
             ),
             smb_credential_summary(smb),
+        ),
+        ProviderTransport::Gcs(gcs) => (
+            "gcs".to_string(),
+            gcs.endpoint.clone(),
+            format!(
+                "bucket {} · prefix {}",
+                gcs.bucket,
+                if gcs.prefix.is_empty() {
+                    "—"
+                } else {
+                    &gcs.prefix
+                }
+            ),
+            format!("ref {}", gcs.credentials.credentials_ref),
+        ),
+        ProviderTransport::Azure(azure) => (
+            "azure".to_string(),
+            azure.endpoint.clone(),
+            format!(
+                "account {} · container {} · prefix {}",
+                azure.account,
+                azure.container,
+                if azure.prefix.is_empty() {
+                    "—"
+                } else {
+                    &azure.prefix
+                }
+            ),
+            format!(
+                "{} {}",
+                azure.credentials.normalized_mode(),
+                azure
+                    .credentials
+                    .client_secret_ref
+                    .as_deref()
+                    .or(azure.credentials.sas_ref.as_deref())
+                    .unwrap_or("(no credential reference)")
+            ),
         ),
     };
     Some(ProviderEntry {
@@ -4357,7 +4562,7 @@ mod consumer_provider_tests {
 
     #[test]
     fn consumer_provider_kinds_are_listed_with_distinct_keys() {
-        assert_eq!(ProviderKind::ALL.len(), 9);
+        assert_eq!(ProviderKind::ALL.len(), 11);
         let mut keys: Vec<&str> = ProviderKind::ALL.iter().map(|kind| kind.key()).collect();
         keys.sort_unstable();
         keys.dedup();

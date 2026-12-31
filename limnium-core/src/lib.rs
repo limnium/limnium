@@ -11,6 +11,7 @@ pub mod airgap;
 pub mod anomaly;
 pub mod apfs;
 pub mod attachments;
+pub mod azure;
 pub mod borg;
 pub mod catalog_anchor;
 pub mod civil_time;
@@ -33,6 +34,7 @@ pub mod erase;
 pub mod error;
 pub mod exclusions;
 pub mod fidelity;
+pub mod gcs;
 pub mod gdrive;
 pub mod http;
 pub mod hydrate;
@@ -123,6 +125,10 @@ pub use anomaly::{
     analyze_vault as analyze_anomalies, AnomalyKind, AnomalyReport, AnomalyThresholds,
     DeltaAssessment, Evidence as AnomalyEvidence, Severity as AnomalySeverity,
 };
+pub use azure::{
+    AzureAuth, AzureBlobInfo, AzureBlobProperties, AzureClient, AzureCredentialRef, AzureError,
+    AzureImmutabilityPolicy, AzurePutOptions, AzureTransport,
+};
 pub use catalog_anchor::{
     load_catalog_anchor, parse_catalog_anchor, read_catalog_head, read_catalog_head_with_key,
     sign_catalog_anchor, sign_catalog_anchor_with_key, verify_catalog_anchor,
@@ -181,6 +187,11 @@ pub use erase::{
 pub use error::{Result, VaultError};
 pub use exclusions::{ExcludedCounts, ExclusionRules, StagedTree};
 pub use fidelity::{FidelityLossEntry, FidelityReport};
+pub use gcs::{
+    GcsBucketInfo, GcsClient, GcsCredentialKind, GcsCredentialRef, GcsError, GcsExternalAccount,
+    GcsObjectInfo, GcsObjectMetadata, GcsPutOptions, GcsResolvedCredential, GcsServiceAccount,
+    GcsTransport,
+};
 pub use gdrive::{
     GoogleDriveClient, GoogleDriveError, GoogleDriveObjectInfo, GoogleDriveTransport,
 };
@@ -325,11 +336,12 @@ pub use tier::{
     TierConfig, DAY_MS,
 };
 pub use tierpolicy::{
-    plan_tiering, plan_warm_back, provider_storage_class, summarize, target_provider, warm_back,
-    HotCopyPolicy, TierApplyReport, TierClass, TierCostProjection, TierHorizon, TierOverride,
-    TierPlan, TierPolicy, TierSlab, TierState, TierSummary, TierTotals, TierTransferCostProjection,
-    TierTransferFailure, TierTransferPlan, TierTransition, WarmBackEntry, WarmBackFailure,
-    WarmBackPlan, WarmBackReport, WarmBackSelect,
+    native_storage_class, plan_tiering, plan_warm_back, provider_storage_class,
+    resolve_tier_storage_class, storage_class_family, summarize, target_provider, warm_back,
+    HotCopyPolicy, StorageClassFamily, TierApplyReport, TierClass, TierCostProjection, TierHorizon,
+    TierOverride, TierPlan, TierPolicy, TierSlab, TierState, TierStorageClasses, TierSummary,
+    TierTotals, TierTransferCostProjection, TierTransferFailure, TierTransferPlan, TierTransition,
+    WarmBackEntry, WarmBackFailure, WarmBackPlan, WarmBackReport, WarmBackSelect,
 };
 pub use tombstone::{decode_slab_id, encode_slab_id, Tombstone, TombstoneManifest};
 pub use vault::{

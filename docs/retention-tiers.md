@@ -152,6 +152,41 @@ limnium warm-back --slab slab-2-abcd1234 --execute
   CLI's `tier apply --execute` / `warm-back --execute` paths are the
   executed transfer modes.
 
+## Storage classes per tier (#206)
+
+Every tier transition targets a provider-native storage class, defaulting
+per provider family:
+
+| tier | S3-compatible | GCS | Azure Blob |
+|---|---|---|---|
+| `hot` | `STANDARD` | `STANDARD` | `Hot` |
+| `warm` | `STANDARD_IA` | `NEARLINE` | `Cool` |
+| `cold` | `GLACIER` / `GLACIER_IR` / `DEEP_ARCHIVE` | `COLDLINE` / `ARCHIVE` | `Archive` |
+
+Override any tier in `policy.json`:
+
+```json
+{
+  "tiers": {
+    "storage_class": {
+      "hot": "STANDARD",
+      "warm": "STANDARD_IA",
+      "cold": "DEEP_ARCHIVE"
+    }
+  }
+}
+```
+
+The override is validated against the target provider's family when
+the plan is computed (S3: `STANDARD`, `STANDARD_IA`, `GLACIER_IR`,
+`GLACIER`, `DEEP_ARCHIVE`; GCS: `STANDARD`, `NEARLINE`, `COLDLINE`,
+`ARCHIVE`; Azure: `Hot`, `Cool`, `Cold`, `Archive`); an invalid pairing
+is reported as a transition error and no bytes move. The resolved
+native class is shown on each `tier apply` transfer row. Transitions
+still only move colder, and `tier apply` prints an honest restore-cost
+warning for cold targets (retrieval + egress at the price book's
+rates) alongside the monthly storage projection.
+
 ## Compression profiles per tier (#273)
 
 `limnium backup --profile NAME` accepts every compression profile the

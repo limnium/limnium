@@ -24,11 +24,13 @@ use std::sync::{Arc, Mutex};
 use limnifs_core::fetch::LocatorError;
 use serde::{Deserialize, Serialize};
 
+use crate::azure::{AzureClient, AzureError, AzureTransport};
 use crate::cost::{
     self, EgressLedger, PriceBook, ProviderPricing, Replica, SlabProvider, StorageClass,
 };
 use crate::dropbox::{DropboxClient, DropboxError, DropboxTransport};
 use crate::error::{Result, VaultError};
+use crate::gcs::{GcsClient, GcsError, GcsTransport};
 use crate::gdrive::{GoogleDriveClient, GoogleDriveError, GoogleDriveTransport};
 use crate::http::{ClientTlsOptions, HttpClient};
 use crate::locator::{LocateError, RestoreJobState, RestoreJournal};
@@ -114,6 +116,16 @@ pub enum ProviderTransport {
     /// signed sessions, share-relative prefix) (wave 19).
     #[serde(rename = "smb")]
     Smb(SmbTransport),
+    /// Google Cloud Storage native JSON API transport (service-account
+    /// JWT or workload-identity token exchange, resumable uploads,
+    /// object holds and retention, soft-delete awareness) (#206).
+    #[serde(rename = "gcs")]
+    Gcs(GcsTransport),
+    /// Azure Blob Storage native REST transport (`OAuth2` client
+    /// credentials or SAS, block blob staging, immutability policies
+    /// and legal holds) (#206).
+    #[serde(rename = "azure")]
+    Azure(AzureTransport),
 }
 
 /// One provider endpoint. `id` matches a price-book row in
@@ -166,6 +178,7 @@ impl ProviderConfig {
     }
 
     /// Validate ids, transports, and membership.
+    #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<()> {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         for endpoint in &self.providers {
@@ -255,6 +268,22 @@ impl ProviderConfig {
                     smb.validate().map_err(|error| {
                         VaultError::Corrupt(format!(
                             "provider `{}` SMB transport: {error}",
+                            endpoint.id
+                        ))
+                    })?;
+                }
+                ProviderTransport::Gcs(gcs) => {
+                    gcs.validate().map_err(|error| {
+                        VaultError::Corrupt(format!(
+                            "provider `{}` GCS transport: {error}",
+                            endpoint.id
+                        ))
+                    })?;
+                }
+                ProviderTransport::Azure(azure) => {
+                    azure.validate().map_err(|error| {
+                        VaultError::Corrupt(format!(
+                            "provider `{}` Azure transport: {error}",
                             endpoint.id
                         ))
                     })?;
@@ -397,6 +426,80 @@ fn smb_to_locator(error: SmbError) -> LocatorError {
 fn smb_client(transport: &SmbTransport) -> std::result::Result<SmbClient, LocatorError> {
     SmbClient::from_transport(transport)
         .map_err(|error| LocatorError::Io(io::Error::other(format!("SMB provider: {error}"))))
+}
+
+fn gcs_to_locator(error: GcsError) -> LocatorError {
+    LocatorError::from(error)
+}
+
+fn azure_to_locator(error: AzureError) -> LocatorError {
+    LocatorError::from(error)
+}
+
+/// Lazily constructed GCS client so token exchange is cached across
+/// routed operations while vault open still never requires credentials.
+#[derive(Clone)]
+struct GcsBackend {
+    transport: GcsTransport,
+    client: Arc<Mutex<Option<Arc<GcsClient>>>>,
+}
+
+impl GcsBackend {
+    fn new(transport: GcsTransport) -> Self {
+        Self {
+            transport,
+            client: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn client(&self) -> std::result::Result<Arc<GcsClient>, LocatorError> {
+        let mut guard = self
+            .client
+            .lock()
+            .map_err(|_| LocatorError::Io(io::Error::other("GCS provider lock poisoned")))?;
+        if let Some(client) = guard.as_ref() {
+            return Ok(Arc::clone(client));
+        }
+        let client = Arc::new(GcsClient::from_transport(&self.transport).map_err(|error| {
+            LocatorError::Io(io::Error::other(format!("GCS provider: {error}")))
+        })?);
+        *guard = Some(Arc::clone(&client));
+        Ok(client)
+    }
+}
+
+/// Lazily constructed Azure client (token exchange cached across routed
+/// operations; vault open requires no credentials).
+#[derive(Clone)]
+struct AzureBackend {
+    transport: AzureTransport,
+    client: Arc<Mutex<Option<Arc<AzureClient>>>>,
+}
+
+impl AzureBackend {
+    fn new(transport: AzureTransport) -> Self {
+        Self {
+            transport,
+            client: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn client(&self) -> std::result::Result<Arc<AzureClient>, LocatorError> {
+        let mut guard = self
+            .client
+            .lock()
+            .map_err(|_| LocatorError::Io(io::Error::other("Azure provider lock poisoned")))?;
+        if let Some(client) = guard.as_ref() {
+            return Ok(Arc::clone(client));
+        }
+        let client = Arc::new(
+            AzureClient::from_transport(&self.transport).map_err(|error| {
+                LocatorError::Io(io::Error::other(format!("Azure provider: {error}")))
+            })?,
+        );
+        *guard = Some(Arc::clone(&client));
+        Ok(client)
+    }
 }
 
 fn dropbox_client(
@@ -545,6 +648,8 @@ enum Backend {
     OneDrive(OneDriveTransport),
     Sftp(SftpTransport),
     Smb(SmbTransport),
+    Gcs(GcsBackend),
+    Azure(AzureBackend),
     Custom(Arc<dyn SlabProvider>),
 }
 
@@ -584,6 +689,14 @@ impl Backend {
             Self::Smb(smb) => {
                 let client = smb_client(smb)?;
                 client.get_object(name).map_err(smb_to_locator)
+            }
+            Self::Gcs(gcs) => {
+                let client = gcs.client()?;
+                client.get_object(name).map_err(gcs_to_locator)
+            }
+            Self::Azure(azure) => {
+                let client = azure.client()?;
+                client.get_object(name).map_err(azure_to_locator)
             }
             Self::Custom(provider) => provider.read(name).map_err(io_to_locator),
         }
@@ -644,6 +757,18 @@ impl Backend {
                     .get_object_range(name, offset, length)
                     .map_err(smb_to_locator)
             }
+            Self::Gcs(gcs) => {
+                let client = gcs.client()?;
+                client
+                    .get_object_range(name, offset, length)
+                    .map_err(gcs_to_locator)
+            }
+            Self::Azure(azure) => {
+                let client = azure.client()?;
+                client
+                    .get_object_range(name, offset, length)
+                    .map_err(azure_to_locator)
+            }
             Self::Custom(provider) => provider
                 .read_range(name, offset, length)
                 .map_err(io_to_locator),
@@ -688,6 +813,14 @@ impl Backend {
             Self::Smb(smb) => {
                 let client = smb_client(smb)?;
                 client.head_object(name).map_err(smb_to_locator)
+            }
+            Self::Gcs(gcs) => {
+                let client = gcs.client()?;
+                client.head_object(name).map_err(gcs_to_locator)
+            }
+            Self::Azure(azure) => {
+                let client = azure.client()?;
+                client.head_object(name).map_err(azure_to_locator)
             }
             Self::Custom(provider) => provider.length(name).map_err(io_to_locator),
         }
@@ -736,6 +869,14 @@ impl Backend {
                 let client = smb_client(smb)?;
                 client.put_object(name, bytes).map_err(smb_to_locator)
             }
+            Self::Gcs(gcs) => {
+                let client = gcs.client()?;
+                client.put_object(name, bytes).map_err(gcs_to_locator)
+            }
+            Self::Azure(azure) => {
+                let client = azure.client()?;
+                client.put_object(name, bytes).map_err(azure_to_locator)
+            }
             Self::Custom(provider) => provider.write(name, bytes).map_err(io_to_locator),
         }
     }
@@ -780,6 +921,14 @@ impl Backend {
             Self::Smb(smb) => {
                 let client = smb_client(smb)?;
                 client.delete_object(name).map_err(smb_to_locator)
+            }
+            Self::Gcs(gcs) => {
+                let client = gcs.client()?;
+                client.delete_object(name).map_err(gcs_to_locator)
+            }
+            Self::Azure(azure) => {
+                let client = azure.client()?;
+                client.delete_object(name).map_err(azure_to_locator)
             }
             Self::Custom(provider) => provider.delete(name).map_err(io_to_locator),
         }
@@ -885,6 +1034,28 @@ impl Backend {
             Self::Smb(smb) => {
                 let client = smb_client(smb)?;
                 let list = client.list_objects(prefix).map_err(smb_to_locator)?;
+                Ok(list
+                    .into_iter()
+                    .map(|object| ProviderObject {
+                        name: object.name,
+                        size: object.size,
+                    })
+                    .collect())
+            }
+            Self::Gcs(gcs) => {
+                let client = gcs.client()?;
+                let list = client.list_objects(prefix).map_err(gcs_to_locator)?;
+                Ok(list
+                    .into_iter()
+                    .map(|object| ProviderObject {
+                        name: object.name,
+                        size: object.size,
+                    })
+                    .collect())
+            }
+            Self::Azure(azure) => {
+                let client = azure.client()?;
+                let list = client.list_blobs(prefix).map_err(azure_to_locator)?;
                 Ok(list
                     .into_iter()
                     .map(|object| ProviderObject {
@@ -1125,6 +1296,12 @@ impl ProviderRouter {
                 ProviderTransport::OneDrive(transport) => Backend::OneDrive(transport.clone()),
                 ProviderTransport::Sftp(transport) => Backend::Sftp(transport.clone()),
                 ProviderTransport::Smb(transport) => Backend::Smb(transport.clone()),
+                ProviderTransport::Gcs(transport) => {
+                    Backend::Gcs(GcsBackend::new(transport.clone()))
+                }
+                ProviderTransport::Azure(transport) => {
+                    Backend::Azure(AzureBackend::new(transport.clone()))
+                }
             };
             runtimes.insert(
                 endpoint.id.clone(),

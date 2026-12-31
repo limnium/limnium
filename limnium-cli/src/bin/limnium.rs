@@ -232,6 +232,110 @@ struct S3AddArgs {
     restore_poll_interval_ms: Option<u64>,
 }
 
+/// Google Cloud Storage native JSON API transport options shared by
+/// `provider add`, `provider setup` (#206).
+#[derive(Clone, Debug, Default, clap::Args)]
+#[allow(clippy::struct_field_names)]
+struct GcsAddArgs {
+    /// GCS JSON API endpoint (default `https://storage.googleapis.com`,
+    /// or a fake-gcs-server emulator base URL).
+    #[arg(long = "gcs-endpoint")]
+    gcs_endpoint: Option<String>,
+    /// GCS bucket name (selects the native GCS transport).
+    #[arg(long = "gcs-bucket")]
+    gcs_bucket: Option<String>,
+    /// GCP project id used when creating the bucket.
+    #[arg(long = "gcs-project")]
+    gcs_project: Option<String>,
+    /// Key prefix inside the bucket (e.g. `limnium/slabs/`).
+    #[arg(long = "gcs-prefix")]
+    gcs_prefix: Option<String>,
+    /// GCS storage class for uploads (`STANDARD`, `NEARLINE`,
+    /// `COLDLINE`, `ARCHIVE`).
+    #[arg(long = "gcs-storage-class")]
+    gcs_storage_class: Option<String>,
+    /// Credential reference (`env:VAR`, `file:PATH`, or
+    /// `keychain:SERVICE/ACCOUNT`) holding service-account or
+    /// external-account JSON (default `env:GOOGLE_APPLICATION_CREDENTIALS`).
+    #[arg(long = "gcs-credentials-ref")]
+    gcs_credentials_ref: Option<String>,
+    /// Subject-token reference for external-account (workload identity)
+    /// token exchange.
+    #[arg(long = "gcs-subject-token-ref")]
+    gcs_subject_token_ref: Option<String>,
+    /// Service-account token endpoint override.
+    #[arg(long = "gcs-token-url")]
+    gcs_token_url: Option<String>,
+    /// Security Token Service endpoint override.
+    #[arg(long = "gcs-sts-url")]
+    gcs_sts_url: Option<String>,
+    /// Attempts per request for retryable failures (default 3).
+    #[arg(long = "gcs-max-attempts")]
+    gcs_max_attempts: Option<u32>,
+    /// Base retry delay in milliseconds (default 200).
+    #[arg(long = "gcs-retry-delay-ms")]
+    gcs_retry_delay_ms: Option<u64>,
+    /// Objects at or above this size use resumable uploads.
+    #[arg(long = "gcs-resumable-threshold")]
+    gcs_resumable_threshold: Option<u64>,
+    /// Resumable upload chunk size in bytes.
+    #[arg(long = "gcs-chunk-size")]
+    gcs_chunk_size: Option<u64>,
+}
+
+/// Azure Blob Storage native REST transport options shared by `provider
+/// add`, `provider setup` (#206).
+#[derive(Clone, Debug, Default, clap::Args)]
+#[allow(clippy::struct_field_names)]
+struct AzureAddArgs {
+    /// Azure storage account name.
+    #[arg(long = "azure-account")]
+    azure_account: Option<String>,
+    /// Azure container name (selects the native Azure Blob transport).
+    #[arg(long = "azure-container")]
+    azure_container: Option<String>,
+    /// Blob service endpoint (default
+    /// `https://{account}.blob.core.windows.net`, or an Azurite endpoint).
+    #[arg(long = "azure-endpoint")]
+    azure_endpoint: Option<String>,
+    /// Blob-name prefix inside the container (e.g. `limnium/slabs/`).
+    #[arg(long = "azure-prefix")]
+    azure_prefix: Option<String>,
+    /// Azure access tier for uploads (`Hot`, `Cool`, `Cold`, `Archive`).
+    #[arg(long = "azure-storage-class")]
+    azure_storage_class: Option<String>,
+    /// Authentication mode: `oauth2` (default) or `sas`.
+    #[arg(long = "azure-auth")]
+    azure_auth: Option<String>,
+    /// Entra ID tenant id (`OAuth2` mode).
+    #[arg(long = "azure-tenant-id")]
+    azure_tenant_id: Option<String>,
+    /// Entra ID application (client) id (`OAuth2` mode).
+    #[arg(long = "azure-client-id")]
+    azure_client_id: Option<String>,
+    /// Credential reference holding the client secret (`OAuth2` mode).
+    #[arg(long = "azure-client-secret-ref")]
+    azure_client_secret_ref: Option<String>,
+    /// Credential reference holding the SAS query string (SAS mode).
+    #[arg(long = "azure-sas-ref")]
+    azure_sas_ref: Option<String>,
+    /// `OAuth2` token endpoint override.
+    #[arg(long = "azure-token-url")]
+    azure_token_url: Option<String>,
+    /// Attempts per request for retryable failures (default 3).
+    #[arg(long = "azure-max-attempts")]
+    azure_max_attempts: Option<u32>,
+    /// Base retry delay in milliseconds (default 200).
+    #[arg(long = "azure-retry-delay-ms")]
+    azure_retry_delay_ms: Option<u64>,
+    /// Objects at or above this size use block staging.
+    #[arg(long = "azure-block-threshold")]
+    azure_block_threshold: Option<u64>,
+    /// Block size in bytes for staged uploads.
+    #[arg(long = "azure-block-size")]
+    azure_block_size: Option<u64>,
+}
+
 /// `WebDAV` provider transport options shared by `provider add`, `provider
 /// setup` (#105).
 #[derive(Clone, Debug, Default, clap::Args)]
@@ -623,6 +727,10 @@ enum ProviderAction {
         #[command(flatten)]
         s3: S3AddArgs,
         #[command(flatten)]
+        gcs: GcsAddArgs,
+        #[command(flatten)]
+        azure: AzureAddArgs,
+        #[command(flatten)]
         webdav: WebDavAddArgs,
         #[command(flatten)]
         oauth: OAuthAddArgs,
@@ -748,6 +856,10 @@ enum ProviderAction {
         storage_class: Option<String>,
         #[command(flatten)]
         s3: S3AddArgs,
+        #[command(flatten)]
+        gcs: GcsAddArgs,
+        #[command(flatten)]
+        azure: AzureAddArgs,
         #[command(flatten)]
         webdav: WebDavAddArgs,
         #[command(flatten)]
@@ -6639,6 +6751,8 @@ fn provider_daemon_request(action: &ProviderAction) -> Result<Request, String> {
             storage_class,
             allow_archive,
             s3,
+            gcs,
+            azure,
             webdav,
             oauth,
             sftp,
@@ -6660,6 +6774,8 @@ fn provider_daemon_request(action: &ProviderAction) -> Result<Request, String> {
                 dir.as_deref(),
                 url.as_deref(),
                 s3,
+                gcs,
+                azure,
                 webdav,
                 oauth,
                 sftp,
@@ -9770,6 +9886,8 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             storage_class,
             allow_archive,
             s3,
+            gcs,
+            azure,
             webdav,
             oauth,
             sftp,
@@ -9781,6 +9899,8 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             dir.as_deref(),
             url.as_deref(),
             &s3,
+            &gcs,
+            &azure,
             &webdav,
             &oauth,
             &sftp,
@@ -9924,6 +10044,8 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
             latency_ms,
             storage_class,
             s3,
+            gcs,
+            azure,
             webdav,
             oauth,
             sftp,
@@ -9945,6 +10067,8 @@ fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResu
                 dir.as_deref(),
                 url.as_deref(),
                 &s3,
+                &gcs,
+                &azure,
                 &webdav,
                 &oauth,
                 &sftp,
@@ -10128,6 +10252,106 @@ fn build_s3_transport(
     Ok(Some(limnium_core::provider_route::ProviderTransport::S3(
         transport,
     )))
+}
+
+fn build_gcs_transport(
+    gcs: &GcsAddArgs,
+) -> Result<Option<limnium_core::provider_route::ProviderTransport>, limnium_core::VaultError> {
+    use limnium_core::gcs::{
+        GcsCredentialRef, GcsTransport, DEFAULT_CHUNK_SIZE, DEFAULT_ENDPOINT, DEFAULT_MAX_ATTEMPTS,
+        DEFAULT_RESUMABLE_THRESHOLD, DEFAULT_RETRY_DELAY_MS,
+    };
+    let Some(bucket) = &gcs.gcs_bucket else {
+        if gcs.gcs_endpoint.is_some() {
+            return Err(limnium_core::VaultError::Corrupt(
+                "--gcs-bucket is required with --gcs-endpoint".to_string(),
+            ));
+        }
+        return Ok(None);
+    };
+    let mut credentials = GcsCredentialRef::default();
+    if let Some(reference) = &gcs.gcs_credentials_ref {
+        credentials.credentials_ref.clone_from(reference);
+    }
+    credentials
+        .subject_token_ref
+        .clone_from(&gcs.gcs_subject_token_ref);
+    credentials.token_url.clone_from(&gcs.gcs_token_url);
+    credentials.sts_url.clone_from(&gcs.gcs_sts_url);
+    let transport = GcsTransport {
+        endpoint: gcs
+            .gcs_endpoint
+            .clone()
+            .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string()),
+        bucket: bucket.clone(),
+        prefix: gcs.gcs_prefix.clone().unwrap_or_default(),
+        project: gcs.gcs_project.clone(),
+        storage_class: gcs.gcs_storage_class.clone(),
+        credentials,
+        max_attempts: gcs.gcs_max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS),
+        retry_delay_ms: gcs.gcs_retry_delay_ms.unwrap_or(DEFAULT_RETRY_DELAY_MS),
+        resumable_threshold: gcs
+            .gcs_resumable_threshold
+            .unwrap_or(DEFAULT_RESUMABLE_THRESHOLD),
+        chunk_size: gcs.gcs_chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE),
+        timeout_secs: limnium_core::gcs::DEFAULT_TIMEOUT_SECS,
+    };
+    transport.validate().map_err(|error| {
+        limnium_core::VaultError::Corrupt(format!("invalid GCS transport: {error}"))
+    })?;
+    Ok(Some(limnium_core::provider_route::ProviderTransport::Gcs(
+        transport,
+    )))
+}
+
+fn build_azure_transport(
+    azure: &AzureAddArgs,
+) -> Result<Option<limnium_core::provider_route::ProviderTransport>, limnium_core::VaultError> {
+    use limnium_core::azure::{
+        AzureCredentialRef, AzureTransport, DEFAULT_BLOCK_SIZE, DEFAULT_BLOCK_THRESHOLD,
+        DEFAULT_MAX_ATTEMPTS, DEFAULT_RETRY_DELAY_MS,
+    };
+    let (Some(account), Some(container)) = (&azure.azure_account, &azure.azure_container) else {
+        if azure.azure_account.is_some() || azure.azure_container.is_some() {
+            return Err(limnium_core::VaultError::Corrupt(
+                "--azure-account and --azure-container are both required for the Azure transport"
+                    .to_string(),
+            ));
+        }
+        return Ok(None);
+    };
+    let mut credentials = AzureCredentialRef::default();
+    if let Some(mode) = &azure.azure_auth {
+        credentials.mode.clone_from(mode);
+    }
+    credentials.tenant_id.clone_from(&azure.azure_tenant_id);
+    credentials.client_id.clone_from(&azure.azure_client_id);
+    credentials
+        .client_secret_ref
+        .clone_from(&azure.azure_client_secret_ref);
+    credentials.sas_ref.clone_from(&azure.azure_sas_ref);
+    credentials.token_url.clone_from(&azure.azure_token_url);
+    let mut transport = AzureTransport::new(account.clone(), container.clone());
+    if let Some(endpoint) = &azure.azure_endpoint {
+        transport.endpoint.clone_from(endpoint);
+    }
+    transport.prefix = azure.azure_prefix.clone().unwrap_or_default();
+    transport
+        .storage_class
+        .clone_from(&azure.azure_storage_class);
+    transport.credentials = credentials;
+    transport.max_attempts = azure.azure_max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
+    transport.retry_delay_ms = azure.azure_retry_delay_ms.unwrap_or(DEFAULT_RETRY_DELAY_MS);
+    transport.block_threshold = azure
+        .azure_block_threshold
+        .unwrap_or(DEFAULT_BLOCK_THRESHOLD);
+    transport.block_size = azure.azure_block_size.unwrap_or(DEFAULT_BLOCK_SIZE);
+    transport.validate().map_err(|error| {
+        limnium_core::VaultError::Corrupt(format!("invalid Azure transport: {error}"))
+    })?;
+    Ok(Some(
+        limnium_core::provider_route::ProviderTransport::Azure(transport),
+    ))
 }
 
 fn build_webdav_transport(
@@ -10494,6 +10718,8 @@ fn build_provider_transport(
     dir: Option<&Path>,
     url: Option<&str>,
     s3: &S3AddArgs,
+    gcs: &GcsAddArgs,
+    azure: &AzureAddArgs,
     webdav: &WebDavAddArgs,
     oauth: &OAuthAddArgs,
     sftp: &SftpAddArgs,
@@ -10501,6 +10727,8 @@ fn build_provider_transport(
     tls: &TlsClientArgs,
 ) -> Result<limnium_core::provider_route::ProviderTransport, limnium_core::VaultError> {
     let s3_transport = build_s3_transport(s3)?;
+    let gcs_transport = build_gcs_transport(gcs)?;
+    let azure_transport = build_azure_transport(azure)?;
     let webdav_transport = build_webdav_transport(webdav)?;
     let oauth_transport = build_oauth_transport(oauth)?;
     let sftp_transport = build_sftp_transport(sftp)?;
@@ -10516,17 +10744,19 @@ fn build_provider_transport(
         dir,
         url,
         s3_transport,
+        gcs_transport,
+        azure_transport,
         webdav_transport,
         oauth_transport,
         sftp_transport,
         smb_transport,
     ) {
-        (Some(root), None, None, None, None, None, None) => {
+        (Some(root), None, None, None, None, None, None, None, None) => {
             Ok(limnium_core::provider_route::ProviderTransport::LocalDir {
                 root: root.to_path_buf(),
             })
         }
-        (None, Some(base_url), None, None, None, None, None) => {
+        (None, Some(base_url), None, None, None, None, None, None, None) => {
             if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
                 return Err(limnium_core::VaultError::Corrupt(format!(
                     "provider URL must start with http:// or https://: {base_url}"
@@ -10539,15 +10769,18 @@ fn build_provider_transport(
                 client_key: tls_options.client_key,
             })
         }
-        (None, None, Some(transport), None, None, None, None)
-        | (None, None, None, Some(transport), None, None, None)
-        | (None, None, None, None, Some(transport), None, None)
-        | (None, None, None, None, None, Some(transport), None)
-        | (None, None, None, None, None, None, Some(transport)) => Ok(transport),
+        (None, None, Some(transport), None, None, None, None, None, None)
+        | (None, None, None, Some(transport), None, None, None, None, None)
+        | (None, None, None, None, Some(transport), None, None, None, None)
+        | (None, None, None, None, None, Some(transport), None, None, None)
+        | (None, None, None, None, None, None, Some(transport), None, None)
+        | (None, None, None, None, None, None, None, Some(transport), None)
+        | (None, None, None, None, None, None, None, None, Some(transport)) => Ok(transport),
         _ => Err(limnium_core::VaultError::Corrupt(
             "provider needs exactly one of --dir, --url, --s3-endpoint/--bucket, \
-             --webdav-url, --dropbox-token-ref, --google-drive-token-ref, \
-             --onedrive-token-ref, --sftp-host, or --smb-host"
+             --gcs-bucket, --azure-account/--azure-container, --webdav-url, \
+             --dropbox-token-ref, --google-drive-token-ref, --onedrive-token-ref, \
+             --sftp-host, or --smb-host"
                 .to_string(),
         )),
     }
@@ -10586,6 +10819,8 @@ fn provider_add_cmd(
     dir: Option<&Path>,
     url: Option<&str>,
     s3: &S3AddArgs,
+    gcs: &GcsAddArgs,
+    azure: &AzureAddArgs,
     webdav: &WebDavAddArgs,
     oauth: &OAuthAddArgs,
     sftp: &SftpAddArgs,
@@ -10595,7 +10830,8 @@ fn provider_add_cmd(
     storage_class: Option<&str>,
     allow_archive: bool,
 ) -> CmdResult {
-    let transport = build_provider_transport(id, dir, url, s3, webdav, oauth, sftp, smb, tls)?;
+    let transport =
+        build_provider_transport(id, dir, url, s3, gcs, azure, webdav, oauth, sftp, smb, tls)?;
     with_vault(vault_dir, |vault| -> CmdResult {
         let config = apply_provider_endpoint(
             vault,
@@ -15484,6 +15720,21 @@ fn print_provider(value: &serde_json::Value) {
                             smb["port"].as_u64().unwrap_or(445),
                             smb["share"].as_str().unwrap_or("?"),
                             smb["prefix"].as_str().unwrap_or(""),
+                        )
+                    } else if let Some(gcs) = transport.get("gcs") {
+                        format!(
+                            "gcs {} (bucket {}, prefix {})",
+                            gcs["endpoint"].as_str().unwrap_or("?"),
+                            gcs["bucket"].as_str().unwrap_or("?"),
+                            gcs["prefix"].as_str().unwrap_or(""),
+                        )
+                    } else if let Some(azure) = transport.get("azure") {
+                        format!(
+                            "azure {} (account {}, container {}, prefix {})",
+                            azure["endpoint"].as_str().unwrap_or("?"),
+                            azure["account"].as_str().unwrap_or("?"),
+                            azure["container"].as_str().unwrap_or("?"),
+                            azure["prefix"].as_str().unwrap_or(""),
                         )
                     } else {
                         "?".to_string()

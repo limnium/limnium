@@ -40,7 +40,7 @@ use crate::error::{Result, VaultError};
 use crate::redundancy::{self, ObjectLockMode, Provider, RedundancyConfig, Topology};
 use crate::retention::RetentionPolicy;
 use crate::tier::{Horizons, RetrievalTier, TierConfig, STORAGE_CLASS_COLD};
-use crate::tierpolicy::TierPolicy;
+use crate::tierpolicy::{TierPolicy, TierStorageClasses};
 use crate::vault::SnapshotEntry;
 use crate::vault_config::VaultConfig;
 use crate::worm::WormPolicy;
@@ -228,6 +228,12 @@ pub struct TierHorizonPolicy {
     /// Billable minimum-storage horizons (warm/cold deletion eligibility).
     #[serde(default)]
     pub billable_horizons: Horizons,
+    /// Provider-native `storage_class` per tier (#206): S3
+    /// `STANDARD_IA`/`GLACIER`/`DEEP_ARCHIVE`, GCS
+    /// `NEARLINE`/`COLDLINE`/`ARCHIVE`, Azure Blob `Cool`/`Archive`.
+    /// Unset tiers use each provider's default mapping.
+    #[serde(default, skip_serializing_if = "TierStorageClasses::is_empty")]
+    pub storage_class: TierStorageClasses,
 }
 
 impl Default for TierHorizonPolicy {
@@ -238,6 +244,7 @@ impl Default for TierHorizonPolicy {
             hot_slabs: None,
             cold_class: default_cold_class(),
             billable_horizons: Horizons::default(),
+            storage_class: TierStorageClasses::default(),
         }
     }
 }
@@ -2020,6 +2027,7 @@ impl TierHorizonPolicy {
             warm_days: self.warm_days,
         }
         .validate()?;
+        self.storage_class.validate()?;
         self.parse_tier_config().validate()
     }
 

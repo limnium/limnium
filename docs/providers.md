@@ -34,6 +34,13 @@ Request fees use the AWS S3 list convention: $0.005 per 1,000 PUTs
 | AWS S3 Glacier Instant Retrieval | `glacier-instant` | 4.10 | $92/TB | $10/TB | **90-day** | instant |
 | AWS S3 Glacier Flexible Retrieval | `glacier-flexible` | 3.69 | $92/TB | $10/TB | **90-day** | minutes–hours |
 | AWS S3 Glacier Deep Archive | `glacier-deep` | 1.01 | $92/TB | $20/TB | **180-day** | 12–48 h |
+| Google Cloud Storage Standard | `gcs-standard` | 20.00 | $120/TB | — | none | instant |
+| Google Cloud Storage Nearline | `gcs-nearline` | 10.00 | $120/TB | $10/TB | **90-day** | instant |
+| Google Cloud Storage Coldline | `gcs-coldline` | 4.00 | $120/TB | $10/TB | **90-day** | instant |
+| Google Cloud Storage Archive | `gcs-archive` | 1.21 | $120/TB | $50/TB | **365-day** | instant (no restore job) |
+| Azure Blob Storage Hot | `azure-hot` | 18.40 | $87/TB | — | none | instant |
+| Azure Blob Storage Cool | `azure-cool` | 10.00 | $87/TB | $10/TB | **30-day** | instant |
+| Azure Blob Storage Archive | `azure-archive` | 0.99 | $87/TB | $10/TB | **180-day** | hours (rehydrate) |
 | Local disk | `local` | 0.00 | $0 | — | none | local |
 
 Notes and assumptions:
@@ -79,6 +86,79 @@ Notes and assumptions:
 6. **Never put manifests or the vault index on a retrieval-class
    tier.** A vault must open without a restore job — keep the index
    and latest manifests in the hot bucket (cost honesty law #11).
+
+## Native Google Cloud Storage and Azure Blob transports (#206)
+
+Two first-party object-store transports speak the providers' native APIs
+instead of S3 interop. Both keep credentials out of `providers.json` as
+credential references (`env:VAR`, `file:PATH`, or
+`keychain:SERVICE/ACCOUNT`) and resolve them lazily at call time.
+
+* **GCS JSON API** (`"gcs"`): service-account JWT (RS256, pure-Rust
+  `rsa`) or external-account / workload-identity token exchange
+  (`service_account_impersonation_url` supported), resumable uploads
+  (`uploadType=resumable` with `308` resume), object holds
+  (`temporaryHold` / `eventBasedHold`), bucket retention policies,
+  soft-delete awareness (`softDeleted=true` listing and `/restore`),
+  whole/ranged reads, list/stat/delete, and native storage classes
+  (`STANDARD`, `NEARLINE`, `COLDLINE`, `ARCHIVE`).
+* **Azure Blob REST** (`"azure"`): OAuth2 client credentials (Entra ID)
+  or SAS, block blob staging (`Put Block` + `Put Block List`), legal
+  holds (`comp=legalhold`), per-blob and container immutability policies
+  (`comp=immutabilitypolicy`), archive-tier awareness (reads return an
+  explicit archived error until `Set Blob Tier` rehydrates), whole/ranged
+  reads, list/stat/delete, and access tiers (`Hot`, `Cool`, `Cold`,
+  `Archive`).
+
+```sh
+# Google Cloud Storage (JSON API; fake-gcs-server endpoint or production)
+limnium provider setup --id gcs-coldline \
+  --gcs-bucket limnium-backups --gcs-prefix slabs/ \
+  --gcs-storage-class COLDLINE --gcs-project my-project \
+  --gcs-credentials-ref keychain:limnium/gcs-service-account \
+  --create-bucket --write-probe --schedule
+
+# Azure Blob Storage (OAuth2 client credentials; or --azure-auth sas)
+limnium provider setup --id azure-cool \
+  --azure-account mystorageaccount --azure-container limnium-backups \
+  --azure-prefix slabs/ --azure-storage-class Cool \
+  --azure-auth oauth2 --azure-tenant-id "$TENANT_ID" \
+  --azure-client-id "$CLIENT_ID" \
+  --azure-client-secret-ref keychain:limnium/azure-client-secret \
+  --create-bucket --write-probe --schedule
+```
+
+For emulators pass `--gcs-endpoint` (fake-gcs-server) or `--azure-endpoint`
+(Azurite, e.g. `http://127.0.0.1:10000/devstoreaccount1`). For workload
+identity, `--gcs-credentials-ref` points at an `external_account` JSON
+document and `--gcs-subject-token-ref` (optional) overrides its
+`credential_source.file`. `limnium provider add/test/bootstrap/sync`
+work unchanged for both transports, and the routed-read egress ledger
+and provider usage counters price every read.
+
+### Storage-class mapping per tier
+
+Tier transitions map each logical tier to the target provider's native
+storage class (overridable per tier in `policy.json`
+`tiers.storage_class = { "hot": "...", "warm": "...", "cold": "..." }`;
+invalid combinations are rejected at plan time):
+
+| tier | S3-compatible | GCS | Azure Blob |
+|---|---|---|---|
+| `hot` | `STANDARD` | `STANDARD` | `Hot` |
+| `warm` | `STANDARD_IA` | `NEARLINE` | `Cool` |
+| `cold` | `GLACIER` / `GLACIER_IR` / `DEEP_ARCHIVE` | `COLDLINE` / `ARCHIVE` | `Archive` |
+
+Transitions only move slabs colder (`hot → warm → cold`); `tier apply`
+prints the resolved native class per target and a cold-tier restore-cost
+warning (`≈ $X` retrieval + egress at the price-book rates), so a cold
+copy is never mistaken for a free restore. Cold-tier rows in
+`limnium providers` also list minimum-storage days and restore time:
+GCS Archive is synchronous but bills `$50/TB` retrieval + `$120/TB`
+egress (`$170/TB` full restore, 365-day minimum); Azure Archive bills
+`$10/TB` retrieval + `$87/TB` egress (`$97/TB` full restore, 180-day
+minimum) and requires a rehydration (`Set Blob Tier`, hours) before
+reads.
 
 ## Recommended combos
 
